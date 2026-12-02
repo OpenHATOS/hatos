@@ -1,0 +1,123 @@
+# Kernel and image build
+
+[Wiki home](README.md) · [Architecture](architecture.md) · [Testing](testing.md)
+
+## Inputs and generated outputs
+
+The build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
+invoked by `just build`. It performs these steps:
+
+1. Build the complete Cargo workspace in release mode for ARM64 musl.
+2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
+3. Generate an initramfs file manifest containing `/init` and packaged binaries.
+4. Copy the maintained kernel fragment and append its absolute manifest path.
+5. Resolve that fragment through Linux's `allnoconfig` mechanism.
+6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.
+7. Generate a separate DTB describing QEMU's initialized framebuffer.
+
+| Host path | Meaning |
+| --- | --- |
+| `linux/` | Pinned upstream Linux source submodule |
+| `config/qemu-pi3.config` | Maintained configuration input |
+| `target/aarch64-unknown-linux-musl/release/` | Cross-built Rust executables |
+| `build/rootfs/init` | Staging copy of PID 1 |
+| `build/initramfs.list` | Generated guest-file manifest |
+| `build/linux-qemu/seed.config` | Generated fragment with absolute initramfs path |
+| `build/linux-qemu/.config` | Fully resolved Linux configuration |
+| `build/linux-qemu/arch/arm64/boot/Image` | Bootable uncompressed kernel with initramfs |
+| `build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb` | Upstream board DTB |
+| `build/qemu-pi3-display.dtb` | Generated QEMU display DTB |
+
+All Linux build commands use `O=build/linux-qemu` with an absolute path. Source
+files and generated objects remain separate. There is no post-boot installation
+step and no guest package database.
+
+## Changing configuration
+
+Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build`.
+Do not edit only the generated `.config`: the next build regenerates it from
+the maintained fragment. Kconfig may disable a requested symbol if its
+prerequisites are missing. Always inspect the resolved config after adding a
+feature, for example:
+
+```sh
+rg '^CONFIG_(SHMEM|TMPFS|THERMAL|BCM2835_THERMAL|UNIX|EPOLL)=' build/linux-qemu/.config
+```
+
+The current kernel enables the BCM2835-family ARM64 platform, four CPUs,
+PL011 serial diagnostics, virtual consoles, simplefb, USB DWC2/HID/evdev,
+Unix-domain sockets, epoll and related event interfaces, thermal monitoring,
+procfs/sysfs/devtmpfs, and full shared-memory/tmpfs support.
+
+IP networking, block storage, loadable modules, and unrelated platforms are
+omitted. `CONFIG_NET=y` supports the Unix socket subsystem; it does not imply
+that IP networking has been enabled.
+
+Full `CONFIG_SHMEM=y` and `CONFIG_TMPFS=y` matter: the minimal fallback with
+shared memory disabled can provide a tmpfs-named filesystem without the bounded
+capacity needed by the runtime-filesystem gauge. See [telemetry](telemetry.md).
+
+## Display description
+
+[prepare-display.py](../scripts/prepare-display.py) copies the upstream DTB and
+adds `/framebuffer@3c100000` with `compatible = simple-framebuffer`:
+
+| Property | Value |
+| --- | --- |
+| Physical base | `0x3c100000` |
+| Reserved frame size | `0x180000` bytes |
+| Dimensions | 1024×768 |
+| Format | `r5g6b5` |
+| Stride | 2048 bytes |
+
+This matches QEMU's framebuffer offset into its reserved VideoCore RAM. The GUI
+recipe also sets QEMU's framebuffer dimensions to 1024×768. Linux's `simplefb`
+and framebuffer console recognize the device; the compositor later switches
+the console to graphics mode and writes pixels directly.
+
+This is a QEMU-specific contract, not a physical-board firmware recipe. If the
+display dimensions, reserved RAM, or pixel format change, update the DTB
+preparation, QEMU options, compositor, client, and smoke test together.
+
+## Packaging applications
+
+The initramfs manifest includes directories and device nodes as well as files.
+A packaged program uses a line such as:
+
+```text
+file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
+```
+
+`$root` is expanded by the build script. The final fields are mode, UID, and
+GID. The build does not need root privileges to describe these guest attributes.
+The seed includes `CONFIG_INITRAMFS_SOURCE` with the manifest's absolute path.
+Linux embeds the file contents in the kernel, so a userspace change requires a
+new `Image`, even if kernel source did not change.
+
+See [creating crates](creating-crates.md) for a complete packaging example.
+
+## Working with the Linux submodule
+
+The parent repository stores a Git submodule pointer to upstream Linux v7.3.7.
+It is normal for `linux/` to be at a detached release-tag commit. Check it with:
+
+```sh
+git submodule status
+git -C linux describe --tags --exact-match
+git -C linux status --short
+```
+
+Keep the source clean for ordinary HATOS work. For an intentional kernel update,
+select a reviewed upstream revision, rebuild and test both guest paths, update
+the documentation, and commit the new gitlink in the parent repository. Fetching
+an upstream tag alone does not update that parent gitlink.
+
+## Physical Pi deployment
+
+Hardware deployment still needs a separate procedure for Pi firmware, boot
+partition files, matching device trees, storage/root filesystem, and hardware
+validation. The VM's generated framebuffer node and fixed temperature model do
+not prove physical-board operation. Do not copy this QEMU command into a physical
+installation guide without doing that work.
+
+Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

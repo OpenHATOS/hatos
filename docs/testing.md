@@ -1,0 +1,117 @@
+# Testing and verification
+
+[Wiki home](README.md) · [Development workflow](development.md)
+
+## Choose the right evidence
+
+| Change | Required evidence to consider |
+| --- | --- |
+| Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
+| New guest executable | ARM64 cross-build, packaging, execution in QEMU |
+| PID 1 or kernel configuration | Headless boot plus relevant graphical check |
+| Wayland or UI behavior | Wayland smoke test and rendered screenshot review |
+| Telemetry | Parser/error tests and live guest readings |
+| Documentation only | Source/command review, working local links, valid examples |
+
+A host unit test does not establish ARM64 boot compatibility. A kernel log that
+reaches `/init` does not establish that the GUI rendered or accepted input.
+Use the smallest set of checks that establishes the behavior you changed.
+
+## Workspace checks
+
+```sh
+just check
+```
+
+The recipe checks formatting, runs Clippy on all workspace targets with warnings
+denied, runs workspace tests, and builds rustdoc with warnings denied. It uses
+the committed lockfile. Generated API pages are under `target/doc/`.
+
+For a focused iteration:
+
+```sh
+cargo test --locked -p hatos-telemetry
+cargo test --locked -p hatos-shell
+cargo fmt --check
+```
+
+Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
+new crate pass; isolate and justify the specific low-level exceptions it needs.
+
+## Headless guest smoke test
+
+```sh
+just smoke
+```
+
+[scripts/smoke-qemu.py](../scripts/smoke-qemu.py) starts its own headless QEMU
+instance, waits for the guest shell prompt, and submits `pid`, `uname`,
+`cpuinfo`, and `meminfo`. It checks startup evidence, kernel output, four CPU
+entries, and memory information. It writes `build/qemu-smoke.log` and terminates
+its own emulator in cleanup.
+
+The shell is a child of PID 1. The `PID 1` startup evidence in the log belongs
+to init; do not interpret the shell's own PID command as proof it is init.
+
+## Wayland, input, and telemetry smoke test
+
+```sh
+just smoke-wayland
+```
+
+[scripts/smoke-wayland.py](../scripts/smoke-wayland.py) builds first, then:
+
+1. Starts a separate QEMU with the display disabled on the host, but with the
+   emulated framebuffer and USB keyboard present.
+2. Opens a private QMP connection and waits for the compositor to present a frame.
+3. Waits for USB keyboard enumeration.
+4. Sends `echo wayland-poc-ok` using virtual key presses.
+5. Requires the guest UI to execute the command and report the expected response.
+6. Requires all four telemetry values to be available on a later update.
+7. Captures the framebuffer and rejects a blank screenshot.
+8. Stops its QEMU process and removes its QMP socket.
+
+Artifacts:
+
+| Path | Content |
+| --- | --- |
+| `build/wayland-smoke.log` | Kernel and guest diagnostics |
+| `build/wayland-smoke.ppm` | QEMU framebuffer capture |
+| `build/wayland-smoke.qmp` | Temporary socket; normally removed on exit |
+
+The test leaves an independent interactive GUI VM alone. Do not run two copies
+of the same smoke test concurrently: their artifact/socket names are fixed.
+The `just` wrappers also rebuild shared artifacts, so serialize build/test
+operations that write to the same output tree.
+
+For diagnostics with existing, known-current artifacts, you can run the Python
+scripts directly to skip rebuilding. Do not use that shortcut as proof that
+new source changes were compiled.
+
+## Visual verification
+
+Open `build/wayland-smoke.ppm` in an image viewer. If ImageMagick is installed,
+convert it on the host:
+
+```sh
+magick build/wayland-smoke.ppm build/wayland-smoke.png
+```
+
+Inspect all four gauge labels and units, zero-anchored fills, unavailable states,
+command output, text clipping, input focus, and footer placement. A screenshot
+with many colors proves only that pixels exist, not that the layout is correct.
+For a new interactive behavior, exercise it in `just gui` as well.
+
+## Before committing
+
+```sh
+git diff --check
+git -C linux status --short
+git status --short
+```
+
+The Linux checkout should be clean unless a kernel source change was intentional.
+Keep generated artifacts out of the commit. Update relevant wiki pages and
+README, then commit on `main` as described in [development workflow](development.md).
+
+For failures, use [troubleshooting](troubleshooting.md).

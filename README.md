@@ -11,6 +11,15 @@ concept now has a custom Rust Wayland compositor between Linux and the GUI.
 This is a deliberately limited Wayland proof of concept, not a general-purpose
 compositor or desktop environment. It does not use X11.
 
+## Documentation wiki
+
+Start at [docs/README.md](docs/README.md) for the cross-linked documentation.
+
+- [Getting started](docs/getting-started.md) and [user guide](docs/user-guide.md)
+- [Creating crates](docs/creating-crates.md) and [development workflow](docs/development.md)
+- [Architecture](docs/architecture.md), [Wayland GUI](docs/gui-wayland.md), and [telemetry](docs/telemetry.md)
+- [Kernel build](docs/kernel-build.md), [testing](docs/testing.md), and [troubleshooting](docs/troubleshooting.md)
+
 ## Architecture
 
 ```text

@@ -1,0 +1,83 @@
+# Command reference
+
+[Wiki home](README.md) · [User guide](user-guide.md)
+
+## Host recipes
+
+Run these from the repository root. The [justfile](../justfile) is authoritative;
+`just --list` lists the recipes available in your checkout.
+
+| Command | Builds first? | Result |
+| --- | --- | --- |
+| `just build` | Yes | ARM64 Rust binaries, initramfs, Linux Image, DTBs |
+| `just gui` | Yes | Opens graphical Wayland session in a daemonized QEMU window |
+| `just boot-gui` | No | Opens the graphical session using existing artifacts |
+| `just run` | Yes | Starts interactive headless serial shell |
+| `just boot` | No | Starts serial shell using existing artifacts |
+| `just check` | No guest image | Rust format, Clippy, workspace tests, rustdoc |
+| `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
+| `just smoke-wayland` | Yes | Verifies Wayland, USB input, command output, four gauges, screenshot |
+
+`JOBS=8 just build` limits kernel make parallelism. It does not configure Cargo's
+job count. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix;
+Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml) separately.
+Do not assume changing one changes the other.
+
+The GUI recipes require a graphical host session. Headless tests use QEMU's
+`-display none`; they do not need a host display server. The GUI PID is written
+to `build/qemu-gui.pid`. See [troubleshooting](troubleshooting.md) before acting
+on a PID file, since stale PIDs can be reused.
+
+## Guest shell commands
+
+The implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
+
+| Command | Behavior |
+| --- | --- |
+| `help` | Lists built-ins and basic limitations |
+| `uname` | Prints `/proc/version`; it does not accept ordinary GNU uname flags |
+| `cpuinfo` | Prints `/proc/cpuinfo` |
+| `meminfo` | Prints `/proc/meminfo` |
+| `pid` | Prints this shell process's PID |
+| `pwd` | Prints the process's working directory |
+| `cd PATH` | Changes that process's working directory; defaults to `/` |
+| `ls PATH` | Lists sorted paths in one directory; defaults to `.` |
+| `cat PATH` | Reads a UTF-8 text file; no multi-file or binary mode |
+| `echo WORDS` | Prints whitespace-separated words joined by spaces |
+| `exit` | Exits an interactive non-PID-1 shell; init then restarts it |
+| `reboot`, `poweroff` | Refused unless this shell is PID 1; unavailable in normal boot |
+| `/bin/PROGRAM ARGS` | Spawns and waits for an embedded executable |
+
+These built-ins are intentionally small, not GNU coreutils replacements.
+Unsupported flags are not interpreted as they would be on Fedora. Use one
+command per line. There is no `sh`, Bash, BusyBox, Cargo, or compiler in the
+default guest image.
+
+## One-command mode
+
+The UI invokes:
+
+```text
+/bin/hatos-shell --command "echo hello"
+```
+
+Here the surrounding quotes describe one process argument supplied by Rust's
+`Command`; the guest console itself does not parse shell quotes. In graphical
+use, simply type `echo hello`.
+
+In a host terminal you can exercise the native executable with:
+
+```sh
+cargo run --locked -p hatos-shell -- --command 'echo hello'
+```
+
+This is a host process: `uname`, memory, and filesystem reads refer to the host
+when run this way. It is not evidence about the VM.
+
+One-command mode reports an execution error on stderr but currently returns
+normally afterward. A successful process exit status alone is not a reliable
+way to detect command-level failure; inspect its output or improve that API
+before using it for automation. `exit` is only specially handled by the
+interactive loop, not by one-command mode.
+
+Related: [testing](testing.md) · [crate tutorial](creating-crates.md)

@@ -1,0 +1,106 @@
+# Development workflow
+
+[Wiki home](README.md) · [Architecture](architecture.md) · [Creating crates](creating-crates.md)
+
+## Repository conventions
+
+Read [AGENTS.md](../AGENTS.md) before changing the project. Stay on `main` until
+the owner requests otherwise. Make changes concrete, verify that they build and
+run, update affected documentation, and commit the completed work. Pushing is a
+separate operation; local commits do not automatically publish to GitHub.
+
+The root [Cargo.toml](../Cargo.toml) is a virtual workspace with `crates/*`
+membership and resolver 3. Crates inherit version, Edition 2024, minimum Rust
+version, license, repository URL, and lint configuration. Keep `Cargo.lock`
+committed. Existing build and verification recipes use `--locked`.
+
+The release profile enables size optimization, LTO, one codegen unit, symbol
+stripping, overflow checks, and abort-on-panic. A guest panic is not a recovery
+strategy: report expected errors and preserve PID 1's ability to supervise.
+
+## Host and guest are different targets
+
+A normal `cargo test` builds native host code. The guest build targets
+`aarch64-unknown-linux-musl` and uses `aarch64-linux-gnu-gcc` as its linker.
+The target is explicitly passed by the build script, not configured as Cargo's
+universal default. Never run an ARM64 executable directly on the Fedora
+x86-64 host and mistake an executable-format error for an application bug.
+
+Static musl executables remove the need to package a guest dynamic loader and
+shared libraries. Dependencies with native build scripts can still require
+cross-compiled libraries and target-specific pkg-config configuration. Adding a
+crate to Cargo.lock does not solve those cross-compilation requirements.
+Prefer a small dependency set and confirm the ARM64 build early.
+
+## Work on the smallest relevant layer
+
+| Change | Typical starting point |
+| --- | --- |
+| New command | `hatos-shell`, or a standalone packaged binary |
+| Reusable Linux measurement | `hatos-telemetry` or another library crate |
+| Layout or view properties | Slint declaration and `hatos-ui` callbacks |
+| Display/input transport | UI Wayland adapter and compositor |
+| Startup sequencing or mounts | `hatos-init` |
+| Missing device or syscall | Maintained kernel configuration fragment |
+
+See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
+[kernel configuration](kernel-build.md) for the matching contracts.
+
+## Normal edit loop
+
+1. Inspect the relevant implementation and its tests.
+2. Change the code and the related wiki pages or README.
+3. Run `cargo fmt` and `just check`.
+4. Run the cross-build and the VM check appropriate to the change.
+5. Inspect a rendered screenshot for GUI changes.
+6. Review the diff, confirm the Linux checkout is clean, and commit on `main`.
+
+For a guest-facing change:
+
+```sh
+cargo fmt
+just check
+JOBS=8 just build
+just smoke
+just smoke-wayland
+git diff --check
+git -C linux status --short
+git status --short
+```
+
+Do not rerun every VM test for an ordinary documentation-only edit. Validate its
+links, source references, commands, and examples instead. [Testing](testing.md)
+explains evidence required at each layer.
+
+## Unsafe and error handling
+
+Workspace lint settings deny unsafe code and require documented unsafe blocks.
+For unavoidable FFI or low-level access, isolate it behind a small safe API;
+use a scoped `#[expect(unsafe_code, reason = "...")]` and a `// SAFETY:` comment
+that explains the actual invariants. Existing examples include init's mount
+boundary, the compositor's console ioctl wrapper, and telemetry's `statvfs`.
+Do not disable the lint across an entire new crate to avoid that review.
+
+Use ordinary error returns for missing devices, malformed input, and failed
+reads. Telemetry treats missing sources as unavailable; buffer validation rejects
+invalid client memory before reading. Mirror that behavior in new components.
+
+## Dependencies and API documentation
+
+A local path dependency belongs in the consuming crate, for example:
+
+```toml
+[dependencies]
+hatos-telemetry = { path = "../hatos-telemetry" }
+```
+
+When changing dependencies, let Cargo update the lockfile intentionally, then
+return to `--locked` builds. Keep `slint` and `slint-build` versions aligned;
+they are currently pinned together. Do not accidentally enable a desktop backend
+or native font-discovery dependency when changing GUI features.
+
+`just check` generates Rust API documentation under `target/doc/`. That API
+reference complements this wiki; it does not replace setup, packaging, boot,
+and user-facing explanations.
+
+Related: [crate tutorial](creating-crates.md) · [testing](testing.md) · [troubleshooting](troubleshooting.md)
