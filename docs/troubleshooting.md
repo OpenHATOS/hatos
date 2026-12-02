@@ -86,8 +86,11 @@ If init runs but the compositor cannot initialize the event backend, check
 The graphical recipe must use `build/qemu-pi3-display.dtb`, not just the
 unmodified upstream board DTB.
 
-A client failure causes the compositor to exit, then init restarts the session.
-Repeated startup messages indicate that loop, not a successful stable boot.
+Compositor failure causes init to restart the session; a regular app failure
+returns to the launcher if necessary.
+Repeated compositor startup messages indicate that loop, not a stable boot.
+An ordinary app exit is handled inside the compositor and should not restart
+other applications.
 Look for the first error before the repeated messages. Protocol errors often
 mean dimensions/format, pool bounds, or configure acknowledgment do not match
 [the Wayland contract](gui-wayland.md).
@@ -99,9 +102,9 @@ should include `QEMU USB Keyboard`. Check the QEMU `-device usb-kbd` option and
 kernel USB DWC2, HID, and evdev configuration. The compositor must be able to
 read `/dev/input/event*`.
 
-Click the QEMU window to focus it. The current guest is keyboard-only and uses
-a basic US mapping. Missing international keys or pointer behavior are known
-limitations, not necessarily broken USB. If input is grabbed, Ctrl+Alt+G releases
+Click the QEMU window to focus it. The keyboard uses a basic US mapping. International keys, touch, relative mouse devices, and
+non-left buttons are outside the current contract. For launcher clicks, verify
+`-device usb-tablet` and `QEMU USB Tablet` enumeration as well as the keyboard. If input is grabbed, Ctrl+Alt+G releases
 it to the host.
 
 ## Command behaves differently from Fedora
@@ -114,9 +117,10 @@ A graphical `cd` does not persist because the next command starts a fresh shell
 process. `exit` is not a VM shutdown command. `reboot` and `poweroff` are refused
 by a shell that is not PID 1. Close QEMU to stop the VM.
 
-A long command blocks the graphical event loop and pauses gauges. The current
-console has no general cancellation/job-control mechanism. Restart the VM if
-needed, then avoid that command until asynchronous execution is implemented.
+A long command blocks that app's event loop and pauses its gauges; Super still
+returns to the launcher through the independent compositor. The current
+console has no general cancellation/job-control mechanism. Return to the launcher to use another app, or restart the VM if needed.
+General cancellation still requires asynchronous execution support.
 
 ## Gauges are unavailable or surprising
 
@@ -127,7 +131,7 @@ See [telemetry](telemetry.md) for formulas and units.
 - CPU: allow two valid samples. It measures guest time, not host utilization.
 - RAM: requires `MemTotal` and `MemAvailable`; reserved guest memory explains
   why the denominator is less than the QEMU allocation.
-- Runtime filesystem: requires full SHMEM/TMPFS support and PID 1's 16 MiB
+- Runtime filesystem: requires full SHMEM/TMPFS support and PID 1's 64 MiB
   `/run` mount. An unlinked open Wayland buffer still consumes filesystem blocks.
 
 The graphical console can inspect interfaces with `ls /sys/class/thermal`,
@@ -140,6 +144,19 @@ default image; the filesystem gauge uses the kernel API directly.
 already-running VM. Rebuild, close the old VM, and launch the new artifacts.
 A new binary also needs an entry in the source manifest heredoc; see
 [creating crates](creating-crates.md).
+
+## Launcher navigation or state problems
+
+If Super activates Fedora instead of HATOS, grab QEMU input or click the Apps
+control. Launcher scrolling uses the guest USB tablet wheel; inspect
+`just smoke-launcher` output to separate host grabs from guest input bugs.
+
+A running tile resumes its existing process. Notes should keep its text across
+switching; it does not survive app exit or VM shutdown. Inspect `APP START`,
+`APP FOCUS`, `APP RESUME`, and `APP EXIT` diagnostics in
+`build/launcher-smoke.log`. Repeated starts for the same app during a resume
+sequence indicate a lifecycle failure. The compositor's status file is
+`/run/hatos/running`, and the catalog is in `hatos-apps`.
 
 ## Reporting a problem
 

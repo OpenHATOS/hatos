@@ -9,7 +9,7 @@
 | Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
 | New guest executable | ARM64 cross-build, packaging, execution in QEMU |
 | PID 1 or kernel configuration | Headless boot plus relevant graphical check |
-| Wayland or UI behavior | Wayland smoke test and rendered screenshot review |
+| Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
 | Documentation only | Source/command review, working local links, valid examples |
 
@@ -66,7 +66,7 @@ just smoke-wayland
 2. Opens a private QMP connection and waits for the compositor to present a frame.
 3. Waits for USB keyboard enumeration.
 4. Sends `echo wayland-poc-ok` using virtual key presses.
-5. Requires the guest UI to execute the command and report the expected response.
+5. Opens Console from the launcher and requires it to execute the command and report the expected response.
 6. Requires all four telemetry values to be available on a later update.
 7. Captures the framebuffer and rejects a blank screenshot.
 8. Stops its QEMU process and removes its QMP socket.
@@ -87,6 +87,28 @@ operations that write to the same output tree.
 For diagnostics with existing, known-current artifacts, you can run the Python
 scripts directly to skip rebuilding. Do not use that shortcut as proof that
 new source changes were compiled.
+
+## Launcher and retained app state
+
+```sh
+just smoke-launcher
+```
+
+[scripts/smoke-launcher.py](../scripts/smoke-launcher.py) starts its own QEMU and
+waits for keyboard and tablet enumeration. It clicks Console and submits a
+command, starts Notes and types text, returns with Super, and starts Monitor.
+It confirms hidden Notes receives no Monitor keystrokes. Then it scrolls the
+launcher to Files, resumes Notes, and compares the editor pixels with the prior
+capture, tolerating the blinking caret. It also opens Clock and About and checks
+the on-screen Apps control. Each catalog app must have exactly one start and a
+distinct PID.
+
+Logs are in `build/launcher-smoke.log`; the temporary QMP socket is
+`build/launcher-smoke.qmp`. Framebuffer captures are named `build/launcher-*.ppm`,
+including `initial`, `scrolled`, `notes-before`, `notes-resumed`, `clock`, `about`,
+and `final`. The test VM is cleaned up independently of the interactive GUI.
+The launcher test uses known tile positions for the current layout; update those
+positions deliberately when changing geometry, and verify the actual screenshots.
 
 ## Visual verification
 

@@ -1,12 +1,13 @@
-//! Minimal single-client, fullscreen xdg-shell compositor with `wl_shm` presentation.
+//! Fullscreen multi-application Wayland compositor and session supervisor.
 use std::{
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::AsFd,
         unix::{
             fs::{FileExt, OpenOptionsExt, PermissionsExt},
-            net::UnixListener,
+            net::{UnixDatagram, UnixListener},
         },
     },
     sync::Arc,
@@ -17,8 +18,9 @@ use wayland_protocols::xdg::shell::server::{
 };
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::ClientId,
     protocol::{
-        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_region, wl_seat, wl_shm,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     },
 };
@@ -40,52 +42,112 @@ struct Buffer {
     stride: usize,
 }
 #[derive(Default)]
-struct State {
+struct Window {
+    app: String,
     pending: Option<wl_buffer::WlBuffer>,
     callbacks: Vec<wl_callback::WlCallback>,
     surface: Option<wl_surface::WlSurface>,
     xdg: Option<xdg_surface::XdgSurface>,
     keyboards: Vec<wl_keyboard::WlKeyboard>,
+    pointers: Vec<wl_pointer::WlPointer>,
     configured: bool,
     configure_sent: bool,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
+    pixels: Option<Vec<u8>>,
+}
+#[derive(Default)]
+struct State {
+    windows: HashMap<ClientId, Window>,
+    active: Option<ClientId>,
+    pending_app: Option<String>,
     frame: Option<Vec<u8>>,
     frame_count: usize,
     serial: u32,
+    pointer: (f64, f64),
+    held: HashSet<u16>,
+    suppressed: HashSet<u16>,
 }
 fn diagnostic(message: &str) {
-    eprintln!("{message}");
     if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
         let _ = writeln!(serial, "{message}");
+    } else {
+        eprintln!("{message}");
     }
 }
+
+fn convert_frame(buffer: &wl_buffer::WlBuffer) -> io::Result<Vec<u8>> {
+    let data = buffer
+        .data::<Buffer>()
+        .ok_or_else(|| io::Error::other("missing buffer data"))?;
+    let mut src = vec![0; data.stride * data.height];
+    data.pool.file.read_exact_at(&mut src, data.offset as u64)?;
+    let mut dst = Vec::with_capacity(WIDTH * HEIGHT * 2);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let color = if x < data.width && y < data.height {
+                let at = y * data.stride + x * 4;
+                (u16::from(src[at + 2] >> 3) << 11)
+                    | (u16::from(src[at + 1] >> 2) << 5)
+                    | u16::from(src[at] >> 3)
+            } else {
+                0
+            };
+            dst.extend_from_slice(&color.to_le_bytes());
+        }
+    }
+    Ok(dst)
+}
 impl State {
-    fn present(&mut self, buffer: &wl_buffer::WlBuffer) -> io::Result<()> {
-        let data = buffer
-            .data::<Buffer>()
-            .ok_or_else(|| io::Error::other("missing buffer data"))?;
-        let mut src = vec![0; data.stride * data.height];
-        data.pool.file.read_exact_at(&mut src, data.offset as u64)?;
-        let mut dst = Vec::with_capacity(WIDTH * HEIGHT * 2);
-        for y in 0..HEIGHT {
-            for x in 0..WIDTH {
-                let color = if x < data.width && y < data.height {
-                    let at = y * data.stride + x * 4;
-                    (u16::from(src[at + 2] >> 3) << 11)
-                        | (u16::from(src[at + 1] >> 2) << 5)
-                        | u16::from(src[at] >> 3)
-                } else {
-                    0
-                };
-                dst.extend_from_slice(&color.to_le_bytes());
+    fn focus(&mut self, next: ClientId) {
+        if self.active.as_ref() == Some(&next) {
+            return;
+        }
+        self.serial = self.serial.wrapping_add(1);
+        if let Some(old) = self.active.as_ref().and_then(|id| self.windows.get(id))
+            && let Some(surface) = &old.surface
+        {
+            for keyboard in &old.keyboards {
+                keyboard.leave(self.serial, surface);
+            }
+            for pointer in &old.pointers {
+                pointer.leave(self.serial, surface);
+                pointer.frame();
             }
         }
-        self.frame = Some(dst);
-        self.frame_count += 1;
-        if self.frame_count == 1 {
-            diagnostic("WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768");
+        self.suppressed.extend(self.held.iter().copied());
+        if let Some(window) = self.windows.get(&next) {
+            if let Some(surface) = &window.surface {
+                for keyboard in &window.keyboards {
+                    keyboard.enter(self.serial, surface, vec![]);
+                }
+                for pointer in &window.pointers {
+                    pointer.enter(self.serial, surface, self.pointer.0, self.pointer.1);
+                    pointer.frame();
+                }
+            }
+            self.frame = window.pixels.clone();
+            diagnostic(&format!("APP FOCUS: {}", window.app));
         }
-        Ok(())
+        self.active = Some(next);
+    }
+    fn focus_app(&mut self, app: &str) -> bool {
+        if let Some((id, _)) = self
+            .windows
+            .iter()
+            .find(|(_, window)| window.app == app && window.pixels.is_some())
+        {
+            self.focus(id.clone());
+            true
+        } else {
+            false
+        }
+    }
+    fn redraw_pointer(&mut self) {
+        self.frame = self
+            .active
+            .as_ref()
+            .and_then(|id| self.windows.get(id))
+            .and_then(|w| w.pixels.clone());
     }
 }
 macro_rules! global {
@@ -118,7 +180,7 @@ global!(
     |_: &mut State, _: xdg_wm_base::XdgWmBase| {}
 );
 global!(wl_seat::WlSeat, |_: &mut State, o: wl_seat::WlSeat| {
-    o.capabilities(wl_seat::Capability::Keyboard);
+    o.capabilities(wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer);
     o.name("hatos-seat".into());
 });
 impl Dispatch<wl_compositor::WlCompositor, ()> for State {
@@ -236,40 +298,63 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
 impl Dispatch<wl_surface::WlSurface, ()> for State {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         obj: &wl_surface::WlSurface,
         req: wl_surface::Request,
         (): &(),
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        let id = client.id();
+        let Some(window) = state.windows.get_mut(&id) else {
+            return;
+        };
         match req {
-            wl_surface::Request::Attach { buffer, .. } => state.pending = buffer,
+            wl_surface::Request::Attach { buffer, .. } => window.pending = buffer,
             wl_surface::Request::Frame { callback } => {
-                let cb = init.init(callback, ());
-                state.callbacks.push(cb);
+                window.callbacks.push(init.init(callback, ()));
             }
             wl_surface::Request::Commit => {
-                if !state.configure_sent
-                    && state.pending.is_none()
-                    && let (Some(top), Some(xdg)) = (&state.toplevel, &state.xdg)
+                if !window.configure_sent
+                    && window.pending.is_none()
+                    && let (Some(top), Some(xdg)) = (&window.toplevel, &window.xdg)
                 {
                     top.configure(1024, 768, vec![]);
                     xdg.configure(1);
-                    state.configure_sent = true;
+                    window.configure_sent = true;
                 }
-                if let Some(buffer) = state.pending.take() {
-                    if !state.configured {
+                let mut presented = false;
+                if let Some(buffer) = window.pending.take() {
+                    if !window.configured {
                         obj.post_error(3u32, "buffer committed before configure ack");
                         return;
                     }
-                    if let Err(error) = state.present(&buffer) {
-                        obj.post_error(2u32, error.to_string());
+                    match convert_frame(&buffer) {
+                        Ok(pixels) => {
+                            window.pixels = Some(pixels);
+                            presented = true;
+                        }
+                        Err(error) => obj.post_error(2u32, error.to_string()),
                     }
                     buffer.release();
                 }
-                for cb in state.callbacks.drain(..) {
-                    cb.done(0);
+                for callback in window.callbacks.drain(..) {
+                    callback.done(0);
+                }
+                let app = window.app.clone();
+                if presented {
+                    state.frame_count += 1;
+                    if state.frame_count == 1 {
+                        diagnostic("WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768");
+                    }
+                    if state.pending_app.as_deref() == Some(app.as_str()) || state.active.is_none()
+                    {
+                        state.pending_app = None;
+                        state.focus(id.clone());
+                    }
+                    if state.active.as_ref() == Some(&id) {
+                        state.frame = state.windows.get(&id).and_then(|w| w.pixels.clone());
+                    }
                 }
             }
             _ => {}
@@ -279,7 +364,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &xdg_wm_base::XdgWmBase,
         req: xdg_wm_base::Request,
         (): &(),
@@ -288,8 +373,16 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
     ) {
         match req {
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
-                state.surface = Some(surface);
-                state.xdg = Some(init.init(id, ()));
+                let Some(window) = state.windows.get_mut(&client.id()) else {
+                    init.post_error(id, 0u32, "unknown session");
+                    return;
+                };
+                if window.xdg.is_some() {
+                    init.post_error(id, 0u32, "one surface per app supported");
+                    return;
+                }
+                window.surface = Some(surface);
+                window.xdg = Some(init.init(id, ()));
             }
             xdg_wm_base::Request::CreatePositioner { id } => {
                 init.init(id, ());
@@ -301,25 +394,19 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
 impl Dispatch<xdg_surface::XdgSurface, ()> for State {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &xdg_surface::XdgSurface,
         req: xdg_surface::Request,
         (): &(),
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        let Some(window) = state.windows.get_mut(&client.id()) else {
+            return;
+        };
         match req {
-            xdg_surface::Request::GetToplevel { id } => {
-                state.toplevel = Some(init.init(id, ()));
-            }
-            xdg_surface::Request::AckConfigure { serial: 1 } => {
-                state.configured = true;
-                if let Some(surface) = &state.surface {
-                    for keyboard in &state.keyboards {
-                        keyboard.enter(1, surface, vec![]);
-                    }
-                }
-            }
+            xdg_surface::Request::GetToplevel { id } => window.toplevel = Some(init.init(id, ())),
+            xdg_surface::Request::AckConfigure { serial: 1 } => window.configured = true,
             xdg_surface::Request::GetPopup { id, .. } => {
                 init.post_error(id, 0u32, "popups unsupported");
             }
@@ -330,13 +417,18 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 impl Dispatch<wl_seat::WlSeat, ()> for State {
     fn request(
         state: &mut Self,
-        _: &Client,
+        client: &Client,
         _: &wl_seat::WlSeat,
         req: wl_seat::Request,
         (): &(),
         _: &DisplayHandle,
         init: &mut DataInit<'_, Self>,
     ) {
+        let id = client.id();
+        let active = state.active.as_ref() == Some(&id);
+        let Some(window) = state.windows.get_mut(&id) else {
+            return;
+        };
         match req {
             wl_seat::Request::GetKeyboard { id } => {
                 let keyboard = init.init(id, ());
@@ -344,15 +436,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                     keyboard.keymap(wl_keyboard::KeymapFormat::NoKeymap, file.as_fd(), 0);
                 }
                 keyboard.repeat_info(25, 500);
-                if state.configured
-                    && let Some(surface) = &state.surface
-                {
-                    keyboard.enter(1, surface, vec![]);
+                if active && let Some(surface) = &window.surface {
+                    keyboard.enter(state.serial, surface, vec![]);
                 }
-                state.keyboards.push(keyboard);
+                window.keyboards.push(keyboard);
             }
             wl_seat::Request::GetPointer { id } => {
-                init.post_error(id, 0u32, "pointer not advertised");
+                let pointer = init.init(id, ());
+                if active && let Some(surface) = &window.surface {
+                    pointer.enter(state.serial, surface, state.pointer.0, state.pointer.1);
+                    pointer.frame();
+                }
+                window.pointers.push(pointer);
             }
             wl_seat::Request::GetTouch { id } => init.post_error(id, 0u32, "touch not advertised"),
             _ => {}
@@ -379,89 +474,179 @@ ignore!(wl_region::WlRegion, ());
 ignore!(wl_buffer::WlBuffer, Buffer);
 ignore!(wl_callback::WlCallback, ());
 ignore!(wl_keyboard::WlKeyboard, ());
+ignore!(wl_pointer::WlPointer, ());
 ignore!(xdg_toplevel::XdgToplevel, ());
 ignore!(xdg_positioner::XdgPositioner, ());
+mod input;
+struct Running {
+    child: std::process::Child,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn spawn_app(app: &str) -> io::Result<Running> {
+    let child = std::process::Command::new("/bin/hatos-ui")
+        .env("XDG_RUNTIME_DIR", "/run/hatos")
+        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("HATOS_UI_BACKEND", "wayland")
+        .env("HATOS_APP_ID", app)
+        .spawn()?;
+    diagnostic(&format!("APP START: {app} pid={}", child.id()));
+    Ok(Running { child })
+}
+fn status_file(apps: &HashMap<String, Running>) -> io::Result<()> {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    for (id, app) in apps {
+        let _ = writeln!(text, "{id} {}", app.child.id());
+    }
+    std::fs::write("/run/hatos/running.tmp", text)?;
+    std::fs::rename("/run/hatos/running.tmp", "/run/hatos/running")
+}
+fn launch_requests(
+    control: &UnixDatagram,
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+) -> io::Result<()> {
+    let mut request = [0u8; 128];
+    while let Ok(size) = control.recv(&mut request) {
+        let Ok(id) = std::str::from_utf8(&request[..size]) else {
+            continue;
+        };
+        if id != "launcher" && hatos_apps::find(id).is_none() {
+            diagnostic("APP REJECT: unknown application");
+            continue;
+        }
+        if state.focus_app(id) {
+            diagnostic(&format!("APP RESUME: {id}"));
+        } else {
+            if !apps.contains_key(id) {
+                apps.insert(id.to_string(), spawn_app(id)?);
+                status_file(apps)?;
+            }
+            state.pending_app = Some(id.to_string());
+        }
+    }
+    Ok(())
+}
+fn reap_apps(apps: &mut HashMap<String, Running>, state: &mut State) -> io::Result<()> {
+    let mut exited = Vec::new();
+    for (id, running) in apps.iter_mut() {
+        if let Some(status) = running.child.try_wait()? {
+            diagnostic(&format!("APP EXIT: {id} {status}"));
+            exited.push(id.clone());
+        }
+    }
+    for id in exited {
+        apps.remove(&id);
+        let active_died = state
+            .active
+            .as_ref()
+            .is_some_and(|active| state.windows.get(active).is_some_and(|w| w.app == id));
+        state.windows.retain(|_, window| window.app != id);
+        if active_died {
+            state.active = None;
+            state.focus_app("launcher");
+        }
+        if state.pending_app.as_deref() == Some(id.as_str()) {
+            state.pending_app = None;
+            state.focus_app("launcher");
+        }
+        if id == "launcher" {
+            apps.insert(id, spawn_app("launcher")?);
+            state.pending_app = Some("launcher".into());
+        }
+        status_file(apps)?;
+    }
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     console::graphics_mode()?;
     std::fs::create_dir_all("/run/hatos")?;
     std::fs::set_permissions("/run/hatos", std::fs::Permissions::from_mode(0o700))?;
-    let socket = "/run/hatos/wayland-0";
-    if let Err(e) = std::fs::remove_file(socket)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        return Err(e.into());
+    for path in ["/run/hatos/wayland-0", "/run/hatos/launch"] {
+        if let Err(e) = std::fs::remove_file(path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e.into());
+        }
     }
-    let listener = UnixListener::bind(socket)?;
+    let listener = UnixListener::bind("/run/hatos/wayland-0")?;
     listener.set_nonblocking(true)?;
+    let control = UnixDatagram::bind("/run/hatos/launch")?;
+    control.set_nonblocking(true)?;
     let mut display = Display::<State>::new()?;
     let handle = display.handle();
     handle.create_global::<State, wl_compositor::WlCompositor, _>(4, ());
     handle.create_global::<State, wl_shm::WlShm, _>(1, ());
     handle.create_global::<State, wl_seat::WlSeat, _>(7, ());
     handle.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
-    let mut state = State::default();
+    let mut state = State {
+        pointer: (512.0, 384.0),
+        pending_app: Some("launcher".into()),
+        ..State::default()
+    };
     let mut fb = OpenOptions::new().write(true).open("/dev/fb0")?;
+    let mut apps = HashMap::new();
     diagnostic("WAYLAND COMPOSITOR READY: /run/hatos/wayland-0");
-    let mut child = std::process::Command::new("/bin/hatos-ui")
-        .env("XDG_RUNTIME_DIR", "/run/hatos")
-        .env("WAYLAND_DISPLAY", "wayland-0")
-        .env("HATOS_UI_BACKEND", "wayland")
-        .spawn()?;
+    apps.insert("launcher".to_string(), spawn_app("launcher")?);
+    status_file(&apps)?;
     let start = Instant::now();
-    let mut input = Vec::<File>::new();
-    let mut accepted = false;
+    let mut input = HashMap::<std::path::PathBuf, File>::new();
+    let mut discovery = Instant::now();
     loop {
-        if !accepted && let Ok((stream, _)) = listener.accept() {
-            display.handle().insert_client(stream, Arc::new(()))?;
-            accepted = true;
+        while let Ok((stream, _)) = listener.accept() {
+            let client = display.handle().insert_client(stream, Arc::new(()))?;
+            let pid = u32::try_from(client.get_credentials(&handle)?.pid)?;
+            if let Some((app, _)) = apps.iter().find(|(_, running)| running.child.id() == pid) {
+                state.windows.insert(
+                    client.id(),
+                    Window {
+                        app: app.clone(),
+                        ..Window::default()
+                    },
+                );
+            } else {
+                return Err(io::Error::other("unexpected Wayland client PID").into());
+            }
         }
+        launch_requests(&control, &mut apps, &mut state)?;
         display.dispatch_clients(&mut state)?;
-        if let Some(bytes) = state.frame.take() {
-            fb.seek(SeekFrom::Start(0))?;
-            fb.write_all(&bytes)?;
-        }
-        if input.is_empty()
-            && let Ok(entries) = std::fs::read_dir("/dev/input")
-        {
-            input = entries
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
-                .filter_map(|e| {
-                    OpenOptions::new()
-                        .read(true)
-                        .custom_flags(2048)
-                        .open(e.path())
-                        .ok()
-                })
-                .collect();
-        }
-        for file in &mut input {
-            let mut event = [0u8; 24];
-            while let Ok(24) = file.read(&mut event) {
-                if u16::from_ne_bytes([event[16], event[17]]) != 1 {
-                    continue;
-                }
-                let code = u16::from_ne_bytes([event[18], event[19]]);
-                let value = i32::from_ne_bytes(event[20..24].try_into()?);
-                state.serial = state.serial.wrapping_add(1);
-                for key in &state.keyboards {
-                    key.key(
-                        state.serial,
-                        u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX),
-                        u32::from(code),
-                        if value == 0 {
-                            wl_keyboard::KeyState::Released
-                        } else {
-                            wl_keyboard::KeyState::Pressed
-                        },
-                    );
+        if discovery.elapsed() >= Duration::from_millis(250) {
+            discovery = Instant::now();
+            if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                for entry in entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
+                {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        input.entry(entry.path())
+                        && let Ok(file) = OpenOptions::new()
+                            .read(true)
+                            .custom_flags(2048)
+                            .open(entry.path())
+                    {
+                        slot.insert(file);
+                    }
                 }
             }
         }
-        display.flush_clients()?;
-        if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!("Slint client exited: {status}")).into());
+        for file in input.values_mut() {
+            let mut event = [0u8; 24];
+            while let Ok(24) = file.read(&mut event) {
+                input::dispatch(&mut state, event, start.elapsed());
+            }
         }
+        if let Some(mut bytes) = state.frame.take() {
+            input::draw_cursor(&mut bytes, state.pointer);
+            fb.seek(SeekFrom::Start(0))?;
+            fb.write_all(&bytes)?;
+        }
+        display.flush_clients()?;
+        reap_apps(&mut apps, &mut state)?;
         std::thread::sleep(Duration::from_millis(8));
     }
 }

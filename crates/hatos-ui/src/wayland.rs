@@ -14,8 +14,8 @@ use std::{
 use wayland_client::{
     Connection, Dispatch, QueueHandle,
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -28,6 +28,7 @@ struct Client {
     configured: bool,
     busy: bool,
     shift: bool,
+    pointer: slint::LogicalPosition,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
     fn event(
@@ -70,9 +71,13 @@ impl Dispatch<wl_seat::WlSeat, ()> for Client {
         if let wl_seat::Event::Capabilities {
             capabilities: wayland_client::WEnum::Value(caps),
         } = event
-            && caps.contains(wl_seat::Capability::Keyboard)
         {
-            seat.get_keyboard(q, ());
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                seat.get_keyboard(q, ());
+            }
+            if caps.contains(wl_seat::Capability::Pointer) {
+                seat.get_pointer(q, ());
+            }
         }
     }
 }
@@ -85,6 +90,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(
+            event,
+            wl_keyboard::Event::Enter { .. } | wl_keyboard::Event::Leave { .. }
+        ) {
+            state.shift = false;
+        }
         if let wl_keyboard::Event::Key {
             key,
             state: wayland_client::WEnum::Value(pressed),
@@ -105,6 +116,73 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
                     slint::platform::WindowEvent::KeyReleased { text: text.into() }
                 });
             }
+        }
+    }
+}
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Wayland coordinates and wheel deltas are display-sized"
+)]
+impl Dispatch<wl_pointer::WlPointer, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use slint::platform::{PointerEventButton, WindowEvent};
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.pointer = slint::LogicalPosition::new(surface_x as f32, surface_y as f32);
+                state.window.dispatch_event(WindowEvent::PointerMoved {
+                    position: state.pointer,
+                });
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.window.dispatch_event(WindowEvent::PointerExited);
+            }
+            wl_pointer::Event::Button {
+                button: 0x110,
+                state: wayland_client::WEnum::Value(button),
+                ..
+            } => {
+                state
+                    .window
+                    .dispatch_event(if button == wl_pointer::ButtonState::Pressed {
+                        WindowEvent::PointerPressed {
+                            position: state.pointer,
+                            button: PointerEventButton::Left,
+                        }
+                    } else {
+                        WindowEvent::PointerReleased {
+                            position: state.pointer,
+                            button: PointerEventButton::Left,
+                        }
+                    });
+            }
+            wl_pointer::Event::Axis {
+                axis: wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => {
+                state.window.dispatch_event(WindowEvent::PointerScrolled {
+                    position: state.pointer,
+                    delta_x: 0.0,
+                    delta_y: -value as f32,
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -257,6 +335,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         configured: false,
         busy: false,
         shift: false,
+        pointer: slint::LogicalPosition::default(),
     };
     queue.roundtrip(&mut state)?;
     let compositor = state.compositor.as_ref().ok_or("missing wl_compositor")?;
@@ -265,8 +344,9 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
     let surface = compositor.create_surface(&q, ());
     let xdg = wm.get_xdg_surface(&surface, &q, ());
     let top = xdg.get_toplevel(&q, ());
-    top.set_title("HATOS Slint Console".into());
-    top.set_app_id("org.hatos.console".into());
+    let app_id = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
+    top.set_title(format!("HATOS {app_id}"));
+    top.set_app_id(format!("org.hatos.{app_id}"));
     surface.commit();
     let path = std::path::Path::new(&runtime).join(format!("buffer-{}", std::process::id()));
     let memory = OpenOptions::new()

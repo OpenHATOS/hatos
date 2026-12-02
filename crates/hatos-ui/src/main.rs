@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 slint::include_modules!();
+mod apps;
 mod display;
 mod wayland;
 struct FramebufferPlatform {
@@ -121,6 +122,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))?;
     }
     let app = App::new().map_err(|e| io::Error::other(e.to_string()))?;
+    let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
+    apps::install(&app, &role);
+    apps::update(&app, &role);
     let mut sampler = hatos_telemetry::Sampler::default();
     app.set_readings(gauge_model(sampler.sample()));
     let telemetry_window = app.as_weak();
@@ -131,6 +135,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(1),
         move || {
             if let Some(window) = telemetry_window.upgrade() {
+                apps::update(&window, &role);
                 let readings = sampler.sample();
                 update_count += 1;
                 if update_count == 2 || update_count == 3 {
@@ -147,6 +152,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
     );
+    app.on_note_edited(|text| {
+        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
+            let _ = writeln!(serial, "NOTES EDIT: {} bytes", text.len());
+        }
+    });
     let weak = app.as_weak();
     app.on_submit(move |line| {
         if let Some(app) = weak.upgrade() {

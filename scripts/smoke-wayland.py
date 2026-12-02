@@ -17,7 +17,7 @@ args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
         '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
         '-dtb', 'build/qemu-pi3-display.dtb',
         '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',
-        '-device', 'usb-kbd', '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.gui=1',
+        '-device', 'usb-kbd', '-device', 'usb-tablet', '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.gui=1',
         '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
         '-qmp', f'unix:{qmp_path},server=on,wait=off']
 process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -52,6 +52,12 @@ try:
             raise RuntimeError('USB keyboard enumeration timeout')
         time.sleep(0.1)
     time.sleep(0.3)
+    command('human-monitor-command', {'command-line': 'sendkey ret 40'})
+    while b'APP FOCUS: console' not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Console launch from launcher timed out')
+        time.sleep(0.1)
+    time.sleep(0.2)
     for key in 'echo wayland-poc-ok':
         qcode = {' ': 'spc', '-': 'minus'}.get(key, key)
         command('human-monitor-command', {'command-line': f'sendkey {qcode} 40'})

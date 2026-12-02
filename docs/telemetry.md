@@ -9,7 +9,7 @@ the calling process's environment. In the VM, these are guest readings. In a
 host test or native executable, the same absolute paths would describe the
 host. No host temperature or memory values are forwarded to HATOS.
 
-The UI owns a mutable `Sampler`, takes an initial sample, and schedules repeated
+Console and System Monitor each own a mutable `Sampler`, takes an initial sample, and schedules repeated
 sampling with a retained Slint timer. The configured interval is one second;
 long-running synchronous GUI commands can delay it. A model conversion maps
 library `Reading` values into Slint `GaugeReading` records.
@@ -76,7 +76,7 @@ total, not a hard-coded 1024 MiB.
 
 ## Runtime filesystem
 
-PID 1 mounts `/run` as a 16 MiB tmpfs. The sampler calls POSIX `statvfs` there:
+PID 1 mounts `/run` as a 64 MiB tmpfs. The sampler calls POSIX `statvfs` there:
 
 ```text
 total_bytes = f_blocks * f_frsize
@@ -86,9 +86,9 @@ usage = used_bytes / total_bytes
 
 This reports allocated blocks, including the backing file held for the Wayland
 frame even after that file's directory entry is unlinked. It is not a sum of
-visible directory entries. A single 1024×768×4-byte buffer consumes about 3 MiB,
-so roughly 18.8% is plausible for the normal session; this is not a required
-constant.
+visible directory entries. Each 1024×768×4-byte client buffer consumes about 3 MiB. With a 64 MiB
+capacity, one buffer uses roughly 4.7%; the launcher and every running app retain
+their own buffer. Values grow as apps start and fall as apps exit.
 
 A failed query, zero capacity, or inconsistent counters produces `Unavailable`.
 The filesystem is RAM-backed: its usage overlaps the RAM gauge and does not

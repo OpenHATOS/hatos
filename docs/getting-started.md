@@ -71,8 +71,9 @@ just gui
 
 This compiles the Rust workspace for ARM64, embeds the applications in an
 initramfs, builds Linux and device trees, and opens a QEMU window. The window
-continues running after the command returns. You should see the Slint console
-with four gauges and an input field. Click the window, type `help`, and press Enter.
+continues running after the command returns. You should see the scrollable Applications grid. Click Console, type `help`,
+and press Enter. Press Super/Windows (or click Apps) to return and launch another
+app. See the [launcher guide](launcher.md).
 
 If your workstation needs a different GTK backend, try:
 
@@ -100,6 +101,7 @@ Run automated checks separately:
 just check
 just smoke
 just smoke-wayland
+just smoke-launcher
 ```
 
 See [testing](testing.md) for what these prove and where their logs go.

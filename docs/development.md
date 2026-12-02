@@ -38,6 +38,7 @@ Prefer a small dependency set and confirm the ARM64 build early.
 | --- | --- |
 | New command | `hatos-shell`, or a standalone packaged binary |
 | Reusable Linux measurement | `hatos-telemetry` or another library crate |
+| Launcher entries and app IDs | `hatos-apps`, UI roles, compositor launch handling |
 | Layout or view properties | Slint declaration and `hatos-ui` callbacks |
 | Display/input transport | UI Wayland adapter and compositor |
 | Startup sequencing or mounts | `hatos-init` |
@@ -63,6 +64,7 @@ just check
 JOBS=8 just build
 just smoke
 just smoke-wayland
+just smoke-launcher
 git diff --check
 git -C linux status --short
 git status --short

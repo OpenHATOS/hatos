@@ -1,4 +1,4 @@
-# Build the minimal ARM64 kernel and embedded serial command prompt.
+# Build the ARM64 kernel, embedded applications, and board device trees.
 build:
     bash scripts/build-qemu.sh
 
@@ -14,13 +14,13 @@ boot:
 smoke: build
     python3 scripts/smoke-qemu.py
 
-# Build and open the custom Wayland compositor and Slint client.
+# Build and open the custom Wayland compositor and app launcher.
 gui: build
     just boot-gui
 
 # Open existing artifacts in the Wayland GUI.
 boot-gui:
-    qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -append "console=tty1 rdinit=/init hatos.gui=1" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
+    qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.gui=1" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
 
 # Format, lint, test, and document all workspace crates.
 check:
@@ -32,3 +32,7 @@ check:
 # Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip.
 smoke-wayland: build
     python3 scripts/smoke-wayland.py
+
+# Verify launcher clicks, scrolling, Super navigation, and retained app state.
+smoke-launcher: build
+    python3 scripts/smoke-launcher.py

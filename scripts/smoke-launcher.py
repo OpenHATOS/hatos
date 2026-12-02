@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Verify clickable launcher, scrolling, multi-app focus, and retained Notes state."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+os.chdir(Path(__file__).resolve().parent.parent)
+build = Path('build').resolve()
+qmp_path = build / 'launcher-smoke.qmp'
+qmp_path.unlink(missing_ok=True)
+log_path = build / 'launcher-smoke.log'
+log = log_path.open('wb')
+args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
+        '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+        '-dtb', 'build/qemu-pi3-display.dtb',
+        '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',
+        '-device', 'usb-kbd', '-device', 'usb-tablet', '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.gui=1',
+        '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
+        '-qmp', f'unix:{qmp_path},server=on,wait=off']
+process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+qmp = None
+try:
+    deadline = time.monotonic() + 90
+    while not qmp_path.exists():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('QEMU did not create QMP socket')
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX)
+    qmp.settimeout(10)
+    qmp.connect(str(qmp_path))
+    stream = qmp.makefile('rwb', buffering=0)
+    json.loads(stream.readline())
+    def command(name, arguments=None):
+        stream.write((json.dumps({'execute': name, 'arguments': arguments or {}}) + '\n').encode())
+        while True:
+            result = json.loads(stream.readline())
+            if 'error' in result:
+                raise RuntimeError(result)
+            if 'return' in result:
+                return result['return']
+    command('qmp_capabilities')
+    def wait_for(marker, count=1):
+        while log_path.read_bytes().count(marker.encode()) < count:
+            if process.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError('Timed out waiting for ' + marker)
+            time.sleep(0.05)
+    def key(code):
+        command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
+        time.sleep(0.12)
+    def text(value):
+        for letter in value:
+            key({' ': 'spc', '-': 'minus'}.get(letter, letter))
+    def move(x, y):
+        command('input-send-event', {'events': [
+            {'type': 'abs', 'data': {'axis': 'x', 'value': round(x / 1023 * 32767)}},
+            {'type': 'abs', 'data': {'axis': 'y', 'value': round(y / 767 * 32767)}}]})
+        time.sleep(0.15)
+    def button(name):
+        for down in [True, False]:
+            command('input-send-event', {'events': [{'type': 'btn', 'data': {'button': name, 'down': down}}]})
+            time.sleep(0.08)
+    def click(x, y):
+        move(x, y)
+        button('left')
+    def capture(name):
+        time.sleep(0.25)
+        path = build / f'launcher-{name}.ppm'
+        command('screendump', {'filename': str(path)})
+        return path.read_bytes().split(b'\n', 3)[3]
+    def home(count):
+        key('meta_l')
+        wait_for('APP FOCUS: launcher', count)
+        time.sleep(0.2)
+    wait_for('APP FOCUS: launcher')
+    wait_for('QEMU USB Keyboard')
+    wait_for('QEMU USB Tablet')
+    time.sleep(0.5)
+    initial = capture('initial')
+    # Top-left Console; prove click-to-launch and command input first.
+    click(200, 220)
+    wait_for('APP FOCUS: console')
+    text('echo launcher-ok')
+    key('ret')
+    wait_for('HATOS COMMAND: echo launcher-ok => launcher-ok')
+    home(2)
+    # Second-row Notes; its editor is a separate process from Console.
+    click(200, 440)
+    wait_for('APP FOCUS: notes')
+    text('retained-note')
+    wait_for('NOTES EDIT: 13 bytes')
+    before = capture('notes-before')
+    note_edits = log_path.read_bytes().count(b'NOTES EDIT:')
+    home(3)
+    click(750, 220)
+    wait_for('APP FOCUS: monitor')
+    text('xyz')
+    if log_path.read_bytes().count(b'NOTES EDIT:') != note_edits:
+        raise RuntimeError('Background Notes received foreground keyboard input')
+    home(4)
+    # Scroll the grid, proving that the bottom apps can be reached by the pointer.
+    move(700, 500)
+    unscrolled = capture('before-scroll')
+    button('wheel-down')
+    button('wheel-down')
+    button('wheel-down')
+    scrolled = capture('scrolled')
+    if sum(a != b for a, b in zip(unscrolled, scrolled)) < 10000:
+        raise RuntimeError('Launcher grid did not visibly scroll')
+    click(200, 600)
+    wait_for('APP FOCUS: files')
+    home(5)
+    # Notes remains in row two after the launcher preserves its scroll position.
+    click(200, 420)
+    wait_for('APP RESUME: notes')
+    wait_for('APP FOCUS: notes', 2)
+    after = capture('notes-resumed')
+    # Compare editor text region; tolerate only the blinking caret.
+    def editor(pixels):
+        return b''.join(pixels[(y*1024+60)*3:(y*1024+900)*3] for y in range(150, 250))
+    left, right = editor(before), editor(after)
+    if sum(a != b for a, b in zip(left, right)) > len(left) * 0.002:
+        raise RuntimeError('Notes text changed across app switching')
+    home(6)
+    click(750, 420)
+    wait_for('APP FOCUS: clock')
+    capture('clock')
+    home(7)
+    click(750, 600)
+    wait_for('APP FOCUS: about')
+    capture('about')
+    # The on-screen Apps control is an alternative when the host intercepts Super.
+    click(930, 56)
+    wait_for('APP FOCUS: launcher', 8)
+    transcript = log_path.read_text(errors='replace')
+    import re
+    starts = re.findall(r'APP START: (\w+) pid=(\d+)', transcript)
+    for name in ['launcher', 'console', 'notes', 'monitor', 'files', 'clock', 'about']:
+        pids = [pid for app, pid in starts if app == name]
+        if len(pids) != 1:
+            raise RuntimeError(f'Expected one retained {name} process, got {pids}')
+    if len({pid for _, pid in starts}) != len(starts):
+        raise RuntimeError('Applications did not get separate processes')
+    capture('final')
+    print('PASS: app clicks, scrolling, Super navigation, focus isolation, distinct PIDs, and Notes resume')
+
+finally:
+    if qmp is not None:
+        qmp.close()
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    log.close()
+    qmp_path.unlink(missing_ok=True)
+    print(log_path.read_text(errors='replace')[-4000:])

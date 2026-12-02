@@ -2,7 +2,7 @@
 
 HATOS runs Rust userspace on a Linux kernel, starting with a Rust PID 1. Its
 current development target is QEMU's Raspberry Pi 3 B machine. A custom Rust
-Wayland compositor presents a Slint graphical console with live guest gauges.
+Wayland compositor presents a Slint graphical console with a scrollable app launcher and live guest gauges.
 This wiki describes the implementation in this repository, including its
 current limits. Physical-board deployment is a future step.
 
@@ -11,6 +11,7 @@ current limits. Physical-board deployment is a future step.
 | Your goal | Read |
 | --- | --- |
 | Build and open HATOS for the first time | [Getting started](getting-started.md) |
+| Launch, switch, and resume apps | [Launcher guide](launcher.md) |
 | Use the console and gauges | [User guide](user-guide.md) |
 | Look up a host or guest command | [Command reference](commands.md) |
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |

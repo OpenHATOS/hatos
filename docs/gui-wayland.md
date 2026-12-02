@@ -1,12 +1,15 @@
 # GUI and Wayland development
 
-[Wiki home](README.md) · [Architecture](architecture.md) · [Creating crates](creating-crates.md)
+[Wiki home](README.md) · [Architecture](architecture.md) · [Creating crates](creating-crates.md) · [Launcher lifecycle](launcher.md)
 
 ## Files to know
 
 | File | Purpose |
 | --- | --- |
 | [main.slint](../crates/hatos-ui/ui/main.slint) | Window, command field, transcript, reusable gauge view |
+| [App catalog](../crates/hatos-apps/src/lib.rs) | Allowed app IDs and metadata |
+| [App roles](../crates/hatos-ui/src/apps.rs) | Launcher requests, running badges, role behavior |
+| [Input dispatcher](../crates/hatos-compositor/src/input.rs) | USB tablet events, keyboard routing, Super, cursor |
 | [UI main](../crates/hatos-ui/src/main.rs) | Slint setup, callbacks, telemetry timer, direct-rendering fallback |
 | [UI Wayland adapter](../crates/hatos-ui/src/wayland.rs) | Registry binding, configure/ack, shared buffer, keyboard dispatch |
 | [UI display adapter](../crates/hatos-ui/src/display.rs) | US key mapping and old direct-console setup |
@@ -19,16 +22,18 @@
 PID 1 launches `/bin/hatos-compositor` when the kernel command line contains
 `hatos.gui=1`. The compositor switches `/dev/tty1` to graphics mode and disables
 its text keyboard processing. It creates a private runtime directory and
-Wayland socket, opens `/dev/fb0`, and launches `/bin/hatos-ui` with:
+Wayland socket, opens `/dev/fb0`, and launches the launcher role of `/bin/hatos-ui` with:
 
 ```text
 XDG_RUNTIME_DIR=/run/hatos
 WAYLAND_DISPLAY=wayland-0
 HATOS_UI_BACKEND=wayland
+HATOS_APP_ID=launcher
 ```
 
 These variables are supplied to that child process by Rust's `Command`. Merely
 setting `WAYLAND_DISPLAY` on Fedora does not move rendering into the guest.
+Each launched app receives the same display settings and its own `HATOS_APP_ID`.
 The adapter is selected by `HATOS_UI_BACKEND`; without `wayland`, the UI uses
 its old direct framebuffer path. That fallback still expects guest device
 interfaces, so `cargo run -p hatos-ui` is not a normal Fedora desktop preview.
@@ -72,15 +77,23 @@ all relevant layers together; see [kernel display setup](kernel-build.md).
 
 ## Input contract
 
-The compositor reads evdev records from `/dev/input/event*` and forwards keyboard
-keys over `wl_keyboard`. The seat advertises keyboard capability only. It uses
-`NoKeymap`; HATOS's client maps the key codes with its own basic US table.
-This is not a complete XKB implementation. International layouts, full modifier
-and repeat behavior, pointer input, touch, and clipboard protocols are absent.
+The compositor reads evdev records from all discovered `/dev/input/event*`
+devices, rescanning periodically so the later-enumerating USB tablet is found.
+The seat advertises keyboard and pointer capabilities. The tablet is QEMU's
+absolute-position USB device, with coordinates scaled from 0–32767 to the fixed
+display. Motion, left button, and vertical wheel events are forwarded over
+`wl_pointer`; the client maps those into Slint events.
 
-The client dispatches mapped press/release events to Slint. Do not deliver the
-same key to both the text console and the GUI: graphics/keyboard console mode
-is owned by the compositor in this path.
+Keyboard input uses `NoKeymap` and the client's basic US mapping. Only the
+foreground client receives normal input. Super is consumed by the compositor
+to focus the launcher. Keyboard and pointer focus enter/leave events accompany
+switching, and held keyboard keys are suppressed across transitions. XKB,
+international layouts, touch, complete modifier/repeat support, and clipboard
+protocols remain absent.
+
+The compositor draws its own cursor on the framebuffer without changing the
+client's cached frame. The text console stays in graphics mode with its keyboard
+processing disabled to prevent double input delivery.
 
 ## Editing the Slint view
 
@@ -98,25 +111,27 @@ Dynamic text can require glyphs not included by the embedded font build.
 Verify the actual ARM64 screenshot when adding units, symbols, or new languages;
 use supported glyphs or extend font embedding, rather than accepting blank units.
 
-The command callback starts a shell synchronously. Long-running work needs a
-new asynchronous result/lifecycle design before it belongs in that callback.
+The Console callback starts a shell synchronously. Long-running work blocks
+that app; Super remains responsive because the compositor is independent. A
+new asynchronous result/lifecycle design is still needed for cancellable jobs.
 The transcript currently retains ten lines to leave room for the gauges.
 
 ## Limits and next extensions
 
-There is one accepted client per compositor session and one fullscreen surface
-workflow. Multiple windows, popups, arbitrary client compatibility, output
-negotiation, scaling, window management, and privilege isolation are not present.
-Do not silently grow protocol globals without implementing the behavior they
-advertise and adding tests.
+The compositor now accepts multiple registered app clients, with one fullscreen
+surface workflow per app. Pending commits, configuration, callbacks, input
+resources, and frame caches are isolated by client ID. The active client is the
+only one presented; background commits still release buffers and refresh their
+own cache. See [launcher lifecycle](launcher.md).
 
-A future extension might add XKB, output metadata, or multi-client focus policy.
-Each is separate from rendering Slint widgets; keep the transport and UI concerns
-separate as those features grow.
+This is not general-purpose Wayland compatibility. Multiple surfaces per app,
+popups, output negotiation, resizing, window decorations, GPU acceleration,
+and privilege isolation are still absent. Adding protocol globals requires
+implementing their behavior and appropriate tests.
 
 ## Verify a graphics change
 
-Run `just check` and `just smoke-wayland`. Inspect `build/wayland-smoke.ppm` for
+Run `just check`, `just smoke-wayland`, and `just smoke-launcher`. Inspect `build/wayland-smoke.ppm` for
 layout, units, gauge fill direction, and command output. The smoke test exercises
 input through QMP into a virtual USB keyboard; it is stronger evidence than
 calling the UI's submit callback directly. See [testing](testing.md).

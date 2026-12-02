@@ -1,0 +1,140 @@
+# Launcher and multiple apps
+
+[Wiki home](README.md) · [User guide](user-guide.md) · [GUI and Wayland](gui-wayland.md)
+
+## Start and switch apps
+
+Run `just gui` on the host. HATOS starts at Applications, a two-column grid
+with app names and vector icons. Scroll vertically with the mouse wheel or by
+dragging the grid. The scroll indicator shows the remaining content. Click a
+tile to launch its app. You can also select with arrow keys and press Enter
+or Space. Keyboard navigation scrolls the selected row into view.
+
+Press **Super / Windows** while an app is active to return to Applications.
+The compositor consumes this shortcut; it is not delivered to the app. The
+on-screen **Apps** control provides the same return path. If Fedora intercepts
+Super, use QEMU's input grab or the Apps control. Ctrl+Alt+G releases a QEMU grab.
+
+A tile marked `Running / PID ...` resumes that existing process. Clicking it
+again never intentionally creates a second instance. Background apps retain
+their view, transcript, and in-memory state. Only the active app receives normal
+keyboard and pointer events. The launcher retains its own scroll position.
+
+## Included app roles
+
+| App | Behavior |
+| --- | --- |
+| Console | Existing guest shell console and live gauges |
+| System Monitor | Live temperature, CPU, RAM, and runtime-filesystem readings |
+| Notes | Editable multiline scratchpad; contents stay in the app process |
+| Uptime Clock | Hours, minutes, and seconds since the VM booted; not wall-clock time |
+| Files | Read-only directory listing; type a directory path and press Enter |
+| About HATOS | Kernel and session information |
+
+Each role is a separate `/bin/hatos-ui` process with a different `HATOS_APP_ID`.
+They share one executable and renderer implementation; they are not tabs in a
+single process, and they are not yet separately packaged application crates.
+Each gets its own Wayland connection, surface, backing buffer, Slint state,
+and PID. All current apps run with the same guest privileges.
+
+Notes are temporary. They survive switching apps, not app exit, compositor
+session replacement, or VM shutdown. Files shows at most sixteen sorted entries
+at a time and has no file editor or delete operation. Console command state is
+still per command; a running Console process does not make `cd` persist between
+its submissions. See [commands](commands.md).
+
+## What runs where
+
+```text
+hatos-init (PID 1)
+  hatos-compositor
+    hatos-ui [launcher]
+    hatos-ui [console]
+    hatos-ui [notes]
+    hatos-ui [monitor]
+    ...one process for each launched role
+```
+
+The compositor accepts Wayland connections associated with the PIDs it launched.
+Protocol state is keyed by client ID. Each client has separate pending buffer,
+configure state, callbacks, keyboard/pointer resources, and a cached frame.
+A background frame updates that client's cache without replacing the foreground
+image. Focus changes present the cached frame immediately, then later updates
+continue normally.
+
+When focus changes, the old client's keyboard/pointer leave events are sent,
+the new client gets enter events, and held keyboard keys are suppressed across
+the transition until released. Both Super keys are global launcher shortcuts.
+The client clears its simple shift state on keyboard focus changes.
+
+The compositor draws a small software cursor over the selected cached frame.
+It owns the framebuffer and evdev devices. Apps receive events through Wayland;
+they do not read the device files themselves in this mode.
+
+## Launch catalog and control endpoints
+
+[hatos-apps](../crates/hatos-apps/src/lib.rs) defines the six allowed IDs, names,
+and descriptions. Launcher requests are app IDs, not shell commands or paths.
+The compositor resolves them through the catalog before launching. `launcher`
+is an internal return target, not a normal tile.
+
+| Guest path | Contract |
+| --- | --- |
+| `/run/hatos/wayland-0` | Wayland display socket |
+| `/run/hatos/launch` | Private Unix datagram endpoint; one allowed ID per request |
+| `/run/hatos/running` | Atomic status snapshot: `APP_ID PID` per line |
+
+The runtime directory has mode 0700. There is no per-app authentication or
+privilege boundary beyond this trusted-guest POC; the control endpoint and PID
+association are not a desktop security model. Invalid IDs are rejected and
+cannot request arbitrary executable paths.
+
+The compositor writes a new status snapshot when apps start or exit. The
+launcher refreshes its badges on its one-second timer. A successful request may
+briefly say `Opening ...` while a new client connects and draws its first frame.
+The old foreground remains visible until that frame is ready. Existing ready
+apps are focused directly.
+
+## Lifecycle and failures
+
+The compositor retains child handles and reaps app exits. An exited app loses
+its cached state; a later tile click launches a fresh process. If the foreground
+app exits, focus returns to the launcher. If the launcher exits, it is restarted.
+Ordinary compositor error cleanup stops its owned app processes; PID 1 restarts
+an exited compositor. Abrupt aborts are not a fully implemented crash-recovery
+or orphan-reaping service framework.
+
+There is no user-facing close/task-manager control yet. Return to Applications
+to switch apps, or close QEMU to stop the VM. The catalog bounds the number of
+normal app instances. `/run` is now a 64 MiB tmpfs so the launcher plus six
+3 MiB client buffers fit; background apps also consume ordinary guest RAM.
+See [telemetry](telemetry.md).
+
+## Adding an app
+
+For another built-in role, update the shared catalog, add an SVG icon, implement
+the role in the Slint view and Rust app module, and update grid content height
+and keyboard selection bounds. The current layout is intentionally fixed to
+six apps in two columns.
+
+For a separately compiled executable, follow [creating crates](creating-crates.md),
+package it into the initramfs, and extend the allowlisted launch metadata and
+spawn implementation. The current spawn function always launches `hatos-ui`;
+adding a crate or copying a binary does not automatically register an app.
+Keep one fullscreen surface and the supported Wayland formats until the
+compositor protocol contract is extended and tested.
+
+## Verify the POC
+
+```sh
+just smoke-launcher
+```
+
+The test uses actual QEMU USB tablet clicks and wheel events, not direct Slint
+callback calls. It launches every role, switches with Super, checks the Apps
+control, verifies distinct PIDs and one launch per app, and compares the Notes
+editor before and after switching. It also checks that background Notes does
+not receive keys sent to Monitor.
+
+See [testing](testing.md) for logs and screenshots, and
+[troubleshooting](troubleshooting.md) for host key grabs or input failures.

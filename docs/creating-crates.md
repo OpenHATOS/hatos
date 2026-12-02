@@ -156,7 +156,7 @@ a library consumed by the UI.
 To run a new initial application, package its binary and change the relevant
 selection in [hatos-init](../crates/hatos-init/src/main.rs). The current init
 loop supervises one top-level application at a time. The compositor separately
-starts and monitors the Slint UI.
+starts and monitors the launcher and registered app processes.
 
 Do not launch long-lived children from a GUI command callback as a substitute
 for a service manager: the current callback waits synchronously, and PID 1 has
@@ -169,15 +169,26 @@ Never let a new application replace or exit PID 1 by accident. The normal
 
 ## Adding a GUI application
 
-The compositor accepts one client per session and one fullscreen surface in a
-fixed format. A new ordinary Wayland GUI application is not automatically
-compatible, and a second simultaneous client is not supported. The current
-extension point is the existing Slint interface or replacing the launched
-client while honoring the same transport contract.
+The compositor supports one fullscreen surface per registered app process. The
+launcher resumes one instance per app ID. Its current catalog lives in
+`hatos-apps`; built-ins are roles of `hatos-ui`, not separate executable paths.
+
+To add another built-in role, extend the shared catalog, supply its icon,
+implement the Slint view and Rust behavior, and update grid row count/keyboard
+bounds if the catalog grows. Run `just smoke-launcher` to verify focus and
+retention. The current grid geometry assumes six entries in two columns.
+
+To launch a separate executable crate graphically, first package it, then extend
+the catalog/launch implementation to associate an allowed ID with that binary.
+The compositor currently always spawns `/bin/hatos-ui` with `HATOS_APP_ID`.
+A packaged binary alone is not a graphical launcher entry. It must implement
+the supported Wayland contract and remain associated with its launched PID.
+Arbitrary desktop Wayland applications are not automatically compatible.
 
 Follow [GUI and Wayland development](gui-wayland.md) for renderer features,
-fonts, protocol requirements, and input limits. Do not copy the old direct
-framebuffer path into a new Wayland client; the compositor owns those devices.
+fonts, protocol requirements, and input limits. Keep device access in the
+compositor. Read [the launcher guide](launcher.md) for process lifecycle and
+control endpoints.
 
 ## Complete the contribution
 

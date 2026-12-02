@@ -23,7 +23,7 @@ Start at [docs/README.md](docs/README.md) for the cross-linked documentation.
 ## Architecture
 
 ```text
-Linux → hatos-init (PID 1) → hatos-compositor → hatos-ui (Slint)
+Linux → hatos-init (PID 1) → hatos-compositor → launcher + app processes
                                  ↓                ↕
                           framebuffer/evdev    hatos-shell
 ```
@@ -32,18 +32,23 @@ Linux → hatos-init (PID 1) → hatos-compositor → hatos-ui (Slint)
 | --- | --- |
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
 | `crates/hatos-init` | Rust PID 1; mount virtual filesystems and supervise the initial application |
-| `crates/hatos-compositor` | Custom Wayland server; own framebuffer and input, launch the Slint client |
-| `crates/hatos-ui` | Slint graphical console; software renderer and Wayland client adapter |
+| `crates/hatos-compositor` | Wayland server, app supervision, fullscreen focus and input |
+| `crates/hatos-apps` | Shared application catalog and launch allowlist |
+| `crates/hatos-ui` | Slint launcher and app roles, software renderer, Wayland adapter |
 | `crates/hatos-telemetry` | Guest thermal, CPU, memory, and runtime-filesystem sampling |
 | `crates/hatos-shell` | Rust command interpreter and headless diagnostic shell |
 | `config/qemu-pi3.config` | Minimal kernel configuration for the emulated board |
 
-GUI mode uses a real Unix-domain Wayland socket, xdg-shell configuration,
-file-descriptor transfer through `wl_shm`, buffer release, and `wl_keyboard`
-events. The compositor is implemented with the Rust `wayland-server` and
-`wayland-protocols` crates. The client adapter uses `wayland-client`, keeping
-Slint's renderer and application interface separate from the compositor.
-The client does not open framebuffer or input devices in Wayland mode.
+GUI mode starts a scrollable app launcher. Click an icon to launch or resume an
+app, and press Super/Windows to return without closing it. Console, System
+Monitor, Notes, Uptime Clock, Files, and About run as distinct, single-instance
+processes using roles of the shared Slint executable. An Apps
+button offers the same navigation when the host intercepts Super.
+
+The custom Wayland compositor owns display/input access and switches between
+cached fullscreen client surfaces. It accepts multiple registered app clients,
+routes input only to the foreground app, and preserves background app state.
+See [launcher and app lifecycle](docs/launcher.md).
 
 ## Fedora setup
 
@@ -51,7 +56,7 @@ Install Rust through rustup; `rust-toolchain.toml` pins Rust 1.100.0 and the
 `aarch64-unknown-linux-musl` target. Install host tools:
 
 ```sh
-sudo dnf install just make gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64
+sudo dnf install just make gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
 ```
 
 All guest executables are statically linked. The Wayland protocol implementation
@@ -76,6 +81,7 @@ just run           # Build and start the headless diagnostic shell
 just boot          # Start existing artifacts with serial diagnostics
 just smoke         # Build and verify headless guest commands, CPUs, and memory
 just smoke-wayland # Build; verify Wayland rendering and USB keyboard command entry
+just smoke-launcher # Click/scroll, Super, independent PIDs, Notes retention
 just check         # Rust formatting, lint, tests, documentation
 ```
 
@@ -85,51 +91,51 @@ to change the kernel compiler prefix. Cargo's linker is configured separately
 in `.cargo/config.toml`.
 
 The GUI launch uses the kernel argument `hatos.gui=1`. PID 1 mounts procfs,
-sysfs, and devtmpfs, then supervises the compositor. The compositor creates
-`/run/hatos/wayland-0` inside a directory with mode 0700 and launches the Slint
-client with `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`, and `HATOS_UI_BACKEND=wayland`.
-The compositor exits if its client exits; PID 1 restarts the graphical session.
+sysfs, and devtmpfs, mounts `/run` as a 64 MiB tmpfs, then supervises the
+compositor. The compositor creates `/run/hatos/wayland-0` inside a mode-0700
+directory and launches each Slint app with `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`,
+`HATOS_UI_BACKEND=wayland`, and its `HATOS_APP_ID`.
+The compositor supervises the launcher and app processes. Exiting apps are removed;
+foreground app exit returns to the launcher. PID 1 restarts an exited compositor.
 Headless mode starts the diagnostic shell instead.
 
 ## Display, input, and limits
 
-The compositor presents one fullscreen 1024×768 XRGB/ARGB8888 shared-memory
-surface, converting it to the emulated RGB565 framebuffer. Alpha is treated as
-opaque. It accepts one client per session. Pool sizes and buffer bounds are
-checked before reading client files. Pool resizing, popups, multiple windows,
-output negotiation, scaling, GPU acceleration, clipboard, and drag-and-drop
-are not implemented. This protocol subset is tested with HATOS's own Slint
-adapter; arbitrary Wayland applications are not yet supported.
+There is one fullscreen surface per app, fixed at 1024×768 XRGB/ARGB8888.
+The compositor converts the active surface to RGB565 and draws a software cursor.
+The launch catalog is an allowlist; requests do not execute arbitrary paths.
+Apps remain running when hidden and are resumed rather than duplicated.
 
-The compositor forwards USB evdev keyboard events over `wl_keyboard`, advertising
-`NoKeymap`. The client currently applies a basic US mapping. XKB keymaps,
-international layouts, pointer/touch input, and full modifier/repeat handling
-are future work. The old direct framebuffer adapter remains in `hatos-ui` for
-development, selected when `HATOS_UI_BACKEND` is not `wayland`.
+QEMU provides a USB keyboard and absolute-position USB tablet. The compositor
+forwards pointer motion, left clicks, wheel scrolling, and keyboard input through
+Wayland. Super is consumed globally by the compositor. The client currently
+uses a basic US key map; international layouts and full modifier/repeat support
+remain future work. General-purpose Wayland clients, multiple surfaces per app,
+resizing, GPU acceleration, clipboard, and privilege isolation are not implemented.
 
-The graphical console invokes `hatos-shell --command` for each submission. It
-is not a PTY terminal: pipes, quoting, job control, and persistent session state
-are not implemented. Commands run synchronously and can block UI interaction.
-The headless shell supports `help`, `uname`, `cpuinfo`, `meminfo`, `pid`, `pwd`,
-`cd`, `ls`, `cat`, and `echo`.
+The Console invokes `hatos-shell --command` per submission. It is not a PTY
+terminal: pipes, quoting, job control, and persistent command-process state are
+not implemented. Commands can block that app, but Super still works because the
+compositor is a separate process. Notes is a RAM-only scratchpad, Files is a
+read-only directory viewer, and Uptime Clock measures time since guest boot.
 
 ## Live gauges
 
-The Slint UI refreshes four gauges once per second, using guest kernel data:
+Console and System Monitor refresh four gauges once per second, using guest kernel data:
 
 | Gauge | Source | Meaning |
 | --- | --- | --- |
 | SoC temperature | CPU/SoC thermal zone under `/sys/class/thermal` | Degrees Celsius; gauge scale 0–100 °C |
 | CPU usage | Deltas of aggregate `/proc/stat` counters | Busy time across all guest CPUs; idle and I/O wait excluded |
 | RAM usage | `/proc/meminfo` | `(MemTotal - MemAvailable) / MemTotal`; detail shows MiB |
-| Runtime filesystem | `statvfs(/run)` | Allocated blocks as a fraction of the 16 MiB runtime filesystem |
+| Runtime filesystem | `statvfs(/run)` | Allocated blocks as a fraction of the 64 MiB runtime filesystem |
 
 Temperature is the one hardware-sensor reading. QEMU emulates it at a fixed
 value near 25 °C; it is not the host workstation's temperature. The other three
 are live resource metrics, not additional physical sensors. Thermal zones are
 discovered by their `type` rather than assuming zone zero is the CPU.
 
-PID 1 mounts `/run` as a 16 MiB tmpfs. This filesystem is RAM-backed, contains the
+PID 1 mounts `/run` as a 64 MiB tmpfs. This filesystem is RAM-backed, contains the
 Wayland socket and shared rendering buffer, and does not represent a disk.
 The gauge targets `/run` rather than the initramfs root so its capacity is
 explicit and reproducible. RAM and runtime-filesystem usage overlap; do not add

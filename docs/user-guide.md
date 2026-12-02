@@ -4,11 +4,15 @@
 
 ## The graphical console
 
-Launch with `just gui` on the host. HATOS opens one fullscreen Slint application
-inside a QEMU window. The top row shows guest measurements; the main area shows
-command output; the bottom field accepts a command when you press Enter.
-Keyboard input uses a basic US layout. Pointer interaction is not implemented
-inside the guest UI; the host window still has QEMU's own menus and controls.
+Launch with `just gui` on the host. The initial screen is Applications: a
+vertically scrollable two-column grid of named icons. Click Console for shell
+commands, System Monitor for gauges, or another app. A running app resumes its
+existing process. Super/Windows returns to the launcher without closing it;
+the Apps button does the same. See [launcher and app lifecycle](launcher.md).
+
+Mouse/tablet input supports motion, left click, and wheel scrolling. Keyboard
+input uses a basic US layout. In Console, the top row shows measurements, the
+main area shows output, and the bottom field accepts a command on Enter.
 
 Try these **guest** commands, one line at a time:
 
@@ -35,8 +39,8 @@ Use absolute paths such as `ls /proc` and `/bin/hatos-hello` for predictable
 results. All arguments are split on whitespace; quote characters are not parsed
 as shell syntax. See [command semantics](commands.md).
 
-Commands run synchronously. A slow command blocks UI input and gauge refreshes
-until it finishes. Run only short commands while exploring this proof of concept.
+Commands run synchronously. A slow command blocks that app's input and gauges until it finishes; the separate
+compositor can still return to the launcher with Super. Run only short commands while exploring this proof of concept.
 
 ## The four gauges
 
@@ -45,7 +49,7 @@ until it finishes. Run only short commands while exploring this proof of concept
 | SoC temperature | Emulated Pi sensor; normally near 25 °C, not the host CPU temperature |
 | CPU usage | Guest-wide utilization from successive kernel CPU-time samples |
 | RAM usage | Memory not considered available by the guest kernel |
-| Runtime filesystem | Allocated space in the guest's 16 MiB `/run` tmpfs |
+| Runtime filesystem | Allocated space in the guest's 64 MiB `/run` tmpfs |
 
 Gauges refresh once per second when the UI event loop is free. CPU measurement
 needs an initial pair of samples. A missing source shows `Unavailable`; an empty
@@ -76,9 +80,10 @@ but they are only enabled when the shell itself is PID 1; that is not the
 normal HATOS configuration. They do not currently stop a normal GUI or
 headless session. There is no graceful system-wide shutdown command yet.
 
-If the GUI client exits, the compositor exits and PID 1 restarts the graphical
-session after about a second. This clears its transcript and other process
-state; this behavior is a development supervisor, not session persistence.
+If an app exits, its process and cached surface are removed. A foreground app
+exit returns to the launcher; the next click starts that app afresh. Launcher
+exit causes it to restart. If the compositor exits, PID 1 restarts the graphical
+session; ordinary session cleanup stops its owned app processes.
 
 ## Files and persistence
 

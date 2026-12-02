@@ -7,7 +7,7 @@ written in Rust, starting at PID 1. Open-source crates and statically linked
 native libraries (including musl) are acceptable. Linux remains the kernel;
 keep its upstream submodule unchanged unless a kernel source change is necessary.
 
-The current goal is a custom Rust Wayland compositor running the Slint GUI
+The current goal is a custom Rust Wayland compositor running a multi-app Slint launcher and GUI
 on the QEMU Raspberry Pi 3 B framebuffer. The first direct-framebuffer Slint
 proof of concept is the baseline. Keep UI, application logic, Wayland protocol
 handling, and Linux display/input access separate. This is a small compositor,

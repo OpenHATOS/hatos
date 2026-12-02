@@ -21,35 +21,124 @@ component Gauge inherits Rectangle {
         Text { text: root.reading.detail; color: #a7bac8; font-size: 11px; wrap: word-wrap; }
     }
 }
+export struct AppEntry { id: string, name: string, description: string, running: bool, pid: string }
 export component App inherits Window {
     width: 1024px; height: 768px;
     background: #101922;
     default-font-family: "DejaVu Sans";
-    in-out property <string> transcript: "HATOS / Linux + Rust\nWayland client · Slint software renderer\n\nType help and press Enter.\n";
+    in property <string> mode: "console";
+    in property <string> app-title: "Console";
+    in property <string> session-pid;
+    in property <[AppEntry]> entries;
     in property <[GaugeReading]> readings;
+    in-out property <string> transcript: "HATOS / Linux + Rust\nWayland console\n\nType help and press Enter.\n";
+    in-out property <string> note: "";
+    in property <string> details;
+    in property <string> big-value;
+    in-out property <string> launch-status: "Choose an app. Scroll down for more.";
+    in-out property <int> selected: 0;
     callback submit(string);
+    callback launch(string);
+    callback home();
+    callback browse(string);
+    callback note-edited(string);
     VerticalLayout {
         padding: 32px; spacing: 16px;
-        Text { text: "HATOS"; color: #76e4c0; font-size: 32px; }
-        Text { text: "SYSTEM CONSOLE  /  WAYLAND PROOF OF CONCEPT"; color: #93a6b6; font-size: 14px; }
-        HorizontalLayout {
+        Rectangle {
+            height: 48px;
+            Text { x: 0px; y: 0px; height: parent.height; text: root.mode == "launcher" ? "Applications" : root.app-title; color: #76e4c0; font-size: 32px; vertical-alignment: center; }
+            Rectangle {
+                visible: root.mode != "launcher";
+                x: parent.width - self.width; y: 4px;
+                width: 116px; height: 40px; border-radius: 8px; background: home-touch.has-hover ? #344554 : #1c2b38;
+                Text { text: "< Apps"; color: #e1eaf0; horizontal-alignment: center; vertical-alignment: center; }
+                home-touch := TouchArea { clicked => { root.home(); } }
+            }
+        }
+        if root.mode == "launcher": Text { text: root.launch-status; color: #a7bac8; font-size: 16px; }
+        if root.mode == "launcher": FocusScope {
+            vertical-stretch: 1;
+            keys := FocusScope {
+                init => { self.focus(); }
+                key-pressed(event) => {
+                    if event.text == Key.Return || event.text == Key.Space { root.launch(root.entries[root.selected].id); return accept; }
+                    if event.text == Key.DownArrow { root.selected = min(5, root.selected + 2); }
+                    else if event.text == Key.UpArrow { root.selected = max(0, root.selected - 2); }
+                    else if event.text == Key.RightArrow { root.selected = min(5, root.selected + 1); }
+                    else if event.text == Key.LeftArrow { root.selected = max(0, root.selected - 1); }
+                    else { return reject; }
+                    grid.content-y = clamp(-floor(root.selected / 2) * 228px, min(0px, grid.height - grid.content-height), 0px);
+                    return accept;
+                }
+            }
+            grid := Flickable {
+                width: parent.width - 14px; height: parent.height;
+                content-height: 684px;
+                content-width: self.width;
+                for entry[index] in root.entries: Rectangle {
+                    x: mod(index, 2) * (grid.width / 2 + 6px);
+                    y: floor(index / 2) * 228px;
+                    width: grid.width / 2 - 6px; height: 214px;
+                    border-radius: 12px;
+                    background: tile.has-hover ? #233b49 : #172530;
+                    border-width: 1px;
+                    border-color: root.selected == index ? #76e4c0 : #344554;
+                    VerticalLayout {
+                        padding: 20px; spacing: 8px;
+                        Image { width: 52px; height: 52px; source:
+                            entry.id == "console" ? @image-url("../assets/icons/console.svg") :
+                            entry.id == "monitor" ? @image-url("../assets/icons/monitor.svg") :
+                            entry.id == "notes" ? @image-url("../assets/icons/notes.svg") :
+                            entry.id == "clock" ? @image-url("../assets/icons/clock.svg") :
+                            entry.id == "files" ? @image-url("../assets/icons/files.svg") : @image-url("../assets/icons/about.svg");
+                        }
+                        Text { text: entry.name; color: #e1eaf0; font-size: 22px; }
+                        Text { text: entry.description; color: #a7bac8; font-size: 14px; }
+                        Text { text: entry.running ? "Running / PID " + entry.pid : "Launch app"; color: entry.running ? #76e4c0 : #a7bac8; font-size: 12px; }
+                    }
+                    tile := TouchArea { clicked => { root.selected = index; root.launch(entry.id); } }
+                }
+            }
+            Rectangle {
+                x: parent.width - 5px; width: 4px; height: parent.height; background: #263947;
+                Rectangle { x: 0px; y: -grid.content-y / grid.content-height * parent.height; width: 4px; height: min(parent.height, grid.height / grid.content-height * parent.height); background: #76e4c0; }
+            }
+        }
+        if root.mode == "console" || root.mode == "monitor": HorizontalLayout {
             height: 152px; spacing: 12px;
             for reading in root.readings: Gauge { width: (root.width - 100px) / 4; reading: reading; }
         }
-        Rectangle { height: 1px; background: #334454; }
-        Text { text: root.transcript; color: #e1eaf0; font-size: 18px; vertical-stretch: 1; wrap: word-wrap; }
-        Rectangle {
+        if root.mode != "launcher": Rectangle { height: 1px; background: #344554; }
+        if root.mode == "console": Text { text: root.transcript; color: #e1eaf0; font-size: 18px; vertical-stretch: 1; wrap: word-wrap; }
+        if root.mode == "console": Rectangle {
             height: 54px; background: #1c2b38; border-radius: 8px;
             HorizontalLayout {
                 padding: 12px;
                 Text { text: ">"; color: #76e4c0; width: 24px; }
-                command := TextInput {
-                    color: #ffffff; font-size: 20px; single-line: true;
+                command := TextInput { init => { self.focus(); } color: #ffffff; font-size: 20px; single-line: true;
                     accepted => { root.submit(self.text); self.text = ""; }
                 }
             }
         }
-        Text { text: "Rust PID 1  →  Wayland compositor  →  Slint client"; color: #93a6b6; font-size: 13px; }
+        if root.mode == "notes": Text { text: "Scratchpad / kept while this app is running"; color: #a7bac8; font-size: 16px; }
+        if root.mode == "notes": Rectangle {
+            background: #172530; border-radius: 12px; vertical-stretch: 1;
+            scratchpad := TextInput { init => { self.focus(); }
+                x: 20px; y: 20px; width: parent.width - 40px; height: parent.height - 40px;
+                text <=> root.note; color: #e1eaf0; font-size: 22px; wrap: word-wrap;
+                edited => { root.note-edited(self.text); }
+            }
+        }
+        if root.mode == "clock": Text { text: "Guest uptime"; color: #a7bac8; font-size: 20px; }
+        if root.mode == "clock": Text { text: root.big-value; color: #e1eaf0; font-size: 94px; vertical-stretch: 1; vertical-alignment: center; horizontal-alignment: center; }
+        if root.mode == "files": Rectangle {
+            height: 54px; background: #1c2b38; border-radius: 8px;
+            path-input := TextInput { init => { self.focus(); } x: 16px; y: 14px; width: parent.width - 32px; text: "/"; color: #e1eaf0; font-size: 20px; single-line: true; accepted => { root.browse(self.text); } }
+        }
+        if root.mode == "files" || root.mode == "about" || root.mode == "monitor": Text {
+            text: root.details; color: #e1eaf0; font-size: 20px; wrap: word-wrap; vertical-stretch: 1;
+        }
+        Text { text: root.mode == "launcher" ? "Scroll to explore / arrows + Enter to launch" : "Super / Windows key returns to Applications"; color: #a7bac8; font-size: 14px; }
+        if root.mode != "launcher": Text { text: "App process / PID " + root.session-pid; color: #a7bac8; font-size: 12px; }
     }
-    init => { command.focus(); }
 }

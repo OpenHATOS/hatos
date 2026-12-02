@@ -5,9 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Single fullscreen surface Wayland compositor for HATOS"
+description = "Fullscreen multi-app Wayland compositor and session supervisor"
 publish = false
 [dependencies]
+hatos-apps = { path = "../hatos-apps" }
 wayland-server = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["server"] }
 [lints]

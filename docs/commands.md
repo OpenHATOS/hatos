@@ -10,10 +10,11 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | Command | Builds first? | Result |
 | --- | --- | --- |
 | `just build` | Yes | ARM64 Rust binaries, initramfs, Linux Image, DTBs |
-| `just gui` | Yes | Opens graphical Wayland session in a daemonized QEMU window |
+| `just gui` | Yes | Opens graphical launcher/Wayland session in a daemonized QEMU window |
 | `just boot-gui` | No | Opens the graphical session using existing artifacts |
 | `just run` | Yes | Starts interactive headless serial shell |
 | `just boot` | No | Starts serial shell using existing artifacts |
+| `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
 | `just check` | No guest image | Rust format, Clippy, workspace tests, rustdoc |
 | `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
 | `just smoke-wayland` | Yes | Verifies Wayland, USB input, command output, four gauges, screenshot |

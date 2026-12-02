@@ -44,7 +44,7 @@ mod platform {
                 c"/run".as_ptr(),
                 c"tmpfs".as_ptr(),
                 0,
-                c"size=16m,mode=0755".as_ptr().cast(),
+                c"size=64m,mode=0755".as_ptr().cast(),
             )
         } != 0
         {

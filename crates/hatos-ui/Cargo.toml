@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Direct framebuffer Slint proof of concept"
+description = "Slint launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
+hatos-apps = { path = "../hatos-apps" }
 hatos-telemetry = { path = "../hatos-telemetry" }
 wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["client"] }

@@ -1322,9 +1322,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-apps"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-compositor"
 version = "0.1.0"
 dependencies = [
+ "hatos-apps",
  "wayland-protocols",
  "wayland-server",
 ]
@@ -1348,6 +1353,7 @@ dependencies = [
 name = "hatos-ui"
 version = "0.1.0"
 dependencies = [
+ "hatos-apps",
  "hatos-telemetry",
  "slint",
  "slint-build",
