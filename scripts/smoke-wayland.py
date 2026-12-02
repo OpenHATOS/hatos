@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Verify real Wayland IPC, a rendered frame, and USB keyboard command entry."""
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+os.chdir(Path(__file__).resolve().parent.parent)
+build = Path('build').resolve()
+qmp_path = build / 'wayland-smoke.qmp'
+qmp_path.unlink(missing_ok=True)
+log_path = build / 'wayland-smoke.log'
+log = log_path.open('wb')
+args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
+        '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+        '-dtb', 'build/qemu-pi3-display.dtb',
+        '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',
+        '-device', 'usb-kbd', '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.gui=1',
+        '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
+        '-qmp', f'unix:{qmp_path},server=on,wait=off']
+process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+qmp = None
+try:
+    deadline = time.monotonic() + 60
+    while not qmp_path.exists():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('QEMU did not create QMP socket')
+        time.sleep(0.05)
+    qmp = socket.socket(socket.AF_UNIX)
+    qmp.settimeout(10)
+    qmp.connect(str(qmp_path))
+    stream = qmp.makefile('rwb', buffering=0)
+    json.loads(stream.readline())
+    def command(name, arguments=None):
+        stream.write((json.dumps({'execute': name, 'arguments': arguments or {}}) + '\n').encode())
+        while True:
+            result = json.loads(stream.readline())
+            if 'error' in result:
+                raise RuntimeError(result)
+            if 'return' in result:
+                return result['return']
+    command('qmp_capabilities')
+    while b'WAYLAND FRAME PRESENTED' not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Wayland first-frame timeout')
+        time.sleep(0.1)
+    # Wait for asynchronous USB enumeration before exercising the keyboard.
+    while b'QEMU USB Keyboard' not in log_path.read_bytes():
+        if time.monotonic() > deadline:
+            raise RuntimeError('USB keyboard enumeration timeout')
+        time.sleep(0.1)
+    time.sleep(0.3)
+    for key in 'echo wayland-poc-ok':
+        qcode = {' ': 'spc', '-': 'minus'}.get(key, key)
+        command('human-monitor-command', {'command-line': f'sendkey {qcode} 40'})
+        time.sleep(0.12)
+    command('human-monitor-command', {'command-line': 'sendkey ret 40'})
+    expected = b'HATOS COMMAND: echo wayland-poc-ok => wayland-poc-ok'
+    while expected not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Wayland keyboard/command roundtrip timeout')
+        time.sleep(0.1)
+    time.sleep(0.4)
+    command('screendump', {'filename': str(build / 'wayland-smoke.ppm')})
+    screenshot = (build / 'wayland-smoke.ppm').read_bytes()
+    if len(set(screenshot[-1024*768*3:])) < 10:
+        raise RuntimeError('Framebuffer screenshot is blank')
+    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint command roundtrip')
+finally:
+    if qmp is not None:
+        qmp.close()
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    log.close()
+    qmp_path.unlink(missing_ok=True)
+    print(log_path.read_text(errors='replace')[-4000:])

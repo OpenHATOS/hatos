@@ -15,6 +15,7 @@ use std::{
 };
 slint::include_modules!();
 mod display;
+mod wayland;
 struct FramebufferPlatform {
     window: Rc<MinimalSoftwareWindow>,
     start: Instant,
@@ -89,14 +90,18 @@ impl Platform for FramebufferPlatform {
     }
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    display::graphics_mode()?;
-    let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-    window.set_size(slint::PhysicalSize::new(1024, 768));
-    slint::platform::set_platform(Box::new(FramebufferPlatform {
-        window,
-        start: Instant::now(),
-        framebuffer: RefCell::new(OpenOptions::new().write(true).open("/dev/fb0")?),
-    }))?;
+    if std::env::var("HATOS_UI_BACKEND").as_deref() == Ok("wayland") {
+        wayland::install()?;
+    } else {
+        display::graphics_mode()?;
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        window.set_size(slint::PhysicalSize::new(1024, 768));
+        slint::platform::set_platform(Box::new(FramebufferPlatform {
+            window,
+            start: Instant::now(),
+            framebuffer: RefCell::new(OpenOptions::new().write(true).open("/dev/fb0")?),
+        }))?;
+    }
     let app = App::new().map_err(|e| io::Error::other(e.to_string()))?;
     let weak = app.as_weak();
     app.on_submit(move |line| {
@@ -112,6 +117,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 Err(error) => format!("{error}\n"),
             };
+            if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
+                let _ = writeln!(serial, "HATOS COMMAND: {line} => {}", response.trim());
+            }
             let text = format!("{}\n> {line}\n{response}", app.get_transcript());
             let lines: Vec<_> = text.lines().collect();
             app.set_transcript(lines[lines.len().saturating_sub(19)..].join("\n").into());

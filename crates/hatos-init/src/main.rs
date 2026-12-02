@@ -50,7 +50,7 @@ fn main() {
         .any(|arg| arg == "hatos.gui=1");
     loop {
         let app = if gui {
-            "/bin/hatos-ui"
+            "/bin/hatos-compositor"
         } else {
             "/bin/hatos-shell"
         };

@@ -7,11 +7,11 @@ written in Rust, starting at PID 1. Open-source crates and statically linked
 native libraries (including musl) are acceptable. Linux remains the kernel;
 keep its upstream submodule unchanged unless a kernel source change is necessary.
 
-The immediate goal is a Slint GUI proof of concept running directly on the
-QEMU Raspberry Pi 3 B framebuffer, without Wayland, X11, or a desktop environment.
-A later phase will introduce a custom Rust Wayland compositor. Keep the UI,
-application logic, and platform backend separate to support that transition.
-Physical Raspberry Pi 3 B deployment follows the QEMU proof of concept.
+The current goal is a custom Rust Wayland compositor running the Slint GUI
+on the QEMU Raspberry Pi 3 B framebuffer. The first direct-framebuffer Slint
+proof of concept is the baseline. Keep UI, application logic, Wayland protocol
+handling, and Linux display/input access separate. This is a small compositor,
+not a full desktop environment. Physical Raspberry Pi deployment follows QEMU.
 
 ## Documentation must accompany code
 
@@ -31,3 +31,5 @@ check that documented build, test, and launch commands match the implementation.
 - Keep Linux's source checkout clean; use config fragments and generated device trees.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
+
+- Stay on main and commit verified changes there until the user requests otherwise.

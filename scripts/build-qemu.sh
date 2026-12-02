@@ -7,7 +7,9 @@ mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
+dir /run 755 0 0
 dir /bin 755 0 0
+file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
 file /bin/hatos-shell $root/target/aarch64-unknown-linux-musl/release/hatos-shell 755 0 0
 dir /dev 755 0 0

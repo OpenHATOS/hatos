@@ -3,12 +3,12 @@ export component App inherits Window {
     width: 1024px; height: 768px;
     background: #101922;
     default-font-family: "DejaVu Sans";
-    in-out property <string> transcript: "HATOS / Linux + Rust\nDirect framebuffer · Slint software renderer\n\nType help and press Enter.\n";
+    in-out property <string> transcript: "HATOS / Linux + Rust\nWayland client · Slint software renderer\n\nType help and press Enter.\n";
     callback submit(string);
     VerticalLayout {
         padding: 32px; spacing: 16px;
         Text { text: "HATOS"; color: #76e4c0; font-size: 32px; }
-        Text { text: "SYSTEM CONSOLE  /  SLINT PROOF OF CONCEPT"; color: #93a6b6; font-size: 14px; }
+        Text { text: "SYSTEM CONSOLE  /  WAYLAND PROOF OF CONCEPT"; color: #93a6b6; font-size: 14px; }
         Rectangle { height: 1px; background: #334454; }
         Text { text: root.transcript; color: #e1eaf0; font-size: 18px; vertical-stretch: 1; wrap: word-wrap; }
         Rectangle {
@@ -22,7 +22,7 @@ export component App inherits Window {
                 }
             }
         }
-        Text { text: "Rust PID 1  →  Slint UI   |   No Wayland · No X11"; color: #93a6b6; font-size: 13px; }
+        Text { text: "Rust PID 1  →  Wayland compositor  →  Slint client"; color: #93a6b6; font-size: 13px; }
     }
     init => { command.focus(); }
 }

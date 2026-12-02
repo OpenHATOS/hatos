@@ -14,13 +14,13 @@ boot:
 smoke: build
     python3 scripts/smoke-qemu.py
 
-# Build and open the framebuffer terminal with a USB keyboard.
+# Build and open the custom Wayland compositor and Slint client.
 gui: build
     just boot-gui
 
-# Open existing artifacts in the graphical framebuffer console.
+# Open existing artifacts in the Wayland GUI.
 boot-gui:
-    qemu-system-aarch64 -name "HATOS Graphical Terminal - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -append "console=tty1 rdinit=/init hatos.gui=1" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
+    qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -append "console=tty1 rdinit=/init hatos.gui=1" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
 
 # Format, lint, test, and document all workspace crates.
 check:
@@ -28,3 +28,7 @@ check:
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+# Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip.
+smoke-wayland: build
+    python3 scripts/smoke-wayland.py

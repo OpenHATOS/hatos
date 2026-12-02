@@ -1,0 +1,14 @@
+[package]
+name = "hatos-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single fullscreen surface Wayland compositor for HATOS"
+publish = false
+[dependencies]
+wayland-server = "0.31.14"
+wayland-protocols = { version = "0.32.13", features = ["server"] }
+[lints]
+workspace = true
