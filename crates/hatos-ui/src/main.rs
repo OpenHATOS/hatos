@@ -126,32 +126,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     apps::install(&app, &role);
     apps::update(&app, &role);
     let mut sampler = hatos_telemetry::Sampler::default();
-    app.set_readings(gauge_model(sampler.sample()));
+    if role == "console" || role == "monitor" {
+        app.set_readings(gauge_model(sampler.sample()));
+    }
     let telemetry_window = app.as_weak();
     let telemetry_timer = slint::Timer::default();
     let mut update_count = 0;
-    telemetry_timer.start(
-        slint::TimerMode::Repeated,
-        Duration::from_secs(1),
-        move || {
-            if let Some(window) = telemetry_window.upgrade() {
-                apps::update(&window, &role);
-                let readings = sampler.sample();
-                update_count += 1;
-                if update_count == 2 || update_count == 3 {
-                    let report = readings
-                        .iter()
-                        .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-                        let _ = writeln!(serial, "TELEMETRY UPDATE {update_count}: {report}");
+    let mut activation = wayland::activation_epoch();
+    if matches!(role.as_str(), "console" | "monitor" | "clock" | "launcher") {
+        telemetry_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                if let Some(window) = telemetry_window.upgrade() {
+                    if !wayland::is_active() {
+                        return;
                     }
+                    apps::update(&window, &role);
+                    if role != "console" && role != "monitor" {
+                        return;
+                    }
+                    let current = wayland::activation_epoch();
+                    if current != activation {
+                        sampler = hatos_telemetry::Sampler::default();
+                        activation = current;
+                    }
+                    let readings = sampler.sample();
+                    update_count += 1;
+                    if update_count == 2 || update_count == 3 {
+                        let report = readings
+                            .iter()
+                            .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0")
+                        {
+                            let _ = writeln!(serial, "TELEMETRY UPDATE {update_count}: {report}");
+                        }
+                    }
+                    window.set_readings(gauge_model(readings));
                 }
-                window.set_readings(gauge_model(readings));
-            }
-        },
-    );
+            },
+        );
+    }
     app.on_note_edited(|text| {
         if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
             let _ = writeln!(serial, "NOTES EDIT: {} bytes", text.len());

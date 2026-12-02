@@ -19,6 +19,7 @@ current limits. Physical-board deployment is a future step.
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
+| Measure or investigate responsiveness | [Performance](performance.md) |
 | Verify a change | [Testing](testing.md) |
 | Diagnose a failure | [Troubleshooting](troubleshooting.md) |
 

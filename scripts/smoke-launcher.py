@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify clickable launcher, scrolling, multi-app focus, and retained Notes state."""
 import json
+import argparse
+import statistics
 import os
 from pathlib import Path
 import socket
@@ -9,6 +11,10 @@ import time
 
 os.chdir(Path(__file__).resolve().parent.parent)
 build = Path('build').resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--benchmark', action='store_true', help='Measure idle emulator CPU and cached focus latency with all apps open')
+parser.add_argument('--report', type=Path, default=build / 'launcher-performance.json')
+options = parser.parse_args()
 qmp_path = build / 'launcher-smoke.qmp'
 qmp_path.unlink(missing_ok=True)
 log_path = build / 'launcher-smoke.log'
@@ -46,7 +52,7 @@ try:
         while log_path.read_bytes().count(marker.encode()) < count:
             if process.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError('Timed out waiting for ' + marker)
-            time.sleep(0.05)
+            time.sleep(0.005 if options.benchmark else 0.05)
     def key(code):
         command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
         time.sleep(0.12)
@@ -144,6 +150,36 @@ try:
     if len({pid for _, pid in starts}) != len(starts):
         raise RuntimeError('Applications did not get separate processes')
     capture('final')
+    if options.benchmark:
+        def host_ticks():
+            fields = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()
+            return int(fields[11]) + int(fields[12])
+        time.sleep(1)
+        start_cpu, start_wall = host_ticks(), time.monotonic()
+        time.sleep(3)
+        cpu_percent = (host_ticks() - start_cpu) / os.sysconf('SC_CLK_TCK') / (time.monotonic() - start_wall) * 100
+        delays = []
+        for _ in range(4):
+            move(200, 420)
+            expected = log_path.read_bytes().count(b'APP FOCUS: notes') + 1
+            start = time.monotonic()
+            for down in [True, False]:
+                command('input-send-event', {'events': [{'type': 'btn', 'data': {'button': 'left', 'down': down}}]})
+            wait_for('APP FOCUS: notes', expected)
+            delays.append((time.monotonic() - start) * 1000)
+            expected = log_path.read_bytes().count(b'APP FOCUS: launcher') + 1
+            start = time.monotonic()
+            command('human-monitor-command', {'command-line': 'sendkey meta_l 10'})
+            wait_for('APP FOCUS: launcher', expected)
+            delays.append((time.monotonic() - start) * 1000)
+        report = {'idle_host_cpu_percent': round(cpu_percent, 2),
+                  'focus_latency_ms': [round(value, 2) for value in delays],
+                  'focus_latency_median_ms': round(statistics.median(delays), 2),
+                  'focus_latency_max_ms': round(max(delays), 2),
+                  'latency_sampling_interval_ms': 5,
+                  'scope': 'Headless QEMU TCG, all six apps open; focus diagnostics measure control-plane latency, not pixel-to-display latency'}
+        options.report.write_text(json.dumps(report, indent=2) + '\n')
+        print('PERFORMANCE:', json.dumps(report))
     print('PASS: app clicks, scrolling, Super navigation, focus isolation, distinct PIDs, and Notes resume')
 
 finally:

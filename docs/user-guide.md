@@ -51,8 +51,9 @@ compositor can still return to the launcher with Super. Run only short commands 
 | RAM usage | Memory not considered available by the guest kernel |
 | Runtime filesystem | Allocated space in the guest's 64 MiB `/run` tmpfs |
 
-Gauges refresh once per second when the UI event loop is free. CPU measurement
-needs an initial pair of samples. A missing source shows `Unavailable`; an empty
+Gauges refresh once per second while that app is visible and its event loop is
+free. Hidden rendering/sampling pauses, but app state remains intact. CPU measurement
+needs a fresh pair of samples at startup or after returning to that app. A missing source shows `Unavailable`; an empty
 bar in that state does not mean a genuine zero reading. Temperature uses a
 0–100 °C display scale. The bars are measurements, not alarm thresholds or
 thermal-management controls.

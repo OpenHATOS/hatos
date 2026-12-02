@@ -36,3 +36,7 @@ smoke-wayland: build
 # Verify launcher clicks, scrolling, Super navigation, and retained app state.
 smoke-launcher: build
     python3 scripts/smoke-launcher.py
+
+# Measure emulator idle CPU and cached focus latency with all six apps open.
+bench-ui: build
+    python3 scripts/smoke-launcher.py --benchmark --report build/launcher-performance.json

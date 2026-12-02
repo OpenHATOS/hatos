@@ -9,6 +9,8 @@ description = "Slint launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
+bytemuck = "1"
+hatos-graphics = { path = "../hatos-graphics" }
 hatos-apps = { path = "../hatos-apps" }
 hatos-telemetry = { path = "../hatos-telemetry" }
 wayland-client = "0.31.14"

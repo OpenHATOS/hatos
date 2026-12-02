@@ -88,7 +88,11 @@ pub fn install(app: &App, role: &str) {
 }
 pub fn update(app: &App, role: &str) {
     if role == "launcher" {
-        app.set_entries(entries());
+        let snapshot = fs::read_to_string("/run/hatos/running").unwrap_or_default();
+        if app.get_running_snapshot().as_str() != snapshot {
+            app.set_entries(entries());
+            app.set_running_snapshot(snapshot.into());
+        }
         let count = fs::read_to_string("/run/hatos/running")
             .unwrap_or_default()
             .lines()

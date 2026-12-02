@@ -17,7 +17,8 @@ Super, use QEMU's input grab or the Apps control. Ctrl+Alt+G releases a QEMU gra
 
 A tile marked `Running / PID ...` resumes that existing process. Clicking it
 again never intentionally creates a second instance. Background apps retain
-their view, transcript, and in-memory state. Only the active app receives normal
+their view, transcript, and in-memory state. Hidden Slint timers and rendering
+are paused until the compositor activates the app again. Only the active app receives normal
 keyboard and pointer events. The launcher retains its own scroll position.
 
 ## Included app roles
@@ -58,8 +59,8 @@ hatos-init (PID 1)
 The compositor accepts Wayland connections associated with the PIDs it launched.
 Protocol state is keyed by client ID. Each client has separate pending buffer,
 configure state, callbacks, keyboard/pointer resources, and a cached frame.
-A background frame updates that client's cache without replacing the foreground
-image. Focus changes present the cached frame immediately, then later updates
+Any pending background frame updates only that client's cache. The client
+then sleeps without rendering until its toplevel is activated again. Focus changes present the cached frame immediately, then later updates
 continue normally.
 
 When focus changes, the old client's keyboard/pointer leave events are sent,
@@ -67,7 +68,8 @@ the new client gets enter events, and held keyboard keys are suppressed across
 the transition until released. Both Super keys are global launcher shortcuts.
 The client clears its simple shift state on keyboard focus changes.
 
-The compositor draws a small software cursor over the selected cached frame.
+The compositor draws a small software cursor over the selected cached frame,
+restoring only the old cursor rectangle and drawing the new one.
 It owns the framebuffer and evdev devices. Apps receive events through Wayland;
 they do not read the device files themselves in this mode.
 
@@ -107,7 +109,7 @@ or orphan-reaping service framework.
 There is no user-facing close/task-manager control yet. Return to Applications
 to switch apps, or close QEMU to stop the VM. The catalog bounds the number of
 normal app instances. `/run` is now a 64 MiB tmpfs so the launcher plus six
-3 MiB client buffers fit; background apps also consume ordinary guest RAM.
+1.5 MiB native client buffers fit; background apps also consume ordinary guest RAM.
 See [telemetry](telemetry.md).
 
 ## Adding an app

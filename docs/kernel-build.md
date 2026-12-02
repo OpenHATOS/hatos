@@ -46,7 +46,8 @@ rg '^CONFIG_(SHMEM|TMPFS|THERMAL|BCM2835_THERMAL|UNIX|EPOLL)=' build/linux-qemu/
 
 The current kernel enables the BCM2835-family ARM64 platform, four CPUs,
 PL011 serial diagnostics, virtual consoles, simplefb, USB DWC2/HID/evdev for keyboard and tablet,
-Unix-domain sockets, epoll and related event interfaces, thermal monitoring,
+Unix-domain sockets, epoll and related event interfaces, tickless idle,
+high-resolution timers, thermal monitoring,
 procfs/sysfs/devtmpfs, and full shared-memory/tmpfs support.
 
 IP networking, block storage, loadable modules, and unrelated platforms are

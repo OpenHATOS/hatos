@@ -33,6 +33,7 @@ Linux → hatos-init (PID 1) → hatos-compositor → launcher + app processes
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
 | `crates/hatos-init` | Rust PID 1; mount virtual filesystems and supervise the initial application |
 | `crates/hatos-compositor` | Wayland server, app supervision, fullscreen focus and input |
+| `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | Shared application catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and app roles, software renderer, Wayland adapter |
 | `crates/hatos-telemetry` | Guest thermal, CPU, memory, and runtime-filesystem sampling |
@@ -82,6 +83,7 @@ just boot          # Start existing artifacts with serial diagnostics
 just smoke         # Build and verify headless guest commands, CPUs, and memory
 just smoke-wayland # Build; verify Wayland rendering and USB keyboard command entry
 just smoke-launcher # Click/scroll, Super, independent PIDs, Notes retention
+just bench-ui      # Multi-app performance measurements
 just check         # Rust formatting, lint, tests, documentation
 ```
 
@@ -101,10 +103,14 @@ Headless mode starts the diagnostic shell instead.
 
 ## Display, input, and limits
 
-There is one fullscreen surface per app, fixed at 1024×768 XRGB/ARGB8888.
-The compositor converts the active surface to RGB565 and draws a software cursor.
+There is one fullscreen surface per app, fixed at 1024×768. Native clients use
+RGB565 directly; XRGB/ARGB8888 remains a compatibility path. The compositor
+updates damaged pixels in a mapped framebuffer and draws a small software cursor.
 The launch catalog is an allowlist; requests do not execute arbitrary paths.
-Apps remain running when hidden and are resumed rather than duplicated.
+Apps remain running when hidden and are resumed rather than duplicated. Hidden
+UI rendering and sampling pause; their process state is retained. Event loops
+wait on file descriptors instead of continuously polling. See
+[performance](docs/performance.md) for the measured workload and tradeoffs.
 
 QEMU provides a USB keyboard and absolute-position USB tablet. The compositor
 forwards pointer motion, left clicks, wheel scrolling, and keyboard input through
@@ -121,7 +127,8 @@ read-only directory viewer, and Uptime Clock measures time since guest boot.
 
 ## Live gauges
 
-Console and System Monitor refresh four gauges once per second, using guest kernel data:
+Console and System Monitor refresh four gauges once per second while visible,
+using guest kernel data:
 
 | Gauge | Source | Meaning |
 | --- | --- | --- |

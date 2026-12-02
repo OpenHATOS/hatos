@@ -48,6 +48,7 @@ yet imply privilege isolation.
 | --- | --- | --- |
 | `hatos-init` | Binary | Mounts and initial application supervision |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
+| `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
 | `hatos-apps` | Library | Application metadata and allowed launch IDs |
 | `hatos-ui` | Binary + build script | Slint view, client rendering loop, command submission, sampling timer |
 | `hatos-shell` | Binary | Built-in commands and external command execution |
@@ -72,7 +73,9 @@ share one Slint binary but run as separate processes. They are not separate
 windows simulated within a single launcher process.
 
 Slint renders into client-owned memory and passes a file descriptor through
-`wl_shm`. The server caches each converted frame and presents the active one.
+`wl_shm`. Native clients supply RGB565, so the server updates its cache without color
+conversion. It presents only damaged regions of the active cache through a
+mapped framebuffer. XRGB/ARGB clients retain a compatibility conversion path.
 Input flows from USB keyboard/tablet → evdev → compositor → Wayland → active
 Slint client. See [launcher lifecycle](launcher.md) and [GUI and Wayland](gui-wayland.md).
 

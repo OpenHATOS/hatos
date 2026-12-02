@@ -9,6 +9,8 @@
 | [main.slint](../crates/hatos-ui/ui/main.slint) | Window, command field, transcript, reusable gauge view |
 | [App catalog](../crates/hatos-apps/src/lib.rs) | Allowed app IDs and metadata |
 | [App roles](../crates/hatos-ui/src/apps.rs) | Launcher requests, running badges, role behavior |
+| [Presentation](../crates/hatos-compositor/src/output.rs) | Damage reads, mapped framebuffer, cursor restoration |
+| [Shared graphics](../crates/hatos-graphics/src/lib.rs) | Clipped rectangle geometry and descriptor waits |
 | [Input dispatcher](../crates/hatos-compositor/src/input.rs) | USB tablet events, keyboard routing, Super, cursor |
 | [UI main](../crates/hatos-ui/src/main.rs) | Slint setup, callbacks, telemetry timer, direct-rendering fallback |
 | [UI Wayland adapter](../crates/hatos-ui/src/wayland.rs) | Registry binding, configure/ack, shared buffer, keyboard dispatch |
@@ -60,16 +62,23 @@ Current accepted buffers have:
 | Property | Required value |
 | --- | --- |
 | Width / height | 1024 / 768 pixels |
-| Format | XRGB8888 or ARGB8888 |
-| Stride | 4096 bytes |
-| Bytes per frame | 3,145,728 |
+| Format | Native RGB565; XRGB8888/ARGB8888 compatibility |
+| Stride | 2048 bytes native; 4096 bytes compatibility |
+| Bytes per frame | 1,572,864 native; 3,145,728 compatibility |
 | Pool size | Positive and at most 16 MiB |
 
 The server validates format, dimensions, offset, and pool bounds before reading.
-It copies the frame and converts it to RGB565; alpha is treated as opaque. It
-then releases the client buffer. The client waits for release before reusing
-that buffer. Pool resizing is rejected. Damage optimization and hardware
-acceleration are not implemented.
+Native clients render into a persistent RGB565 buffer and submit Slint's damage
+rectangles. The client transfers contiguous damaged row spans in bulk rather
+than converting and writing an entire RGBA image. The compositor updates its
+cache in place and copies only damaged display pixels into a retained framebuffer
+mapping. No full-screen clone is needed for pointer motion. XRGB/ARGB8888 remains
+a compatibility path with conversion; alpha is treated as opaque.
+
+The server releases a buffer after copying its committed data. The client waits
+for release before reuse. Pool resizing is rejected. Damage coordinates are
+clipped before indexing. New buffers are fully read once; subsequent commits
+update damaged regions. See [performance](performance.md) for copy boundaries.
 
 The display device-tree entry, kernel framebuffer driver, QEMU display dimensions,
 server buffer validation, and client rendering dimensions must agree. Change
@@ -92,7 +101,7 @@ international layouts, touch, complete modifier/repeat support, and clipboard
 protocols remain absent.
 
 The compositor draws its own cursor on the framebuffer without changing the
-client's cached frame. The text console stays in graphics mode with its keyboard
+client's cached frame. Cursor movement restores only the old/new small rectangles. The text console stays in graphics mode with its keyboard
 processing disabled to prevent double input delivery.
 
 ## Editing the Slint view
@@ -102,10 +111,16 @@ raster resources. `slint` and `slint-build` are pinned to 1.19.1. Runtime featur
 avoid native system font discovery and desktop backends. The embedded DejaVu
 font's license accompanies the font in `assets/`.
 
-Preserve the lifetime of timers used by the UI: the telemetry timer is retained
-until `app.run()` returns. Run UI callbacks on the event-loop thread; the Slint
-configuration uses `unsafe-single-threaded`. Do not introduce cross-thread Slint
-access without deliberately changing that contract.
+The compositor sends xdg toplevel Activated states when focus changes. The client
+allows one bootstrap frame before activation, then skips rendering and timer
+advancement while hidden. On activation it resumes from retained state. Visible
+apps service timers and animations; idle waits use socket polling with the next
+Slint timer deadline. Background sockets can sleep until activation or disconnect.
+
+Preserve the lifetime of timers used by the UI. Only roles requiring periodic
+updates start the application sampling timer. CPU sampling resets after activation
+to avoid averaging an extended hidden interval. Run callbacks on the event-loop
+thread; the Slint configuration uses `unsafe-single-threaded`.
 
 Dynamic text can require glyphs not included by the embedded font build.
 Verify the actual ARM64 screenshot when adding units, symbols, or new languages;

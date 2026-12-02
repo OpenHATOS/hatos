@@ -1330,8 +1330,17 @@ name = "hatos-compositor"
 version = "0.1.0"
 dependencies = [
  "hatos-apps",
+ "hatos-graphics",
+ "memmap2",
  "wayland-protocols",
  "wayland-server",
+]
+
+[[package]]
+name = "hatos-graphics"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1353,7 +1362,9 @@ dependencies = [
 name = "hatos-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "hatos-apps",
+ "hatos-graphics",
  "hatos-telemetry",
  "slint",
  "slint-build",

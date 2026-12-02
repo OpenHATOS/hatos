@@ -14,8 +14,9 @@ membership and resolver 3. Crates inherit version, Edition 2024, minimum Rust
 version, license, repository URL, and lint configuration. Keep `Cargo.lock`
 committed. Existing build and verification recipes use `--locked`.
 
-The release profile enables size optimization, LTO, one codegen unit, symbol
-stripping, overflow checks, and abort-on-panic. A guest panic is not a recovery
+The release profile defaults to size optimization, LTO, one codegen unit, symbol
+stripping, overflow checks, and abort-on-panic. The UI, compositor, and Slint
+software renderer override optimization to level 3 for latency. A guest panic is not a recovery
 strategy: report expected errors and preserve PID 1's ability to supervise.
 
 ## Host and guest are different targets

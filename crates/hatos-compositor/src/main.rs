@@ -2,11 +2,11 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsFd,
         unix::{
-            fs::{FileExt, OpenOptionsExt, PermissionsExt},
+            fs::{OpenOptionsExt, PermissionsExt},
             net::{UnixDatagram, UnixListener},
         },
     },
@@ -26,8 +26,8 @@ use wayland_server::{
 };
 
 mod console;
-const WIDTH: usize = 1024;
-const HEIGHT: usize = 768;
+mod output;
+use hatos_graphics::{HEIGHT, Rect, WIDTH};
 #[derive(Clone)]
 struct Pool {
     file: Arc<File>,
@@ -37,8 +37,6 @@ struct Pool {
 struct Buffer {
     pool: Pool,
     offset: usize,
-    width: usize,
-    height: usize,
     stride: usize,
 }
 #[derive(Default)]
@@ -51,6 +49,8 @@ struct Window {
     keyboards: Vec<wl_keyboard::WlKeyboard>,
     pointers: Vec<wl_pointer::WlPointer>,
     configured: bool,
+    configure_serial: u32,
+    damage: Option<Rect>,
     configure_sent: bool,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
     pixels: Option<Vec<u8>>,
@@ -60,7 +60,9 @@ struct State {
     windows: HashMap<ClientId, Window>,
     active: Option<ClientId>,
     pending_app: Option<String>,
-    frame: Option<Vec<u8>>,
+    damage: Vec<Rect>,
+    cursor_drawn: (f64, f64),
+    cursor_dirty: bool,
     frame_count: usize,
     serial: u32,
     pointer: (f64, f64),
@@ -75,27 +77,22 @@ fn diagnostic(message: &str) {
     }
 }
 
-fn convert_frame(buffer: &wl_buffer::WlBuffer) -> io::Result<Vec<u8>> {
-    let data = buffer
-        .data::<Buffer>()
-        .ok_or_else(|| io::Error::other("missing buffer data"))?;
-    let mut src = vec![0; data.stride * data.height];
-    data.pool.file.read_exact_at(&mut src, data.offset as u64)?;
-    let mut dst = Vec::with_capacity(WIDTH * HEIGHT * 2);
-    for y in 0..HEIGHT {
-        for x in 0..WIDTH {
-            let color = if x < data.width && y < data.height {
-                let at = y * data.stride + x * 4;
-                (u16::from(src[at + 2] >> 3) << 11)
-                    | (u16::from(src[at + 1] >> 2) << 5)
-                    | u16::from(src[at] >> 3)
+fn activate(window: &mut Window, active: bool, serial: u32) {
+    if let (Some(top), Some(xdg)) = (&window.toplevel, &window.xdg) {
+        top.configure(
+            1024,
+            768,
+            if active {
+                u32::from(xdg_toplevel::State::Activated)
+                    .to_ne_bytes()
+                    .to_vec()
             } else {
-                0
-            };
-            dst.extend_from_slice(&color.to_le_bytes());
-        }
+                vec![]
+            },
+        );
+        xdg.configure(serial);
+        window.configure_serial = serial;
     }
-    Ok(dst)
 }
 impl State {
     fn focus(&mut self, next: ClientId) {
@@ -103,7 +100,7 @@ impl State {
             return;
         }
         self.serial = self.serial.wrapping_add(1);
-        if let Some(old) = self.active.as_ref().and_then(|id| self.windows.get(id))
+        if let Some(old) = self.active.as_ref().and_then(|id| self.windows.get_mut(id))
             && let Some(surface) = &old.surface
         {
             for keyboard in &old.keyboards {
@@ -113,9 +110,10 @@ impl State {
                 pointer.leave(self.serial, surface);
                 pointer.frame();
             }
+            activate(old, false, self.serial);
         }
         self.suppressed.extend(self.held.iter().copied());
-        if let Some(window) = self.windows.get(&next) {
+        if let Some(window) = self.windows.get_mut(&next) {
             if let Some(surface) = &window.surface {
                 for keyboard in &window.keyboards {
                     keyboard.enter(self.serial, surface, vec![]);
@@ -125,7 +123,8 @@ impl State {
                     pointer.frame();
                 }
             }
-            self.frame = window.pixels.clone();
+            activate(window, true, self.serial);
+            self.damage.push(Rect::FULL);
             diagnostic(&format!("APP FOCUS: {}", window.app));
         }
         self.active = Some(next);
@@ -143,11 +142,7 @@ impl State {
         }
     }
     fn redraw_pointer(&mut self) {
-        self.frame = self
-            .active
-            .as_ref()
-            .and_then(|id| self.windows.get(id))
-            .and_then(|w| w.pixels.clone());
+        self.cursor_dirty = true;
     }
 }
 macro_rules! global {
@@ -172,6 +167,7 @@ global!(
     |_: &mut State, _: wl_compositor::WlCompositor| {}
 );
 global!(wl_shm::WlShm, |_: &mut State, o: wl_shm::WlShm| {
+    o.format(wl_shm::Format::Rgb565);
     o.format(wl_shm::Format::Argb8888);
     o.format(wl_shm::Format::Xrgb8888);
 });
@@ -255,23 +251,29 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                 stride,
                 format,
             } => {
-                let valid = offset >= 0
-                    && width == 1024
-                    && height == 768
-                    && stride == 4096
-                    && matches!(
-                        format,
-                        wayland_server::WEnum::Value(
-                            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
-                        )
+                let bytes_per_pixel = match format {
+                    wayland_server::WEnum::Value(wl_shm::Format::Rgb565) => 2,
+                    wayland_server::WEnum::Value(
+                        wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888,
+                    ) => 4,
+                    _ => {
+                        init.post_error(id, 0u32, "unsupported pixel format");
+                        return;
+                    }
+                };
+                if offset < 0 || width != 1024 || height != 768 || stride != 1024 * bytes_per_pixel
+                {
+                    init.post_error(
+                        id,
+                        0u32,
+                        "only fullscreen 1024x768 buffers with packed stride supported",
                     );
-                if !valid {
-                    init.post_error(id, 0u32, "only fullscreen 1024x768 XRGB/ARGB8888 supported");
                     return;
                 }
+                let stride = usize::try_from(stride).unwrap_or_default();
                 let offset = usize::try_from(offset).unwrap_or(usize::MAX);
                 if offset
-                    .checked_add(4096 * 768)
+                    .checked_add(stride * 768)
                     .is_none_or(|end| end > pool.size)
                 {
                     init.post_error(id, 1u32, "buffer exceeds pool");
@@ -282,9 +284,7 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                     Buffer {
                         pool: pool.clone(),
                         offset,
-                        width: WIDTH,
-                        height: HEIGHT,
-                        stride: 4096,
+                        stride,
                     },
                 );
             }
@@ -311,6 +311,22 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         };
         match req {
             wl_surface::Request::Attach { buffer, .. } => window.pending = buffer,
+            wl_surface::Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            }
+            | wl_surface::Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(rect) = Rect::clip(x, y, width, height) {
+                    window.damage = Some(window.damage.map_or(rect, |old| old.union(rect)));
+                }
+            }
             wl_surface::Request::Frame { callback } => {
                 window.callbacks.push(init.init(callback, ()));
             }
@@ -322,6 +338,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
                     top.configure(1024, 768, vec![]);
                     xdg.configure(1);
                     window.configure_sent = true;
+                    window.configure_serial = 1;
                 }
                 let mut presented = false;
                 if let Some(buffer) = window.pending.take() {
@@ -329,13 +346,24 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
                         obj.post_error(3u32, "buffer committed before configure ack");
                         return;
                     }
-                    match convert_frame(&buffer) {
-                        Ok(pixels) => {
-                            window.pixels = Some(pixels);
+                    let rect = if window.pixels.is_none() {
+                        Rect::FULL
+                    } else {
+                        window.damage.unwrap_or(Rect::FULL)
+                    };
+                    let cache = window
+                        .pixels
+                        .get_or_insert_with(|| vec![0; hatos_graphics::FRAME_BYTES]);
+                    match output::read_damage(&buffer, cache, rect) {
+                        Ok(()) => {
                             presented = true;
+                            if state.active.as_ref() == Some(&id) {
+                                state.damage.push(rect);
+                            }
                         }
                         Err(error) => obj.post_error(2u32, error.to_string()),
                     }
+                    window.damage = None;
                     buffer.release();
                 }
                 for callback in window.callbacks.drain(..) {
@@ -351,9 +379,6 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
                     {
                         state.pending_app = None;
                         state.focus(id.clone());
-                    }
-                    if state.active.as_ref() == Some(&id) {
-                        state.frame = state.windows.get(&id).and_then(|w| w.pixels.clone());
                     }
                 }
             }
@@ -406,7 +431,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
         };
         match req {
             xdg_surface::Request::GetToplevel { id } => window.toplevel = Some(init.init(id, ())),
-            xdg_surface::Request::AckConfigure { serial: 1 } => window.configured = true,
+            xdg_surface::Request::AckConfigure { serial } if serial == window.configure_serial => {
+                window.configured = true;
+            }
             xdg_surface::Request::GetPopup { id, .. } => {
                 init.post_error(id, 0u32, "popups unsupported");
             }
@@ -589,7 +616,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_app: Some("launcher".into()),
         ..State::default()
     };
-    let mut fb = OpenOptions::new().write(true).open("/dev/fb0")?;
+    let mut fb = output::Framebuffer::open()?;
     let mut apps = HashMap::new();
     diagnostic("WAYLAND COMPOSITOR READY: /run/hatos/wayland-0");
     apps.insert("launcher".to_string(), spawn_app("launcher")?);
@@ -640,13 +667,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 input::dispatch(&mut state, event, start.elapsed());
             }
         }
-        if let Some(mut bytes) = state.frame.take() {
-            input::draw_cursor(&mut bytes, state.pointer);
-            fb.seek(SeekFrom::Start(0))?;
-            fb.write_all(&bytes)?;
+        if state.cursor_dirty {
+            state.damage.push(output::cursor_rect(state.cursor_drawn));
+            state.damage.push(output::cursor_rect(state.pointer));
+            state.cursor_drawn = state.pointer;
+            state.cursor_dirty = false;
+        }
+        if !state.damage.is_empty() {
+            if let Some(cache) = state
+                .active
+                .as_ref()
+                .and_then(|id| state.windows.get(id))
+                .and_then(|w| w.pixels.as_ref())
+            {
+                output::present(&mut fb.bytes, cache, &state.damage, state.pointer)?;
+                state.cursor_drawn = state.pointer;
+            }
+            state.damage.clear();
         }
         display.flush_clients()?;
         reap_apps(&mut apps, &mut state)?;
-        std::thread::sleep(Duration::from_millis(8));
+        let mut fds = vec![listener.as_fd(), control.as_fd(), display.as_fd()];
+        fds.extend(input.values().map(AsFd::as_fd));
+        hatos_graphics::wait_for_input(&fds, Duration::from_millis(100))?;
     }
 }

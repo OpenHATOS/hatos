@@ -24,3 +24,13 @@ codegen-units = 1
 opt-level = "s"
 strip = true
 overflow-checks = true
+
+# Rendering and presentation prioritize latency over minimum executable size.
+[profile.release.package.hatos-ui]
+opt-level = 3
+
+[profile.release.package.hatos-compositor]
+opt-level = 3
+
+[profile.release.package.i-slint-renderer-software]
+opt-level = 3

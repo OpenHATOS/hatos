@@ -1,0 +1,171 @@
+//! Copy only damaged pixels to the framebuffer; cursor movement never clones a frame.
+use crate::{Buffer, HEIGHT, WIDTH};
+use hatos_graphics::{FRAME_BYTES, Rect, STRIDE};
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    os::unix::fs::FileExt,
+};
+use wayland_server::{Resource, protocol::wl_buffer};
+
+/// Fixed-size, coherent framebuffer mapping for the built-in QEMU display.
+pub(super) struct Framebuffer {
+    _device: File,
+    pub bytes: memmap2::MmapMut,
+}
+impl Framebuffer {
+    #[expect(
+        unsafe_code,
+        reason = "The fixed QEMU simplefb device is stable for the compositor lifetime"
+    )]
+    pub fn open() -> io::Result<Self> {
+        let device = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
+        // SAFETY: This target's built-in simplefb memory is a fixed FRAME_BYTES region,
+        // cannot be truncated or hot-unplugged, and the device handle is retained.
+        let bytes = unsafe {
+            memmap2::MmapOptions::new()
+                .len(FRAME_BYTES)
+                .map_mut(&device)?
+        };
+        Ok(Self {
+            _device: device,
+            bytes,
+        })
+    }
+}
+
+pub(super) fn read_damage(
+    buffer: &wl_buffer::WlBuffer,
+    cache: &mut Vec<u8>,
+    rect: Rect,
+) -> io::Result<()> {
+    let data = buffer
+        .data::<Buffer>()
+        .ok_or_else(|| io::Error::other("missing buffer data"))?;
+    cache.resize(FRAME_BYTES, 0);
+    if data.stride == STRIDE {
+        // Copy the contiguous row span in one syscall rather than one syscall per row.
+        // Pixels outside the damage columns are still valid in the reused client buffer.
+        let start = rect.y * STRIDE;
+        data.pool.file.read_exact_at(
+            &mut cache[start..start + rect.height * STRIDE],
+            (data.offset + start) as u64,
+        )?;
+    } else {
+        // Compatibility path for existing XRGB/ARGB8888 clients; native clients use RGB565.
+        let mut source = [0u8; WIDTH * 4];
+        for row in rect.y..rect.y + rect.height {
+            data.pool.file.read_exact_at(
+                &mut source[..rect.width * 4],
+                (data.offset + row * data.stride + rect.x * 4) as u64,
+            )?;
+            for (column, pixel) in source[..rect.width * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let value = (u16::from(pixel[2] >> 3) << 11)
+                    | (u16::from(pixel[1] >> 2) << 5)
+                    | u16::from(pixel[0] >> 3);
+                let at = row * STRIDE + (rect.x + column) * 2;
+                cache[at..at + 2].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Cursor position is clamped to display bounds at the input boundary"
+)]
+pub(super) fn cursor_rect(position: (f64, f64)) -> Rect {
+    Rect::clip(position.0 as i32, position.1 as i32, 10, 18).unwrap_or(Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    })
+}
+/// Restore damaged cache pixels, then redraw the small cursor if those pixels touch it.
+pub(super) fn present(
+    fb: &mut [u8],
+    cache: &[u8],
+    damage: &[Rect],
+    pointer: (f64, f64),
+) -> io::Result<()> {
+    if fb.len() != FRAME_BYTES || cache.len() != FRAME_BYTES {
+        return Err(io::Error::other("invalid framebuffer/cache length"));
+    }
+    for rect in damage {
+        if rect.width == WIDTH {
+            let start = rect.y * STRIDE;
+            fb[start..start + rect.height * STRIDE]
+                .copy_from_slice(&cache[start..start + rect.height * STRIDE]);
+        } else {
+            for row in rect.y..rect.y + rect.height {
+                let start = row * STRIDE + rect.x * 2;
+                fb[start..start + rect.width * 2]
+                    .copy_from_slice(&cache[start..start + rect.width * 2]);
+            }
+        }
+    }
+    let cursor = cursor_rect(pointer);
+    if damage.iter().any(|rect| rect.intersects(cursor)) {
+        let mut row = [0u8; 20];
+        for y in 0..cursor.height {
+            let start = (cursor.y + y) * STRIDE + cursor.x * 2;
+            row[..cursor.width * 2].copy_from_slice(&cache[start..start + cursor.width * 2]);
+            for x in 0..=y / 2 {
+                if x >= cursor.width || cursor.y + y >= HEIGHT {
+                    continue;
+                }
+                let color: u16 = if x == 0 || x == y / 2 || y == 17 {
+                    0
+                } else {
+                    0xffff
+                };
+                row[x * 2..x * 2 + 2].copy_from_slice(&color.to_le_bytes());
+            }
+            fb[start..start + cursor.width * 2].copy_from_slice(&row[..cursor.width * 2]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn partial_present_preserves_pixels_outside_damage() -> io::Result<()> {
+        let mut fb = vec![0x11; FRAME_BYTES];
+        let cache = vec![0x22; FRAME_BYTES];
+        let rect = Rect::clip(10, 20, 4, 3).ok_or_else(|| io::Error::other("rectangle"))?;
+        present(&mut fb, &cache, &[rect], (900.0, 700.0))?;
+        let mut expected = vec![0x11; FRAME_BYTES];
+        for row in 20..23 {
+            expected[row * STRIDE + 20..row * STRIDE + 28].fill(0x22);
+        }
+        assert_eq!(fb, expected);
+        Ok(())
+    }
+    #[test]
+    fn cursor_move_restores_old_pixels_and_clips_at_display_edge() -> io::Result<()> {
+        let mut fb = vec![0; FRAME_BYTES];
+        let cache = vec![0x33; FRAME_BYTES];
+        let before = (100.0, 100.0);
+        let after = (1023.0, 767.0);
+        present(&mut fb, &cache, &[Rect::FULL], before)?;
+        assert_eq!(&fb[100 * STRIDE + 200..100 * STRIDE + 202], &[0, 0]);
+        present(
+            &mut fb,
+            &cache,
+            &[cursor_rect(before), cursor_rect(after)],
+            after,
+        )?;
+        assert_eq!(&fb[100 * STRIDE + 200..100 * STRIDE + 202], &[0x33, 0x33]);
+        assert_eq!(&fb[FRAME_BYTES - 2..], &[0, 0]);
+        assert_eq!(fb.len(), FRAME_BYTES);
+        Ok(())
+    }
+}

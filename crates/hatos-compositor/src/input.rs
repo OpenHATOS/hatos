@@ -92,28 +92,3 @@ pub(super) fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
         }
     }
 }
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Pointer coordinates originate from clamped display coordinates"
-)]
-pub(super) fn draw_cursor(bytes: &mut [u8], position: (f64, f64)) {
-    let x = position.0 as usize;
-    let y = position.1 as usize;
-    for row in 0..18 {
-        for col in 0..=(row / 2) {
-            if x + col >= WIDTH || y + row >= HEIGHT {
-                continue;
-            }
-            let at = ((y + row) * WIDTH + x + col) * 2;
-            let color: u16 = if col == 0 || col == row / 2 || row == 17 {
-                0
-            } else {
-                0xffff
-            };
-            if let Some(pixel) = bytes.get_mut(at..at + 2) {
-                pixel.copy_from_slice(&color.to_le_bytes());
-            }
-        }
-    }
-}

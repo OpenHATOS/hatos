@@ -6,8 +6,11 @@ use slint::platform::{
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
-    io::{self, Seek, SeekFrom, Write},
-    os::{fd::AsFd, unix::net::UnixStream},
+    io::{self},
+    os::{
+        fd::AsFd,
+        unix::{fs::FileExt, net::UnixStream},
+    },
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -19,6 +22,22 @@ use wayland_client::{
     },
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+std::thread_local! {
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub fn activation_epoch() -> u64 {
+    EPOCH.with(std::cell::Cell::get)
+}
+pub fn is_active() -> bool {
+    ACTIVE.with(std::cell::Cell::get)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameState {
+    Initial,
+    Available,
+    InFlight,
+}
 struct Client {
     window: Rc<MinimalSoftwareWindow>,
     compositor: Option<wl_compositor::WlCompositor>,
@@ -26,7 +45,8 @@ struct Client {
     wm: Option<xdg_wm_base::XdgWmBase>,
     surface: Option<wl_surface::WlSurface>,
     configured: bool,
-    busy: bool,
+    active: bool,
+    frame: FrameState,
     shift: bool,
     pointer: slint::LogicalPosition,
 }
@@ -211,8 +231,34 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
+            if !state.configured {
+                state.window.request_redraw();
+            }
             state.configured = true;
-            state.window.request_redraw();
+        }
+    }
+}
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_toplevel::Event::Configure { states, .. } = event {
+            let active = states.as_chunks::<4>().0.iter().any(|bytes| {
+                u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated)
+            });
+            if active && !state.active {
+                EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+            }
+            state.active = active;
+            ACTIVE.with(|value| value.set(active));
+            state
+                .window
+                .dispatch_event(slint::platform::WindowEvent::WindowActiveChanged(active));
         }
     }
 }
@@ -226,7 +272,7 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            state.busy = false;
+            state.frame = FrameState::Available;
         }
     }
 }
@@ -234,13 +280,12 @@ wayland_client::delegate_noop!(Client: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Client: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(Client: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(Client: ignore wl_shm_pool::WlShmPool);
-wayland_client::delegate_noop!(Client: ignore xdg_toplevel::XdgToplevel);
 struct Backend {
     connection: Connection,
     queue: RefCell<wayland_client::EventQueue<Client>>,
     state: RefCell<Client>,
     start: Instant,
-    memory: RefCell<File>,
+    memory: File,
     buffer: wl_buffer::WlBuffer,
     _xdg: xdg_surface::XdgSurface,
     _top: xdg_toplevel::XdgToplevel,
@@ -258,7 +303,9 @@ impl Platform for Backend {
     fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
         let mut pixels = vec![Rgb565Pixel::default(); 1024 * 768];
         loop {
-            slint::platform::update_timers_and_animations();
+            if self.state.borrow().active || self.state.borrow().frame == FrameState::Initial {
+                slint::platform::update_timers_and_animations();
+            }
             {
                 let mut queue = self.queue.borrow_mut();
                 queue
@@ -279,43 +326,76 @@ impl Platform for Backend {
             // Drop the state borrow before rendering: Slint callbacks may process commands.
             let ready = {
                 let state = self.state.borrow();
-                state.configured && !state.busy
+                state.configured
+                    && state.frame != FrameState::InFlight
+                    && (state.active || state.frame == FrameState::Initial)
             };
             if ready {
                 let window = self.state.borrow().window.clone();
                 let mut rendered = false;
                 window.draw_if_needed(|renderer| {
-                    renderer.render(&mut pixels, 1024);
-                    let bytes: Vec<u8> = pixels
-                        .iter()
-                        .flat_map(|p| [p.blue(), p.green(), p.red(), 255])
-                        .collect();
-                    let mut file = self.memory.borrow_mut();
-                    if let Err(e) = file
-                        .seek(SeekFrom::Start(0))
-                        .and_then(|_| file.write_all(&bytes))
-                    {
-                        eprintln!("wl_shm: {e}");
-                        return;
-                    }
+                    let region = renderer.render(&mut pixels, 1024);
+                    let bytes: &[u8] = bytemuck::cast_slice(&pixels);
                     let state = self.state.borrow();
                     if let Some(surface) = &state.surface {
-                        surface.attach(Some(&self.buffer), 0, 0);
-                        surface.damage_buffer(0, 0, 1024, 768);
-                        surface.commit();
-                        rendered = true;
+                        let mut damaged = false;
+                        for (origin, size) in region.iter() {
+                            let Some(rect) = hatos_graphics::Rect::clip(
+                                origin.x,
+                                origin.y,
+                                i32::try_from(size.width).unwrap_or(1024),
+                                i32::try_from(size.height).unwrap_or(768),
+                            ) else {
+                                continue;
+                            };
+                            let start = rect.y * 2048;
+                            let write = self.memory.write_all_at(
+                                &bytes[start..start + rect.height * 2048],
+                                start as u64,
+                            );
+                            if let Err(error) = write {
+                                eprintln!("wl_shm: {error}");
+                                return;
+                            }
+                            surface.damage_buffer(
+                                i32::try_from(rect.x).unwrap_or_default(),
+                                i32::try_from(rect.y).unwrap_or_default(),
+                                i32::try_from(rect.width).unwrap_or_default(),
+                                i32::try_from(rect.height).unwrap_or_default(),
+                            );
+                            damaged = true;
+                        }
+                        if damaged {
+                            surface.attach(Some(&self.buffer), 0, 0);
+                            surface.commit();
+                            rendered = true;
+                        }
                     }
                 });
                 if rendered {
-                    self.state.borrow_mut().busy = true;
+                    let mut state = self.state.borrow_mut();
+                    state.frame = FrameState::InFlight;
                 }
             }
             self.connection.flush().map_err(platform_error)?;
-            std::thread::sleep(Duration::from_millis(8));
+            let state = self.state.borrow();
+            let timeout = if !state.active {
+                Duration::from_secs(3600)
+            } else if state.window.window().has_active_animations() {
+                Duration::from_millis(16)
+            } else {
+                slint::platform::duration_until_next_timer_update()
+                    .unwrap_or(Duration::from_secs(3600))
+                    .min(Duration::from_secs(3600))
+            };
+            drop(state);
+            hatos_graphics::wait_for_input(&[self.connection.as_fd()], timeout)
+                .map_err(platform_error)?;
         }
     }
 }
 pub fn install() -> Result<(), Box<dyn std::error::Error>> {
+    ACTIVE.with(|value| value.set(false));
     let runtime = std::env::var("XDG_RUNTIME_DIR")?;
     let name = std::env::var("WAYLAND_DISPLAY")?;
     let socket = UnixStream::connect(std::path::Path::new(&runtime).join(name))?;
@@ -333,7 +413,8 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         wm: None,
         surface: None,
         configured: false,
-        busy: false,
+        active: false,
+        frame: FrameState::Initial,
         shift: false,
         pointer: slint::LogicalPosition::default(),
     };
@@ -355,9 +436,9 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         .create_new(true)
         .open(&path)?;
     std::fs::remove_file(path)?;
-    memory.set_len(1024 * 768 * 4)?;
-    let pool = shm.create_pool(memory.as_fd(), 1024 * 768 * 4, &q, ());
-    let buffer = pool.create_buffer(0, 1024, 768, 4096, wl_shm::Format::Xrgb8888, &q, ());
+    memory.set_len(1024 * 768 * 2)?;
+    let pool = shm.create_pool(memory.as_fd(), 1024 * 768 * 2, &q, ());
+    let buffer = pool.create_buffer(0, 1024, 768, 2048, wl_shm::Format::Rgb565, &q, ());
     pool.destroy();
     state.surface = Some(surface);
     slint::platform::set_platform(Box::new(Backend {
@@ -365,7 +446,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         queue: RefCell::new(queue),
         state: RefCell::new(state),
         start: Instant::now(),
-        memory: RefCell::new(memory),
+        memory,
         buffer,
         _xdg: xdg,
         _top: top,

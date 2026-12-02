@@ -10,8 +10,9 @@ host test or native executable, the same absolute paths would describe the
 host. No host temperature or memory values are forwarded to HATOS.
 
 Console and System Monitor each own a mutable `Sampler`, takes an initial sample, and schedules repeated
-sampling with a retained Slint timer. The configured interval is one second;
-long-running synchronous GUI commands can delay it. A model conversion maps
+sampling with a retained Slint timer. The configured interval is one second while the app is visible. Hidden app
+sampling pauses; activation resets CPU history, so a fresh pair of samples is
+needed. Long-running synchronous GUI commands can delay sampling. A model conversion maps
 library `Reading` values into Slint `GaugeReading` records.
 
 ## Temperature
@@ -86,8 +87,8 @@ usage = used_bytes / total_bytes
 
 This reports allocated blocks, including the backing file held for the Wayland
 frame even after that file's directory entry is unlinked. It is not a sum of
-visible directory entries. Each 1024×768×4-byte client buffer consumes about 3 MiB. With a 64 MiB
-capacity, one buffer uses roughly 4.7%; the launcher and every running app retain
+visible directory entries. Each native 1024×768×2-byte RGB565 client buffer consumes about 1.5 MiB. With a
+64 MiB capacity, one buffer uses roughly 2.3%; the launcher and every running app retain
 their own buffer. Values grow as apps start and fall as apps exit.
 
 A failed query, zero capacity, or inconsistent counters produces `Unavailable`.
