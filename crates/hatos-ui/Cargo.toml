@@ -9,6 +9,7 @@ description = "Direct framebuffer Slint proof of concept"
 publish = false
 
 [dependencies]
+hatos-telemetry = { path = "../hatos-telemetry" }
 wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
 slint = { version = "=1.19.1", default-features = false, features = ["compat-1-18", "renderer-software", "libm", "unsafe-single-threaded"] }

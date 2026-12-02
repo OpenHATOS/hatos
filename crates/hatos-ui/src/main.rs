@@ -89,6 +89,24 @@ impl Platform for FramebufferPlatform {
         }
     }
 }
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Gauge fractions are finite and clamped to 0..1 before conversion to Slint float"
+)]
+fn gauge_model(readings: [hatos_telemetry::Reading; 4]) -> slint::ModelRc<GaugeReading> {
+    let values: Vec<_> = readings
+        .into_iter()
+        .map(|reading| GaugeReading {
+            title: reading.title.into(),
+            value: reading.value.into(),
+            detail: reading.detail.into(),
+            fraction: reading.fraction as f32,
+            available: reading.available,
+        })
+        .collect();
+    Rc::new(slint::VecModel::from(values)).into()
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("HATOS_UI_BACKEND").as_deref() == Ok("wayland") {
         wayland::install()?;
@@ -103,6 +121,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))?;
     }
     let app = App::new().map_err(|e| io::Error::other(e.to_string()))?;
+    let mut sampler = hatos_telemetry::Sampler::default();
+    app.set_readings(gauge_model(sampler.sample()));
+    let telemetry_window = app.as_weak();
+    let telemetry_timer = slint::Timer::default();
+    let mut update_count = 0;
+    telemetry_timer.start(
+        slint::TimerMode::Repeated,
+        Duration::from_secs(1),
+        move || {
+            if let Some(window) = telemetry_window.upgrade() {
+                let readings = sampler.sample();
+                update_count += 1;
+                if update_count == 2 || update_count == 3 {
+                    let report = readings
+                        .iter()
+                        .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
+                        let _ = writeln!(serial, "TELEMETRY UPDATE {update_count}: {report}");
+                    }
+                }
+                window.set_readings(gauge_model(readings));
+            }
+        },
+    );
     let weak = app.as_weak();
     app.on_submit(move |line| {
         if let Some(app) = weak.upgrade() {
@@ -122,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let text = format!("{}\n> {line}\n{response}", app.get_transcript());
             let lines: Vec<_> = text.lines().collect();
-            app.set_transcript(lines[lines.len().saturating_sub(19)..].join("\n").into());
+            app.set_transcript(lines[lines.len().saturating_sub(10)..].join("\n").into());
         }
     });
     app.run().map_err(|e| io::Error::other(e.to_string()))?;

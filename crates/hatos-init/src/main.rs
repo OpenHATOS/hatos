@@ -36,6 +36,20 @@ mod platform {
                 return Err(io::Error::last_os_error());
             }
         }
+        // Bound the RAM-backed runtime filesystem so usage has a meaningful capacity.
+        // SAFETY: All arguments are static C strings; mount reads the size option.
+        if unsafe {
+            mount(
+                c"tmpfs".as_ptr(),
+                c"/run".as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                c"size=16m,mode=0755".as_ptr().cast(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 }

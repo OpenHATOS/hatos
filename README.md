@@ -25,6 +25,7 @@ Linux → hatos-init (PID 1) → hatos-compositor → hatos-ui (Slint)
 | `crates/hatos-init` | Rust PID 1; mount virtual filesystems and supervise the initial application |
 | `crates/hatos-compositor` | Custom Wayland server; own framebuffer and input, launch the Slint client |
 | `crates/hatos-ui` | Slint graphical console; software renderer and Wayland client adapter |
+| `crates/hatos-telemetry` | Guest thermal, CPU, memory, and runtime-filesystem sampling |
 | `crates/hatos-shell` | Rust command interpreter and headless diagnostic shell |
 | `config/qemu-pi3.config` | Minimal kernel configuration for the emulated board |
 
@@ -103,11 +104,40 @@ are not implemented. Commands run synchronously and can block UI interaction.
 The headless shell supports `help`, `uname`, `cpuinfo`, `meminfo`, `pid`, `pwd`,
 `cd`, `ls`, `cat`, and `echo`.
 
+## Live gauges
+
+The Slint UI refreshes four gauges once per second, using guest kernel data:
+
+| Gauge | Source | Meaning |
+| --- | --- | --- |
+| SoC temperature | CPU/SoC thermal zone under `/sys/class/thermal` | Degrees Celsius; gauge scale 0–100 °C |
+| CPU usage | Deltas of aggregate `/proc/stat` counters | Busy time across all guest CPUs; idle and I/O wait excluded |
+| RAM usage | `/proc/meminfo` | `(MemTotal - MemAvailable) / MemTotal`; detail shows MiB |
+| Runtime filesystem | `statvfs(/run)` | Allocated blocks as a fraction of the 16 MiB runtime filesystem |
+
+Temperature is the one hardware-sensor reading. QEMU emulates it at a fixed
+value near 25 °C; it is not the host workstation's temperature. The other three
+are live resource metrics, not additional physical sensors. Thermal zones are
+discovered by their `type` rather than assuming zone zero is the CPU.
+
+PID 1 mounts `/run` as a 16 MiB tmpfs. This filesystem is RAM-backed, contains the
+Wayland socket and shared rendering buffer, and does not represent a disk.
+The gauge targets `/run` rather than the initramfs root so its capacity is
+explicit and reproducible. RAM and runtime-filesystem usage overlap; do not add
+them together. CPU usage needs two valid samples; missing or failed sources
+show `Unavailable` instead of fabricated values. These are monitoring gauges,
+not thermal control or alarm policies.
+
+Kernel interface references: [thermal sysfs](https://docs.kernel.org/driver-api/thermal/sysfs-api.html),
+[procfs counters](https://docs.kernel.org/filesystems/proc.html), and
+[QEMU's thermal model](https://gitlab.com/qemu-project/qemu/-/blob/master/hw/misc/bcm2835_thermal.c).
+
 ## Verification and artifacts
 
 `just smoke-wayland` boots a separate headless QEMU instance, waits for the
 compositor's first rendered frame, injects a command through the virtual USB
-keyboard using QMP, and verifies its response through guest serial diagnostics.
+keyboard using QMP, and verifies its response through guest serial diagnostics. It also requires
+all four gauges to report valid readings on a later telemetry update.
 It captures `build/wayland-smoke.ppm` and saves `build/wayland-smoke.log`.
 The test terminates only its own QEMU process; it leaves the interactive GUI alone.
 
@@ -117,7 +147,8 @@ fragment. The generated display DTB describes QEMU's initialized VideoCore
 framebuffer and must be revisited for physical hardware.
 
 The kernel includes virtual consoles, simplefb, USB HID/evdev, Unix sockets,
-and serial diagnostics. IP networking, block storage, loadable modules, and
+and serial diagnostics. Thermal monitoring and the BCM2835-family sensor
+driver are enabled for the emulated SoC. IP networking, block storage, loadable modules, and
 unused platform drivers are omitted. Apps are embedded in the initramfs; no disk
 image or separate root filesystem is required. Fonts and their license are in
 `crates/hatos-ui/assets/`.

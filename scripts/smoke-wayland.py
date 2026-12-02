@@ -62,12 +62,21 @@ try:
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Wayland keyboard/command roundtrip timeout')
         time.sleep(0.1)
+    while b'TELEMETRY UPDATE 3:' not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Live telemetry update timeout')
+        time.sleep(0.1)
+    telemetry = [line for line in log_path.read_text(errors='replace').splitlines() if line.startswith('TELEMETRY UPDATE 3:')][-1]
+    for name in ['SoC temperature', 'CPU usage', 'RAM usage', 'Runtime filesystem']:
+        value = telemetry.split(name + '=', 1)[1].split(';', 1)[0]
+        if '(true)' not in value or 'Unavailable' in value:
+            raise RuntimeError('Missing guest reading: ' + name + ': ' + value)
     time.sleep(0.4)
     command('screendump', {'filename': str(build / 'wayland-smoke.ppm')})
     screenshot = (build / 'wayland-smoke.ppm').read_bytes()
     if len(set(screenshot[-1024*768*3:])) < 10:
         raise RuntimeError('Framebuffer screenshot is blank')
-    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint command roundtrip')
+    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint command roundtrip, four live gauges')
 finally:
     if qmp is not None:
         qmp.close()
