@@ -107,3 +107,8 @@ reference complements this wiki; it does not replace setup, packaging, boot,
 and user-facing explanations.
 
 Related: [crate tutorial](creating-crates.md) · [testing](testing.md) · [troubleshooting](troubleshooting.md)
+
+The SSH server uses the `russh` Cargo crate and its `ring` cryptography backend.
+The ARM64 musl build uses Clang for ring (configured in `.cargo/config.toml`);
+GCC remains the final linker and kernel compiler. Install `clang` on Fedora.
+See [networking and SSH](networking-ssh.md) for service integration and keys.

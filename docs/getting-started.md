@@ -19,7 +19,7 @@ See [kernel and image build](kernel-build.md).
 Install these host packages:
 
 ```sh
-sudo dnf install just make gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
+sudo dnf install just make gcc clang openssh-clients gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
 ```
 
 Install Rust using rustup if it is not already available. Follow the
@@ -102,6 +102,7 @@ just check
 just smoke
 just smoke-wayland
 just smoke-launcher
+just smoke-ssh
 ```
 
 See [testing](testing.md) for what these prove and where their logs go.
@@ -122,3 +123,8 @@ A new kernel or userspace executable does not replace code in an already-running
 VM. Close it and launch `just boot-gui` or `just boot` to use the rebuilt image.
 
 Related: [command reference](commands.md) · [development workflow](development.md)
+
+## Connect over SSH
+
+With the new VM running, use `just ssh` in another host terminal. See
+[networking and SSH](networking-ssh.md) for keys and port configuration.

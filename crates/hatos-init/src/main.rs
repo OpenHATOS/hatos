@@ -1,3 +1,4 @@
+mod services;
 #[expect(
     unsafe_code,
     reason = "Small Linux libc boundary for PID 1 boot operations"
@@ -50,6 +51,20 @@ mod platform {
         {
             return Err(io::Error::last_os_error());
         }
+        std::fs::create_dir_all("/dev/pts")?;
+        // SAFETY: The devpts source, mount path, filesystem type, and option are static C strings.
+        if unsafe {
+            mount(
+                c"devpts".as_ptr(),
+                c"/dev/pts".as_ptr(),
+                c"devpts".as_ptr(),
+                0,
+                c"mode=0620,ptmxmode=0666".as_ptr().cast(),
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 }
@@ -62,17 +77,5 @@ fn main() {
         .unwrap_or_default()
         .split_whitespace()
         .any(|arg| arg == "hatos.gui=1");
-    loop {
-        let app = if gui {
-            "/bin/hatos-compositor"
-        } else {
-            "/bin/hatos-shell"
-        };
-        eprintln!("HATOS init PID {} starting {app}", std::process::id());
-        match std::process::Command::new(app).status() {
-            Ok(status) => eprintln!("{app} exited: {status}"),
-            Err(error) => eprintln!("{app}: {error}"),
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
+    services::run(gui);
 }

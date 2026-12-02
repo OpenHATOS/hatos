@@ -16,6 +16,9 @@ flowchart TD
     Q[QEMU raspi3b] --> K[Linux Image + device tree]
     K --> I[Embedded /init: hatos-init PID 1]
     I --> M[Mount procfs, sysfs, devtmpfs, /run tmpfs]
+    M --> N[hatos-net: configure IPv4]
+    M --> D[hatos-sshd: SSH sessions]
+    D --> X
     M --> G{hatos.gui=1?}
     G -->|yes| C[hatos-compositor]
     G -->|no| S[hatos-shell interactive]
@@ -31,22 +34,23 @@ QEMU loads the kernel and DTB directly. This bypasses the physical Pi firmware
 boot sequence. Linux unpacks the built-in initramfs and executes `/init` using
 `rdinit=/init`. The executable is a copy of `hatos-init`, not a script.
 
-[PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems and a 64 MiB
-`/run` tmpfs. It checks `/proc/cmdline` for the exact token `hatos.gui=1`, starts
-one initial child, waits for it, and starts it again after a one-second delay
-if it exits. Mount failures are reported; init currently continues to its
-application loop rather than entering a dedicated recovery mode.
+[PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems, devpts,
+and a 64 MiB `/run` tmpfs. It selects the compositor or headless shell using
+`hatos.gui=1`, starts the network configurator and SSH daemon, and reaps both
+tracked children and adopted orphans. Failed services restart after one second;
+network configuration stops restarting after success. Mount failures are logged.
 
-This supervisor does not yet implement a service graph, readiness protocol,
-general adopted-child reaping, user accounts, or graceful system-wide shutdown.
-Applications inherit the guest's initial privileges. Separate processes do not
-yet imply privilege isolation.
+There is no dependency graph, account database, privilege separation, or graceful
+system-wide shutdown yet. Applications inherit root privileges, including SSH
+sessions. See [networking and SSH](networking-ssh.md).
 
 ## Crate boundaries
 
 | Crate | Kind | Owns |
 | --- | --- | --- |
-| `hatos-init` | Binary | Mounts and initial application supervision |
+| `hatos-net` | Binary | IPv4 interface/route configuration and TCP/UDP probes |
+| `hatos-sshd` | Binary | Key generation, public-key SSH authentication, exec and PTY sessions |
+| `hatos-init` | Binary | Mounts, service supervision, and orphan reaping |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
 | `hatos-apps` | Library | Application metadata and allowed launch IDs |

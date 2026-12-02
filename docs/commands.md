@@ -83,3 +83,12 @@ before using it for automation. `exit` is only specially handled by the
 interactive loop, not by one-command mode.
 
 Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
+
+## SSH commands (host)
+
+- `just ssh`: log into the running VM using the generated key and pinned host key.
+- `HATOS_SSH_PORT=2223 just gui`: forward an alternative localhost port.
+- `HATOS_SSH_PORT=2223 just ssh`: connect to that port.
+- `just smoke-ssh`: build and run an isolated end-to-end network/SSH test.
+
+See [networking and SSH](networking-ssh.md) for remote command syntax.

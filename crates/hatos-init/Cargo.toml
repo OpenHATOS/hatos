@@ -7,5 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "HATOS PID 1 application supervisor"
 publish = false
+[dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

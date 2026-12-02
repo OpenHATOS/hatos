@@ -1,0 +1,150 @@
+//! Per-channel child lifecycle and bounded asynchronous stream forwarding.
+use crate::pty;
+use russh::{
+    Channel, ChannelId,
+    server::{Handle, Msg},
+};
+use std::{io, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    task::JoinSet,
+};
+
+fn shell_command(command: Option<String>) -> tokio::process::Command {
+    let mut child_command = tokio::process::Command::new("/bin/hatos-shell");
+    child_command
+        .kill_on_drop(true)
+        .env("HOME", "/")
+        .env("USER", "hatos")
+        .current_dir("/");
+    if let Some(command) = command {
+        child_command.arg("--command").arg(command);
+    }
+    child_command
+}
+
+pub async fn run(
+    channel: Channel<Msg>,
+    handle: Handle,
+    command: Option<String>,
+    terminal: Option<(pty::Master, std::fs::File, String)>,
+) -> io::Result<()> {
+    let id = channel.id();
+    let mut child_command = shell_command(command);
+    let (mut ssh_read, mut ssh_write) = tokio::io::split(channel.into_stream());
+    let mut tasks = JoinSet::new();
+    let mut child;
+    let outputs;
+    if let Some((master, slave, term)) = terminal {
+        child_command
+            .env("TERM", term)
+            .stdin(Stdio::from(slave.try_clone()?))
+            .stdout(Stdio::from(slave.try_clone()?))
+            .stderr(Stdio::from(slave));
+        pty::new_session(&mut child_command, true);
+        child = child_command.spawn()?;
+        drop(child_command);
+        let mut input = master.clone();
+        tasks.spawn(async move {
+            let result = tokio::io::copy(&mut ssh_read, &mut input).await;
+            let _ = input.write_all(&[4]).await;
+            (false, result.map(|_| ()))
+        });
+        let mut output = master;
+        tasks.spawn(async move {
+            (
+                true,
+                tokio::io::copy(&mut output, &mut ssh_write)
+                    .await
+                    .map(|_| ()),
+            )
+        });
+        outputs = 1;
+    } else {
+        pty::new_session(&mut child_command, false);
+        child_command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        child = child_command.spawn()?;
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stdin"))?;
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stdout"))?;
+        let mut errors = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing child stderr"))?;
+        tasks.spawn(async move {
+            (
+                false,
+                tokio::io::copy(&mut ssh_read, &mut input).await.map(|_| ()),
+            )
+        });
+        tasks.spawn(async move {
+            (
+                true,
+                tokio::io::copy(&mut output, &mut ssh_write)
+                    .await
+                    .map(|_| ()),
+            )
+        });
+        let errors_handle = handle.clone();
+        tasks.spawn(async move {
+            let result = async {
+                let mut buffer = [0; 8192];
+                loop {
+                    let count = errors.read(&mut buffer).await?;
+                    if count == 0 {
+                        break;
+                    }
+                    errors_handle
+                        .extended_data(id, 1, buffer[..count].to_vec())
+                        .await
+                        .map_err(|_| io::Error::other("SSH stderr channel closed"))?;
+                }
+                Ok(())
+            }
+            .await;
+            (true, result)
+        });
+        outputs = 2;
+    }
+    let status = child.wait().await?;
+    drain_outputs(&mut tasks, outputs).await;
+    tasks.abort_all();
+    finish(
+        &handle,
+        id,
+        u32::try_from(status.code().unwrap_or(255)).unwrap_or(255),
+    )
+    .await;
+    Ok(())
+}
+async fn drain_outputs(tasks: &mut JoinSet<(bool, io::Result<()>)>, outputs: usize) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut remaining = outputs;
+        while remaining > 0 {
+            match tasks.join_next().await {
+                Some(Ok((true, result))) => {
+                    remaining -= 1;
+                    result?;
+                }
+                Some(Ok((false, _))) => {}
+                Some(Err(error)) => return Err(io::Error::other(error)),
+                None => break,
+            }
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await;
+}
+pub async fn finish(handle: &Handle, id: ChannelId, status: u32) {
+    let _ = handle.exit_status_request(id, status).await;
+    let _ = handle.eof(id).await;
+    let _ = handle.close(id).await;
+}

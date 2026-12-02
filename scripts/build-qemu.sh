@@ -3,12 +3,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 out="$root/build/linux-qemu"
+cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
+dir /etc 755 0 0
+dir /etc/ssh 700 0 0
+file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
+file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
+file /etc/resolv.conf $root/config/resolv.conf 644 0 0
+file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /bin 755 0 0
+file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
+file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
 file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
 file /bin/hatos-shell $root/target/aarch64-unknown-linux-musl/release/hatos-shell 755 0 0

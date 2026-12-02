@@ -90,14 +90,14 @@ fn execute(line: &str, pid1: bool) -> io::Result<()> {
         _ => {
             let status = Command::new(command).args(words).status()?;
             if !status.success() {
-                eprintln!("{command}: {status}");
+                return Err(io::Error::other(format!("{command}: {status}")));
             }
         }
     }
     Ok(())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     if let Some(line) = std::env::args()
         .nth(1)
         .filter(|arg| arg == "--command")
@@ -105,8 +105,9 @@ fn main() {
     {
         if let Err(error) = execute(&line, false) {
             eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let pid1 = std::process::id() == 1;
     if pid1 && let Err(error) = platform::mount_virtual_filesystems() {
@@ -139,4 +140,5 @@ fn main() {
             }
         }
     }
+    std::process::ExitCode::SUCCESS
 }

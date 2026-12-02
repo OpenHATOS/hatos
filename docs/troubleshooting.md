@@ -164,3 +164,11 @@ Include the commit, host environment, exact recipe, first relevant error,
 resolved configuration when relevant, and the matching smoke log. For UI issues,
 include the framebuffer screenshot and reproduction steps. Distinguish native
 host tests from guest execution; avoid interpreting one as the other.
+
+## SSH connection failures
+
+Use a VM started after the network-enabled build. Confirm localhost port 2222 is
+free before booting; change `HATOS_SSH_PORT` for both boot and client if needed.
+`build/ssh/known_hosts` must match the host key embedded in the running image.
+After key regeneration, rebuild and restart the VM. Do not disable host-key
+verification to hide a mismatch. See [networking and SSH](networking-ssh.md).

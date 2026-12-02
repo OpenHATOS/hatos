@@ -20,6 +20,7 @@ qmp_path.unlink(missing_ok=True)
 log_path = build / 'launcher-smoke.log'
 log = log_path.open('wb')
 args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
+        '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56', '-netdev', 'user,id=net0',
         '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
         '-dtb', 'build/qemu-pi3-display.dtb',
         '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',

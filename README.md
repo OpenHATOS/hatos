@@ -31,12 +31,14 @@ Linux → hatos-init (PID 1) → hatos-compositor → launcher + app processes
 | Component | Responsibility |
 | --- | --- |
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
-| `crates/hatos-init` | Rust PID 1; mount virtual filesystems and supervise the initial application |
+| `crates/hatos-init` | Rust PID 1; mount virtual filesystems and supervise applications and network services |
 | `crates/hatos-compositor` | Wayland server, app supervision, fullscreen focus and input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | Shared application catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and app roles, software renderer, Wayland adapter |
 | `crates/hatos-telemetry` | Guest thermal, CPU, memory, and runtime-filesystem sampling |
+| `crates/hatos-net` | Rust IPv4 configuration and TCP/UDP probes |
+| `crates/hatos-sshd` | Rust SSH server, key generation, exec and PTY sessions |
 | `crates/hatos-shell` | Rust command interpreter and headless diagnostic shell |
 | `config/qemu-pi3.config` | Minimal kernel configuration for the emulated board |
 
@@ -57,7 +59,7 @@ Install Rust through rustup; `rust-toolchain.toml` pins Rust 1.100.0 and the
 `aarch64-unknown-linux-musl` target. Install host tools:
 
 ```sh
-sudo dnf install just make gcc gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
+sudo dnf install just make gcc clang openssh-clients gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
 ```
 
 All guest executables are statically linked. The Wayland protocol implementation
@@ -93,8 +95,8 @@ to change the kernel compiler prefix. Cargo's linker is configured separately
 in `.cargo/config.toml`.
 
 The GUI launch uses the kernel argument `hatos.gui=1`. PID 1 mounts procfs,
-sysfs, and devtmpfs, mounts `/run` as a 64 MiB tmpfs, then supervises the
-compositor. The compositor creates `/run/hatos/wayland-0` inside a mode-0700
+sysfs, devtmpfs, and devpts, mounts `/run` as a 64 MiB tmpfs, then supervises
+the compositor, network configurator, and SSH daemon. The compositor creates `/run/hatos/wayland-0` inside a mode-0700
 directory and launches each Slint app with `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY`,
 `HATOS_UI_BACKEND=wayland`, and its `HATOS_APP_ID`.
 The compositor supervises the launcher and app processes. Exiting apps are removed;
@@ -170,9 +172,19 @@ framebuffer and must be revisited for physical hardware.
 
 The kernel includes virtual consoles, simplefb, USB HID/evdev, Unix sockets,
 and serial diagnostics. Thermal monitoring and the BCM2835-family sensor
-driver are enabled for the emulated SoC. IP networking, block storage, loadable modules, and
-unused platform drivers are omitted. Apps are embedded in the initramfs; no disk
+driver are enabled for the emulated SoC. IPv4 TCP/UDP, USB Ethernet, Unix PTYs, and the BCM2835 random-number driver
+support the Rust network service and SSH server. Block storage, loadable modules,
+and unused platform drivers are omitted. Apps are embedded in the initramfs; no disk
 image or separate root filesystem is required. Fonts and their license are in
 `crates/hatos-ui/assets/`.
 
 See [AGENTS.md](AGENTS.md) for project intent and development instructions.
+
+## Network and SSH
+
+Start a freshly built VM with `just gui` or `just run`, then connect from another
+host terminal with `just ssh`. QEMU forwards localhost port 2222 to guest port 22.
+The Rust SSH server supports public-key login, remote commands, and an interactive
+PTY shell. See [networking and SSH](docs/networking-ssh.md) for generated keys,
+network configuration, verification, and current limits. Run `just smoke-ssh` for
+an independent end-to-end SSH and TCP/UDP test.

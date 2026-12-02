@@ -50,9 +50,10 @@ Unix-domain sockets, epoll and related event interfaces, tickless idle,
 high-resolution timers, thermal monitoring,
 procfs/sysfs/devtmpfs, and full shared-memory/tmpfs support.
 
-IP networking, block storage, loadable modules, and unrelated platforms are
-omitted. `CONFIG_NET=y` supports the Unix socket subsystem; it does not imply
-that IP networking has been enabled.
+IPv4 TCP/UDP (`CONFIG_INET`), USB networking (`USB_USBNET`, `USB_NET_CDCETHER`,
+`USB_NET_RNDIS_HOST`), Unix98 PTYs, and BCM2835 hardware randomness are enabled
+for [networking and SSH](networking-ssh.md). Block storage, loadable modules,
+and unrelated platforms remain omitted.
 
 Full `CONFIG_SHMEM=y` and `CONFIG_TMPFS=y` matter: the minimal fallback with
 shared memory disabled can provide a tmpfs-named filesystem without the bounded

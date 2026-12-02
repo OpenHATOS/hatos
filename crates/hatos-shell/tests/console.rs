@@ -34,3 +34,13 @@ fn graphical_command_mode_returns_output_without_a_prompt() -> Result<(), Box<dy
     assert_eq!(String::from_utf8(output.stdout)?, "graphical-command-ok\n");
     Ok(())
 }
+
+#[test]
+fn command_errors_return_failure_for_remote_callers() -> Result<(), Box<dyn std::error::Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_hatos-shell"))
+        .args(["--command", "cat /proc/self/hatos-missing-file"])
+        .output()?;
+    assert!(!output.status.success());
+    assert_ne!(output.stderr, [] as [u8; 0]);
+    Ok(())
+}

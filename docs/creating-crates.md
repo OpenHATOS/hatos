@@ -154,13 +154,13 @@ a library consumed by the UI.
 ## Adding startup behavior
 
 To run a new initial application, package its binary and change the relevant
-selection in [hatos-init](../crates/hatos-init/src/main.rs). The current init
-loop supervises one top-level application at a time. The compositor separately
+selection in [hatos-init services](../crates/hatos-init/src/services.rs). PID 1
+supervises the foreground application, network configuration, and SSH daemon. The compositor separately
 starts and monitors the launcher and registered app processes.
 
 Do not launch long-lived children from a GUI command callback as a substitute
 for a service manager: the current callback waits synchronously, and PID 1 has
-no general service graph or adopted-child supervision. If you need a background
+no general service dependency graph. It does reap adopted children. If you need a background
 service, implement its lifecycle, readiness, failure behavior, and shutdown
 handling explicitly, then document the resulting boot order.
 

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Prove OpenSSH can authenticate, execute commands, use a PTY, and reach outbound peers."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import threading
+import time
+
+os.chdir(Path(__file__).resolve().parent.parent)
+build = Path('build').resolve()
+keys = build / 'ssh'
+with socket.socket() as reserve:
+    reserve.bind(('127.0.0.1', 0))
+    port = reserve.getsockname()[1]
+log_path = build / 'ssh-smoke.log'
+log = log_path.open('wb')
+args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
+        '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+        '-dtb', 'build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb',
+        '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
+        '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22',
+        '-append', 'console=ttyAMA0,115200 rdinit=/init',
+        '-display', 'none', '-serial', 'stdio', '-monitor', 'none']
+vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+base = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(keys / 'id_ed25519'),
+        '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
+        '-o', 'ConnectTimeout=5', '-o', 'HostKeyAlias=hatos',
+        '-o', f'UserKnownHostsFile={keys / "known_hosts"}', '-o', 'StrictHostKeyChecking=yes']
+def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None):
+    argv = list(base)
+    if identity:
+        argv[argv.index('-i') + 1] = str(identity)
+    if terminal:
+        argv.append('-tt')
+    argv.append(f'{user}@127.0.0.1')
+    if command is not None:
+        argv.append(command)
+    return subprocess.run(argv, input=stdin, text=True, capture_output=True, timeout=30)
+def success(result):
+    if result.returncode:
+        raise RuntimeError(f'SSH failed ({result.returncode}): {result.stderr}\n{result.stdout}')
+    return result.stdout
+try:
+    deadline = time.monotonic() + 90
+    while b'NETWORK READY:' not in log_path.read_bytes() or b'SSH READY:' not in log_path.read_bytes():
+        if vm.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Guest network/SSH readiness timeout')
+        time.sleep(0.1)
+    version = success(ssh('uname'))
+    if 'Linux version 7.3.7-hatos-qemu' not in version:
+        raise RuntimeError('SSH did not execute inside the expected guest: ' + version)
+    network = success(ssh('cat /run/network.ready'))
+    if 'address=10.0.2.15/24' not in network or 'gateway=10.0.2.2' not in network:
+        raise RuntimeError('Incorrect guest IPv4 configuration: ' + network)
+    if ssh('cat /this-file-does-not-exist').returncode == 0:
+        raise RuntimeError('SSH remote command failure did not propagate exit status')
+    plain_stat = success(ssh('cat /proc/self/stat'))
+    pty_stat = success(ssh('cat /proc/self/stat', terminal=True))
+    def tty_number(stat):
+        return int(stat.rsplit(')', 1)[1].split()[4])
+    if tty_number(plain_stat) != 0 or tty_number(pty_stat) == 0:
+        raise RuntimeError('PTY and non-PTY execution did not establish independent sessions')
+    interactive = success(ssh(terminal=True, stdin='echo ssh-interactive-ok\npwd\ncd /proc\npwd\nexit\n'))
+    if interactive.count('ssh-interactive-ok') < 2 or not re.search(r'hatos> /proc\r?\n', interactive):
+        raise RuntimeError('Interactive SSH shell or persistent cd failed: ' + interactive)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda index: success(ssh(f'echo connection-{index}')).strip(), range(3)))
+    if results != ['connection-0', 'connection-1', 'connection-2']:
+        raise RuntimeError('Concurrent SSH session output was mixed')
+    if ssh('uname', user='root').returncode == 0:
+        raise RuntimeError('Unauthorized username accepted')
+    untrusted = build / 'ssh-untrusted'
+    subprocess.run(['target/debug/hatos-sshd', '--keygen', str(untrusted)], check=True)
+    if ssh('uname', identity=untrusted / 'id_ed25519').returncode == 0:
+        raise RuntimeError('Unauthorized public key accepted')
+    # Verify outgoing TCP and UDP to controlled fixtures on this workstation.
+    for udp in [False, True]:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+        listener.bind(('127.0.0.1', 0))
+        listener.settimeout(20)
+        if not udp:
+            listener.listen(1)
+        peer_port = listener.getsockname()[1]
+        errors = []
+        def peer():
+            try:
+                if udp:
+                    data, address = listener.recvfrom(1024)
+                    if data != b'HATOS UDP probe':
+                        raise RuntimeError('Wrong UDP request')
+                    listener.sendto(b'udp-roundtrip-ok', address)
+                else:
+                    connection, _ = listener.accept()
+                    with connection:
+                        if connection.recv(1024) != b'HATOS network probe\n':
+                            raise RuntimeError('Wrong TCP request')
+                        connection.sendall(b'tcp-roundtrip-ok\n')
+            except Exception as error:
+                errors.append(error)
+            finally:
+                listener.close()
+        thread = threading.Thread(target=peer, daemon=True)
+        thread.start()
+        probe = '--udp-probe' if udp else '--probe'
+        response = success(ssh(f'/bin/hatos-net {probe} 10.0.2.2:{peer_port}'))
+        thread.join(20)
+        expected = 'udp-roundtrip-ok' if udp else 'tcp-roundtrip-ok'
+        if errors or expected not in response:
+            raise RuntimeError(f'Outbound probe failed: {response} {errors}')
+    (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
+    print('PASS: pinned host key, key-only SSH, exec exit status, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
+finally:
+    vm.terminate()
+    try:
+        vm.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        vm.kill()
+        vm.wait()
+    log.close()
+    print(log_path.read_text(errors='replace')[-4500:])
