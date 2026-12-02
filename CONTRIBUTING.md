@@ -1,0 +1,72 @@
+# Contributing to HATOS
+
+Thank you for helping. HATOS is a small Linux system with Rust userspace,
+so changes stay small, tested, and documented. Please read the
+[code of conduct](CODE_OF_CONDUCT.md) first.
+
+## Set up
+
+1. Install Rust with [rustup](https://rustup.rs). `rust-toolchain.toml` pins
+   Rust 1.100.0 and the `aarch64-unknown-linux-musl` target.
+2. Install the host tools (Fedora):
+
+   ```sh
+   sudo dnf install just make gcc clang openssh-clients \
+     gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+     flex bison bc dtc qemu-system-aarch64 python3
+   ```
+
+3. Clone with the kernel submodule:
+
+   ```sh
+   git clone --recurse-submodules https://github.com/kerryhatcher/hatos.git
+   cd hatos
+   ```
+
+## Build and test
+
+| Command | Purpose |
+| --- | --- |
+| `just build` | Build apps, initramfs, kernel, and device trees |
+| `just check` | `cargo fmt --check`, clippy, tests, and rustdoc |
+| `just smoke` | Headless boot, CPUs, and memory |
+| `just smoke-wayland` | Wayland rendering and keyboard input |
+| `just smoke-launcher` | Launcher clicks, Super key, retained app state |
+| `just smoke-ssh` | SSH login, exec, PTY, and TCP/UDP |
+| `just gui` | Build and open the graphical VM |
+
+Run `just check` before every pull request. Also run the smoke test that
+matches your change. See [docs/testing.md](docs/testing.md).
+
+## Code rules
+
+- Use the Cargo workspace with Rust Edition 2024 and the shared lints.
+- `unsafe_code` is denied. Every `unsafe` block needs a `SAFETY` comment.
+- Keep UI, app logic, Wayland protocol, and Linux display/input access
+  in separate layers.
+- Build guest code for `aarch64-unknown-linux-musl`. Keep kernel output
+  under `build/`.
+- Keep the `linux/` submodule unchanged. Use config fragments and
+  generated device trees instead.
+- Open-source crates and static native libraries are fine.
+
+## Documentation goes with code
+
+Update `README.md` and every affected page in [docs/](docs/README.md) in the
+same pull request when code, commands, interfaces, dependencies, or
+behavior change. Describe what you tested separately from what is planned.
+Remove stale instructions. Check that documented commands still work.
+
+## Pull requests
+
+1. Open an issue first for large changes.
+2. Branch from `main`. Keep each pull request focused.
+3. Make sure `just check` and the relevant smoke tests pass.
+4. Describe what changed, why, and how you tested it.
+5. Expect review comments. Small follow-up commits are fine.
+
+## Find something to work on
+
+Browse the [open issues](https://github.com/kerryhatcher/hatos/issues).
+The "Limits" section of the [README](README.md) lists known gaps,
+such as key repeat, international layouts, and physical-board support.
