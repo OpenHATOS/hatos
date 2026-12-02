@@ -1,0 +1,56 @@
+//! QEMU framebuffer and US keyboard adapter; replaceable by a Wayland backend.
+use std::io;
+#[expect(unsafe_code, reason = "Linux virtual console graphics-mode ioctl")]
+pub fn graphics_mode() -> io::Result<()> {
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+    }
+    // SAFETY: KDSETMODE and KDSKBMODE accept integer arguments; fd 0 is the guest console.
+    if unsafe { ioctl(0, 0x4b3a, 1i32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: K_OFF disables the text console keyboard; evdev still receives events.
+    if unsafe { ioctl(0, 0x4b45, 4i32) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+pub fn key_text(code: u16, shift: bool) -> Option<String> {
+    use slint::platform::Key;
+    let special = match code {
+        14 => Some(Key::Backspace),
+        28 => Some(Key::Return),
+        15 => Some(Key::Tab),
+        105 => Some(Key::LeftArrow),
+        106 => Some(Key::RightArrow),
+        _ => None,
+    };
+    if let Some(key) = special {
+        return Some(char::from(key).to_string());
+    }
+    let row = match code {
+        2..=13 => ("1234567890-=", "!@#$%^&*()_+", code - 2),
+        16..=27 => ("qwertyuiop[]", "QWERTYUIOP{}", code - 16),
+        30..=41 => ("asdfghjkl;'`", "ASDFGHJKL:\"~", code - 30),
+        44..=53 => ("zxcvbnm,./", "ZXCVBNM<>?", code - 44),
+        57 => return Some(" ".into()),
+        _ => return None,
+    };
+    (if shift { row.1 } else { row.0 })
+        .chars()
+        .nth(usize::from(row.2))
+        .map(|c| c.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_text;
+    #[test]
+    fn us_keyboard_maps_letters_symbols_and_ignores_unknown_keys() {
+        assert_eq!(key_text(30, false).as_deref(), Some("a"));
+        assert_eq!(key_text(30, true).as_deref(), Some("A"));
+        assert_eq!(key_text(2, true).as_deref(), Some("!"));
+        assert_eq!(key_text(57, false).as_deref(), Some(" "));
+        assert_eq!(key_text(0, false), None);
+    }
+}

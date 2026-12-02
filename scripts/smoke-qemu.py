@@ -25,10 +25,10 @@ try:
                 raise RuntimeError('QEMU exited before verification')
             log += chunk
             if not sent and b'hatos> ' in log:
-                p.stdin.write(b'uname\ncpuinfo\nmeminfo\n')
+                p.stdin.write(b'pid\nuname\ncpuinfo\nmeminfo\n')
                 p.stdin.flush()
                 sent = True
-            if sent and b'MemTotal:' in log and b'processor\t: 3' in log and b'Linux version' in log:
+            if sent and b'PID 1' in log and b'Rust shell' in log and b'MemTotal:' in log and b'processor\t: 3' in log and b'Linux version' in log:
                 Path('build/qemu-smoke.log').write_bytes(log)
                 print('PASS: guest init, serial commands, four CPUs, and memory verified')
                 raise SystemExit(0)

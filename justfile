@@ -13,3 +13,18 @@ boot:
 # Boot and verify userspace, all four CPUs, and memory.
 smoke: build
     python3 scripts/smoke-qemu.py
+
+# Build and open the framebuffer terminal with a USB keyboard.
+gui: build
+    just boot-gui
+
+# Open existing artifacts in the graphical framebuffer console.
+boot-gui:
+    qemu-system-aarch64 -name "HATOS Graphical Terminal - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -append "console=tty1 rdinit=/init hatos.gui=1" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
+
+# Format, lint, test, and document all workspace crates.
+check:
+    cargo fmt --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
