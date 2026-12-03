@@ -27,9 +27,10 @@ ureq = { version = "~3.5", default-features = false, features = ["rustls-no-prov
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 # HATOS: Pure Rust provider, matching hatos-syslog.
 rustls-rustcrypto = "=0.1.0-pre.0"
+tempfile = "3.8"
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-tempfile = "3.8"
 
 [lints]
 workspace = true

@@ -158,6 +158,18 @@ mod tests {
     use super::*;
     use std::process::Command;
     #[test]
+    fn replaced_directory_does_not_match_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stage");
+        std::fs::create_dir(&path).unwrap();
+        let identity = std::fs::symlink_metadata(&path).unwrap();
+        std::fs::rename(&path, tmp.path().join("original")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), "keep").unwrap();
+        assert!(!same_directory(&path, &identity));
+        assert!(path.join("sentinel").exists());
+    }
+    #[test]
     fn empty_clone_and_failure_preserve_destination() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(
@@ -179,6 +191,7 @@ mod tests {
         assert!(std::fs::read_dir(dest).unwrap().next().is_none());
     }
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fetches_from_smart_http() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -201,6 +214,7 @@ mod tests {
         run(&source, &["config", "user.name", "Test"]);
         run(&source, &["config", "user.email", "test@example.org"]);
         std::fs::write(source.join("file"), "hello").unwrap();
+        std::fs::write(source.join(".hgit-mode-probe"), "tracked").unwrap();
         run(&source, &["add", "."]);
         run(&source, &["commit", "-qm", "test"]);
         run(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
@@ -251,6 +265,10 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.join("cloned/file")).unwrap(),
             "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("cloned/.hgit-mode-probe")).unwrap(),
+            "tracked"
         );
         run(&root.join("cloned"), &["fsck", "--strict"]);
         let repo = gix::open(dest).unwrap();
@@ -461,6 +479,13 @@ fn check_clone_paths(repo: &gix::Repository, stage: &std::path::Path) -> Result<
     }
     Ok(())
 }
+
+fn same_directory(path: &std::path::Path, original: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|current| {
+        current.is_dir() && current.dev() == original.dev() && current.ino() == original.ino()
+    })
+}
 /// Clone an anonymous HTTP(S) repository into a private staging directory.
 ///
 /// # Errors
@@ -496,9 +521,7 @@ pub fn clone(
     };
     let dest = cwd.join(directory.map_or_else(guessed, |p| Ok(p.to_owned()))?);
     let existing = match std::fs::symlink_metadata(&dest) {
-        Ok(m) if m.file_type().is_dir() && std::fs::read_dir(&dest)?.next().is_none() => {
-            Some(m.permissions().mode())
-        }
+        Ok(m) if m.file_type().is_dir() && std::fs::read_dir(&dest)?.next().is_none() => Some(m),
         Ok(_) => {
             return Err(Error::msg(format!(
                 "destination path '{}' already exists and is not an empty directory",
@@ -511,19 +534,14 @@ pub fn clone(
     let parent = dest
         .parent()
         .ok_or_else(|| Error::msg("destination has no parent"))?;
-    let mut stage = None;
-    for n in 0..1000u32 {
-        let p = parent.join(format!(".hgit-clone-{}-{n}", std::process::id()));
-        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
-            Ok(()) => {
-                stage = Some(p);
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let stage = stage.ok_or_else(|| Error::msg("could not create clone staging directory"))?;
+    let container = tempfile::Builder::new()
+        .prefix(".hgit-clone-")
+        .tempdir_in(parent)?
+        .keep();
+    let container_identity = std::fs::symlink_metadata(&container)?;
+    let stage = container.join("repo");
+    std::fs::DirBuilder::new().mode(0o700).create(&stage)?;
+    let stage_identity = std::fs::symlink_metadata(&stage)?;
     let result = (|| -> Result<Option<String>> {
         let repo = gix::ThreadSafeRepository::init_opts(
             &stage,
@@ -628,27 +646,56 @@ pub fn clone(
         }
         config.write_to(&mut lock)?;
         lock.commit()?;
-        let mode = if let Some(mode) = existing {
-            mode
+        let mode = if let Some(ref metadata) = existing {
+            metadata.permissions().mode()
         } else {
-            let probe = stage.join(".hgit-mode-probe");
+            let probe = container.join("mode-probe");
             std::fs::DirBuilder::new().mode(0o777).create(&probe)?;
             let mode = std::fs::metadata(&probe)?.permissions().mode();
             std::fs::remove_dir(probe)?;
             mode
         };
+        if !same_directory(&container, &container_identity)
+            || !same_directory(&stage, &stage_identity)
+        {
+            return Err(Error::msg("clone staging directory changed"));
+        }
+        if let Some(ref metadata) = existing
+            && (!same_directory(&dest, metadata) || std::fs::read_dir(&dest)?.next().is_some())
+        {
+            return Err(Error::msg("clone destination changed"));
+        }
         std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(mode))?;
-        std::fs::rename(&stage, &dest)?;
+        if existing.is_some() {
+            std::fs::rename(&stage, &dest)?;
+        } else {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &stage,
+                rustix::fs::CWD,
+                &dest,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+        }
         Ok(branch)
     })();
     match result {
-        Ok(branch) => Ok(CloneOutcome {
-            repo: gix::open_opts(&dest, clone_options())?,
-            directory: dest,
-            branch,
-        }),
+        Ok(branch) => {
+            if same_directory(&container, &container_identity) {
+                let _ = std::fs::remove_dir(&container);
+            }
+            Ok(CloneOutcome {
+                repo: gix::open_opts(&dest, clone_options())?,
+                directory: dest,
+                branch,
+            })
+        }
         Err(error) => {
-            let _ = std::fs::remove_dir_all(stage);
+            if same_directory(&container, &container_identity)
+                && same_directory(&stage, &stage_identity)
+            {
+                let _ = std::fs::remove_dir_all(&container);
+            }
             Err(error)
         }
     }

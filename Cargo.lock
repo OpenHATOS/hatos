@@ -3233,6 +3233,7 @@ dependencies = [
  "clap",
  "gix",
  "gix-transport",
+ "rustix 1.1.6",
  "rustls",
  "rustls-rustcrypto",
  "tempfile",
