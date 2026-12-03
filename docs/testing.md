@@ -203,13 +203,15 @@ scripts exercise, not every error branch in the range.
 | `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
 | `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
 | `hatos-fff/src/lib.rs:19-36` external FFF engine call | Wrapper rejection and CLI error paths are tested. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. F1 closes host FFF engine testing. |
-| `hatos-init/src/journal.rs:106,118` error and final-read exhaustion paths | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
+| `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
 
 D4 was characterized: an invalid frame rolls back the whole batch. D6 was
-characterized without changing teardown. D2 rejects signed or out-of-range
-values, while leading zeros in PRI remain tolerated. T1 rejected committed TLS
-keys and F1 closed host tests of the external FFF engine. These rulings limit
-what the host measurements establish.
+characterized without changing teardown. D2 rejects a frame with an invalid PRI.
+An invalid `sequenceId`, including a signed or out-of-range value, leaves the
+record stored without a deduplication sequence. Leading zeros are tolerated in
+both PRI and an all-digit, in-range `sequenceId`, which is normalized to its
+numeric value. T1 rejected committed TLS keys and F1 closed host tests of the
+external FFF engine. These rulings limit what the host measurements establish.
 
 ## Coverage by crate, measured 2026-12-03
 
