@@ -187,6 +187,15 @@ re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
 Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
 state over SSH, and Flint HDMI frame diffs.
 
+`just smoke-rust-audio` runs [scripts/smoke-rust-audio.py](../scripts/smoke-rust-audio.py)
+against QEMU (`--target qemu`), verifying `/proc/audio` readiness and PCM writes
+to `/dev/audio`. `just smoke-pi3-audio` runs the same script against a live
+Raspberry Pi 3 B (`--target pi3`), verifying `/proc/audio` hardware PWM/DMA
+state (`gpio40=4`, `gpio41=4`, `hw_ready=true`), recording a Logitech C920
+microphone baseline, streaming a real-time 48 kHz 1000 Hz stereo tone to
+`/dev/audio` (asserting `>= +8 dB` RMS rise, dominant `1000 Hz`, and real-time
+pacing), and verifying clean return to baseline silence once playback stops.
+
 ## Before committing
 
 ```sh

@@ -199,6 +199,20 @@ leaving `linux/` untouched. Its current tested capabilities include:
   6 Slint launcher apps (Console, System Monitor, Notes, Uptime Clock, Files,
   About HATOS) verified on physical Pi 3 B HDMI.
 
+- **3.5 mm Analog Audio, GPIO & DMA Engine (Phase 2 — QEMU & physical Raspberry Pi 3 B):**
+  BCM2835 GPIO pin-mux/pull/level driver (`drivers/gpio.rs`, `0x3f20_0000`),
+  BCM2835 scatter-gather DMA controller (`drivers/dma.rs`, `0x3f00_7000`,
+  `TAG_GET_DMA_CHANNELS` channel selection), and 48 kHz 16-bit signed LE stereo
+  PWM0/PWM1 analog audio driver (`drivers/audio.rs`, `0x3f20_c000` + `CM_PWM`
+  `PLLD 500 MHz / 5 = 100 MHz`, `PWM_RNG = 2083` → `48,007.7 Hz`, GPIO40/41
+  `Alt0`, 8-buffer circular DMA ring paced by `DREQ 5` with automatic post-play
+  silence reclamation). Exposed to userspace as `/dev/audio` (blocking real-time
+  paced writes on Pi 3 B; nonblocking software sink in QEMU) and `/proc/audio`
+  live register diagnostics. Verified in QEMU (`just smoke-rust-audio`) and on
+  physical Raspberry Pi 3 B 3.5 mm powered speakers through the Logitech C920
+  webcam microphone (`just smoke-pi3-audio`: `+17 dB` RMS rise at exact
+  `1000 Hz`, returning cleanly to baseline silence after stream end).
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -236,12 +250,14 @@ just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs,
 just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
+just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
 just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
 just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
+just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 

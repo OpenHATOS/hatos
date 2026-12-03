@@ -201,6 +201,7 @@ pub enum FileObject {
     Framebuffer {
         offset: usize,
     },
+    Audio,
     Evdev {
         index: u8,
     },
@@ -273,6 +274,7 @@ impl Drop for FileObject {
             | Self::Null
             | Self::Tty1
             | Self::Framebuffer { .. }
+            | Self::Audio
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::Dir { .. }
@@ -599,6 +601,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "net".into(),
                 kind: d_type::DT_DIR,
             },
+            DirEntry {
+                ino: 11,
+                name: "audio".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -641,6 +648,18 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/net/ip" {
         let data = net::status_text().into_bytes();
         let stat = synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/audio" {
+        let data = drivers::audio::status_text().into_bytes();
+        let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -810,6 +829,13 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            if drivers::audio::is_ready() {
+                entries.push(DirEntry {
+                    ino: 10,
+                    name: "audio".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
                     ino: 6,
@@ -867,6 +893,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                 Err(-errno::ENOENT)
             }
         }
+        "/audio" if drivers::audio::is_ready() => Ok(OpenFile::new(FileObject::Audio, flags)),
         "/input" => {
             let mut entries = Vec::from([
                 DirEntry {
@@ -971,6 +998,14 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             } else if sub == "/net/ip" {
                 let data = net::status_text();
                 Ok(synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len()))
+            } else if sub == "/audio" {
+                let data = drivers::audio::status_text();
+                Ok(synthetic_stat(
+                    11,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
             } else {
                 let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
                 Ok(synthetic_stat(
@@ -1030,6 +1065,11 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/fb0" if drivers::fb::info().is_some() => {
                 let mut st = synthetic_stat(8, 5, file_mode::S_IFCHR | 0o660, 0);
                 st.st_rdev = 29 << 8;
+                Ok(st)
+            }
+            "/audio" if drivers::audio::is_ready() => {
+                let mut st = synthetic_stat(10, 5, file_mode::S_IFCHR | 0o666, 0);
+                st.st_rdev = (14 << 8) | 4;
                 Ok(st)
             }
             "/input/event0" if drivers::hid::is_enabled() => {
@@ -1310,6 +1350,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = 29 << 8;
             Ok(st)
         }
+        FileObject::Audio => {
+            let mut st = synthetic_stat(10, 5, file_mode::S_IFCHR | 0o666, 0);
+            st.st_rdev = (14 << 8) | 4;
+            Ok(st)
+        }
         FileObject::Evdev { index } => {
             let mut st = synthetic_stat(20 + u64::from(*index), 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
@@ -1387,6 +1432,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         FileObject::Null
         | FileObject::Tty1
         | FileObject::Framebuffer { .. }
+        | FileObject::Audio
         | FileObject::MemFile { .. }
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
@@ -1498,7 +1544,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 let n = drivers::pl011::read_rx(dst);
                 if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
-            FileObject::Null | FileObject::Tty1 => Ok(0),
+            FileObject::Null | FileObject::Tty1 | FileObject::Audio => Ok(0),
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::read_at(*offset, dst);
                 *offset += n;
@@ -1552,21 +1598,28 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
 /// # Errors
 /// Returns `-EAGAIN`, `-EPIPE`, `-ENOSPC`, or `-EBADF`.
 pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
+    enum FastWrite {
+        Console,
+        Audio,
+        Inet(Arc<SpinLock<InetSocket>>),
+    }
     let fast_path = {
         let guard = file.object.lock();
         match &*guard {
-            FileObject::Console => Some(None),
-            FileObject::InetSocket(s) => Some(Some(s.clone())),
+            FileObject::Console => Some(FastWrite::Console),
+            FileObject::Audio => Some(FastWrite::Audio),
+            FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
             _ => None,
         }
     };
     if let Some(target) = fast_path {
         let res = match target {
-            None => {
+            FastWrite::Console => {
                 drivers::pl011::write_bytes(src);
                 Ok(src.len())
             }
-            Some(sock) => sock.lock().try_send(src, None),
+            FastWrite::Audio => drivers::audio::try_write_pcm(src),
+            FastWrite::Inet(sock) => sock.lock().try_send(src, None),
         };
         if res == Err(-errno::EAGAIN) {
             file.bump_io_seq();
@@ -1577,7 +1630,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
     let res = {
         let mut obj = file.object.lock();
         match &mut *obj {
-            FileObject::Console | FileObject::InetSocket(_) => unreachable!(),
+            FileObject::Console | FileObject::Audio | FileObject::InetSocket(_) => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::write_at(*offset, src);

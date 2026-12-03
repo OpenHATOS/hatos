@@ -133,6 +133,14 @@ smoke-rust-hid: build-rust-kernel
 smoke-pi3-hid host="192.168.1.91":
     python3 scripts/smoke-rust-hid.py --target pi3 --host "{{host}}"
 
+# Build and verify /dev/audio + /proc/audio in QEMU.
+smoke-rust-audio: build-rust-kernel
+    python3 scripts/smoke-rust-audio.py --target qemu
+
+# Verify 3.5 mm PWM+DMA analog audio on physical Pi 3 B via C920 webcam microphone.
+smoke-pi3-audio host="192.168.1.91":
+    python3 scripts/smoke-rust-audio.py --target pi3 --host "{{host}}"
+
 # Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
 ssh-pi3 host="192.168.1.91":
     ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}

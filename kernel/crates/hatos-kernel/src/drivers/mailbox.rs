@@ -30,6 +30,7 @@ const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
 const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
+const TAG_GET_DMA_CHANNELS: u32 = 0x0006_0001;
 const TAG_FB_ALLOCATE: u32 = 0x0004_0001;
 const TAG_FB_GET_PITCH: u32 = 0x0004_0008;
 const TAG_FB_SET_PHYS_WH: u32 = 0x0004_8003;
@@ -256,6 +257,16 @@ pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_turbo: bool) -> Option<u
 pub fn set_gpio_expander(pin: u32, high: bool) -> bool {
     let mut msg = [8 * 4, 0, TAG_SET_GPIO_STATE, 8, 8, pin, u32::from(high), 0];
     call_property(&mut msg)
+}
+
+/// Query the bitmask of BCM2835 DMA channels available for ARM use (not reserved by `VideoCore`).
+#[must_use]
+pub fn get_dma_channels() -> Option<u32> {
+    let mut msg = [7 * 4, 0, TAG_GET_DMA_CHANNELS, 4, 0, 0, 0];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[5] != 0).then_some(msg[5])
 }
 
 /// Request a linear RGB framebuffer (`width x height x depth` bpp) from `VideoCore`.

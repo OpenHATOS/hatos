@@ -773,3 +773,59 @@ added clean software watchdog reboot:
 - **Verified results on physical Pi 3 B (`192.168.1.91`):**
   - **Zero memory leak:** `MemFree` measured `720,580 kB` (boot) → `720,572 kB` (after 1× `just smoke-pi3-ssh`) → `720,564 kB` (after 2× `just smoke-pi3-ssh`, ~30 SSH sessions!). Launching all 6 Slint apps concurrently used ~64 MiB (`656,240 kB` free), and `/bin/hatosctl restart compositor.service` reclaimed cleanly back to **`720,524 kB`**!
   - **All 6 Slint apps verified on real HDMI via Flint:** Console, System Monitor, Notes (`"Hello from Pi 3 B!"`), Uptime Clock (`00:01:42`), Files (`/` listing), and About HATOS (`Kernel: HATOS-kernel 0.1.0 (aarch64-rust)`).
+
+
+---
+
+## 2026-12-03 09:20 EST — Phase 2 Hardware Audio: BCM2835 GPIO, DMA Engine & 3.5 mm PWM Stereo `/dev/audio`
+
+Implemented native bare-metal 3.5 mm analog stereo audio on the Raspberry Pi 3 B
+and verified real acoustic output live through the Kudzu bench's Logitech C920
+webcam microphone:
+
+- **New hardware drivers (`kernel/crates/hatos-kernel/src/drivers/`):**
+  - `gpio.rs`: BCM2835 GPIO controller (`0x3f20_0000`) supporting `GPFSEL*`
+    alternate-function muxing (`set_function` / `get_function`), `GPLEV*` live
+    pin voltage readback (`read_level`), and `GPPUD`/`GPPUDCLK` pull-up/down
+    bias programming — shared foundation for PWM audio (GPIO40/41), microSD
+    SDHOST (GPIO48–53), and CYW43438 Wi-Fi SDIO (GPIO34–39).
+  - `dma.rs`: BCM2835 scatter-gather DMA engine (`0x3f00_7000`) with
+    32-byte-aligned `DmaControlBlock`, VideoCore uncached bus addressing
+    (`0xc000_0000 | pa`), `TAG_GET_DMA_CHANNELS` (`0x0006_0001`) channel
+    selection (picks full DMA channel 5 on Pi 3 B), and live register snapshot
+    diagnostics.
+  - `audio.rs`: BCM2835 PWM0/PWM1 (`0x3f20_c000`) on GPIO40/41 (`Alt0`) driven
+    by `CM_PWM` (`0x3f10_10a0`, `PLLD 500 MHz / 5 = 100 MHz`, `PWM_RNG1 =
+    PWM_RNG2 = 2083` → exact `48,007.7 Hz` stereo PCM) and an 8-buffer circular
+    DMA ring (512 stereo frames/buffer, `DREQ 5` pacing to `0x7e20_c018`
+    `PWM_FIF1`) with automatic `poll_periodic()` reclamation back to center
+    silence (`1041`) so finished streams never loop.
+  - `vfs/mod.rs`: exposed `/dev/audio` (48 kHz 16-bit signed LE stereo PCM;
+    real-time blocking writes on Pi 3 B, nonblocking software sink in QEMU) and
+    `/proc/audio` hardware diagnostics.
+- **Debugging milestones caught and fixed on real Pi 3 B silicon:**
+  1. **Ring-full idle-jump bug in `reclaim_played()`:** the initial check
+     `self.write_idx == hw_idx && (filled_mask & (1 << write_idx)) == 0`
+     mistook a 100%-full ring (`write_idx` wrapped onto untouched `hw_idx`) for
+     an idle ring, jumping `write_idx` forward and copying `dd` data at 12 MB/s
+     (`18+6` records = 86,016 bytes in 7.8 ms) without real-time pacing! Fixing
+     the check to `self.filled_mask == 0 && self.write_idx == hw_idx` plus
+     clearing sticky `PWM_STA` flags before enable immediately locked `/dev/audio`
+     to exact real-time 48 kHz pacing (4.096 s of PCM took 4.200 s over SSH).
+  2. **Silicon pad-level verification (`GPLEV1`):** streaming full-scale
+     `+32767` vs. `-32768` PCM while polling `/proc/audio` confirmed live
+     `gpio40=4(1) gpio41=4(1)` (`buf[hw]=[2082, ...]`) flipping cleanly to
+     `gpio40=4(0) gpio41=4(0)` (`buf[hw]=[0, ...]`) at the BCM2837 pads.
+  3. **SSH stdin note & overlapping mic capture:** piping raw PCM into non-PTY
+     `ssh ... 'cat > /dev/audio'` stalled on SSH stdin, and sequential tool
+     invocations recorded after playback ended. Synthesizing the 1000 Hz stereo
+     waveform in the guest and overlapping `bench.sh audio` with playback inside
+     `scripts/smoke-rust-audio.py` gave a clean, reproducible bench test.
+- **Verification results (`just check-kernel`, `just smoke-rust-audio`, `just smoke-pi3-audio`):**
+  - Physical Pi 3 B (`/tmp/hatos-bench/base.wav` → `tone1000_live.wav` → `after_tone.wav`,
+    with bench photo `/tmp/hatos-bench/boards.png` showing the 3.5 mm audio cable
+    and lit green ACT LED):
+    - Silent baseline: `rms=-22.5 dBFS`, `peak=-11.4 dBFS`, `dominant=360 Hz`
+    - Live 1000 Hz `/dev/audio` stream: **`rms=-5.4 dBFS` (+17.1 dB!),
+      `peak=-0.3 dBFS`, `dominant=1000 Hz`, `tonality=22888x`**
+    - Post-playback silence: `rms=-22.1 dBFS`, `dominant=360 Hz` (zero looping).
