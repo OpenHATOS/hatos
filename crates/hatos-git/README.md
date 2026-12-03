@@ -4,15 +4,15 @@
 [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`, MIT OR Apache-2.0).
 gitoxide is pure Rust, so the guest build stays free of C. This is original HATOS
 code that uses the unmodified `gix` crates; it is not a copy of `git`.
-The dependency graph also includes ureq and rustls with the pure Rust
-`rustls-rustcrypto` provider for planned network support; clone
-is not yet implemented.
+The network transport uses ureq and rustls with the pure Rust
+`rustls-rustcrypto` provider.
 
 It exists so code can be checked in and reviewed on a HATOS device. It is not a
 replacement for `git`: it covers the local workflow below and nothing else.
 
 | Command | What it does |
 | --- | --- |
+| `hgit clone URL [DIR]` | Clone branches and tags and check out the default branch |
 | `hgit fetch [REMOTE]` | Fetch branches and auto-followed tags |
 | `hgit remote [-v]` | List remote names or URLs |
 | `hgit remote add NAME URL` | Configure an anonymous HTTP(S) remote |
@@ -39,7 +39,7 @@ session inside the QEMU guest.
 
 ## Limits
 
-- **Limited network.** There is no clone or push. Moving work
+- **Limited network.** There is no pull or push. Moving work
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
   roots. Custom CA files and disabling certificate verification are refused.

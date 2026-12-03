@@ -84,4 +84,6 @@ mod net_safe_tree;
 pub use net_safe_tree::check_tree_safe;
 
 mod net;
-pub use net::{FetchUpdate, RefUpdateKind, Remote, fetch, remote_add, remotes};
+pub use net::{
+    CloneOutcome, FetchUpdate, RefUpdateKind, Remote, clone, fetch, remote_add, remotes,
+};

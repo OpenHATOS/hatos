@@ -2,6 +2,11 @@ use clap::Subcommand;
 use hatos_git::Result;
 #[derive(Subcommand)]
 pub enum Network {
+    /// Clone an anonymous HTTP(S) repository
+    Clone {
+        url: String,
+        directory: Option<std::path::PathBuf>,
+    },
     /// Fetch remote branches and tags
     Fetch { remote: Option<String> },
     /// List or add remotes
@@ -17,8 +22,17 @@ pub enum RemoteCommand {
     Add { name: String, url: String },
 }
 pub fn run(command: Network, cwd: &std::path::Path) -> Result<()> {
+    if let Network::Clone { url, directory } = command {
+        let outcome = hatos_git::clone(&url, directory.as_deref(), cwd)?;
+        eprintln!("Cloning into '{}'...", outcome.directory.display());
+        if outcome.branch.is_none() {
+            eprintln!("warning: You appear to have cloned an empty repository.");
+        }
+        return Ok(());
+    }
     let repo = hatos_git::open(cwd)?;
     match command {
+        Network::Clone { .. } => unreachable!("handled above"),
         Network::Fetch { remote } => {
             let (name, updates) = hatos_git::fetch(&repo, remote.as_deref())?;
             if !updates.is_empty() {

@@ -1,5 +1,7 @@
 //! Network operations for anonymous HTTP remotes.
 use crate::{Error, Result};
+use gix::bstr::ByteSlice;
+use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
 use std::sync::atomic::AtomicBool;
 
 fn validate_url(url: &gix::Url) -> Result<()> {
@@ -22,7 +24,7 @@ fn validate_url(url: &gix::Url) -> Result<()> {
     Ok(())
 }
 
-fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Outcome> {
+fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remote::fetch::Outcome> {
     let config = repo.config_snapshot();
     if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
         || config.boolean("http.sslVerify") == Some(false)
@@ -45,6 +47,11 @@ fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Out
             .url(gix::remote::Direction::Fetch)
             .ok_or_else(|| Error::msg("remote has no URL"))?,
     )?;
+    let remote = if clone {
+        remote.with_fetch_tags(gix::remote::fetch::Tags::All)
+    } else {
+        remote
+    };
     let (url, version) = remote
         .sanitized_url_and_version(gix::remote::Direction::Fetch)
         .map_err(|_| Error::msg("invalid remote URL or protocol configuration"))?;
@@ -55,6 +62,12 @@ fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Out
         version,
         false,
     );
+    let mut options = gix::remote::ref_map::Options::default();
+    if clone {
+        options.extra_refspecs.push(
+            gix::refspec::parse("HEAD".into(), gix::refspec::parse::Operation::Fetch)?.to_owned(),
+        );
+    }
     let result = remote
         .to_connection_with_transport(transport)
         .with_credentials(|_| {
@@ -62,10 +75,7 @@ fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Out
                 "authentication is not supported",
             )))
         })
-        .prepare_fetch(
-            gix::progress::Discard,
-            gix::remote::ref_map::Options::default(),
-        )
+        .prepare_fetch(gix::progress::Discard, options)
         .and_then(|p| {
             p.with_reflog_message(gix::remote::fetch::RefLogMessage::Override {
                 message: format!("fetch from {name}").into(),
@@ -92,6 +102,27 @@ mod tests {
     use super::*;
     use std::process::Command;
     #[test]
+    fn empty_clone_and_failure_preserve_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .current_dir(tmp.path())
+                .args(["init", "-q", "--bare", "r.git"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let server = http_server::Server::new(tmp.path().to_owned());
+        let empty = clone(&server.url, Some(std::path::Path::new("empty")), tmp.path()).unwrap();
+        assert!(empty.branch.is_none());
+        let dest = tmp.path().join("existing");
+        std::fs::create_dir(&dest).unwrap();
+        let bad = server.url.replace("r.git", "missing.git");
+        assert!(clone(&bad, Some(&dest), tmp.path()).is_err());
+        assert!(dest.is_dir());
+        assert!(std::fs::read_dir(dest).unwrap().next().is_none());
+    }
+    #[test]
     fn fetches_from_smart_http() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -114,10 +145,21 @@ mod tests {
         run(&source, &["add", "."]);
         run(&source, &["commit", "-qm", "test"]);
         run(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
+        run(
+            root,
+            &["--git-dir=r.git", "symbolic-ref", "HEAD", "refs/heads/main"],
+        );
         let server = http_server::Server::new(root.to_owned());
         run(root, &["init", "-q", "dest"]);
         let dest = root.join("dest");
         run(&dest, &["remote", "add", "origin", &server.url]);
+        let cloned = clone(&server.url, Some(std::path::Path::new("cloned")), root).unwrap();
+        assert_eq!(cloned.branch.as_deref(), Some("main"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("cloned/file")).unwrap(),
+            "hello"
+        );
+        run(&root.join("cloned"), &["fsck", "--strict"]);
         let repo = gix::open(dest).unwrap();
         let (_, updates) = fetch(&repo, Some("origin")).unwrap();
         assert_eq!(updates.len(), 1);
@@ -216,7 +258,7 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
         || branch_remote.unwrap_or_else(|| "origin".to_owned()),
         str::to_owned,
     );
-    let outcome = receive(repo, &name)?;
+    let outcome = receive(repo, &name, false)?;
     let updates = match &outcome.status {
         gix::remote::fetch::Status::Change { update_refs, .. }
         | gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => update_refs,
@@ -273,4 +315,188 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
         });
     }
     Ok((name, result))
+}
+
+/// Result of cloning a repository.
+pub struct CloneOutcome {
+    pub repo: gix::Repository,
+    pub directory: std::path::PathBuf,
+    pub branch: Option<String>,
+}
+/// Clone an anonymous HTTP(S) repository into a private staging directory.
+///
+/// # Errors
+/// Returns an error for unsafe destinations or trees, network errors, or failed writes.
+#[allow(clippy::default_trait_access, clippy::too_many_lines)]
+pub fn clone(
+    url: &str,
+    directory: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Result<CloneOutcome> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let parsed = gix::url::parse(url).map_err(|_| {
+        Error::msg("unsupported URL: hgit supports only http:// and https:// remotes")
+    })?;
+    validate_url(&parsed)?;
+    let guessed = || -> Result<std::path::PathBuf> {
+        let path = std::str::from_utf8(parsed.path.as_ref())
+            .map_err(|_| Error::msg("could not guess a safe directory name; give DIR"))?
+            .trim_end_matches('/');
+        let path = path.strip_suffix("/.git").unwrap_or(path);
+        let name = path.rsplit('/').next().unwrap_or("");
+        let name = name.strip_suffix(".git").unwrap_or(name);
+        if name.is_empty()
+            || [".", "..", ".git"].contains(&name)
+            || name.contains(['/', '\\', '\0'])
+        {
+            return Err(Error::msg(
+                "could not guess a safe directory name; give DIR",
+            ));
+        }
+        Ok(name.into())
+    };
+    let dest = cwd.join(directory.map_or_else(guessed, |p| Ok(p.to_owned()))?);
+    let existing = match std::fs::symlink_metadata(&dest) {
+        Ok(m) if m.file_type().is_dir() && std::fs::read_dir(&dest)?.next().is_none() => {
+            Some(m.permissions().mode())
+        }
+        Ok(_) => {
+            return Err(Error::msg(format!(
+                "destination path '{}' already exists and is not an empty directory",
+                dest.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::msg("destination has no parent"))?;
+    let mut stage = None;
+    for n in 0..1000u32 {
+        let p = parent.join(format!(".hgit-clone-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&p) {
+            Ok(()) => {
+                stage = Some(p);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let stage = stage.ok_or_else(|| Error::msg("could not create clone staging directory"))?;
+    let result = (|| -> Result<Option<String>> {
+        let repo = crate::init(&stage)?;
+        remote_add(&repo, "origin", url)?;
+        let repo = gix::open(&stage)?;
+        let outcome = receive(&repo, "origin", true)?;
+        let head = outcome
+            .ref_map
+            .mappings
+            .iter()
+            .find(|m| m.remote.as_name().is_some_and(|n| n == "HEAD"));
+        let target = head
+            .and_then(|m| m.remote.as_target())
+            .map(ToString::to_string);
+        let head_id = head.and_then(|m| m.remote.as_id()).map(ToOwned::to_owned);
+        let branch = target
+            .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned))
+            .or_else(|| {
+                head_id.and_then(|id| {
+                    let mut names: Vec<_> = outcome
+                        .ref_map
+                        .mappings
+                        .iter()
+                        .filter(|m| m.remote.as_id().is_some_and(|v| v == id))
+                        .filter_map(|m| m.remote.as_name())
+                        .filter_map(|n| {
+                            n.to_str()
+                                .ok()?
+                                .strip_prefix("refs/heads/")
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    names.sort_by_key(|n| (n != "main", n != "master", n.clone()));
+                    names.into_iter().next()
+                })
+            });
+        let branch = if head_id.is_some() { branch } else { None };
+        if let (Some(branch), Some(id)) = (&branch, head_id) {
+            crate::net_safe_tree::check_tree_safe(&repo, id, &stage)?;
+            crate::checkout(&repo, &id.to_string(), false)?;
+            crate::create_branch(&repo, branch, Some(&id.to_string()))?;
+            let target: gix::refs::FullName = format!("refs/heads/{branch}")
+                .try_into()
+                .map_err(|_| Error::msg("invalid default branch"))?;
+            repo.edit_reference(RefEdit {
+                name: "HEAD".try_into().map_err(|_| Error::msg("invalid HEAD"))?,
+                deref: false,
+                change: Change::Update {
+                    log: LogChange {
+                        message: "clone: from origin".into(),
+                        ..Default::default()
+                    },
+                    expected: PreviousValue::MustExistAndMatch(id.into()),
+                    new: gix::refs::Target::Symbolic(target),
+                },
+            })?;
+            let remote_head: gix::refs::FullName = format!("refs/remotes/origin/{branch}")
+                .try_into()
+                .map_err(|_| Error::msg("invalid default branch"))?;
+            repo.edit_reference(RefEdit {
+                name: "refs/remotes/origin/HEAD"
+                    .try_into()
+                    .map_err(|_| Error::msg("invalid remote HEAD"))?,
+                deref: false,
+                change: Change::Update {
+                    log: LogChange::default(),
+                    expected: PreviousValue::MustNotExist,
+                    new: gix::refs::Target::Symbolic(remote_head),
+                },
+            })?;
+        } else if head_id.is_some() {
+            return Err(Error::msg("remote default branch could not be determined"));
+        }
+        let tracking = branch.as_deref().unwrap_or("main");
+        let config_path = repo.git_dir().join("config");
+        let mut lock = gix::lock::File::acquire_to_update_resource(
+            &config_path,
+            gix::lock::acquire::Fail::Immediately,
+            None,
+            Default::default(),
+        )
+        .map_err(|_| Error::msg("config is locked by another process; try again"))?;
+        let mut config =
+            gix::config::File::from_path_no_includes(config_path, gix::config::Source::Local)?;
+        {
+            let mut section = config.section_mut_or_create_new("branch", tracking)?;
+            section.set("remote", "origin")?;
+            section.set("merge", format!("refs/heads/{tracking}"))?;
+        }
+        config.write_to(&mut lock)?;
+        lock.commit()?;
+        let mode = if let Some(mode) = existing {
+            mode
+        } else {
+            let probe = stage.join(".hgit-mode-probe");
+            std::fs::DirBuilder::new().mode(0o777).create(&probe)?;
+            let mode = std::fs::metadata(&probe)?.permissions().mode();
+            std::fs::remove_dir(probe)?;
+            mode
+        };
+        std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(mode))?;
+        std::fs::rename(&stage, &dest)?;
+        Ok(branch)
+    })();
+    match result {
+        Ok(branch) => Ok(CloneOutcome {
+            repo: gix::open(&dest)?,
+            directory: dest,
+            branch,
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(stage);
+            Err(error)
+        }
+    }
 }
