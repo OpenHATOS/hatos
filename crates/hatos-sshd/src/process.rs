@@ -4,17 +4,18 @@ use hatos_russh::{
     Channel, ChannelId,
     server::{Handle, Msg},
 };
-use std::{io, process::Stdio, time::Duration};
+use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
 };
 
-fn shell_command(command: Option<String>, has_pty: bool) -> tokio::process::Command {
-    let mut child_command = tokio::process::Command::new("/bin/brush");
+fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio::process::Command {
+    let mut child_command = tokio::process::Command::new(shell);
     child_command
         .kill_on_drop(true)
         .args(["--noprofile", "--norc", "--no-config"])
+        .env_remove("HATOS_NOTIFY_SOCKET")
         .env("PATH", "/bin")
         .env("SHELL", "/bin/brush")
         .env("PS1", "hatos> ")
@@ -35,9 +36,10 @@ pub async fn run(
     handle: Handle,
     command: Option<String>,
     terminal: Option<(pty::Master, std::fs::File, String)>,
+    shell: &Path,
 ) -> io::Result<()> {
     let id = channel.id();
-    let mut child_command = shell_command(command, terminal.is_some());
+    let mut child_command = shell_command(shell, command, terminal.is_some());
     // Keep the channel open until finish sends the exit status after output drains.
     let (mut ssh_input, ssh_output) = channel.split();
     let mut ssh_write = ssh_output.make_writer();
@@ -158,4 +160,86 @@ pub async fn finish(handle: &Handle, id: ChannelId, status: u32) {
     let _ = handle.exit_status_request(id, status).await;
     let _ = handle.eof(id).await;
     let _ = handle.close(id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_command;
+    use std::path::Path;
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn exec_command_is_one_argument_to_dash_c() {
+            let cmd = shell_command(Path::new("/test/shell"), Some("echo hello".into()), false);
+            assert_eq!(cmd.as_std().get_program(), "/test/shell");
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", "echo hello"]
+            );
+        }
+        #[test]
+        fn pty_shell_adds_input_backend_vt() {
+            let cmd = shell_command(Path::new("/bin/brush"), None, true);
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "--input-backend=vt"]
+            );
+            let plain = shell_command(Path::new("/bin/brush"), None, false);
+            assert_eq!(
+                plain.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config"]
+            );
+            let env = plain.as_std().get_envs().collect::<Vec<_>>();
+            assert!(env.contains(&("PATH".as_ref(), Some("/bin".as_ref()))));
+            assert!(env.contains(&("HOME".as_ref(), Some("/".as_ref()))));
+            assert!(env.contains(&("USER".as_ref(), Some("hatos".as_ref()))));
+            assert!(env.contains(&("HISTFILE".as_ref(), Some("".as_ref()))));
+            assert_eq!(plain.as_std().get_current_dir(), Some(Path::new("/")));
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn hostile_command_text_is_never_split_or_expanded() {
+            let hostile = shell_command(
+                Path::new("/bin/brush"),
+                Some("$(reboot); rm -rf /".into()),
+                false,
+            );
+            assert_eq!(
+                hostile.as_std().get_args().collect::<Vec<_>>(),
+                [
+                    "--noprofile",
+                    "--norc",
+                    "--no-config",
+                    "-c",
+                    "$(reboot); rm -rf /"
+                ]
+            );
+            let leading = shell_command(Path::new("/bin/brush"), Some("-leading".into()), false);
+            assert_eq!(
+                leading.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", "-leading"]
+            );
+            let long = "x".repeat(4096);
+            let command = shell_command(Path::new("/bin/brush"), Some(long.clone()), false);
+            assert_eq!(
+                command.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", long.as_str()]
+            );
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn notify_socket_does_not_leak_into_shells() {
+            let cmd = shell_command(Path::new("/bin/brush"), None, false);
+            assert!(
+                cmd.as_std()
+                    .get_envs()
+                    .any(|(key, value)| key == "HATOS_NOTIFY_SOCKET" && value.is_none())
+            );
+        }
+    }
 }

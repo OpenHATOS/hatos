@@ -9,5 +9,8 @@ description = "Live guest sensor and resource readings for HATOS"
 publish = false
 [dependencies]
 libc = "0.2"
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"
 [lints]
 workspace = true

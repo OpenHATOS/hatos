@@ -89,11 +89,87 @@ pub fn gateway(name: &str, gateway: Ipv4Addr) -> io::Result<()> {
 }
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn interface_names_cannot_overrun_the_abi_buffer() {
-        assert!(super::request("").is_err());
-        assert!(super::request("abcdefghijklmnop").is_err());
-        assert!(super::request("eth0\0oops").is_err());
-        assert!(super::request("eth0").is_ok());
+    use super::{address, apply, number, request, sockaddr, up};
+    use std::net::Ipv4Addr;
+
+    mod positive {
+        use super::*;
+
+        #[test]
+        fn interface_name_boundaries() {
+            assert!(request("abcdefghijklmno").is_ok());
+        }
+
+        #[test]
+        fn sockaddr_encodes_family_and_network_order_bytes() {
+            let addr = sockaddr(Ipv4Addr::new(10, 0, 2, 15));
+            assert_eq!(i32::from(addr.sa_family), libc::AF_INET);
+            assert_eq!(addr.sa_data[2..6], [10, 0, 2, 15]);
+        }
+    }
+
+    mod negative {
+        use super::*;
+
+        #[test]
+        fn interface_name_at_sixteen_bytes_is_rejected() {
+            assert!(request("abcdefghijklmnop").is_err());
+        }
+
+        #[test]
+        fn empty_interface_name_is_rejected() {
+            assert!(request("").is_err());
+        }
+
+        #[test]
+        fn nul_interface_name_is_rejected() {
+            assert!(request("eth0\0oops").is_err());
+        }
+
+        fn assert_interface_absent() {
+            let mut req = request("hatos-none0").unwrap();
+            assert_eq!(
+                apply(libc::SIOCGIFFLAGS, &mut req)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ENODEV)
+            );
+        }
+
+        #[test]
+        fn up_on_a_missing_interface_fails_without_creating_it() {
+            assert_interface_absent();
+            assert_eq!(
+                up("hatos-none0").unwrap_err().raw_os_error(),
+                Some(libc::ENODEV)
+            );
+            assert_interface_absent();
+        }
+
+        #[test]
+        fn address_on_a_missing_interface_fails_without_creating_it() {
+            assert_interface_absent();
+            let error = address(
+                "hatos-none0",
+                Ipv4Addr::new(10, 0, 2, 15),
+                Ipv4Addr::new(255, 255, 255, 0),
+            )
+            .unwrap_err();
+            // Linux may check capability before looking up the interface.
+            assert!(matches!(
+                error.raw_os_error(),
+                Some(libc::EPERM | libc::ENODEV)
+            ));
+            assert_interface_absent();
+        }
+    }
+
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn number_conversion_overflow_is_an_error_not_a_wrap() {
+            assert!(number::<u8>(256).is_err());
+        }
     }
 }

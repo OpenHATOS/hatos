@@ -158,4 +158,20 @@ mod tests {
             assert!(p(&args).is_err(), "{args:?}");
         }
     }
+    #[test]
+    fn usage_errors_for_every_documented_command() {
+        for input in [
+            &["a", "b", "c"][..],
+            &["start"][..],
+            &["status", "a", "b"][..],
+            &["unknown"][..],
+            &[""][..],
+            &["poweroff", "a"][..],
+            &["status", "--follow"][..],
+            &["logs", "a", "b"][..],
+            &["logs", "-f", "-f"][..],
+        ] {
+            assert!(p(input).is_err(), "{input:?}");
+        }
+    }
 }

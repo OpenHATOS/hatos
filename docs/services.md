@@ -155,9 +155,16 @@ on `127.0.0.1:6514`. QEMU user networking exposes that host address to the guest
 as `10.0.2.2`. The guest sends RFC 5424 syslog messages over RFC 5425 TLS (rustls with the pure Rust `rustls-rustcrypto` provider, so the guest compiles no C; tested with the P-256 development certificates) with
 octet-counted framing. Both peers authenticate with certificates issued by a
 dedicated development CA. The guest checks the collector certificate against the
-configured IP address. Each boot has its own hostname suffix and syslog sequence
-numbers, which the collector uses to suppress retries while those entries remain
-in SQLite. [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.html) ·
+configured IP address. Each boot uses a hostname of `hatos-` followed by 32
+lowercase hexadecimal digits and has its own syslog sequence numbers. The collector
+deduplicates on `(host, sequenceId)` while entries remain in SQLite. A hostname
+with a 36-character UUID-form suffix is stored without a sequence and is not
+deduplicated; this changes the collector's previous recognition of that form.
+The collector accepts only ASCII digits in PRI and sequenceId; it still tolerates
+a leading zero in PRI. A non-numeric sequenceId is stored without a sequence.
+Only sequenceId values from 1 through 2147483647 are used for deduplication;
+out-of-range values are stored without a sequence.
+[RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.html) ·
 [RFC 5425](https://www.rfc-editor.org/rfc/rfc5425.html)
 
 The installer creates development credentials under
@@ -173,8 +180,12 @@ For another receiver, set `HATOS_JOURNAL_FORWARD` to its IP and port and
 existing clock.
 
 The forwarder retries from the guest's retained journal when the receiver becomes
-unreachable. A long outage or burst can evict entries from the 4,096-entry ring
-before delivery. Kudzu commits received frames before completing the TLS close.
+unreachable, reading a retried page again at the same cursor. A long outage or
+burst can evict entries from the 4,096-entry ring before delivery. Kudzu commits
+received frames before completing the TLS close. A timeout between frames is an
+RFC 5425 §4.4 idle closure and is acknowledged with `close_notify`. A timeout
+inside a frame closes without `close_notify`, so the forwarder resends the page;
+collector deduplication drops frames already stored from that page.
 Other syslog receivers may use different storage semantics. An abrupt VM exit
 can lose entries still in the guest.
 

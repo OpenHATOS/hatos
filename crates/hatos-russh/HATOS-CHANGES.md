@@ -13,7 +13,7 @@ comment. This list satisfies the Apache-2.0 requirement to state changes.
 | `src/cipher/mod.rs` | The two AES-GCM key sizes are local constants instead of `ring` statics | |
 | `src/lib.rs` | Removed the `compile_error!` that demanded a `ring` or `aws-lc-rs` feature, and the matching `cfg` | There is one backend now |
 | `src/lib.rs` | The `deny(clippy::unwrap_used, expect_used, indexing_slicing, panic)` attribute applies outside tests only (`cfg_attr(not(test), ...)`) | Upstream's own test code violates it, so `cargo clippy --all-targets` failed |
-| `Cargo.toml` `[lib]` | `doctest = false`. Doc examples name `hatos_russh` but are not compiled | The examples need fixture files and dev-dependencies (`tokio-stream`, `russh-sftp`) that are not vendored |
+| `Cargo.toml` `[lib]` | `doctest = false`. Doc examples name `hatos_russh` but are not compiled | The examples need fixture files and dev-dependencies (`tokio-stream`, `russh-sftp`) that are not vendored. `cargo test --doc --workspace` ignores `doctest = false`, so `just check` passes `--exclude hatos-russh` |
 | `src/helpers.rs` | `map_err` and one test are no longer behind a backend `cfg` | Same |
 | `Cargo.toml` `[lints]` | Workspace lints do not apply | Keeps vendored code close to upstream |
 | Formatting | `cargo fmt` applied to files that were edited | The workspace enforces `cargo fmt --check` |

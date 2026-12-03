@@ -65,7 +65,7 @@ continue normally.
 When focus changes, the old client's keyboard/pointer leave events are sent,
 the new client gets enter events, and held keyboard keys are suppressed across
 the transition until released. Both Super keys are global launcher shortcuts.
-The client clears its simple shift state on keyboard focus changes.
+The client tracks left and right Shift and Ctrl independently, keeping each modifier active until both keys are released. It clears modifier state on keyboard focus changes.
 
 The compositor draws a small software cursor over the selected cached frame,
 restoring only the old cursor rectangle and drawing the new one.
@@ -100,7 +100,7 @@ apps are focused directly.
 
 The compositor retains child handles and reaps app exits. An exited app loses
 its cached state; a later tile click launches a fresh process. If the foreground
-app exits, focus returns to the launcher. If the launcher exits, it is restarted.
+app exits, focus returns to the launcher. If the launcher exits, it is restarted; if the respawn fails, the compositor logs `APP REJECT` once and retries about once a second. When an app cannot be started, the compositor writes its id to `/run/hatos/rejected` and the launcher status line reads "Could not open <id>" until a later launch succeeds.
 Ordinary compositor error cleanup stops its owned app processes. PID 1 manages
 `compositor.service`, cleans up its process group, and restarts it within its
 configured start limit. It also reaps adopted children. See
@@ -140,3 +140,6 @@ not receive keys sent to Monitor.
 
 See [testing](testing.md) for logs and screenshots, and
 [troubleshooting](troubleshooting.md) for host key grabs or input failures.
+
+The launcher status reports the number of applications in the catalog and the
+number of running entries other than the launcher.

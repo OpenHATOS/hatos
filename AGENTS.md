@@ -54,4 +54,4 @@ customize it (for example to remove C dependencies), follow this pattern:
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 
-- Stay on main and commit verified changes there until the user requests otherwise.
+- Do not create or switch branches or worktrees without the user's direction. Commit verified changes on the current branch; if you start in a worktree or branch, stay there.

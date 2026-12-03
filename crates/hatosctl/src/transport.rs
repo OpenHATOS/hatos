@@ -1,16 +1,45 @@
 use crate::{SocketPath, logs::JournalSource};
 use hatos_service::{JournalPage, Request, Response};
-use std::{error::Error, io, os::unix::net::UnixDatagram, path::Path, time::Duration};
+use std::{
+    error::Error,
+    io,
+    os::unix::{fs::FileTypeExt, net::UnixDatagram},
+    path::Path,
+    time::Duration,
+};
+/// How long to wait for the service manager to answer a request.
+pub const TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Control {
     socket: UnixDatagram,
     _cleanup: SocketPath,
 }
 impl Control {
+    #[cfg(test)]
     pub fn connect(runtime: &Path) -> Result<Self, Box<dyn Error>> {
+        Self::connect_with(runtime, TIMEOUT)
+    }
+    /// Binds this process's client socket under `runtime`, removing only a stale socket left at that path.
+    pub fn connect_with(runtime: &Path, timeout: Duration) -> Result<Self, Box<dyn Error>> {
         let path = runtime.join(format!("client-{}.sock", std::process::id()));
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_socket() => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("unexpected entry at {}", path.display()),
+                )
+                .into());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         let socket = UnixDatagram::bind(&path)?;
         let cleanup = SocketPath(path);
-        socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        socket.set_read_timeout(Some(timeout))?;
         socket.connect(runtime.join("control.sock"))?;
         Ok(Self {
             socket,
