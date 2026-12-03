@@ -8,7 +8,9 @@
 mod branch;
 mod commit;
 mod diff;
+mod pathspec;
 mod status;
+mod worktree;
 
 pub use branch::{branches, checkout, create_branch};
 pub use commit::{LogEntry, add, commit, log};

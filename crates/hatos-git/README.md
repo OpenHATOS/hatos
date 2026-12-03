@@ -29,7 +29,8 @@ global Git configuration, or from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 the result with the host `git` command: `git fsck --strict`, `git log`,
 `git ls-files -s` (file modes and symlinks), `git status --short` and `git diff`
 output all match. `just smoke-ssh` also runs a commit, diff, branch and checkout
-session inside the QEMU guest.
+session inside the QEMU guest. `tests/everyday.rs` also checks diffs of
+dangling symbolic links.
 
 ## Limits
 
@@ -43,6 +44,8 @@ session inside the QEMU guest.
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
+- **Diff worktree paths** reject symbolic-link parent directories; leaf links are
+  read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,
   which `hgit` does not print, and in the exact choice among equally good diffs
   for some inputs.

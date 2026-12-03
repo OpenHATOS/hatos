@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Side {
+pub(crate) struct Side {
     bytes: Vec<u8>,
     executable: bool,
     id: gix::ObjectId,
@@ -119,6 +119,26 @@ fn blob_side(repo: &gix::Repository, id: gix::ObjectId, executable: bool) -> Res
     })
 }
 
+pub(crate) fn worktree_side(
+    repo: &gix::Repository,
+    root: &Path,
+    path: &str,
+) -> Result<Option<Side>> {
+    let (bytes, executable) = match crate::worktree::classify(root, path)? {
+        crate::worktree::Entry::Missing | crate::worktree::Entry::Dir => return Ok(None),
+        crate::worktree::Entry::File { executable } => {
+            (std::fs::read(root.join(path))?, executable)
+        }
+        crate::worktree::Entry::Symlink(bytes) => (bytes, false),
+    };
+    let id = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes)?;
+    Ok(Some(Side {
+        bytes,
+        executable,
+        id,
+    }))
+}
+
 /// Unified diff of unstaged changes (index to working tree), or with `cached`
 /// of staged changes (HEAD to index). `specs` limit the paths; an empty list
 /// means everything. Untracked files are not shown, as in `git diff`.
@@ -177,24 +197,7 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
             ) {
                 continue;
             }
-            let absolute = root.join(&entry.path);
-            let new = match std::fs::symlink_metadata(&absolute) {
-                Ok(metadata) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let bytes = std::fs::read(&absolute)?;
-                    let id = gix::objs::compute_hash(
-                        repo.object_hash(),
-                        gix::object::Kind::Blob,
-                        &bytes,
-                    )?;
-                    Some(Side {
-                        bytes,
-                        executable: metadata.permissions().mode() & 0o111 != 0,
-                        id,
-                    })
-                }
-                Err(_) => None,
-            };
+            let new = worktree_side(repo, &root, &entry.path)?;
             (from_index(&entry.path)?, new)
         };
         if old.is_none() && new.is_none() {
