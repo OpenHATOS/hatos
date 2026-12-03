@@ -16,7 +16,13 @@ so changes stay small, tested, and documented. Please read the
      flex bison bc dtc qemu-system-aarch64 python3
    ```
 
-3. Clone with the kernel submodule:
+3. Install nextest for `just check`:
+
+   ```sh
+   cargo install cargo-nextest --locked
+   ```
+
+4. Clone with the kernel submodule:
 
    ```sh
    git clone --recurse-submodules https://github.com/kerryhatcher/hatos.git
@@ -28,7 +34,7 @@ so changes stay small, tested, and documented. Please read the
 | Command | Purpose |
 | --- | --- |
 | `just build` | Build apps, initramfs, kernel, and device trees |
-| `just check` | `cargo fmt --check`, clippy, tests, and rustdoc |
+| `just check` | `cargo fmt --check`, clippy, nextest, doctests, and rustdoc |
 | `just smoke` | Headless boot, CPUs, and memory |
 | `just smoke-wayland` | Wayland rendering and keyboard input |
 | `just smoke-launcher` | Launcher clicks, Super key, retained app state |

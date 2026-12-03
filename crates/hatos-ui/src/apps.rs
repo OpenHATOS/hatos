@@ -1,24 +1,68 @@
 //! Application roles and launcher control; display transport remains in the backend.
 use crate::{App, AppEntry};
 use slint::ComponentHandle;
-use std::{fs, io, os::unix::net::UnixDatagram, rc::Rc};
+use std::{collections::BTreeMap, fs, io, os::unix::net::UnixDatagram, path::Path, rc::Rc};
 
 pub fn request(id: &str) -> io::Result<()> {
+    request_to(Path::new("/run/hatos/launch"), id)
+}
+fn request_to(socket: &Path, id: &str) -> io::Result<()> {
     if id != "launcher" && hatos_apps::find(id).is_none() {
         return Err(io::Error::other("unknown app"));
     }
-    UnixDatagram::unbound()?.send_to(id.as_bytes(), "/run/hatos/launch")?;
+    UnixDatagram::unbound()?.send_to(id.as_bytes(), socket)?;
     Ok(())
+}
+fn parse_running(text: &str) -> BTreeMap<&str, &str> {
+    let mut result = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((id, pid)) = line.split_once(' ') {
+            result.entry(id).or_insert(pid);
+        }
+    }
+    result
+}
+fn launcher_status(running: &str, rejected: &str, catalog: &[hatos_apps::AppSpec]) -> String {
+    let catalog_len = catalog.len();
+    let count = running
+        .lines()
+        .filter(|line| !line.starts_with("launcher "))
+        .count();
+    if !rejected.is_empty() {
+        return format!("Could not open {rejected}. {count} running.");
+    }
+    format!("{catalog_len} applications / {count} running. Click to launch or resume.")
+}
+fn parse_uptime(text: &str) -> Option<u64> {
+    let token = text.split_whitespace().next()?;
+    let (seconds, fraction) = token.split_once('.').unwrap_or((token, "0"));
+    if seconds.is_empty()
+        || fraction.is_empty()
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seconds.parse().ok()
+}
+fn format_uptime(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+fn uptime_display(text: Option<&str>) -> String {
+    text.and_then(parse_uptime)
+        .map_or_else(|| "--:--:--".to_owned(), format_uptime)
 }
 pub fn entries() -> slint::ModelRc<AppEntry> {
     let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
     let values: Vec<_> = hatos_apps::APPS
         .iter()
         .map(|app| {
-            let pid = running.lines().find_map(|line| {
-                let (id, pid) = line.split_once(' ')?;
-                (id == app.id).then_some(pid)
-            });
+            let pid = parse_running(&running).get(app.id).copied();
             AppEntry {
                 id: app.id.into(),
                 name: app.name.into(),
@@ -65,35 +109,132 @@ pub fn update(app: &App, role: &str) {
         let snapshot = fs::read_to_string("/run/hatos/running").unwrap_or_default();
         if app.get_running_snapshot().as_str() != snapshot {
             app.set_entries(entries());
-            app.set_running_snapshot(snapshot.into());
+            app.set_running_snapshot(snapshot.clone().into());
         }
-        let count = fs::read_to_string("/run/hatos/running")
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| !line.starts_with("launcher "))
-            .count();
-        app.set_launch_status(
-            format!("6 applications / {count} running. Click to launch or resume.").into(),
-        );
+        let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
+        let rejected = fs::read_to_string("/run/hatos/rejected").unwrap_or_default();
+        app.set_launch_status(launcher_status(&running, &rejected, &hatos_apps::APPS).into());
     }
     if role == "clock" {
-        let seconds = fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|s| {
-                s.split_whitespace()
-                    .next()
-                    .and_then(|s| s.split('.').next())
-                    .and_then(|s| s.parse::<u64>().ok())
-            })
-            .unwrap_or_default();
-        app.set_big_value(
-            format!(
-                "{:02}:{:02}:{:02}",
-                seconds / 3600,
-                seconds / 60 % 60,
-                seconds % 60
-            )
-            .into(),
-        );
+        let uptime = fs::read_to_string("/proc/uptime").ok();
+        app.set_big_value(uptime_display(uptime.as_deref()).into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    mod positive {
+        use super::*;
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn uptime_round_trips_seconds(seconds in prop_oneof![0u64..10000, any::<u64>()]) {
+                prop_assert_eq!(parse_uptime(&format!("{seconds}.42 0.00")), Some(seconds));
+            }
+        }
+
+        #[test]
+        fn request_to_sends_exactly_the_id_bytes() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("socket");
+            let socket = UnixDatagram::bind(&path).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+                .unwrap();
+            for (id, expected) in [("notes", &b"notes"[..]), ("launcher", &b"launcher"[..])] {
+                request_to(&path, id).unwrap();
+                let mut buf = [0; 64];
+                let n = socket.recv(&mut buf).unwrap();
+                assert_eq!(&buf[..n], expected);
+            }
+        }
+        #[test]
+        fn parse_running_maps_ids_to_pids() {
+            assert_eq!(
+                parse_running("notes 123\nclock 456\n")
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                vec![("clock", "456"), ("notes", "123")]
+            );
+        }
+        #[test]
+        fn launcher_status_reports_a_rejected_launch() {
+            assert_eq!(
+                launcher_status("launcher 1\nclock 3\n", "notes", &hatos_apps::APPS),
+                "Could not open notes. 1 running."
+            );
+        }
+        #[test]
+        fn launcher_status_counts_running_excluding_launcher() {
+            assert_eq!(
+                launcher_status("launcher 1\nnotes 2\nclock 3\n", "", &hatos_apps::APPS),
+                format!(
+                    "{} applications / 2 running. Click to launch or resume.",
+                    hatos_apps::APPS.len()
+                )
+            );
+        }
+        #[test]
+        fn format_uptime_examples() {
+            assert_eq!(format_uptime(0), "00:00:00");
+            assert_eq!(format_uptime(3661), "01:01:01");
+            assert_eq!(format_uptime(360_000), "100:00:00");
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn request_to_rejects_unknown_ids_without_touching_the_socket() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("socket");
+            let socket = UnixDatagram::bind(&path).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            for id in ["bogus", "/bin/sh", "console --x", ""] {
+                assert!(request_to(&path, id).is_err());
+                assert_eq!(
+                    socket.recv(&mut [0; 64]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+            assert!(request_to(&dir.path().join("missing"), "notes").is_err());
+        }
+        #[test]
+        fn parse_running_characterizes_malformed_lines_and_duplicates() {
+            let parsed = parse_running("\nmissing\nnotes 10\nnotes 20\n clock 30\nclock  40\n");
+            assert_eq!(parsed.get("missing"), None);
+            assert_eq!(parsed.get("notes"), Some(&"10"));
+            assert_eq!(parsed.get(""), Some(&"clock 30"));
+            assert_eq!(parsed.get("clock"), Some(&" 40"));
+        }
+        #[test]
+        fn parse_uptime_rejects_garbage() {
+            for text in ["", "abc", "-5.0", "1e99"] {
+                assert_eq!(parse_uptime(text), None);
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn uptime_unreadable_is_not_displayed_as_zero() {
+            assert_eq!(uptime_display(None), "--:--:--");
+            assert_eq!(uptime_display(Some("0.bad 0.00")), "--:--:--");
+            assert_eq!(uptime_display(Some("0.00 0.00")), "00:00:00");
+        }
+        #[test]
+        fn launcher_status_uses_catalog_length() {
+            let catalog: [hatos_apps::AppSpec; 7] = std::array::from_fn(|_| hatos_apps::AppSpec {
+                id: "fixture",
+                name: "Fixture",
+                description: "Fixture",
+            });
+            assert_eq!(
+                launcher_status("", "", &catalog),
+                "7 applications / 0 running. Click to launch or resume."
+            );
+        }
     }
 }

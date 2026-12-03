@@ -189,10 +189,6 @@ impl Sampler {
     unsafe_code,
     reason = "POSIX statvfs writes a platform-defined filesystem statistics structure"
 )]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Filesystem byte ratios tolerate floating-point rounding"
-)]
 fn filesystem(path: &Path) -> Option<(f64, f64)> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -203,16 +199,24 @@ fn filesystem(path: &Path) -> Option<(f64, f64)> {
     }
     // SAFETY: Successful statvfs initialized the complete structure.
     let stats = unsafe { stats.assume_init() };
-    if stats.f_blocks == 0 || stats.f_frsize == 0 || stats.f_bfree > stats.f_blocks {
+    filesystem_counters(stats.f_blocks, stats.f_frsize, stats.f_bfree)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Filesystem byte ratios tolerate floating-point rounding"
+)]
+fn filesystem_counters(blocks: u64, fragment_size: u64, free: u64) -> Option<(f64, f64)> {
+    if blocks == 0 || fragment_size == 0 || free > blocks {
         return None;
     }
-    let total = stats.f_blocks as f64 * stats.f_frsize as f64;
-    let used = (stats.f_blocks - stats.f_bfree) as f64 * stats.f_frsize as f64;
+    let total = blocks as f64 * fragment_size as f64;
+    let used = (blocks - free) as f64 * fragment_size as f64;
     Some((used, total))
 }
 #[cfg(test)]
 mod tests {
-    use super::{cpu, cpu_usage, memory};
+    use super::{cpu, cpu_usage, filesystem_counters, memory};
     #[test]
     fn cpu_counts_guest_ticks_once_and_uses_deltas() -> Result<(), &'static str> {
         let before = cpu("cpu 10 0 10 80 0 0 0 0 5 0").ok_or("before")?;
@@ -236,6 +240,217 @@ mod tests {
             "MemTotal: NaN\nMemAvailable: 0",
         ] {
             assert!(memory(text).is_none());
+        }
+    }
+
+    use super::{Cpu, Sampler, field};
+    use proptest::prelude::*;
+    use std::{fs, path::Path};
+
+    fn write(root: &Path, path: &str, contents: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn fixture() -> (tempfile::TempDir, Sampler) {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "proc/stat", "cpu 10 0 10 80 0 0 0 0\n");
+        write(
+            dir.path(),
+            "proc/meminfo",
+            "MemTotal: 1024 kB\nMemAvailable: 256 kB\n",
+        );
+        write(
+            dir.path(),
+            "sys/class/thermal/thermal_zone0/type",
+            "cpu-thermal\n",
+        );
+        write(
+            dir.path(),
+            "sys/class/thermal/thermal_zone0/temp",
+            "42500\n",
+        );
+        fs::create_dir(dir.path().join("run")).unwrap();
+        let sampler = Sampler {
+            root: dir.path().to_path_buf(),
+            previous_cpu: None,
+        };
+        (dir, sampler)
+    }
+
+    mod positive {
+        use super::*;
+
+        #[test]
+        fn cpu_idle_delta_equal_to_total_returns_zero() {
+            let before = Cpu {
+                total: 100,
+                idle: 60,
+            };
+            let after = Cpu {
+                total: 120,
+                idle: 80,
+            };
+            assert_eq!(cpu_usage(before, after), Some(0.0));
+        }
+
+        #[test]
+        fn filesystem_free_equal_to_capacity_returns_zero_used() {
+            assert_eq!(filesystem_counters(10, 4, 10), Some((0.0, 40.0)));
+        }
+
+        #[test]
+        fn sampler_reads_a_fake_root_end_to_end() {
+            let (dir, mut sampler) = fixture();
+            let first = sampler.sample();
+            assert!(!first[1].available);
+            assert_eq!(first[1].detail, "Waiting for two valid samples");
+            assert_eq!(first[0].value, "42.5 C");
+            assert!(first[0].available && first[2].available && first[3].available);
+            write(dir.path(), "proc/stat", "cpu 30 0 20 150 0 0 0 0\n");
+            let second = sampler.sample();
+            assert!(second[1].available);
+            assert_eq!(second[1].value, "30.0%");
+            assert!((0.0..=1.0).contains(&second[1].fraction));
+            assert!(second[0].available && second[2].available && second[3].available);
+        }
+
+        #[test]
+        fn temperature_skips_non_cpu_zones() {
+            let (dir, sampler) = fixture();
+            write(
+                dir.path(),
+                "sys/class/thermal/thermal_zone0/type",
+                "gpu-thermal",
+            );
+            write(dir.path(), "sys/class/thermal/thermal_zone0/temp", "90000");
+            write(
+                dir.path(),
+                "sys/class/thermal/thermal_zone1/type",
+                "cpu-thermal",
+            );
+            write(dir.path(), "sys/class/thermal/thermal_zone1/temp", "42500");
+            let reading = sampler.temperature();
+            assert!(reading.available);
+            assert_eq!(reading.value, "42.5 C");
+        }
+    }
+
+    mod negative {
+        use super::*;
+
+        #[test]
+        fn filesystem_zero_blocks_is_rejected() {
+            assert_eq!(filesystem_counters(0, 4, 0), None);
+        }
+
+        #[test]
+        fn filesystem_zero_fragment_size_is_rejected() {
+            assert_eq!(filesystem_counters(10, 0, 5), None);
+        }
+
+        #[test]
+        fn filesystem_free_above_capacity_is_rejected() {
+            assert_eq!(filesystem_counters(10, 4, 11), None);
+        }
+
+        #[test]
+        fn cpu_rejects_malformed_lines() {
+            for input in [
+                "cpu 1 2 3 4 5 6 7",
+                "cpu 1 2 3 4 5 6 7 bad",
+                "cpu0 1 2 3 4 5 6 7 8",
+                "cpu 18446744073709551615 1 0 0 0 0 0 0",
+            ] {
+                assert!(cpu(input).is_none(), "{input}");
+            }
+        }
+
+        #[test]
+        fn field_rejects_nan_inf_negative_and_empty_values() {
+            for value in ["NaN", "inf", "-inf", "-1", ""] {
+                assert!(
+                    field(&format!("MemTotal: {value}"), "MemTotal").is_none(),
+                    "{value}"
+                );
+            }
+        }
+
+        #[test]
+        fn garbage_temperature_falls_through_to_unavailable() {
+            let (dir, sampler) = fixture();
+            for value in ["abc", "", "99999999999"] {
+                write(dir.path(), "sys/class/thermal/thermal_zone0/temp", value);
+                let reading = sampler.temperature();
+                assert!(!reading.available);
+                assert_eq!(reading.value, "Unavailable");
+            }
+        }
+
+        #[test]
+        fn memory_available_greater_than_total_is_rejected() {
+            assert!(memory("MemTotal: 1024 kB\nMemAvailable: 1025 kB").is_none());
+        }
+    }
+
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn temperature_extremes_are_clamped() {
+            let (dir, sampler) = fixture();
+            for (input, value, fraction) in [("-5000", "-5.0 C", 0.0), ("200000", "200.0 C", 1.0)] {
+                write(dir.path(), "sys/class/thermal/thermal_zone0/temp", input);
+                let reading = sampler.temperature();
+                assert!(reading.available);
+                assert_eq!(reading.value, value);
+                assert_eq!(reading.fraction, fraction);
+            }
+        }
+
+        #[test]
+        fn cpu_counter_wrap_or_reset_is_unavailable_not_negative() {
+            let (dir, mut sampler) = fixture();
+            assert!(!sampler.sample()[1].available);
+            write(dir.path(), "proc/stat", "cpu 1 0 1 8 0 0 0 0\n");
+            let reading = &sampler.sample()[1];
+            assert!(!reading.available);
+            assert_eq!(reading.value, "Unavailable");
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn fractions_are_always_in_unit_range(
+                a in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                b in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                c in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                d in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                total in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                available in prop_oneof![any::<u64>(), 0u64..=1000, (u64::MAX - 1000)..=u64::MAX],
+                extra in ".{0,32}",
+            ) {
+                if let Some(fraction) = cpu_usage(Cpu { total: a, idle: b }, Cpu { total: c, idle: d }) {
+                    prop_assert!((0.0..=1.0).contains(&fraction));
+                }
+                let text = format!("MemTotal: {total} kB\nMemAvailable: {available} kB\n{extra}");
+                if let Some((used, total)) = memory(&text) {
+                    prop_assert!(used >= 0.0 && used <= total);
+                }
+            }
+        }
+
+        #[test]
+        fn unreadable_files_leave_other_gauges_intact() {
+            let (dir, mut sampler) = fixture();
+            fs::remove_file(dir.path().join("proc/stat")).unwrap();
+            let readings = sampler.sample();
+            assert!(!readings[1].available);
+            assert_eq!(readings[1].value, "Unavailable");
+            assert!(readings[2].available);
+            assert_eq!(readings[2].value, "75.0%");
+            assert!(readings[0].available && readings[3].available);
         }
     }
 }

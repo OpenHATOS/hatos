@@ -29,8 +29,8 @@ base = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(keys / 'id_ed25519'
         '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=5', '-o', 'HostKeyAlias=hatos',
         '-o', f'UserKnownHostsFile={keys / "known_hosts"}', '-o', 'StrictHostKeyChecking=yes']
-def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None):
-    argv = list(base)
+def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None, options=()):
+    argv = list(base) + list(options)
     if identity:
         argv[argv.index('-i') + 1] = str(identity)
     if terminal:
@@ -55,11 +55,39 @@ try:
     version = success(ssh('uname -sr'))
     if 'Linux 7.3.7-hatos-qemu' not in version:
         raise RuntimeError('SSH did not execute inside the expected guest: ' + version)
-    matches = success(ssh('fff hatos-shell /bin')).splitlines()
+    matches = success(ssh('hff hatos-shell /bin')).splitlines()
     if not matches or matches[0] != 'hatos-shell':
-        raise RuntimeError('FFF did not rank the exact guest filename first: ' + repr(matches))
-    if ssh('fff anything /no-such-directory').returncode == 0:
-        raise RuntimeError('FFF accepted a missing search directory')
+        raise RuntimeError('hff did not rank the exact guest filename first: ' + repr(matches))
+    if ssh('hff anything /no-such-directory').returncode == 0:
+        raise RuntimeError('hff accepted a missing search directory')
+    # hgit must commit, diff, branch and switch inside the guest.
+    git_session = success(ssh(
+        'rm -rf /tmp/hg && mkdir /tmp/hg && cd /tmp/hg && hgit init >/dev/null && echo one > a.txt'
+        ' && hgit add . && export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t'
+        ' && hgit commit -m first && echo two > a.txt && hgit status && hgit diff'
+        ' && hgit checkout -b work && hgit add a.txt && hgit commit -m second'
+        ' && hgit checkout main && cat a.txt && hgit log --oneline'
+    ))
+    for expected in ('[main ', ' M a.txt', '+two', '-one', "Switched to 'main'", '[work '):
+        if expected not in git_session:
+            raise RuntimeError(f'hgit session is missing {expected!r}: {git_session}')
+    if 'second' in git_session.split("Switched to 'main'")[1]:
+        raise RuntimeError('hgit checkout main still shows the work branch commit: ' + git_session)
+    # The guest's pure Rust ciphers must interoperate with OpenSSH's own implementations.
+    for cipher in ('chacha20-poly1305@openssh.com', 'aes256-gcm@openssh.com', 'aes256-ctr'):
+        result = ssh('uname -s', options=['-v', '-o', f'Ciphers={cipher}'])
+        if result.returncode or result.stdout.strip() != 'Linux' or f'cipher: {cipher}' not in result.stderr:
+            raise RuntimeError(f'SSH did not work with the {cipher} cipher: {result.stderr[-600:]}')
+    found = success(ssh('hrg -n address /run/network.ready'))
+    if not re.fullmatch(r'\d+:address=10\.0\.2\.15/24\n', found):
+        raise RuntimeError('hrg did not find the guest address line: ' + repr(found))
+    if 'hrg 16.0.0 (HATOS build of ripgrep)' not in success(ssh('hrg --version')):
+        raise RuntimeError('hrg did not report its HATOS/ripgrep version')
+    units = success(ssh('hrg --files --sort path /etc/hatos/units')).splitlines()
+    if '/etc/hatos/units/sshd.service' not in units:
+        raise RuntimeError('hrg --files did not list the guest units: ' + repr(units))
+    if ssh('hrg no-such-pattern /run/network.ready').returncode != 1:
+        raise RuntimeError('hrg did not exit 1 for a pattern with no match')
     network = success(ssh('cat /run/network.ready'))
     if 'address=10.0.2.15/24' not in network or 'gateway=10.0.2.2' not in network:
         raise RuntimeError('Incorrect guest IPv4 configuration: ' + network)
@@ -128,7 +156,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, FFF file search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, chacha20-poly1305/AES-256-GCM/AES-CTR ciphers, exec exit status, uutils pipeline, hff fuzzy file search, hgit commit/diff/branch/checkout, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()

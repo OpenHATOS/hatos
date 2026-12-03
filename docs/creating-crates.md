@@ -126,6 +126,10 @@ description. A library needs no initramfs entry. Reference it from another crate
 hatos-example-core = { path = "../hatos-example-core" }
 ```
 
+Run `cargo check -p hatos-example-core` without `--locked` so `Cargo.lock` records the
+new package and this dependency. Review and commit that update before you run the
+`--locked` commands below.
+
 Keep the public API small. For example:
 
 ```rust
@@ -146,7 +150,7 @@ mod tests {
 }
 ```
 
-Use `cargo test --locked -p hatos-example-core` for host logic tests. A caller
+Use `cargo nextest run --locked -p hatos-example-core` for host logic tests. A caller
 must still be cross-built and run in QEMU before claiming guest compatibility.
 [hatos-telemetry](../crates/hatos-telemetry/src/lib.rs) is an existing example of
 a library consumed by the UI.

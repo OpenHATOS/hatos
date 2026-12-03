@@ -21,7 +21,7 @@ strategy: report expected errors and preserve PID 1's ability to supervise.
 
 ## Host and guest are different targets
 
-A normal `cargo test` builds native host code. The guest build targets
+`cargo nextest run` builds and tests native host code. The guest build targets
 `aarch64-unknown-linux-musl` and uses `aarch64-linux-gnu-gcc` as its linker.
 The target is explicitly passed by the build script, not configured as Cargo's
 universal default. Never run an ARM64 executable directly on the Fedora
@@ -59,7 +59,7 @@ See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
 3. Run `cargo fmt` and `just check`.
 4. Run the cross-build and the VM check appropriate to the change.
 5. Inspect a rendered screenshot for GUI changes.
-6. Review the diff, confirm the Linux checkout is clean, and commit on `main`.
+6. Review the diff, confirm the Linux checkout is clean, and commit on the current branch.
 
 For a guest-facing change:
 
@@ -108,13 +108,15 @@ return to `--locked` builds. Keep `slint` and `slint-build` versions aligned;
 they are currently pinned together. Do not accidentally enable a desktop backend
 or native font-discovery dependency when changing GUI features.
 
-`just check` generates Rust API documentation under `target/doc/`. That API
+The CI workflow runs `just check` with `NEXTEST_PROFILE=ci` on pull requests
+and pushes to `main`. `just check` generates Rust API documentation under `target/doc/`. That API
 reference complements this wiki; it does not replace setup, packaging, boot,
 and user-facing explanations.
 
 Related: [crate tutorial](creating-crates.md) · [testing](testing.md) · [troubleshooting](troubleshooting.md)
 
-The SSH server uses the `russh` Cargo crate and its `ring` cryptography backend.
-The ARM64 musl build uses Clang for ring (configured in `.cargo/config.toml`);
-GCC remains the final linker and kernel compiler. Install `clang` on Fedora.
+The SSH server uses `hatos-russh`, the HATOS build of the `russh` crate with pure
+Rust ciphers, so it compiles no C. `.cargo/config.toml` still names Clang as the
+ARM64 musl C compiler for any third-party crate that needs one; GCC remains the
+final linker and kernel compiler. Install `clang` on Fedora.
 See [networking and SSH](networking-ssh.md) for service integration and keys.
