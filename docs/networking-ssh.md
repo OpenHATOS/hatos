@@ -91,7 +91,7 @@ development credentials, generated per checkout; they are not committed.
 To rotate them, stop VMs using those credentials, remove `build/ssh`, rebuild,
 and start a new VM. Old running images retain their old identity.
 
-Only username `hatos` and authorized keys are accepted. Password login, SFTP,
+Startup loads the authorized keys and rejects an empty list before reading the host key or opening the listener. Only username `hatos` and authorized keys are accepted. Password login, SFTP,
 port forwarding, and account management are not implemented. `hatos` is a login
 label: sessions currently run with root privileges, as do other HATOS processes.
 There is no multiuser isolation. The default host binding exposes SSH only on

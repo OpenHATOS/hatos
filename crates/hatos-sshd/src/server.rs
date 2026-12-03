@@ -218,6 +218,15 @@ impl server::Handler for Connection {
         self.start(channel, Some(command.into()), session)
     }
 }
+pub(crate) fn load_authorized_keys(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<russh::keys::PublicKey>> {
+    let authorized = crate::keys::authorized(path)?;
+    if authorized.is_empty() {
+        return Err(std::io::Error::other("no authorized SSH keys"));
+    }
+    Ok(authorized)
+}
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_with_authorized_path(std::path::Path::new("/etc/ssh/authorized_keys")).await
 }
@@ -225,10 +234,7 @@ pub(crate) async fn run_with_authorized_path(
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use russh::server::Server as _;
-    let authorized = Arc::new(crate::keys::authorized(path)?);
-    if authorized.is_empty() {
-        return Err("no authorized SSH keys".into());
-    }
+    let authorized = Arc::new(load_authorized_keys(path)?);
     let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
     let config = server::Config {
         methods: [russh::MethodKind::PublicKey].as_slice().into(),
