@@ -127,7 +127,9 @@ cargo fmt --check
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
-doctests. Use `cargo llvm-cov report --summary-only` after the recipe to inspect
+doctests. Network integration tests retain `LLVM_PROFILE_FILE` when clearing
+subprocess environments so instrumented `hgit` executions are counted.
+Use `cargo llvm-cov report --summary-only` after the recipe to inspect
 the summary.
 
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
