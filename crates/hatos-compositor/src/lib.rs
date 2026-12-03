@@ -675,9 +675,12 @@ fn launch_requests_with_limit(
                 match spawn(id) {
                     Ok(running) => {
                         apps.insert(id.to_string(), running);
+                        let _ = std::fs::remove_file(runtime.join("rejected"));
                     }
                     Err(error) => {
                         log(&format!("APP REJECT: {id}: {error}"));
+                        // Best effort: the launcher shows this instead of waiting forever.
+                        let _ = std::fs::write(runtime.join("rejected"), id);
                         continue;
                     }
                 }

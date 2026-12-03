@@ -1506,6 +1506,25 @@ mod tests {
                 assert_eq!(messages, ["APP REJECT: notes: fixture failure"]);
                 assert!(apps.is_empty());
                 assert_eq!(state.pending_app, None);
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("rejected")).unwrap(),
+                    "notes"
+                );
+                client.send(b"clock").unwrap();
+                let result = launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| {
+                        Ok(Running {
+                            child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
+                        })
+                    },
+                    &mut |_| {},
+                );
+                assert!(result.is_ok(), "{result:?}");
+                assert!(!dir.path().join("rejected").exists());
             }
         }
         mod robustness {
