@@ -4,9 +4,9 @@
 
 **Goal:** Pin what "correct" means for every HATOS crate with positive tests (valid input, expected outcome), negative tests (invalid input or conditions, expected rejection or failure), and robustness tests (hostile, malformed, extreme, randomized, and injected-fault conditions the code was not written around), so a regression shows up in `just check` and CI rather than in a QEMU boot.
 
-**Architecture:** Tests live beside the code in `#[cfg(test)] mod tests`, split into `positive`, `negative`, and `robustness` submodules so `cargo test negative` selects one class. The three classes say what a test checks. Property-based testing, fuzzing, boundary values, and fault injection are techniques for producing inputs and conditions; they appear inside the classes, mostly `robustness`, and are not classes themselves (see "Test terminology" below). Binary-only crates get small, behavior-preserving seams (a pure function or an injected path) instead of heavier integration harnesses. The two larger harnesses are an in-process Wayland client/server pair for the compositor and a loopback SSH client for `hatos-sshd`. Both run on a CI runner with no root, no QEMU, and no fixed ports.
+**Architecture:** Tests live beside the code in `#[cfg(test)] mod tests`, split into `positive`, `negative`, and `robustness` submodules so `cargo nextest run negative` (a name filter) selects one class, and likewise `robustness`. The three classes say what a test checks. Property-based testing, fuzzing, boundary values, and fault injection are techniques for producing inputs and conditions; they appear inside the classes, mostly `robustness`, and are not classes themselves (see "Test terminology" below). Binary-only crates get small, behavior-preserving seams (a pure function or an injected path) instead of heavier integration harnesses. The two larger harnesses are an in-process Wayland client/server pair for the compositor and a loopback SSH client for `hatos-sshd`. Both run on a CI runner with no root, no QEMU, and no fixed ports.
 
-**Tech Stack:** Rust 2024 / 1.100.0, `cargo test`, `cargo llvm-cov`, dev-only crates `proptest` and `tempfile`, `wayland-client` (already a `hatos-ui` dependency) and `russh` (already pinned `=0.65.4`) as dev-dependencies of the crates under test.
+**Tech Stack:** Rust 2024 / 1.100.0, `cargo-nextest` (as the project's Rust guide, `rusty-dev` `testing.md`, recommends; `cargo test --doc` stays for doctests), `cargo llvm-cov nextest`, dev-only crates `proptest` and `tempfile`, `wayland-client` (already a `hatos-ui` dependency) and `russh` (already pinned `=0.65.4`) as dev-dependencies of the crates under test.
 
 **Spec:** The 2026-12-02 request ("more useful and valuable tests … positive … negative … unexpected outcomes"; "unexpected" is named `robustness` here, see below), `AGENTS.md`, and `docs/testing.md`. The coverage baseline is the 27.75% line / 31.22% region figure from PR #1, measured with `just coverage`.
 
@@ -15,7 +15,7 @@
 - Rust Edition 2024, rust-toolchain 1.100.0; workspace lints apply (`clippy::pedantic` warn, run with `-D warnings`; `unsafe_code = "deny"`). Any test needing `unsafe` uses `#[expect(unsafe_code, reason = "...")]` with a `// SAFETY:` comment, the same as production code.
 - **No new production dependencies.** Only `[dev-dependencies]` change: `proptest = "1"` and `tempfile = "3"`, plus the dev-dependencies named in individual tasks.
 - Tests are hermetic: no root, no `/run`, no `/dev/fb0`, no QEMU, no network except loopback on port 0, no fixed paths outside a `tempfile` directory, no `std::env::set_var` (it is `unsafe` in Edition 2024). Each test finishes in under about 3 s. Host-only process fixtures (`/bin/sleep`, `/bin/true`, `/bin/false`, `/bin/sh`) are allowed, as the existing `process_tests` already do.
-- Tests that call `process::reap()` (`waitpid(-1)`) must hold a shared `static REAP: Mutex<()>`, otherwise parallel tests steal each other's children.
+- **Runner is `cargo-nextest`** (Task 0). It runs each test in its own process, so a test that calls `process::reap()` (`waitpid(-1)`), changes the working directory, or installs signal state cannot disturb another test. No shared mutex is needed. Plain `cargo test` is not a supported runner for these tests; `waitpid(-1)` tests can steal other tests' children there. Doctests are not run by nextest and not measured by `cargo llvm-cov nextest` (`rusty-dev` #28), so `just check` keeps a separate `cargo test --doc` step.
 - **Characterization rule.** Tests are written against current behavior first. A test that fails because the behavior is wrong is recorded in the "Suspected defects" list below and fixed in its own commit (`fix:`, test first). A test that fails because the plan guessed wrong is corrected in the plan task, not bent to pass.
 - Per `AGENTS.md`: update `docs/testing.md`, `README.md`, and any other affected documentation in the same commit as the change. Commit on the current branch (`standards`); do not create or switch branches or worktrees.
 - After each task: `just check` passes. After tasks that touch the compositor, UI, init, or sshd production code, also run `just smoke-wayland`, `just smoke-launcher`, `just smoke-services`, and `just smoke-ssh` where the QEMU toolchain is available, and say in the commit message if they were not run.
@@ -70,6 +70,7 @@ A test goes in the class matching what it checks, not the technique that generat
 
 | Phase | Tasks | Needs production change? |
 | --- | --- | --- |
+| 0. Runner | 0 adopt cargo-nextest | No |
 | A. Pure-logic crates | 1 graphics, 2 service, 3 telemetry, 4 apps | No |
 | B. PID 1 | 5 service manager, 6 control socket, process, boot target | No |
 | C. Small seams | 7 hatosctl, 8 hatos-net, 9 hatos-ui, 10 hatos-shell | Yes, tiny and behavior-preserving |
@@ -77,9 +78,26 @@ A test goes in the class matching what it checks, not the technique that generat
 | E. Compositor | 13 library split and protocol harness, 14 protocol violations, 15 input, output, and launching | Yes: library split and spawner injection |
 | F. Wrap-up | 16 CI, docs, mutation check, coverage report | No |
 
-Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency and doc setup. Task 12 depends on 11. Tasks 14 and 15 depend on 13.
+Task 0 comes first because every later verification command uses nextest. Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency and doc setup. Task 12 depends on 11. Tasks 14 and 15 depend on 13.
 
 ---
+
+### Task 0: Adopt `cargo-nextest`
+
+The project's own Rust guide (`rusty-dev` `testing.md`) recommends nextest for the main suite, and it removes the `waitpid(-1)` cross-test hazard in `hatos-init` by running one process per test.
+
+**Files:**
+- Create: `.config/nextest.toml`
+- Modify: `justfile` (`check` and `coverage` recipes), `.github/workflows/sonarcloud.yml`, `README.md`, `docs/testing.md`, `docs/commands.md`, `docs/development.md` (line about `cargo test`), `docs/creating-crates.md` (the `cargo test --locked -p hatos-example-core` example)
+
+**Interfaces:**
+- Produces: `just check` = `cargo fmt --check`, Clippy, `cargo nextest run --workspace --locked`, `cargo test --doc --workspace --locked`, rustdoc with warnings denied; `just coverage` = `cargo llvm-cov nextest --workspace --locked --lcov --output-path build/sonar/lcov.info`. `.config/nextest.toml` sets `[profile.default] slow-timeout = { period = "30s", terminate-after = 4 }` so a hung socket or process test is killed after two minutes instead of stalling CI, and `[profile.ci] fail-fast = false` so one run reports every failure.
+
+- [ ] **Step 1: Install and baseline.** `cargo install cargo-nextest --locked`. Run `cargo nextest run --workspace --locked` and expect the same 24 existing tests to pass (the count from `grep -r '#\[test\]' crates`; note any difference). Run `cargo test --doc --workspace --locked` and expect it to pass or report no doctests.
+- [ ] **Step 2: Edit** `justfile`, `.config/nextest.toml`, and the SonarCloud workflow (install nextest and `cargo-llvm-cov` with `taiki-e/install-action@v2`, `tool: cargo-nextest,cargo-llvm-cov`; run `cargo llvm-cov nextest ...`).
+- [ ] **Step 3: Verify.** `just check` passes, `just coverage` writes `build/sonar/lcov.info`, and the coverage total is within a point of the PR #1 baseline (27.75% lines). A drop means nextest is not running something `cargo test` ran; investigate before continuing.
+- [ ] **Step 4: Docs.** Replace the `cargo test` examples with `cargo nextest run`, keep `cargo test --doc` where doctests are discussed, and state that nextest is required for `just check`.
+- [ ] **Step 5: Commit** `build: run tests with cargo-nextest; coverage via cargo llvm-cov nextest`
 
 ### Task 1: `hatos-graphics` plus test conventions
 
@@ -100,7 +118,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::clip_is_always_inside_the_display` (proptest over all `i32`): when `Some(r)`, `r.width>0 && r.height>0 && r.x+r.width<=1024 && r.y+r.height<=768`.
   - `robustness::union_is_commutative_and_intersects_is_symmetric` (proptest on clipped rects).
   - `robustness::wait_with_no_descriptors_and_huge_timeout`: `wait_for_input(&[], Duration::from_millis(1))` is `Ok`; `Duration::MAX` with a readable fd returns at once (saturates to `i32::MAX` ms); a closed descriptor reports `POLLNVAL` and returns `Ok` (pin current behavior).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-graphics` and expect all PASS. Any failure goes in the defects table.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-graphics` and expect all PASS. Any failure goes in the defects table.
 - [ ] **Step 3: Write the `docs/testing.md` section** and link it from `docs/README.md`.
 - [ ] **Step 4: Commit** `test(graphics): property and boundary tests; document test classes`
 
@@ -127,7 +145,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `negative::request_with_unknown_field_is_rejected` (`deny_unknown_fields`).
   - `robustness::arbitrary_toml_never_panics` (proptest over arbitrary strings into `toml::from_str::<Unit>`; only `Ok` or `Err` allowed).
   - `robustness::random_graphs_validate_without_panic_and_cycles_are_always_rejected` (proptest over up to 8 units with random `requires` and `after` edges; if a cycle exists in a reference DFS, `validate` is `Err`, otherwise `Ok`).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-service` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-service` and expect PASS.
 - [ ] **Step 3: Commit** `test(service): unit parsing, validation, readiness, shipped-unit consistency`
 
 ### Task 3: `hatos-telemetry`
@@ -150,7 +168,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::cpu_counter_wrap_or_reset_is_unavailable_not_negative`: a second sample with smaller totals gives `available==false`.
   - `robustness::fractions_are_always_in_unit_range` (proptest: random `Cpu` pairs through `cpu_usage` give `None` or a value in 0..=1; random meminfo text through `memory` gives `used<=total`).
   - `robustness::unreadable_files_leave_other_gauges_intact`: only `proc/stat` removed, and RAM stays available.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-telemetry` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-telemetry` and expect PASS.
 - [ ] **Step 3: Commit** `test(telemetry): fake-root sampler, malformed counters, clamping properties`
 
 ### Task 4: `hatos-apps`
@@ -167,7 +185,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `positive::ids_are_launch_safe`: non-empty, lowercase ASCII letters only, at most 32 characters.
   - `positive::name_and_description_are_present_and_trimmed`.
   - `negative::lookups_reject_variants`: `""`, `"Console"`, `"console "`, `"console\0"`, `"launcher"` (the launcher is intentionally not in the catalog), `"../console"`, and a 10 KB string all give `None`.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-apps` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-apps` and expect PASS.
 - [ ] **Step 3: Commit** `test(apps): catalog identity and allowlist rejection`
 
 ### Task 5: `hatos-init` service manager
@@ -177,7 +195,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
 
 **Interfaces:**
 - Consumes: `Manager::{new, activate, request, tick, exited}`, private `start`, `stop`, `advance`, `failed`, `process::{reap, signal_group}`, `ExitStatus::from_raw`
-- Produces: a `static REAP: Mutex<()>` guarding reaping tests, also used by Task 6
+- Produces: none (nextest isolates reaping tests; no shared lock)
 
 - [ ] **Step 1: Write the tests**
   - `positive::status_lists_all_units_and_filters_by_name`: `request(status)` returns 7 units and the target string; `status sshd.service` returns one.
@@ -193,7 +211,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::exit_of_an_unknown_pid_is_ignored` (the pid is not owned by any unit, and nothing changes).
   - `robustness::sigterm_ignoring_service_is_killed_at_the_deadline_with_its_children`: `/bin/sh -c 'trap "" TERM; sleep 30 & wait'`. Set `deadline = now` instead of waiting 2 s. The process group is gone afterwards (`kill(-pgid, 0)` is `ESRCH`) and the state is `Inactive`.
   - `robustness::state_invariants_hold_for_random_operation_sequences` (proptest, no processes): over up to 20 operations (`start`, `stop`, `restart`, `isolate` on random unit names from a 6-unit synthetic graph with `requires` and `conflicts`), assert after each: `stop X` makes X and everything that transitively requires X `desired==false`; a successful `start X` makes the whole `requires` closure `desired`; no unit and a conflicting unit are both `desired` after a successful activate.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-init` and expect PASS (D8 is pinned in Task 6).
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-init` and expect PASS (D8 is pinned in Task 6).
 - [ ] **Step 3: Commit** `test(init): service manager commands, failure paths, kill deadline, state invariants`
 
 ### Task 6: `hatos-init` control socket, process helpers, boot target
@@ -213,12 +231,12 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `control::negative::unbound_sender_gets_no_reply_and_changes_nothing`: send from `UnixDatagram::unbound()`, then call `poll` twice. No panic, and the manager is unchanged.
   - `control::negative::second_bind_in_the_same_directory_fails`: pins the "stale socket" behavior; `/run` is a fresh tmpfs each boot.
   - `control::robustness::at_most_sixteen_requests_are_handled_per_poll`: queue 40 and expect 16 replies after the first poll and 32 after the second. A client that closed before the reply is ignored without panic.
-  - `process::positive::signal_group_of_a_dead_group_is_ok`; `reap_returns_none_when_there_are_no_children` (holds `REAP`).
+  - `process::positive::signal_group_of_a_dead_group_is_ok`; `reap_returns_none_when_there_are_no_children`.
   - `process::negative::signal_group_refuses_pid_0_1_and_values_above_i32_max`.
   - `main::positive::boot_target_cases`: `""` and `"quiet"` give `console.target`; `"hatos.gui=1"` gives `graphical.target`; the first `hatos.target=` wins.
   - `main::negative::boot_target_does_not_match_lookalikes`: `"xhatos.target=y"`, `"hatos.target"`, and `"hatos.gui=10"` fall back to `console.target`.
   - `main::robustness::empty_or_unknown_target_value_is_passed_through_as_is` (pins D8: `"hatos.target="` returns `""`, and `Manager::activate("")` is `Err`, which is what makes PID 1 refuse startup).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-init` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-init` and expect PASS.
 - [ ] **Step 3: Commit** `test(init): control socket hostile input, signal and reap guards, boot target parsing`
 
 ### Task 7: `hatosctl`
@@ -241,7 +259,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `negative::run_with_surfaces_server_refusal`: `ok:false` becomes `Err(message)`.
   - `negative::no_server_malformed_reply_and_silent_server_all_error`: a missing socket, a non-JSON reply, and a server that never answers (100 ms timeout) give `Err`, not a hang.
   - `robustness::stale_client_socket_does_not_block_the_next_run` (D1; this test is red until the fix).
-- [ ] **Step 2: Run** `cargo test --locked -p hatosctl`. Expect the stale-socket test to FAIL, and the extraction to compile.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatosctl`. Expect the stale-socket test to FAIL, and the extraction to compile.
 - [ ] **Step 3: Implement** the extraction and the D1 fix (remove an existing client socket path before `bind`, ignoring `NotFound`).
 - [ ] **Step 4: Run** the same command and expect PASS. Update `docs/commands.md` if the usage text changed (it should not).
 - [ ] **Step 5: Commit** `test(hatosctl): parse, render, fake-server round trips; fix stale client socket`
@@ -263,7 +281,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `negative::probe_usage_and_refused_connection`: `--probe` with no argument exits non-zero with a message containing `usage`; a closed loopback port exits non-zero.
   - `robustness::tcp_probe_truncates_oversized_replies_at_65536_bytes`: the server sends 200 000 bytes and stdout has exactly 65 536.
   - `robustness::number_conversion_overflow_is_an_error_not_a_wrap`.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-net` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-net` and expect PASS.
 - [ ] **Step 3: Commit** `test(net): ioctl argument encoding, probe binary behavior`
 
 ### Task 9: `hatos-ui` pure helpers
@@ -297,7 +315,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::shift_state_tracks_press_and_release_and_resets_independently` (`key_event` with codes 42 and 54).
   - `robustness::toplevel_active_handles_odd_lengths`: `[]`, three bytes, and `Activated` among other states; a truncated trailing chunk is ignored.
   - `robustness::uptime_unreadable_is_not_displayed_as_zero` (D3, red first) and `launcher_status_uses_catalog_length` (D2, red first).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-ui`. Expect the D2 and D3 tests to FAIL, and the extractions to compile.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-ui`. Expect the D2 and D3 tests to FAIL, and the extractions to compile.
 - [ ] **Step 3: Implement** the extractions and fixes D2 and D3 (`--:--:--` for an unavailable uptime).
 - [ ] **Step 4: Run** the same command and expect PASS. Update `docs/user-guide.md` or `docs/launcher.md` if the displayed strings are quoted there.
 - [ ] **Step 5: Commit** `test(ui): launcher IPC, running-file parsing, clock, keyboard and activation translation; fix status count and uptime masking`
@@ -320,7 +338,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::quoting_and_pipes_are_not_interpreted`: `echo "a  b"` outputs `"a b"` with the quotes kept; `echo a | cat` prints `a | cat`.
   - `robustness::very_long_line_is_handled`: a 1 MB `echo` line completes with the right length.
   - `robustness::eof_without_newline_still_runs_the_last_command`.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-shell` and expect PASS.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-shell` and expect PASS.
 - [ ] **Step 3: Commit** `test(shell): command semantics, exit codes, hostile input`
 
 ### Task 11: `hatos-sshd` keys, PTY, and command construction
@@ -347,7 +365,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `process::positive::pty_shell_adds_input_backend_vt` and the plain no-pty shell has no extra arguments. Env includes `PATH=/bin`, `HOME=/`, `USER=hatos`, `HISTFILE=""`; the current directory is `/`.
   - `process::negative::hostile_command_text_is_never_split_or_expanded` (`"$(reboot); rm -rf /"`, a leading `-`, and a 4096-byte string each stay a single argument).
   - `process::robustness::notify_socket_does_not_leak_into_shells` (D5: the command's `get_envs()` contains `("HATOS_NOTIFY_SOCKET", None)`; red until the fix).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-sshd`. Expect the D5 test to FAIL, and the new `shell_command` signature to compile.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-sshd`. Expect the D5 test to FAIL, and the new `shell_command` signature to compile.
 - [ ] **Step 3: Implement** the `shell` parameter and the `env_remove("HATOS_NOTIFY_SOCKET")` fix.
 - [ ] **Step 4: Run** the same command and expect PASS.
 - [ ] **Step 5: Commit** `test(sshd): key lifecycle, PTY sizing and EOF, shell command construction; stop leaking notify socket`
@@ -372,9 +390,9 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::ten_megabytes_of_output_complete_without_deadlock` (`head -c 10000000 /dev/zero`; the client receives all of it; the test has a 10 s timeout).
   - `robustness::signal_death_reports_status_255` (`kill -9 $$`).
   - `robustness::unauthenticated_peer_cannot_open_channels` (open before auth gives a disconnect or refusal).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-sshd -- --test-threads=4`. Expect a compile failure until `serve()` exists.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-sshd -j 4`. Expect a compile failure until `serve()` exists.
 - [ ] **Step 3: Implement** the `serve()` split and the `shell` plumbing with no behavior change to `run()`.
-- [ ] **Step 4: Run** the same command and expect PASS. Re-run it three times to catch flakiness.
+- [ ] **Step 4: Run** the same command and expect PASS. Re-run it three times to catch flakiness (`--stress-count 3` if the installed nextest supports it).
 - [ ] **Step 5: Run** `just smoke-ssh` if QEMU is available, because this task changes production code that smoke covers.
 - [ ] **Step 6: Commit** `test(sshd): loopback end-to-end auth, limits, forwarding, cleanup, backpressure`
 
@@ -396,7 +414,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `positive::argb8888_and_rgb565_pixels_land_in_the_cache_correctly`: write a known red pixel (`0xFFFF0000` ARGB gives `0xF800`) and a known RGB565 pixel into the pool, commit, and assert the cache bytes at that position.
   - `positive::focus_moves_between_two_clients`: the old client gets keyboard and pointer `leave` and a configure without `Activated`; the new client gets `enter` and `Activated`; `focus_app` returns `true` only for an app with presented pixels.
   - `positive::keyboard_and_pointer_events_reach_only_the_active_client`.
-- [ ] **Step 3: Run** `cargo test --locked -p hatos-compositor` and expect PASS.
+- [ ] **Step 3: Run** `cargo nextest run --locked -p hatos-compositor` and expect PASS.
 - [ ] **Step 4: Commit** `refactor(compositor): split library from binary; test(compositor): in-process Wayland harness and happy-path protocol tests`
 
 ### Task 14: Compositor protocol violations (negative and robustness)
@@ -418,7 +436,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `robustness::client_truncates_its_pool_file_after_buffer_creation`: commit gives a read error reported as a protocol error (not a crash), and the other session keeps working.
   - `robustness::client_disconnects_mid_frame_with_pending_callbacks`: no panic on the next dispatch and present.
   - `robustness::two_sessions_for_the_same_app_id_do_not_cross_deliver_input`.
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-compositor` and expect PASS. If the truncation test finds a crash, treat it as a defect and fix with a `fix:` commit.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-compositor` and expect PASS. If the truncation test finds a crash, treat it as a defect and fix with a `fix:` commit.
 - [ ] **Step 3: Commit** `test(compositor): protocol violations, hostile damage, truncated shm, disconnects`
 
 ### Task 15: Compositor input, output, and app launching
@@ -446,7 +464,7 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
   - `reap::negative::pending_app_that_dies_before_its_first_frame_falls_back_to_launcher`.
   - `reap::robustness::failed_launcher_respawn_is_reported_without_ending_the_session` (D6).
   - `launch::robustness::children_do_not_inherit_the_notify_socket` (D5, via the spawn helper's `Command`).
-- [ ] **Step 2: Run** `cargo test --locked -p hatos-compositor`. Expect the D4, D5, D6, and D7 tests to FAIL, and the signatures to compile.
+- [ ] **Step 2: Run** `cargo nextest run --locked -p hatos-compositor`. Expect the D4, D5, D6, and D7 tests to FAIL, and the signatures to compile.
 - [ ] **Step 3: Implement** the injection seams and fixes D4, D5, D6, D7. D6 and D7 need your confirmation first (see the defects table).
 - [ ] **Step 4: Run** the same command and expect PASS. Run `just smoke-wayland` and `just smoke-launcher` (QEMU) and record the result in the commit message.
 - [ ] **Step 5: Commit** `test(compositor): input, presentation model, launch and reap paths; fix present panics and launch failure handling`
@@ -454,14 +472,14 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
 ### Task 16: CI gate, documentation, mutation check, coverage report
 
 **Files:**
-- Create: `.github/workflows/ci.yml` (runs `just check`; installs `just` with `taiki-e/install-action@just`; same trigger set as the SonarCloud workflow)
+- Create: `.github/workflows/ci.yml` (runs `just check`; installs `just`, `cargo-nextest` with `taiki-e/install-action@v2`, `tool: just,cargo-nextest`; uses the `ci` nextest profile; same trigger set as the SonarCloud workflow)
 - Modify: `docs/testing.md`, `docs/commands.md`, `README.md`, `docs/development.md`, `sonar-project.properties` (only if a coverage exclusion is justified, see Step 4)
 
 - [ ] **Step 1: Add the CI workflow** so the negative tests gate pull requests independently of SonarCloud. Verify by opening a draft PR and reading the run.
 - [ ] **Step 2: Measure.** Run `just coverage` and `cargo llvm-cov report --summary-only`. Record the per-file table in `docs/testing.md` ("Coverage by crate, measured <date>") and update the README testing paragraph. My estimate before measuring is that overall line coverage lands around 65–75%. The remainder is code that needs a display, a kernel, or root: `hatos-ui` `main.rs` and the Wayland client event loop, the compositor `main` loop, `hatos-net::configure`, `hatos-console`, the PID 1 mount code, and the shell's reboot path. Those stay covered by the QEMU smoke scripts, which do not feed `llvm-cov`. Replace this estimate with the measured number.
-- [ ] **Step 3: Mutation check (non-gating).** `cargo install cargo-mutants --locked`, then `cargo mutants -p hatos-service -p hatos-telemetry -p hatos-graphics -p hatos-apps`. List surviving mutants in `docs/testing.md` as a known-gaps section, and add tests for any survivor in validation or parsing logic. `.gitignore` already ignores `mutants.out*/`.
+- [ ] **Step 3: Mutation check (non-gating).** `cargo install cargo-mutants --locked`, then `cargo mutants --test-tool nextest -p hatos-service -p hatos-telemetry -p hatos-graphics -p hatos-apps`. List surviving mutants in `docs/testing.md` as a known-gaps section, and add tests for any survivor in validation or parsing logic. `.gitignore` already ignores `mutants.out*/`.
 - [ ] **Step 4: Decide the SonarCloud gate.** If the measured number is below 80%, present the choice: lower the new-code coverage condition in SonarCloud to a measured threshold, or add `sonar.coverage.exclusions` for the display and kernel glue listed above. Exclusions hide real gaps, so the recommendation is to adjust the gate rather than exclude. Make no change without your approval.
-- [ ] **Step 5: Verify docs.** Every command in `docs/testing.md`, `docs/commands.md`, and the README runs as written (`just check`, `just coverage`, `cargo test negative`).
+- [ ] **Step 5: Verify docs.** Every command in `docs/testing.md`, `docs/commands.md`, and the README runs as written (`just check`, `just coverage`, `cargo nextest run negative`).
 - [ ] **Step 6: Commit** `ci: run just check on pull requests; docs: coverage table and test conventions`
 
 ---
@@ -470,5 +488,5 @@ Tasks 1 to 10 are independent of each other, apart from Task 1's dev-dependency 
 
 - **Coverage of the request:** positive tests are in every task; negative tests are named in every task (rejections, usage errors, protocol errors, hostile input); robustness tests are proptest properties, boundary and extreme values, concurrency and cleanup, and resource-exhaustion cases in Tasks 1–3, 5–6, 9–10, 12, and 14–15. The user's own examples map as follows: expected outcome is `positive`, expected failure is `negative`, and unexpected outcome is `robustness`.
 - **Production-code changes** are limited to named seams (Tasks 7, 9, 11, 12, 13, 15), the D1–D7 fixes, and the library split. Every fix is test-first, in its own commit, and the decision items (D6, D7, D8) need your approval.
-- **Types and names** match across tasks: `REAP` (Tasks 5, 6), `TestSession` (Tasks 13–15), `serve`/`shell_command` (Tasks 11–12), and `launch_requests`/`reap_apps`/`status_file` (Task 15).
+- **Types and names** match across tasks: `TestSession` (Tasks 13–15), `serve`/`shell_command` (Tasks 11–12), and `launch_requests`/`reap_apps`/`status_file` (Task 15).
 - **Known risks:** the compositor harness (Task 13) is the largest unknown, because it assumes `insert_client` over a socketpair plus a nonblocking client pump behaves deterministically; if it proves flaky, fall back to asserting on `State` directly and keep protocol-error assertions only. The SSH fixture shell relies on `/bin/sh` on the CI runner. The Wayland and SSH harness tests need `memfd`, a pty, and loopback, which ubuntu runners provide but a restrictive sandbox may not.
