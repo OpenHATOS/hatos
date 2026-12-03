@@ -7,7 +7,7 @@ use wayland_server::protocol::{wl_keyboard, wl_pointer};
     clippy::cast_precision_loss,
     reason = "QEMU tablet coordinates and cursor positions are clamped to the 1024x768 display"
 )]
-pub(super) fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
+pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
     let kind = u16::from_ne_bytes([event[16], event[17]]);
     let code = u16::from_ne_bytes([event[18], event[19]]);
     let value = i32::from_ne_bytes(event[20..24].try_into().unwrap_or_default());

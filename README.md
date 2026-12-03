@@ -196,7 +196,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service status/start/stop/restart and target isolation |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
-| `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
+| `crates/hatos-compositor` | Wayland server library, app supervision, focus, input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and apps, software renderer |

@@ -1,38 +1,8 @@
 //! Copy only damaged pixels to the framebuffer; cursor movement never clones a frame.
 use crate::{Buffer, HEIGHT, WIDTH};
 use hatos_graphics::{FRAME_BYTES, Rect, STRIDE};
-use std::{
-    fs::{File, OpenOptions},
-    io,
-    os::unix::fs::FileExt,
-};
+use std::{io, os::unix::fs::FileExt};
 use wayland_server::{Resource, protocol::wl_buffer};
-
-/// Fixed-size, coherent framebuffer mapping for the built-in QEMU display.
-pub(super) struct Framebuffer {
-    _device: File,
-    pub bytes: memmap2::MmapMut,
-}
-impl Framebuffer {
-    #[expect(
-        unsafe_code,
-        reason = "The fixed QEMU simplefb device is stable for the compositor lifetime"
-    )]
-    pub fn open() -> io::Result<Self> {
-        let device = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
-        // SAFETY: This target's built-in simplefb memory is a fixed FRAME_BYTES region,
-        // cannot be truncated or hot-unplugged, and the device handle is retained.
-        let bytes = unsafe {
-            memmap2::MmapOptions::new()
-                .len(FRAME_BYTES)
-                .map_mut(&device)?
-        };
-        Ok(Self {
-            _device: device,
-            bytes,
-        })
-    }
-}
 
 pub(super) fn read_damage(
     buffer: &wl_buffer::WlBuffer,
@@ -79,7 +49,8 @@ pub(super) fn read_damage(
     clippy::cast_possible_truncation,
     reason = "Cursor position is clamped to display bounds at the input boundary"
 )]
-pub(super) fn cursor_rect(position: (f64, f64)) -> Rect {
+#[must_use]
+pub fn cursor_rect(position: (f64, f64)) -> Rect {
     Rect::clip(position.0 as i32, position.1 as i32, 10, 18).unwrap_or(Rect {
         x: 0,
         y: 0,
@@ -88,7 +59,10 @@ pub(super) fn cursor_rect(position: (f64, f64)) -> Rect {
     })
 }
 /// Restore damaged cache pixels, then redraw the small cursor if those pixels touch it.
-pub(super) fn present(
+///
+/// # Errors
+/// Returns an error when either framebuffer has an invalid length.
+pub fn present(
     fb: &mut [u8],
     cache: &[u8],
     damage: &[Rect],

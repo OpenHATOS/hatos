@@ -98,6 +98,7 @@ parsing, long input, and EOF. They do not establish guest boot behavior.
 For a focused iteration:
 
 ```sh
+cargo nextest run --locked -p hatos-compositor
 cargo nextest run --locked -p hatos-apps
 cargo nextest run --locked -p hatos-init
 cargo nextest run --locked -p hatos-net
