@@ -237,6 +237,15 @@ mod tests {
                 object.trim(),
             ],
         );
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "refs/heads/HEAD",
+                object.trim(),
+            ],
+        );
         std::fs::write(root.join("orphan"), "unrelated tag object").unwrap();
         let blob = Command::new("git")
             .current_dir(root)
@@ -273,7 +282,7 @@ mod tests {
         run(&root.join("cloned"), &["fsck", "--strict"]);
         let repo = gix::open(dest).unwrap();
         let (_, updates) = fetch(&repo, Some("origin")).unwrap();
-        assert_eq!(updates.len(), 2);
+        assert_eq!(updates.len(), 3);
         assert!(
             updates
                 .iter()
@@ -281,6 +290,32 @@ mod tests {
         );
         assert!(fetch(&repo, Some("origin")).unwrap().1.is_empty());
         assert!(repo.find_reference("refs/remotes/origin/main").is_ok());
+        assert!(
+            cloned
+                .repo
+                .find_reference("refs/remotes/origin/HEAD")
+                .unwrap()
+                .target()
+                .try_id()
+                .is_some()
+        );
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "symbolic-ref",
+                "HEAD",
+                "refs/heads/missing",
+            ],
+        );
+        let Err(error) = clone(&server.url, Some(std::path::Path::new("unresolved")), root) else {
+            panic!("unresolved HEAD accepted")
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("default branch could not be determined")
+        );
         run(
             root,
             &[
@@ -375,7 +410,7 @@ pub struct FetchUpdate {
     pub remote_ref: String,
     pub local_ref: String,
     pub old: Option<gix::ObjectId>,
-    pub new: gix::ObjectId,
+    pub new: Option<gix::ObjectId>,
     pub kind: RefUpdateKind,
 }
 /// Fetch branches and auto-followed tags from a configured remote.
@@ -409,9 +444,7 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
         let Some(local) = &mapping.local else {
             continue;
         };
-        let Some(new) = mapping.remote.as_id() else {
-            continue;
-        };
+        let new = mapping.remote.as_id();
         let local_ref = local.to_string();
         let kind = match &update.mode {
             Mode::New => {
@@ -437,6 +470,7 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
             .as_name()
             .map_or_else(String::new, ToString::to_string);
         if !matches!(kind, RefUpdateKind::Rejected(_))
+            && let Some(new) = new
             && let Ok(object) = repo.find_object(new.to_owned())
             && let Ok(commit) = object.peel_to_commit()
             && crate::net_safe_tree::check(repo, commit.id, None).is_err()
@@ -447,7 +481,7 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
             remote_ref,
             local_ref,
             old,
-            new: new.to_owned(),
+            new: new.map(ToOwned::to_owned),
             kind,
         });
     }
@@ -614,18 +648,26 @@ pub fn clone(
             let remote_head: gix::refs::FullName = format!("refs/remotes/origin/{branch}")
                 .try_into()
                 .map_err(|_| Error::msg("invalid default branch"))?;
-            repo.edit_reference(RefEdit {
-                name: "refs/remotes/origin/HEAD"
-                    .try_into()
-                    .map_err(|_| Error::msg("invalid remote HEAD"))?,
-                deref: false,
-                change: Change::Update {
-                    log: LogChange::default(),
-                    expected: PreviousValue::MustNotExist,
-                    new: gix::refs::Target::Symbolic(remote_head),
-                },
-            })?;
-        } else if head_id.is_some() {
+            if repo.find_reference("refs/remotes/origin/HEAD").is_err() {
+                repo.edit_reference(RefEdit {
+                    name: "refs/remotes/origin/HEAD"
+                        .try_into()
+                        .map_err(|_| Error::msg("invalid remote HEAD"))?,
+                    deref: false,
+                    change: Change::Update {
+                        log: LogChange::default(),
+                        expected: PreviousValue::MustNotExist,
+                        new: gix::refs::Target::Symbolic(remote_head),
+                    },
+                })?;
+            }
+        } else if head_id.is_some()
+            || outcome
+                .ref_map
+                .mappings
+                .iter()
+                .any(|m| m.remote.as_id().is_some())
+        {
             return Err(Error::msg("remote default branch could not be determined"));
         }
         let tracking = branch.as_deref().unwrap_or("main");

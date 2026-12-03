@@ -55,12 +55,15 @@ pub fn run(command: Network, cwd: &std::path::Path) -> Result<()> {
                     || "0000000".to_owned(),
                     |id| id.to_hex_with_len(7).to_string(),
                 );
-                let new = update.new.to_hex_with_len(7).to_string();
+                let new = update.new.map_or_else(
+                    || "0000000".to_owned(),
+                    |id| id.to_hex_with_len(7).to_string(),
+                );
                 let label = match update.kind {
                     RefUpdateKind::NewBranch => " * [new branch]     ".to_owned(),
                     RefUpdateKind::NewTag => " * [new tag]        ".to_owned(),
                     RefUpdateKind::FastForward => format!("   {old}..{new}"),
-                    RefUpdateKind::Forced => format!(" + {old}...{new}"),
+                    RefUpdateKind::Forced => format!(" + {old}...{new} (forced update)"),
                     RefUpdateKind::Rejected(reason) => {
                         rejected = true;
                         format!(" ! [{reason}]")
