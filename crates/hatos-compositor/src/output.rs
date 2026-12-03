@@ -142,4 +142,36 @@ mod tests {
         assert_eq!(fb.len(), FRAME_BYTES);
         Ok(())
     }
+    mod negative {
+        use super::*;
+        #[test]
+        fn present_rejects_wrong_buffer_lengths_and_out_of_range_rects() {
+            let mut fb = vec![0; FRAME_BYTES];
+            let cache = vec![0; FRAME_BYTES];
+            assert_eq!(
+                present(&mut fb[..1], &cache, &[], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid framebuffer/cache length"
+            );
+            assert_eq!(
+                present(&mut fb, &cache[..1], &[], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid framebuffer/cache length"
+            );
+            let invalid = Rect {
+                x: WIDTH,
+                y: HEIGHT - 1,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                present(&mut fb, &cache, &[invalid], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "damage rectangle out of range"
+            );
+        }
+    }
 }
