@@ -45,7 +45,8 @@ on the host. The new commands have not yet been tested in a guest.
 - **Missing commands:** merge, rebase, reset, stash,
   cherry-pick, blame, and revert.
 - **Path handling:** literal paths only; glob pathspecs, submodules, non-UTF-8
-  paths and symbolic-link parent directories are unsupported. hgit assumes no
+  paths and symbolic-link parent directories are unsupported. `rm` and `mv` refuse
+  selected submodules even when a gitlink appears only in a conflict stage. hgit assumes no
   concurrent hostile process modifies the working tree: parent checks and filesystem
   operations are separate, so a concurrent replacement can redirect an operation.
 - **No rename detection** in `status` or `diff`. Status does not report ignored files or submodules.

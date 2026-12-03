@@ -1,10 +1,15 @@
 //! Host Git oracle helpers with isolated configuration.
 use std::{
+    io::Write,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 pub fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
+    run_with_input(dir, program, args, None)
+}
+
+pub fn run_with_input(dir: &Path, program: &str, args: &[&str], input: Option<&[u8]>) -> Output {
     let mut command = Command::new(program);
     if program == "git" {
         command.args([
@@ -40,7 +45,18 @@ pub fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
         .env("PAGER", "cat")
         .env("LC_ALL", "C")
         .env("TZ", "UTC");
-    command.output().expect("run command")
+    if let Some(input) = input {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run command");
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().expect("wait for command")
+    } else {
+        command.output().expect("run command")
+    }
 }
 
 pub fn ok(dir: &Path, program: &str, args: &[&str]) -> Output {

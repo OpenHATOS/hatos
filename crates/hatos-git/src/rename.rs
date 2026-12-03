@@ -32,6 +32,7 @@ pub fn rename(
     let lock = worktree::IndexLock::acquire(repo)?;
     let mut index = commit::load_index(repo)?;
     let mut entries = BTreeMap::<String, Entry>::new();
+    let mut gitlinks = BTreeSet::new();
     for entry in index.entries() {
         let raw = entry.path(&index);
         let path = raw
@@ -39,6 +40,9 @@ pub fn rename(
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?
             .to_owned();
         worktree::validate_path(&path)?;
+        if entry.mode == Mode::COMMIT {
+            gitlinks.insert(path.clone());
+        }
         entries.insert(path, (entry.id, entry.mode, entry.flags, entry.stage_raw()));
     }
     worktree::check_parents(&root, &dst)?;
@@ -73,8 +77,8 @@ pub fn rename(
         }
         for path in &matched {
             worktree::check_parents(&root, path)?;
-            let (_, mode, _, stage) = entries[path];
-            if mode == Mode::COMMIT {
+            let (_, _, _, stage) = entries[path];
+            if gitlinks.contains(path) {
                 return Err(Error::msg(format!(
                     "'{path}' is a submodule (not supported)"
                 )));
@@ -98,10 +102,7 @@ pub fn rename(
         if !root.join(parent).is_dir() {
             return Err(Error::msg("destination directory does not exist"));
         }
-        if entries
-            .get(&target)
-            .is_some_and(|entry| entry.1 == Mode::COMMIT)
-        {
+        if gitlinks.contains(&target) {
             return Err(Error::msg(format!(
                 "'{target}' is a submodule (not supported)"
             )));

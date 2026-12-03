@@ -34,6 +34,7 @@ pub fn remove(
     let mut index = commit::load_index(repo)?;
     let mut entries = BTreeMap::new();
     let mut conflicts = std::collections::BTreeSet::new();
+    let mut gitlinks = std::collections::BTreeSet::new();
     for entry in index.entries() {
         let raw = entry.path(&index);
         let name = raw
@@ -41,6 +42,9 @@ pub fn remove(
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?
             .to_owned();
         worktree::validate_path(&name)?;
+        if entry.mode == Mode::COMMIT {
+            gitlinks.insert(name.clone());
+        }
         if entry.stage_raw() != 0 {
             conflicts.insert(name.clone());
         }
@@ -70,7 +74,7 @@ pub fn remove(
         .collect();
     for path in &selected {
         let (id, mode, flags) = entries[path];
-        if mode == Mode::COMMIT {
+        if gitlinks.contains(path) {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"
             )));

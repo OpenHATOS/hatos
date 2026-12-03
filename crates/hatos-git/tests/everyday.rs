@@ -584,3 +584,44 @@ fn review_revision_diff_refuses_unmerged_index() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("unmerged"));
     }
 }
+
+#[test]
+fn mixed_stage_gitlinks_refuse_rm_and_mv() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("src"), b"source").unwrap();
+    support::ok(p, "git", &["add", "src"]);
+    support::ok(p, "git", &["commit", "-m", "first"]);
+    let commit = String::from_utf8(support::ok(p, "git", &["rev-parse", "HEAD"]).stdout).unwrap();
+    let blob = String::from_utf8(support::ok(p, "git", &["rev-parse", "HEAD:src"]).stdout).unwrap();
+    let fixture = format!(
+        "160000 {} 2\tsub\n100644 {} 3\tsub\n",
+        commit.trim(),
+        blob.trim()
+    );
+    assert!(
+        support::run_with_input(
+            p,
+            "git",
+            &["update-index", "--index-info"],
+            Some(fixture.as_bytes())
+        )
+        .status
+        .success()
+    );
+    fs::write(p.join("sub"), b"sentinel").unwrap();
+    let before = fs::read(p.join(".git/index")).unwrap();
+    for args in [
+        &["rm", "sub"][..],
+        &["mv", "-f", "src", "sub"][..],
+        &["mv", "sub", "other"][..],
+    ] {
+        let result = support::run(p, env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("submodule"));
+        assert_eq!(fs::read(p.join(".git/index")).unwrap(), before);
+        assert_eq!(fs::read(p.join("sub")).unwrap(), b"sentinel");
+        assert_eq!(fs::read(p.join("src")).unwrap(), b"source");
+    }
+}
