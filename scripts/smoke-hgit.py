@@ -10,8 +10,11 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
+
+sys.dont_write_bytecode = True
 from smoke_common import qemu_args, ssh_base, wait_ready
 
 os.chdir(Path(__file__).resolve().parent.parent)

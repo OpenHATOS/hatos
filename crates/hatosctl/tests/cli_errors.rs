@@ -9,5 +9,7 @@ fn invalid_command_exits_unsuccessfully_with_diagnostic() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(output.stdout, []);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("hatosctl:"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("hatosctl:"));
+    assert!(stderr.contains("usage: hatosctl status [UNIT]"));
 }
