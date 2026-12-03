@@ -30,6 +30,7 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 
 - **🦀 Rust from PID 1** — system service manager, compositor, UI, network, SSH, and shell
 - **⚙️ Service units and targets** — dependencies, readiness, restart policies, and `hatosctl`
+- **Service journal** — per-boot service output and lifecycle events with filtering and live follow
 - **🪟 Custom Wayland compositor** — fullscreen apps, damage-based drawing
 - **🚀 Multi-app launcher** — six apps, each its own process; Super returns
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
@@ -185,7 +186,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service status/start/stop/restart and target isolation |
+| `crates/hatosctl` | Service control, target isolation, and journal queries |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
@@ -199,8 +200,9 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
-targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` inside HATOS;
-see [system services](docs/services.md) for administration and adding services.
+targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
+`/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
+[system services](docs/services.md) for journal retention and administration.
 
 The compositor owns display and input. It keeps one cached fullscreen
 surface per app and sends input only to the foreground app. See the

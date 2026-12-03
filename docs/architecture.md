@@ -38,7 +38,9 @@ boot sequence. Linux unpacks the built-in initramfs and executes `/init` using
 and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
 Its manager handles targets, dependencies, readiness, service restart/stop,
 process-group cleanup, and adopted-child reaping. The compositor and text console
-are separate services; GUI app lifecycle remains owned by the compositor.
+are separate services. The compositor owns GUI app lifecycle. PID 1 drains
+service output through nonblocking sockets into a bounded in-memory journal
+and serves paginated log queries over the private control socket.
 
 `hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
 `graphical.target`; otherwise the default is `console.target`. SSH depends on
@@ -58,7 +60,7 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-sshd` | Binary | Key generation, public-key SSH authentication, exec and PTY sessions |
 | `hatos-init` | Binary | Core mounts, unit/target lifecycle, orphan reaping |
 | `hatos-service` | Library | Unit definitions, readiness helper, local control protocol |
-| `hatosctl` | Binary | Administration client for PID 1 |
+| `hatosctl` | Binary | Service control and journal client for PID 1 |
 | `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |

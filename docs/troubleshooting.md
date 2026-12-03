@@ -173,7 +173,8 @@ verification to hide a mismatch. See [networking and SSH](networking-ssh.md).
 
 ## Service startup and targets
 
-Inspect `/bin/hatosctl status` over SSH or the serial console. `waiting for
+Inspect `/bin/hatosctl status` over SSH or the serial console. Read recent service
+output with `/bin/hatosctl logs UNIT`. `waiting for
 dependencies` means a required unit has not reached active state. Check that
 unit first. A start-limit failure needs an explicit `start` or `restart` after
 addressing its cause. Invalid unit files or failed core mounts produce a fatal

@@ -1,4 +1,5 @@
 mod control;
+mod journal;
 mod process;
 mod services;
 #[expect(

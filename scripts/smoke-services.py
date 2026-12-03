@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import tempfile
 import time
 
 os.chdir(Path(__file__).resolve().parent.parent)
@@ -60,20 +61,43 @@ def wait_launcher(previous=None):
     raise RuntimeError('Launcher did not restart')
 
 try:
-    deadline = time.monotonic() + 90
-    while b'SSH READY:' not in log_path.read_bytes():
-        if vm.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('SSH startup timeout')
-        time.sleep(0.1)
     wait_unit('graphical.target', 'active')
     ssh_pid, _ = wait_unit('sshd.service', 'active')
     compositor_pid, _ = wait_unit('compositor.service', 'active')
     old_launcher = wait_launcher()
-    # Restart only graphics. SSH must retain the same daemon PID and remain usable.
-    ssh('/bin/hatosctl restart compositor.service')
-    new_compositor, starts = wait_unit('compositor.service', 'active', compositor_pid)
-    if starts != 2:
-        raise RuntimeError('Compositor restart counter incorrect')
+    trace = ssh('/bin/hatosctl logs').stdout
+    if trace.index('NETWORK READY:') > trace.index('SSH READY:'):
+        raise RuntimeError('SSH started before successful network setup')
+    filtered = ssh('/bin/hatosctl logs sshd.service').stdout
+    if f'sshd.service[{ssh_pid}] stderr: SSH READY:' not in filtered or 'network.service' in filtered:
+        raise RuntimeError('Journal did not preserve or filter unit metadata')
+    if ssh('/bin/hatosctl logs not-a-unit.service', check=False).returncode == 0:
+        raise RuntimeError('Journal accepted an unknown unit')
+
+    def wait_log(output, marker):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if marker in os.pread(output.fileno(), 1024 * 1024, 0).decode(errors='replace'):
+                return
+            time.sleep(0.1)
+        raise RuntimeError(f'Live journal did not report {marker}')
+
+    # Restart graphics while following its journal over SSH.
+    with tempfile.TemporaryFile() as output:
+        follow = subprocess.Popen([*base, '/bin/hatosctl logs compositor.service --follow'],
+                                  stdout=output, stderr=subprocess.STDOUT)
+        try:
+            wait_log(output, f'compositor.service[{compositor_pid}] stderr: WAYLAND COMPOSITOR READY:')
+            ssh('/bin/hatosctl restart compositor.service')
+            new_compositor, starts = wait_unit('compositor.service', 'active', compositor_pid)
+            if starts != 2:
+                raise RuntimeError('Compositor restart counter incorrect')
+            wait_log(output, f'compositor.service[{new_compositor}] stderr: WAYLAND COMPOSITOR READY:')
+        finally:
+            follow.terminate()
+            follow.wait(timeout=5)
+            transcript.append('$ /bin/hatosctl logs compositor.service --follow\n' +
+                              os.pread(output.fileno(), 1024 * 1024, 0).decode(errors='replace'))
     wait_launcher(old_launcher)
     if ssh(f'cat /proc/{old_launcher}/status', check=False).returncode == 0:
         raise RuntimeError('Old launcher survived compositor process-group teardown')
@@ -115,10 +139,7 @@ try:
         raise RuntimeError('Unknown control unit accepted')
     ssh('/bin/hatosctl isolate graphical.target')
     wait_unit('graphical.target', 'active')
-    trace = log_path.read_text(errors='replace')
-    if trace.index('NETWORK READY:') > trace.index('SSH READY:'):
-        raise RuntimeError('SSH started before successful network setup')
-    print('PASS: PID 1 units, network readiness, GUI restart/cleanup, target isolation, SSH stop/start, rejected unit')
+    print('PASS: PID 1 lifecycle, service journal filtering and live follow, GUI/SSH independence')
 finally:
     vm.terminate()
     try:

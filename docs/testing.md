@@ -159,7 +159,8 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI
-changes, persistent stop and explicit start of SSH, and invalid-unit rejection.
+changes, persistent stop and explicit start of SSH, invalid-unit rejection,
+and filtered journal queries and live follow across a compositor restart.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover graph validation, conflicts, readiness, restart policy, and
 rate limits. See [services and targets](services.md).

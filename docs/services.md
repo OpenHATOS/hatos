@@ -76,6 +76,36 @@ Conflicting sessions are stopped before a replacement starts. Isolating to
 `multi-user.target` leaves a running machine without graphics or a local shell;
 SSH is the administration path.
 
+## Read the service journal
+
+Run these commands in the guest, over SSH or from the text console.
+
+```sh
+/bin/hatosctl logs
+/bin/hatosctl logs sshd.service
+/bin/hatosctl logs compositor.service --follow
+```
+
+Entries appear in collection order with a Unix timestamp in seconds and
+milliseconds, unit name, service leader PID, and stream (`stdout`, `stderr`,
+or `manager`). Output from a child that inherits a service's streams shares
+the unit and leader PID. Manager records include process starts, exits, and
+spawn failures. Follow mode (`-f`) prints retained history and then polls for
+new entries. Press Ctrl+C to stop following from an interactive shell.
+
+The journal keeps the newest 4,096 entries across all services in RAM for the
+current boot and retains up to 1,024 input bytes per message. It marks longer
+lines as truncated and replaces invalid UTF-8. A slow reader can lose entries
+as they expire. Service writes can block when their output buffers fill.
+Ordering between stdout and stderr reflects collection order. Capture ends
+with a bounded drain when the service leader exits.
+
+Services with `console = true` keep their terminal streams. Their lifecycle
+events still appear in the journal. Kernel messages, early PID 1 boot errors,
+interactive terminal output, and diagnostics sent directly to a device remain
+on their existing paths. The compositor also mirrors its diagnostics to the
+serial port for the QEMU input tests.
+
 ## Add a service
 
 Package a Rust executable using the [crate tutorial](creating-crates.md), then
@@ -110,7 +140,7 @@ A running manager loads configuration at boot; rebuild/restart the VM after edit
 | `service.restart` | `no` (default), `on-failure`, or `always`; `always` is invalid for one-shots |
 | `service.restart_ms` | Positive restart delay; default 1000 ms |
 | `service.timeout_start_ms` | Positive readiness/completion deadline; default 30000 ms |
-| `service.console` | Inherit manager stdin when true; otherwise `/dev/null`; default false |
+| `service.console` | Inherit manager stdin, stdout, and stderr when true. The default uses `/dev/null` for stdin and the journal for stdout and stderr |
 
 A target file contains only common fields, without `[service]`. HATOS's
 `requires` is stronger than systemd's `Requires=` alone: it also waits for
@@ -146,8 +176,7 @@ create a new session/group can escape this cleanup. SSH PTY sessions create new
 sessions; closing their daemon also closes PTY masters, but arbitrary detached
 processes are not guaranteed to be contained.
 
-Logs currently go to inherited stdout/stderr; there is no journal or persistent
-log storage. The private Unix datagram control endpoint is
+The private Unix datagram endpoint for service control and the journal is
 `/run/hatos-init/control.sock`, beneath a mode-0700 directory. It handles bounded
 requests without blocking the supervisor on a client read. All current guest
 processes run as root; neither the control endpoint nor readiness notifications
@@ -162,8 +191,8 @@ These can be added when an actual service needs them.
 
 `just smoke-services` uses an isolated graphical-capable QEMU and real SSH to
 check dependency readiness, graphics restart and old-launcher cleanup, target
-switches, SSH continuity across graphics changes, explicit SSH stop/start, and
-unknown-unit rejection. Logs are `build/services-smoke.log` and
+switches, SSH continuity across graphics changes, explicit SSH stop/start,
+unknown-unit rejection, and journal filtering and live follow across a restart. Logs are `build/services-smoke.log` and
 `build/services-smoke-session.txt`. Rust tests cover dependency validation,
 target selection, conflicts, readiness, restart policy, and start limits.
 See [testing](testing.md) and [troubleshooting](troubleshooting.md).

@@ -70,10 +70,9 @@ struct State {
     suppressed: HashSet<u16>,
 }
 fn diagnostic(message: &str) {
+    eprintln!("{message}");
     if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
         let _ = writeln!(serial, "{message}");
-    } else {
-        eprintln!("{message}");
     }
 }
 

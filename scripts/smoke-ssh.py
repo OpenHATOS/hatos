@@ -45,7 +45,10 @@ def success(result):
     return result.stdout
 try:
     deadline = time.monotonic() + 90
-    while b'NETWORK READY:' not in log_path.read_bytes() or b'SSH READY:' not in log_path.read_bytes():
+    while True:
+        journal = ssh('/bin/hatosctl logs')
+        if journal.returncode == 0 and 'NETWORK READY:' in journal.stdout and 'SSH READY:' in journal.stdout:
+            break
         if vm.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Guest network/SSH readiness timeout')
         time.sleep(0.1)
