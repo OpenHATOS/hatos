@@ -650,3 +650,105 @@ pub fn reap_apps(
 
 #[cfg(test)]
 mod testing;
+
+#[cfg(test)]
+mod task15_session_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sockets() -> (UnixDatagram, UnixDatagram) {
+        let (server, client) = UnixDatagram::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (server, client)
+    }
+    fn exited() -> Running {
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        Running { child }
+    }
+    mod launch {
+        use super::*;
+        mod negative {
+            use super::*;
+            #[test]
+            fn spawn_failure_rejects_the_request_and_keeps_the_session() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                client.send(b"notes").unwrap();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                let result =
+                    launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
+                        Err(io::Error::other("fixture failure"))
+                    });
+                assert!(result.is_ok(), "{result:?}");
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+            }
+        }
+        mod robustness {
+            use super::*;
+            #[test]
+            fn request_flood_is_bounded_per_tick() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                for _ in 0..100 {
+                    client.send(b"bogus").unwrap();
+                }
+                let mut state = State::default();
+                let mut apps = HashMap::new();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
+                    panic!("unknown app spawned")
+                })
+                .unwrap();
+                let mut buf = [0; 128];
+                let mut remaining = 0;
+                while server.recv(&mut buf).is_ok() {
+                    remaining += 1;
+                }
+                assert_eq!(remaining, 68);
+                assert!(apps.is_empty());
+            }
+            #[test]
+            fn children_do_not_inherit_the_notify_socket() {
+                let command = app_command("/usr/bin/env", "notes");
+                assert_eq!(
+                    command
+                        .get_envs()
+                        .find(|(key, _)| *key == "NOTIFY_SOCKET")
+                        .map(|(_, value)| value),
+                    Some(None)
+                );
+            }
+        }
+    }
+    mod reap {
+        use super::*;
+        mod robustness {
+            use super::*;
+            #[test]
+            fn failed_launcher_respawn_is_reported_without_ending_the_session() {
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("launcher".to_string(), exited())]);
+                let mut state = State::default();
+                let result = reap_apps(&mut apps, &mut state, dir.path(), &mut |_| {
+                    Err(io::Error::other("fixture failure"))
+                });
+                assert!(result.is_ok(), "{result:?}");
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    ""
+                );
+            }
+        }
+    }
+}
