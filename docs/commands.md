@@ -17,6 +17,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
 | `just bench-ui` | Yes | Runs the multi-app workload and writes emulator CPU/focus measurements |
 | `just check` | No guest image | Rust format, Clippy, workspace tests, rustdoc |
+| `just check-no-c` | No | Fails if the listed C-free guest packages compile any C code |
 | `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
 | `just smoke-wayland` | Yes | Verifies Wayland, USB input, terminal output, and System Monitor gauges |
 
@@ -47,6 +48,23 @@ directory, up to 100 per invocation. Quote a query containing spaces. The
 directory defaults to the current directory. From the initial guest prompt at
 `/`, supply a narrower directory explicitly. The CLI scans on each run and
 does not keep a background index or history.
+
+## Content search with `hrg`
+
+Console and SSH include `hrg`, the HATOS build of
+[ripgrep](https://github.com/BurntSushi/ripgrep). It is based on ripgrep 16.0.0
+but modified: renamed, and built without the jemalloc C allocator so the guest
+stays C-free. It accepts ripgrep's flags:
+
+```sh
+hrg -n address /run/network.ready
+hrg --files --sort path /etc/hatos/units
+hrg --version
+```
+
+PCRE2 (`-P`) is not available. See
+[hatos-rg](../crates/hatos-rg/README.md) and its
+[change list](../crates/hatos-rg/HATOS-CHANGES.md).
 
 ## Serial diagnostic commands
 

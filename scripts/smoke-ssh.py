@@ -57,6 +57,16 @@ try:
         raise RuntimeError('FFF did not rank the exact guest filename first: ' + repr(matches))
     if ssh('fff anything /no-such-directory').returncode == 0:
         raise RuntimeError('FFF accepted a missing search directory')
+    found = success(ssh('hrg -n address /run/network.ready'))
+    if not re.fullmatch(r'\d+:address=10\.0\.2\.15/24\n', found):
+        raise RuntimeError('hrg did not find the guest address line: ' + repr(found))
+    if 'hrg 16.0.0 (HATOS build of ripgrep)' not in success(ssh('hrg --version')):
+        raise RuntimeError('hrg did not report its HATOS/ripgrep version')
+    units = success(ssh('hrg --files --sort path /etc/hatos/units')).splitlines()
+    if '/etc/hatos/units/sshd.service' not in units:
+        raise RuntimeError('hrg --files did not list the guest units: ' + repr(units))
+    if ssh('hrg no-such-pattern /run/network.ready').returncode != 1:
+        raise RuntimeError('hrg did not exit 1 for a pattern with no match')
     network = success(ssh('cat /run/network.ready'))
     if 'address=10.0.2.15/24' not in network or 'gateway=10.0.2.2' not in network:
         raise RuntimeError('Incorrect guest IPv4 configuration: ' + network)
@@ -125,7 +135,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, FFF file search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, FFF file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()

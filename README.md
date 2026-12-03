@@ -162,7 +162,8 @@ run `just ssh` from another terminal. The Rust SSH server supports
 public-key login and runs Brush for remote commands and interactive terminals.
 Brush supports line editing, tab completion, and pipelines. The guest ships
 uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `fff hatos /bin`
-in Console or SSH to fuzzy-search guest file paths.
+in Console or SSH to fuzzy-search guest file paths, and `hrg PATTERN PATH` to
+search file contents (see [command reference](docs/commands.md)).
 See [networking and SSH](docs/networking-ssh.md) for keys and limits.
 
 </details>
@@ -196,6 +197,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
+| `crates/hatos-rg` | `hrg`: HATOS build of ripgrep, modified to remove C dependencies |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
@@ -261,3 +263,5 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [musl libc](https://musl.libc.org) for static linking
 - [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
+- [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
+  `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

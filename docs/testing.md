@@ -141,13 +141,22 @@ README, then commit on `main` as described in [development workflow](development
 
 For failures, use [troubleshooting](troubleshooting.md).
 
+## C-free guest check
+
+`just check-no-c` runs `cargo check` for the guest target with the target C
+compiler replaced by `/bin/false`, for the guest packages that have been made
+C-free. Any build script that compiles C fails the check. `hatos-fff` and
+`hatos-sshd` are not yet in the list. `crates/hatos-rg` also has host tests
+(`cargo test -p hatos-rg`) that run the `hrg` binary against a temporary tree.
+
 ## Network and SSH
 
 `just smoke-ssh` boots an isolated VM on an ephemeral host port and uses the host
 OpenSSH client against the guest Rust server. It checks pinned host identity,
 authorized and rejected keys/users, remote command failure status, PTY allocation,
 interactive directory state, exact exit status, quoting, redirects, pipelines
-with uutils applets, FFF search and invalid-directory handling, concurrent
+with uutils applets, FFF search and invalid-directory handling, `hrg` content
+search, file listing, version and no-match exit status, concurrent
 connections, and outbound TCP/UDP echo
 round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `build/ssh-smoke-session.txt`, then stops only its own VM. See
