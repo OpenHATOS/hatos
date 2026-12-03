@@ -18,7 +18,7 @@ compositor and a multi-app Slint launcher for the Raspberry Pi 3 B.
 
 <p align="center">
   <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps in QEMU" width="48%">
-  <img src="assets/screenshot-monitor.png" alt="The HATOS console with live temperature, CPU, RAM and filesystem gauges" width="48%">
+  <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
 <p align="center"><sub>
@@ -30,6 +30,7 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 
 - **🦀 Rust from PID 1** — system service manager, compositor, UI, network, SSH, and shell
 - **⚙️ Service units and targets** — dependencies, readiness, restart policies, and `hatosctl`
+- **Service journal** — service output, boot and shutdown records, and optional TLS syslog forwarding to a host collector
 - **🪟 Custom Wayland compositor** — fullscreen apps, damage-based drawing
 - **🚀 Multi-app launcher** — six apps, each its own process; Super returns
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
@@ -49,7 +50,8 @@ just gui
 ```
 
 `just gui` builds the kernel and apps, then opens QEMU's Raspberry Pi 3 B
-in a GTK window. The first kernel build takes a while. Click an icon to
+in a GTK window. On subsequent runs it replaces this checkout’s GUI VM after
+the build succeeds, discarding its in-memory guest state. Click an icon to
 launch an app. Press Super (the Windows key) to return to the launcher.
 
 ## 📑 Table of Contents
@@ -85,7 +87,8 @@ Install Rust with rustup. `rust-toolchain.toml` pins Rust 1.100.0 and the
 ```sh
 sudo dnf install just make gcc clang openssh-clients \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-  flex bison bc dtc qemu-system-aarch64 python3
+  flex bison bc dtc qemu-system-aarch64 python3 \
+  sqlite sqlite-devel pkgconf-pkg-config openssl
 ```
 
 Then clone with the kernel submodule:
@@ -109,8 +112,8 @@ fontconfig, or udev daemon. The font is embedded at build time.
 
 ```sh
 just build          # Static ARM64 apps, initramfs, kernel, device trees
-just gui            # Build, then open the Wayland compositor and launcher
-just boot-gui       # Open existing graphical build artifacts
+just gui            # Build and replace the GUI VM
+just boot-gui       # Replace the GUI VM with existing artifacts
 just run            # Build and start the headless diagnostic shell
 just boot           # Start existing artifacts with serial diagnostics
 just ssh            # Connect to a running VM over SSH
@@ -131,6 +134,7 @@ just smoke-wayland   # Wayland rendering and USB keyboard command entry
 just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
 just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
 just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
+just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive retention (after journal-install)
 just bench-ui        # Multi-app performance measurements
 ```
 
@@ -143,11 +147,11 @@ See [testing](docs/testing.md) for what each check proves.
 
 | App | What it does |
 | --- | --- |
-| Console | Runs guest shell commands, with live gauges |
+| Console | Interactive Brush terminal with uutils coreutils |
 | System Monitor | Shows sensors and resource usage |
 | Notes | A RAM-only scratchpad that stays open |
 | Uptime Clock | Time since the VM booted |
-| Files | A read-only directory viewer |
+| Files | Read-only directory browsing and FFF fuzzy path search |
 | About | About HATOS |
 
 Hidden apps keep running and are resumed, not started again. Their
@@ -160,8 +164,11 @@ rendering and sampling pause while hidden.
 
 QEMU forwards localhost port 2222 to guest port 22. With a VM running,
 run `just ssh` from another terminal. The Rust SSH server supports
-public-key login, remote commands, and an interactive PTY shell. See
-[networking and SSH](docs/networking-ssh.md) for keys and limits.
+public-key login and runs Brush for remote commands and interactive terminals.
+Brush supports line editing, tab completion, and pipelines. The guest ships
+uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `fff hatos /bin`
+in Console or SSH to fuzzy-search guest file paths.
+See [networking and SSH](docs/networking-ssh.md) for keys and limits.
 
 </details>
 
@@ -185,7 +192,9 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `tools/xiao-uart-bridge` | Standalone `#![no_std]` Embassy USB CDC-ACM to 3.3V UART0 bridge firmware for Seeed Studio XIAO RP2040 |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service status/start/stop/restart and target isolation |
+| `crates/hatosctl` | Service control, poweroff, and journal queries |
+| `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
+| `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
@@ -195,11 +204,16 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
+| `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
-targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` inside HATOS;
-see [system services](docs/services.md) for administration and adding services.
+targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
+`/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
+[system services](docs/services.md) for administration. Use `just journal-install`
+and `just run-forwarding` to retain logs on the host. See the
+[collector guide](docs/services.md#forward-the-journal-to-kudzu) for queries and
+graceful poweroff.
 
 The compositor owns display and input. It keeps one cached fullscreen
 surface per app and sends input only to the foreground app. See the
@@ -214,7 +228,7 @@ only; the physical Raspberry Pi 3 B has not been tried.
 - Basic US key map; no international layouts or key repeat
 - No general-purpose Wayland clients, GPU acceleration, or clipboard
 - No privilege isolation between apps
-- The Console is not a PTY terminal: no pipes, quoting, or job control
+- The Console displays a fixed 96×36 monochrome terminal with no scrollback
 - QEMU's temperature reading is a fixed emulated value near 25 °C
 
 The generated display device tree describes QEMU's framebuffer and needs

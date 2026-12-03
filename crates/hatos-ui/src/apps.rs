@@ -30,23 +30,6 @@ pub fn entries() -> slint::ModelRc<AppEntry> {
         .collect();
     Rc::new(slint::VecModel::from(values)).into()
 }
-fn directory(path: &str) -> String {
-    match fs::read_dir(path) {
-        Ok(entries) => {
-            let mut paths: Vec<_> = entries
-                .flatten()
-                .map(|entry| entry.path().display().to_string())
-                .collect();
-            paths.sort();
-            format!(
-                "{}\n\n{}",
-                path,
-                paths.into_iter().take(16).collect::<Vec<_>>().join("\n")
-            )
-        }
-        Err(error) => format!("{path}: {error}"),
-    }
-}
 pub fn install(app: &App, role: &str) {
     app.set_mode(role.into());
     app.set_app_title(
@@ -70,15 +53,6 @@ pub fn install(app: &App, role: &str) {
             eprintln!("launcher: {e}");
         }
     });
-    let weak = app.as_weak();
-    app.on_browse(move |path| {
-        if let Some(app) = weak.upgrade() {
-            app.set_details(directory(&path).into());
-        }
-    });
-    if role == "files" {
-        app.set_details(directory("/").into());
-    }
     if role == "monitor" {
         app.set_details("Guest readings refresh once a second.\n\nTemperature is QEMU-emulated.\nCPU and RAM are guest resources.\n/run is a 64 MiB RAM-backed filesystem.\n\nOther apps keep running while you return to the launcher.".into());
     }

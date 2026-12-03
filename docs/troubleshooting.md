@@ -64,10 +64,11 @@ If GTK cannot use the current host backend, try `GDK_BACKEND=x11 just gui`.
 For a server without a display, use `just smoke-wayland` to exercise the guest
 renderer without opening a host window.
 
-A second GUI launch can conflict with `build/qemu-gui.pid`. Close the existing
-window first. If a PID file appears stale, inspect the recorded process and
-its command line before terminating anything; PIDs can be reused. The project
-uses daemonized QEMU, so the launching shell's exit does not mean the VM stopped.
+Run `just gui` to build and replace this checkout’s GUI VM. The restart script
+checks that the process listed in `build/qemu-gui.pid` is QEMU and has that
+file open before sending SIGTERM. It waits up to ten seconds for QEMU to exit.
+If the PID-file lock or SSH port still conflicts, check for another QEMU
+instance using the file or port.
 
 ## Blank framebuffer or compositor restart loop
 
@@ -111,18 +112,13 @@ it to the host.
 
 ## Command behaves differently from Fedora
 
-HATOS does not ship Bash or coreutils. Its shell splits arguments on whitespace;
-it does not parse quotes, pipes, redirection, or flags like the Fedora commands
-you may expect. Use the [guest command reference](commands.md).
+Graphical Console and SSH run Brush with uutils coreutils. The serial
+diagnostic interpreter has its own small command set. See the
+[command reference](commands.md).
 
-A graphical `cd` does not persist because the next command starts a fresh shell
-process. `exit` is not a VM shutdown command. `reboot` and `poweroff` are refused
-by a shell that is not PID 1. Close QEMU to stop the VM.
-
-A long command blocks that app's event loop and pauses its gauges; Super still
-returns to the launcher through the independent compositor. The current
-console has no general cancellation/job-control mechanism. Return to the launcher to use another app, or restart the VM if needed.
-General cancellation still requires asynchronous execution support.
+Use Ctrl+C in Console to interrupt a foreground command. If the shell exits,
+press Enter to open a new terminal session. Closing the QEMU window stops the
+VM.
 
 ## Gauges are unavailable or surprising
 
@@ -143,7 +139,7 @@ default image; the filesystem gauge uses the kernel API directly.
 ## An edit has no effect
 
 `just boot` and `just boot-gui` do not rebuild. `just build` does not update an
-already-running VM. Rebuild, close the old VM, and launch the new artifacts.
+already-running VM. Run `just gui` to build and replace the GUI in one step.
 A new binary also needs an entry in the source manifest heredoc; see
 [creating crates](creating-crates.md).
 
@@ -177,9 +173,20 @@ verification to hide a mismatch. See [networking and SSH](networking-ssh.md).
 
 ## Service startup and targets
 
-Inspect `/bin/hatosctl status` over SSH or the serial console. `waiting for
+Inspect `/bin/hatosctl status` over SSH or the serial console. Read recent service
+output with `/bin/hatosctl logs UNIT`. `waiting for
 dependencies` means a required unit has not reached active state. Check that
 unit first. A start-limit failure needs an explicit `start` or `restart` after
 addressing its cause. Invalid unit files or failed core mounts produce a fatal
 PID 1 boot diagnostic and prevent partial startup. Rebuild/restart after editing
 `config/units/`; there is no live configuration reload. See [services](services.md).
+
+
+## Forwarded logs are missing
+
+Check `systemctl --user status hatos-logd.service` and
+`journalctl --user -u hatos-logd.service` on the host. The guest boot command
+must enable forwarding and supply its TLS identity. Use
+`/bin/hatosctl logs hatos-init` for setup and lifecycle messages in the guest.
+Runtime connection failures and shutdown forwarding timeouts appear on PID 1's
+console. Check host and guest time if certificate validity checks fail.

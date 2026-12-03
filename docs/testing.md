@@ -65,10 +65,12 @@ just smoke-wayland
    emulated framebuffer and USB keyboard present.
 2. Opens a private QMP connection and waits for the compositor to present a frame.
 3. Waits for USB keyboard enumeration.
-4. Sends `echo wayland-poc-ok` using virtual key presses.
-5. Opens Console from the launcher and requires it to execute the command and report the expected response.
-6. Requires all four telemetry values to be available on a later update.
-7. Captures the framebuffer and rejects a blank screenshot.
+4. Launches Console with Enter using a virtual key press.
+5. Checks a persistent working directory, Ctrl+C interruption, a uutils
+   pipeline, and the PTY device through the virtual keyboard.
+6. Captures Console and checks it did not sample telemetry.
+7. Opens System Monitor, verifies all four telemetry values on a later update,
+   and captures the monitor.
 8. Stops its QEMU process and removes its QMP socket.
 
 Artifacts:
@@ -76,7 +78,8 @@ Artifacts:
 | Path | Content |
 | --- | --- |
 | `build/wayland-smoke.log` | Kernel and guest diagnostics |
-| `build/wayland-smoke.ppm` | QEMU framebuffer capture |
+| `build/wayland-smoke.ppm` | Console framebuffer capture |
+| `build/wayland-monitor-smoke.ppm` | System Monitor framebuffer capture |
 | `build/wayland-smoke.qmp` | Temporary socket; normally removed on exit |
 
 The test leaves an independent interactive GUI VM alone. Do not run two copies
@@ -98,15 +101,16 @@ just smoke-launcher
 waits for keyboard and tablet enumeration. It clicks Console and submits a
 command, starts Notes and types text, returns with Super, and starts Monitor.
 It confirms hidden Notes receives no Monitor keystrokes. Then it scrolls the
-launcher to Files, resumes Notes, and compares the editor pixels with the prior
-capture, tolerating the blinking caret. It also opens Clock and About and checks
+launcher to Files and performs a fuzzy search. It resumes Notes and compares
+the editor pixels with the prior capture, tolerating the blinking caret. It also opens Clock and About and checks
 the on-screen Apps control. Each catalog app must have exactly one start and a
 distinct PID.
 
 Logs are in `build/launcher-smoke.log`; the temporary QMP socket is
 `build/launcher-smoke.qmp`. Framebuffer captures are named `build/launcher-*.ppm`,
-including `initial`, `scrolled`, `notes-before`, `notes-resumed`, `clock`, `about`,
-and `final`. The test VM is cleaned up independently of the interactive GUI.
+including `initial`, `scrolled`, `files-listing`, `files-search`,
+`notes-before`, `notes-resumed`, `clock`, `about`, and `final`. The test VM
+is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
@@ -172,7 +176,9 @@ For failures, use [troubleshooting](troubleshooting.md).
 `just smoke-ssh` boots an isolated VM on an ephemeral host port and uses the host
 OpenSSH client against the guest Rust server. It checks pinned host identity,
 authorized and rejected keys/users, remote command failure status, PTY allocation,
-interactive directory state, concurrent connections, and outbound TCP/UDP echo
+interactive directory state, exact exit status, quoting, redirects, pipelines
+with uutils applets, FFF search and invalid-directory handling, concurrent
+connections, and outbound TCP/UDP echo
 round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `build/ssh-smoke-session.txt`, then stops only its own VM. See
 [networking and SSH](networking-ssh.md).
@@ -182,10 +188,21 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI
-changes, persistent stop and explicit start of SSH, and invalid-unit rejection.
+changes, persistent stop and explicit start of SSH, invalid-unit rejection,
+and filtered journal queries and live follow across a compositor restart.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover graph validation, conflicts, readiness, restart policy, and
 rate limits. See [services and targets](services.md).
+
+## Forwarded service journal
+
+Run `just journal-install` to provision the development certificates and collector,
+then `just smoke-forwarding`. The smoke test uses its own collector port and
+temporary SQLite database. It starts the collector after the guest's first failed
+send, checks mutual TLS with an independent client, verifies boot and graceful
+shutdown records with a shared boot identity, waits for QEMU to power off, and
+checks SQLite FTS and gzip archive rotation. Diagnostic logs are
+`build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first

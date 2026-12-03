@@ -17,7 +17,7 @@ Super, use QEMU's input grab or the Apps control. Ctrl+Alt+G releases a QEMU gra
 
 A tile marked `Running / PID ...` resumes that existing process. Clicking it
 again never intentionally creates a second instance. Background apps retain
-their view, transcript, and in-memory state. Hidden Slint timers and rendering
+their view, terminal session, and in-memory state. Hidden Slint timers and rendering
 are paused until the compositor activates the app again. Only the active app receives normal
 keyboard and pointer events. The launcher retains its own scroll position.
 
@@ -25,11 +25,11 @@ keyboard and pointer events. The launcher retains its own scroll position.
 
 | App | Behavior |
 | --- | --- |
-| Console | Existing guest shell console and live gauges |
+| Console | Interactive Brush terminal |
 | System Monitor | Live temperature, CPU, RAM, and runtime-filesystem readings |
 | Notes | Editable multiline scratchpad; contents stay in the app process |
 | Uptime Clock | Hours, minutes, and seconds since the VM booted; not wall-clock time |
-| Files | Read-only directory listing; type a directory path and press Enter |
+| Files | Read-only directory listing and FFF fuzzy file search |
 | About HATOS | Kernel and session information |
 
 Each role is a separate `/bin/hatos-ui` process with a different `HATOS_APP_ID`.
@@ -39,10 +39,9 @@ Each gets its own Wayland connection, surface, backing buffer, Slint state,
 and PID. All current apps run with the same guest privileges.
 
 Notes are temporary. They survive switching apps, not app exit, compositor
-session replacement, or VM shutdown. Files shows at most sixteen sorted entries
-at a time and has no file editor or delete operation. Console command state is
-still per command; a running Console process does not make `cd` persist between
-its submissions. See [commands](commands.md).
+session replacement, or VM shutdown. Files shows up to sixteen directory entries or ranked search matches
+and has no file editor or delete operation. Console keeps its Brush
+session when you switch apps. See the [user guide](user-guide.md).
 
 ## What runs where
 

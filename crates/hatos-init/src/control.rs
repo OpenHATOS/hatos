@@ -35,6 +35,7 @@ pub fn poll(socket: &UnixDatagram, manager: &mut Manager) {
                 ok: false,
                 message,
                 units: vec![],
+                journal: None,
             },
         };
         if let Ok(bytes) = serde_json::to_vec(&response) {

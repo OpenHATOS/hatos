@@ -1,38 +1,52 @@
 use hatos_service::{RUNTIME, Request, Response};
-use std::{io, os::unix::net::UnixDatagram, path::PathBuf, time::Duration};
+use std::{
+    io::{self, Write},
+    os::unix::net::UnixDatagram,
+    path::PathBuf,
+    time::Duration,
+};
 struct SocketPath(PathBuf);
 impl Drop for SocketPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow] | poweroff";
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let command = args.first().map_or("status", String::as_str);
-    if !["status", "start", "stop", "restart", "isolate"].contains(&command)
-        || args.len() > 2
-        || (command != "status" && args.len() != 2)
-    {
-        return Err(
-            "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET".into(),
-        );
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| "status".into());
+    let mut unit = None;
+    let mut follow = false;
+    for arg in args {
+        if command == "logs" && (arg == "--follow" || arg == "-f") && !follow {
+            follow = true;
+        } else if !arg.starts_with('-') && unit.is_none() {
+            unit = Some(arg);
+        } else {
+            return Err(USAGE.into());
+        }
     }
-    let request = Request {
-        command: command.into(),
-        unit: args.get(1).cloned(),
+    match command.as_str() {
+        "status" | "logs" => {}
+        "poweroff" if unit.is_none() => {}
+        "start" | "stop" | "restart" | "isolate" if unit.is_some() => {}
+        _ => return Err(USAGE.into()),
+    }
+    let mut request = Request {
+        command,
+        unit,
+        cursor: 0,
     };
     let path = PathBuf::from(format!("{RUNTIME}/client-{}.sock", std::process::id()));
     let socket = UnixDatagram::bind(&path)?;
     let _cleanup = SocketPath(path);
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
     socket.connect(format!("{RUNTIME}/control.sock"))?;
-    socket.send(&serde_json::to_vec(&request)?)?;
-    let mut buffer = vec![0; 65_536];
-    let size = socket.recv(&mut buffer)?;
-    let response: Response = serde_json::from_slice(&buffer[..size])?;
-    if !response.ok {
-        return Err(io::Error::other(response.message).into());
+    if request.command == "logs" {
+        return show_logs(&socket, &mut request, follow);
     }
+    let response = query(&socket, &request)?;
     println!("{}", response.message);
     for status in response.units {
         println!(
@@ -46,6 +60,67 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     Ok(())
+}
+fn query(socket: &UnixDatagram, request: &Request) -> Result<Response, Box<dyn std::error::Error>> {
+    socket.send(&serde_json::to_vec(request)?)?;
+    let mut buffer = vec![0; 65_536];
+    let size = socket.recv(&mut buffer)?;
+    let response: Response = serde_json::from_slice(&buffer[..size])?;
+    if !response.ok {
+        return Err(io::Error::other(response.message).into());
+    }
+    Ok(response)
+}
+
+fn show_logs(
+    socket: &UnixDatagram,
+    request: &mut Request,
+    follow: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut snapshot_end = None;
+    let mut output = io::stdout().lock();
+    loop {
+        let page = query(socket, request)?
+            .journal
+            .ok_or("missing journal page")?;
+        let end = *snapshot_end.get_or_insert(page.latest);
+        if page.skipped {
+            eprintln!("hatosctl: journal entries expired while reading");
+        }
+        for entry in page
+            .entries
+            .iter()
+            .filter(|entry| follow || entry.sequence <= end)
+        {
+            // Keep terminal control characters in log messages printable.
+            let mut message = String::new();
+            for ch in entry.message.chars() {
+                if ch.is_control() {
+                    message.extend(ch.escape_default());
+                } else {
+                    message.push(ch);
+                }
+            }
+            let suffix = if entry.truncated { " [truncated]" } else { "" };
+            writeln!(
+                output,
+                "{}.{:03} {}[{}] {}: {message}{suffix}",
+                entry.unix_ms / 1000,
+                entry.unix_ms % 1000,
+                entry.unit,
+                entry.pid,
+                entry.stream,
+            )?;
+        }
+        output.flush()?;
+        request.cursor = page.cursor;
+        if !follow && request.cursor >= end {
+            return Ok(());
+        }
+        if request.cursor == page.latest {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
 }
 fn main() -> std::process::ExitCode {
     match run() {

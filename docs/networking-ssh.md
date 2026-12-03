@@ -26,10 +26,25 @@ Use `HATOS_SSH_PORT=2223 just gui` and `HATOS_SSH_PORT=2223 just ssh` to change
 ports. Only one VM can own a given host port. Automated smoke tests use their
 own network backend and do not require the interactive VM to stop.
 
-The shell supports its normal built-ins and packaged executables; `help` lists
-commands. Interactive SSH allocates a PTY and preserves directory state. Remote
-exec propagates command failures. This is the HATOS shell, not a POSIX shell:
-quoting, pipelines, and shell scripts are not implemented. See [commands](commands.md).
+SSH runs [Brush](https://github.com/reubeno/brush), a Rust shell with Bash-style
+syntax. Arrow keys edit the current line and recall this session's history.
+Tab completes commands and paths. History is held in memory, and startup
+profiles are disabled. Zsh syntax, plugins, and `.zshrc` are outside this setup.
+
+Use `ls -la`, `uname -a`, or `printf '%s\n' "two words" alpha | sort`.
+Quoting, redirects, pipelines, and variable expansion work in interactive and
+remote commands. Quote a remote command as a single argument in the host
+shell so its operators reach the guest. OpenSSH returns the remote shell's exit
+status. Run `coreutils --list` to list the packaged uutils applets, or invoke a specific
+applet directly with `coreutils APPLET`.
+
+`just build` builds Brush 0.5.0 and uutils coreutils 0.13.0 for ARM64 musl
+using their published Cargo lockfiles. It installs them into the initramfs
+under `/bin`, with links for individual applets and licenses under
+`/etc/hatos/licenses`. The build selects applets that work with the guest
+toolchain without target C headers. The checksum applets backed by uutils'
+shared digest implementation, including `sha256sum`, are omitted.
+See [uutils coreutils](https://github.com/uutils/coreutils).
 
 ## Network implementation
 

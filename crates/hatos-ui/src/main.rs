@@ -16,6 +16,8 @@ use std::{
 slint::include_modules!();
 mod apps;
 mod display;
+mod files;
+mod terminal;
 mod wayland;
 struct FramebufferPlatform {
     window: Rc<MinimalSoftwareWindow>,
@@ -32,7 +34,7 @@ impl Platform for FramebufferPlatform {
     fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
         let mut pixels = vec![Rgb565Pixel::default(); 1024 * 768];
         let mut keys = Vec::new();
-        let mut shift = false;
+        let mut modifiers = display::Modifiers::default();
         loop {
             slint::platform::update_timers_and_animations();
             if keys.is_empty()
@@ -59,11 +61,13 @@ impl Platform for FramebufferPlatform {
                     if kind != 1 {
                         continue;
                     }
-                    if code == 42 || code == 54 {
-                        shift = value != 0;
+                    let down = value != 0;
+                    if modifiers.update(code, down)
+                        || terminal::key(code, modifiers.shift, modifiers.control, down)
+                    {
                         continue;
                     }
-                    if let Some(text) = display::key_text(code, shift) {
+                    if let Some(text) = display::key_text(code, modifiers.shift) {
                         self.window.dispatch_event(if value == 0 {
                             slint::platform::WindowEvent::KeyReleased { text: text.into() }
                         } else {
@@ -72,6 +76,7 @@ impl Platform for FramebufferPlatform {
                     }
                 }
             }
+            terminal::update();
             self.window.draw_if_needed(|renderer| {
                 renderer.render(&mut pixels, 1024);
                 let bytes: Vec<u8> = pixels
@@ -125,15 +130,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
     apps::install(&app, &role);
     apps::update(&app, &role);
+    if role == "files" {
+        files::install(&app);
+    }
+    if role == "console" {
+        terminal::install(&app);
+    }
     let mut sampler = hatos_telemetry::Sampler::default();
-    if role == "console" || role == "monitor" {
+    if role == "monitor" {
         app.set_readings(gauge_model(sampler.sample()));
     }
     let telemetry_window = app.as_weak();
     let telemetry_timer = slint::Timer::default();
     let mut update_count = 0;
     let mut activation = wayland::activation_epoch();
-    if matches!(role.as_str(), "console" | "monitor" | "clock" | "launcher") {
+    if matches!(role.as_str(), "monitor" | "clock" | "launcher") {
         telemetry_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(1),
@@ -143,7 +154,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                     apps::update(&window, &role);
-                    if role != "console" && role != "monitor" {
+                    if role != "monitor" {
                         return;
                     }
                     let current = wayland::activation_epoch();
@@ -172,28 +183,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app.on_note_edited(|text| {
         if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
             let _ = writeln!(serial, "NOTES EDIT: {} bytes", text.len());
-        }
-    });
-    let weak = app.as_weak();
-    app.on_submit(move |line| {
-        if let Some(app) = weak.upgrade() {
-            let output = std::process::Command::new("/bin/hatos-shell")
-                .args(["--command", line.as_str()])
-                .output();
-            let response = match output {
-                Ok(output) => format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                Err(error) => format!("{error}\n"),
-            };
-            if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-                let _ = writeln!(serial, "HATOS COMMAND: {line} => {}", response.trim());
-            }
-            let text = format!("{}\n> {line}\n{response}", app.get_transcript());
-            let lines: Vec<_> = text.lines().collect();
-            app.set_transcript(lines[lines.len().saturating_sub(10)..].join("\n").into());
         }
     });
     app.run().map_err(|e| io::Error::other(e.to_string()))?;

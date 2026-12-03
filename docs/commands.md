@@ -10,15 +10,15 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | Command | Builds first? | Result |
 | --- | --- | --- |
 | `just build` | Yes | ARM64 Rust binaries, initramfs, Linux Image, DTBs |
-| `just gui` | Yes | Opens graphical launcher/Wayland session in a daemonized QEMU window |
-| `just boot-gui` | No | Opens the graphical session using existing artifacts |
+| `just gui` | Yes | Builds and replaces the graphical QEMU session |
+| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts |
 | `just run` | Yes | Starts interactive headless serial shell |
 | `just boot` | No | Starts serial shell using existing artifacts |
 | `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
 | `just bench-ui` | Yes | Runs the multi-app workload and writes emulator CPU/focus measurements |
 | `just check` | No guest image | Rust format, Clippy, workspace tests, rustdoc |
 | `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
-| `just smoke-wayland` | Yes | Verifies Wayland, USB input, command output, four gauges, screenshot |
+| `just smoke-wayland` | Yes | Verifies Wayland, USB input, terminal output, and System Monitor gauges |
 
 `JOBS=8 just build` limits kernel make parallelism. It does not configure Cargo's
 job count. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix;
@@ -27,12 +27,35 @@ Do not assume changing one changes the other.
 
 The GUI recipes require a graphical host session. Headless tests use QEMU's
 `-display none`; they do not need a host display server. The GUI PID is written
-to `build/qemu-gui.pid`. See [troubleshooting](troubleshooting.md) before acting
-on a PID file, since stale PIDs can be reused.
+to `build/qemu-gui.pid`. Both GUI recipes stop the QEMU process that owns this
+checkout’s PID file before launching a replacement. Guest state in RAM is lost
+on replacement. See [troubleshooting](troubleshooting.md).
 
-## Guest shell commands
+## Fuzzy file search
 
-The implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
+Console and SSH include `fff QUERY [DIRECTORY]`, a one-shot CLI built on the
+[upstream FFF search engine](https://github.com/dmtrKovalenko/fff). For example:
+
+```sh
+fff hatos /bin
+cd /etc
+fff resolv
+```
+
+Matches are ranked by FFF and printed as paths relative to the search
+directory, up to 100 per invocation. Quote a query containing spaces. The
+directory defaults to the current directory. From the initial guest prompt at
+`/`, supply a narrower directory explicitly. The CLI scans on each run and
+does not keep a background index or history.
+
+The graphical [Files app](user-guide.md#files-search) uses the same FFF engine.
+
+## Serial diagnostic commands
+
+For the graphical Brush terminal, see the [user guide](user-guide.md). For SSH
+and the bundled utilities, see [networking and SSH](networking-ssh.md).
+
+The diagnostic interpreter implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
 
 | Command | Behavior |
 | --- | --- |
@@ -57,15 +80,9 @@ default guest image.
 
 ## One-command mode
 
-The UI invokes:
-
-```text
-/bin/hatos-shell --command "echo hello"
-```
-
-Here the surrounding quotes describe one process argument supplied by Rust's
-`Command`; the guest console itself does not parse shell quotes. In graphical
-use, simply type `echo hello`.
+Run `/bin/hatos-shell --command "echo hello"` to invoke the diagnostic
+interpreter for a single command. The surrounding quotes pass the command as
+one process argument.
 
 In a host terminal you can exercise the native executable with:
 
@@ -76,11 +93,8 @@ cargo run --locked -p hatos-shell -- --command 'echo hello'
 This is a host process: `uname`, memory, and filesystem reads refer to the host
 when run this way. It is not evidence about the VM.
 
-One-command mode reports an execution error on stderr but currently returns
-normally afterward. A successful process exit status alone is not a reliable
-way to detect command-level failure; inspect its output or improve that API
-before using it for automation. `exit` is only specially handled by the
-interactive loop, not by one-command mode.
+One-command mode reports execution errors on stderr and returns a failure
+status. The diagnostic interpreter handles `exit` only in its interactive loop.
 
 Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
 
@@ -97,5 +111,10 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
-See [services and targets](services.md) for dependencies and shutdown effects.
+Use `/bin/hatosctl logs [UNIT] [--follow]` to read or follow the current boot’s
+service journal. Run `/bin/hatosctl poweroff` to shut down the guest gracefully.
+On the host, `just journal-install` installs the systemd user collector, and
+`just run-forwarding` or `just gui-forwarding` opts the guest into TLS syslog.
+See [services and targets](services.md) for retention,
+dependencies, and shutdown effects.
 `just smoke-services` on the host verifies the lifecycle in an isolated QEMU.
