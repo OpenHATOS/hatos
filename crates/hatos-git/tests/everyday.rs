@@ -271,3 +271,41 @@ fn revision_diff_matches_git_for_tree_and_worktree() {
         assert_eq!(actual.stdout, run("git", args).stdout, "{args:?}");
     }
 }
+
+#[test]
+fn show_matches_git_for_commit_tag_tree_and_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap()
+    };
+    assert!(run("git", &["init"]).status.success());
+    fs::write(dir.path().join("a"), b"binary\0\xff").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    assert!(run("git", &["commit", "-m", "first"]).status.success());
+    assert!(
+        run("git", &["tag", "-a", "v1", "-m", "note"])
+            .status
+            .success()
+    );
+    for rev in ["HEAD", "v1", "HEAD^{tree}", "HEAD:a"] {
+        let actual = run(env!("CARGO_BIN_EXE_hgit"), &["show", rev]);
+        assert!(
+            actual.status.success(),
+            "{rev}: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, run("git", &["show", rev]).stdout, "{rev}");
+    }
+}

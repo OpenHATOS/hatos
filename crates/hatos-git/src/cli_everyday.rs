@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Everyday {
+    /// Show an object
+    Show { revision: Option<String> },
     /// List, create or delete tags
     Tag {
         #[arg(short = 'l', long)]
@@ -45,6 +47,11 @@ pub enum Everyday {
 
 pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::Result<()> {
     match command {
+        Everyday::Show { revision } => {
+            use std::io::Write;
+            std::io::stdout().write_all(&hatos_git::show(repo, revision.as_deref())?)?;
+            Ok(())
+        }
         Everyday::Tag {
             list,
             delete,

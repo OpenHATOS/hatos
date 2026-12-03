@@ -15,6 +15,7 @@ replacement for `git`: it covers the local workflow below and nothing else.
 | `hgit add PATH...` | Stage new, modified and deleted files; honors `.gitignore`; `.` means everything below the current directory |
 | `hgit commit -m MSG [--allow-empty]` | Commit the index |
 | `hgit log [-n N] [--oneline]` | History from HEAD, newest first |
+| `hgit show [REV]` | Show a commit, tag, tree or blob |
 | `hgit tag [-l] [-d NAME...] [-f] [-a] [-m MSG] [NAME [REV]]` | List, create or delete tags |
 | `hgit rm [--cached] [-r] [-f] [-q] PATH...` | Remove tracked files |
 | `hgit restore [-W] [-S] [-s REV] PATH...` | Restore tracked files from the index or a revision |
@@ -47,6 +48,7 @@ dangling symbolic links.
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
+- **Show merge commits** prints the header and message without a diff.
 - **Amend** retains the author and parents but drops signatures and other extra headers.
 - **Restore file/directory transitions** are not supported and are refused before
   changing files.

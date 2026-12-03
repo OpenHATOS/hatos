@@ -87,7 +87,17 @@ pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Resu
         return Ok(out);
     }
     if is_binary(old_bytes) || is_binary(new_bytes) {
-        writeln!(out, "Binary files a/{path} and b/{path} differ")?;
+        let left = if old.is_some() {
+            format!("a/{path}")
+        } else {
+            "/dev/null".to_owned()
+        };
+        let right = if new.is_some() {
+            format!("b/{path}")
+        } else {
+            "/dev/null".to_owned()
+        };
+        writeln!(out, "Binary files {left} and {right} differ")?;
         return Ok(out);
     }
     match old {

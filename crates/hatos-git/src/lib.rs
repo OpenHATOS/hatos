@@ -91,3 +91,6 @@ pub use amend::amend;
 
 mod revdiff;
 pub use revdiff::revision_diff;
+
+mod show;
+pub use show::show;
