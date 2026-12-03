@@ -96,17 +96,7 @@ fn validate_config_url(repo: &gix::Repository, name: &str, effective: &gix::Url)
 /// when none is configured, so ref updates never fail for lack of identity.
 fn with_fallback_committer(repo: &gix::Repository) -> Result<gix::Repository> {
     let mut repo = repo.clone();
-    {
-        let mut config = repo.config_snapshot_mut();
-        config.set_value(
-            &gix::config::tree::gitoxide::Committer::NAME_FALLBACK,
-            "hgit",
-        )?;
-        config.set_value(
-            &gix::config::tree::gitoxide::Committer::EMAIL_FALLBACK,
-            "hgit@localhost",
-        )?;
-    }
+    repo.committer_or_set_fallback("hgit", "hgit@localhost")?;
     Ok(repo)
 }
 

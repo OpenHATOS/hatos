@@ -474,12 +474,48 @@ fn clone_refuses_shared_parent_without_sticky_bit() {
 
 #[test]
 fn fetch_works_without_a_configured_committer() {
+    check_fetch_committer("", &[], "hgit <hgit@localhost>");
+}
+
+#[test]
+fn fetch_preserves_configured_committers() {
+    for (config, env, identity) in [
+        (
+            "[gitoxide \"committer\"]\n nameFallback = Configured Fallback\n emailFallback = fallback@example.org\n",
+            &[][..],
+            "Configured Fallback <fallback@example.org>",
+        ),
+        (
+            "[user]\n name = Configured User\n email = user@example.org\n",
+            &[][..],
+            "Configured User <user@example.org>",
+        ),
+        (
+            "[committer]\n name = Configured Committer\n email = committer@example.org\n",
+            &[][..],
+            "Configured Committer <committer@example.org>",
+        ),
+        (
+            "",
+            &[
+                ("GIT_COMMITTER_NAME", "Environment Committer"),
+                ("GIT_COMMITTER_EMAIL", "env@example.org"),
+            ][..],
+            "Environment Committer <env@example.org>",
+        ),
+    ] {
+        check_fetch_committer(config, env, identity);
+    }
+}
+
+fn check_fetch_committer(config: &str, env: &[(&str, &str)], identity: &str) {
     use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    // The isolated home has no .gitconfig, so hgit sees no user.name or user.email.
+    // Isolate identity configuration from the host for each case.
     let home = root.join("home");
     std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join(".gitconfig"), config).unwrap();
     let git = |dir: &std::path::Path, args: &[&str]| {
         let out = Command::new("timeout")
             .args(["20s", "git"])
@@ -508,6 +544,7 @@ fn fetch_works_without_a_configured_committer() {
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", &home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(env.iter().copied())
             .args(args)
             .output()
             .unwrap()
@@ -532,6 +569,11 @@ fn fetch_works_without_a_configured_committer() {
         "{}",
         String::from_utf8_lossy(&cloned.stderr)
     );
+    let clone_reflog = git(
+        &root.join("clone"),
+        &["reflog", "show", "--format=%gn <%ge> %gs", "origin/main"],
+    );
+    assert!(clone_reflog.contains(identity), "{clone_reflog}");
     std::fs::write(source.join("file"), "two").unwrap();
     git(&source, &["commit", "-qam", "two"]);
     git(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
@@ -548,7 +590,7 @@ fn fetch_works_without_a_configured_committer() {
         &["reflog", "show", "--format=%gn <%ge> %gs", "origin/main"],
     );
     assert!(
-        reflog.contains("hgit <hgit@localhost> fetch from origin"),
+        reflog.contains(&format!("{identity} fetch from origin")),
         "{reflog}"
     );
 }

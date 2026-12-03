@@ -36,9 +36,9 @@ global Git configuration, or from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 
 ## Network
 
-Clone and fetch use anonymous smart HTTP(S); they need no `user.name`/`user.email`
-(reference-log entries use `hgit <hgit@localhost>` when none is configured), and a failed
-fetch names a fixed cause category; redirects, credentials and custom
+Clone and fetch use anonymous smart HTTP(S). Reference-log entries use the resolved
+committer identity, falling back to `hgit <hgit@localhost>` when no complete
+identity resolves. A failed fetch names a fixed cause category; redirects, credentials and custom
 CA files are not supported. The compiled-in Mozilla roots are the sole trust
 store. Proxies come from the environment and `protocol.version` is honored.
 Fetch accepts a configured remote name. After fetch, use

@@ -118,29 +118,43 @@ try:
         time.sleep(0.1)
     ident = 'export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t; '
     # Everyday commands.
-    out = run(ident + 'rm -rf /tmp/e && mkdir /tmp/e && cd /tmp/e && hgit init >/dev/null'
-        ' && echo one > a.txt && echo keep > b.txt && echo dir > c.txt && hgit add . && hgit commit -m first'
-        ' && echo two > a.txt && hgit restore a.txt && cat a.txt'
-        ' && hgit rm b.txt && hgit status'
-        ' && hgit mv c.txt d.txt && hgit status'
-        ' && hgit commit -m second && hgit tag v1 && hgit tag -a -m note v2 && hgit tag -l'
-        ' && hgit commit --amend -m second-amended && hgit log --oneline'
-        ' && hgit diff HEAD~1 && hgit show HEAD && hgit show v2 && hgit tag -d v1 && hgit tag -l'
-        ' && hgit restore -s HEAD~1 b.txt && cat b.txt && hgit diff HEAD~1 HEAD')
-    expect(out, 'one\n', 'D  b.txt', 'v1', 'v2', 'second-amended', '-keep', 'diff --git')
-    if 'R  c.txt -> d.txt' not in out and 'D  c.txt' not in out:
-        raise RuntimeError('mv status missing:\n' + out)
-    # Network commands run with no committer identity configured (the guest proves the fallback).
+    run(ident + 'rm -rf /tmp/e && mkdir /tmp/e && cd /tmp/e && hgit init >/dev/null'
+        ' && echo one > a.txt && echo keep > b.txt && echo dir > c.txt && hgit add . && hgit commit -m first')
+    prefix = ident + 'cd /tmp/e && '
+    assert run(prefix + 'echo two > a.txt && hgit restore a.txt && cat a.txt') == 'one\n'
+    expect(run(prefix + 'hgit rm b.txt && hgit status'), 'D  b.txt')
+    run(prefix + 'hgit mv c.txt d.txt')
+    assert run(prefix + 'cat d.txt') == 'dir\n'
+    run(prefix + 'test ! -e c.txt && hgit commit -m second && hgit tag v1 && hgit tag -a -m note v2')
+    assert set(run(prefix + 'hgit tag -l').splitlines()) == {'v1', 'v2'}
+    run(prefix + 'hgit commit --amend -m second-amended')
+    expect(run(prefix + 'hgit log --oneline'), 'second-amended')
+    expect(run(prefix + 'hgit diff HEAD~1'), 'diff --git', '-keep')
+    expect(run(prefix + 'hgit show HEAD'), 'second-amended')
+    expect(run(prefix + 'hgit show v2'), 'note')
+    run(prefix + 'hgit tag -d v1')
+    assert run(prefix + 'hgit tag -l').splitlines() == ['v2']
+    assert run(prefix + 'hgit restore -s HEAD~1 b.txt && cat b.txt') == 'keep\n'
+    expect(run(prefix + 'hgit diff HEAD~1 HEAD'), 'diff --git', '-keep')
     # Network commands against the host http-backend.
     url = f'http://10.0.2.2:{http_port}/repo.git'
-    out = run(f'rm -rf /tmp/n && mkdir /tmp/n && cd /tmp/n && hgit clone {url} c 2>&1 && cd c && cat hello.txt && hgit remote -v && hgit log --oneline && hgit tag -l')
-    expect(out, 'hello from host', 'origin', 'host one', 'v0')
+    run(f'rm -rf /tmp/n && mkdir /tmp/n && cd /tmp/n && hgit clone {url} c 2>&1')
+    network = 'cd /tmp/n/c && '
+    assert run(network + 'cat hello.txt') == 'hello from host\n'
+    expect(run(network + 'hgit remote -v'), f'origin\t{url} (fetch)', f'origin\t{url} (push)')
+    expect(run(network + 'hgit log --oneline'), 'host one')
+    assert run(network + 'hgit tag -l').splitlines() == ['v0']
     (src / 'hello.txt').write_text('hello again\n')
     git('commit', '-am', 'host two', cwd=src)
     git('tag', 'v1', cwd=src)
     git('push', str(root / 'repo.git'), 'main', 'v1', cwd=src)
-    out = run(f'cd /tmp/n/c && hgit fetch 2>&1 && hgit show origin/main && hgit tag -l && hgit remote add second {url} && hgit remote && hgit fetch second 2>&1')
-    expect(out, 'host two', 'v1', 'origin', 'second')
+    expect(run(network + 'hgit fetch 2>&1'), 'From origin', 'main -> origin/main', 'v1 -> v1')
+    expect(run(network + 'hgit show origin/main'), 'host two')
+    assert set(run(network + 'hgit tag -l').splitlines()) == {'v0', 'v1'}
+    run(network + f'hgit remote add second {url}')
+    assert set(run(network + 'hgit remote').splitlines()) == {'origin', 'second'}
+    expect(run(network + 'hgit fetch second 2>&1'), 'From second', 'main -> second/main')
+    expect(run(network + 'hgit show second/main'), 'host two')
     print('PASS: hgit restore/rm/mv/tag/amend/revision diff/show, and clone/remote/fetch over host git http-backend at 10.0.2.2')
 finally:
     server.shutdown()
