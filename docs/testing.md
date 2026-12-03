@@ -64,6 +64,11 @@ process, isolating process reaping and other process-global state. Tests taking
 more than two minutes are terminated. The committed lockfile is used, and
 generated API pages are under `target/doc/`.
 
+Telemetry tests use temporary fake proc and thermal files to exercise sampling,
+malformed inputs, counter resets, temperature clamping, and bounded CPU and
+memory properties. The filesystem gauge samples the temporary directory's host
+filesystem; this does not verify a guest RAM-backed mount.
+
 For a focused iteration:
 
 ```sh
