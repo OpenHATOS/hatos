@@ -125,6 +125,14 @@ smoke-rust-gui: build-rust-kernel
 smoke-pi3-gui host="192.168.1.91":
     python3 scripts/smoke-rust-gui.py --target pi3 --host "{{host}}" --boards
 
+# Build and verify DWC2 USB HID keyboard + evdev + compositor navigation in QEMU.
+smoke-rust-hid: build-rust-kernel
+    python3 scripts/smoke-rust-hid.py --target qemu
+
+# Verify ESP32-S3 USB HID keyboard/mouse + hotplug on physical Pi 3 B via Flint HDMI capture.
+smoke-pi3-hid host="192.168.1.91":
+    python3 scripts/smoke-rust-hid.py --target pi3 --host "{{host}}"
+
 # Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
 ssh-pi3 host="192.168.1.91":
     ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}

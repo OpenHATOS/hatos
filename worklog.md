@@ -715,3 +715,35 @@ Zero Linux kernel code, real Wayland `SCM_RIGHTS` FD passing, and a pixel-perfec
   - Re-ran `just smoke-pi3-ssh` while `graphical.target` was active: 100% PASS (SSH + GUI running concurrently).
   - Note: discovered `cmdline.txt`'s `hatos.target=console.target` preceded `HATOS_EXTRA_CMDLINE`'s `hatos.target=graphical.target`, which `hatos-init` parsed first-wins — fixed in `main.rs` via `merge_bootargs()` so `HATOS_EXTRA_CMDLINE` overrides matching keys.
 - **Next:** Milestone 2B — DWC2 Split Transactions + LAN9514 hub hotplug re-enumeration + USB HID Boot Keyboard/Mouse → `/dev/input/event*` `evdev`, verified end-to-end on physical Pi 3 B using the ESP32-S3 virtual HID injector and Flint HDMI capture!
+
+
+---
+
+## 2026-12-03 04:12 EST — Milestone 2B: USB HID (DWC2 Split Transactions + Hub Hotplug) Verified Live with ESP32-S3 & Flint HDMI!
+
+Completed the final piece of the bare-metal Rust kernel goal — full USB HID keyboard
+and mouse input through the BCM2837 Synopsys DWC2 host controller behind the onboard
+High-Speed LAN9514 hub, surviving live USB resets and verified end-to-end with the
+ESP32-S3 virtual HID injector and Flint HDMI capture card!
+
+- **Kernel subsystems implemented:**
+  - `kernel-core/src/hid.rs`: zero-allocation, host-tested (3 new unit tests, 17 total) USB HID Boot Protocol decoder translating 8-byte Boot Keyboard reports (modifiers including Left/Right Super `125`/`126` + 6-key rollover + phantom rollover suppression) and 3/4-byte Boot Mouse reports (clamped relative-to-`EV_ABS` cursor accumulation centered on `1024×768` + `BTN_LEFT`/`RIGHT`/`MIDDLE` + `REL_WHEEL`) into 24-byte `AArch64` Linux `struct input_event` packets compatible with unmodified `hatos-compositor`.
+  - `drivers/dwc2.rs`:
+    - Full **DWC2 Split Transaction** engine (`HCSPLT` `SPLTENA | XACTPOS_ALL | HUBADDR | PRTADDR | COMPSPLT`, dedicated 64-byte-aligned `split_pkt` DMA buffer, SSPLIT → CSPLIT with `NYET` retry, and USB 2.0 Periodic Split microframe scheduling via `HFNUM` starting SSPLIT in uFrames `0..=3` + `HCCHAR_ODDFRM`).
+    - Composite Boot HID interface descriptor parsing (`bInterfaceClass=0x03`, `SubClass=0x01`, `Protocol=1/2` + Interrupt IN endpoint), `SET_PROTOCOL(0)` Boot Protocol, and `SET_IDLE(0)` setup.
+    - **`poll_hub_hotplug()`**: periodic 250 ms monitoring of LAN9514 downstream ports 2–5 (leaving port 1 = SMSC9514 Ethernet untouched!), detecting `C_PORT_CONNECTION`/`C_PORT_ENABLE` changes and automatically resetting and re-enumerating hotplugged or reset devices (critical because opening the ESP32-S3's CH340 UART resets the board on every `hid.py` invocation!).
+  - `drivers/hid.rs` + `vfs/mod.rs` + `sched/mod.rs`: persistent `/dev/input/event0` (`"HATOS USB Keyboard"`) and `/dev/input/event1` (`"HATOS USB Pointer"`) + `/sys/class/input/event{0,1}/device/name` fed by 10 ms Interrupt IN polling from CPU 0 idle (never holding `USB_LOCK` in IRQ context!), cleanly releasing held keys/buttons on disconnect while keeping compositor FDs valid across ESP32-S3 resets. Also silenced benign `MLOCK`/`MUNLOCK` (`nr=228`/`229`) calls from `hatos-sshd`.
+- **Three real hardware/QEMU bugs caught and fixed immediately:**
+  1. **QEMU Full-Speed hub (`0409:55aa`, `hub.speed == 1`) STALL on split transaction**: QEMU `-M raspi3b -device usb-kbd` attaches a Full-Speed hub rather than a High-Speed hub, and USB 2.0 split transactions ONLY apply when `hub.speed == 0 && spd != 0`! Adding the `hub.speed == 0` guard made QEMU `-device usb-kbd` enumerate and launch Console + return via Super in 2.95 s.
+  2. **Aggressive port-reset loop on `interrupt_in_poll` `Nak`**: `interrupt_in_poll` used `?` before matching `Err(UsbError::Nak) => Ok(0)`, causing idle HID NAKs to count as bus errors and trigger repeated port 4 resets every 50 ms! Fixing `interrupt_in_poll` with `.inspect(...)` and relying solely on LAN9514 hardware `C_PORT_CONNECTION | C_PORT_ENABLE` for hotplug eliminated spurious resets completely.
+  3. **Periodic Split uFrame alignment**: scheduling Interrupt IN SSPLIT inside microframes `0..=3` of `HFNUM` and advancing CSPLIT retries by `HFNUM` microframe boundaries ensured reliable split Interrupt IN completion without crossing the 1 ms frame boundary.
+- **Full verification across BOTH QEMU and Physical Raspberry Pi 3 B (`192.168.1.91`):**
+  - **QEMU (`just check-kernel && just smoke-rust-hid && just smoke-rust-gui && just smoke-rust-ssh`):**
+    - `just check-kernel`: 17/17 host tests, zero clippy/rustdoc warnings.
+    - `just smoke-rust-hid`: `PASS [qemu]: DWC2 USB keyboard -> /dev/input/event0 -> launcher->console->launcher (elapsed=3.35s, frame_diff=0.661)`.
+    - `just smoke-rust-gui`: `PASS [qemu]: /dev/fb0 1024x768 RGB565, Wayland SCM_RIGHTS + SO_PEERCRED, launcher rendered (194 colors, mint=327, text=132)`.
+    - `just smoke-rust-ssh`: `PASS [qemu]`.
+  - **Physical Raspberry Pi 3 B (`just smoke-pi3-ssh && just smoke-pi3-hid && just smoke-pi3-gui`):**
+    - `just smoke-pi3-ssh`: `PASS [pi3 192.168.1.91:22]` (all targets green, pinned Ed25519 key-only OpenSSH, PTY/non-PTY, pipelines, 3 concurrent sessions, outbound TCP/UDP).
+    - `just smoke-pi3-hid`: `PASS [pi3 192.168.1.91]` — ESP32-S3 hotplug re-enumeration (`STATUS usb=configured` on every run), mouse homing + click on Console, keyboard `TYPE uname -sr` + `KEY enter` (visually confirmed `HATOS 0.1.0-hatos-rust` printed on HDMI in `/tmp/hatos-bench/hid-console-typed.png` and `uname -a` in `/tmp/hatos-bench/after-type.png`), `KEY gui` (Super) returning to launcher, and mouse click launching System Monitor showing live BCM2837 die temp `38.6 C` & `948 MiB` RAM (`/tmp/hatos-bench/hid-monitor.png`, diff=0.364)!
+    - `just smoke-pi3-gui`: `PASS [pi3 192.168.1.91]` — Flint HDMI launcher capture (`/tmp/hatos-bench/hdmi.png`, 1920×1080, 606 colors, mint=757, text=250) + C920 webcam bench photo (`/tmp/hatos-bench/boards.png`).

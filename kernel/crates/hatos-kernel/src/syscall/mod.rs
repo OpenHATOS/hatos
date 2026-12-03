@@ -132,6 +132,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         | nr::SYNC
         | nr::PRCTL
         | nr::MADVISE
+        | nr::MLOCK
+        | nr::MUNLOCK
         | nr::SET_ROBUST_LIST
         | nr::SIGALTSTACK
         | nr::GETUID

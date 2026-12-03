@@ -138,6 +138,8 @@ pub mod nr {
     pub const MMAP: u64 = 222;
     pub const FADVISE64: u64 = 223;
     pub const MPROTECT: u64 = 226;
+    pub const MLOCK: u64 = 228;
+    pub const MUNLOCK: u64 = 229;
     pub const MADVISE: u64 = 233;
     pub const ACCEPT4: u64 = 242;
     pub const WAIT4: u64 = 260;

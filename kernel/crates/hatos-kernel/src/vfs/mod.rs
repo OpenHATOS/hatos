@@ -201,6 +201,9 @@ pub enum FileObject {
     Framebuffer {
         offset: usize,
     },
+    Evdev {
+        index: u8,
+    },
     MemFile {
         mount: MountPoint,
         ino: InodeId,
@@ -270,6 +273,7 @@ impl Drop for FileObject {
             | Self::Null
             | Self::Tty1
             | Self::Framebuffer { .. }
+            | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
@@ -664,12 +668,32 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
     } else {
         &[("lo", d_type::DT_DIR)]
     };
+    let class_entries: &[(&str, u8)] = if drivers::hid::is_enabled() {
+        &[
+            ("thermal", d_type::DT_DIR),
+            ("net", d_type::DT_DIR),
+            ("input", d_type::DT_DIR),
+        ]
+    } else {
+        &[("thermal", d_type::DT_DIR), ("net", d_type::DT_DIR)]
+    };
     let dir_entries: Option<&[(&str, u8)]> = match sub {
         "/" => Some(&[("class", d_type::DT_DIR)]),
-        "/class" => Some(&[("thermal", d_type::DT_DIR), ("net", d_type::DT_DIR)]),
+        "/class" => Some(class_entries),
         "/class/net" => Some(net_entries),
         "/class/net/lo" => Some(&[]),
         "/class/net/eth0" if net::has_eth0() => Some(&[]),
+        "/class/input" if drivers::hid::is_enabled() => {
+            Some(&[("event0", d_type::DT_DIR), ("event1", d_type::DT_DIR)])
+        }
+        "/class/input/event0" | "/class/input/event1" if drivers::hid::is_enabled() => {
+            Some(&[("device", d_type::DT_DIR)])
+        }
+        "/class/input/event0/device" | "/class/input/event1/device"
+            if drivers::hid::is_enabled() =>
+        {
+            Some(&[("name", d_type::DT_REG)])
+        }
         "/class/thermal" => Some(&[("thermal_zone0", d_type::DT_DIR)]),
         "/class/thermal/thermal_zone0" => {
             Some(&[("type", d_type::DT_REG), ("temp", d_type::DT_REG)])
@@ -710,6 +734,12 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
         "/class/thermal/thermal_zone0/temp" => {
             let temp = drivers::mailbox::get_temperature_millicelsius().unwrap_or(25_000);
             format!("{temp}\n").into_bytes()
+        }
+        "/class/input/event0/device/name" if drivers::hid::is_enabled() => {
+            format!("{}\n", drivers::hid::device_name(0).unwrap_or("keyboard")).into_bytes()
+        }
+        "/class/input/event1/device/name" if drivers::hid::is_enabled() => {
+            format!("{}\n", drivers::hid::device_name(1).unwrap_or("pointer")).into_bytes()
         }
         _ => return Err(-errno::ENOENT),
     };
@@ -838,7 +868,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
             }
         }
         "/input" => {
-            let entries = Vec::from([
+            let mut entries = Vec::from([
                 DirEntry {
                     ino: 9,
                     name: ".".into(),
@@ -850,6 +880,18 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_DIR,
                 },
             ]);
+            if drivers::hid::is_enabled() {
+                entries.push(DirEntry {
+                    ino: 20,
+                    name: "event0".into(),
+                    kind: d_type::DT_CHR,
+                });
+                entries.push(DirEntry {
+                    ino: 21,
+                    name: "event1".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             Ok(OpenFile::new(
                 FileObject::Dir {
                     entries,
@@ -859,6 +901,12 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                 },
                 flags,
             ))
+        }
+        "/input/event0" if drivers::hid::is_enabled() => {
+            Ok(OpenFile::new(FileObject::Evdev { index: 0 }, flags))
+        }
+        "/input/event1" if drivers::hid::is_enabled() => {
+            Ok(OpenFile::new(FileObject::Evdev { index: 1 }, flags))
         }
         "/ptmx" => Ok(OpenFile::new(
             FileObject::PtyMaster(ipc::pty::alloc_pty()),
@@ -888,6 +936,10 @@ pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat synthetic stat dispatch across Root, Run, Proc, Sys, and Dev mounts"
+)]
 pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
     if abs_path == "/proc/self/stat" {
         let data = sched::current_proc_stat();
@@ -941,6 +993,27 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/class/net/eth0" if net::has_eth0() => {
                 Ok(synthetic_stat(2, 4, file_mode::S_IFDIR | 0o555, 0))
             }
+            "/class/input"
+            | "/class/input/event0"
+            | "/class/input/event1"
+            | "/class/input/event0/device"
+            | "/class/input/event1/device"
+                if drivers::hid::is_enabled() =>
+            {
+                Ok(synthetic_stat(3, 4, file_mode::S_IFDIR | 0o555, 0))
+            }
+            "/class/input/event0/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
+                22,
+                4,
+                file_mode::S_IFREG | 0o444,
+                drivers::hid::device_name(0).map_or(0, |s| s.len() + 1),
+            )),
+            "/class/input/event1/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
+                23,
+                4,
+                file_mode::S_IFREG | 0o444,
+                drivers::hid::device_name(1).map_or(0, |s| s.len() + 1),
+            )),
             "/class/thermal/thermal_zone0/type" => {
                 Ok(synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, 12))
             }
@@ -957,6 +1030,16 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/fb0" if drivers::fb::info().is_some() => {
                 let mut st = synthetic_stat(8, 5, file_mode::S_IFCHR | 0o660, 0);
                 st.st_rdev = 29 << 8;
+                Ok(st)
+            }
+            "/input/event0" if drivers::hid::is_enabled() => {
+                let mut st = synthetic_stat(20, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (13 << 8) | 0x40;
+                Ok(st)
+            }
+            "/input/event1" if drivers::hid::is_enabled() => {
+                let mut st = synthetic_stat(21, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (13 << 8) | 0x41;
                 Ok(st)
             }
             other => {
@@ -1227,6 +1310,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = 29 << 8;
             Ok(st)
         }
+        FileObject::Evdev { index } => {
+            let mut st = synthetic_stat(20 + u64::from(*index), 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = (13 << 8) | (64 + u64::from(*index));
+            Ok(st)
+        }
         FileObject::MemFile { mount, ino, .. } => {
             let guard = VFS.lock();
             let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
@@ -1333,6 +1421,11 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         FileObject::EventFd(efd) => {
             revents |= efd.lock().poll_events(events);
         }
+        FileObject::Evdev { index } => {
+            if (events & poll::POLLIN) != 0 && drivers::hid::has_events(*index) {
+                revents |= poll::POLLIN;
+            }
+        }
         FileObject::Epoll(_) => {}
         FileObject::PtyMaster(pty) => {
             revents |= pty.lock().poll_master(events);
@@ -1411,6 +1504,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
+            FileObject::Evdev { index } => drivers::hid::try_read(*index, dst),
             FileObject::MemFile { mount, ino, offset } => {
                 let guard = VFS.lock();
                 let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
@@ -1501,6 +1595,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::SyntheticFile { .. }
             | FileObject::Dir { .. }
             | FileObject::PipeRead(_)
+            | FileObject::Evdev { .. }
             | FileObject::Epoll(_) => Err(-errno::EBADF),
             FileObject::PipeWrite(pipe) => {
                 let mut g = pipe.lock();

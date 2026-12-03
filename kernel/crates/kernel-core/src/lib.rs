@@ -6,5 +6,6 @@ pub mod cpio;
 pub mod dtb;
 pub mod elf;
 pub mod frame;
+pub mod hid;
 pub mod ring;
 pub mod vfs;

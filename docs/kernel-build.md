@@ -169,6 +169,23 @@ leaving `linux/` untouched. Its current tested capabilities include:
   (captured through the Flint capture card and C920 webcam alongside active
   OpenSSH).
 
+- **USB HID Keyboard/Mouse, DWC2 Split Transactions & Hub Hotplug (Milestone 2B — QEMU & physical Pi 3 B):**
+  Synopsys DWC2 Start-Split/Complete-Split (`HCSPLT` `SPLTENA | COMPSPLT`,
+  `HFNUM` microframe 0–3 periodic split scheduling, `NYET` retry loop,
+  64-byte-aligned split packet DMA buffer), periodic 250 ms LAN9514 downstream
+  hub hotplug re-enumeration (ports 2–5, leaving port 1 SMSC9514 Ethernet
+  untouched), HID Boot Protocol configuration (`SET_PROTOCOL(0)`, `SET_IDLE(0)`),
+  10 ms Interrupt IN polling, and zero-allocation `kernel-core::hid` decoding of
+  8-byte Boot Keyboard + 3/4-byte Boot Mouse reports into Linux 24-byte `evdev`
+  `input_event` queues at `/dev/input/event0` (`"HATOS USB Keyboard"`) and
+  `/dev/input/event1` (`"HATOS USB Pointer"`) plus `/sys/class/input/event*/device/name`.
+  Verified in QEMU (`-device usb-kbd`, `just smoke-rust-hid`) and on physical
+  Raspberry Pi 3 B using the ESP32-S3 virtual HID injector (`1209:0001` on
+  LAN9514 hub port 4, surviving repeated CH340 resets via hotplug) + Flint HDMI
+  captures (`just smoke-pi3-hid`): mouse homing/clicks on Console and System
+  Monitor, `TYPE uname -sr` output in Console, and `KEY gui` (Super) returning
+  to the launcher.
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -176,38 +193,43 @@ The bench scripts have been tested on Kudzu only.
 
 The [HID injector skill](../.agents/skills/hatos-hid-injector/SKILL.md) and
 [firmware README](../tools/esp32s3-hid-injector/README.md) cover the ESP32-S3 that types
-and moves the mouse on the Pi. The current kernel cannot enumerate it yet (the DWC2
-driver skips Full-Speed devices behind the hub).
+and moves the mouse on the Pi. The Rust kernel enumerates it behind the LAN9514
+hub using DWC2 split transactions and re-enumerates it automatically after each
+CH340 reset (`just smoke-pi3-hid`).
 
 Material limits of the current Rust kernel compared to Linux:
-- No USB HID input yet: the DWC2 host skips Full-Speed devices behind the
-  LAN9514 hub (including the ESP32-S3 HID injector on hub port 4) until
-  split-transaction and `evdev` support land in Milestone 2B.
+- USB HID supports Boot Protocol keyboards and mice (`bInterfaceClass=0x03`,
+  `SubClass=0x01`, `Protocol=1/2`); non-boot HID report-descriptor parsing,
+  USB audio, and USB mass storage are not implemented yet.
 - QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
   loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
   hardware).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
-  launcher) + copper Ethernet + HTTP netboot + mutual-TLS syslog + full OpenSSH
-  (`graphical.target`, `compositor.service`, `multi-user.target`, `sshd.service`)
-  are verified on a physical Raspberry Pi 3 Model B Rev 1.2 (HDMI verified via
-  Flint capture card) and on QEMU `-M raspi3b`.
+  launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
+  keyboard/mouse `evdev`) + copper Ethernet + HTTP netboot + mutual-TLS syslog +
+  full OpenSSH (`graphical.target`, `compositor.service`, `multi-user.target`,
+  `sshd.service`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2
+  (HDMI verified via Flint capture card, HID verified via ESP32-S3 injector) and
+  on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~310 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
+just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
 just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
+just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 
@@ -249,8 +271,9 @@ the SD card:
    boot straight into HATOS (pass `--initrd build/rust-kernel/initramfs.cpio`
    to `scripts/deploy-pi3.py` whenever userspace also changes).
 
-Physical HDMI framebuffer rendering is now verified on the Pi 3 B via the Flint
-capture card (`just smoke-pi3-gui`); USB HID split-transaction input validation
-remains planned for Milestone 2B.
+Physical HDMI framebuffer rendering (`just smoke-pi3-gui`), full OpenSSH
+(`just smoke-pi3-ssh`), and USB HID keyboard/mouse input via DWC2 split
+transactions and LAN9514 hotplug (`just smoke-pi3-hid`) are all verified on the
+physical Raspberry Pi 3 B bench.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

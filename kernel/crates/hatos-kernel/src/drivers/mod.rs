@@ -2,6 +2,7 @@
 
 pub mod dwc2;
 pub mod fb;
+pub mod hid;
 pub mod irq;
 pub mod mailbox;
 pub mod pl011;

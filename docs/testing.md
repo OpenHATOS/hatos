@@ -177,6 +177,16 @@ and Wayland compositor/launcher readiness markers, and verifying a QEMU
 capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
 and bench webcam (`bench.sh boards`).
 
+`just smoke-rust-hid` runs [scripts/smoke-rust-hid.py](../scripts/smoke-rust-hid.py)
+against QEMU (`--target qemu`) with `-device usb-kbd`, verifying DWC2 USB
+keyboard enumeration, `/dev/input/event0` `evdev` delivery, `Enter` launching
+Console, `Super` returning to the launcher, and framebuffer pixel diff.
+`just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug
+re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
+Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
+state over SSH, and Flint HDMI frame diffs.
+
 ## Before committing
 
 ```sh

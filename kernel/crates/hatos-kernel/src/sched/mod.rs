@@ -916,6 +916,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
             }
             if slot == 0 {
                 crate::net::poll_periodic();
+                crate::drivers::hid::poll_periodic();
             }
             arch::wfi();
         }

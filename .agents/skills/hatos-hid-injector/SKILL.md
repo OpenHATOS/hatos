@@ -9,16 +9,16 @@ An ESP32-S3 on Kudzu's bench acts as a USB keyboard plus mouse for the Pi 3 B. K
 sends it text commands over a UART. Firmware and protocol details:
 `tools/esp32s3-hid-injector/README.md`.
 
-**Read this first: with the current Pi kernel, this does not reach the Pi.** The
-kernel's DWC2 host only enumerates High-Speed devices behind the LAN9514 hub, and
-the ESP32-S3's USB is Full-Speed only. On the Pi, `STATUS` will read
-`usb=unconfigured` and key or mouse commands answer `ERR usb not configured`
-(not yet observed on the Pi: it has not been rebooted with the injector attached).
-Until the kernel gains split transactions and HID support (Milestone 2), treat any
-Pi-side result as unproven.
+**Status on the physical Pi 3 B:** Verified working with the Rust kernel
+(Milestone 2B). The kernel's DWC2 driver implements High-Speed hub split
+transactions (`HCSPLT`) and periodic LAN9514 hub hotplug polling (250 ms), so
+opening the CH340 port (which resets the ESP32-S3) automatically re-enumerates
+`1209:0001` on hub port 4 (`STATUS usb=configured`) and feeds both Boot Keyboard
+(`/dev/input/event0`) and Boot Mouse (`/dev/input/event1`) events to
+`hatos-compositor`. Run `just smoke-pi3-hid` for the end-to-end automated check.
 
-On a Linux host (tested on Kudzu) the injector enumerates and `STATUS` reads
-`usb=configured`. That host test used only a modifier tap and a 1-pixel mouse nudge.
+On a Linux host (tested on Kudzu) the injector also enumerates and `STATUS` reads
+`usb=configured`.
 **Typing into Kudzu's own desktop goes to the focused window, so do not send text
 there without asking the user.**
 
@@ -62,10 +62,13 @@ the roughly 400 bytes of boot text.
 2. Send the input, then capture the screen with `hatos-hardware-bench`
    (`bench.sh hdmi`) and look at the image for the effect. Compare with a capture
    from before the input.
-3. Also read the Pi's serial log through the XIAO bridge. The kernel prints USB
-   enumeration at boot (`usb: ...` lines), and only at boot.
+3. Also read the Pi's serial log through the XIAO bridge (or check `/run/hatos/running`
+   over SSH). The kernel prints `usb: port=N ... hid_ifs=2` and `hid: attached ...` on
+   both initial boot and hotplug re-enumeration.
 
-The type-then-capture flow is untested: no Pi has configured the injector yet.
+Verified end-to-end on the physical Pi 3 B via `just smoke-pi3-hid` (clicking Console
+and System Monitor, typing `uname -sr`, and returning to the launcher with `KEY gui`,
+confirmed via Flint HDMI captures).
 
 ## Build and flash the firmware
 
