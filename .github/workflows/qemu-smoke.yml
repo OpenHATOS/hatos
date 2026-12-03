@@ -2,7 +2,7 @@ name: QEMU smoke
 
 on:
   push:
-    branches: [main]
+    branches: [main, qemu-smoke]
   pull_request:
   workflow_dispatch:
 
@@ -33,7 +33,13 @@ jobs:
           echo "sha=$(git -C linux rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           git submodule status
           uname -a
-          if [ -e /dev/kvm ]; then ls -l /dev/kvm; else echo '/dev/kvm is absent'; fi
+          if [ -e /dev/kvm ]; then
+            echo 'kvm=available' >> "$GITHUB_OUTPUT"
+            ls -l /dev/kvm
+          else
+            echo 'kvm=absent' >> "$GITHUB_OUTPUT"
+            echo '/dev/kvm is absent'
+          fi
       - name: Install system dependencies
         run: |
           sudo apt-get update
@@ -45,6 +51,7 @@ jobs:
         with:
           tool: just
       - name: Cache Cargo
+        id: cargo-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -55,20 +62,29 @@ jobs:
           key: qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-${{ hashFiles('crates/**', 'Cargo.toml') }}
           restore-keys: |
             qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-
-      - name: Cache kernel build
+      - name: Cache kernel build objects
+        id: kernel-cache
         uses: actions/cache@v4
         with:
-          path: build/linux-qemu
-          key: qemu-kernel-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'config/units/**', 'scripts/build-qemu.sh') }}
+          # The initramfs and linked kernel contain the disposable SSH host key.
+          path: |
+            build/linux-qemu/**/*.o
+            !build/linux-qemu/usr/**
+            !build/linux-qemu/vmlinux.o
+          key: qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'config/units/**', 'scripts/build-qemu.sh') }}
           restore-keys: |
-            qemu-kernel-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-
+            qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-
       - name: Smoke SSH
+        id: ssh
         run: time just smoke-ssh
       - name: Smoke services
+        id: services
         run: time just smoke-services
       - name: Smoke hgit
+        id: hgit
         run: time just smoke-hgit
       - name: Smoke Wayland
+        id: wayland
         run: time just smoke-wayland
       - name: Smoke launcher (advisory)
         id: launcher
@@ -86,6 +102,14 @@ jobs:
           chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
           PATH="$RUNNER_TEMP/mock-bin:$PATH" bash scripts/install-journal.sh
           time just smoke-forwarding
+      - name: Inspect build outputs
+        if: always()
+        run: |
+          if [ -d build ]; then
+            find build -maxdepth 2 -type f -printf '%p\n' | sort
+            find build/linux-qemu/usr -maxdepth 1 -type f -printf '%p\n' | sort
+            ls -l build/linux-qemu/vmlinux* build/linux-qemu/arch/arm64/boot/Image
+          fi
       - name: Upload diagnostics
         if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
         uses: actions/upload-artifact@v4
@@ -97,3 +121,30 @@ jobs:
             build/*.ppm
           if-no-files-found: ignore
           retention-days: 7
+      - name: Summarize smoke results
+        if: always()
+        env:
+          SSH: ${{ steps.ssh.outcome || 'skipped' }}
+          SERVICES: ${{ steps.services.outcome || 'skipped' }}
+          HGIT: ${{ steps.hgit.outcome || 'skipped' }}
+          WAYLAND: ${{ steps.wayland.outcome || 'skipped' }}
+          LAUNCHER: ${{ steps.launcher.outcome || 'skipped' }}
+          FORWARDING: ${{ steps.forwarding.outcome || 'skipped' }}
+          CARGO_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+          KERNEL_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
+          KVM: ${{ steps.kernel.outputs.kvm || 'unknown' }}
+        run: |
+          {
+            echo '## QEMU smoke results'
+            echo '| Smoke | Outcome |'
+            echo '| --- | --- |'
+            echo "| SSH | $SSH |"
+            echo "| Services | $SERVICES |"
+            echo "| hgit | $HGIT |"
+            echo "| Wayland | $WAYLAND |"
+            echo "| Launcher (advisory) | $LAUNCHER |"
+            echo "| Forwarding (advisory) | $FORWARDING |"
+            echo
+            echo "Cache hint: Cargo exact hit: ${CARGO_HIT:-unknown}; kernel objects exact hit: ${KERNEL_HIT:-unknown}. A non-exact hit may be a partial restore or a cold cache."
+            echo "KVM device: $KVM (QEMU uses software emulation)."
+          } >> "$GITHUB_STEP_SUMMARY"

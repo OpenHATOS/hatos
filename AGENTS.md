@@ -54,4 +54,5 @@ customize it (for example to remove C dependencies), follow this pattern:
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 
+- The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.

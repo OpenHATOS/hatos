@@ -309,7 +309,7 @@ The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
 QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
 recipes separately; launcher and forwarding are non-blocking steps. It runs on
 pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
-not a required check. Failure diagnostics are retained for seven days. The tests
+not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
 exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
