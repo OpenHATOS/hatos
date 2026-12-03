@@ -39,6 +39,14 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
             "custom CA files are not supported; hgit trusts only the built-in Mozilla roots",
         ));
     }
+    let raw = repo
+        .try_find_remote_without_url_rewrite(name)
+        .ok_or_else(|| Error::msg("unknown remote"))?
+        .map_err(|_| Error::msg("invalid remote configuration"))?;
+    validate_url(
+        raw.url(gix::remote::Direction::Fetch)
+            .ok_or_else(|| Error::msg("remote has no URL"))?,
+    )?;
     let remote = repo
         .find_remote(name)
         .map_err(|_| Error::msg(format!("unknown remote '{name}'")))?;
@@ -183,7 +191,10 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
     let mut result = Vec::new();
     for name in repo.remote_names() {
         let name = name.to_string();
-        let remote = repo.find_remote(name.as_str())?;
+        let remote = repo
+            .try_find_remote_without_url_rewrite(name.as_str())
+            .ok_or_else(|| Error::msg("unknown remote"))?
+            .map_err(|_| Error::msg("invalid remote configuration"))?;
         let url = remote
             .url(gix::remote::Direction::Fetch)
             .filter(|u| validate_url(u).is_ok())

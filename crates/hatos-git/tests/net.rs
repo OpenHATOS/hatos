@@ -36,3 +36,45 @@ fn remotes_are_configured_without_disclosing_unsupported_urls() {
         .success()
     );
 }
+
+#[test]
+fn secret_urls_are_refused_or_hidden() {
+    let temp = tempfile::tempdir().unwrap();
+    let hgit = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(hgit(&["init"]).status.success());
+    for url in [
+        "https://sentinel@example.org/r",
+        "https://example.org/r?sentinel",
+        "https://example.org/r#sentinel",
+        "file:///sentinel",
+    ] {
+        let out = hgit(&["remote", "add", "bad", url]);
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("sentinel"));
+    }
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args([
+                "config",
+                "remote.origin.url",
+                "https://sentinel@example.org/r"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = hgit(&["remote", "-v"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("<unsupported URL hidden>"));
+    assert!(!text.contains("sentinel"));
+    let out = hgit(&["fetch"]);
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("sentinel"));
+}
