@@ -25,12 +25,12 @@ fn parse_running(text: &str) -> BTreeMap<&str, &str> {
 fn launcher_status(running: &str) -> String {
     launcher_status_with_count(running, hatos_apps::APPS.len())
 }
-fn launcher_status_with_count(running: &str, _catalog_len: usize) -> String {
+fn launcher_status_with_count(running: &str, catalog_len: usize) -> String {
     let count = running
         .lines()
         .filter(|line| !line.starts_with("launcher "))
         .count();
-    format!("6 applications / {count} running. Click to launch or resume.")
+    format!("{catalog_len} applications / {count} running. Click to launch or resume.")
 }
 fn parse_uptime(text: &str) -> Option<u64> {
     text.split_whitespace()

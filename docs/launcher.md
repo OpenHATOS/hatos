@@ -141,3 +141,6 @@ not receive keys sent to Monitor.
 
 See [testing](testing.md) for logs and screenshots, and
 [troubleshooting](troubleshooting.md) for host key grabs or input failures.
+
+The launcher status reports the number of applications in the catalog and the
+number of running entries other than the launcher.
