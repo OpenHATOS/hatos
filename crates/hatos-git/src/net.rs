@@ -171,6 +171,23 @@ mod tests {
                 object.trim(),
             ],
         );
+        std::fs::write(root.join("orphan"), "unrelated tag object").unwrap();
+        let blob = Command::new("git")
+            .current_dir(root)
+            .args(["--git-dir=r.git", "hash-object", "-w", "orphan"])
+            .output()
+            .unwrap();
+        assert!(blob.status.success());
+        let blob = String::from_utf8(blob.stdout).unwrap();
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "refs/tags/outside",
+                blob.trim(),
+            ],
+        );
         let server = http_server::Server::new(root.to_owned());
         run(root, &["init", "-q", "dest"]);
         let dest = root.join("dest");
@@ -178,6 +195,7 @@ mod tests {
         let cloned = clone(&server.url, Some(std::path::Path::new("cloned")), root).unwrap();
         assert_eq!(cloned.branch.as_deref(), Some("main"));
         assert!(cloned.repo.find_reference("refs/tags/v1").is_ok());
+        assert!(cloned.repo.find_reference("refs/tags/outside").is_ok());
         assert_eq!(
             std::fs::read_to_string(root.join("cloned/file")).unwrap(),
             "hello"
