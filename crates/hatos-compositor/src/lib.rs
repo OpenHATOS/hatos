@@ -555,14 +555,18 @@ impl Drop for Running {
 /// # Errors
 /// Returns an error if the application cannot be spawned.
 pub fn spawn_app(app: &str) -> io::Result<Running> {
-    let child = std::process::Command::new("/bin/hatos-ui")
+    let child = app_command("/bin/hatos-ui", app).spawn()?;
+    diagnostic(&format!("APP START: {app} pid={}", child.id()));
+    Ok(Running { child })
+}
+fn app_command(program: &str, app: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
         .env("XDG_RUNTIME_DIR", "/run/hatos")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .env("HATOS_UI_BACKEND", "wayland")
-        .env("HATOS_APP_ID", app)
-        .spawn()?;
-    diagnostic(&format!("APP START: {app} pid={}", child.id()));
-    Ok(Running { child })
+        .env("HATOS_APP_ID", app);
+    command
 }
 /// # Errors
 /// Returns an error if the status file cannot be written.
