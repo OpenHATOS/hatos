@@ -366,8 +366,9 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
             .as_name()
             .map_or_else(String::new, ToString::to_string);
         if !matches!(kind, RefUpdateKind::Rejected(_))
-            && repo.find_commit(new.to_owned()).is_ok()
-            && crate::net_safe_tree::check(repo, new.to_owned(), None).is_err()
+            && let Ok(object) = repo.find_object(new.to_owned())
+            && let Ok(commit) = object.peel_to_commit()
+            && crate::net_safe_tree::check(repo, commit.id, None).is_err()
         {
             eprintln!("warning: {local_ref} contains paths that are unsafe to check out");
         }

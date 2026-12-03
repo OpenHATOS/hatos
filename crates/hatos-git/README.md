@@ -76,6 +76,6 @@ session inside the QEMU guest.
 
 - HTTP(S) only; no SSH, file URLs, dumb HTTP, credentials, redirects, custom
   CAs, shallow clones, pruning, progress display, or total body timeout.
-- Clone refuses unsafe trees and submodules. Fetch warns on unsafe commit tips;
+- Clone refuses unsafe trees and submodules. Fetch warns on unsafe commit tips, including annotated tags;
   later checkout does not yet perform this preflight. SHA-1 only; pack indexing
   is single-threaded and memory grows with object count.
