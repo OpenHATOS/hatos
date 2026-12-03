@@ -1,7 +1,7 @@
 //! Fullscreen multi-application Wayland compositor and session supervisor.
 use hatos_compositor::{
-    Running, State, Window, diagnostic, input, launch_requests, output, reap_apps, spawn_app,
-    status_file,
+    Running, State, Window, diagnostic, input, launch_requests, output, reap_apps,
+    register_globals, spawn_app, status_file,
 };
 use std::{
     collections::HashMap,
@@ -17,11 +17,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use wayland_protocols::xdg::shell::server::xdg_wm_base;
-use wayland_server::{
-    Display,
-    protocol::{wl_compositor, wl_seat, wl_shm},
-};
+use wayland_server::Display;
 mod console;
 mod framebuffer;
 fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
@@ -77,10 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     control.set_nonblocking(true)?;
     let mut display = Display::<State>::new()?;
     let handle = display.handle();
-    handle.create_global::<State, wl_compositor::WlCompositor, _>(4, ());
-    handle.create_global::<State, wl_shm::WlShm, _>(1, ());
-    handle.create_global::<State, wl_seat::WlSeat, _>(7, ());
-    handle.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
+    register_globals(&handle);
     let mut state = State {
         pointer: (512.0, 384.0),
         pending_app: Some("launcher".into()),

@@ -193,10 +193,7 @@ impl TestSession {
     fn new(app: &str) -> Self {
         let display = wayland_server::Display::<State>::new().unwrap();
         let handle = display.handle();
-        handle.create_global::<State, wl_compositor::WlCompositor, _>(4, ());
-        handle.create_global::<State, wl_shm::WlShm, _>(1, ());
-        handle.create_global::<State, wl_seat::WlSeat, _>(7, ());
-        handle.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
+        register_globals(&handle);
         let (server, client) = UnixStream::pair().unwrap();
         client.set_nonblocking(true).unwrap();
         let id = display

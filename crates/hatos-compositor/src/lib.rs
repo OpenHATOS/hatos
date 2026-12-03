@@ -148,6 +148,13 @@ impl State {
         self.cursor_dirty = true;
     }
 }
+/// Register the Wayland globals advertised by the compositor session.
+pub fn register_globals(handle: &DisplayHandle) {
+    handle.create_global::<State, wl_compositor::WlCompositor, _>(4, ());
+    handle.create_global::<State, wl_shm::WlShm, _>(1, ());
+    handle.create_global::<State, wl_seat::WlSeat, _>(7, ());
+    handle.create_global::<State, xdg_wm_base::XdgWmBase, _>(1, ());
+}
 macro_rules! global {
     ($ty:ty, $body:expr) => {
         impl GlobalDispatch<$ty, ()> for State {
