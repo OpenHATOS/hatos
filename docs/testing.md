@@ -402,3 +402,5 @@ Host tests assert session rejection diagnostics for isolated invalid requests, s
 The collector host tests cover argument parsing, batch and tail ingestion, and acknowledgement decisions using in-memory framing and decision fixtures without certificates and a temporary database. `just smoke-forwarding` checks the ordinary TLS handshake. The collector’s 60-second periodic maintenance firing is untested; the accept loop and TLS stream setup are not covered by these host tests.
 
 The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
+
+Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
