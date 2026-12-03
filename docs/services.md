@@ -341,3 +341,7 @@ Implementation: [manager](../crates/hatos-init/src/services.rs),
 Pattern references: [systemd services](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html),
 [unit dependencies](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html),
 [targets](https://www.freedesktop.org/software/systemd/man/latest/systemd.target.html).
+
+### hatosctl size
+
+Measured with the locked release build for aarch64-unknown-linux-musl (stripped with `aarch64-linux-gnu-strip`): `hatosctl` is 1,446,072 bytes with the log-query changes, against 463,016 bytes at the commit before them (4f7a863), about 983 KB larger.

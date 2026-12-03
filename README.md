@@ -134,6 +134,7 @@ just smoke-wayland   # Wayland rendering and USB keyboard command entry
 just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
 just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
 just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
+just smoke-hgit      # hgit everyday commands and clone/remote/fetch in the guest over host git http-backend
 just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive retention (after journal-install)
 just bench-ui        # Multi-app performance measurements
 ```

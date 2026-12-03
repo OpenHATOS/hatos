@@ -169,6 +169,8 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 ## System-manager lifecycle
 
+`just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
+
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI

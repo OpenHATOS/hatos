@@ -59,6 +59,9 @@ smoke-ssh: build
 smoke-services: build
     python3 scripts/smoke-services.py
 
+# Run the new hgit commands in the guest, including clone/remote/fetch against a host git http-backend.
+smoke-hgit: build
+    python3 scripts/smoke-hgit.py
 
 # Install and start the local TLS syslog collector as a systemd user service.
 journal-install:

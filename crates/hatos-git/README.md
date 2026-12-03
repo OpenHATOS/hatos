@@ -70,10 +70,16 @@ the result with the host `git` command: `git fsck --strict`, `git log`,
 output all match. `just smoke-ssh` also runs a commit, diff, branch and checkout
 session inside the QEMU guest. `tests/everyday.rs` exercises tags, amend,
 revision diffs, show, restore, rm, mv, index locking and dangling symbolic links
-on the host. The new commands have not yet been tested in a guest.
+on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, tag
+(lightweight, annotated, delete), `commit --amend`, `diff HEAD~1`, `show`, and
+`clone`, `remote add` and `fetch` against the host's `git http-backend` at
+`http://10.0.2.2:PORT` (plain HTTP; guest HTTPS is not covered by that smoke).
 
 ## Limits
 
+- **Fetch needs a committer identity** (`user.name`/`user.email` or the
+  `GIT_COMMITTER_*` variables); without one it fails with "could not fetch" because
+  the reflog write requires a committer. Clone did not need one in the guest test.
 - **Limited network.** There is no pull or push. Moving work
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
