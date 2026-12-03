@@ -13,6 +13,7 @@ current limits. Physical-board deployment is a future step.
 | Build and open HATOS for the first time | [Getting started](getting-started.md) |
 | Launch, switch, and resume apps | [Launcher guide](launcher.md) |
 | Use the console and gauges | [User guide](user-guide.md) |
+| Manage services, boot targets, and restart policies | [Services and targets](services.md) |
 | Connect remotely and configure the VM network | [Networking and SSH](networking-ssh.md) |
 | Look up a host or guest command | [Command reference](commands.md) |
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |

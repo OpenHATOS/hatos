@@ -9,7 +9,8 @@ invoked by `just build`. It performs these steps:
 
 1. Build the complete Cargo workspace in release mode for ARM64 musl.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
-3. Generate an initramfs file manifest containing `/init` and packaged binaries.
+3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
+   `config/units/*` definitions under `/etc/hatos/units/`.
 4. Copy the maintained kernel fragment and append its absolute manifest path.
 5. Resolve that fragment through Linux's `allnoconfig` mechanism.
 6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.

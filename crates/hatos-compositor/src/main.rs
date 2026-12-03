@@ -590,6 +590,42 @@ fn reap_apps(apps: &mut HashMap<String, Running>, state: &mut State) -> io::Resu
     }
     Ok(())
 }
+fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
+    let Ok(entries) = std::fs::read_dir("/dev/input") else {
+        return;
+    };
+    for entry in entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
+    {
+        if let std::collections::hash_map::Entry::Vacant(slot) = input.entry(entry.path())
+            && let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(2048)
+                .open(entry.path())
+        {
+            let name = std::fs::read_to_string(
+                std::path::Path::new("/sys/class/input")
+                    .join(entry.file_name())
+                    .join("device/name"),
+            )
+            .unwrap_or_else(|_| "unknown".into());
+            diagnostic(&format!(
+                "INPUT DEVICE READY: {} ({})",
+                name.trim(),
+                entry.path().display()
+            ));
+            slot.insert(file);
+        }
+    }
+}
+
+fn session_ready(apps: &HashMap<String, Running>) -> Result<(), Box<dyn std::error::Error>> {
+    status_file(apps)?;
+    hatos_service::ready()?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     console::graphics_mode()?;
     std::fs::create_dir_all("/run/hatos")?;
@@ -620,7 +656,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut apps = HashMap::new();
     diagnostic("WAYLAND COMPOSITOR READY: /run/hatos/wayland-0");
     apps.insert("launcher".to_string(), spawn_app("launcher")?);
-    status_file(&apps)?;
+    session_ready(&apps)?;
     let start = Instant::now();
     let mut input = HashMap::<std::path::PathBuf, File>::new();
     let mut discovery = Instant::now();
@@ -644,22 +680,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         display.dispatch_clients(&mut state)?;
         if discovery.elapsed() >= Duration::from_millis(250) {
             discovery = Instant::now();
-            if let Ok(entries) = std::fs::read_dir("/dev/input") {
-                for entry in entries
-                    .flatten()
-                    .filter(|e| e.file_name().to_string_lossy().starts_with("event"))
-                {
-                    if let std::collections::hash_map::Entry::Vacant(slot) =
-                        input.entry(entry.path())
-                        && let Ok(file) = OpenOptions::new()
-                            .read(true)
-                            .custom_flags(2048)
-                            .open(entry.path())
-                    {
-                        slot.insert(file);
-                    }
-                }
-            }
+            discover_inputs(&mut input);
         }
         for file in input.values_mut() {
             let mut event = [0u8; 24];

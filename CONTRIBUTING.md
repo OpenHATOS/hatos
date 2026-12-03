@@ -32,6 +32,7 @@ so changes stay small, tested, and documented. Please read the
 | `just smoke` | Headless boot, CPUs, and memory |
 | `just smoke-wayland` | Wayland rendering and keyboard input |
 | `just smoke-launcher` | Launcher clicks, Super key, retained app state |
+| `just smoke-services` | Verify service lifecycle and target switching |
 | `just smoke-ssh` | SSH login, exec, PTY, and TCP/UDP |
 | `just gui` | Build and open the graphical VM |
 

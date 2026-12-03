@@ -1,0 +1,2 @@
+description = "Graphical HATOS system"
+requires = ["multi-user.target", "compositor.service"]

@@ -1,0 +1,5 @@
+description = "QEMU IPv4 configuration"
+[service]
+exec = ["/bin/hatos-net"]
+kind = "oneshot"
+restart = "on-failure"

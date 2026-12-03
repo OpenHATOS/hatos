@@ -1758,9 +1758,17 @@ version = "0.1.0"
 dependencies = [
  "hatos-apps",
  "hatos-graphics",
+ "hatos-service",
  "memmap2",
  "wayland-protocols",
  "wayland-server",
+]
+
+[[package]]
+name = "hatos-console"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1774,7 +1782,9 @@ dependencies = [
 name = "hatos-init"
 version = "0.1.0"
 dependencies = [
+ "hatos-service",
  "libc",
+ "serde_json",
 ]
 
 [[package]]
@@ -1785,6 +1795,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-service"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "hatos-shell"
 version = "0.1.0"
 
@@ -1792,6 +1810,7 @@ version = "0.1.0"
 name = "hatos-sshd"
 version = "0.1.0"
 dependencies = [
+ "hatos-service",
  "libc",
  "rand",
  "russh",
@@ -1817,6 +1836,14 @@ dependencies = [
  "slint-build",
  "wayland-client",
  "wayland-protocols",
+]
+
+[[package]]
+name = "hatosctl"
+version = "0.1.0"
+dependencies = [
+ "hatos-service",
+ "serde_json",
 ]
 
 [[package]]

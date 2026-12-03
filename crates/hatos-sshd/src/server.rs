@@ -242,6 +242,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 22)).await?;
     eprintln!("SSH READY: 0.0.0.0:22 user=hatos public-key-only");
+    hatos_service::ready()?;
     Server { authorized }
         .run_on_socket(Arc::new(config), &listener)
         .await?;

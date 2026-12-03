@@ -1,0 +1,2 @@
+description = "Network and remote administration"
+requires = ["network.service", "sshd.service"]

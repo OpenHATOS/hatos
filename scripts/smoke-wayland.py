@@ -47,10 +47,10 @@ try:
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Wayland first-frame timeout')
         time.sleep(0.1)
-    # Wait for asynchronous USB enumeration before exercising the keyboard.
-    while b'QEMU USB Keyboard' not in log_path.read_bytes():
+    # Wait until the compositor has opened the asynchronously enumerated keyboard.
+    while b'INPUT DEVICE READY: QEMU QEMU USB Keyboard' not in log_path.read_bytes():
         if time.monotonic() > deadline:
-            raise RuntimeError('USB keyboard enumeration timeout')
+            raise RuntimeError('Compositor keyboard discovery timeout')
         time.sleep(0.1)
     time.sleep(0.3)
     command('human-monitor-command', {'command-line': 'sendkey ret 40'})

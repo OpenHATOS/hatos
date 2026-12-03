@@ -103,6 +103,7 @@ just smoke
 just smoke-wayland
 just smoke-launcher
 just smoke-ssh
+just smoke-services
 ```
 
 See [testing](testing.md) for what these prove and where their logs go.
@@ -128,3 +129,6 @@ Related: [command reference](commands.md) · [development workflow](development.
 
 With the new VM running, use `just ssh` in another host terminal. See
 [networking and SSH](networking-ssh.md) for keys and port configuration.
+
+The GUI and console are separate services managed by Rust PID 1. Use
+`/bin/hatosctl status` inside the guest. See [services and targets](services.md).

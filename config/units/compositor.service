@@ -1,0 +1,7 @@
+description = "Wayland graphical session and app launcher"
+conflicts = ["console.service"]
+[service]
+exec = ["/bin/hatos-compositor"]
+kind = "notify"
+restart = "always"
+console = true

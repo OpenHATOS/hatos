@@ -1,0 +1,14 @@
+[package]
+name = "hatos-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HATOS service definitions, control protocol, and readiness notification"
+publish = false
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "1.2"
+[lints]
+workspace = true

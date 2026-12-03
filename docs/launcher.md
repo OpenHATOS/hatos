@@ -102,9 +102,10 @@ apps are focused directly.
 The compositor retains child handles and reaps app exits. An exited app loses
 its cached state; a later tile click launches a fresh process. If the foreground
 app exits, focus returns to the launcher. If the launcher exits, it is restarted.
-Ordinary compositor error cleanup stops its owned app processes; PID 1 restarts
-an exited compositor. Abrupt aborts are not a fully implemented crash-recovery
-framework, though PID 1 reaps adopted children.
+Ordinary compositor error cleanup stops its owned app processes. PID 1 manages
+`compositor.service`, cleans up its process group, and restarts it within its
+configured start limit. It also reaps adopted children. See
+[service lifecycle](services.md).
 
 There is no user-facing close/task-manager control yet. Return to Applications
 to switch apps, or close QEMU to stop the VM. The catalog bounds the number of

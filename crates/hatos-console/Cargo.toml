@@ -1,0 +1,13 @@
+[package]
+name = "hatos-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Linux text-console session setup, separate from the system manager"
+publish = false
+[dependencies]
+libc = "0.2"
+[lints]
+workspace = true

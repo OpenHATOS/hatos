@@ -1,3 +1,5 @@
+mod control;
+mod process;
 mod services;
 #[expect(
     unsafe_code,
@@ -69,13 +71,56 @@ mod platform {
     }
 }
 
-fn main() {
-    if let Err(error) = platform::mount_virtual_filesystems() {
-        eprintln!("mount: {error}");
-    }
-    let gui = std::fs::read_to_string("/proc/cmdline")
-        .unwrap_or_default()
+fn boot_target(cmdline: &str) -> &str {
+    cmdline
         .split_whitespace()
-        .any(|arg| arg == "hatos.gui=1");
-    services::run(gui);
+        .find_map(|arg| arg.strip_prefix("hatos.target="))
+        .unwrap_or_else(|| {
+            if cmdline.split_whitespace().any(|arg| arg == "hatos.gui=1") {
+                "graphical.target"
+            } else {
+                "console.target"
+            }
+        })
+}
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    platform::mount_virtual_filesystems()?;
+    let directory = std::path::Path::new(hatos_service::RUNTIME);
+    let socket = control::bind(directory)?;
+    let definitions = hatos_service::load(std::path::Path::new("/etc/hatos/units"))?;
+    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+    let target = boot_target(&cmdline);
+    let mut manager = services::Manager::new(definitions, directory);
+    manager.activate(target, true)?;
+    eprintln!("HATOS system manager PID 1 target={target}");
+    loop {
+        while let Some((pid, status)) = process::reap()? {
+            manager.exited(pid, status);
+        }
+        control::poll(&socket, &mut manager);
+        manager.tick();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("HATOS PID 1 fatal boot error: {error}; refusing partial startup");
+        // PID 1 must never exit, including when configuration or mounts are invalid.
+        loop {
+            std::thread::park();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_targets_override_legacy_gui_flag() {
+        assert_eq!(
+            boot_target("hatos.gui=1 hatos.target=multi-user.target"),
+            "multi-user.target"
+        );
+        assert_eq!(boot_target("hatos.gui=1"), "graphical.target");
+        assert_eq!(boot_target("hatos.gui=10"), "console.target");
+    }
 }

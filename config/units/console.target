@@ -1,0 +1,2 @@
+description = "Console HATOS system"
+requires = ["multi-user.target", "console.service"]

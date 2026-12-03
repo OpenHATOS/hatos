@@ -1,0 +1,7 @@
+description = "Rust SSH server"
+requires = ["network.service"]
+after = ["network.service"]
+[service]
+exec = ["/bin/hatos-sshd"]
+kind = "notify"
+restart = "always"

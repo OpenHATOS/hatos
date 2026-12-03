@@ -7,7 +7,7 @@
 HATOS keeps Linux as the kernel and builds Rust applications and services above
 it. Native libraries may be linked statically. The current target is ARM64
 QEMU `raspi3b`; physical Pi support has not been validated. It is a bootable
-proof of concept, not a complete distribution, desktop, or service manager.
+proof of concept with a small system service manager, not a complete distribution or desktop.
 
 ## Boot and process ownership
 
@@ -16,12 +16,12 @@ flowchart TD
     Q[QEMU raspi3b] --> K[Linux Image + device tree]
     K --> I[Embedded /init: hatos-init PID 1]
     I --> M[Mount procfs, sysfs, devtmpfs, /run tmpfs]
-    M --> N[hatos-net: configure IPv4]
-    M --> D[hatos-sshd: SSH sessions]
+    M --> T[Load unit graph and select target]
+    T --> N[network.service: one-shot IPv4]
+    N --> D[sshd.service: SSH readiness]
     D --> X
-    M --> G{hatos.gui=1?}
-    G -->|yes| C[hatos-compositor]
-    G -->|no| S[hatos-shell interactive]
+    T --> C[compositor.service: graphical session]
+    T --> S[console.service: text session]
     C --> L[hatos-ui: launcher role]
     C --> U[hatos-ui: independent app roles]
     U --> R[hatos-telemetry library]
@@ -35,12 +35,18 @@ boot sequence. Linux unpacks the built-in initramfs and executes `/init` using
 `rdinit=/init`. The executable is a copy of `hatos-init`, not a script.
 
 [PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems, devpts,
-and a 64 MiB `/run` tmpfs. It selects the compositor or headless shell using
-`hatos.gui=1`, starts the network configurator and SSH daemon, and reaps both
-tracked children and adopted orphans. Failed services restart after one second;
-network configuration stops restarting after success. Mount failures are logged.
+and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
+Its manager handles targets, dependencies, readiness, service restart/stop,
+process-group cleanup, and adopted-child reaping. The compositor and text console
+are separate services; GUI app lifecycle remains owned by the compositor.
 
-There is no dependency graph, account database, privilege separation, or graceful
+`hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
+`graphical.target`; otherwise the default is `console.target`. SSH depends on
+successful one-shot network configuration. Daemons explicitly notify readiness.
+Mount or configuration failure keeps PID 1 alive without partial service startup.
+See [services and targets](services.md) for state transitions and limits.
+
+There is no account database, privilege separation, cgroup containment, or graceful
 system-wide shutdown yet. Applications inherit root privileges, including SSH
 sessions. See [networking and SSH](networking-ssh.md).
 
@@ -50,7 +56,10 @@ sessions. See [networking and SSH](networking-ssh.md).
 | --- | --- | --- |
 | `hatos-net` | Binary | IPv4 interface/route configuration and TCP/UDP probes |
 | `hatos-sshd` | Binary | Key generation, public-key SSH authentication, exec and PTY sessions |
-| `hatos-init` | Binary | Mounts, service supervision, and orphan reaping |
+| `hatos-init` | Binary | Core mounts, unit/target lifecycle, orphan reaping |
+| `hatos-service` | Library | Unit definitions, readiness helper, local control protocol |
+| `hatosctl` | Binary | Administration client for PID 1 |
+| `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
 | `hatos-apps` | Library | Application metadata and allowed launch IDs |
@@ -96,6 +105,8 @@ other state disappear when that command process exits.
 | `/sys` | Kernel device and subsystem interfaces |
 | `/dev` | devtmpfs device nodes created by Linux |
 | `/run` | 64 MiB tmpfs mounted by PID 1; recreated each boot |
+| `/etc/hatos/units` | Unit definitions embedded from `config/units/` |
+| `/run/hatos-init` | System-manager control and readiness sockets, mode 0700 |
 | `/run/hatos` | Compositor's private runtime directory, mode 0700 |
 
 There is no persistent guest disk or host-directory mount. The [filesystem gauge](telemetry.md)

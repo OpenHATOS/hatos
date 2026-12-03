@@ -82,7 +82,7 @@ try:
         wait_for('APP FOCUS: launcher', count)
         time.sleep(0.2)
     wait_for('APP FOCUS: launcher')
-    wait_for('QEMU USB Keyboard')
+    wait_for('INPUT DEVICE READY: QEMU QEMU USB Keyboard')
     wait_for('QEMU USB Tablet')
     time.sleep(0.5)
     initial = capture('initial')

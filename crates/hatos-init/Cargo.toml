@@ -5,10 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "HATOS PID 1 application supervisor"
+description = "HATOS PID 1 system service manager"
 publish = false
 [dependencies]
+hatos-service = { path = "../hatos-service" }
 libc = "0.2"
+serde_json = "1"
 
 [lints]
 workspace = true

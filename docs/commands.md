@@ -92,3 +92,10 @@ Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
 - `just smoke-ssh`: build and run an isolated end-to-end network/SSH test.
 
 See [networking and SSH](networking-ssh.md) for remote command syntax.
+
+## System administration (guest)
+
+Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
+`isolate TARGET`. Commands queue changes; inspect status for completion.
+See [services and targets](services.md) for dependencies and shutdown effects.
+`just smoke-services` on the host verifies the lifecycle in an isolated QEMU.

@@ -22,7 +22,7 @@
 ## Boot contract
 
 PID 1 launches `/bin/hatos-compositor` when the kernel command line contains
-`hatos.gui=1`. The compositor switches `/dev/tty1` to graphics mode and disables
+`hatos.target=graphical.target` (legacy `hatos.gui=1` is also accepted). The compositor switches `/dev/tty1` to graphics mode and disables
 its text keyboard processing. It creates a private runtime directory and
 Wayland socket, opens `/dev/fb0`, and launches the launcher role of `/bin/hatos-ui` with:
 

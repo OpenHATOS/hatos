@@ -1,0 +1,7 @@
+description = "Interactive diagnostic console"
+conflicts = ["compositor.service"]
+[service]
+exec = ["/bin/hatos-console"]
+kind = "simple"
+restart = "always"
+console = true

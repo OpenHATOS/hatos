@@ -86,7 +86,9 @@ If init runs but the compositor cannot initialize the event backend, check
 The graphical recipe must use `build/qemu-pi3-display.dtb`, not just the
 unmodified upstream board DTB.
 
-Compositor failure causes init to restart the session; a regular app failure
+Compositor failure causes PID 1 to restart the session, up to five starts per
+60 seconds; inspect `/bin/hatosctl status compositor.service` and use `start`
+after fixing a failure or reaching the limit. A regular app failure
 returns to the launcher if necessary.
 Repeated compositor startup messages indicate that loop, not a stable boot.
 An ordinary app exit is handled inside the compositor and should not restart
@@ -172,3 +174,12 @@ free before booting; change `HATOS_SSH_PORT` for both boot and client if needed.
 `build/ssh/known_hosts` must match the host key embedded in the running image.
 After key regeneration, rebuild and restart the VM. Do not disable host-key
 verification to hide a mismatch. See [networking and SSH](networking-ssh.md).
+
+## Service startup and targets
+
+Inspect `/bin/hatosctl status` over SSH or the serial console. `waiting for
+dependencies` means a required unit has not reached active state. Check that
+unit first. A start-limit failure needs an explicit `start` or `restart` after
+addressing its cause. Invalid unit files or failed core mounts produce a fatal
+PID 1 boot diagnostic and prevent partial startup. Rebuild/restart after editing
+`config/units/`; there is no live configuration reload. See [services](services.md).

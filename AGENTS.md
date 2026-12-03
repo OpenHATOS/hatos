@@ -13,6 +13,10 @@ proof of concept is the baseline. Keep UI, application logic, Wayland protocol
 handling, and Linux display/input access separate. This is a small compositor,
 not a full desktop environment. Physical Raspberry Pi deployment follows QEMU.
 
+Keep PID 1 focused on core mounts and system service/target management. Put
+ordinary startup policy in `config/units/`, GUI/session policy in the compositor
+and session crates, and use readiness notifications for daemon dependencies.
+
 ## Documentation must accompany code
 
 Always keep README.md and all other affected documentation updated whenever

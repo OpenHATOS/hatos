@@ -84,9 +84,10 @@ localhost. This is a development server, not a hardened remote administration pr
 
 ## Service lifecycle and verification
 
-PID 1 mounts devpts, starts network configuration once successfully, and
-supervises the SSH daemon alongside the UI or console. Services restart after
-failure; PID 1 reaps adopted orphans. SSH disconnects cancel their session jobs.
+PID 1 mounts devpts and manages declarative units. `sshd.service` requires
+successful `network.service` completion and notifies readiness after binding port 22.
+Restart policies are bounded by a start limit; PID 1 reaps adopted orphans.
+See [services and targets](services.md) for stop/restart and headless operation. SSH disconnects cancel their session jobs.
 
 Run `just smoke-ssh` for end-to-end authentication, remote commands, PTYs,
 concurrent sessions, rejected credentials, and TCP/UDP tests. See [testing](testing.md)

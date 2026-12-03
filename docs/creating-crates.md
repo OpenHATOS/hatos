@@ -153,16 +153,15 @@ a library consumed by the UI.
 
 ## Adding startup behavior
 
-To run a new initial application, package its binary and change the relevant
-selection in [hatos-init services](../crates/hatos-init/src/services.rs). PID 1
-supervises the foreground application, network configuration, and SSH daemon. The compositor separately
-starts and monitors the launcher and registered app processes.
+Package the executable and add a declarative `.service` file under `config/units/`.
+Add it to the appropriate target's `requires` list. Use one-shot completion,
+simple exec readiness, or the Rust notify helper as appropriate. Follow the
+[service tutorial](services.md#add-a-service) for the complete schema and lifecycle
+rules. Adding an ordinary service does not require editing PID 1's Rust code.
 
-Do not launch long-lived children from a GUI command callback as a substitute
-for a service manager: the current callback waits synchronously, and PID 1 has
-no general service dependency graph. It does reap adopted children. If you need a background
-service, implement its lifecycle, readiness, failure behavior, and shutdown
-handling explicitly, then document the resulting boot order.
+The compositor separately starts and monitors the launcher and app processes.
+Do not launch long-lived system services from a synchronous GUI command callback.
+Keep system services under PID 1 and app/session behavior in the compositor.
 
 Never let a new application replace or exit PID 1 by accident. The normal
 `/init` remains `hatos-init`.

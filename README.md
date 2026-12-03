@@ -28,7 +28,8 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 
 ## ✨ Features
 
-- **🦀 Rust from PID 1** — init, compositor, UI, network, SSH, and shell
+- **🦀 Rust from PID 1** — system service manager, compositor, UI, network, SSH, and shell
+- **⚙️ Service units and targets** — dependencies, readiness, restart policies, and `hatosctl`
 - **🪟 Custom Wayland compositor** — fullscreen apps, damage-based drawing
 - **🚀 Multi-app launcher** — six apps, each its own process; Super returns
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
@@ -127,6 +128,7 @@ just smoke           # Headless boot, four CPUs, and memory
 just smoke-wayland   # Wayland rendering and USB keyboard command entry
 just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
 just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
+just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
 just bench-ui        # Multi-app performance measurements
 ```
 
@@ -168,15 +170,19 @@ change the kernel compiler prefix. Cargo's linker lives in
 ## 🧱 Architecture
 
 ```text
-Linux → hatos-init (PID 1) → hatos-compositor → launcher + app processes
-                                 ↓                ↕
-                          framebuffer/evdev    hatos-shell
+Linux → hatos-init (PID 1): units, dependencies, targets
+          ├─ network.service → sshd.service → SSH shells
+          ├─ compositor.service → launcher + app processes
+          └─ console.service → text-console shell
 ```
 
 | Component | Responsibility |
 | --- | --- |
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
-| `crates/hatos-init` | PID 1: mounts, supervises apps and network services |
+| `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
+| `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
+| `crates/hatosctl` | Service status/start/stop/restart and target isolation |
+| `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
@@ -186,6 +192,10 @@ Linux → hatos-init (PID 1) → hatos-compositor → launcher + app processes
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
+
+Unit definitions in `config/units/` select graphical, console, or multi-user
+targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` inside HATOS;
+see [system services](docs/services.md) for administration and adding services.
 
 The compositor owns display and input. It keeps one cached fullscreen
 surface per app and sends input only to the foreground app. See the
@@ -217,6 +227,7 @@ Start at the [documentation wiki](docs/README.md).
 | Look up a command | [Command reference](docs/commands.md) |
 | Add a crate | [Creating crates](docs/creating-crates.md) |
 | Change the GUI | [GUI and Wayland](docs/gui-wayland.md) |
+| Manage system services | [Services and targets](docs/services.md) |
 | Change the kernel | [Kernel build](docs/kernel-build.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |

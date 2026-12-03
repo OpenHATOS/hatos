@@ -99,3 +99,9 @@ To add a lasting application, change the repository and rebuild it using the
 the guest console.
 
 Related: [commands](commands.md) · [telemetry](telemetry.md) · [troubleshooting](troubleshooting.md)
+
+## Manage system services
+
+Run `/bin/hatosctl status` in the Console or SSH shell to inspect PID 1 units.
+Graphics and SSH are independent services. Restarting graphics closes its apps;
+use Super to switch apps without losing state. See [services and targets](services.md).

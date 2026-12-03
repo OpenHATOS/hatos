@@ -42,7 +42,8 @@ Prefer a small dependency set and confirm the ARM64 build early.
 | Launcher entries and app IDs | `hatos-apps`, UI roles, compositor launch handling |
 | Layout or view properties | Slint declaration and `hatos-ui` callbacks |
 | Display/input transport | UI Wayland adapter and compositor |
-| Startup sequencing or mounts | `hatos-init` |
+| Add a service or change boot grouping | `config/units/`; [services guide](services.md) |
+| System-manager policy or core mounts | `hatos-init` and `hatos-service` |
 | Missing device or syscall | Maintained kernel configuration fragment |
 
 See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
@@ -66,6 +67,8 @@ JOBS=8 just build
 just smoke
 just smoke-wayland
 just smoke-launcher
+just smoke-ssh
+just smoke-services
 git diff --check
 git -C linux status --short
 git status --short
