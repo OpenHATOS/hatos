@@ -148,7 +148,7 @@ For failures, use [troubleshooting](troubleshooting.md).
 compiler replaced by `/bin/false`, for the guest packages that have been made
 C-free. Any build script that compiles C fails the check. All guest packages are in the list. It also builds the crates.io guest tools (`brush-shell`, `coreutils`) the same way; their versions and applets live in `scripts/guest-tools.sh`, shared with `build-qemu.sh`. musl libc itself is the one accepted C dependency.
 
-`crates/hatos-rg` and `crates/hatos-ff` also have host tests
+`crates/hatos-git` has host tests that compare `hgit` with the real `git` command (`cargo test -p hatos-git`). `crates/hatos-rg` and `crates/hatos-ff` also have host tests
 (`cargo test -p hatos-rg -p hatos-ff`) that run the `hrg` and `hff` binaries against
 a temporary tree, and `crates/hatos-ff-search` carries 262 inline unit tests. `crates/hatos-russh` carries
 236, including tests that compare its pure Rust ciphers with `ring` byte for byte

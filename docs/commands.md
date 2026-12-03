@@ -56,6 +56,25 @@ index or history. Inside a Git repository, changed files rank higher (status and
 commits are read with pure Rust gitoxide). History is not kept. The command
 was `fff` before the engine was vendored.
 
+## Git with `hgit`
+
+Console and SSH include `hgit`, a small local Git client written for HATOS on pure
+Rust [gitoxide](https://github.com/GitoxideLabs/gitoxide). It is not `git`. It
+supports `init`, `status`, `add`, `commit`, `log`, `diff`, `branch` and `checkout`
+and has no network access. Set the commit identity with `user.name` and
+`user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
+
+```sh
+cd /tmp && hgit init demo && cd demo
+echo hello > a.txt
+hgit add . && hgit commit -m first
+echo more >> a.txt && hgit status && hgit diff
+hgit checkout -b work
+```
+
+The [package README](../crates/hatos-git/README.md) lists the exact scope and limits.
+
 ## Content search with `hrg`
 
 Console and SSH include `hrg`, the HATOS build of

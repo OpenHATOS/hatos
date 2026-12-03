@@ -205,6 +205,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-russh` | HATOS build of russh with pure Rust ciphers instead of `ring` |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `crates/hatos-ff` | `hff`: fuzzy file path search CLI |
+| `crates/hatos-git` | `hgit`: small local Git client on pure Rust gitoxide |
 | `crates/hatos-ff-search` | HATOS build of the FFF search engine, modified to remove C dependencies |
 | `crates/hatos-rg` | `hrg`: HATOS build of ripgrep, modified to remove C dependencies |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |

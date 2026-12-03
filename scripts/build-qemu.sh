@@ -29,6 +29,7 @@ dir /run 755 0 0
 dir /bin 755 0 0
 dir /tmp 1777 0 0
 file /bin/hff $root/target/aarch64-unknown-linux-musl/release/hff 755 0 0
+file /bin/hgit $root/target/aarch64-unknown-linux-musl/release/hgit 755 0 0
 file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0

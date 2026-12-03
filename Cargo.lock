@@ -3162,6 +3162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-git"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "gix",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-graphics"
 version = "0.1.0"
 dependencies = [

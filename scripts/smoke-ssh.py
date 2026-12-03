@@ -60,6 +60,19 @@ try:
         raise RuntimeError('hff did not rank the exact guest filename first: ' + repr(matches))
     if ssh('hff anything /no-such-directory').returncode == 0:
         raise RuntimeError('hff accepted a missing search directory')
+    # hgit must commit, diff, branch and switch inside the guest.
+    git_session = success(ssh(
+        'rm -rf /tmp/hg && mkdir /tmp/hg && cd /tmp/hg && hgit init >/dev/null && echo one > a.txt'
+        ' && hgit add . && export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t'
+        ' && hgit commit -m first && echo two > a.txt && hgit status && hgit diff'
+        ' && hgit checkout -b work && hgit add a.txt && hgit commit -m second'
+        ' && hgit checkout main && cat a.txt && hgit log --oneline'
+    ))
+    for expected in ('[main ', ' M a.txt', '+two', '-one', "Switched to 'main'", '[work '):
+        if expected not in git_session:
+            raise RuntimeError(f'hgit session is missing {expected!r}: {git_session}')
+    if 'second' in git_session.split("Switched to 'main'")[1]:
+        raise RuntimeError('hgit checkout main still shows the work branch commit: ' + git_session)
     # The guest's pure Rust ciphers must interoperate with OpenSSH's own implementations.
     for cipher in ('chacha20-poly1305@openssh.com', 'aes256-gcm@openssh.com', 'aes256-ctr'):
         result = ssh('uname -s', options=['-v', '-o', f'Ciphers={cipher}'])
@@ -143,7 +156,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, chacha20-poly1305/AES-256-GCM/AES-CTR ciphers, exec exit status, uutils pipeline, hff fuzzy file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, chacha20-poly1305/AES-256-GCM/AES-CTR ciphers, exec exit status, uutils pipeline, hff fuzzy file search, hgit commit/diff/branch/checkout, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()

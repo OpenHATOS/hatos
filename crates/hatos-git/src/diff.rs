@@ -1,0 +1,206 @@
+//! `hgit diff`: unified diffs of the working tree or the staged changes.
+
+use crate::commit::{matches, repo_relative};
+use crate::{Change, Error, Result, status, workdir};
+use gix::bstr::{BString, ByteSlice};
+use gix::diff::blob::{
+    Algorithm, InternedInput, UnifiedDiff, diff_with_slider_heuristics,
+    sources::byte_lines,
+    unified_diff::{ConsumeBinaryHunk, ContextSize},
+};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
+
+struct Side {
+    bytes: Vec<u8>,
+    executable: bool,
+    id: gix::ObjectId,
+}
+
+/// Git omits a hunk length of 1 (`@@ -1 +0,0 @@`, not `@@ -1,1 +1,0 @@`) and
+/// starts an empty side at line 0.
+fn shorten_hunk_headers(hunks: &str) -> String {
+    fn range(text: &str) -> String {
+        match text.split_once(',') {
+            Some((start, "1")) => start.to_owned(),
+            // An empty side (a new or deleted file) starts at line 0.
+            Some((_, "0")) => "0,0".to_owned(),
+            _ => text.to_owned(),
+        }
+    }
+    let mut out = String::with_capacity(hunks.len());
+    for line in hunks.split_inclusive('\n') {
+        let rewritten = line
+            .strip_prefix("@@ -")
+            .and_then(|rest| rest.strip_suffix(" @@\n"))
+            .and_then(|rest| rest.split_once(" +"))
+            .map(|(old, new)| format!("@@ -{} +{} @@\n", range(old), range(new)));
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+    }
+    out
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
+    if let (Some(old), Some(new)) = (old, new)
+        && old.id == new.id
+        && old.executable == new.executable
+    {
+        return Ok(String::new());
+    }
+    let mode = |side: &Side| if side.executable { "100755" } else { "100644" };
+    let mut out = String::new();
+    writeln!(out, "diff --git a/{path} b/{path}")?;
+    match (old, new) {
+        (None, Some(new)) => writeln!(out, "new file mode {}", mode(new))?,
+        (Some(old), None) => writeln!(out, "deleted file mode {}", mode(old))?,
+        (Some(old), Some(new)) if old.executable != new.executable => {
+            writeln!(out, "old mode {}\nnew mode {}", mode(old), mode(new))?;
+        }
+        _ => {}
+    }
+    let null = gix::ObjectId::null(gix::hash::Kind::Sha1);
+    let short = |id: gix::ObjectId| id.to_hex_with_len(7).to_string();
+    if old.is_none_or(|o| new.is_none_or(|n| o.id != n.id)) {
+        let suffix = match (old, new) {
+            (Some(old), Some(new)) if old.executable == new.executable => {
+                format!(" {}", mode(new))
+            }
+            _ => String::new(),
+        };
+        writeln!(
+            out,
+            "index {}..{}{suffix}",
+            short(old.map_or(null, |s| s.id)),
+            short(new.map_or(null, |s| s.id)),
+        )?;
+    }
+    let empty = Vec::new();
+    let old_bytes = old.map_or(&empty, |s| &s.bytes);
+    let new_bytes = new.map_or(&empty, |s| &s.bytes);
+    if old_bytes == new_bytes {
+        return Ok(out);
+    }
+    if is_binary(old_bytes) || is_binary(new_bytes) {
+        writeln!(out, "Binary files a/{path} and b/{path} differ")?;
+        return Ok(out);
+    }
+    match old {
+        Some(_) => writeln!(out, "--- a/{path}")?,
+        None => writeln!(out, "--- /dev/null")?,
+    }
+    match new {
+        Some(_) => writeln!(out, "+++ b/{path}")?,
+        None => writeln!(out, "+++ /dev/null")?,
+    }
+    let input = InternedInput::new(byte_lines(old_bytes), byte_lines(new_bytes));
+    let diff = diff_with_slider_heuristics(Algorithm::Histogram, &input);
+    let hunks: BString = UnifiedDiff::new(
+        &diff,
+        &input,
+        ConsumeBinaryHunk::new(BString::default(), "\n"),
+        ContextSize::symmetrical(3),
+    )
+    .consume()?;
+    out.push_str(&shorten_hunk_headers(&hunks.to_str_lossy()));
+    Ok(out)
+}
+
+fn blob_side(repo: &gix::Repository, id: gix::ObjectId, executable: bool) -> Result<Side> {
+    Ok(Side {
+        bytes: repo.find_blob(id)?.data.clone(),
+        executable,
+        id,
+    })
+}
+
+/// Unified diff of unstaged changes (index to working tree), or with `cached`
+/// of staged changes (HEAD to index). `specs` limit the paths; an empty list
+/// means everything. Untracked files are not shown, as in `git diff`.
+///
+/// # Errors
+///
+/// Returns an error if a path lies outside the repository or objects cannot be read.
+pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path) -> Result<String> {
+    let root = workdir(repo)?;
+    let cwd = std::fs::canonicalize(cwd)?;
+    let mut limits = specs
+        .iter()
+        .map(|spec| repo_relative(&root, &cwd, spec))
+        .collect::<Result<Vec<_>>>()?;
+    if limits.is_empty() {
+        limits.push(String::new());
+    }
+    let index = repo.open_index().ok();
+    let head_tree = repo
+        .head_commit()
+        .ok()
+        .and_then(|commit| commit.tree().ok());
+
+    let from_index = |path: &str| -> Result<Option<Side>> {
+        let Some(entry) = index.as_ref().and_then(|i| i.entry_by_path(path.into())) else {
+            return Ok(None);
+        };
+        let executable = entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE;
+        blob_side(repo, entry.id, executable).map(Some)
+    };
+    let from_head = |path: &str| -> Result<Option<Side>> {
+        let Some(tree) = head_tree.as_ref() else {
+            return Ok(None);
+        };
+        let Some(entry) = tree.lookup_entry_by_path(path)? else {
+            return Ok(None);
+        };
+        let executable = entry.mode().kind() == gix::object::tree::EntryKind::BlobExecutable;
+        blob_side(repo, entry.object_id(), executable).map(Some)
+    };
+
+    let mut output = String::new();
+    for entry in status(repo)? {
+        if !limits.iter().any(|limit| matches(limit, &entry.path)) {
+            continue;
+        }
+        let (old, new) = if cached {
+            if entry.staged.is_none() {
+                continue;
+            }
+            (from_head(&entry.path)?, from_index(&entry.path)?)
+        } else {
+            if !matches!(
+                entry.unstaged,
+                Some(Change::Modified | Change::Deleted | Change::TypeChange)
+            ) {
+                continue;
+            }
+            let absolute = root.join(&entry.path);
+            let new = match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) => {
+                    use std::os::unix::fs::PermissionsExt;
+                    let bytes = std::fs::read(&absolute)?;
+                    let id = gix::objs::compute_hash(
+                        repo.object_hash(),
+                        gix::object::Kind::Blob,
+                        &bytes,
+                    )?;
+                    Some(Side {
+                        bytes,
+                        executable: metadata.permissions().mode() & 0o111 != 0,
+                        id,
+                    })
+                }
+                Err(_) => None,
+            };
+            (from_index(&entry.path)?, new)
+        };
+        if old.is_none() && new.is_none() {
+            return Err(Error::msg(format!("cannot read '{}'", entry.path)));
+        }
+        output.push_str(&render(&entry.path, old.as_ref(), new.as_ref())?);
+    }
+    Ok(output)
+}
