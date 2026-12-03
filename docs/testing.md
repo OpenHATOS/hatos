@@ -128,7 +128,9 @@ cargo fmt --check
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
 doctests. Network integration tests retain `LLVM_PROFILE_FILE` when clearing
-subprocess environments so instrumented `hgit` executions are counted.
+subprocess environments so instrumented `hgit` executions are counted. SonarCloud
+keeps Python scripts in its analysis but excludes them from coverage: the QEMU
+smoke scripts exercise a guest and do not produce Python unit-test coverage.
 Use `cargo llvm-cov report --summary-only` after the recipe to inspect
 the summary.
 
