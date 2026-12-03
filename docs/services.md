@@ -121,7 +121,7 @@ just gui-forwarding
 
 `hatos-logd.service` runs under the current user's systemd manager. It listens
 on `127.0.0.1:6514`. QEMU user networking exposes that host address to the guest
-as `10.0.2.2`. The guest sends RFC 5424 syslog messages over RFC 5425 TLS with
+as `10.0.2.2`. The guest sends RFC 5424 syslog messages over RFC 5425 TLS (rustls with the pure Rust `rustls-rustcrypto` provider, so the guest compiles no C; tested with the P-256 development certificates) with
 octet-counted framing. Both peers authenticate with certificates issued by a
 dedicated development CA. The guest checks the collector certificate against the
 configured IP address. Each boot has its own hostname suffix and syslog sequence

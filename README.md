@@ -193,7 +193,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, poweroff, and journal queries |
 | `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
-| `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
+| `crates/hatos-syslog` | Shared TLS configuration (rustls on the pure Rust RustCrypto provider, not `ring`) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
