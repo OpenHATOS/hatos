@@ -43,7 +43,7 @@ just check-uart-bridge   # fmt + clippy (-D warnings)
 just build-uart-bridge   # build release ELF and emit build/xiao-uart-bridge.uf2
 ```
 
-To flash the XIAO RP2040:
+### Initial Flash (First Time Only)
 
 1. Hold **B (BOOT)** on the XIAO RP2040 while tapping **R (RESET)** (or while
    plugging in USB) so it enters RP2040 BOOTSEL mode (`2e8a:0003`).
@@ -52,7 +52,24 @@ To flash the XIAO RP2040:
    just flash-uart-bridge
    ```
    (or drag-and-drop `build/xiao-uart-bridge.uf2` onto the `RPI-RP2` USB drive).
-3. Connect to the Raspberry Pi serial console at `115200 8N1`:
-   ```sh
-   picocom -b 115200 /dev/serial/by-id/usb-HATOS_XIAO_RP2040_UART_Bridge_HATOS-UART0-if00
-   ```
+
+### Subsequent Updates Over USB (No Buttons Required)
+
+Once this firmware is running, it exposes both the standard Raspberry Pi
+**USB Reset Interface** (`0xff/0x00/0x01`) and a **1200-baud CDC-ACM touch**
+trigger:
+
+- **One-step rebuild & flash:** `just flash-uart-bridge` (`picotool load -f`
+  automatically reboots the running XIAO into BOOTSEL, flashes the new UF2,
+  and restarts it).
+- **Reboot to BOOTSEL only:** `just bootsel-uart-bridge` (`picotool reboot -f -u`),
+  or from any terminal without `picotool`:
+  ```sh
+  stty -F /dev/serial/by-id/usb-HATOS_XIAO_RP2040_UART_Bridge_HATOS-UART0-if00 1200
+  ```
+
+### Connect to the Raspberry Pi Console
+
+```sh
+picocom -b 115200 /dev/serial/by-id/usb-HATOS_XIAO_RP2040_UART_Bridge_HATOS-UART0-if00
+```

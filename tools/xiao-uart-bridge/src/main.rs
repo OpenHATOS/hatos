@@ -1,5 +1,6 @@
 //! Full-duplex USB CDC-ACM to 3.3V UART0 bridge for the Seeed Studio XIAO RP2040
-//! with onboard WS2812B `NeoPixel` live link/traffic status indicators.
+//! with onboard WS2812B `NeoPixel` live link/traffic status indicators and
+//! software-triggered USB BOOTSEL reset (`picotool` Reset Interface + 1200-baud touch).
 //!
 //! Pinout (3.3V logic):
 //! - `D6` (`GPIO0`)  = `UART0_TX`        -> Raspberry Pi 3 B Pin 10 (`GPIO15 / RXD0`)
@@ -12,24 +13,30 @@
 #![no_main]
 
 use embassy_executor::Spawner;
-use embassy_futures::join::join4;
+use embassy_futures::{
+    join::join4,
+    select::{Either, select},
+};
 use embassy_rp::{
     bind_interrupts,
     gpio::{Level, Output},
     peripherals::{PIO0, UART0, USB},
     pio::{InterruptHandler as PioInterruptHandler, Pio},
     pio_programs::ws2812::{PioWs2812, PioWs2812Program},
+    rom_data,
     uart::{BufferedInterruptHandler, BufferedUart, Config as UartConfig},
     usb::{Driver, InterruptHandler as UsbInterruptHandler},
 };
 use embassy_time::{Duration, Instant, Timer};
 use embassy_usb::{
-    Builder, Config as UsbConfig,
+    Builder, Config as UsbConfig, Handler,
     class::cdc_acm::{CdcAcmClass, State},
+    control::{OutResponse, Recipient, Request, RequestType},
+    types::{InterfaceNumber, StringIndex},
 };
 use embedded_io_async::{Read, Write};
 use panic_halt as _;
-use portable_atomic::{AtomicBool, AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use smart_leds::RGB8;
 use static_cell::StaticCell;
 
@@ -38,6 +45,18 @@ bind_interrupts!(struct Irqs {
     UART0_IRQ => BufferedInterruptHandler<UART0>;
     PIO0_IRQ_0 => PioInterruptHandler<PIO0>;
 });
+
+// Raspberry Pi Pico SDK / picotool USB Reset Interface constants.
+const RESET_INTERFACE_CLASS: u8 = 0xff;
+const RESET_INTERFACE_SUBCLASS: u8 = 0x00;
+const RESET_INTERFACE_PROTOCOL: u8 = 0x01;
+const RESET_REQUEST_BOOTSEL: u8 = 0x01;
+const RESET_REQUEST_FLASH: u8 = 0x02;
+const BOOTSEL_MAGIC_BAUD: u32 = 1_200;
+
+const RESET_ACTION_NONE: u8 = 0;
+const RESET_ACTION_BOOTSEL: u8 = 1;
+const RESET_ACTION_FLASH: u8 = 2;
 
 const COLOR_BOOT: RGB8 = RGB8::new(24, 24, 24);
 const COLOR_IDLE_NO_HOST: RGB8 = RGB8::new(24, 14, 0);
@@ -51,10 +70,62 @@ const FLASH_ACTIVITY_MS: u64 = 75;
 const FLASH_ERROR_MS: u64 = 250;
 const PI_LINK_HOLD_MS: u64 = 5_000;
 
-static USB_CONNECTED: AtomicBool = AtomicBool::new(false);
+static USB_ENUMERATED: AtomicBool = AtomicBool::new(false);
+static HOST_DTR: AtomicBool = AtomicBool::new(false);
 static LAST_RX_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TX_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ERR_MS: AtomicU64 = AtomicU64::new(0);
+
+static RESET_ACTION: AtomicU8 = AtomicU8::new(RESET_ACTION_NONE);
+static BOOTSEL_GPIO_MASK: AtomicU32 = AtomicU32::new(0);
+static BOOTSEL_DISABLE_MASK: AtomicU32 = AtomicU32::new(0);
+
+fn request_bootsel(gpio_mask: u32, disable_mask: u32) {
+    BOOTSEL_GPIO_MASK.store(gpio_mask, Ordering::Relaxed);
+    BOOTSEL_DISABLE_MASK.store(disable_mask, Ordering::Relaxed);
+    RESET_ACTION.store(RESET_ACTION_BOOTSEL, Ordering::Release);
+}
+
+struct ResetHandler {
+    iface: InterfaceNumber,
+    str_idx: StringIndex,
+}
+
+impl Handler for ResetHandler {
+    fn control_out(&mut self, req: Request, _data: &[u8]) -> Option<OutResponse> {
+        if (req.request_type, req.recipient, req.index)
+            != (
+                RequestType::Class,
+                Recipient::Interface,
+                u16::from(u8::from(self.iface)),
+            )
+        {
+            return None;
+        }
+        match req.request {
+            RESET_REQUEST_BOOTSEL => {
+                let gpio_mask = if (req.value & 0x0100) != 0 {
+                    let pin = u32::from(req.value >> 9);
+                    if pin < 30 { 1u32 << pin } else { 0 }
+                } else {
+                    0
+                };
+                let disable_mask = u32::from(req.value & 0x007f);
+                request_bootsel(gpio_mask, disable_mask);
+                Some(OutResponse::Accepted)
+            }
+            RESET_REQUEST_FLASH => {
+                RESET_ACTION.store(RESET_ACTION_FLASH, Ordering::Release);
+                Some(OutResponse::Accepted)
+            }
+            _ => Some(OutResponse::Rejected),
+        }
+    }
+
+    fn get_string(&mut self, index: StringIndex, _lang_id: u16) -> Option<&str> {
+        (index == self.str_idx).then_some("Reset")
+    }
+}
 
 fn now_ms() -> u64 {
     Instant::now().as_millis().max(1)
@@ -64,7 +135,7 @@ fn recently(stamp_ms: u64, now: u64, window_ms: u64) -> bool {
     stamp_ms != 0 && now.saturating_sub(stamp_ms) <= window_ms
 }
 
-fn select_status_color(now: u64, usb_up: bool, rx_ms: u64, tx_ms: u64, err_ms: u64) -> RGB8 {
+fn select_status_color(now: u64, host_open: bool, rx_ms: u64, tx_ms: u64, err_ms: u64) -> RGB8 {
     if recently(err_ms, now, FLASH_ERROR_MS) {
         return COLOR_ERROR;
     }
@@ -74,7 +145,7 @@ fn select_status_color(now: u64, usb_up: bool, rx_ms: u64, tx_ms: u64, err_ms: u
     if recently(tx_ms, now, FLASH_ACTIVITY_MS) {
         return COLOR_TX_TO_PI;
     }
-    if !usb_up {
+    if !host_open {
         // Blink cyan over amber if the Pi is actively sending while no host terminal is open.
         if recently(rx_ms, now, PI_LINK_HOLD_MS) && (now / 250).is_multiple_of(2) {
             return COLOR_RX_FROM_PI;
@@ -126,7 +197,7 @@ async fn main(spawner: Spawner) {
     );
     let (mut uart_tx, mut uart_rx) = uart.split();
 
-    // USB CDC-ACM device enumerating as /dev/ttyACM* on Linux.
+    // USB composite device: CDC-ACM (/dev/ttyACM*) + Raspberry Pi Reset Interface (picotool -f).
     let usb_driver = Driver::new(p.USB, Irqs);
     let mut usb_cfg = UsbConfig::new(0x2e8a, 0x000a);
     usb_cfg.manufacturer = Some("HATOS");
@@ -139,6 +210,7 @@ async fn main(spawner: Spawner) {
     static BOS_DESC: StaticCell<[u8; 256]> = StaticCell::new();
     static CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
     static CDC_STATE: StaticCell<State<'static>> = StaticCell::new();
+    static RESET_HANDLER: StaticCell<ResetHandler> = StaticCell::new();
 
     let mut builder = Builder::new(
         usb_driver,
@@ -149,22 +221,57 @@ async fn main(spawner: Spawner) {
         CONTROL_BUF.init([0; 64]),
     );
     let cdc = CdcAcmClass::new(&mut builder, CDC_STATE.init(State::new()), 64);
+
+    // Expose standard RP2040 Reset Interface so `picotool load -f` / `picotool reboot -f -u`
+    // can drop the board into BOOTSEL mode over USB with no button presses.
+    let mut reset_func = builder.function(
+        RESET_INTERFACE_CLASS,
+        RESET_INTERFACE_SUBCLASS,
+        RESET_INTERFACE_PROTOCOL,
+    );
+    let mut reset_iface = reset_func.interface();
+    let reset_if_num = reset_iface.interface_number();
+    let reset_str_idx = reset_iface.string();
+    reset_iface.alt_setting(
+        RESET_INTERFACE_CLASS,
+        RESET_INTERFACE_SUBCLASS,
+        RESET_INTERFACE_PROTOCOL,
+        Some(reset_str_idx),
+    );
+    drop(reset_func);
+    builder.handler(RESET_HANDLER.init(ResetHandler {
+        iface: reset_if_num,
+        str_idx: reset_str_idx,
+    }));
+
     let mut usb = builder.build();
+    let (mut usb_tx, mut usb_rx, cdc_control) = cdc.split_with_control();
 
-    let (mut usb_tx, mut usb_rx) = cdc.split();
-
-    // Forward host USB -> UART0 TX (keystrokes to Raspberry Pi).
+    // Forward host USB -> UART0 TX and watch CDC control changes (DTR + 1200-baud BOOTSEL touch).
     let usb_to_uart = async {
         let mut buf = [0u8; 64];
         loop {
-            USB_CONNECTED.store(false, Ordering::Release);
+            USB_ENUMERATED.store(false, Ordering::Release);
+            HOST_DTR.store(false, Ordering::Release);
             usb_rx.wait_connection().await;
-            USB_CONNECTED.store(true, Ordering::Release);
-            while let Ok(n) = usb_rx.read_packet(&mut buf).await {
-                if n > 0 {
-                    LAST_TX_MS.store(now_ms(), Ordering::Relaxed);
-                    if uart_tx.write_all(&buf[..n]).await.is_err() {
-                        LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
+            USB_ENUMERATED.store(true, Ordering::Release);
+            HOST_DTR.store(usb_rx.dtr(), Ordering::Release);
+            loop {
+                match select(usb_rx.read_packet(&mut buf), cdc_control.control_changed()).await {
+                    Either::First(Ok(n)) => {
+                        if n > 0 {
+                            LAST_TX_MS.store(now_ms(), Ordering::Relaxed);
+                            if uart_tx.write_all(&buf[..n]).await.is_err() {
+                                LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    Either::First(Err(_)) => break,
+                    Either::Second(()) => {
+                        HOST_DTR.store(usb_rx.dtr(), Ordering::Release);
+                        if usb_rx.line_coding().data_rate() == BOOTSEL_MAGIC_BAUD {
+                            request_bootsel(0, 0);
+                        }
                     }
                 }
             }
@@ -179,7 +286,8 @@ async fn main(spawner: Spawner) {
                 Ok(0) => {}
                 Ok(n) => {
                     LAST_RX_MS.store(now_ms(), Ordering::Relaxed);
-                    if !USB_CONNECTED.load(Ordering::Acquire) {
+                    if !(USB_ENUMERATED.load(Ordering::Acquire) && HOST_DTR.load(Ordering::Acquire))
+                    {
                         continue;
                     }
                     let mut offset = 0;
@@ -190,7 +298,8 @@ async fn main(spawner: Spawner) {
                             .await
                             .is_err()
                         {
-                            USB_CONNECTED.store(false, Ordering::Release);
+                            USB_ENUMERATED.store(false, Ordering::Release);
+                            HOST_DTR.store(false, Ordering::Release);
                             break;
                         }
                         offset += chunk_len;
@@ -203,20 +312,38 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    // Update the onboard NeoPixel and green USB indicator at ~30 Hz.
+    // Update the onboard NeoPixel + green USB LED at ~30 Hz and execute pending USB resets.
     let led_task = async {
         let mut last_color = COLOR_BOOT;
         loop {
+            match RESET_ACTION.load(Ordering::Acquire) {
+                RESET_ACTION_BOOTSEL => {
+                    neopixel.write(&[COLOR_BOOT]).await;
+                    Timer::after(Duration::from_millis(25)).await;
+                    rom_data::reset_to_usb_boot(
+                        BOOTSEL_GPIO_MASK.load(Ordering::Acquire),
+                        BOOTSEL_DISABLE_MASK.load(Ordering::Acquire),
+                    );
+                }
+                RESET_ACTION_FLASH => {
+                    neopixel.write(&[COLOR_BOOT]).await;
+                    Timer::after(Duration::from_millis(25)).await;
+                    cortex_m::peripheral::SCB::sys_reset();
+                }
+                _ => {}
+            }
+
             let now = now_ms();
-            let usb_up = USB_CONNECTED.load(Ordering::Acquire);
-            if usb_up {
+            let host_open =
+                USB_ENUMERATED.load(Ordering::Acquire) && HOST_DTR.load(Ordering::Acquire);
+            if host_open {
                 led_green.set_low();
             } else {
                 led_green.set_high();
             }
             let color = select_status_color(
                 now,
-                usb_up,
+                host_open,
                 LAST_RX_MS.load(Ordering::Relaxed),
                 LAST_TX_MS.load(Ordering::Relaxed),
                 LAST_ERR_MS.load(Ordering::Relaxed),

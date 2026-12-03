@@ -86,6 +86,10 @@ build-uart-bridge:
     mkdir -p build
     picotool uf2 convert -t elf tools/xiao-uart-bridge/target/thumbv6m-none-eabi/release/xiao-uart-bridge build/xiao-uart-bridge.uf2 --family rp2040
 
-# Build and flash the XIAO RP2040 UART bridge (board must be in BOOTSEL mode).
+# Reboot a running XIAO RP2040 UART bridge into USB BOOTSEL mode without touching buttons.
+bootsel-uart-bridge:
+    picotool reboot -f -u
+
+# Build and flash the XIAO RP2040 UART bridge (auto-resets into BOOTSEL once flashed).
 flash-uart-bridge: build-uart-bridge
     picotool load -f build/xiao-uart-bridge.uf2 -x
