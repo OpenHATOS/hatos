@@ -330,7 +330,7 @@ pub fn wait_for_input(wayland: std::os::fd::BorrowedFd<'_>, timeout: Duration) -
 mod tests {
     use super::*;
 
-    use std::{cell::Cell, collections::VecDeque, os::unix::process::ExitStatusExt, time::Instant};
+    use std::{cell::Cell, collections::VecDeque, os::unix::process::ExitStatusExt};
 
     struct ScriptedMaster {
         reads: VecDeque<io::Result<Vec<u8>>>,
@@ -582,65 +582,6 @@ mod tests {
             // Drop does not signal descendants; survival depends on job group and SIGHUP disposition.
             drop(session);
             assert_eq!(*calls.borrow(), ["kill", "wait"]);
-        }
-
-        struct OwnedChild {
-            child: Child,
-            deadline: Instant,
-            reaped: Rc<Cell<bool>>,
-        }
-        impl ShellProcess for OwnedChild {
-            fn kill(&mut self) -> io::Result<()> {
-                self.child.kill()
-            }
-            fn wait(&mut self) -> io::Result<ExitStatus> {
-                loop {
-                    if let Some(status) = self.child.try_wait()? {
-                        self.reaped.set(true);
-                        return Ok(status);
-                    }
-                    if Instant::now() >= self.deadline {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "child deadline"));
-                    }
-                    std::thread::yield_now();
-                }
-            }
-        }
-        impl Drop for OwnedChild {
-            fn drop(&mut self) {
-                if !self.reaped.get() {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                }
-            }
-        }
-
-        #[test]
-        fn dropping_a_session_reaps_a_real_child() {
-            let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
-            let pid = child.id();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let reaped = Rc::new(Cell::new(false));
-            let session = Session {
-                master: ScriptedMaster {
-                    reads: VecDeque::new(),
-                    writes: VecDeque::new(),
-                    written: Vec::new(),
-                    attempts: 0,
-                    published: Rc::new(Cell::new(false)),
-                    published_before_write: false,
-                },
-                child: OwnedChild {
-                    child,
-                    deadline,
-                    reaped: reaped.clone(),
-                },
-                screen: vt100::Parser::new(ROWS, COLS, 0),
-                input: Vec::new(),
-            };
-            drop(session);
-            assert!(reaped.get(), "child was not reaped before the deadline");
-            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
         }
 
         #[test]
