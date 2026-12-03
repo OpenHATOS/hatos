@@ -304,6 +304,25 @@ mod tests {
         use super::*;
 
         #[test]
+        fn sequence_endpoints_are_stored_as_given() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store
+                .insert_at(&[frame(HOST, 1), frame(HOST, 2_147_483_647)], 0)
+                .unwrap();
+            let mut query = store
+                .db
+                .prepare("SELECT sequence FROM logs ORDER BY id")
+                .unwrap();
+            let values: Vec<Option<u32>> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(values, vec![Some(1), Some(2_147_483_647)]);
+        }
+
+        #[test]
         fn a_retried_frame_from_a_boot_hostname_is_stored_once() {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
@@ -533,6 +552,21 @@ mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn a_leading_zero_in_pri_is_tolerated() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let wire = String::from_utf8(frame(HOST, 7))
+                .unwrap()
+                .replacen("<14>1", "<014>1", 1);
+            store.insert_at(&[wire.into_bytes()], 0).unwrap();
+            let sequence: Option<u32> = store
+                .db
+                .query_row("SELECT sequence FROM logs", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(sequence, Some(7));
+        }
 
         #[test]
         fn a_bare_bracket_inside_a_quoted_value_is_tolerated() {
