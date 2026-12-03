@@ -8,6 +8,7 @@ use crate::{arch, drivers, mm};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_core::dtb::{DEFAULT_ARMCTRL_INTC_BASE, DEFAULT_LOCAL_INTC_BASE};
 
+const LOCAL_GPU_ROUTING: usize = 0x0c;
 const LOCAL_TIMER_INT_CTRL: usize = 0x40;
 const LOCAL_IRQ_SOURCE: usize = 0x60;
 const LOCAL_CNTPNSIRQ_BIT: u32 = 1 << 1;
@@ -39,8 +40,9 @@ pub fn init(local_intc_pa: u64, armctrl_pa: u64) {
     LOCAL_INTC_VA.store(local_base, Ordering::Release);
     ARMCTRL_VA.store(arm_base, Ordering::Release);
 
-    // Mask any firmware-leftover peripheral IRQs before unmasking DAIF.I.
+    // Route BCM2835 GPU/peripheral IRQs (including PL011 UART0) to Core 0 IRQ and mask leftovers.
     arch::dsb_sy();
+    write_u32(local_base + LOCAL_GPU_ROUTING, 0);
     write_u32(arm_base + ARMCTRL_DISABLE_IRQS_1, u32::MAX);
     write_u32(arm_base + ARMCTRL_DISABLE_IRQS_2, u32::MAX);
     write_u32(arm_base + ARMCTRL_DISABLE_BASIC, u32::MAX);

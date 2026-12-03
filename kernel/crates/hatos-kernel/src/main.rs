@@ -153,14 +153,20 @@ fn log_board(board: &BoardInfo) {
 }
 
 fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
-    let mut reserved = [PhysRange::default(); 20];
+    let mut reserved = [PhysRange::default(); 24];
     let mut count = 0usize;
     for &r in board.reserved() {
-        if count < reserved.len() {
+        if count < reserved.len() - 3 {
             reserved[count] = r;
             count += 1;
         }
     }
+    // Always protect low 512 KiB (Pi 3 armstub8.bin + spin-table mailboxes at 0xd8..0xf0).
+    reserved[count] = PhysRange {
+        base: 0,
+        size: 0x80000,
+    };
+    count += 1;
     reserved[count] = kernel_phys_range();
     count += 1;
     if dtb_size > 0 {

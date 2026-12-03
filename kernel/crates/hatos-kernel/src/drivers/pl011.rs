@@ -10,6 +10,8 @@ use kernel_core::{dtb::DEFAULT_PL011_BASE, ring::RingBuf};
 
 const DR: usize = 0x00;
 const FR: usize = 0x18;
+const IBRD: usize = 0x24;
+const FBRD: usize = 0x28;
 const LCRH: usize = 0x2c;
 const CR: usize = 0x30;
 const IMSC: usize = 0x38;
@@ -57,6 +59,12 @@ impl Pl011 {
         self.write_reg(CR, 0);
         self.write_reg(ICR, 0x7ff);
         self.write_reg(IMSC, 0);
+        // Preserve firmware-configured baud divisors when present; otherwise default to
+        // 115200 baud on BCM2837's 48 MHz PL011 clock (48_000_000 / (16 * 115200) = 26.0416).
+        if self.read_reg(IBRD) == 0 && self.read_reg(FBRD) == 0 {
+            self.write_reg(IBRD, 26);
+            self.write_reg(FBRD, 3);
+        }
         self.write_reg(LCRH, LCRH_FEN | LCRH_WLEN_8);
         self.write_reg(CR, CR_UARTEN | CR_TXE | CR_RXE);
         arch::dsb_sy();
