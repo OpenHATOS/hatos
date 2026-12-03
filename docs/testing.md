@@ -98,6 +98,9 @@ parsing, long input, and EOF. They do not establish guest boot behavior.
 Syslog host tests cover framing boundaries, round trips, and configuration errors
 using PEM placeholders without certificate material; TLS handshakes are covered
 by `just smoke-forwarding` only.
+Collector host tests cover RFC 5424 parsing, field limits, deduplication for a
+recognized host and sequence, and batch atomicity: one invalid frame rolls back
+the entire batch and its full-text index entries.
 
 For a focused iteration:
 
@@ -112,6 +115,7 @@ cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell
 cargo nextest run --locked -p hatos-syslog
+cargo nextest run --locked -p hatos-logd
 cargo fmt --check
 ```
 

@@ -285,3 +285,269 @@ fn split_data(rest: &str) -> Option<(&str, &str)> {
     };
     Some((structured, message))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const HOST: &str = "hatos-00112233-4455-6677-8899-aabbccddeeff";
+
+    fn frame(host: &str, sequence: u32) -> Vec<u8> {
+        format!("<14>1 2023-11-14T22:13:20.000Z {host} sshd.service 42 stdout [meta sequenceId=\"{sequence}\"] \u{feff}hello").into_bytes()
+    }
+
+    fn count(store: &Store, table: &str) -> i64 {
+        store
+            .db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    mod positive {
+        use super::*;
+
+        #[test]
+        fn open_creates_schema_and_archive_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            assert!(dir.path().join("archives").is_dir());
+            for name in ["logs", "logs_fts", "archive_queue"] {
+                let found: i64 = store
+                    .db
+                    .query_row(
+                        "SELECT count(*) FROM sqlite_master WHERE name = ?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, 1, "{name}");
+            }
+            store.insert_at(&[frame(HOST, 7)], 0).unwrap();
+            drop(store);
+            let reopened = Store::open(dir.path()).unwrap();
+            assert_eq!(count(&reopened, "logs"), 1);
+        }
+
+        #[test]
+        fn insert_stores_each_header_field() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let wire = frame(HOST, 7);
+            store
+                .insert_at(std::slice::from_ref(&wire), 1_700_000_000)
+                .unwrap();
+            let row: (i64, String, String, String, String, String, String, i64, Vec<u8>) = store.db.query_row("SELECT received_at, timestamp, host, unit, pid, kind, message, sequence, raw FROM logs", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))).unwrap();
+            assert_eq!(
+                row,
+                (
+                    1_700_000_000,
+                    "2023-11-14T22:13:20.000Z".into(),
+                    HOST.into(),
+                    "sshd.service".into(),
+                    "42".into(),
+                    "stdout".into(),
+                    "hello".into(),
+                    7,
+                    wire
+                )
+            );
+        }
+
+        #[test]
+        fn messages_are_full_text_searchable() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store.insert_at(&[frame(HOST, 7)], 0).unwrap();
+            let id: i64 = store
+                .db
+                .query_row("SELECT id FROM logs", [], |r| r.get(0))
+                .unwrap();
+            let found: i64 = store
+                .db
+                .query_row(
+                    "SELECT rowid FROM logs_fts WHERE logs_fts MATCH 'hello'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, id);
+        }
+
+        #[test]
+        fn nil_structured_data_and_message_forms_parse() {
+            for (suffix, expected) in [("-", ""), ("- text", "text")] {
+                let input = format!(
+                    "<14>1 2023-11-14T22:13:20.000Z {HOST} sshd.service 42 stdout {suffix}"
+                );
+                assert_eq!(parse(input.as_bytes()).unwrap().message, expected);
+            }
+        }
+
+        #[test]
+        fn split_data_returns_the_structured_data_bytes() {
+            assert_eq!(
+                split_data(r#"[a x="\]"][b] tail"#),
+                Some((r#"[a x="\]"][b]"#, "tail"))
+            );
+            assert_eq!(
+                split_data(r#"[a x="\""] tail"#),
+                Some((r#"[a x="\""]"#, "tail"))
+            );
+            assert_eq!(
+                split_data(r#"[meta sequenceId="7"]"#),
+                Some((r#"[meta sequenceId="7"]"#, ""))
+            );
+        }
+
+        #[test]
+        fn a_duplicate_host_and_sequence_is_ignored() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store
+                .insert_at(&[frame(HOST, 7), frame(HOST, 7)], 0)
+                .unwrap();
+            assert_eq!(count(&store, "logs"), 1);
+        }
+
+        #[test]
+        fn maximum_field_lengths_are_accepted() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let timestamp = "t".repeat(32);
+            let host = "h".repeat(255);
+            let unit = "u".repeat(48);
+            let pid = "p".repeat(128);
+            let kind = "k".repeat(32);
+            let frames: Vec<_> = ["191", "0"]
+                .into_iter()
+                .map(|pri| {
+                    format!("<{pri}>1 {timestamp} {host} {unit} {pid} {kind} - text").into_bytes()
+                })
+                .collect();
+            store.insert_at(&frames, 0).unwrap();
+            assert_eq!(count(&store, "logs"), 2);
+        }
+    }
+
+    mod negative {
+        use super::*;
+
+        #[test]
+        fn malformed_headers_are_rejected() {
+            let base = format!(
+                "<14>1 2023-11-14T22:13:20.000Z {HOST} sshd.service 42 stdout [meta sequenceId=\"7\"] hello"
+            );
+            let cases = [
+                base.replacen("<14>1", "<192>1", 1),
+                base.replacen("<14>1", "14>1", 1),
+                base.replacen("<14>1", "<14>2", 1),
+                base.replacen("<14>1", "<14>10", 1),
+                base.replacen(" sshd.service ", "  ", 1),
+                base.replacen("2023-11-14T22:13:20.000Z", &"t".repeat(33), 1),
+                base.replacen(HOST, &"h".repeat(256), 1),
+                base.replacen("sshd.service", &"u".repeat(49), 1),
+                base.replacen(" 42 ", &format!(" {} ", "p".repeat(129)), 1),
+                base.replacen("stdout", &"k".repeat(33), 1),
+                base.replacen("sshd.service", "sshd\tservice", 1),
+                base.replacen("sshd.service", "sshd\u{7f}service", 1),
+                base.replacen(" [meta sequenceId=\"7\"] hello", "", 1),
+                base.replacen("[meta sequenceId=\"7\"] hello", "[meta", 1),
+                base.replacen("[meta sequenceId=\"7\"] hello", "[a]x", 1),
+                base.replacen("[meta sequenceId=\"7\"] hello", "meta", 1),
+            ];
+            for input in cases {
+                let Err(error) = parse(input.as_bytes()) else {
+                    panic!("accepted {input:?}");
+                };
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{input:?}");
+                assert_eq!(
+                    error.to_string(),
+                    "invalid RFC 5424 syslog header",
+                    "{input:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn one_invalid_frame_rejects_its_whole_batch() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let error = store
+                .insert_at(&[frame(HOST, 1), b"garbage".to_vec()], 0)
+                .unwrap_err();
+            let error = error.downcast_ref::<io::Error>().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid RFC 5424 syslog header");
+            assert_eq!(count(&store, "logs"), 0);
+            assert_eq!(count(&store, "logs_fts"), 0);
+        }
+    }
+
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn a_bare_bracket_inside_a_quoted_value_is_tolerated() {
+            assert_eq!(
+                split_data(r#"[a x="]"][b] tail"#),
+                Some((r#"[a x="]"][b]"#, "tail"))
+            );
+        }
+
+        #[test]
+        fn frames_from_other_hosts_are_never_deduplicated() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store
+                .insert_at(&[frame("collector", 7), frame("collector", 7)], 0)
+                .unwrap();
+            assert_eq!(count(&store, "logs"), 2);
+            let nulls: i64 = store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM logs WHERE sequence IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(nulls, 2);
+        }
+
+        #[test]
+        fn non_utf8_messages_are_stored_lossily_with_exact_raw_bytes() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let mut wire =
+                format!("<14>1 2023-11-14T22:13:20.000Z {HOST} sshd.service 42 stdout - ")
+                    .into_bytes();
+            wire.extend_from_slice(b"bad\xff");
+            store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
+            let row: (String, Vec<u8>) = store
+                .db
+                .query_row("SELECT message, raw FROM logs", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(row, ("bad\u{fffd}".into(), wire));
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, .. ProptestConfig::default() })]
+            #[test]
+            fn arbitrary_frames_parse_or_fail_with_the_header_error(
+                bytes in prop_oneof![Just(0usize), Just(1), Just(8192), Just(9000), 0usize..=9000].prop_flat_map(|size| prop::collection::vec(any::<u8>(), size)),
+                prefixed in any::<bool>(),
+            ) {
+                let mut input = if prefixed { b"<14>1 2023-11-14T22:13:20.000Z collector sshd.service 42 stdout - ".to_vec() } else { Vec::new() };
+                input.extend(bytes.into_iter().take(9000 - input.len()));
+                if let Err(error) = parse(&input) {
+                    prop_assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    prop_assert_eq!(error.to_string(), "invalid RFC 5424 syslog header");
+                }
+            }
+        }
+    }
+}
