@@ -231,14 +231,27 @@ def run_protocol(
             raise RuntimeError(f"DTB initrd patch rejected: {ack!r}")
         print("[deploy-pi3] Patched DTB /chosen/linux,initrd-* in place.", flush=True)
 
-    # Boot loaded kernel; chainloader restores 115200 baud immediately after "GO\n".
+    # Switch cleanly back to 115200 baud and verify with a Ping BEFORE jumping to the kernel,
+    # so zero early kernel boot lines are lost across the baud transition.
+    if io.is_tty and upload_baud != 115200:
+        io.write_all(b"B" + struct.pack("<I", 115200))
+        ack = io.read_exact(3, timeout_s=5.0)
+        if ack != b"OK\n":
+            raise RuntimeError(f"baud switch back to 115200 rejected: {ack!r}")
+        time.sleep(0.05)
+        io.set_baud(115200)
+        time.sleep(0.05)
+        io.drain(0.05)
+        io.write_all(b"P")
+        pong = io.read_exact(3, timeout_s=3.0)
+        if pong != b"OK\n":
+            raise RuntimeError(f"ping failed after restoring 115200 baud: {pong!r}")
+
+    # Boot loaded kernel at 115200 baud.
     io.write_all(b"G" + struct.pack("<Q", KERNEL_LOAD_ADDR))
     ack = io.read_exact(3, timeout_s=5.0)
     if ack != b"GO\n":
         raise RuntimeError(f"boot command failed: {ack!r}")
-    if io.is_tty and upload_baud != 115200:
-        time.sleep(0.02)
-        io.set_baud(115200)
     print("[deploy-pi3] Jumping to kernel at 0x80000 (115200 baud)...", flush=True)
 
     if smoke:

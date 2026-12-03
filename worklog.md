@@ -327,3 +327,90 @@ Host (`just smoke-pi3`)
      `0x9035ff02`, 4 CPUs, `hatosctl status`, 80-byte burst).
    - Staged `uartboot.img` (`kernel8.img`), `initramfs.cpio`, and updated
      `config.txt` onto `/dev/sdb1` for the one-time SD install.
+
+---
+
+## 2026-12-03 01:21 EST — First Full Hands-Free Bare-Metal HIL Run + Baud-Handoff Fix
+
+Tested the complete zero-SD-swap pipeline on the physical **Raspberry Pi 3 Model B
+Rev 1.2** with `uartboot.img` on SD, XIAO RP2040 on `/dev/ttyACM0`, and the Pi's
+power supply on the `"Office Work Light"` (`SONOFF S31 Lite zb`) Zigbee relay:
+
+### Bug #7 (HIL timing): Early kernel banner lost across `GO` → `115200` baud switch
+- **Symptom:** On our very first hardware run, `hatos-uartboot` synced, bumped to
+  `921600` baud, uploaded the 160 KiB `Image-slim` in **1.80 s (89.4 KiB/s, CRC32
+  `0x9035ff02`)**, and jumped to `0x80000` — and booted all the way to `hatos>`!
+  However, `deploy-pi3.py` slept 20 ms after `GO\n` before switching the host/XIAO
+  back to `115200` baud. Our Rust kernel booted *so fast* that its first three
+  lines (`HATOS-kernel 0.1.0`, `boot:`, `dtb: model=`) flew by during that 20 ms
+  window while the XIAO was still at `921600` baud!
+- **Fix (no SD card swap required!):** Updated `scripts/deploy-pi3.py` to use the
+  chainloader's existing `B` (set baud `115200`) + `P` (ping `OK\n`) commands
+  *before* sending `G` (go `0x80000`). Both sides are 100% locked back at
+  `115200` before the kernel executes its first instruction.
+
+### Verified Full Bare-Metal HIL Pass (`hatchhome-cli` + `deploy-pi3.py --baud 921600 --smoke`)
+- Zigbee relay hard power-cycled the Pi (`off` → `on`), `hatos-uartboot` synced,
+  uploaded `Image-slim` (160 KiB) in **1.80 s at 921,600 baud (89.3 KiB/s, CRC32
+  `0x9035ff02`)**, cleanly dropped back to `115200` baud, and captured every byte
+  from `HATOS-kernel 0.1.0 (aarch64-rust)` through `hatos>`:
+  - `boot: cpu=0 EL=1 cntfrq=19200000 Hz dtb=0x2eff7400`
+  - `dtb: model="Raspberry Pi 3 Model B Rev 1.2"`
+  - `mm: frames total=948 MiB free=923 MiB heap=16 MiB`
+  - `vfs: using external initrd at 0x8000000 (7837 KiB)` → `29 initramfs entries`
+  - All 4 Cortex-A53 cores online (`processor 0..3`), `cat /proc/stat` showed
+    `720 + 6489 = 7209` ticks in `17.37 s` (~400 ticks/sec = all 4 cores taking
+    100 Hz timer IRQs!)
+  - `/bin/hatosctl status` succeeded over `/run/hatos-init/control.sock`
+  - **78-byte concurrent serial burst** (`echo 0123456789...ABCDEFGHIJKLMNOPQRSTUVWXYZ-irq-burst-ok`)
+    echoed back **100% bit-perfect with zero dropped bytes** — confirming our
+    `4833233` IRQ-enabled syscall & non-IRQ-disabling PL011 TX fix eliminated the
+    hardware RX FIFO overflow completely!
+- **Note for Milestone 2:** `cat /sys/class/thermal/thermal_zone0/temp` still
+  reports the Milestone 1 stub (`25000` = 25.0 °C). When we add the VideoCore
+  Mailbox driver (`0x3f00_b880`) for `/dev/fb0`, we can also wire tag `0x0003_0006`
+  (`Get Temperature`) so `hatos-telemetry` shows real Pi 3 B SoC die temperature!
+
+---
+
+## 2026-12-03 01:24 EST — Real-Silicon Bug #3: Cortex-A53 VIPT L1 I-Cache Aliasing (`ic ivau` vs `ic ialluis`)
+
+Running a 10× back-to-back `/bin/hatosctl status` stress test on the live Pi 3 B
+immediately exposed a classic ARMv8 SMP silicon bug that QEMU's TCG never
+reproduces:
+
+- **Symptom:**
+  ```text
+  EL0 FAULT pid=8 cpu=3 ec=0x0 esr=0x2000000 far=0x773efceeb4c6da4e elr=0x44c630 sp_el0=0x7fffeffa80
+  /bin/hatosctl: signal: 11 (SIGSEGV)
+  ```
+  `ec=0x0` (`ESR_EL1 = 0x0200_0000`) is an **Unknown / Illegal Instruction** fault
+  at a completely valid `.text` address (`0x44c630`) on **CPU 3** — a different
+  core from the one that loaded `/bin/hatosctl` during `execve()`.
+- **Root cause:** Cortex-A53's 32 KiB 2-way L1 Instruction Cache is **VIPT**
+  (Virtually Indexed, Physically Tagged): each way is 16 KiB (`256 sets × 64 B`),
+  so with 4 KiB pages, virtual address bits `[13:12]` participate in the I-cache
+  set index (4 virtual color aliases per physical frame).
+  - Our `mm/vm.rs` called `sync_icache_range(mm::phys_to_virt(pa), PAGE_SIZE)`
+    using `ic ivau` on the **kernel `PhysMap` VA** (`pa[13:12]`).
+  - When `pid=8` (`hatosctl`) reused physical frames freed by a previously exited
+    binary (`hatos-net` / earlier `hatosctl`) whose user VA had a different
+    `va[13:12]` color, `ic ivau` on the `PhysMap` VA missed CPU 3's VIPT I-cache
+    set! When `pid=8` scheduled onto CPU 3, CPU 3 fetched stale instructions from
+    its L1 I-cache and trapped with `ec=0x0`.
+- **Fix (`arch/cache.rs`, `mm/vm.rs`):**
+  - Clean Cortex-A53's PIPT D-cache to PoU via `dc cvau` on `phys_to_virt(pa)`
+    (`clean_dcache_pou`), then broadcast **`ic ialluis; dsb ish; isb`**
+    (`invalidate_icache_all_is`) once at the end of `clone_eager()` and
+    `load_elf()`. This wipes all 4 VIPT colors across all 4 Cortex-A53 cores and
+    is faster than looping `ic ivau` per cache line.
+- **Verification via hands-free HIL rig (~1.8 s UART deploy, zero SD swap):**
+  - Rebuilt `Image-slim`, power-cycled via `hatchhome-cli`, deployed at `921600`
+    baud (`crc32=0x794c414d`), and passed `deploy-pi3.py --smoke`.
+  - Ran a **50× alternating SMP stress test** (`/bin/hatosctl status` +
+    `/bin/hatos-shell --command pid`, forcing constant cross-binary physical
+    frame reuse across all 4 Cortex-A53 cores):
+    - **Result:** `50/50 passed, 0 faults` in 4 seconds.
+    - **Memory leak check:** `MemFree: 943952 kB` before → `MemFree: 943952 kB`
+      after (**0 KiB leaked** across 50 `fork`/`execve`/`AF_UNIX`/`exit`/`wait4`
+      cycles!).

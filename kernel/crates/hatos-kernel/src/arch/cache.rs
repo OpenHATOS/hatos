@@ -31,12 +31,10 @@ pub fn clean_dcache_poc(addr: usize, len: usize) {
     }
 }
 
-/// Synchronize data and instruction caches (`dc cvau` + `ic ivau`) for `[addr, addr + len)`.
+/// Clean the data cache to Point of Unification (`dc cvau`) for `[addr, addr + len)`.
 ///
-/// Required on real Cortex-A53 hardware after loading executable ELF segments into RAM
-/// so instruction fetches observe newly written machine code.
-#[allow(dead_code)]
-pub fn sync_icache_range(addr: usize, len: usize) {
+/// Cortex-A53's L1 D-cache is PIPT, so cleaning via the kernel `PhysMap` alias is exact.
+pub fn clean_dcache_pou(addr: usize, len: usize) {
     let start = addr & !(CACHE_LINE_BYTES - 1);
     let end = addr.saturating_add(len);
 
@@ -48,21 +46,33 @@ pub fn sync_icache_range(addr: usize, len: usize) {
         }
         current = current.saturating_add(CACHE_LINE_BYTES);
     }
-    // SAFETY: Ensure D-cache cleans are visible to I-cache before invalidating.
+    // SAFETY: Ensure D-cache cleans are visible to I-cache across the Inner Shareable domain.
     unsafe {
         asm!("dsb ish", options(nostack, preserves_flags));
     }
+}
 
-    current = start;
-    while current < end {
-        // SAFETY: `ic ivau` invalidates I-cache line for `current`.
-        unsafe {
-            asm!("ic ivau, {0}", in(reg) current, options(nostack, preserves_flags));
-        }
-        current = current.saturating_add(CACHE_LINE_BYTES);
-    }
-    // SAFETY: Complete I-cache invalidation and flush the instruction pipeline.
+/// Invalidate all L1 instruction caches across the Inner Shareable domain (`ic ialluis`).
+///
+/// Required on real Cortex-A53 silicon because its 32 KiB 2-way L1 I-cache is VIPT
+/// (4 virtual color aliases with 4 KiB pages): `ic ivau` on a `PhysMap` VA can miss
+/// stale user-VA aliases on other cores after frame reuse (`execve` / `fork`).
+pub fn invalidate_icache_all_is() {
+    // SAFETY: Broadcast I-cache invalidation + completion barrier across all SMP cores.
     unsafe {
-        asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        asm!(
+            "dsb ish",
+            "ic ialluis",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
     }
+}
+
+/// Synchronize data and instruction caches (`dc cvau` + `ic ialluis`) for `[addr, addr + len)`.
+#[allow(dead_code)]
+pub fn sync_icache_range(addr: usize, len: usize) {
+    clean_dcache_pou(addr, len);
+    invalidate_icache_all_is();
 }

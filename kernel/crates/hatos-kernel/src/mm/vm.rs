@@ -75,6 +75,7 @@ impl VmSpace {
         child.brk_current = self.brk_current;
         child.mmap_cursor = self.mmap_cursor;
 
+        let mut has_exec = false;
         for (&page_va, &(src_pa, flags)) in &self.pages {
             let dst_pa = mm::alloc_zeroed_frame()?;
             let src_ptr = mm::phys_to_virt(src_pa) as *const u8;
@@ -84,10 +85,14 @@ impl VmSpace {
                 core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
             }
             if flags.contains(MapFlags::EXEC) {
-                arch::cache::sync_icache_range(mm::phys_to_virt(dst_pa), PAGE_SIZE);
+                arch::cache::clean_dcache_pou(mm::phys_to_virt(dst_pa), PAGE_SIZE);
+                has_exec = true;
             }
             child.page_table.map_page(page_va, dst_pa, flags)?;
             child.pages.insert(page_va, (dst_pa, flags));
+        }
+        if has_exec {
+            arch::cache::invalidate_icache_all_is();
         }
         Some(child)
     }
@@ -161,18 +166,20 @@ impl VmSpace {
             self.write_user_bytes(seg.vaddr, src)
                 .ok_or(ElfError::InvalidSegment)?;
 
-            // Bare-metal Cortex-A53 requirement: sync D-cache -> I-cache for executable pages.
+            // Bare-metal Cortex-A53 requirement: clean PIPT D-cache to PoU for executable pages,
+            // then broadcast `ic ialluis` once below to clear all VIPT L1 I-cache color aliases.
             if seg.exec {
                 let mut page = align_down(seg.vaddr);
                 let end = align_up(seg.vaddr + seg.memsz as u64);
                 while page < end {
                     if let Some(&(pa, _)) = self.pages.get(&page) {
-                        arch::cache::sync_icache_range(mm::phys_to_virt(pa), PAGE_SIZE);
+                        arch::cache::clean_dcache_pou(mm::phys_to_virt(pa), PAGE_SIZE);
                     }
                     page += PAGE_SIZE as u64;
                 }
             }
         }
+        arch::cache::invalidate_icache_all_is();
 
         let brk = align_up(image.highest_vaddr);
         self.brk_start = brk;
