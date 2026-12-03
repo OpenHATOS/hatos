@@ -21,7 +21,7 @@ strategy: report expected errors and preserve PID 1's ability to supervise.
 
 ## Host and guest are different targets
 
-A normal `cargo test` builds native host code. The guest build targets
+`cargo nextest run` builds and tests native host code. The guest build targets
 `aarch64-unknown-linux-musl` and uses `aarch64-linux-gnu-gcc` as its linker.
 The target is explicitly passed by the build script, not configured as Cargo's
 universal default. Never run an ARM64 executable directly on the Fedora

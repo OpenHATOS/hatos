@@ -24,16 +24,25 @@ just check
 ```
 
 The recipe checks formatting, runs Clippy on all workspace targets with warnings
-denied, runs workspace tests, and builds rustdoc with warnings denied. It uses
-the committed lockfile. Generated API pages are under `target/doc/`.
+denied, runs workspace tests with cargo-nextest, runs doctests separately with
+`cargo test --doc`, and builds rustdoc with warnings denied. Install
+`cargo-nextest` before running `just check`. Each nextest test runs in its own
+process, isolating process reaping and other process-global state. Tests taking
+more than two minutes are terminated. The committed lockfile is used, and
+generated API pages are under `target/doc/`.
 
 For a focused iteration:
 
 ```sh
-cargo test --locked -p hatos-telemetry
-cargo test --locked -p hatos-shell
+cargo nextest run --locked -p hatos-telemetry
+cargo nextest run --locked -p hatos-shell
 cargo fmt --check
 ```
+
+Run `just coverage` to generate `build/sonar/lcov.info`; it requires
+`cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
+doctests. Use `cargo llvm-cov report --summary-only` after the recipe to inspect
+the summary.
 
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.

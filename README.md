@@ -117,6 +117,9 @@ just ssh            # Connect to a running VM over SSH
 just check          # Format, lint, test, and document the workspace
 ```
 
+`just check` requires `cargo-nextest`; it runs workspace tests with nextest and
+doctests separately with Cargo.
+
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
@@ -245,9 +248,10 @@ described in [SECURITY.md](SECURITY.md).
 Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
 `.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
 (`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
-uploads Clippy findings and `cargo llvm-cov` LCOV coverage (`just coverage`
-reproduces the coverage report locally). It needs the repository secret
-`SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
+uploads Clippy findings and `cargo llvm-cov nextest` LCOV coverage (`just coverage`
+reproduces the coverage report locally with `cargo-nextest`, `cargo-llvm-cov`,
+and `llvm-tools-preview`). Doctests are not included in coverage. The scan needs
+the repository secret `SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
 turned off, and the CodeRabbit GitHub app on the repository. The scan runs in CI;
 whether SonarCloud applies the Clippy and LCOV reports to Rust files is not yet
 confirmed, and the default quality gate requires 80% coverage of new code.
