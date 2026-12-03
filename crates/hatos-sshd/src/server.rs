@@ -200,6 +200,15 @@ impl server::Handler for Connection {
         }
         Ok(())
     }
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)?;
+        Ok(())
+    }
     async fn shell_request(
         &mut self,
         channel: ChannelId,

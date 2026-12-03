@@ -110,3 +110,5 @@ for logs and [troubleshooting](troubleshooting.md) for connection failures.
 Implementation: [network service](../crates/hatos-net/src/main.rs),
 [SSH server](../crates/hatos-sshd/src/server.rs), and
 [PID 1 services](../crates/hatos-init/src/services.rs).
+
+Unsupported subsystem requests receive an SSH channel failure response.
