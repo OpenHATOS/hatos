@@ -47,7 +47,13 @@ fn convert(error: ureq::Error) -> TransportError {
         ureq::Error::Rustls(e) => TransportError::Tls(e.to_string()),
         ureq::Error::Timeout(_) => TransportError::Timeout,
         ureq::Error::HostNotFound => TransportError::Dns,
-        ureq::Error::Io(e) => TransportError::Connect(e.kind()),
+        ureq::Error::Io(e) => e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            .map_or_else(
+                || TransportError::Connect(e.kind()),
+                |inner| TransportError::Tls(inner.to_string()),
+            ),
         ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => TransportError::Proxy,
         _ => TransportError::Other,
     }
@@ -58,9 +64,23 @@ pub(crate) struct Client {
 }
 impl Client {
     pub(crate) fn new() -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-            .build();
+        Self::with_tls(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+                .build(),
+        )
+    }
+    #[cfg(test)]
+    fn with_test_root(ca: &[u8]) -> Self {
+        let certificate = ureq::tls::Certificate::from_der(ca).to_owned();
+        Self::with_tls(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+                .build(),
+        )
+    }
+    fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .http_status_as_error(false)
@@ -219,5 +239,121 @@ mod tests {
             tx.send(result.headers.fill_buf().is_err()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)] // Keep certificate generation and its server fixture together.
+    fn tls_trust_and_name_verification() {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        use std::process::{Command, Stdio};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let openssl = |args: &[&str]| {
+            let status = Command::new("openssl")
+                .current_dir(dir)
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("openssl is required for TLS tests");
+            assert!(status.success(), "openssl failed: {args:?}");
+        };
+        openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.pem",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=Test CA",
+        ]);
+        openssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "server.key",
+            "-out",
+            "server.csr",
+            "-subj",
+            "/CN=localhost",
+        ]);
+        std::fs::write(
+            dir.join("ext"),
+            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "server.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "server.pem",
+            "-days",
+            "1",
+            "-extfile",
+            "ext",
+        ]);
+        let ca = CertificateDer::from_pem_file(dir.join("ca.pem")).unwrap();
+        let cert = CertificateDer::from_pem_file(dir.join("server.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap();
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let connection = rustls::ServerConnection::new(Arc::new(config.clone())).unwrap();
+                let mut stream = rustls::StreamOwned::new(connection, socket);
+                let mut request = [0; 1024];
+                if stream.read(&mut request).is_ok() {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+            }
+        });
+        let url = format!("https://127.0.0.1:{}/", addr.port());
+        let mut response = Client::with_test_root(ca.as_ref())
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        let mut headers = String::new();
+        response.headers.read_to_string(&mut headers).unwrap();
+        let mut body = String::new();
+        response.body.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "ok");
+        let mut response = Client::new()
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        let err = response.headers.fill_buf().unwrap_err().to_string();
+        assert!(err.contains("UnknownIssuer"), "{err}");
+        let wrong = format!("https://127.0.0.2:{}/", addr.port());
+        let mut response = Client::with_test_root(ca.as_ref())
+            .get(&wrong, "", std::iter::empty::<&str>())
+            .unwrap();
+        let err = response.headers.fill_buf().unwrap_err().to_string();
+        assert!(err.contains("not valid for name"), "{err}");
+        worker.join().unwrap();
     }
 }
