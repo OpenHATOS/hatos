@@ -58,6 +58,43 @@ fn render_maps(
     Ok(output)
 }
 
+fn validate_implicit_path(
+    repo: &gix::Repository,
+    root: &Path,
+    cwd: &Path,
+    word: &str,
+) -> Result<()> {
+    let relative = commit::repo_relative(root, cwd, Path::new(word))?;
+    let exists = std::fs::symlink_metadata(cwd.join(word)).is_ok()
+        || repo.open_index().is_ok_and(|index| {
+            index
+                .entries()
+                .iter()
+                .any(|entry| commit::matches(&relative, entry.path(&index).to_str_lossy().as_ref()))
+        });
+    if !exists {
+        return Err(Error::msg(format!("bad revision or path '{word}'")));
+    }
+    Ok(())
+}
+
+fn path_limits(
+    root: &Path,
+    cwd: &Path,
+    paths: &[PathBuf],
+    all: &BTreeSet<String>,
+) -> Result<Option<BTreeSet<String>>> {
+    if paths.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(pathspec::select(
+            &pathspec::resolve_specs(root, cwd, paths)?,
+            all,
+            false,
+        )?))
+    }
+}
+
 /// Diff revision trees, the index or the working tree, with literal path limits.
 ///
 /// # Errors
@@ -85,16 +122,7 @@ pub fn revision_diff(
             .ok_or_else(|| Error::msg(format!("'{}' is not valid UTF-8", arg.to_string_lossy())))?;
         if in_paths {
             if separator.is_none() {
-                let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
-                let exists = std::fs::symlink_metadata(cwd.join(word)).is_ok()
-                    || repo.open_index().is_ok_and(|index| {
-                        index.entries().iter().any(|e| {
-                            commit::matches(&relative, e.path(&index).to_str_lossy().as_ref())
-                        })
-                    });
-                if !exists {
-                    return Err(Error::msg(format!("bad revision or path '{word}'")));
-                }
+                validate_implicit_path(repo, &root, &cwd, word)?;
             }
             paths.push(PathBuf::from(arg));
             continue;
@@ -118,16 +146,7 @@ pub fn revision_diff(
                 return Err(Error::msg(format!("bad revision '{word}'")));
             }
             Err(_) => {
-                let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
-                let exists = std::fs::symlink_metadata(cwd.join(word)).is_ok()
-                    || repo.open_index().is_ok_and(|index| {
-                        index.entries().iter().any(|e| {
-                            commit::matches(&relative, e.path(&index).to_str_lossy().as_ref())
-                        })
-                    });
-                if !exists {
-                    return Err(Error::msg(format!("bad revision or path '{word}'")));
-                }
+                validate_implicit_path(repo, &root, &cwd, word)?;
                 in_paths = true;
                 paths.push(PathBuf::from(arg));
             }
@@ -143,15 +162,7 @@ pub fn revision_diff(
     if revisions.len() == 2 {
         let other = tree(repo, revisions[1])?;
         let all: BTreeSet<_> = old.keys().chain(other.keys()).cloned().collect();
-        let limits = if paths.is_empty() {
-            None
-        } else {
-            Some(pathspec::select(
-                &pathspec::resolve_specs(&root, &cwd, &paths)?,
-                &all,
-                false,
-            )?)
-        };
+        let limits = path_limits(&root, &cwd, &paths, &all)?;
         return render_maps(repo, &old, &other, limits.as_ref());
     }
     let mut index_files = Files::new();
@@ -180,15 +191,7 @@ pub fn revision_diff(
         index_files.clone()
     };
     let all: BTreeSet<_> = old.keys().chain(other.keys()).cloned().collect();
-    let limits = if paths.is_empty() {
-        None
-    } else {
-        Some(pathspec::select(
-            &pathspec::resolve_specs(&root, &cwd, &paths)?,
-            &all,
-            false,
-        )?)
-    };
+    let limits = path_limits(&root, &cwd, &paths, &all)?;
     if cached || revisions.len() == 2 {
         return render_maps(repo, &old, &other, limits.as_ref());
     }
