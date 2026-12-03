@@ -10,5 +10,6 @@ publish = false
 [dependencies]
 hatos-service = { path = "../hatos-service" }
 serde_json = "1"
+regex = "1.11"
 [lints]
 workspace = true

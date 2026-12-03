@@ -155,10 +155,10 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
-Use `/bin/hatosctl logs [UNIT] [--follow]` to read or follow the current boot’s
+Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read or follow the current boot’s
 service journal. Run `/bin/hatosctl poweroff` to shut down the guest gracefully.
 On the host, `just journal-install` installs the systemd user collector, and
 `just run-forwarding` or `just gui-forwarding` opts the guest into TLS syslog.
-See [services and targets](services.md) for retention,
+See [services and targets](services.md#read-the-service-journal) for retention,
 dependencies, and shutdown effects.
 `just smoke-services` on the host verifies the lifecycle in an isolated QEMU.
