@@ -219,13 +219,16 @@ mod tests {
 
         #[test]
         fn configs_fail_when_the_role_certificate_is_missing() {
-            let dir = tempfile::tempdir().unwrap();
+            let client = placeholders();
+            fs::remove_file(client.path().join("client.pem")).unwrap();
             assert_eq!(
-                client_config(dir.path()).unwrap_err().to_string(),
+                client_config(client.path()).unwrap_err().to_string(),
                 "I/O error: No such file or directory (os error 2)"
             );
+            let server = placeholders();
+            fs::remove_file(server.path().join("server.pem")).unwrap();
             assert_eq!(
-                server_config(dir.path()).unwrap_err().to_string(),
+                server_config(server.path()).unwrap_err().to_string(),
                 "I/O error: No such file or directory (os error 2)"
             );
         }
