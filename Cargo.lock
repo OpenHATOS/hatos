@@ -1885,8 +1885,10 @@ dependencies = [
  "hatos-apps",
  "hatos-graphics",
  "hatos-telemetry",
+ "proptest",
  "slint",
  "slint-build",
+ "tempfile",
  "wayland-client",
  "wayland-protocols",
 ]

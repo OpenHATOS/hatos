@@ -239,3 +239,5 @@ coverage is skipped when the test process can bypass file permissions. See [serv
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
 launcher action before input discovery has completed on a busy host.
+
+The UI host tests cover launcher datagrams, running-file parsing, directory listings, uptime formatting, and keyboard and activation translation. Run them with `cargo nextest run --locked -p hatos-ui`.

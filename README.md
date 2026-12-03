@@ -279,3 +279,5 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [musl libc](https://musl.libc.org) for static linking
 - [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
+
+The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).

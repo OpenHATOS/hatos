@@ -101,6 +101,25 @@ impl Dispatch<wl_seat::WlSeat, ()> for Client {
         }
     }
 }
+fn key_event(key: u32, down: bool, shift: &mut bool) -> Option<slint::platform::WindowEvent> {
+    if key == 42 || key == 54 {
+        *shift = down;
+        return None;
+    }
+    let text = crate::display::key_text(u16::try_from(key).ok()?, *shift)?.into();
+    Some(if down {
+        slint::platform::WindowEvent::KeyPressed { text }
+    } else {
+        slint::platform::WindowEvent::KeyReleased { text }
+    })
+}
+fn toplevel_active(states: &[u8]) -> bool {
+    states
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|bytes| u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated))
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
     fn event(
         state: &mut Self,
@@ -122,19 +141,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             ..
         } = event
         {
-            let down = pressed == wl_keyboard::KeyState::Pressed;
-            if key == 42 || key == 54 {
-                state.shift = down;
-                return;
-            }
-            if let Ok(key) = u16::try_from(key)
-                && let Some(text) = crate::display::key_text(key, state.shift)
-            {
-                state.window.dispatch_event(if down {
-                    slint::platform::WindowEvent::KeyPressed { text: text.into() }
-                } else {
-                    slint::platform::WindowEvent::KeyReleased { text: text.into() }
-                });
+            if let Some(event) = key_event(
+                key,
+                pressed == wl_keyboard::KeyState::Pressed,
+                &mut state.shift,
+            ) {
+                state.window.dispatch_event(event);
             }
         }
     }
@@ -248,9 +260,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_toplevel::Event::Configure { states, .. } = event {
-            let active = states.as_chunks::<4>().0.iter().any(|bytes| {
-                u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated)
-            });
+            let active = toplevel_active(&states);
             if active && !state.active {
                 EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
             }
@@ -452,4 +462,48 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         _top: top,
     }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    mod negative {
+        use super::*;
+        #[test]
+        fn key_event_ignores_codes_above_u16_and_unmapped_keys() {
+            for key in [70000, 0, 255] {
+                let mut shift = false;
+                assert!(key_event(key, true, &mut shift).is_none());
+                assert!(!shift);
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn shift_state_tracks_press_and_release_and_resets_independently() {
+            for code in [42, 54] {
+                let mut shift = false;
+                assert!(key_event(code, true, &mut shift).is_none());
+                assert!(shift);
+                assert!(
+                    matches!(key_event(30, true, &mut shift), Some(slint::platform::WindowEvent::KeyPressed { text }) if text == "A")
+                );
+                assert!(key_event(code, false, &mut shift).is_none());
+                assert!(!shift);
+                assert!(
+                    matches!(key_event(30, false, &mut shift), Some(slint::platform::WindowEvent::KeyReleased { text }) if text == "a")
+                );
+            }
+        }
+        #[test]
+        fn toplevel_active_handles_odd_lengths() {
+            assert!(!toplevel_active(&[]));
+            assert!(!toplevel_active(&[4, 0, 0]));
+            let mut states = 1_u32.to_ne_bytes().to_vec();
+            states.extend_from_slice(&4_u32.to_ne_bytes());
+            states.extend_from_slice(&[1, 2, 3]);
+            assert!(toplevel_active(&states));
+        }
+    }
 }
