@@ -666,3 +666,40 @@ fn restore_refuses_both_index_tree_file_directory_transitions() {
     assert!(!p.join("d").exists());
     assert_eq!(fs::read(p.join("sentinel")).unwrap(), b"untouched");
 }
+
+#[test]
+fn skip_worktree_refuses_rm_and_restore_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("a"), b"original").unwrap();
+    support::ok(p, "git", &["add", "a"]);
+    support::ok(p, "git", &["commit", "-m", "first"]);
+    let blob = String::from_utf8(support::ok(p, "git", &["rev-parse", "HEAD:a"]).stdout).unwrap();
+    let fixture = format!("100644 {}\ta\n", blob.trim());
+    assert!(
+        support::run_with_input(
+            p,
+            "git",
+            &["update-index", "--index-info"],
+            Some(fixture.as_bytes())
+        )
+        .status
+        .success()
+    );
+    support::ok(p, "git", &["update-index", "--skip-worktree", "a"]);
+    fs::write(p.join("a"), b"local sentinel").unwrap();
+    let before = fs::read(p.join(".git/index")).unwrap();
+    for args in [
+        &["rm", "a"][..],
+        &["rm", "-f", "a"][..],
+        &["restore", "a"][..],
+        &["restore", "-S", "a"][..],
+    ] {
+        let result = support::run(p, env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("skip-worktree"));
+        assert_eq!(fs::read(p.join(".git/index")).unwrap(), before);
+        assert_eq!(fs::read(p.join("a")).unwrap(), b"local sentinel");
+    }
+}

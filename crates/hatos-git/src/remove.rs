@@ -21,6 +21,7 @@ pub struct RemoveOptions {
 ///
 /// # Errors
 /// Returns an error when a path is unsafe or cannot be removed.
+#[allow(clippy::too_many_lines)]
 pub fn remove(
     repo: &gix::Repository,
     cwd: &Path,
@@ -35,6 +36,7 @@ pub fn remove(
     let mut entries = BTreeMap::new();
     let mut conflicts = std::collections::BTreeSet::new();
     let mut gitlinks = std::collections::BTreeSet::new();
+    let mut skipped = std::collections::BTreeSet::new();
     for entry in index.entries() {
         let raw = entry.path(&index);
         let name = raw
@@ -42,6 +44,9 @@ pub fn remove(
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?
             .to_owned();
         worktree::validate_path(&name)?;
+        if entry.flags.contains(Flags::SKIP_WORKTREE) {
+            skipped.insert(name.clone());
+        }
         if entry.mode == Mode::COMMIT {
             gitlinks.insert(name.clone());
         }
@@ -74,6 +79,11 @@ pub fn remove(
         .collect();
     for path in &selected {
         let (id, mode, flags) = entries[path];
+        if skipped.contains(path) {
+            return Err(Error::msg(format!(
+                "'{path}' has skip-worktree set (not supported)"
+            )));
+        }
         if gitlinks.contains(path) {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"

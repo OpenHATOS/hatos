@@ -35,6 +35,7 @@ pub fn restore(
     let before = index.clone();
     let mut original = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
+    let mut skipped = BTreeSet::new();
     for entry in index.entries() {
         let bytes = entry.path(&index);
         let path = bytes
@@ -42,6 +43,9 @@ pub fn restore(
             .map_err(|_| Error::msg(format!("'{bytes}' is not valid UTF-8")))?
             .to_owned();
         worktree::validate_path(&path)?;
+        if entry.flags.contains(Flags::SKIP_WORKTREE) {
+            skipped.insert(path.clone());
+        }
         if entry.mode == Mode::COMMIT {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"
@@ -74,6 +78,13 @@ pub fn restore(
     let mut candidates: BTreeSet<String> = original.keys().cloned().collect();
     candidates.extend(source.keys().cloned());
     let selected = pathspec::select(&specs, &candidates, true)?;
+    for path in &selected {
+        if skipped.contains(path) {
+            return Err(Error::msg(format!(
+                "'{path}' has skip-worktree set (not supported)"
+            )));
+        }
+    }
     if tree_backed {
         for path in &selected {
             let overlaps = |other: &String| {

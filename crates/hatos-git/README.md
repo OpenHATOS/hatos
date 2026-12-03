@@ -49,6 +49,8 @@ on the host. The new commands have not yet been tested in a guest.
   selected submodules even when a gitlink appears only in a conflict stage. hgit assumes no
   concurrent hostile process modifies the working tree: parent checks and filesystem
   operations are separate, so a concurrent replacement can redirect an operation.
+- **Sparse checkout** is unsupported; `rm` and `restore` refuse selected
+  skip-worktree entries, including with force or staged-only options.
 - **No rename detection** in `status` or `diff`. Status does not report ignored files or submodules.
 - **Files are written byte for byte.** There is no line-ending conversion, no
   attribute filters (LFS) and no submodule checkout.
