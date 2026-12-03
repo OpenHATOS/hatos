@@ -31,11 +31,15 @@ pub(crate) fn repo_relative(workdir: &Path, cwd: &Path, spec: &Path) -> Result<S
     let relative = normalized
         .strip_prefix(workdir)
         .map_err(|_| Error::msg(format!("'{}' is outside the repository", spec.display())))?;
-    Ok(relative
+    relative
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/"))
+        .map(|c| {
+            c.as_os_str()
+                .to_str()
+                .ok_or_else(|| Error::msg("repository-relative path is not valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|parts| parts.join("/"))
 }
 
 pub(crate) fn matches(spec: &str, path: &str) -> bool {
@@ -46,7 +50,7 @@ pub(crate) fn matches(spec: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn load_index(repo: &gix::Repository) -> Result<gix::index::File> {
+pub(crate) fn load_index(repo: &gix::Repository) -> Result<gix::index::File> {
     match repo.open_index() {
         Ok(index) => Ok(index),
         Err(_) if !repo.index_path().exists() => Ok(gix::index::File::from_state(
@@ -139,6 +143,33 @@ pub fn add(repo: &gix::Repository, cwd: &Path, specs: &[PathBuf]) -> Result<usiz
     Ok(selected.len())
 }
 
+pub(crate) fn tree_from_index(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+) -> Result<gix::ObjectId> {
+    let mut editor = repo.edit_tree(gix::ObjectId::empty_tree(repo.object_hash()))?;
+    for entry in index.entries() {
+        let path = entry.path(index);
+        if entry.stage_raw() != 0 {
+            return Err(Error::msg(format!("unresolved conflict in '{path}'")));
+        }
+        let mode = entry
+            .mode
+            .to_tree_entry_mode()
+            .ok_or_else(|| Error::msg(format!("unsupported file type for '{path}'")))?;
+        editor.upsert(path.to_str_lossy().as_ref(), mode.kind(), entry.id)?;
+    }
+    Ok(editor.write()?.detach())
+}
+
+pub(crate) fn finish_message(message: &str) -> String {
+    let mut message = message.to_owned();
+    if !message.ends_with('\n') {
+        message.push('\n');
+    }
+    message
+}
+
 /// Commit the index to the current branch and return the new commit id.
 ///
 /// The author and committer come from `user.name` and `user.email` in the Git
@@ -151,19 +182,7 @@ pub fn add(repo: &gix::Repository, cwd: &Path, specs: &[PathBuf]) -> Result<usiz
 /// unresolved conflicts, or no identity is configured.
 pub fn commit(repo: &gix::Repository, message: &str, allow_empty: bool) -> Result<gix::ObjectId> {
     let index = load_index(repo)?;
-    let mut editor = repo.edit_tree(gix::ObjectId::empty_tree(repo.object_hash()))?;
-    for entry in index.entries() {
-        let path = entry.path(&index);
-        if entry.stage_raw() != 0 {
-            return Err(Error::msg(format!("unresolved conflict in '{path}'")));
-        }
-        let mode = entry
-            .mode
-            .to_tree_entry_mode()
-            .ok_or_else(|| Error::msg(format!("unsupported file type for '{path}'")))?;
-        editor.upsert(path.to_str_lossy().as_ref(), mode.kind(), entry.id)?;
-    }
-    let tree = editor.write()?.detach();
+    let tree = tree_from_index(repo, &index)?;
     let parent = repo.head_id().ok().map(gix::Id::detach);
     if let Some(parent) = parent
         && !allow_empty
@@ -171,10 +190,7 @@ pub fn commit(repo: &gix::Repository, message: &str, allow_empty: bool) -> Resul
     {
         return Err(Error::msg("nothing to commit (use `hgit add` first)"));
     }
-    let mut message = message.to_owned();
-    if !message.ends_with('\n') {
-        message.push('\n');
-    }
+    let message = finish_message(message);
     let id = repo
         .commit("HEAD", message, tree, parent)
         .map_err(|e| Error::msg(format!(

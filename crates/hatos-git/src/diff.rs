@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct Side {
+pub(crate) struct Side {
     bytes: Vec<u8>,
     executable: bool,
     id: gix::ObjectId,
@@ -46,7 +46,7 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|b| *b == 0)
 }
 
-fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
+pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
     if let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
         && old.executable == new.executable
@@ -87,7 +87,17 @@ fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> 
         return Ok(out);
     }
     if is_binary(old_bytes) || is_binary(new_bytes) {
-        writeln!(out, "Binary files a/{path} and b/{path} differ")?;
+        let left = if old.is_some() {
+            format!("a/{path}")
+        } else {
+            "/dev/null".to_owned()
+        };
+        let right = if new.is_some() {
+            format!("b/{path}")
+        } else {
+            "/dev/null".to_owned()
+        };
+        writeln!(out, "Binary files {left} and {right} differ")?;
         return Ok(out);
     }
     match old {
@@ -111,12 +121,45 @@ fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> 
     Ok(out)
 }
 
-fn blob_side(repo: &gix::Repository, id: gix::ObjectId, executable: bool) -> Result<Side> {
+pub(crate) fn blob_side(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    executable: bool,
+) -> Result<Side> {
     Ok(Side {
         bytes: repo.find_blob(id)?.data.clone(),
         executable,
         id,
     })
+}
+
+pub(crate) fn worktree_side(
+    repo: &gix::Repository,
+    root: &Path,
+    path: &str,
+) -> Result<Option<Side>> {
+    let (bytes, executable) = match crate::worktree::classify(root, path)? {
+        crate::worktree::Entry::Missing | crate::worktree::Entry::Dir => return Ok(None),
+        crate::worktree::Entry::File { executable } => {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Linux O_NOFOLLOW protects the leaf if it changes after classification.
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x20000)
+                .open(root.join(path))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            (bytes, executable)
+        }
+        crate::worktree::Entry::Symlink(bytes) => (bytes, false),
+    };
+    let id = gix::objs::compute_hash(repo.object_hash(), gix::object::Kind::Blob, &bytes)?;
+    Ok(Some(Side {
+        bytes,
+        executable,
+        id,
+    }))
 }
 
 /// Unified diff of unstaged changes (index to working tree), or with `cached`
@@ -137,6 +180,21 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
         limits.push(String::new());
     }
     let index = repo.open_index().ok();
+    if let Some(index) = &index {
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let name = path
+                .to_str()
+                .map_err(|_| Error::msg(format!("'{path}' is not valid UTF-8")))?;
+            if entry.mode == gix::index::entry::Mode::COMMIT
+                && limits.iter().any(|limit| matches(limit, name))
+            {
+                return Err(Error::msg(format!(
+                    "'{name}' is a submodule (not supported)"
+                )));
+            }
+        }
+    }
     let head_tree = repo
         .head_commit()
         .ok()
@@ -177,24 +235,7 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
             ) {
                 continue;
             }
-            let absolute = root.join(&entry.path);
-            let new = match std::fs::symlink_metadata(&absolute) {
-                Ok(metadata) => {
-                    use std::os::unix::fs::PermissionsExt;
-                    let bytes = std::fs::read(&absolute)?;
-                    let id = gix::objs::compute_hash(
-                        repo.object_hash(),
-                        gix::object::Kind::Blob,
-                        &bytes,
-                    )?;
-                    Some(Side {
-                        bytes,
-                        executable: metadata.permissions().mode() & 0o111 != 0,
-                        id,
-                    })
-                }
-                Err(_) => None,
-            };
+            let new = worktree_side(repo, &root, &entry.path)?;
             (from_index(&entry.path)?, new)
         };
         if old.is_none() && new.is_none() {

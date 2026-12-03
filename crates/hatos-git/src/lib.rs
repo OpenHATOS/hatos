@@ -8,7 +8,9 @@
 mod branch;
 mod commit;
 mod diff;
+mod pathspec;
 mod status;
+mod worktree;
 
 pub use branch::{branches, checkout, create_branch};
 pub use commit::{LogEntry, add, commit, log};
@@ -74,3 +76,24 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
     index.write(gix::index::write::Options::default(), Default::default())?;
     Ok(())
 }
+
+mod restore;
+pub use restore::{RestoreOptions, restore};
+
+mod remove;
+pub use remove::{RemoveOptions, remove};
+
+mod tag;
+pub use tag::{create_tag, delete_tag, tags};
+
+mod amend;
+pub use amend::amend;
+
+mod revdiff;
+pub use revdiff::revision_diff;
+
+mod show;
+pub use show::show;
+
+mod rename;
+pub use rename::rename;

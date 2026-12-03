@@ -1,3 +1,5 @@
+mod cli_everyday;
+
 use clap::{Parser, Subcommand};
 use hatos_git::{Change, Result};
 use std::{path::PathBuf, process::ExitCode};
@@ -15,6 +17,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Everyday(cli_everyday::Everyday),
     /// Create a repository
     Init {
         #[arg(default_value = ".")]
@@ -29,8 +33,10 @@ enum Command {
     },
     /// Commit the staged changes
     Commit {
-        #[arg(short, long)]
-        message: String,
+        #[arg(short, long, required_unless_present = "amend")]
+        message: Option<String>,
+        #[arg(long)]
+        amend: bool,
         #[arg(long)]
         allow_empty: bool,
     },
@@ -48,7 +54,7 @@ enum Command {
         /// Compare the index with HEAD instead of the working tree with the index
         #[arg(long, alias = "staged")]
         cached: bool,
-        paths: Vec<PathBuf>,
+        args: Vec<std::ffi::OsString>,
     },
     /// List branches, or create one
     Branch {
@@ -65,6 +71,22 @@ enum Command {
     },
 }
 
+fn diff_args() -> Vec<std::ffi::OsString> {
+    let mut boundary = false;
+    let raw: Vec<_> = std::env::args_os()
+        .skip_while(|a| a != "diff")
+        .skip(1)
+        .filter(|a| {
+            if a == "--" {
+                boundary = true;
+                return true;
+            }
+            boundary || (a != "--cached" && a != "--staged")
+        })
+        .collect();
+    raw
+}
+
 fn run(args: Args) -> Result<()> {
     let cwd = std::env::current_dir()?;
     if let Command::Init { directory } = &args.command {
@@ -77,6 +99,7 @@ fn run(args: Args) -> Result<()> {
     }
     let repo = hatos_git::open(&cwd)?;
     match args.command {
+        Command::Everyday(command) => cli_everyday::run(command, &repo, &cwd)?,
         Command::Init { .. } => unreachable!("handled above"),
         Command::Status => {
             match hatos_git::current_branch(&repo) {
@@ -98,15 +121,20 @@ fn run(args: Args) -> Result<()> {
         }
         Command::Commit {
             message,
+            amend,
             allow_empty,
         } => {
-            let id = hatos_git::commit(&repo, &message, allow_empty)?;
+            let (id, subject) = if amend {
+                hatos_git::amend(&repo, message.as_deref(), allow_empty)?
+            } else {
+                let message = message.as_deref().expect("clap requires a message");
+                (
+                    hatos_git::commit(&repo, message, allow_empty)?,
+                    message.lines().next().unwrap_or_default().to_owned(),
+                )
+            };
             let branch = hatos_git::current_branch(&repo).unwrap_or_else(|| "HEAD".to_owned());
-            println!(
-                "[{branch} {}] {}",
-                id.to_hex_with_len(7),
-                message.lines().next().unwrap_or_default()
-            );
+            println!("[{branch} {}] {}", id.to_hex_with_len(7), subject);
         }
         Command::Log { max_count, oneline } => {
             for entry in hatos_git::log(&repo, max_count)? {
@@ -125,8 +153,9 @@ fn run(args: Args) -> Result<()> {
                 }
             }
         }
-        Command::Diff { cached, paths } => {
-            print!("{}", hatos_git::diff(&repo, cached, &paths, &cwd)?);
+        Command::Diff { cached, args: _ } => {
+            let raw = diff_args();
+            print!("{}", hatos_git::revision_diff(&repo, &cwd, cached, &raw)?);
         }
         Command::Branch {
             name: Some(name),
