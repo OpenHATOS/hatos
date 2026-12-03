@@ -303,6 +303,15 @@ The compositor pixel oracle now computes overlap independently from occupied pix
 
 - `crates/hatos-service/src/lib.rs:13:5: replace ready -> io::Result<()> with Ok(())`
 
+## QEMU smoke on GitHub Actions
+
+The `qemu-smoke` job runs on a GitHub-hosted native ARM64 runner with software
+emulation. It runs the SSH, services, hgit and Wayland smoke recipes separately;
+launcher and forwarding are advisory steps. It runs on pushes to `main`, pull
+requests and manual dispatch. This workflow is advisory, not a required check.
+Measurements are pending the first hosted runs. The tests exercise QEMU, not
+physical Raspberry Pi hardware. Failure diagnostics are retained for seven days.
+
 ## Headless guest smoke test
 
 ```sh
