@@ -22,10 +22,8 @@ fn parse_running(text: &str) -> BTreeMap<&str, &str> {
     }
     result
 }
-fn launcher_status(running: &str) -> String {
-    launcher_status_with_count(running, hatos_apps::APPS.len())
-}
-fn launcher_status_with_count(running: &str, catalog_len: usize) -> String {
+fn launcher_status(running: &str, catalog: &[hatos_apps::AppSpec]) -> String {
+    let catalog_len = catalog.len();
     let count = running
         .lines()
         .filter(|line| !line.starts_with("launcher "))
@@ -133,7 +131,7 @@ pub fn update(app: &App, role: &str) {
             app.set_running_snapshot(snapshot.clone().into());
         }
         let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
-        app.set_launch_status(launcher_status(&running).into());
+        app.set_launch_status(launcher_status(&running, &hatos_apps::APPS).into());
     }
     if role == "clock" {
         let uptime = fs::read_to_string("/proc/uptime").ok();
@@ -183,7 +181,7 @@ mod tests {
         #[test]
         fn launcher_status_counts_running_excluding_launcher() {
             assert_eq!(
-                launcher_status("launcher 1\nnotes 2\nclock 3\n"),
+                launcher_status("launcher 1\nnotes 2\nclock 3\n", &hatos_apps::APPS),
                 format!(
                     "{} applications / 2 running. Click to launch or resume.",
                     hatos_apps::APPS.len()
@@ -263,8 +261,13 @@ mod tests {
         }
         #[test]
         fn launcher_status_uses_catalog_length() {
+            let catalog: [hatos_apps::AppSpec; 7] = std::array::from_fn(|_| hatos_apps::AppSpec {
+                id: "fixture",
+                name: "Fixture",
+                description: "Fixture",
+            });
             assert_eq!(
-                launcher_status_with_count("", 7),
+                launcher_status("", &catalog),
                 "7 applications / 0 running. Click to launch or resume."
             );
         }

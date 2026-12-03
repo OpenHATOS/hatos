@@ -499,6 +499,9 @@ mod tests {
         fn toplevel_active_handles_odd_lengths() {
             assert!(!toplevel_active(&[]));
             assert!(!toplevel_active(&[4, 0, 0]));
+            let mut inactive_with_truncated_activation = 1_u32.to_ne_bytes().to_vec();
+            inactive_with_truncated_activation.extend_from_slice(&4_u32.to_ne_bytes()[..3]);
+            assert!(!toplevel_active(&inactive_with_truncated_activation));
             let mut states = 1_u32.to_ne_bytes().to_vec();
             states.extend_from_slice(&4_u32.to_ne_bytes());
             states.extend_from_slice(&[1, 2, 3]);
