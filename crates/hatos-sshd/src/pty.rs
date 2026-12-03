@@ -157,11 +157,77 @@ impl AsyncWrite for Master {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn unspecified_and_large_terminal_sizes_are_bounded() {
-        let default = super::Size::new(0, 0);
-        assert_eq!((default.columns, default.rows), (80, 24));
-        let large = super::Size::new(u32::MAX, u32::MAX);
-        assert_eq!((large.columns, large.rows), (4096, 4096));
+    use super::*;
+
+    #[expect(
+        unsafe_code,
+        reason = "test-only TIOCGWINSZ read; libc is already a dependency"
+    )]
+    fn slave_size(slave: &File) -> (u16, u16) {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: The slave is a valid open descriptor and size is a correctly sized output pointer.
+        let result = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) };
+        assert_eq!(result, 0, "TIOCGWINSZ: {}", io::Error::last_os_error());
+        (size.ws_col, size.ws_row)
+    }
+
+    mod positive {
+        use super::*;
+        #[tokio::test]
+        async fn open_applies_the_requested_size() {
+            let (_master, slave) = open(Size::new(100, 40)).unwrap();
+            assert_eq!(slave_size(&slave), (100, 40));
+        }
+        #[tokio::test]
+        async fn resize_changes_it() {
+            let (master, slave) = open(Size::new(100, 40)).unwrap();
+            resize(&master, Size::new(120, 50)).unwrap();
+            assert_eq!(slave_size(&slave), (120, 50));
+        }
+        use tokio::io::AsyncReadExt;
+        #[tokio::test]
+        async fn master_reads_eof_when_the_slave_closes() {
+            let (mut master, slave) = open(Size::new(100, 40)).unwrap();
+            drop(slave);
+            let mut buffer = [0; 8];
+            let count =
+                tokio::time::timeout(std::time::Duration::from_secs(1), master.read(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn size_zero_and_oversize_clamp() {
+            let zero = Size::new(0, 0);
+            assert_eq!((zero.columns, zero.rows), (80, 24));
+            let one = Size::new(1, 1);
+            assert_eq!((one.columns, one.rows), (1, 1));
+            let above = Size::new(4097, 4097);
+            assert_eq!((above.columns, above.rows), (4096, 4096));
+            let max = Size::new(u32::MAX, u32::MAX);
+            assert_eq!((max.columns, max.rows), (4096, 4096));
+        }
+    }
+    mod robustness {
+        use super::*;
+        use proptest::prelude::*;
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn size_new_never_panics_and_stays_in_range(columns in prop_oneof![any::<u32>(), 0u32..=2, 4095u32..=4097], rows in prop_oneof![any::<u32>(), 0u32..=2, 4095u32..=4097]) {
+                let size = Size::new(columns, rows);
+                prop_assert!((1..=4096).contains(&size.columns));
+                prop_assert!((1..=4096).contains(&size.rows));
+            }
+        }
     }
 }

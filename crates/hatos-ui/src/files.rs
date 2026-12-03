@@ -2,6 +2,7 @@
 use crate::App;
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
+    error::Error,
     fs,
     path::Path,
     rc::Rc,
@@ -30,6 +31,31 @@ fn directory(path: &str) -> String {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Browse {
+    List(String),
+    Search { path: String, query: String },
+}
+
+fn browse(path: &str, query: &str) -> Browse {
+    if query.trim().is_empty() {
+        Browse::List(directory(path))
+    } else {
+        Browse::Search {
+            path: path.into(),
+            query: query.into(),
+        }
+    }
+}
+
+fn search_text(result: Result<Vec<String>, Box<dyn Error>>) -> String {
+    match result {
+        Ok(paths) if paths.is_empty() => "No matching files.".into(),
+        Ok(paths) => paths.join("\n"),
+        Err(error) => format!("Search failed: {error}"),
+    }
+}
+
 pub fn install(app: &App) {
     app.set_details(directory("/").into());
     let timer = Rc::new(Timer::default());
@@ -39,23 +65,22 @@ pub fn install(app: &App) {
         if app.get_files_searching() {
             return;
         }
-        if query.trim().is_empty() {
-            app.set_details(directory(&path).into());
-            return;
-        }
-
-        let path = path.to_string();
-        let query = query.to_string();
+        let (path, query) = match browse(&path, &query) {
+            Browse::List(list) => {
+                app.set_details(list.into());
+                return;
+            }
+            Browse::Search { path, query } => (path, query),
+        };
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("files-search".into())
             .spawn(move || {
-                let result =
-                    match hatos_fff::search(Path::new(path.as_str()), &query, VISIBLE_RESULTS) {
-                        Ok(paths) if paths.is_empty() => "No matching files.".into(),
-                        Ok(paths) => paths.join("\n"),
-                        Err(error) => format!("Search failed: {error}"),
-                    };
+                let result = search_text(hatos_fff::search(
+                    Path::new(path.as_str()),
+                    &query,
+                    VISIBLE_RESULTS,
+                ));
                 let _ = sender.send(result);
             });
         if let Err(error) = worker {
@@ -82,4 +107,89 @@ pub fn install(app: &App) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn blank_queries_list_the_directory() {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("b"), "").unwrap();
+            fs::write(dir.path().join("a"), "").unwrap();
+            let path = dir.path().to_str().unwrap();
+            assert_eq!(browse(path, ""), Browse::List("a\nb".into()));
+            assert_eq!(browse(path, "   "), Browse::List("a\nb".into()));
+        }
+        #[test]
+        fn a_query_starts_a_search_with_the_untrimmed_text() {
+            assert_eq!(
+                browse("/tmp", " a "),
+                Browse::Search {
+                    path: "/tmp".into(),
+                    query: " a ".into()
+                }
+            );
+        }
+        #[test]
+        fn search_text_joins_paths_by_newline() {
+            assert_eq!(search_text(Ok(vec!["a".into(), "b/c".into()])), "a\nb/c");
+        }
+        #[test]
+        fn search_text_reports_an_empty_result() {
+            assert_eq!(search_text(Ok(vec![])), "No matching files.");
+        }
+        #[test]
+        fn directory_listing_is_sorted_and_capped_at_16_entries() {
+            let dir = tempfile::tempdir().unwrap();
+            for i in (0..20).rev() {
+                fs::write(dir.path().join(format!("{i:02}")), "").unwrap();
+            }
+            let expected = (0..16)
+                .map(|i| format!("{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(directory(dir.path().to_str().unwrap()), expected);
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn a_rejected_root_uses_the_wrapper_message() {
+            assert_eq!(
+                search_text(hatos_fff::search(Path::new("/"), "x", 16)),
+                "Search failed: choose a search directory below the filesystem root"
+            );
+        }
+        #[test]
+        fn directory_reports_errors_as_text() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("file");
+            fs::write(&file, "").unwrap();
+            for path in [dir.path().join("missing"), file] {
+                let text = directory(path.to_str().unwrap());
+                assert!(text.starts_with(&format!("{}: ", path.display())));
+                assert!(text.len() > path.display().to_string().len() + 2);
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn search_text_formats_errors() {
+            assert_eq!(search_text(Err("boom".into())), "Search failed: boom");
+        }
+        #[test]
+        fn an_empty_directory_has_a_message_instead_of_a_blank_listing() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                directory(dir.path().to_str().unwrap()),
+                "Directory is empty."
+            );
+        }
+    }
 }

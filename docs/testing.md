@@ -17,6 +17,39 @@ A host unit test does not establish ARM64 boot compatibility. A kernel log that
 reaches `/init` does not establish that the GUI rendered or accepted input.
 Use the smallest set of checks that establishes the behavior you changed.
 
+## Test classes and conventions
+
+Put tests in `positive`, `negative`, or `robustness` modules inside the existing
+`#[cfg(test)] mod tests`. The class describes what is checked; property-based
+inputs, fuzzing, boundary values, and fault injection are techniques used within
+those classes. Disable proptest failure persistence to avoid reading or writing
+seed files in the checkout, and include boundary-adjacent values in generators.
+
+| Class (module) | Also called | Checks | Example in this plan |
+| --- | --- | --- | --- |
+| `positive` | happy-path testing | Valid input and normal conditions produce the specified result. | `hatosctl status` against a fake PID 1 prints the documented line format. |
+| `negative` | error-path or "unhappy path" testing | Invalid input or conditions are rejected or fail in the specified way. | `shm` pool of size 0 gives the protocol error "invalid pool size". |
+| `robustness` | robustness testing | The code survives, and stays correct, under input or conditions it was not written around. | A client disconnects mid-command and the child process is killed. |
+
+When a case fits two classes, use `negative` for input invalid by specification
+and `robustness` when the specification is silent and the test pins survival or
+cleanup. Name tests for their scenario and expectation; name property tests for
+the property. Assert observable outcomes, including for ignored inputs.
+
+Write characterization tests against current behavior first. Record suspected
+production defects and fix each in its own test-first `fix:` commit. Correct a
+mistaken plan expectation instead of changing production to match it.
+
+Keep tests hermetic: no root, `/run`, `/dev/fb0`, QEMU, or network except
+loopback on port 0. Use temporary directories for fixed paths; do not mutate the
+process environment. Allowed host process fixtures are `/bin/sleep`, `/bin/true`,
+`/bin/false`, and `/bin/sh`. Aim for each test to finish within about 3 seconds.
+
+Filter classes with `cargo nextest run negative` or `cargo nextest run robustness`.
+Cargo's `cargo test negative` and `cargo test robustness` also filter by name,
+but are not supported runners for this suite: shared process state and child
+reaping can interfere between tests. Nextest isolates each test in a process.
+
 ## Workspace checks
 
 ```sh
@@ -24,19 +57,248 @@ just check
 ```
 
 The recipe checks formatting, runs Clippy on all workspace targets with warnings
-denied, runs workspace tests, and builds rustdoc with warnings denied. It uses
-the committed lockfile. Generated API pages are under `target/doc/`.
+denied, runs workspace tests with cargo-nextest, runs doctests separately with
+`cargo test --doc`, and builds rustdoc with warnings denied. Install
+`cargo-nextest` before running `just check`. Each nextest test runs in its own
+process, isolating process reaping and other process-global state. Tests taking
+more than two minutes are terminated. The committed lockfile is used, and
+generated API pages are under `target/doc/`.
+
+Telemetry tests use temporary fake proc and thermal files to exercise sampling,
+malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
+temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
+filesystem; this does not verify a guest RAM-backed mount.
+
+Catalog tests check every app’s metadata and lookup, plus rejection of invalid
+launch IDs. These host tests do not establish that an app launches in QEMU.
+
+PID 1 host tests exercise real control datagrams, malformed and oversized requests,
+per-poll limits, boot-target parsing, process guards, command responses, dependency
+ordering, failure and restart handling, random service-graph operations, and
+process-group cleanup. A small injected poll limit verifies the queue boundary;
+the real 16-request limit is exercised when the host accepts a 17-message backlog.
+The process-group test waits for a shell/child handshake and treats a Linux
+zombie as terminated while the host reaps it. These host tests do not establish
+guest boot or service behavior in QEMU.
+Clock seeding, poweroff, and forwarding options are tested through injected seams; no test sets the clock or powers off the host. Journal entries still record wall-clock time, but no assertion depends on it.
+Manager tests cover shutdown request idempotence, request refusal, status and journal access during shutdown, and completion after both synthetic service exits; out-of-range process IDs prevent group signalling in the exit fixture.
+
+The `hatosctl` tests exercise command parsing, status rendering, fake control-server
+replies, timeouts, and client socket cleanup in temporary directories. The client
+removes a stale socket at its PID-derived path before binding; other entry types are preserved and reported.
+
+Network host tests cover interface-name validation, ioctl argument encoding,
+missing-interface failures, and TCP/UDP probes using loopback fixtures with a
+five-second deadline. The
+address ioctl may return either permission denied or missing device, depending
+on the caller’s capabilities. These tests do not configure a guest network.
+
+Shell host tests run the actual binary with temporary files and bounded process
+deadlines. They cover command output, error exits, interactive recovery, whitespace
+parsing, long input, and EOF. They do not establish guest boot behavior.
+
+Syslog host tests cover framing boundaries, round trips, and configuration errors
+using PEM placeholders without certificate material; TLS handshakes are covered
+by `just smoke-forwarding` only.
+Collector host tests cover RFC 5424 parsing, field limits, deduplication for a
+recognized host and sequence, and batch atomicity: one invalid frame rolls back
+the entire batch and its full-text index entries.
 
 For a focused iteration:
 
 ```sh
-cargo test --locked -p hatos-telemetry
-cargo test --locked -p hatos-shell
+cargo nextest run --locked -p hatos-fff
+cargo nextest run --locked -p hatos-ui
+cargo nextest run --locked -p hatos-compositor
+cargo nextest run --locked -p hatos-apps
+cargo nextest run --locked -p hatos-init
+cargo nextest run --locked -p hatos-net
+cargo nextest run --locked -p hatosctl
+cargo nextest run --locked -p hatos-sshd
+cargo nextest run --locked -p hatos-service
+cargo nextest run --locked -p hatos-telemetry
+cargo nextest run --locked -p hatos-shell
+cargo nextest run --locked -p hatos-syslog
+cargo nextest run --locked -p hatos-logd
 cargo fmt --check
 ```
 
+Run `just coverage` to generate `build/sonar/lcov.info`; it requires
+`cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
+doctests. Use `cargo llvm-cov report --summary-only` after the recipe to inspect
+the summary.
+
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.
+
+<a id="coverage-by-crate-measured-2026-12-03-new-code-tests"></a>
+
+## Coverage by crate, measured 2026-12-03
+
+A fresh `just coverage` run followed by `cargo llvm-cov report --summary-only`
+measured **84.52%** overall host line coverage. The per-file counts include
+instrumented host test-support files, exclude doctests and QEMU smoke checks,
+and are not SonarCloud's new-code coverage figure.
+
+| File | Lines | Missed | Covered |
+| --- | ---: | ---: | ---: |
+| `hatos-apps/src/lib.rs` | 45 | 0 | 100.00% |
+| `hatos-compositor/src/console.rs` | 14 | 14 | 0.00% |
+| `hatos-compositor/src/framebuffer.rs` | 10 | 10 | 0.00% |
+| `hatos-compositor/src/input.rs` | 146 | 26 | 82.19% |
+| `hatos-compositor/src/lib.rs` | 498 | 37 | 92.57% |
+| `hatos-compositor/src/main.rs` | 114 | 114 | 0.00% |
+| `hatos-compositor/src/output.rs` | 198 | 3 | 98.48% |
+| `hatos-compositor/src/testing.rs` | 1246 | 36 | 97.11% |
+| `hatos-console/src/main.rs` | 22 | 22 | 0.00% |
+| `hatos-fff/src/lib.rs` | 60 | 17 | 71.67% |
+| `hatos-fff/src/main.rs` | 36 | 2 | 94.44% |
+| `hatos-graphics/src/lib.rs` | 128 | 6 | 95.31% |
+| `hatos-init/src/control.rs` | 226 | 5 | 97.79% |
+| `hatos-init/src/forward.rs` | 306 | 86 | 71.90% |
+| `hatos-init/src/journal.rs` | 132 | 2 | 98.48% |
+| `hatos-init/src/main.rs` | 343 | 96 | 72.01% |
+| `hatos-init/src/process.rs` | 138 | 30 | 78.26% |
+| `hatos-init/src/services.rs` | 1008 | 19 | 98.12% |
+| `hatos-logd/src/main.rs` | 287 | 60 | 79.09% |
+| `hatos-logd/src/store.rs` | 821 | 12 | 98.54% |
+| `hatos-net/src/interface.rs` | 111 | 24 | 78.38% |
+| `hatos-net/src/main.rs` | 58 | 32 | 44.83% |
+| `hatos-service/src/lib.rs` | 109 | 3 | 97.25% |
+| `hatos-service/src/unit.rs` | 297 | 4 | 98.65% |
+| `hatos-shell/src/main.rs` | 92 | 27 | 70.65% |
+| `hatos-sshd/src/keys.rs` | 123 | 1 | 99.19% |
+| `hatos-sshd/src/main.rs` | 13 | 13 | 0.00% |
+| `hatos-sshd/src/process.rs` | 198 | 15 | 92.42% |
+| `hatos-sshd/src/pty.rs` | 145 | 21 | 85.52% |
+| `hatos-sshd/src/server.rs` | 563 | 44 | 92.18% |
+| `hatos-sshd/src/testing.rs` | 74 | 1 | 98.65% |
+| `hatos-syslog/src/lib.rs` | 222 | 12 | 94.59% |
+| `hatos-telemetry/src/lib.rs` | 323 | 7 | 97.83% |
+| `hatos-ui/src/apps.rs` | 179 | 64 | 64.25% |
+| `hatos-ui/src/display.rs` | 102 | 9 | 91.18% |
+| `hatos-ui/src/files.rs` | 129 | 49 | 62.02% |
+| `hatos-ui/src/main.rs` | 143 | 143 | 0.00% |
+| `hatos-ui/src/terminal.rs` | 421 | 152 | 63.90% |
+| `hatos-ui/src/wayland.rs` | 556 | 303 | 45.50% |
+| `hatosctl/src/main.rs` | 342 | 24 | 92.98% |
+| `TOTAL` | 9978 | 1545 | 84.52% |
+
+## Host coverage and guest smoke gaps
+
+The following ranges refer to current sources; host decision or wrapper tests do
+not cover the surrounding runtime integration. Guest scenarios describe what the
+scripts exercise, not every error branch in the range.
+
+| Path or scenario | Host evidence | Guest evidence or gap |
+| --- | --- | --- |
+| `hatos-logd/src/main.rs:81-93,110-148` TLS stream setup, `run`, accept loop and maintenance timer | Framing, batching, acknowledgement decisions, arguments and maintenance logic are tested separately. | `just smoke-forwarding` exercises startup, handshake, valid delivery and recovery from an initial connection failure. The 60-second periodic maintenance firing is a gap. |
+| `hatos-logd/src/main.rs:41-93` acknowledgement after a stall inside a frame (D3) | Scripted partial-frame timeout pins the no-acknowledgement decision and prior-frame commit. | Gap: no smoke scripts the stall; guest page loss under the shipped timeouts is inferred. |
+| `hatos-logd/src/store.rs:62-90` deduplication of a committed and resent page | A regression inserts the same formatted frame twice and checks it is stored once. | Gap: no smoke forces a resend after a commit. |
+| `hatos-init/src/forward.rs:24-74,100-125` forwarding thread, random boot ID, send and TLS session | Formatting, cursor, retry and expiry decisions use injected seams. | `just smoke-forwarding` covers ordinary delivery and initial-connection recovery. |
+| `hatos-init/src/main.rs:143-184` mounts, `control::bind`, `/proc/cmdline`, 50 ms loop and fatal-error park | Boot option, clock, forwarding and shutdown decisions have injected host tests. | `just smoke-services` exercises normal startup and service lifecycle; the fatal-error park loop is a gap. |
+| `hatos-syslog/src/lib.rs:46-89` TLS configuration and mutual authentication; `hatos-init/src/forward.rs:100-125` and `hatos-logd/src/main.rs:81-93` handshake | Configuration errors and framing are tested without certificates. | `just smoke-forwarding` exercises the handshake and mutual authentication. T1 rejected committed private keys, so there are no host handshake tests. |
+| `hatos-ui/src/terminal.rs:34-41,51-101,148-152` `Session::start` and PTY lifecycle | In-memory I/O and a recording child test direct-child kill and wait calls. | `just smoke-launcher` covers Console startup and I/O; real-child reap and PTY session drop/reap are gaps. D6 characterizes that background descendants can survive, depending on job group and SIGHUP disposition. |
+| `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
+| `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
+| `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
+| `hatos-fff/src/lib.rs:19-36` external FFF engine call | Wrapper rejection and CLI error paths are tested. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. F1 closes host FFF engine testing. |
+| `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
+
+D4 was characterized: an invalid frame rolls back the whole batch. D6 was
+characterized without changing teardown. D2 rejects a frame with an invalid PRI.
+An invalid `sequenceId`, including a signed or out-of-range value, leaves the
+record stored without a deduplication sequence. Leading zeros are tolerated in
+both PRI and an all-digit, in-range `sequenceId`, which is normalized to its
+numeric value. T1 rejected committed TLS keys and F1 closed host tests of the
+external FFF engine. These rulings limit what the host measurements establish.
+
+## Coverage by crate, measured 2026-12-03
+
+The table shows the per-file line counts from `just coverage` followed by
+`cargo llvm-cov report --summary-only` on the host. It includes instrumented
+host test-support files, excludes doctests, and does not measure QEMU smoke
+checks. Overall line coverage is 83.00%; this is not SonarCloud's new-code
+coverage figure.
+
+| File | Lines | Missed | Covered |
+| --- | ---: | ---: | ---: |
+| `hatos-apps/src/lib.rs` | 45 | 0 | 100.00% |
+| `hatos-compositor/src/console.rs` | 14 | 14 | 0.00% |
+| `hatos-compositor/src/framebuffer.rs` | 10 | 10 | 0.00% |
+| `hatos-compositor/src/input.rs` | 146 | 26 | 82.19% |
+| `hatos-compositor/src/lib.rs` | 478 | 37 | 92.26% |
+| `hatos-compositor/src/main.rs` | 114 | 114 | 0.00% |
+| `hatos-compositor/src/output.rs` | 180 | 3 | 98.33% |
+| `hatos-compositor/src/testing.rs` | 1242 | 36 | 97.10% |
+| `hatos-console/src/main.rs` | 22 | 22 | 0.00% |
+| `hatos-graphics/src/lib.rs` | 128 | 6 | 95.31% |
+| `hatos-init/src/control.rs` | 224 | 5 | 97.77% |
+| `hatos-init/src/main.rs` | 106 | 64 | 39.62% |
+| `hatos-init/src/process.rs` | 58 | 7 | 87.93% |
+| `hatos-init/src/services.rs` | 783 | 18 | 97.70% |
+| `hatos-net/src/interface.rs` | 111 | 24 | 78.38% |
+| `hatos-net/src/main.rs` | 58 | 32 | 44.83% |
+| `hatos-service/src/lib.rs` | 66 | 3 | 95.45% |
+| `hatos-service/src/unit.rs` | 297 | 4 | 98.65% |
+| `hatos-shell/src/main.rs` | 92 | 27 | 70.65% |
+| `hatos-sshd/src/keys.rs` | 123 | 1 | 99.19% |
+| `hatos-sshd/src/main.rs` | 13 | 13 | 0.00% |
+| `hatos-sshd/src/process.rs` | 198 | 15 | 92.42% |
+| `hatos-sshd/src/pty.rs` | 145 | 21 | 85.52% |
+| `hatos-sshd/src/server.rs` | 563 | 44 | 92.18% |
+| `hatos-sshd/src/testing.rs` | 69 | 1 | 98.55% |
+| `hatos-telemetry/src/lib.rs` | 323 | 7 | 97.83% |
+| `hatos-ui/src/apps.rs` | 211 | 75 | 64.45% |
+| `hatos-ui/src/display.rs` | 60 | 9 | 85.00% |
+| `hatos-ui/src/main.rs` | 155 | 155 | 0.00% |
+| `hatos-ui/src/wayland.rs` | 362 | 316 | 12.71% |
+| `hatosctl/src/main.rs` | 197 | 12 | 93.91% |
+| `TOTAL` | 6593 | 1121 | 83.00% |
+
+## Mutation testing: known gaps, 2026-12-03
+
+`cargo-mutants` 27.1.0 was run separately for each crate using nextest,
+a 30-second per-mutant timeout and a 180-second build timeout. These are
+non-gating results; package-scoped runs do not exercise tests in dependent
+crates. The added positive test covers the 128-unit and 96-character validation
+boundaries that initially survived. The remaining survivors are listed below;
+survival indicates a gap in these runs, not necessarily a production defect.
+
+The compositor pixel oracle now computes overlap independently from occupied pixels and includes edge-contact and one-pixel-overlap cases. The mutation results below predate those cases.
+
+**hatos-graphics:** 15 missed, 46 caught, 2 unviable.
+
+- `crates/hatos-graphics/src/lib.rs:9:33: replace * with +`
+- `crates/hatos-graphics/src/lib.rs:9:33: replace * with /`
+- `crates/hatos-graphics/src/lib.rs:10:39: replace * with +`
+- `crates/hatos-graphics/src/lib.rs:10:39: replace * with /`
+- `crates/hatos-graphics/src/lib.rs:29:23: replace || with && in Rect::clip`
+- `crates/hatos-graphics/src/lib.rs:59:9: replace Rect::intersects -> bool with true`
+- `crates/hatos-graphics/src/lib.rs:59:9: replace Rect::intersects -> bool with false`
+- `crates/hatos-graphics/src/lib.rs:61:13: replace && with || in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:59:16: replace < with == in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:59:16: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:60:24: replace < with == in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:60:24: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:61:23: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:62:24: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:90:25: replace != with == in wait_for_input`
+
+**hatos-telemetry:** 6 missed, 78 caught, 5 unviable after the CPU and filesystem boundary tests.
+
+- `crates/hatos-telemetry/src/lib.rs:139:30: replace / with % in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:139:30: replace / with * in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:154:26: replace / with % in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:154:26: replace / with * in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:180:29: replace / with * in Sampler::temperature`
+- `crates/hatos-telemetry/src/lib.rs:214:39: replace * with / in filesystem_counters`
+
+**hatos-apps:** no survivors (2 caught, 1 unviable).
+
+**hatos-service:** 1 missed, 33 caught, 2 unviable.
+
+- `crates/hatos-service/src/lib.rs:13:5: replace ready -> io::Result<()> with Ok(())`
 
 ## Headless guest smoke test
 
@@ -138,7 +400,7 @@ git status --short
 
 The Linux checkout should be clean unless a kernel source change was intentional.
 Keep generated artifacts out of the commit. Update relevant wiki pages and
-README, then commit on `main` as described in [development workflow](development.md).
+README, then commit on the current branch as described in [development workflow](development.md).
 
 For failures, use [troubleshooting](troubleshooting.md).
 
@@ -162,8 +424,11 @@ GUI restart with old-launcher cleanup, target switching, SSH continuity across G
 changes, persistent stop and explicit start of SSH, invalid-unit rejection,
 and filtered journal queries and live follow across a compositor restart.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
-Rust tests also cover graph validation, conflicts, readiness, restart policy, and
-rate limits. See [services and targets](services.md).
+Rust tests also cover unit parsing and validation, shipped service graph and executable
+consistency, readiness datagrams, control JSON, restart policy, and rate limits.
+Property tests exercise arbitrary TOML, generated service field round trips, unknown
+field rejection, and dependency graphs without persistent seeds. Directory permission
+coverage is skipped when the test process can bypass file permissions. See [services and targets](services.md).
 
 ## Forwarded service journal
 
@@ -175,6 +440,53 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
+Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the send path and TLS session have guest evidence only from `just smoke-forwarding` with ordinary entries. The largest-frame host test does not show collector ingestion.
+
+Host syslog tests check the production boot hostname formatter with fixed identifiers.
+The collector deduplication regression uses that production formatter and inserts
+the same frame twice; it also checks that the UUID-form hostname is not deduplicated.
+Collector tests also pin both sequenceId endpoints and tolerance of a leading zero in PRI.
+Signed PRI and sequenceId regression tests exercise rejection and NULL storage.
+SequenceId range regressions verify NULL storage for 0 and 2147483648.
+Collector retention, archive format, pruning, and crash-recovery tests use an injected clock and explicitly dated archive fixtures.
+
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
 launcher action before input discovery has completed on a busy host.
+
+The UI host tests cover launcher datagrams, running-file parsing, directory listings, uptime formatting, keyboard translation (including independently held left and right Shift and Ctrl keys), frame readiness, timer deadlines, damage clipping, activation, and pointer decisions. Console tests cover key sequences and modifiers, the bounded input queue, poll timeout, and screen text and cursor snapshots without a host PTY. Scripted Console session tests cover reads, publication before input writes, back-pressure, errors, and direct-child teardown without a host PTY. Descendants of the Console shell can survive a session restart: drop signals only the direct child, and survival depends on job group and SIGHUP disposition. The launcher smoke provides guest evidence for Console startup and I/O; The recording child verifies the kill and wait calls, but real-child reaping and PTY session drop and reap remain untested. Run them with `cargo nextest run --locked -p hatos-ui`.
+
+The production SSH configuration is built by a shared constructor. Unsupported SSH subsystem requests receive a channel failure. The SSH listener passes an explicit shell path to connections while the guest selects `/bin/brush`. The SSH server host tests exercise key lifecycle and authorization, PTY EOF, kernel-reported initial and resized dimensions, and size bounds, and shell command construction, including removal of the readiness notification socket, through the authorization loader without reading host keys. Loopback SSH tests bind port 0 and use a temporary shell, generated keys and the production authentication policy to exercise authentication, exec, PTY sessions, request limits, forwarding rejection, child cleanup, and 10 MB of output. The server uses a shared channel-open reply decision for admission; server-side tests check that unauthenticated sessions are refused before registration with the expected SSH reason code and description. The loopback client cannot send an open before authentication, so the rejection forwarding itself is not exercised end to end.
+
+Nextest terminates `hatos-sshd` tests exceeding three seconds, except the 10 MB output test, which has a ten-second deadline.
+
+The compositor host suite uses the same global registration as the guest and paired Unix streams and temporary shared-memory files to exercise positive Wayland protocol flows, presentation, focus, and input without a framebuffer or QEMU.
+
+The compositor host tests check that invalid shared-memory pools, buffers, and session requests return protocol errors without terminating a healthy client on the same display.
+They also exercise hostile damage, truncated pool files, server-observed disconnects with pending callbacks and fresh survivor frames, ignored frame requests without a window, and bidirectional keyboard and pointer isolation for clients sharing an app ID.
+
+The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+
+Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
+
+The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
+
+The compositor processes at most 32 launch requests per loop iteration.
+
+Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
+
+Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
+
+Unknown client connections are shut down immediately before backend cleanup.
+
+Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
+
+The collector host tests cover argument parsing, batch and tail ingestion, and acknowledgement decisions using in-memory framing and decision fixtures without certificates and a temporary database. `just smoke-forwarding` checks the ordinary TLS handshake. The collector’s 60-second periodic maintenance firing is untested; the accept loop and TLS stream setup are not covered by these host tests.
+
+The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
+
+Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
+
+The `hatos-fff` host tests cover wrapper directory rejections, exit reporting, and CLI usage and error exits. The FFF search engine itself has guest evidence only from `just smoke-ssh` and `just smoke-launcher`.

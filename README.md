@@ -120,6 +120,22 @@ just ssh            # Connect to a running VM over SSH
 just check          # Format, lint, test, and document the workspace
 ```
 
+`just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
+Host line coverage measured 84.52% on 2026-12-03, including test support;
+[testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
+and measurement limits. The recipe runs workspace tests with nextest and
+doctests separately with Cargo. Service tests cover unit validation, readiness
+notifications, generated service inputs, and consistency of the shipped unit graph.
+PID 1 tests cover service commands, control-socket boundaries, boot-target parsing,
+process guards, dependency invariants, failures, and process-group cleanup.
+Telemetry tests cover fake-root sampling, invalid counters, and bounded readings.
+Catalog tests check app metadata and exact launch allowlist lookup.
+`hatosctl` tests cover command parsing, output formatting, and fake PID 1 replies.
+Network tests cover ioctl argument encoding and TCP/UDP probes with bounded loopback fixtures.
+Shell host tests cover built-in commands, error exits, interactive recovery, and input boundaries.
+Syslog, collector, forwarding, journal, FFF, and UI tests cover framing, storage,
+decision logic, wrapper errors, and in-memory Console and Files behavior.
+
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
@@ -136,7 +152,7 @@ just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive reten
 just bench-ui        # Multi-app performance measurements
 ```
 
-See [testing](docs/testing.md) for what each check proves.
+See [testing](docs/testing.md) for what each check proves and the [test classes and conventions](docs/testing.md#test-classes-and-conventions).
 
 </details>
 
@@ -192,7 +208,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
 | `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
-| `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
+| `crates/hatos-compositor` | Wayland server library, app supervision, focus, input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and apps, software renderer |
@@ -254,6 +270,17 @@ setup, checks, and the pull request process. Please follow the
 [code of conduct](CODE_OF_CONDUCT.md). Report security problems as
 described in [SECURITY.md](SECURITY.md).
 
+Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
+`.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
+(`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
+uploads Clippy findings and `cargo llvm-cov nextest` LCOV coverage (`just coverage`
+reproduces the coverage report locally with `cargo-nextest`, `cargo-llvm-cov`,
+and `llvm-tools-preview`). Doctests are not included in coverage. The scan needs
+the repository secret `SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
+turned off, and the CodeRabbit GitHub app on the repository. The scan runs in CI;
+whether SonarCloud applies the Clippy and LCOV reports to Rust files is not yet
+confirmed, and the default quality gate requires 80% coverage of new code.
+
 Questions and bug reports go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
 and development rules live in [AGENTS.md](AGENTS.md).
@@ -270,3 +297,25 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [musl libc](https://musl.libc.org) for static linking
 - [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
+
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
+
+The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
+
+The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+
+Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
+
+The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
+
+The compositor processes at most 32 launch requests per loop iteration.
+
+Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
+
+Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
+
+Unknown client connections are shut down immediately before backend cleanup.
+
+Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.

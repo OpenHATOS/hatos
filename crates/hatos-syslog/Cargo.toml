@@ -10,5 +10,9 @@ publish = false
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
 [lints]
 workspace = true

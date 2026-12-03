@@ -7,6 +7,7 @@ use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
     io::{self},
+    ops::Range,
     os::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
@@ -101,6 +102,119 @@ impl Dispatch<wl_seat::WlSeat, ()> for Client {
         }
     }
 }
+/// Translates a key event into a Slint event, or `None` when a modifier or the terminal consumed it.
+fn key_event(
+    key: u32,
+    down: bool,
+    modifiers: &mut crate::display::Modifiers,
+    terminal_key: impl FnOnce(u16, bool, bool, bool) -> bool,
+) -> Option<slint::platform::WindowEvent> {
+    let key = u16::try_from(key).ok()?;
+    if modifiers.update(key, down) || terminal_key(key, modifiers.shift, modifiers.control, down) {
+        return None;
+    }
+    let text = crate::display::key_text(key, modifiers.shift)?.into();
+    Some(if down {
+        slint::platform::WindowEvent::KeyPressed { text }
+    } else {
+        slint::platform::WindowEvent::KeyReleased { text }
+    })
+}
+fn toplevel_active(states: &[u8]) -> bool {
+    states
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|bytes| u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated))
+}
+fn activation(previously_active: bool, states: &[u8]) -> (bool, bool) {
+    let active = toplevel_active(states);
+    (active, active && !previously_active)
+}
+
+fn frame_ready(configured: bool, frame: FrameState, active: bool) -> bool {
+    configured && frame != FrameState::InFlight && (active || frame == FrameState::Initial)
+}
+
+fn idle_timeout(
+    active: bool,
+    animating: impl FnOnce() -> bool,
+    next_timer: impl FnOnce() -> Option<Duration>,
+) -> Duration {
+    if !active {
+        Duration::from_secs(3600)
+    } else if animating() {
+        Duration::from_millis(16)
+    } else {
+        next_timer()
+            .unwrap_or(Duration::from_secs(3600))
+            .min(Duration::from_secs(3600))
+    }
+}
+
+fn damage_span(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(hatos_graphics::Rect, Range<usize>)> {
+    let rect = hatos_graphics::Rect::clip(
+        x,
+        y,
+        i32::try_from(width).unwrap_or(1024),
+        i32::try_from(height).unwrap_or(768),
+    )?;
+    let start = rect.y * 2048;
+    let end = start + rect.height * 2048;
+    Some((rect, start..end))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::needless_pass_by_value,
+    reason = "Wayland event dispatch owns the event; coordinates and wheel deltas are display-sized"
+)]
+fn pointer_event(
+    event: wl_pointer::Event,
+    pointer: &mut slint::LogicalPosition,
+) -> Option<slint::platform::WindowEvent> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    match event {
+        wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        } => {
+            *pointer = slint::LogicalPosition::new(surface_x as f32, surface_y as f32);
+            Some(WindowEvent::PointerMoved { position: *pointer })
+        }
+        wl_pointer::Event::Button {
+            button: 0x110,
+            state: wayland_client::WEnum::Value(button),
+            ..
+        } => Some(if button == wl_pointer::ButtonState::Pressed {
+            WindowEvent::PointerPressed {
+                position: *pointer,
+                button: PointerEventButton::Left,
+            }
+        } else {
+            WindowEvent::PointerReleased {
+                position: *pointer,
+                button: PointerEventButton::Left,
+            }
+        }),
+        wl_pointer::Event::Axis {
+            axis: wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value,
+            ..
+        } => Some(WindowEvent::PointerScrolled {
+            position: *pointer,
+            delta_x: 0.0,
+            delta_y: -value as f32,
+        }),
+        _ => None,
+    }
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
     fn event(
         state: &mut Self,
@@ -121,21 +235,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             state: wayland_client::WEnum::Value(pressed),
             ..
         } = event
+            && let Some(event) = key_event(
+                key,
+                pressed == wl_keyboard::KeyState::Pressed,
+                &mut state.modifiers,
+                crate::terminal::key,
+            )
         {
-            let down = pressed == wl_keyboard::KeyState::Pressed;
-            let Ok(key) = u16::try_from(key) else { return };
-            if state.modifiers.update(key, down)
-                || crate::terminal::key(key, state.modifiers.shift, state.modifiers.control, down)
-            {
-                return;
-            }
-            if let Some(text) = crate::display::key_text(key, state.modifiers.shift) {
-                state.window.dispatch_event(if down {
-                    slint::platform::WindowEvent::KeyPressed { text: text.into() }
-                } else {
-                    slint::platform::WindowEvent::KeyReleased { text: text.into() }
-                });
-            }
+            state.window.dispatch_event(event);
         }
     }
 }
@@ -152,57 +259,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use slint::platform::{PointerEventButton, WindowEvent};
         match event {
             wl_pointer::Event::Enter {
                 surface_x,
                 surface_y,
                 ..
-            }
-            | wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
             } => {
                 state.pointer = slint::LogicalPosition::new(surface_x as f32, surface_y as f32);
-                state.window.dispatch_event(WindowEvent::PointerMoved {
-                    position: state.pointer,
-                });
-            }
-            wl_pointer::Event::Leave { .. } => {
-                state.window.dispatch_event(WindowEvent::PointerExited);
-            }
-            wl_pointer::Event::Button {
-                button: 0x110,
-                state: wayland_client::WEnum::Value(button),
-                ..
-            } => {
                 state
                     .window
-                    .dispatch_event(if button == wl_pointer::ButtonState::Pressed {
-                        WindowEvent::PointerPressed {
-                            position: state.pointer,
-                            button: PointerEventButton::Left,
-                        }
-                    } else {
-                        WindowEvent::PointerReleased {
-                            position: state.pointer,
-                            button: PointerEventButton::Left,
-                        }
+                    .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                        position: state.pointer,
                     });
             }
-            wl_pointer::Event::Axis {
-                axis: wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll),
-                value,
-                ..
-            } => {
-                state.window.dispatch_event(WindowEvent::PointerScrolled {
-                    position: state.pointer,
-                    delta_x: 0.0,
-                    delta_y: -value as f32,
-                });
+            wl_pointer::Event::Leave { .. } => state
+                .window
+                .dispatch_event(slint::platform::WindowEvent::PointerExited),
+            event => {
+                if let Some(event) = pointer_event(event, &mut state.pointer) {
+                    state.window.dispatch_event(event);
+                }
             }
-            _ => {}
         }
     }
 }
@@ -248,10 +325,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_toplevel::Event::Configure { states, .. } = event {
-            let active = states.as_chunks::<4>().0.iter().any(|bytes| {
-                u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated)
-            });
-            if active && !state.active {
+            let (active, bump) = activation(state.active, &states);
+            if bump {
                 EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
             }
             state.active = active;
@@ -327,9 +402,7 @@ impl Platform for Backend {
             // Drop the state borrow before rendering: Slint callbacks can access it.
             let ready = {
                 let state = self.state.borrow();
-                state.configured
-                    && state.frame != FrameState::InFlight
-                    && (state.active || state.frame == FrameState::Initial)
+                frame_ready(state.configured, state.frame, state.active)
             };
             if ready {
                 let window = self.state.borrow().window.clone();
@@ -341,19 +414,13 @@ impl Platform for Backend {
                     if let Some(surface) = &state.surface {
                         let mut damaged = false;
                         for (origin, size) in region.iter() {
-                            let Some(rect) = hatos_graphics::Rect::clip(
-                                origin.x,
-                                origin.y,
-                                i32::try_from(size.width).unwrap_or(1024),
-                                i32::try_from(size.height).unwrap_or(768),
-                            ) else {
+                            let Some((rect, span)) =
+                                damage_span(origin.x, origin.y, size.width, size.height)
+                            else {
                                 continue;
                             };
-                            let start = rect.y * 2048;
-                            let write = self.memory.write_all_at(
-                                &bytes[start..start + rect.height * 2048],
-                                start as u64,
-                            );
+                            let start = span.start;
+                            let write = self.memory.write_all_at(&bytes[span], start as u64);
                             if let Err(error) = write {
                                 eprintln!("wl_shm: {error}");
                                 return;
@@ -380,15 +447,11 @@ impl Platform for Backend {
             }
             self.connection.flush().map_err(platform_error)?;
             let state = self.state.borrow();
-            let timeout = if !state.active {
-                Duration::from_secs(3600)
-            } else if state.window.window().has_active_animations() {
-                Duration::from_millis(16)
-            } else {
-                slint::platform::duration_until_next_timer_update()
-                    .unwrap_or(Duration::from_secs(3600))
-                    .min(Duration::from_secs(3600))
-            };
+            let timeout = idle_timeout(
+                state.active,
+                || state.window.window().has_active_animations(),
+                slint::platform::duration_until_next_timer_update,
+            );
             drop(state);
             crate::terminal::wait_for_input(self.connection.as_fd(), timeout)
                 .map_err(platform_error)?;
@@ -453,4 +516,243 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         _top: top,
     }))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    mod positive {
+        use super::*;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use wayland_client::WEnum;
+
+        #[test]
+        fn a_modifier_stays_held_until_both_keys_are_released() {
+            for (left, right, shift_chord) in [(42, 54, true), (29, 97, false)] {
+                for (first, second) in [(left, right), (right, left)] {
+                    let mut modifiers = crate::display::Modifiers::default();
+                    assert!(key_event(first, true, &mut modifiers, |_, _, _, _| false).is_none());
+                    assert!(key_event(second, true, &mut modifiers, |_, _, _, _| false).is_none());
+                    assert!(key_event(first, false, &mut modifiers, |_, _, _, _| false).is_none());
+                    let mut seen_control = None;
+                    let event = key_event(30, true, &mut modifiers, |_, _, control, _| {
+                        seen_control = Some(control);
+                        false
+                    });
+                    if shift_chord {
+                        assert!(
+                            matches!(event, Some(WindowEvent::KeyPressed { text }) if text == "A")
+                        );
+                    } else {
+                        assert_eq!(seen_control, Some(true));
+                    }
+                    assert!(key_event(second, false, &mut modifiers, |_, _, _, _| false).is_none());
+                    let event = key_event(30, true, &mut modifiers, |_, _, control, _| {
+                        seen_control = Some(control);
+                        false
+                    });
+                    if shift_chord {
+                        assert!(
+                            matches!(event, Some(WindowEvent::KeyPressed { text }) if text == "a")
+                        );
+                    } else {
+                        assert_eq!(seen_control, Some(false));
+                    }
+                }
+            }
+        }
+        #[test]
+        fn frame_readiness_allows_the_first_frame_while_inactive() {
+            assert!(frame_ready(true, FrameState::Initial, false));
+            assert!(frame_ready(true, FrameState::Initial, true));
+            assert!(frame_ready(true, FrameState::Available, true));
+            assert!(!frame_ready(true, FrameState::Available, false));
+            assert!(!frame_ready(true, FrameState::InFlight, true));
+            assert!(!frame_ready(true, FrameState::InFlight, false));
+            assert!(!frame_ready(false, FrameState::Initial, true));
+        }
+        #[test]
+        fn idle_timeout_rules() {
+            assert_eq!(
+                idle_timeout(false, || panic!("animation"), || panic!("timer")),
+                Duration::from_secs(3600)
+            );
+            assert_eq!(
+                idle_timeout(true, || true, || panic!("timer")),
+                Duration::from_millis(16)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || None),
+                Duration::from_secs(3600)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || Some(Duration::from_millis(5))),
+                Duration::from_millis(5)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || Some(Duration::from_secs(7200))),
+                Duration::from_secs(3600)
+            );
+        }
+        #[test]
+        fn damage_covers_whole_rows_of_the_buffer() {
+            let (_, span) = damage_span(0, 0, 1024, 768).unwrap();
+            assert_eq!(span, 0..1_572_864);
+            let (rect, span) = damage_span(10, 767, 5, 1).unwrap();
+            assert_eq!((rect.x, rect.y, rect.width, rect.height), (10, 767, 5, 1));
+            assert_eq!(span, 1_570_816..1_572_864);
+        }
+        #[test]
+        fn activation_bumps_the_epoch_only_on_a_rising_edge() {
+            let states = u32::from(xdg_toplevel::State::Activated).to_ne_bytes();
+            assert_eq!(activation(false, &states), (true, true));
+            assert_eq!(activation(true, &states), (true, false));
+            assert_eq!(activation(true, &[]), (false, false));
+        }
+        #[test]
+        fn pointer_motion_button_and_scroll() {
+            let mut pointer = slint::LogicalPosition::default();
+            let position = slint::LogicalPosition::new(3.5, 4.0);
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Motion { time: 0, surface_x: 3.5, surface_y: 4.0 }, &mut pointer), Some(WindowEvent::PointerMoved { position: p }) if p == position)
+            );
+            assert_eq!(pointer, position);
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Button { serial: 0, time: 0, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed) }, &mut pointer), Some(WindowEvent::PointerPressed { position: p, button: PointerEventButton::Left }) if p == position)
+            );
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Button { serial: 0, time: 0, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released) }, &mut pointer), Some(WindowEvent::PointerReleased { position: p, button: PointerEventButton::Left }) if p == position)
+            );
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Axis { time: 0, axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value: 10.0 }, &mut pointer), Some(WindowEvent::PointerScrolled { position: p, delta_x: 0.0, delta_y: -10.0 }) if p == position)
+            );
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn offscreen_damage_is_skipped() {
+            assert!(damage_span(1024, 0, 1, 1).is_none());
+            assert!(damage_span(0, 0, 0, 0).is_none());
+        }
+
+        use crate::display::Modifiers;
+        use std::cell::Cell;
+        #[test]
+        fn key_event_ignores_codes_above_u16_and_unmapped_keys() {
+            for key in [70000, 0, 255] {
+                let mut modifiers = Modifiers::default();
+                let terminal_calls = Cell::new(0);
+                assert!(
+                    key_event(key, true, &mut modifiers, |_, _, _, _| {
+                        terminal_calls.set(terminal_calls.get() + 1);
+                        false
+                    })
+                    .is_none()
+                );
+                assert!(!modifiers.shift && !modifiers.control);
+                // Codes above u16 never reach the terminal; unmapped codes reach it once.
+                assert_eq!(terminal_calls.get(), u32::from(key <= 255));
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn oversized_damage_falls_back_to_the_display_size_before_clipping() {
+            let (rect, span) = damage_span(-100, -100, u32::MAX, u32::MAX).unwrap();
+            assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 924, 668));
+            assert_eq!(span, 0..1_368_064);
+        }
+        #[test]
+        fn unsupported_buttons_and_horizontal_scroll_are_ignored() {
+            let mut pointer = slint::LogicalPosition::new(3.5, 4.0);
+            let before = pointer;
+            assert!(
+                pointer_event(
+                    wl_pointer::Event::Button {
+                        serial: 0,
+                        time: 0,
+                        button: 0x111,
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
+                    },
+                    &mut pointer
+                )
+                .is_none()
+            );
+            assert_eq!(pointer, before);
+            assert!(
+                pointer_event(
+                    wl_pointer::Event::Axis {
+                        time: 0,
+                        axis: wayland_client::WEnum::Value(wl_pointer::Axis::HorizontalScroll),
+                        value: 10.0
+                    },
+                    &mut pointer
+                )
+                .is_none()
+            );
+            assert_eq!(pointer, before);
+        }
+
+        use crate::display::Modifiers;
+        #[test]
+        fn shift_state_tracks_press_and_release_and_resets_independently() {
+            for code in [42, 54] {
+                let mut modifiers = Modifiers::default();
+                assert!(key_event(code, true, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(modifiers.shift);
+                assert!(
+                    matches!(key_event(30, true, &mut modifiers, |_, _, _, _| false), Some(slint::platform::WindowEvent::KeyPressed { text }) if text == "A")
+                );
+                assert!(key_event(code, false, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(!modifiers.shift);
+                assert!(
+                    matches!(key_event(30, false, &mut modifiers, |_, _, _, _| false), Some(slint::platform::WindowEvent::KeyReleased { text }) if text == "a")
+                );
+            }
+        }
+        #[test]
+        fn control_keys_update_modifiers_without_reaching_the_terminal() {
+            for code in [29, 97] {
+                let mut modifiers = Modifiers::default();
+                assert!(
+                    key_event(code, true, &mut modifiers, |_, _, _, _| panic!(
+                        "terminal must not see modifier keys"
+                    ))
+                    .is_none()
+                );
+                assert!(modifiers.control && !modifiers.shift);
+                assert!(key_event(code, false, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(!modifiers.control);
+            }
+        }
+        #[test]
+        fn a_key_consumed_by_the_terminal_produces_no_window_event_and_sees_modifiers() {
+            let mut modifiers = Modifiers::default();
+            assert!(key_event(42, true, &mut modifiers, |_, _, _, _| false).is_none());
+            assert!(key_event(29, true, &mut modifiers, |_, _, _, _| false).is_none());
+            let mut seen = None;
+            assert!(
+                key_event(30, true, &mut modifiers, |code, shift, control, down| {
+                    seen = Some((code, shift, control, down));
+                    true
+                })
+                .is_none()
+            );
+            assert_eq!(seen, Some((30, true, true, true)));
+        }
+        #[test]
+        fn toplevel_active_handles_odd_lengths() {
+            assert!(!toplevel_active(&[]));
+            assert!(!toplevel_active(&[4, 0, 0]));
+            let mut inactive_with_truncated_activation = 1_u32.to_ne_bytes().to_vec();
+            inactive_with_truncated_activation.extend_from_slice(&4_u32.to_ne_bytes()[..3]);
+            assert!(!toplevel_active(&inactive_with_truncated_activation));
+            let mut states = 1_u32.to_ne_bytes().to_vec();
+            states.extend_from_slice(&4_u32.to_ne_bytes());
+            states.extend_from_slice(&[1, 2, 3]);
+            assert!(toplevel_active(&states));
+        }
+    }
 }
