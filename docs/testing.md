@@ -85,11 +85,17 @@ The `hatosctl` tests exercise command parsing, status rendering, fake control-se
 replies, timeouts, and client socket cleanup in temporary directories. The client
 removes a stale socket at its PID-derived path before binding.
 
+Network host tests cover interface-name validation, ioctl argument encoding,
+missing-interface failures, and TCP/UDP probes using loopback fixtures. The
+address ioctl may return either permission denied or missing device, depending
+on the caller’s capabilities. These tests do not configure a guest network.
+
 For a focused iteration:
 
 ```sh
 cargo nextest run --locked -p hatos-apps
 cargo nextest run --locked -p hatos-init
+cargo nextest run --locked -p hatos-net
 cargo nextest run --locked -p hatosctl
 cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
