@@ -272,3 +272,5 @@ Host compositor tests cover input focus and bounds, pixel presentation, launch r
 Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
 
 Unknown client connections are shut down immediately before backend cleanup.
+
+Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.

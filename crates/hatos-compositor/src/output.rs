@@ -155,21 +155,31 @@ mod tests {
     mod negative {
         use super::*;
         #[test]
-        fn present_rejects_wrong_buffer_lengths_and_out_of_range_rects() {
-            let mut fb = vec![0; FRAME_BYTES];
+        fn present_rejects_wrong_framebuffer_length() {
+            let mut fb = vec![0; 1];
             let cache = vec![0; FRAME_BYTES];
             assert_eq!(
-                present(&mut fb[..1], &cache, &[], (0.0, 0.0))
+                present(&mut fb, &cache, &[], (0.0, 0.0))
                     .unwrap_err()
                     .to_string(),
                 "invalid framebuffer/cache length"
             );
+        }
+        #[test]
+        fn present_rejects_wrong_cache_length() {
+            let mut fb = vec![0; FRAME_BYTES];
+            let cache = vec![0; 1];
             assert_eq!(
-                present(&mut fb, &cache[..1], &[], (0.0, 0.0))
+                present(&mut fb, &cache, &[], (0.0, 0.0))
                     .unwrap_err()
                     .to_string(),
                 "invalid framebuffer/cache length"
             );
+        }
+        #[test]
+        fn present_rejects_out_of_range_rect() {
+            let mut fb = vec![0; FRAME_BYTES];
+            let cache = vec![0; FRAME_BYTES];
             let invalid = Rect {
                 x: WIDTH,
                 y: HEIGHT - 1,

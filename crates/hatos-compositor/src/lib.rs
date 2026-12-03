@@ -624,6 +624,16 @@ pub fn launch_requests(
     runtime: &Path,
     spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
 ) -> io::Result<()> {
+    launch_requests_with_log(control, apps, state, runtime, spawn, &mut diagnostic)
+}
+fn launch_requests_with_log(
+    control: &UnixDatagram,
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
+    log: &mut dyn FnMut(&str),
+) -> io::Result<()> {
     let mut request = [0u8; 128];
     for _ in 0..32 {
         let size = match control.recv(&mut request) {
@@ -635,11 +645,11 @@ pub fn launch_requests(
             continue;
         };
         if id != "launcher" && hatos_apps::find(id).is_none() {
-            diagnostic("APP REJECT: unknown application");
+            log("APP REJECT: unknown application");
             continue;
         }
         if state.focus_app(id) {
-            diagnostic(&format!("APP RESUME: {id}"));
+            log(&format!("APP RESUME: {id}"));
         } else {
             if !apps.contains_key(id) {
                 match spawn(id) {
@@ -647,7 +657,7 @@ pub fn launch_requests(
                         apps.insert(id.to_string(), running);
                     }
                     Err(error) => {
-                        diagnostic(&format!("APP REJECT: {id}: {error}"));
+                        log(&format!("APP REJECT: {id}: {error}"));
                         continue;
                     }
                 }
@@ -666,10 +676,19 @@ pub fn reap_apps(
     runtime: &Path,
     spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
 ) -> io::Result<()> {
+    reap_apps_with_log(apps, state, runtime, spawn, &mut diagnostic)
+}
+fn reap_apps_with_log(
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
+    log: &mut dyn FnMut(&str),
+) -> io::Result<()> {
     let mut exited = Vec::new();
     for (id, running) in apps.iter_mut() {
         if let Some(status) = running.child.try_wait()? {
-            diagnostic(&format!("APP EXIT: {id} {status}"));
+            log(&format!("APP EXIT: {id} {status}"));
             exited.push(id.clone());
         }
     }
@@ -694,7 +713,7 @@ pub fn reap_apps(
                     apps.insert(id, running);
                     state.pending_app = Some("launcher".into());
                 }
-                Err(error) => diagnostic(&format!("APP REJECT: launcher: {error}")),
+                Err(error) => log(&format!("APP REJECT: launcher: {error}")),
             }
         }
         status_file(apps, runtime)?;
@@ -763,23 +782,42 @@ mod task15_session_tests {
         }
         mod negative {
             use super::*;
-            #[test]
-            fn unknown_oversized_and_non_utf8_requests_do_not_spawn() {
+            fn rejected_request(request: &[u8], expected: &[&str]) {
                 let dir = tempfile::tempdir().unwrap();
                 let (server, client) = sockets();
                 let mut apps = HashMap::new();
                 let mut state = State::default();
-                client.send(b"bogus").unwrap();
-                client.send(b"/bin/sh").unwrap();
-                client.send(&[b'x'; 129]).unwrap();
-                client.send(&[0xff]).unwrap();
-                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
-                    panic!("invalid request spawned")
-                })
+                let mut messages = Vec::new();
+                client.send(request).unwrap();
+                launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| panic!("invalid request spawned"),
+                    &mut |message| messages.push(message.to_owned()),
+                )
                 .unwrap();
+                assert_eq!(messages, expected);
                 assert!(apps.is_empty());
                 assert_eq!(state.pending_app, None);
                 assert!(!dir.path().join("running").exists());
+            }
+            #[test]
+            fn unknown_request_is_rejected() {
+                rejected_request(b"bogus", &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn path_request_is_rejected() {
+                rejected_request(b"/bin/sh", &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn oversized_request_is_rejected() {
+                rejected_request(&[b'x'; 129], &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn non_utf8_request_is_ignored() {
+                rejected_request(&[0xff], &[]);
             }
             #[test]
             fn spawn_failure_rejects_the_request_and_keeps_the_session() {
@@ -788,11 +826,17 @@ mod task15_session_tests {
                 client.send(b"notes").unwrap();
                 let mut apps = HashMap::new();
                 let mut state = State::default();
-                let result =
-                    launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
-                        Err(io::Error::other("fixture failure"))
-                    });
+                let mut messages = Vec::new();
+                let result = launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| Err(io::Error::other("fixture failure")),
+                    &mut |message| messages.push(message.to_owned()),
+                );
                 assert!(result.is_ok(), "{result:?}");
+                assert_eq!(messages, ["APP REJECT: notes: fixture failure"]);
                 assert!(apps.is_empty());
                 assert_eq!(state.pending_app, None);
             }
@@ -808,10 +852,17 @@ mod task15_session_tests {
                 }
                 let mut state = State::default();
                 let mut apps = HashMap::new();
-                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
-                    panic!("unknown app spawned")
-                })
+                let mut messages = Vec::new();
+                launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| panic!("unknown app spawned"),
+                    &mut |message| messages.push(message.to_owned()),
+                )
                 .unwrap();
+                assert_eq!(messages, vec!["APP REJECT: unknown application"; 32]);
                 let mut buf = [0; 128];
                 let mut remaining = 0;
                 while server.recv(&mut buf).is_ok() {
@@ -853,10 +904,22 @@ mod task15_session_tests {
                 let dir = tempfile::tempdir().unwrap();
                 let mut apps = HashMap::from([("launcher".to_string(), exited())]);
                 let mut state = State::default();
-                let result = reap_apps(&mut apps, &mut state, dir.path(), &mut |_| {
-                    Err(io::Error::other("fixture failure"))
-                });
+                let mut messages = Vec::new();
+                let result = reap_apps_with_log(
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| Err(io::Error::other("fixture failure")),
+                    &mut |message| messages.push(message.to_owned()),
+                );
                 assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    messages,
+                    [
+                        "APP EXIT: launcher exit status: 0",
+                        "APP REJECT: launcher: fixture failure"
+                    ]
+                );
                 assert!(apps.is_empty());
                 assert_eq!(state.pending_app, None);
                 assert_eq!(
