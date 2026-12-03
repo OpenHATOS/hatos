@@ -527,6 +527,41 @@ mod tests {
         use wayland_client::WEnum;
 
         #[test]
+        fn a_modifier_stays_held_until_both_keys_are_released() {
+            for (left, right, shift_chord) in [(42, 54, true), (29, 97, false)] {
+                for (first, second) in [(left, right), (right, left)] {
+                    let mut modifiers = crate::display::Modifiers::default();
+                    assert!(key_event(first, true, &mut modifiers, |_, _, _, _| false).is_none());
+                    assert!(key_event(second, true, &mut modifiers, |_, _, _, _| false).is_none());
+                    assert!(key_event(first, false, &mut modifiers, |_, _, _, _| false).is_none());
+                    let mut seen_control = None;
+                    let event = key_event(30, true, &mut modifiers, |_, _, control, _| {
+                        seen_control = Some(control);
+                        false
+                    });
+                    if shift_chord {
+                        assert!(
+                            matches!(event, Some(WindowEvent::KeyPressed { text }) if text == "A")
+                        );
+                    } else {
+                        assert_eq!(seen_control, Some(true));
+                    }
+                    assert!(key_event(second, false, &mut modifiers, |_, _, _, _| false).is_none());
+                    let event = key_event(30, true, &mut modifiers, |_, _, control, _| {
+                        seen_control = Some(control);
+                        false
+                    });
+                    if shift_chord {
+                        assert!(
+                            matches!(event, Some(WindowEvent::KeyPressed { text }) if text == "a")
+                        );
+                    } else {
+                        assert_eq!(seen_control, Some(false));
+                    }
+                }
+            }
+        }
+        #[test]
         fn frame_readiness_allows_the_first_frame_while_inactive() {
             assert!(frame_ready(true, FrameState::Initial, false));
             assert!(frame_ready(true, FrameState::Initial, true));
@@ -694,10 +729,9 @@ mod tests {
         }
         #[test]
         fn a_key_consumed_by_the_terminal_produces_no_window_event_and_sees_modifiers() {
-            let mut modifiers = Modifiers {
-                shift: true,
-                control: true,
-            };
+            let mut modifiers = Modifiers::default();
+            assert!(key_event(42, true, &mut modifiers, |_, _, _, _| false).is_none());
+            assert!(key_event(29, true, &mut modifiers, |_, _, _, _| false).is_none());
             let mut seen = None;
             assert!(
                 key_event(30, true, &mut modifiers, |code, shift, control, down| {

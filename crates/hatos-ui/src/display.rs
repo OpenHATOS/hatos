@@ -16,18 +16,30 @@ pub fn graphics_mode() -> io::Result<()> {
     Ok(())
 }
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each physical modifier and its public aggregate have independent state"
+)]
 pub struct Modifiers {
     pub shift: bool,
     pub control: bool,
+    left_shift: bool,
+    right_shift: bool,
+    left_control: bool,
+    right_control: bool,
 }
 
 impl Modifiers {
     pub fn update(&mut self, code: u16, down: bool) -> bool {
         match code {
-            42 | 54 => self.shift = down,
-            29 | 97 => self.control = down,
+            42 => self.left_shift = down,
+            54 => self.right_shift = down,
+            29 => self.left_control = down,
+            97 => self.right_control = down,
             _ => return false,
         }
+        self.shift = self.left_shift || self.right_shift;
+        self.control = self.left_control || self.right_control;
         true
     }
 }

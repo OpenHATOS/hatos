@@ -65,7 +65,7 @@ continue normally.
 When focus changes, the old client's keyboard/pointer leave events are sent,
 the new client gets enter events, and held keyboard keys are suppressed across
 the transition until released. Both Super keys are global launcher shortcuts.
-The client clears its simple shift state on keyboard focus changes.
+The client tracks left and right Shift and Ctrl independently, keeping each modifier active until both keys are released. It clears modifier state on keyboard focus changes.
 
 The compositor draws a small software cursor over the selected cached frame,
 restoring only the old cursor rectangle and drawing the new one.
