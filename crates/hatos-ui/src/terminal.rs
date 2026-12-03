@@ -119,14 +119,12 @@ impl Session {
             }
         }
         if changed {
-            let screen = self.screen.screen();
-            let (row, col) = screen.cursor_position();
-            let rows: Vec<slint::SharedString> =
-                screen.rows(0, COLS.get()).map(Into::into).collect();
+            let view = screen_view(self.screen.screen());
+            let rows: Vec<slint::SharedString> = view.rows.into_iter().map(Into::into).collect();
             app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
-            app.set_cursor_row(i32::from(row));
-            app.set_cursor_column(i32::from(col));
-            app.set_cursor_visible(!screen.hide_cursor() && col < COLS.get());
+            app.set_cursor_row(i32::from(view.cursor_row));
+            app.set_cursor_column(i32::from(view.cursor_column));
+            app.set_cursor_visible(view.cursor_visible);
         }
         if !closed && !self.input.is_empty() {
             self.flush_input()?;
@@ -166,51 +164,91 @@ impl Console {
             }
             return;
         };
-        let text = match code {
-            1 => "\x1b",
-            14 => "\x7f",
-            15 => "\t",
-            28 => "\r",
-            102 => "\x1b[H",
-            107 => "\x1b[F",
-            111 => "\x1b[3~",
-            103 | 108 | 106 | 105 => {
-                let keys = if session.screen.screen().application_cursor() {
-                    ["\x1bOA", "\x1bOB", "\x1bOC", "\x1bOD"]
-                } else {
-                    ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"]
-                };
-                keys[match code {
-                    103 => 0,
-                    108 => 1,
-                    106 => 2,
-                    _ => 3,
-                }]
-            }
-            _ => {
-                if let Some(text) = crate::display::key_text(code, shift) {
-                    if control {
-                        if let Some(byte @ b'a'..=b'z') =
-                            text.bytes().next().map(|byte| byte.to_ascii_lowercase())
-                        {
-                            queue_input(session, &[byte - b'a' + 1]);
-                        }
-                    } else {
-                        queue_input(session, text.as_bytes());
-                    }
-                }
-                return;
-            }
-        };
-        queue_input(session, text.as_bytes());
+        if let Some(bytes) = key_bytes(
+            code,
+            shift,
+            control,
+            session.screen.screen().application_cursor(),
+        ) {
+            queue_input(session, &bytes);
+        }
     }
 }
 
+fn key_bytes(code: u16, shift: bool, control: bool, application_cursor: bool) -> Option<Vec<u8>> {
+    let text = match code {
+        1 => "\x1b",
+        14 => "\x7f",
+        15 => "\t",
+        28 => "\r",
+        102 => "\x1b[H",
+        107 => "\x1b[F",
+        111 => "\x1b[3~",
+        103 | 108 | 106 | 105 => {
+            let keys = if application_cursor {
+                ["\x1bOA", "\x1bOB", "\x1bOC", "\x1bOD"]
+            } else {
+                ["\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"]
+            };
+            keys[match code {
+                103 => 0,
+                108 => 1,
+                106 => 2,
+                _ => 3,
+            }]
+        }
+        _ => {
+            let text = crate::display::key_text(code, shift)?;
+            return if control {
+                match text.bytes().next().map(|byte| byte.to_ascii_lowercase()) {
+                    Some(byte @ b'a'..=b'z') => Some(vec![byte - b'a' + 1]),
+                    _ => None,
+                }
+            } else {
+                Some(text.as_bytes().to_vec())
+            };
+        }
+    };
+    Some(text.as_bytes().to_vec())
+}
+
+fn queue(input: &mut Vec<u8>, bytes: &[u8]) -> bool {
+    if input.len() + bytes.len() > BUFFER_SIZE {
+        return false;
+    }
+    input.extend_from_slice(bytes);
+    true
+}
+
 fn queue_input(session: &mut Session, bytes: &[u8]) {
-    if session.input.len() + bytes.len() <= BUFFER_SIZE {
-        session.input.extend_from_slice(bytes);
+    if queue(&mut session.input, bytes) {
         // I/O errors are reported by the next update of the session.
         let _ = session.flush_input();
+    }
+}
+
+fn poll_timeout(pending_input: bool, timeout: Duration) -> Duration {
+    if pending_input {
+        timeout.min(Duration::from_millis(16))
+    } else {
+        timeout
+    }
+}
+
+struct ScreenView {
+    rows: Vec<String>,
+    cursor_row: u16,
+    cursor_column: u16,
+    cursor_visible: bool,
+}
+
+fn screen_view(screen: &vt100::Screen) -> ScreenView {
+    let (cursor_row, cursor_column) = screen.cursor_position();
+    ScreenView {
+        rows: screen.rows(0, COLS.get()).collect(),
+        cursor_row,
+        cursor_column,
+        cursor_visible: !screen.hide_cursor() && cursor_column < COLS.get(),
     }
 }
 
@@ -257,11 +295,7 @@ pub fn update() {
 pub fn wait_for_input(wayland: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
     CONSOLE.with_borrow(|slot| {
         if let Some(session) = slot.as_ref().and_then(|console| console.session.as_ref()) {
-            let timeout = if session.input.is_empty() {
-                timeout
-            } else {
-                timeout.min(Duration::from_millis(16))
-            };
+            let timeout = poll_timeout(!session.input.is_empty(), timeout);
             hatos_graphics::wait_for_input(&[wayland, session.master.as_fd()], timeout)
         } else {
             hatos_graphics::wait_for_input(&[wayland], timeout)
