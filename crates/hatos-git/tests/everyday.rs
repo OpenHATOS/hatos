@@ -98,3 +98,41 @@ fn restore_refuses_file_to_directory_transition_without_changes() {
     assert_eq!(fs::read(dir.path().join("p")).unwrap(), b"file");
     assert_eq!(fs::read(dir.path().join(".git/index")).unwrap(), before);
 }
+
+#[test]
+fn rm_refuses_dirty_paths_before_removing_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap()
+    };
+    assert!(run("git", &["init"]).status.success());
+    fs::write(dir.path().join("a"), "a").unwrap();
+    fs::write(dir.path().join("b"), "b").unwrap();
+    assert!(run("git", &["add", "."]).status.success());
+    assert!(run("git", &["commit", "-m", "first"]).status.success());
+    fs::write(dir.path().join("b"), "dirty").unwrap();
+    let before = fs::read(dir.path().join(".git/index")).unwrap();
+    let out = run(env!("CARGO_BIN_EXE_hgit"), &["rm", "a", "b"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("local modifications"));
+    assert_eq!(fs::read(dir.path().join(".git/index")).unwrap(), before);
+    assert!(dir.path().join("a").exists());
+    let out = run(env!("CARGO_BIN_EXE_hgit"), &["rm", "-f", "a", "b"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"rm 'a'\nrm 'b'\n");
+    assert_eq!(run("git", &["ls-files"]).stdout, []);
+}

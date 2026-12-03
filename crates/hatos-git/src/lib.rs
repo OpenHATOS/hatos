@@ -79,3 +79,6 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
 
 mod restore;
 pub use restore::{RestoreOptions, restore};
+
+mod remove;
+pub use remove::{RemoveOptions, remove};
