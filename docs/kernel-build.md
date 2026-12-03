@@ -136,14 +136,18 @@ leaving `linux/` untouched. Its current tested capabilities include:
   `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
   preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
   `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
-- **Bare-metal Pi 3 B VideoCore Mailbox & Copper Ethernet:** VideoCore Property
-  Mailbox (`0x3f00_b880`: factory MAC, live SoC die temperature in
-  `/sys/class/thermal/thermal_zone0/temp`, USB HCD power), Synopsys DWC2 USB 2.0
-  Internal-DMA host + LAN9514 hub enumerator (`0x3f98_0000`), SMSC9514
-  (`0424:ec00`) USB Ethernet driver, and in-kernel `smoltcp` IPv4/DHCPv4/ICMP/
-  TCP/UDP stack backing Linux `AF_INET` sockets, `SIOC*` ioctls, `/proc/net/ip`,
-  and `/sys/class/net/{lo,eth0}` (verified on physical Pi 3 B with DHCP lease,
-  ICMP ping, UDP/TCP probes, and `network.service` active).
+- **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet & TLS Syslog:**
+  VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
+  temperature in `/sys/class/thermal/thermal_zone0/temp`, USB HCD power),
+  Synopsys DWC2 USB 2.0 Internal-DMA host + LAN9514 hub enumerator
+  (`0x3f98_0000`), SMSC9514 (`0424:ec00`) USB Ethernet driver, in-kernel
+  `smoltcp` IPv4/DHCPv4/ICMP/TCP/UDP stack backing Linux `AF_INET` sockets,
+  `SO_ERROR`/`SO_RCVTIMEO`/`SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, and
+  `/sys/class/net/{lo,eth0}`, plus `CLONE_THREAD` pthreads, `futex` wait
+  timeouts, and `CLOCK_SETTIME`/`CLOCK_REALTIME` (verified on physical Pi 3 B
+  with DHCP lease, ICMP ping, UDP/TCP probes, `network.service` active, and
+  unmodified `hatos-init` mutual-TLS RFC 5424/5425 syslog forwarding into
+  Kudzu's `hatos-logd` SQLite collector).
 
 Material limits of the current Rust kernel compared to Linux:
 - Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
@@ -153,15 +157,16 @@ Material limits of the current Rust kernel compared to Linux:
   tested on physical Pi 3 B hardware).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
-- Milestone 1 headless boot + copper Ethernet (4 CPUs, PID 1, `hatos-console`,
-  interactive shell, `/bin/hatosctl status`, `network.service`, DHCPv4, ping,
-  UDP/TCP) are verified on a physical Raspberry Pi 3 Model B Rev 1.2; headless
-  Milestone 1 + `hatos-uartboot` are also verified on QEMU `-M raspi3b`.
+- Milestone 1 headless boot + copper Ethernet + mutual-TLS syslog forwarding
+  (4 CPUs, PID 1, `hatos-console`, interactive shell, `/bin/hatosctl status`,
+  `network.service`, DHCPv4, ping, UDP/TCP, and RFC 5424/5425 TLS forwarding to
+  `hatos-logd`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2;
+  headless Milestone 1 + `hatos-uartboot` are also verified on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~160 KiB kernel-only Image (uses external DTB initrd)
+just build-rust-kernel-slim # fast ~250 KiB kernel-only Image (uses external DTB initrd)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
@@ -170,12 +175,18 @@ just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, 
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 ```
 
-[scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the same
+[scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the guest
 userspace binaries into `build/rust-kernel/initramfs.cpio` via
 [scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
 `kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
-writes `build/rust-kernel/Image`. Requires the
-`aarch64-unknown-none-softfloat` Rust target (`kernel/rust-toolchain.toml`).
+writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
+`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` into `initramfs.cpio`,
+`HATOS_RUST_KERNEL_HEADLESS=1` to omit the GUI binaries (`hatos-compositor`,
+`hatos-ui`) for faster UART initrd uploads (~4.8 MiB vs ~13 MiB), and
+`HATOS_EXTRA_CMDLINE="..."` when building `Image-slim` to append kernel
+arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
+to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
+(`kernel/rust-toolchain.toml`).
 
 ## Physical Pi deployment (UART chainloader workflow)
 

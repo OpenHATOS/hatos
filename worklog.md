@@ -505,3 +505,58 @@ physical **Raspberry Pi 3 Model B Rev 1.2** on the **very first boot**:
   `nr=20` (`epoll_create1`) — giving us a clear roadmap whenever we bring up
   native SSH on the Rust kernel, plus we can now forward kernel/service logs over
   UDP or build TFTP/HTTP netboot right on top of this stack!
+
+
+---
+
+## 2026-12-03 02:29 EST — Mutual-TLS RFC 5424/5425 Syslog Forwarding Live from Pi 3 B to Kudzu!
+
+Merged `main` (`be91c91`) into `kernel` (`b1ea5e8`) to pick up the per-boot
+service journal, `hatos-syslog`, and Kudzu's existing `hatos-logd` TLS syslog
+collector (`hatos-logd.service`), then closed the remaining Linux-ABI gaps in
+`hatos-kernel` so unmodified `hatos-init` can run its `rustls` + `ring` mTLS
+forwarding thread directly on bare-metal Pi 3 B silicon:
+
+- **Kernel primitives added (`d54d44f`):**
+  - `CLONE_THREAD` + `CLONE_PARENT_SETTID` + `tgid` vs `pid` (`GETPID`/`GETTID`,
+    subthread-safe `exit_current` that clears `clear_child_tid` without tearing
+    down the shared `FdTable`, and `wait4` leader filtering).
+  - `FUTEX_WAIT` / `FUTEX_WAIT_BITSET` timeout loop (`ETIMEDOUT`) and `SYNC` /
+    `PRCTL` stubs.
+  - `CLOCK_SETTIME` (`nr=112`) and `CLOCK_REALTIME` offset tracking in
+    `drivers/timer.rs` so `hatos.clock_unix=<epoch>` seeds real wall-clock time
+    for X.509 certificate validity checks.
+  - Nonblocking TCP connect state (`SO_ERROR` via `getsockopt`, `POLLERR|POLLHUP`
+    on connect failure) and `SO_RCVTIMEO` / `SO_SNDTIMEO` enforcement across
+    `read`/`write`/`recvfrom`/`sendto`.
+  - Optional build-time `HATOS_EXTRA_CMDLINE` appended to `/proc/cmdline` so
+    `hatos.clock_unix` and `hatos.journal_forward` can be stamped into
+    `Image-slim` without editing `cmdline.txt` on the Pi's SD card.
+- **Userspace & collector wiring (`d54d44f`, `385ae4a`):**
+  - Updated `scripts/build-rust-kernel.sh` to compile guest crates via the
+    cached Zig musl toolchain (`scripts/prepare-zig.py` + `scripts/guest-zig-cc`,
+    needed after `hatos-ui` gained `fff-search` / `libz-sys` / `blake3`), pack
+    `/etc/hatos/syslog/{ca.pem,client.pem,client.key}` when
+    `HATOS_JOURNAL_TLS_DIR` is set, and support `HATOS_RUST_KERNEL_HEADLESS=1`
+    (4.8 MiB initramfs vs 13 MiB full GUI initramfs for faster UART streaming).
+  - Extended `crates/hatos-logd/src/main.rs` and `scripts/install-journal.sh`
+    with optional `HATOS_LOGD_BIND` (defaulting to `127.0.0.1:6514`) and
+    `HATOS_LOGD_EXTRA_IPS` (adding `IP:192.168.1.199` to `server.pem` SAN while
+    keeping `127.0.0.1`, `10.0.2.2`, and strict mutual TLS client verification).
+- **Zero-SD-swap live Pi 3 B deployment & verification:**
+  - Power-cycled `"Office Work Light"`, streamed **both** `Image-slim` (249 KiB
+    in **2.79 s**) and the new TLS-enabled `initramfs.cpio` (4,897 KiB in
+    **54.78 s** at **89.4 KiB/s**, `crc32=0x2f9dfdbd`) via `hatos-uartboot` with
+    in-place DTB `/chosen/linux,initrd-*` patching — still zero SD card swaps!
+  - On first boot, PID 1 spawned its `"hatos-syslog"` pthread, initially logged
+    `HATOS syslog: Network unreachable (os error 101); retrying` while SMSC9514
+    auto-negotiated and DHCP acquired `192.168.1.91/24`, then automatically
+    completed a mutual TLS 1.3 handshake (`ring` P-256 + `rustls`) to Kudzu
+    (`192.168.1.199:6514`) and committed **20 boot/service records** (`id` 75–94,
+    host `hatos-96be73ba7c90160d6c233c9293d05e9e`, `2026-12-03T07:24:03.000Z`–`07:24:07.560Z`)
+    into `~/.local/state/hatos-logd/recent.sqlite3` (verified via SQLite + FTS5
+    `logs_fts`).
+  - Even better, the remotely ingested logs immediately captured `sshd.service`'s
+    5 restart attempts failing with `Os { code: 38, kind: Unsupported }`
+    (`ENOSYS` on `epoll_create1`, `nr=20`) — real remote diagnostics flowing from
+    physical Pi 3 B silicon into Kudzu's collector!
