@@ -15,9 +15,24 @@ serial adapter for booting HATOS on a physical Raspberry Pi 3 B.
 Do **not** connect 5V between the XIAO and Raspberry Pi; power each board
 separately over its own USB cable and share only `GND`, `TX`, and `RX`.
 
-### Status LED
-- **Green LED (`GPIO16`, active-low)**: Lit while a host serial terminal has
-  `/dev/ttyACM*` open; off when disconnected.
+### Status Indicators
+
+The onboard **WS2812B NeoPixel** (`GPIO11` power, `GPIO12` data) shows live
+bridge state at a glance:
+
+| NeoPixel Color | Meaning |
+| --- | --- |
+| **White** (brief at power-on) | Firmware booted |
+| **Amber** (steady) | Idle — powered on USB, no host serial terminal open yet |
+| **Amber ↔ Cyan** (blinking) | Raspberry Pi is transmitting on `D7`, but no host terminal is open |
+| **Blue** (steady) | Host terminal connected (`/dev/ttyACM*`), waiting for data from the Pi |
+| **Green** (steady) | Host terminal connected and recent Pi UART traffic received (last 5 s) |
+| **Cyan** (flash) | Receiving data from the Pi (`UART0_RX` → USB) |
+| **Magenta** (flash) | Sending keystrokes to the Pi (USB → `UART0_TX`) |
+| **Red** (flash) | UART framing/overrun or write error |
+
+The onboard **green LED (`GPIO16`)** also stays lit whenever a host terminal has
+`/dev/ttyACM*` open.
 
 ## Build and Flash
 
