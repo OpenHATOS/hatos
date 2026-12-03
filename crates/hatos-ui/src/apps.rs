@@ -49,7 +49,8 @@ fn format_uptime(seconds: u64) -> String {
     )
 }
 fn uptime_display(text: Option<&str>) -> String {
-    format_uptime(text.and_then(parse_uptime).unwrap_or_default())
+    text.and_then(parse_uptime)
+        .map_or_else(|| "--:--:--".to_owned(), format_uptime)
 }
 pub fn entries() -> slint::ModelRc<AppEntry> {
     let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
