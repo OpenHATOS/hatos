@@ -41,3 +41,31 @@ pub fn signal_group(pid: u32, force: bool) -> io::Result<()> {
         Err(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    mod positive {
+        use super::*;
+        #[test]
+        fn signal_group_of_a_dead_group_is_ok() {
+            let child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = child.id();
+            child.wait_with_output().unwrap();
+            assert!(signal_group(pid, false).is_ok());
+        }
+        #[test]
+        fn reap_returns_none_when_there_are_no_children() {
+            assert!(reap().unwrap().is_none());
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn signal_group_refuses_pid_0_1_and_values_above_i32_max() {
+            for pid in [0, 1, 2_147_483_648, u32::MAX] {
+                assert!(signal_group(pid, false).is_err());
+            }
+        }
+    }
+}

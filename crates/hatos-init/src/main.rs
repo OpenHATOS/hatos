@@ -123,4 +123,42 @@ mod tests {
         assert_eq!(boot_target("hatos.gui=1"), "graphical.target");
         assert_eq!(boot_target("hatos.gui=10"), "console.target");
     }
+    mod positive {
+        use super::*;
+        #[test]
+        fn boot_target_cases() {
+            for (input, expected) in [
+                ("", "console.target"),
+                ("quiet", "console.target"),
+                ("hatos.gui=1", "graphical.target"),
+                (
+                    "hatos.target=first.target hatos.target=second.target",
+                    "first.target",
+                ),
+            ] {
+                assert_eq!(boot_target(input), expected);
+            }
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn boot_target_does_not_match_lookalikes() {
+            for input in ["xhatos.target=y", "hatos.target", "hatos.gui=10"] {
+                assert_eq!(boot_target(input), "console.target");
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn empty_or_unknown_target_value_is_passed_through_as_is() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut manager = services::Manager::new(std::collections::BTreeMap::new(), dir.path());
+            assert_eq!(boot_target("hatos.target="), "");
+            assert!(manager.activate("", true).is_err());
+            assert_eq!(boot_target("hatos.target=unknown.target"), "unknown.target");
+            assert!(manager.activate("unknown.target", true).is_err());
+        }
+    }
 }
