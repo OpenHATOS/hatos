@@ -92,4 +92,5 @@ bootsel-uart-bridge:
 
 # Build and flash the XIAO RP2040 UART bridge (auto-resets into BOOTSEL once flashed).
 flash-uart-bridge: build-uart-bridge
+    @if lsusb -d 2e8a:000a >/dev/null 2>&1; then picotool reboot -f -u && sleep 1; fi
     picotool load -f build/xiao-uart-bridge.uf2 -x

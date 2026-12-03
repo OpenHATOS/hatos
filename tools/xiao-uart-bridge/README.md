@@ -1,8 +1,10 @@
 # HATOS XIAO RP2040 USB-to-UART Bridge
 
 Minimal `#![no_std]` Embassy firmware turning a **Seeed Studio XIAO RP2040**
-into a 3.3V full-duplex USB CDC-ACM (`/dev/ttyACM*`) to `UART0` (`115200 8N1`)
-serial adapter for booting HATOS on a physical Raspberry Pi 3 B.
+into a 3.3V full-duplex USB CDC-ACM (`/dev/ttyACM*`) to `UART0` (default
+`115200 8N1`, dynamically following host CDC baud rates `19200`–`3000000` for
+fast UART kernel uploads) serial adapter for booting HATOS on a physical
+Raspberry Pi 3 B.
 
 ## Wiring (3.3V Logic Only)
 

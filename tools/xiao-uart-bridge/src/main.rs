@@ -14,8 +14,8 @@
 
 use embassy_executor::Spawner;
 use embassy_futures::{
-    join::join4,
-    select::{Either, select},
+    join::join3,
+    select::{Either, Either3, select, select3},
 };
 use embassy_rp::{
     bind_interrupts,
@@ -53,6 +53,9 @@ const RESET_INTERFACE_PROTOCOL: u8 = 0x01;
 const RESET_REQUEST_BOOTSEL: u8 = 0x01;
 const RESET_REQUEST_FLASH: u8 = 0x02;
 const BOOTSEL_MAGIC_BAUD: u32 = 1_200;
+const DEFAULT_UART_BAUD: u32 = 115_200;
+const MIN_DYNAMIC_BAUD: u32 = 19_200;
+const MAX_DYNAMIC_BAUD: u32 = 3_000_000;
 
 const RESET_ACTION_NONE: u8 = 0;
 const RESET_ACTION_BOOTSEL: u8 = 1;
@@ -181,21 +184,20 @@ async fn main(spawner: Spawner) {
     neopixel.write(&[COLOR_BOOT]).await;
     Timer::after(Duration::from_millis(120)).await;
 
-    // Buffered UART0 at 115200 8N1 on XIAO pins D6 (GPIO0 TX) and D7 (GPIO1 RX).
-    static UART_TX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
-    static UART_RX_BUF: StaticCell<[u8; 1024]> = StaticCell::new();
+    // Buffered UART0 (default 115200 8N1; dynamically follows host CDC baud 19200..=3000000).
+    static UART_TX_BUF: StaticCell<[u8; 4096]> = StaticCell::new();
+    static UART_RX_BUF: StaticCell<[u8; 4096]> = StaticCell::new();
     let mut uart_cfg = UartConfig::default();
-    uart_cfg.baudrate = 115_200;
-    let uart = BufferedUart::new(
+    uart_cfg.baudrate = DEFAULT_UART_BAUD;
+    let mut uart = BufferedUart::new(
         p.UART0,
         p.PIN_0,
         p.PIN_1,
         Irqs,
-        UART_TX_BUF.init([0; 1024]),
-        UART_RX_BUF.init([0; 1024]),
+        UART_TX_BUF.init([0; 4096]),
+        UART_RX_BUF.init([0; 4096]),
         uart_cfg,
     );
-    let (mut uart_tx, mut uart_rx) = uart.split();
 
     // USB composite device: CDC-ACM (/dev/ttyACM*) + Raspberry Pi Reset Interface (picotool -f).
     let usb_driver = Driver::new(p.USB, Irqs);
@@ -247,66 +249,117 @@ async fn main(spawner: Spawner) {
     let mut usb = builder.build();
     let (mut usb_tx, mut usb_rx, cdc_control) = cdc.split_with_control();
 
-    // Forward host USB -> UART0 TX and watch CDC control changes (DTR + 1200-baud BOOTSEL touch).
-    let usb_to_uart = async {
-        let mut buf = [0u8; 64];
+    // Full-duplex USB <-> UART0 bridge with dynamic baud rate updates and 1200-baud BOOTSEL touch.
+    let bridge_task = async {
+        let mut usb_buf = [0u8; 64];
+        let mut uart_buf = [0u8; 64];
+        let mut active_baud = DEFAULT_UART_BAUD;
+
         loop {
             USB_ENUMERATED.store(false, Ordering::Release);
             HOST_DTR.store(false, Ordering::Release);
-            usb_rx.wait_connection().await;
-            USB_ENUMERATED.store(true, Ordering::Release);
-            HOST_DTR.store(usb_rx.dtr(), Ordering::Release);
+            if active_baud != DEFAULT_UART_BAUD {
+                while uart.busy() {
+                    Timer::after(Duration::from_millis(1)).await;
+                }
+                uart.set_baudrate(DEFAULT_UART_BAUD);
+                active_baud = DEFAULT_UART_BAUD;
+            }
+
+            // Drain UART RX while waiting for USB enumeration so Pi traffic still blinks the LED.
             loop {
-                match select(usb_rx.read_packet(&mut buf), cdc_control.control_changed()).await {
-                    Either::First(Ok(n)) => {
-                        if n > 0 {
-                            LAST_TX_MS.store(now_ms(), Ordering::Relaxed);
-                            if uart_tx.write_all(&buf[..n]).await.is_err() {
-                                LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
-                            }
-                        }
+                let (_, uart_rx) = uart.split_ref();
+                match select(usb_rx.wait_connection(), uart_rx.read(&mut uart_buf)).await {
+                    Either::First(()) => break,
+                    Either::Second(Ok(n)) if n > 0 => {
+                        LAST_RX_MS.store(now_ms(), Ordering::Relaxed);
                     }
-                    Either::First(Err(_)) => break,
-                    Either::Second(()) => {
-                        HOST_DTR.store(usb_rx.dtr(), Ordering::Release);
-                        if usb_rx.line_coding().data_rate() == BOOTSEL_MAGIC_BAUD {
-                            request_bootsel(0, 0);
-                        }
+                    Either::Second(Ok(_)) => {}
+                    Either::Second(Err(_)) => {
+                        LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
                     }
                 }
             }
-        }
-    };
 
-    // Always drain UART0 RX so Pi traffic is detected even before a host terminal opens.
-    let uart_to_usb = async {
-        let mut buf = [0u8; 64];
-        loop {
-            match uart_rx.read(&mut buf).await {
-                Ok(0) => {}
-                Ok(n) => {
-                    LAST_RX_MS.store(now_ms(), Ordering::Relaxed);
-                    if !(USB_ENUMERATED.load(Ordering::Acquire) && HOST_DTR.load(Ordering::Acquire))
-                    {
-                        continue;
-                    }
-                    let mut offset = 0;
-                    while offset < n {
-                        let chunk_len = (n - offset).min(63);
-                        if usb_tx
-                            .write_packet(&buf[offset..offset + chunk_len])
-                            .await
-                            .is_err()
+            USB_ENUMERATED.store(true, Ordering::Release);
+            HOST_DTR.store(usb_rx.dtr(), Ordering::Release);
+
+            let mut disconnected = false;
+            while !disconnected {
+                let mut pending_baud: Option<u32> = None;
+                {
+                    let (uart_tx, uart_rx) = uart.split_ref();
+                    loop {
+                        match select3(
+                            usb_rx.read_packet(&mut usb_buf),
+                            uart_rx.read(&mut uart_buf),
+                            cdc_control.control_changed(),
+                        )
+                        .await
                         {
-                            USB_ENUMERATED.store(false, Ordering::Release);
-                            HOST_DTR.store(false, Ordering::Release);
-                            break;
+                            Either3::First(Ok(n)) => {
+                                if n > 0 {
+                                    LAST_TX_MS.store(now_ms(), Ordering::Relaxed);
+                                    if uart_tx.write_all(&usb_buf[..n]).await.is_err() {
+                                        LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            Either3::First(Err(_)) => {
+                                disconnected = true;
+                                break;
+                            }
+                            Either3::Second(Ok(0)) => {}
+                            Either3::Second(Ok(n)) => {
+                                LAST_RX_MS.store(now_ms(), Ordering::Relaxed);
+                                if !HOST_DTR.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let mut offset = 0;
+                                while offset < n {
+                                    let chunk_len = (n - offset).min(63);
+                                    if usb_tx
+                                        .write_packet(&uart_buf[offset..offset + chunk_len])
+                                        .await
+                                        .is_err()
+                                    {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                    offset += chunk_len;
+                                }
+                                if disconnected {
+                                    break;
+                                }
+                            }
+                            Either3::Second(Err(_)) => {
+                                LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
+                            }
+                            Either3::Third(()) => {
+                                let dtr = usb_rx.dtr();
+                                HOST_DTR.store(dtr, Ordering::Release);
+                                let req_baud = usb_rx.line_coding().data_rate();
+                                if req_baud == BOOTSEL_MAGIC_BAUD {
+                                    request_bootsel(0, 0);
+                                } else if !dtr && active_baud != DEFAULT_UART_BAUD {
+                                    pending_baud = Some(DEFAULT_UART_BAUD);
+                                    break;
+                                } else if (MIN_DYNAMIC_BAUD..=MAX_DYNAMIC_BAUD).contains(&req_baud)
+                                    && req_baud != active_baud
+                                {
+                                    pending_baud = Some(req_baud);
+                                    break;
+                                }
+                            }
                         }
-                        offset += chunk_len;
                     }
                 }
-                Err(_) => {
-                    LAST_ERR_MS.store(now_ms(), Ordering::Relaxed);
+                if let Some(new_baud) = pending_baud {
+                    while uart.busy() {
+                        Timer::after(Duration::from_millis(1)).await;
+                    }
+                    uart.set_baudrate(new_baud);
+                    active_baud = new_baud;
                 }
             }
         }
@@ -356,5 +409,5 @@ async fn main(spawner: Spawner) {
         }
     };
 
-    join4(usb.run(), usb_to_uart, uart_to_usb, led_task).await;
+    join3(usb.run(), bridge_task, led_task).await;
 }
