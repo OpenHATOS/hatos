@@ -359,6 +359,7 @@ The collector deduplication regression uses that production formatter and insert
 the same frame twice; it also checks that the UUID-form hostname is not deduplicated.
 Collector tests also pin both sequenceId endpoints and tolerance of a leading zero in PRI.
 Signed PRI and sequenceId regression tests exercise rejection and NULL storage.
+SequenceId range regressions verify NULL storage for 0 and 2147483648.
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first

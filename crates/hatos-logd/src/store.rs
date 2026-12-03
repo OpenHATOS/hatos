@@ -221,7 +221,8 @@ fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
         .and_then(|_| structured.strip_prefix("[meta sequenceId=\""))
         .and_then(|data| data.strip_suffix("\"]"))
         .filter(|sequence| sequence.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|sequence| sequence.parse().ok());
+        .and_then(|sequence| sequence.parse().ok())
+        .filter(|sequence| (1..=2_147_483_647).contains(sequence));
     Ok(ParsedFrame {
         timestamp: timestamp.into(),
         host: host.into(),
@@ -472,6 +473,28 @@ mod tests {
 
     mod negative {
         use super::*;
+
+        #[test]
+        fn sequence_ids_outside_the_rfc_range_are_not_used() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store
+                .insert_at(
+                    &[frame(HOST, 7), frame(HOST, 0), frame(HOST, 2_147_483_648)],
+                    0,
+                )
+                .unwrap();
+            let mut query = store
+                .db
+                .prepare("SELECT sequence FROM logs ORDER BY id")
+                .unwrap();
+            let sequences: Vec<Option<u32>> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(sequences, vec![Some(7), None, None]);
+        }
 
         #[test]
         fn signed_numeric_fields_are_rejected() {

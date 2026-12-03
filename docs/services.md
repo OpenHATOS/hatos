@@ -131,6 +131,8 @@ with a 36-character UUID-form suffix is stored without a sequence and is not
 deduplicated; this changes the collector's previous recognition of that form.
 The collector accepts only ASCII digits in PRI and sequenceId; it still tolerates
 a leading zero in PRI. A non-numeric sequenceId is stored without a sequence.
+Only sequenceId values from 1 through 2147483647 are used for deduplication;
+out-of-range values are stored without a sequence.
 [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.html) ·
 [RFC 5425](https://www.rfc-editor.org/rfc/rfc5425.html)
 
