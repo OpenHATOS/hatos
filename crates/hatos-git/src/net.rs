@@ -22,6 +22,7 @@ fn validate_url(url: &gix::Url) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)] // Used by the upcoming fetch command.
 fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Outcome> {
     let remote = repo
         .find_remote(name)
@@ -99,4 +100,60 @@ mod tests {
         receive(&repo, "origin").unwrap();
         assert!(repo.find_reference("refs/remotes/origin/main").is_ok());
     }
+}
+
+/// A configured remote. Unsupported URLs are hidden.
+#[derive(Debug)]
+pub struct Remote {
+    pub name: String,
+    pub url: Option<String>,
+}
+/// List configured remotes in name order.
+///
+/// # Errors
+/// Returns an error when remote configuration cannot be read.
+pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
+    let mut result = Vec::new();
+    for name in repo.remote_names() {
+        let name = name.to_string();
+        let remote = repo.find_remote(name.as_str())?;
+        let url = remote
+            .url(gix::remote::Direction::Fetch)
+            .filter(|u| validate_url(u).is_ok())
+            .map(|u| u.to_bstring().to_string());
+        result.push(Remote { name, url });
+    }
+    result.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(result)
+}
+/// Add a remote with Git's standard branch fetch mapping.
+///
+/// # Errors
+/// Returns an error for invalid names or URLs, duplicate names, or failed config writes.
+#[allow(clippy::default_trait_access)] // Permission type is not re-exported by gix.
+pub fn remote_add(repo: &gix::Repository, name: &str, url: &str) -> Result<()> {
+    gix::remote::name::validated(name).map_err(|_| Error::msg("invalid remote name"))?;
+    let parsed = gix::url::parse(url).map_err(|_| {
+        Error::msg("unsupported URL: hgit supports only http:// and https:// remotes")
+    })?;
+    validate_url(&parsed)?;
+    let path = repo.git_dir().join("config");
+    let mut lock = gix::lock::File::acquire_to_update_resource(
+        &path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        Default::default(),
+    )
+    .map_err(|_| Error::msg("config is locked by another process; try again"))?;
+    let mut config = gix::config::File::from_path_no_includes(path, gix::config::Source::Local)?;
+    if config.section("remote", name).is_ok() {
+        return Err(Error::msg(format!("remote {name} already exists.")));
+    }
+    let spec = format!("+refs/heads/*:refs/remotes/{name}/*");
+    repo.remote_at_without_url_rewrite(url)?
+        .with_refspecs(Some(spec.as_str()), gix::remote::Direction::Fetch)?
+        .save_as_to(name, &mut config)?;
+    config.write_to(&mut lock)?;
+    lock.commit()?;
+    Ok(())
 }

@@ -83,5 +83,5 @@ mod net_http;
 #[path = "net/safe_tree.rs"]
 mod net_safe_tree;
 
-#[allow(dead_code)]
 mod net;
+pub use net::{Remote, remote_add, remotes};

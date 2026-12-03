@@ -1,3 +1,5 @@
+mod cli_net;
+
 use clap::{Parser, Subcommand};
 use hatos_git::{Change, Result};
 use std::{path::PathBuf, process::ExitCode};
@@ -15,6 +17,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Net(cli_net::Network),
     /// Create a repository
     Init {
         #[arg(default_value = ".")]
@@ -75,9 +79,12 @@ fn run(args: Args) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Net(command) = args.command {
+        return cli_net::run(command, &cwd);
+    }
     let repo = hatos_git::open(&cwd)?;
     match args.command {
-        Command::Init { .. } => unreachable!("handled above"),
+        Command::Net(_) | Command::Init { .. } => unreachable!("handled above"),
         Command::Status => {
             match hatos_git::current_branch(&repo) {
                 Some(name) => println!("## {name}"),
