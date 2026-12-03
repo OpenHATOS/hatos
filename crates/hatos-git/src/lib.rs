@@ -82,3 +82,6 @@ mod net_http;
 #[allow(dead_code)]
 #[path = "net/safe_tree.rs"]
 mod net_safe_tree;
+
+#[allow(dead_code)]
+mod net;
