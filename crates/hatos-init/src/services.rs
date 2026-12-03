@@ -581,8 +581,92 @@ mod tests {
             Path::new("."),
         )
     }
+    fn shutdown_fixture() -> Manager {
+        synthetic(&[
+            ("t.target", unit(&["a.service"], &[])),
+            (
+                "a.service",
+                service(Kind::Simple, Restart::No, &["/bin/true"]),
+            ),
+        ])
+    }
     mod positive {
         use super::*;
+        #[test]
+        fn poweroff_queues_shutdown_once() {
+            let mut m = shutdown_fixture();
+            m.activate("t.target", true).unwrap();
+            assert!(m.units.values().all(|unit| unit.desired));
+            let first = request(&mut m, "poweroff", None);
+            assert!(first.ok);
+            assert_eq!(first.message, "System shutdown queued");
+            assert!(m.units.values().all(|unit| !unit.desired));
+            let second = request(&mut m, "poweroff", None);
+            assert!(second.ok);
+            assert_eq!(second.message, "System shutdown queued");
+            let page = m.journal.lock().unwrap().page(0, None, 8);
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].message, "System shutdown requested");
+        }
+        #[test]
+        fn system_events_get_increasing_sequences() {
+            let m = shutdown_fixture();
+            assert_eq!(m.system_event("first"), 1);
+            assert_eq!(m.system_event("second"), 2);
+            let page = m.journal.lock().unwrap().page(0, None, 8);
+            assert_eq!(page.entries.len(), 2);
+            for entry in &page.entries {
+                assert_eq!(entry.unit, "hatos-init");
+                assert_eq!(entry.pid, 1);
+                assert_eq!(entry.stream, "manager");
+            }
+            assert_eq!(page.entries[0].sequence, 1);
+            assert_eq!(page.entries[1].sequence, 2);
+        }
+        #[test]
+        fn logs_accept_the_manager_pseudo_unit_and_page_by_eight() {
+            let mut m = shutdown_fixture();
+            for _ in 0..10 {
+                m.system_event("event");
+            }
+            let response = request(&mut m, "logs", Some("hatos-init"));
+            assert!(response.ok);
+            let page = response.journal.unwrap();
+            assert_eq!(
+                page.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5, 6, 7, 8]
+            );
+            assert_eq!(page.cursor, 8);
+        }
+        #[test]
+        fn status_and_logs_still_answer_during_shutdown() {
+            let mut m = shutdown_fixture();
+            m.activate("t.target", true).unwrap();
+            assert!(request(&mut m, "poweroff", None).ok);
+            let status = request(&mut m, "status", None);
+            assert!(status.ok);
+            assert_eq!(status.message, "HATOS PID 1 target=t.target");
+            assert_eq!(status.units.len(), 2);
+            assert_eq!(status.units[0].name, "a.service");
+            assert_eq!(status.units[1].name, "t.target");
+            assert!(status.units.iter().all(|unit| !unit.desired));
+            let logs = request(&mut m, "logs", Some("hatos-init"));
+            assert!(logs.ok);
+            assert_eq!(logs.message, "");
+            let page = logs.journal.unwrap();
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].message, "System shutdown requested");
+        }
+        #[test]
+        fn isolate_with_a_valid_target_succeeds_before_shutdown() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "isolate", Some("t.target"));
+            assert!(response.ok);
+            assert_eq!(
+                response.message,
+                "operation queued; use status to observe completion"
+            );
+        }
         #[test]
         fn status_lists_all_units_and_filters_by_name() {
             let mut m = manager().unwrap();
@@ -658,6 +742,35 @@ mod tests {
     }
     mod negative {
         use super::*;
+        #[test]
+        fn requests_after_shutdown_are_refused() {
+            let mut m = shutdown_fixture();
+            assert!(request(&mut m, "poweroff", None).ok);
+            for (command, unit) in [
+                ("start", "a.service"),
+                ("stop", "a.service"),
+                ("restart", "a.service"),
+                ("isolate", "t.target"),
+            ] {
+                let response = request(&mut m, command, Some(unit));
+                assert!(!response.ok, "{command}");
+                assert_eq!(response.message, "system is shutting down", "{command}");
+            }
+        }
+        #[test]
+        fn poweroff_with_a_unit_argument_is_unknown() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "poweroff", Some("a.service"));
+            assert!(!response.ok);
+            assert_eq!(response.message, "unknown command or unit");
+        }
+        #[test]
+        fn logs_for_an_unknown_unit_are_refused() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "logs", Some("missing.service"));
+            assert!(!response.ok);
+            assert_eq!(response.message, "unknown unit");
+        }
         #[test]
         fn unknown_commands_units_and_missing_arguments() {
             let mut m = manager().unwrap();
@@ -774,6 +887,30 @@ mod tests {
     }
     mod robustness {
         use super::*;
+        #[test]
+        fn shutdown_completes_only_after_every_process_exits() {
+            let mut m = synthetic(&[
+                (
+                    "a.service",
+                    service(Kind::Simple, Restart::No, &["/bin/true"]),
+                ),
+                (
+                    "b.service",
+                    service(Kind::Simple, Restart::No, &["/bin/true"]),
+                ),
+            ]);
+            // Both values are outside i32, so group signalling rejects them before the syscall.
+            let first = u32::MAX;
+            let second = u32::MAX - 1;
+            m.units.get_mut("a.service").unwrap().pid = Some(first);
+            m.units.get_mut("b.service").unwrap().pid = Some(second);
+            assert!(request(&mut m, "poweroff", None).ok);
+            assert!(!m.shutdown_complete());
+            m.exited(first, ExitStatus::from_raw(0));
+            assert!(!m.shutdown_complete());
+            m.exited(second, ExitStatus::from_raw(0));
+            assert!(m.shutdown_complete());
+        }
         #[test]
         fn exit_of_an_unknown_pid_is_ignored() {
             let mut m = manager().unwrap();

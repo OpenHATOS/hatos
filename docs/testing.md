@@ -81,6 +81,7 @@ The process-group test waits for a shell/child handshake and treats a Linux
 zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.
 Clock seeding, poweroff, and forwarding options are tested through injected seams; no test sets the clock or powers off the host. Journal entries still record wall-clock time, but no assertion depends on it.
+Manager tests cover shutdown request idempotence, request refusal, status and journal access during shutdown, and completion after both synthetic service exits; out-of-range process IDs prevent group signalling in the exit fixture.
 
 The `hatosctl` tests exercise command parsing, status rendering, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
