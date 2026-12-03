@@ -1,6 +1,6 @@
 //! Public-key-only SSH server. Forwarding and subsystems remain disabled.
 use crate::{process, pty};
-use russh::{
+use hatos_russh::{
     Channel, ChannelId,
     keys::PublicKey,
     server::{self, Msg, PublicKeyOffer, Session, VerifiedPublicKey},
@@ -54,7 +54,7 @@ impl Connection {
         id: ChannelId,
         command: Option<String>,
         session: &mut Session,
-    ) -> Result<(), russh::Error> {
+    ) -> Result<(), hatos_russh::Error> {
         let Some(context) = self.channels.get_mut(&id) else {
             session.channel_failure(id)?;
             return Ok(());
@@ -97,7 +97,7 @@ impl Connection {
     reason = "russh handler callbacks use async signatures even for synchronous decisions"
 )]
 impl server::Handler for Connection {
-    type Error = russh::Error;
+    type Error = hatos_russh::Error;
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
@@ -129,7 +129,7 @@ impl server::Handler for Connection {
     ) -> Result<(), Self::Error> {
         if !self.authenticated || self.channels.len() >= 8 {
             reply
-                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .reject(hatos_russh::ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
             return Ok(());
         }
@@ -161,7 +161,7 @@ impl server::Handler for Connection {
         rows: u32,
         _: u32,
         _: u32,
-        _: &[(russh::Pty, u32)],
+        _: &[(hatos_russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if let Some(context) = self.channels.get_mut(&channel)
@@ -219,24 +219,24 @@ impl server::Handler for Connection {
     }
 }
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use russh::server::Server as _;
+    use hatos_russh::server::Server as _;
     let authorized = Arc::new(crate::keys::authorized(std::path::Path::new(
         "/etc/ssh/authorized_keys",
     ))?);
     if authorized.is_empty() {
         return Err("no authorized SSH keys".into());
     }
-    let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
+    let host = hatos_russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
     let config = server::Config {
-        methods: [russh::MethodKind::PublicKey].as_slice().into(),
+        methods: [hatos_russh::MethodKind::PublicKey].as_slice().into(),
         max_auth_attempts: 5,
         keys: vec![host],
         inactivity_timeout: Some(Duration::from_secs(3600)),
         auth_rejection_time: Duration::from_millis(500),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        preferred: russh::Preferred {
-            kex: vec![russh::kex::CURVE25519].into(),
-            ..russh::Preferred::default()
+        preferred: hatos_russh::Preferred {
+            kex: vec![hatos_russh::kex::CURVE25519].into(),
+            ..hatos_russh::Preferred::default()
         },
         ..server::Config::default()
     };
@@ -254,10 +254,14 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_configured_user_and_key_are_authorized() -> Result<(), Box<dyn std::error::Error>> {
-        let trusted =
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
-        let other =
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
+        let trusted = hatos_russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            hatos_russh::keys::Algorithm::Ed25519,
+        )?;
+        let other = hatos_russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            hatos_russh::keys::Algorithm::Ed25519,
+        )?;
         let connection = Connection {
             authorized: Arc::new(vec![trusted.public_key().clone()]),
             authenticated: false,

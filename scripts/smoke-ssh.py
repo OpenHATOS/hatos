@@ -29,8 +29,8 @@ base = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(keys / 'id_ed25519'
         '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
         '-o', 'ConnectTimeout=5', '-o', 'HostKeyAlias=hatos',
         '-o', f'UserKnownHostsFile={keys / "known_hosts"}', '-o', 'StrictHostKeyChecking=yes']
-def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None):
-    argv = list(base)
+def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None, options=()):
+    argv = list(base) + list(options)
     if identity:
         argv[argv.index('-i') + 1] = str(identity)
     if terminal:
@@ -57,6 +57,11 @@ try:
         raise RuntimeError('hff did not rank the exact guest filename first: ' + repr(matches))
     if ssh('hff anything /no-such-directory').returncode == 0:
         raise RuntimeError('hff accepted a missing search directory')
+    # The guest's pure Rust ciphers must interoperate with OpenSSH's own implementations.
+    for cipher in ('chacha20-poly1305@openssh.com', 'aes256-gcm@openssh.com', 'aes256-ctr'):
+        result = ssh('uname -s', options=['-v', '-o', f'Ciphers={cipher}'])
+        if result.returncode or result.stdout.strip() != 'Linux' or f'cipher: {cipher}' not in result.stderr:
+            raise RuntimeError(f'SSH did not work with the {cipher} cipher: {result.stderr[-600:]}')
     found = success(ssh('hrg -n address /run/network.ready'))
     if not re.fullmatch(r'\d+:address=10\.0\.2\.15/24\n', found):
         raise RuntimeError('hrg did not find the guest address line: ' + repr(found))
@@ -135,7 +140,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, hff fuzzy file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, chacha20-poly1305/AES-256-GCM/AES-CTR ciphers, exec exit status, uutils pipeline, hff fuzzy file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()

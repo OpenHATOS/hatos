@@ -45,8 +45,7 @@ The GTK display backend is needed for the interactive GUI; inspect available
 backends with `qemu-system-aarch64 -display help`.
 
 The guest build needs no C library headers: guest packages are checked to be
-C-free with `just check-no-c`, except `hatos-sshd`, whose SSH crypto library
-still compiles C with `clang`.
+C-free with `just check-no-c`, which fails if any of them compiles C code.
 
 ## Obtain the source
 

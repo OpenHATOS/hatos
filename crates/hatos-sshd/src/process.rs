@@ -1,6 +1,6 @@
 //! Per-channel child lifecycle and bounded asynchronous stream forwarding.
 use crate::pty;
-use russh::{
+use hatos_russh::{
     Channel, ChannelId,
     server::{Handle, Msg},
 };

@@ -145,11 +145,13 @@ For failures, use [troubleshooting](troubleshooting.md).
 
 `just check-no-c` runs `cargo check` for the guest target with the target C
 compiler replaced by `/bin/false`, for the guest packages that have been made
-C-free. Any build script that compiles C fails the check. `hatos-sshd` is not yet in the list.
+C-free. Any build script that compiles C fails the check. All guest packages are in the list.
 
 `crates/hatos-rg` and `crates/hatos-ff` also have host tests
 (`cargo test -p hatos-rg -p hatos-ff`) that run the `hrg` and `hff` binaries against
-a temporary tree, and `crates/hatos-ff-search` carries 253 inline unit tests.
+a temporary tree, and `crates/hatos-ff-search` carries 253 inline unit tests. `crates/hatos-russh` carries
+236, including tests that compare its pure Rust ciphers with `ring` byte for byte
+(`ring` is a dev-dependency only).
 
 ## Network and SSH
 

@@ -1,0 +1,26 @@
+# Changes from upstream russh 0.65.4
+
+Base: `russh` 0.65.4 from crates.io, <https://github.com/warp-tech/russh>,
+licensed Apache-2.0. Every modified file opens with, or contains, a `HATOS:`
+comment. This list satisfies the Apache-2.0 requirement to state changes.
+
+| Area | Change | Why |
+| --- | --- | --- |
+| Name | Package `hatos-russh`, library `hatos_russh` (upstream: `russh`) | A modified copy must not share the upstream name |
+| `Cargo.toml` | Removed the `ring`, `aws-lc-rs` and `_bench` features and the `ring`, `aws-lc-rs`, `criterion` dependencies. Added `aes-gcm`, `chacha20` (`legacy`), `poly1305`. Removed examples, benches and upstream integration tests. `ring` is a dev-dependency used only by cross-check tests | `ring` and `aws-lc-rs` compile C and assembly |
+| `src/cipher/gcm.rs` | Rewritten on `aes-gcm`. Same nonce handling, packet layout and padding as upstream | AES-GCM came from `ring`/`aws-lc-rs` |
+| `src/cipher/chacha20poly1305.rs` | Rewritten on `chacha20` (64-bit nonce variant) and `poly1305`, following OpenSSH's PROTOCOL.chacha20poly1305. Tag comparison is constant time | `chacha20-poly1305@openssh.com` came from `ring`/`aws-lc-rs` |
+| `src/cipher/mod.rs` | The two AES-GCM key sizes are local constants instead of `ring` statics | |
+| `src/lib.rs` | Removed the `compile_error!` that demanded a `ring` or `aws-lc-rs` feature, and the matching `cfg` | There is one backend now |
+| `src/lib.rs` | The `deny(clippy::unwrap_used, expect_used, indexing_slicing, panic)` attribute applies outside tests only (`cfg_attr(not(test), ...)`) | Upstream's own test code violates it, so `cargo clippy --all-targets` failed |
+| `Cargo.toml` `[lib]` | `doctest = false`. Doc examples name `hatos_russh` but are not compiled | The examples need fixture files and dev-dependencies (`tokio-stream`, `russh-sftp`) that are not vendored |
+| `src/helpers.rs` | `map_err` and one test are no longer behind a backend `cfg` | Same |
+| `Cargo.toml` `[lints]` | Workspace lints do not apply | Keeps vendored code close to upstream |
+| Formatting | `cargo fmt` applied to files that were edited | The workspace enforces `cargo fmt --check` |
+
+Added tests: `cipher::gcm::tests` and `cipher::chacha20poly1305::tests`, which
+compare the new ciphers with `ring` on the same keys and packets and check
+tamper rejection.
+
+Unchanged: key exchange, authentication, channels, key formats, the remaining
+ciphers (AES-CTR/CBC, 3DES), MACs, compression and the client and server.

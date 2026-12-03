@@ -35,6 +35,8 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
 - **🔐 Built-in SSH server** — public-key login, remote exec, and PTY shell
 - **📦 Static and tiny** — musl binaries in an initramfs, no disk image
+- **🔒 C-free HATOS packages** — `just check-no-c` fails if any listed guest package compiles C; vendored
+  ripgrep, FFF and russh builds are renamed `hrg`, `hff` and `hatos-russh`
 - **🧪 Scripted QEMU checks** — boot, input, launcher, and SSH smoke tests
 
 ## 🚀 Quick Start
@@ -195,6 +197,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
+| `crates/hatos-russh` | HATOS build of russh with pure Rust ciphers instead of `ring` |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `crates/hatos-ff` | `hff`: fuzzy file path search CLI |
 | `crates/hatos-ff-search` | HATOS build of the FFF search engine, modified to remove C dependencies |
@@ -264,6 +267,8 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [musl libc](https://musl.libc.org) for static linking
 - [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
+- [russh](https://github.com/warp-tech/russh) by Pierre-Étienne Meunier and contributors:
+  `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
