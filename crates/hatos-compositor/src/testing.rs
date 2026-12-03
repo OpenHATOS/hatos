@@ -1206,3 +1206,53 @@ mod launch {
         }
     }
 }
+
+mod admission {
+    use super::*;
+    mod negative {
+        use super::*;
+        #[test]
+        fn unexpected_client_is_logged_and_disconnected_without_ending_session() {
+            use std::io::Read as _;
+            let display = wayland_server::Display::<State>::new().unwrap();
+            let handle = display.handle();
+            let (server, mut peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let client = display
+                .handle()
+                .insert_client(server, Arc::new(()))
+                .unwrap();
+            let mut state = State::default();
+            let mut messages = Vec::new();
+            let result = admit_client(
+                &client,
+                &handle,
+                &HashMap::new(),
+                &mut state,
+                &mut |message| messages.push(message.to_owned()),
+            );
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(messages, ["APP REJECT: unexpected Wayland client PID"]);
+            assert!(state.windows.is_empty());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut byte = [0];
+            loop {
+                match peer.read(&mut byte) {
+                    Ok(0) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "peer remained connected");
+                        std::thread::yield_now();
+                    }
+                    other => panic!("expected closed connection, got {other:?}"),
+                }
+            }
+            let (server2, _peer2) = UnixStream::pair().unwrap();
+            assert!(
+                display
+                    .handle()
+                    .insert_client(server2, Arc::new(()))
+                    .is_ok()
+            );
+        }
+    }
+}
