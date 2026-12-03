@@ -1451,29 +1451,34 @@ mod tests {
             fn request_flood_is_bounded_per_tick() {
                 let dir = tempfile::tempdir().unwrap();
                 let (server, client) = sockets();
-                for _ in 0..100 {
+                for _ in 0..4 {
                     client.send(b"bogus").unwrap();
                 }
                 let mut state = State::default();
                 let mut apps = HashMap::new();
                 let mut messages = Vec::new();
-                launch_requests_with_log(
+                launch_requests_with_limit(
                     &server,
                     &mut apps,
                     &mut state,
                     dir.path(),
                     &mut |_| panic!("unknown app spawned"),
                     &mut |message| messages.push(message.to_owned()),
+                    3,
                 )
                 .unwrap();
-                assert_eq!(messages, vec!["APP REJECT: unknown application"; 32]);
+                assert_eq!(messages, vec!["APP REJECT: unknown application"; 3]);
                 let mut buf = [0; 128];
                 let mut remaining = 0;
                 while server.recv(&mut buf).is_ok() {
                     remaining += 1;
                 }
-                assert_eq!(remaining, 68);
+                assert_eq!(remaining, 1);
                 assert!(apps.is_empty());
+            }
+            #[test]
+            fn production_launch_limit_is_32() {
+                assert_eq!(LAUNCH_REQUEST_LIMIT, 32);
             }
             #[test]
             fn children_do_not_inherit_the_notify_socket() {
