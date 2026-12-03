@@ -644,3 +644,21 @@ forwarding thread directly on bare-metal Pi 3 B silicon:
   (the bench user is not in the `input` group; text would also have gone to the
   focused desktop window). Pi-side behaviour is still blocked by the kernel's
   High-Speed-only enumeration, and the Pi has not been rebooted with the injector attached.
+
+## 2026-12-03 03:12 EST — HID Injector: Deferred Review Findings Fixed
+
+- Moved command execution out of `main.rs` into a host-testable `Engine` behind a small
+  `Sink` trait (async fn in trait, mock sink in tests). That made the following
+  testable, each written test-first: a failed `DOWN` or `UP` no longer leaves the
+  key-state wrong; `KEY` and `TYPE` no longer release modifiers or keys they did not
+  press; a failed press sends no release and does not wait; a failed release is
+  retried once; `TYPE` keeps leading and trailing spaces; a UART read error discards
+  the partial line instead of joining two fragments.
+- `hid.py` skips blank stdin lines, opens ports through `serial_for_url` (so `main()` and
+  `open_port` are tested against `loop://` and a fake), and the descriptor balance test
+  now walks real HID items instead of counting raw 0xA1/0xC0 bytes (that one went green
+  at once, because it only strengthens the checking).
+- Hardware (flashed): `ERR line too long` and `ERR not utf-8`, which had never run on
+  hardware, reply correctly; 128-byte lines are accepted and 129 are refused; huge `MOUSE`
+  deltas are refused; `STATUS usb=configured` and `KEY`, `DOWN`, `UP`, `MOUSE`, `RELEASE`
+  answer `OK` on the Linux host. Input events still not observed.

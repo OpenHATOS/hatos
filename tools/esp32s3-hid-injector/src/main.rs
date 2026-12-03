@@ -20,10 +20,9 @@ use esp_hal::uart::{Config as UartConfig, Uart};
 use esp_hal::usb::otg::Usb;
 use esp_hal::usb::otg::embassy_usb_device::{Config as OtgConfig, Driver};
 use esp32s3_hid_injector::descriptors::{KEYBOARD_REPORT_DESCRIPTOR, MOUSE_REPORT_DESCRIPTOR};
-use esp32s3_hid_injector::keymap::{char_key, keycode};
+use esp32s3_hid_injector::engine::{Engine, Failure, Sink};
 use esp32s3_hid_injector::line::{Line, LineBuffer};
-use esp32s3_hid_injector::protocol::{Command, ParseError, parse};
-use esp32s3_hid_injector::report::{KeyboardState, MouseState, split_motion};
+use esp32s3_hid_injector::protocol::{ParseError, parse};
 use esp32s3_hid_injector::usbstate::UsbState;
 use static_cell::StaticCell;
 
@@ -40,7 +39,6 @@ type OtgDriver = Driver<'static>;
 type KbdWriter = HidWriter<'static, OtgDriver, 8>;
 type MouseWriter = HidWriter<'static, OtgDriver, 3>;
 
-const TAP_MS: u64 = 10;
 const WRITE_TIMEOUT_MS: u64 = 200;
 
 static USB_STATE: UsbState = UsbState::new();
@@ -84,111 +82,43 @@ impl RequestHandler for HidRequests {
     }
 }
 
-/// Why a command failed.
-enum Failure {
-    Msg(&'static str),
-    Unmappable(usize),
-}
-
-struct Ctx {
+/// The real USB endpoints behind the engine's [`Sink`].
+struct Hardware {
     kbd: KbdWriter,
     mouse: MouseWriter,
-    keys: KeyboardState,
-    buttons: MouseState,
 }
 
-impl Ctx {
-    async fn send<const N: usize>(
-        writer: &mut HidWriter<'static, OtgDriver, N>,
-        report: &[u8],
-    ) -> Result<(), Failure> {
-        if !usb_ready() {
-            return Err(Failure::Msg("usb not configured"));
-        }
-        match with_timeout(
-            Duration::from_millis(WRITE_TIMEOUT_MS),
-            writer.write(report),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(Failure::Msg("usb write failed")),
-            Err(_) => Err(Failure::Msg("usb write timeout")),
-        }
+async fn send<const N: usize>(
+    writer: &mut HidWriter<'static, OtgDriver, N>,
+    report: &[u8],
+) -> Result<(), &'static str> {
+    if !usb_ready() {
+        return Err("usb not configured");
     }
-
-    async fn send_keys(&mut self) -> Result<(), Failure> {
-        let report = self.keys.report();
-        Self::send(&mut self.kbd, &report).await
+    match with_timeout(
+        Duration::from_millis(WRITE_TIMEOUT_MS),
+        writer.write(report),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err("usb write failed"),
+        Err(_) => Err("usb write timeout"),
     }
+}
 
-    async fn send_mouse(&mut self, dx: i8, dy: i8) -> Result<(), Failure> {
-        let report = self.buttons.report(dx, dy);
-        Self::send(&mut self.mouse, &report).await
+impl Sink for Hardware {
+    async fn keyboard(&mut self, report: [u8; 8]) -> Result<(), &'static str> {
+        send(&mut self.kbd, &report).await
     }
-
-    async fn tap(&mut self, usage: u8, modifiers: u8) -> Result<(), Failure> {
-        self.keys
-            .press(usage, modifiers)
-            .map_err(|_| Failure::Msg("too many keys held"))?;
-        let down = self.send_keys().await;
-        Timer::after_millis(TAP_MS).await;
-        self.keys.release(usage, modifiers);
-        down?;
-        self.send_keys().await
+    async fn mouse(&mut self, report: [u8; 3]) -> Result<(), &'static str> {
+        send(&mut self.mouse, &report).await
     }
-
-    async fn run(&mut self, cmd: Command<'_>) -> Result<&'static str, Failure> {
-        match cmd {
-            Command::Ping => return Ok("PONG"),
-            Command::Status => return Ok(USB_STATE.status()),
-            Command::Release => {
-                self.keys.release_all();
-                self.buttons.release_all();
-                self.send_keys().await?;
-                self.send_mouse(0, 0).await?;
-            }
-            Command::Key(name) => {
-                let (usage, modifiers) = keycode(name).ok_or(Failure::Msg("unknown key"))?;
-                self.tap(usage, modifiers).await?;
-            }
-            Command::Down(name) => {
-                let (usage, modifiers) = keycode(name).ok_or(Failure::Msg("unknown key"))?;
-                self.keys
-                    .press(usage, modifiers)
-                    .map_err(|_| Failure::Msg("too many keys held"))?;
-                self.send_keys().await?;
-            }
-            Command::Up(name) => {
-                let (usage, modifiers) = keycode(name).ok_or(Failure::Msg("unknown key"))?;
-                self.keys.release(usage, modifiers);
-                self.send_keys().await?;
-            }
-            Command::Type(text) => {
-                if let Some(i) = text.chars().position(|c| char_key(c).is_none()) {
-                    return Err(Failure::Unmappable(i));
-                }
-                for c in text.chars() {
-                    if let Some((usage, modifiers)) = char_key(c) {
-                        self.tap(usage, modifiers).await?;
-                    }
-                }
-            }
-            Command::Mouse { dx, dy } => {
-                for (sx, sy) in split_motion(dx, dy) {
-                    self.send_mouse(sx, sy).await?;
-                }
-            }
-            Command::Click(button) => {
-                self.buttons.press(button);
-                let down = self.send_mouse(0, 0).await;
-                Timer::after_millis(TAP_MS).await;
-                self.buttons.release_all();
-                down?;
-                self.send_mouse(0, 0).await?;
-            }
-        }
-        Ok("OK")
+    async fn pause(&mut self, ms: u32) {
+        Timer::after_millis(u64::from(ms)).await;
+    }
+    fn status(&self) -> &'static str {
+        USB_STATE.status()
     }
 }
 
@@ -304,18 +234,19 @@ async fn main(spawner: Spawner) {
     .with_tx(peripherals.GPIO43)
     .into_async();
 
-    let mut ctx = Ctx {
-        kbd,
-        mouse,
-        keys: KeyboardState::new(),
-        buttons: MouseState::new(),
-    };
+    let mut engine = Engine::new(Hardware { kbd, mouse });
     let mut lines = LineBuffer::new();
 
     loop {
         let mut byte = [0u8; 1];
-        if !matches!(uart.read_async(&mut byte).await, Ok(1)) {
-            continue;
+        match uart.read_async(&mut byte).await {
+            Ok(1) => {}
+            Ok(_) => continue,
+            // Bytes were lost (RX FIFO overflow): never join the two fragments.
+            Err(_) => {
+                lines.poison();
+                continue;
+            }
         }
         let mut out = Reply {
             buf: [0; 64],
@@ -334,7 +265,7 @@ async fn main(spawner: Spawner) {
                 Err(e) => {
                     let _ = write!(out, "ERR {}", e.reason());
                 }
-                Ok(cmd) => match ctx.run(cmd).await {
+                Ok(cmd) => match engine.run(cmd).await {
                     Ok(reply) => {
                         let _ = out.write_str(reply);
                     }

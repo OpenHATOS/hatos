@@ -55,14 +55,14 @@ impl ParseError {
 ///
 /// Returns a [`ParseError`] describing why the line is not a valid command.
 pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
-    let line = line.trim();
-    if line.is_empty() {
+    // Only the line ending is stripped here: `TYPE` keeps the spaces after its
+    // single separator so text with leading or trailing spaces can be typed.
+    let line = line.trim_end_matches(['\r', '\n']).trim_start();
+    if line.trim().is_empty() {
         return Err(ParseError::Empty);
     }
-    let (name, rest) = match line.split_once(char::is_whitespace) {
-        Some((name, rest)) => (name, rest.trim_start()),
-        None => (line, ""),
-    };
+    let (name, raw_rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let rest = raw_rest.trim();
     let arg = |rest: &'_ str| -> Result<(), ParseError> {
         if rest.is_empty() {
             Err(ParseError::MissingArgument)
@@ -77,8 +77,8 @@ pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
     } else if name.eq_ignore_ascii_case("RELEASE") {
         Ok(Command::Release)
     } else if name.eq_ignore_ascii_case("TYPE") {
-        arg(rest)?;
-        Ok(Command::Type(rest))
+        arg(raw_rest)?;
+        Ok(Command::Type(raw_rest))
     } else if name.eq_ignore_ascii_case("KEY") {
         arg(rest)?;
         Ok(Command::Key(first_word(rest)))
@@ -147,6 +147,15 @@ mod tests {
     #[test]
     fn type_keeps_rest_of_line_verbatim() {
         assert_eq!(parse("TYPE hello world"), Ok(Command::Type("hello world")));
+    }
+
+    #[test]
+    fn type_keeps_leading_and_trailing_spaces() {
+        assert_eq!(parse("TYPE hello "), Ok(Command::Type("hello ")));
+        assert_eq!(parse("TYPE  indented"), Ok(Command::Type(" indented")));
+        assert_eq!(parse("TYPE hello \r"), Ok(Command::Type("hello ")));
+        assert_eq!(parse("TYPE  "), Ok(Command::Type(" ")));
+        assert_eq!(parse("TYPE "), Err(ParseError::MissingArgument));
     }
 
     #[test]

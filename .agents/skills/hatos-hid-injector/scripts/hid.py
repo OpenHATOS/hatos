@@ -96,9 +96,9 @@ def run_lines(ser, lines):
 def open_port(path, timeout):
     import serial  # pyserial
 
-    ser = serial.Serial()
-    ser.port, ser.baudrate, ser.timeout = path, BAUD, timeout
-    ser.dtr = False  # avoid resetting the board through the CH340 auto-reset lines
+    ser = serial.serial_for_url(path, do_not_open=True)  # plain paths and loop:// URLs
+    ser.baudrate, ser.timeout = BAUD, timeout
+    ser.dtr = False  # best effort: the CH340 driver still resets the board on open
     ser.rts = False
     ser.open()
     return ser
@@ -115,6 +115,7 @@ def main(argv=None):
     lines = []
     for item in args.lines:
         lines += [ln.rstrip("\n") for ln in sys.stdin] if item == "-" else [item]
+    lines = [ln for ln in lines if ln.strip()]  # the injector does not answer blank lines
     ser = open_port(args.port, args.timeout)
     try:
         time.sleep(0.2)

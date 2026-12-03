@@ -43,10 +43,50 @@ mod tests {
 
     #[test]
     fn collections_are_balanced() {
+        assert_eq!(collection_depth(KEYBOARD_REPORT_DESCRIPTOR), Some(0));
+        assert_eq!(collection_depth(MOUSE_REPORT_DESCRIPTOR), Some(0));
+    }
+
+    #[test]
+    fn depth_parser_ignores_data_bytes_that_look_like_tags() {
+        // Logical Minimum with data byte 0xA1, then a real collection and its end.
+        assert_eq!(collection_depth(&[0x15, 0xA1, 0xA1, 0x01, 0xC0]), Some(0));
+        // A lone data byte 0xC0 after Logical Maximum must not close anything.
+        assert_eq!(collection_depth(&[0xA1, 0x01, 0x25, 0xC0]), Some(1));
+    }
+
+    #[test]
+    fn depth_parser_rejects_an_item_that_runs_off_the_end() {
+        assert_eq!(collection_depth(&[0x05]), None);
+    }
+
+    #[test]
+    fn descriptors_walk_to_the_end_without_leftover_bytes() {
         for d in [KEYBOARD_REPORT_DESCRIPTOR, MOUSE_REPORT_DESCRIPTOR] {
-            let opens = d.iter().fold(0, |n, b| n + usize::from(*b == 0xA1));
-            let closes = d.iter().fold(0, |n, b| n + usize::from(*b == 0xC0));
-            assert_eq!(opens, closes);
+            assert!(collection_depth(d).is_some());
         }
+    }
+
+    /// Walk the short items of a HID descriptor and return the final collection
+    /// depth, or `None` when an item's data runs past the end.
+    fn collection_depth(d: &[u8]) -> Option<i32> {
+        let (mut i, mut depth) = (0, 0);
+        while i < d.len() {
+            let prefix = d[i];
+            let size = match prefix & 0x03 {
+                3 => 4,
+                n => usize::from(n),
+            };
+            if i + 1 + size > d.len() {
+                return None;
+            }
+            match prefix & 0xFC {
+                0xA0 => depth += 1, // Main item: Collection
+                0xC0 => depth -= 1, // Main item: End Collection
+                _ => {}
+            }
+            i += 1 + size;
+        }
+        Some(depth)
     }
 }

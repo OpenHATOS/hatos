@@ -47,8 +47,8 @@ echo "KEY a" | .agents/skills/hatos-hid-injector/scripts/hid.py -
 | --- | --- |
 | `PING` / `STATUS` | `PONG` / `STATUS usb=configured\|unconfigured\|suspended` |
 | `KEY <name>` | Press and release. Names: one ASCII character, `enter`, `esc`, `tab`, `space`, `backspace`, arrows, `f1` to `f12`, `ctrl`, `shift`, `alt`, `gui` |
-| `DOWN <name>` / `UP <name>` | Hold or release |
-| `TYPE <text>` | Printable ASCII only. A bad character gives `ERR unmappable <index>` and types nothing |
+| `DOWN <name>` / `UP <name>` | Hold or release. `UP` releases the modifier the name implies: pair `DOWN A` with `UP A` or `UP shift`, not `UP a`. `KEY` and `TYPE` leave already-held keys held |
+| `TYPE <text>` | Printable ASCII only, everything after one space (leading and trailing spaces included). A bad character gives `ERR unmappable <index>` and types nothing |
 | `MOUSE <dx> <dy>` | Relative motion, each axis at most 32767 in absolute value; split into steps of at most 127 |
 | `CLICK left\|right\|middle` | Press and release |
 | `RELEASE` | Release everything |

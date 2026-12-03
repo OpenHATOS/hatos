@@ -97,5 +97,58 @@ class RunLinesTests(unittest.TestCase):
         self.assertIn("no reply", out)
 
 
+class MainTests(unittest.TestCase):
+    """hid.main() with the serial port replaced by a scripted fake."""
+
+    def run_main(self, argv, replies, stdin=""):
+        ser = FakeSerial(replies)
+        ser.close = lambda: None
+        out, err = io.StringIO(), io.StringIO()
+        saved = (hid.open_port, sys.stdin)
+        hid.open_port = lambda path, timeout: ser
+        sys.stdin = io.StringIO(stdin)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = hid.main(argv)
+        finally:
+            hid.open_port, sys.stdin = saved
+        return rc, out.getvalue(), err.getvalue(), ser
+
+    def test_runs_lines_and_returns_zero(self):
+        rc, out, _, ser = self.run_main(["PING", "KEY a"], [b"PONG\r\n", b"PONG\r\n", b"OK\r\n"])
+        self.assertEqual(rc, 0)
+        self.assertIn(b"KEY a\n", ser.written)
+
+    def test_err_reply_returns_one(self):
+        rc, *_ = self.run_main(["MOUSE x 1"], [b"PONG\r\n", b"ERR bad number\r\n"])
+        self.assertEqual(rc, 1)
+
+    def test_no_pong_returns_one_with_a_message(self):
+        rc, _, err, _ = self.run_main(["KEY a"], [])
+        self.assertEqual(rc, 1)
+        self.assertIn("did not answer PING", err)
+
+    def test_wait_usb_timeout_returns_one(self):
+        replies = [b"PONG\r\n"] + [b"STATUS usb=unconfigured\r\n"] * 100
+        rc, _, err, _ = self.run_main(["--wait-usb", "0.05", "KEY a"], replies)
+        self.assertEqual(rc, 1)
+        self.assertIn("usb not configured", err)
+
+    def test_stdin_lines_skip_blank_lines(self):
+        rc, _, _, ser = self.run_main(["-"], [b"PONG\r\n", b"OK\r\n"], stdin="KEY a\n\n  \n")
+        self.assertEqual(rc, 0)
+        self.assertEqual(ser.written, [b"PING\n", b"KEY a\n"])  # no empty line sent
+
+
+class OpenPortTests(unittest.TestCase):
+    def test_opens_a_loopback_port_without_asserting_modem_lines(self):
+        ser = hid.open_port("loop://", 0.1)
+        try:
+            self.assertTrue(ser.is_open)
+            self.assertEqual(ser.baudrate, hid.BAUD)
+        finally:
+            ser.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod descriptors;
+pub mod engine;
 pub mod keymap;
 pub mod line;
 pub mod protocol;

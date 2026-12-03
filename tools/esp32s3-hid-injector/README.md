@@ -32,8 +32,13 @@ case-insensitive. Every command gets one reply line.
 
 `<name>` is one printable ASCII character (`a`, `A`, `!`), or `enter`, `esc`, `tab`,
 `space`, `backspace`, `up`, `down`, `left`, `right`, `f1` to `f12`, and the modifiers
-`ctrl`, `shift`, `alt`, `gui`. `TYPE` and the other commands trim leading and trailing
-whitespace. Errors reply `ERR <reason>`: `unknown command`,
+`ctrl`, `shift`, `alt`, `gui`. Commands other than `TYPE` ignore extra whitespace.
+`TYPE` types everything after the single space that follows it, including leading
+and trailing spaces (only the line ending is dropped). `KEY` and `TYPE` leave keys and
+modifiers that were already held (`DOWN shift`, then `KEY A`) held. `UP` releases the
+key and the modifier its name implies, so `DOWN A` pairs with `UP A` (or `UP shift`),
+not `UP a`. A failed `DOWN` or `UP` leaves the held-key state unchanged, a failed
+release report is retried once, and a failed press sends no release. Errors reply `ERR <reason>`: `unknown command`,
 `missing argument`, `bad number` (also a `MOUSE` delta beyond 32767), `bad button`, `unknown key`, `too many keys held`,
 `unmappable <index>` (nothing is typed), `line too long` (over 128 bytes),
 `not utf-8`, `usb not configured`, `usb write timeout`, `usb write failed`. Empty
@@ -63,12 +68,16 @@ is not printed because UART0 carries the protocol.
 
 ## Tested
 
-- 40 host unit tests (parser, key map, HID reports, motion splitting, descriptors,
-  USB state, line assembly including over-long and non-UTF-8 lines).
+- 61 host unit tests (parser, key map, HID reports, motion splitting, descriptors,
+  USB state, line assembly, and command execution against a mock USB sink, including
+  press and release ordering, held-modifier handling, rollback on failed sends,
+  and release retry).
 - Clippy with `-D warnings` for the host and the ESP32-S3 target.
 - Flashed on the bench board (ESP32-S3 QFN56 rev v0.2). `PING`, `STATUS`, and the
   `ERR` replies (unknown command, missing argument, bad number, unmappable
-  character) behave as listed above over the real CH340 UART.
+  character, `line too long` for 129 bytes with exactly 128 accepted, `not utf-8`,
+  huge `MOUSE` deltas including `-2147483648`) behave as listed above over the real
+  CH340 UART.
 - **Enumeration on a real host (Kudzu, Linux, xHCI).** The ESP's native USB port on a
   Kudzu hub port enumerates as `1209:0001` "HATOS HID Injector" at Full Speed with two
   HID interfaces (boot subclass, protocols keyboard and mouse, 8-byte endpoints, 10 ms
@@ -95,6 +104,6 @@ is not printed because UART0 carries the protocol.
   report is accepted and ignored.
 - US key layout, printable ASCII only. Six keys at once at most.
 - Report timing is a fixed 10 ms press, not tuned against a real driver.
-- Known rough edges (deferred review findings): a UART read error can join two line
-  fragments; a failed `DOWN` leaves the key in state; `KEY` and `TYPE` release
-  modifiers they did not press (`DOWN shift` then `KEY A` drops the held shift).
+- A UART read error (RX FIFO overflow) discards the partial line and replies
+  `ERR line too long` at the next newline. Covered by a host test, not provoked on
+  hardware.

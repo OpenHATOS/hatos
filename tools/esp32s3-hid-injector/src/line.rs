@@ -34,6 +34,16 @@ impl LineBuffer {
         }
     }
 
+    /// Bytes were lost (a UART read error): the partial line can no longer be
+    /// trusted, so report it as too long at the next newline.
+    pub fn poison(&mut self) {
+        if self.done {
+            self.len = 0;
+            self.done = false;
+        }
+        self.overflow = true;
+    }
+
     /// Feed one byte. Returns a [`Line`] when the byte is a newline.
     pub fn push(&mut self, byte: u8) -> Option<Line<'_>> {
         if self.done {
@@ -129,6 +139,17 @@ mod tests {
     fn invalid_utf8_is_reported() {
         let mut b = LineBuffer::new();
         assert_eq!(feed(&mut b, &[0xFF, 0xFE, b'\n']), Some(Line::NotUtf8));
+        assert_eq!(feed(&mut b, b"PING\n"), Some(Line::Text("PING")));
+    }
+
+    #[test]
+    fn poison_discards_the_partial_line_so_fragments_never_join() {
+        let mut b = LineBuffer::new();
+        for byte in b"TYPE hel" {
+            assert!(b.push(*byte).is_none());
+        }
+        b.poison(); // a UART read error lost bytes
+        assert_eq!(feed(&mut b, b"lo\n"), Some(Line::TooLong));
         assert_eq!(feed(&mut b, b"PING\n"), Some(Line::Text("PING")));
     }
 }
