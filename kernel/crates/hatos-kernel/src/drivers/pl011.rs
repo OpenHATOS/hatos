@@ -14,6 +14,7 @@ const IBRD: usize = 0x24;
 const FBRD: usize = 0x28;
 const LCRH: usize = 0x2c;
 const CR: usize = 0x30;
+const IFLS: usize = 0x34;
 const IMSC: usize = 0x38;
 const ICR: usize = 0x44;
 
@@ -74,6 +75,7 @@ impl Pl011 {
     /// Enable PL011 receive and receive-timeout interrupts (`RXIM | RTIM`).
     pub fn enable_rx_irq(&mut self) {
         arch::dsb_sy();
+        self.write_reg(IFLS, 0b001 << 3); // 1/4 FIFO (4 bytes) RX watermark
         self.write_reg(ICR, 0x7ff);
         self.write_reg(IMSC, IMSC_RXIM | IMSC_RTIM);
         arch::dsb_sy();

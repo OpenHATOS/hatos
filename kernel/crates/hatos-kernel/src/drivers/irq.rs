@@ -14,11 +14,12 @@ const LOCAL_IRQ_SOURCE: usize = 0x60;
 const LOCAL_CNTPNSIRQ_BIT: u32 = 1 << 1;
 const LOCAL_GPU_IRQ_BIT: u32 = 1 << 8;
 
-const ARMCTRL_IRQ_PENDING_2: usize = 0x208;
-const ARMCTRL_ENABLE_IRQS_2: usize = 0x214;
-const ARMCTRL_DISABLE_IRQS_1: usize = 0x21c;
-const ARMCTRL_DISABLE_IRQS_2: usize = 0x220;
-const ARMCTRL_DISABLE_BASIC: usize = 0x224;
+// Offsets relative to the BCM2835 armctrl-ic base (`0x3f00_b200`, size `0x200`).
+const ARMCTRL_IRQ_PENDING_2: usize = 0x08;
+const ARMCTRL_ENABLE_IRQS_2: usize = 0x14;
+const ARMCTRL_DISABLE_IRQS_1: usize = 0x1c;
+const ARMCTRL_DISABLE_IRQS_2: usize = 0x20;
+const ARMCTRL_DISABLE_BASIC: usize = 0x24;
 /// BCM2835 GPU IRQ 57 (PL011 UART0) = bit 25 in IRQ bank 2 (`57 - 32`).
 const UART0_IRQ_BANK2_BIT: u32 = 1 << 25;
 
