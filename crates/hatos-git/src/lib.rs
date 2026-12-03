@@ -74,3 +74,7 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
     index.write(gix::index::write::Options::default(), Default::default())?;
     Ok(())
 }
+
+#[allow(dead_code)]
+#[path = "net/http.rs"]
+mod net_http;
