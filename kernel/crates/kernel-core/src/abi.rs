@@ -26,6 +26,7 @@ pub mod errno {
     pub const ERANGE: i64 = 34;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
+    pub const ELOOP: i64 = 40;
     pub const ENOTSOCK: i64 = 88;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
@@ -41,18 +42,27 @@ pub mod errno {
 /// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
 pub mod nr {
     pub const GETCWD: u64 = 17;
+    pub const EVENTFD2: u64 = 19;
+    pub const EPOLL_CREATE1: u64 = 20;
+    pub const EPOLL_CTL: u64 = 21;
+    pub const EPOLL_PWAIT: u64 = 22;
     pub const DUP: u64 = 23;
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
+    pub const SYMLINKAT: u64 = 36;
+    pub const RENAMEAT: u64 = 38;
     pub const MOUNT: u64 = 40;
     pub const STATFS: u64 = 43;
     pub const FTRUNCATE: u64 = 46;
+    pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
+    pub const FCHOWNAT: u64 = 54;
+    pub const FCHOWN: u64 = 55;
     pub const OPENAT: u64 = 56;
     pub const CLOSE: u64 = 57;
     pub const PIPE2: u64 = 59;
@@ -64,13 +74,16 @@ pub mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PSELECT6: u64 = 72;
     pub const PPOLL: u64 = 73;
+    pub const SPLICE: u64 = 76;
     pub const READLINKAT: u64 = 78;
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
     pub const SYNC: u64 = 81;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
+    pub const WAITID: u64 = 95;
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
@@ -91,6 +104,8 @@ pub mod nr {
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
+    pub const UNAME: u64 = 160;
+    pub const GETRUSAGE: u64 = 165;
     pub const UMASK: u64 = 166;
     pub const PRCTL: u64 = 167;
     pub const GETPID: u64 = 172;
@@ -100,6 +115,7 @@ pub mod nr {
     pub const GETGID: u64 = 176;
     pub const GETEGID: u64 = 177;
     pub const GETTID: u64 = 178;
+    pub const SYSINFO: u64 = 179;
     pub const SOCKET: u64 = 198;
     pub const SOCKETPAIR: u64 = 199;
     pub const BIND: u64 = 200;
@@ -118,13 +134,18 @@ pub mod nr {
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
+    pub const FADVISE64: u64 = 223;
     pub const MPROTECT: u64 = 226;
     pub const MADVISE: u64 = 233;
     pub const ACCEPT4: u64 = 242;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
+    pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
+    pub const COPY_FILE_RANGE: u64 = 285;
     pub const STATX: u64 = 291;
+    pub const PIDFD_OPEN: u64 = 434;
+    pub const FACCESSAT2: u64 = 439;
 }
 
 /// ELF auxiliary vector (`auxv`) entry types.
@@ -244,6 +265,130 @@ pub mod poll {
     pub const POLLERR: i16 = 0x0008;
     pub const POLLHUP: i16 = 0x0010;
     pub const POLLNVAL: i16 = 0x0020;
+    pub const POLLRDHUP: i16 = 0x2000;
+}
+
+/// `epoll` control operations and event flags (`AArch64` Linux).
+pub mod epoll {
+    pub const EPOLL_CTL_ADD: u64 = 1;
+    pub const EPOLL_CTL_DEL: u64 = 2;
+    pub const EPOLL_CTL_MOD: u64 = 3;
+    pub const EPOLL_CLOEXEC: u64 = 0o200_0000;
+    pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLOUT: u32 = 0x0000_0004;
+    pub const EPOLLERR: u32 = 0x0000_0008;
+    pub const EPOLLHUP: u32 = 0x0000_0010;
+    pub const EPOLLRDHUP: u32 = 0x0000_2000;
+    pub const EPOLLONESHOT: u32 = 1 << 30;
+    pub const EPOLLET: u32 = 1 << 31;
+}
+
+/// `eventfd2` creation flags.
+pub mod eventfd {
+    pub const EFD_SEMAPHORE: u64 = 1;
+    pub const EFD_NONBLOCK: u64 = 0o4000;
+    pub const EFD_CLOEXEC: u64 = 0o200_0000;
+}
+
+/// Signal action flags and `sigprocmask` operations.
+pub mod signal {
+    pub const SIG_BLOCK: u64 = 0;
+    pub const SIG_UNBLOCK: u64 = 1;
+    pub const SIG_SETMASK: u64 = 2;
+    pub const SA_RESTORER: u64 = 0x0400_0000;
+    pub const SA_NODEFER: u64 = 0x4000_0000;
+    pub const SA_RESETHAND: u64 = 0x8000_0000;
+    pub const SIGINT: u32 = 2;
+    pub const SIGPIPE: u32 = 13;
+    pub const SIGCHLD: u32 = 17;
+    pub const SIGURG: u32 = 23;
+    pub const SIGWINCH: u32 = 28;
+}
+
+/// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub pad: u32,
+    pub data: u64,
+}
+
+/// Linux `AArch64` kernel `struct sigaction` passed to `rt_sigaction` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelSigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// Linux `AArch64` `struct winsize` for `TIOCGWINSZ` / `TIOCSWINSZ` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+/// Linux `AArch64` kernel `struct termios` for `TCGETS` / `TCSETS*` (`NCCS = 19`, 36 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Termios {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_line: u8,
+    pub c_cc: [u8; 19],
+}
+
+impl Default for Termios {
+    fn default() -> Self {
+        let mut cc = [0u8; 19];
+        cc[0] = 3; // VINTR = ^C
+        cc[1] = 28; // VQUIT = ^\
+        cc[2] = 127; // VERASE = DEL
+        cc[3] = 21; // VKILL = ^U
+        cc[4] = 4; // VEOF = ^D
+        cc[6] = 1; // VMIN = 1
+        Self {
+            c_iflag: 0x0500, // ICRNL | IXON
+            c_oflag: 0x0005, // OPOST | ONLCR
+            c_cflag: 0x00bf, // B38400 | CS8 | CREAD
+            c_lflag: 0x8a3b, // ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
+            c_line: 0,
+            c_cc: cc,
+        }
+    }
+}
+
+/// Linux `struct new_utsname` for `uname` (390 bytes = 6 × 65-byte NUL-terminated fields).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UtsName {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl Default for UtsName {
+    fn default() -> Self {
+        Self {
+            sysname: [0; 65],
+            nodename: [0; 65],
+            release: [0; 65],
+            version: [0; 65],
+            machine: [0; 65],
+            domainname: [0; 65],
+        }
+    }
 }
 
 /// `struct iovec` for `readv` / `writev`.
@@ -324,5 +469,11 @@ mod tests {
         assert_eq!(core::mem::size_of::<IoVec>(), 16);
         assert_eq!(core::mem::size_of::<Timespec>(), 16);
         assert_eq!(core::mem::size_of::<RLimit64>(), 16);
+        assert_eq!(core::mem::size_of::<EpollEvent>(), 16);
+        assert_eq!(core::mem::offset_of!(EpollEvent, data), 8);
+        assert_eq!(core::mem::size_of::<KernelSigAction>(), 32);
+        assert_eq!(core::mem::size_of::<WinSize>(), 8);
+        assert_eq!(core::mem::size_of::<Termios>(), 36);
+        assert_eq!(core::mem::size_of::<UtsName>(), 390);
     }
 }

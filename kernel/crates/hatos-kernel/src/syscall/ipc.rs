@@ -3,15 +3,15 @@
 use crate::{
     arch::uaccess,
     drivers,
-    ipc::{Pipe, UnixSocket},
+    ipc::{EpollInstance, EventFd, Pipe, UnixSocket},
     net::InetSocket,
     sched,
     sync::{IrqSpinLock, SpinLock},
     vfs::{self, FileObject, OpenFile},
 };
-use alloc::{string::String, sync::Arc, vec};
+use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use kernel_core::{
-    abi::{errno, open_flags, poll, sock},
+    abi::{EpollEvent, epoll, errno, eventfd, open_flags, poll, sock},
     vfs::normalize_path,
 };
 
@@ -306,7 +306,11 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 sched::check_pending_signals();
                 match u.lock().try_accept() {
                     Ok(s) => break s,
-                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => {
+                    Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
+                        if file.is_nonblocking() {
+                            return e;
+                        }
                         sched::sleep_ns(2_000_000);
                     }
                     Err(e) => return e,
@@ -326,7 +330,11 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 sched::check_pending_signals();
                 match inet.lock().try_accept() {
                     Ok(v) => break v,
-                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => {
+                    Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
+                        if file.is_nonblocking() {
+                            return e;
+                        }
                         sched::sleep_ns(2_000_000);
                     }
                     Err(e) => return e,
@@ -445,6 +453,7 @@ pub fn sys_recvfrom(
                         return i64::try_from(n).unwrap_or(i64::MAX);
                     }
                     Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
                         if file.is_nonblocking() || dontwait {
                             return -errno::EAGAIN;
                         }
@@ -479,6 +488,7 @@ pub fn sys_recvfrom(
                         return i64::try_from(n).unwrap_or(i64::MAX);
                     }
                     Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
                         if file.is_nonblocking() || dontwait {
                             return -errno::EAGAIN;
                         }
@@ -660,6 +670,136 @@ pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
         {
             return 0;
         }
-        sched::sleep_ns(2_000_000);
+        if sched::has_deliverable_signal() {
+            return -errno::EINTR;
+        }
+        sched::sleep_ns(1_000_000);
+    }
+}
+
+pub fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
+    let semaphore = (flags & eventfd::EFD_SEMAPHORE) != 0;
+    let cloexec = (flags & eventfd::EFD_CLOEXEC) != 0;
+    let status = if (flags & eventfd::EFD_NONBLOCK) != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    let efd = Arc::new(IrqSpinLock::new(EventFd::new(initval, semaphore)));
+    let file = OpenFile::new(FileObject::EventFd(efd), status);
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    i64::from(fds.lock().insert_from(0, file, cloexec))
+}
+
+pub fn sys_epoll_create1(flags: u64) -> i64 {
+    let cloexec = (flags & epoll::EPOLL_CLOEXEC) != 0;
+    let ep = Arc::new(SpinLock::new(EpollInstance::new()));
+    let file = OpenFile::new(FileObject::Epoll(ep), 0);
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    i64::from(fds.lock().insert_from(0, file, cloexec))
+}
+
+pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64 {
+    let (Ok(ep_i32), Ok(target_fd)) = (i32::try_from(epfd), i32::try_from(fd)) else {
+        return -errno::EBADF;
+    };
+    if ep_i32 == target_fd {
+        return -errno::EINVAL;
+    }
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let (ep_inst, target_file) = {
+        let table = fds.lock();
+        let Some(ep_entry) = table.get(ep_i32) else {
+            return -errno::EBADF;
+        };
+        let ep_inst = match &*ep_entry.file.object.lock() {
+            FileObject::Epoll(e) => e.clone(),
+            _ => return -errno::EINVAL,
+        };
+        let target_file = table.get(target_fd).map(|e| e.file);
+        (ep_inst, target_file)
+    };
+    let event = if op == epoll::EPOLL_CTL_DEL {
+        None
+    } else {
+        if event_va == 0 {
+            return -errno::EFAULT;
+        }
+        match uaccess::read_pod::<EpollEvent>(event_va) {
+            Ok(ev) => Some(ev),
+            Err(e) => return e,
+        }
+    };
+    ep_inst
+        .lock()
+        .ctl(op, target_fd, target_file, event)
+        .map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_epoll_pwait(epfd: u64, events_va: u64, maxevents: u64, timeout_ms: u64) -> i64 {
+    let Ok(ep_i32) = i32::try_from(epfd) else {
+        return -errno::EBADF;
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux epoll_pwait maxevents and timeout are 32-bit signed integers"
+    )]
+    let (max_i32, timeout_i32) = (maxevents as i32, timeout_ms as i32);
+    if max_i32 <= 0 {
+        return -errno::EINVAL;
+    }
+    let max_count = usize::try_from(max_i32).unwrap_or(1).min(256);
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let ep_inst = {
+        let table = fds.lock();
+        let Some(ep_entry) = table.get(ep_i32) else {
+            return -errno::EBADF;
+        };
+        match &*ep_entry.file.object.lock() {
+            FileObject::Epoll(e) => e.clone(),
+            _ => return -errno::EINVAL,
+        }
+    };
+
+    let deadline = if timeout_i32 < 0 {
+        None
+    } else {
+        let ns = u64::try_from(timeout_i32)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000);
+        Some(drivers::timer::uptime_ns().saturating_add(ns))
+    };
+
+    let mut ready = Vec::with_capacity(max_count.min(32));
+    loop {
+        sched::check_pending_signals();
+        ep_inst.lock().poll_ready(max_count, &mut ready);
+        if !ready.is_empty() {
+            for (idx, ev) in ready.iter().enumerate() {
+                let dst_va =
+                    events_va.saturating_add((idx * core::mem::size_of::<EpollEvent>()) as u64);
+                if let Err(err) = uaccess::write_pod(dst_va, ev) {
+                    return err;
+                }
+            }
+            return i64::try_from(ready.len()).unwrap_or(0);
+        }
+        if sched::has_deliverable_signal() {
+            return -errno::EINTR;
+        }
+        if let Some(end) = deadline
+            && drivers::timer::uptime_ns() >= end
+        {
+            return 0;
+        }
+        sched::sleep_ns(1_000_000);
     }
 }

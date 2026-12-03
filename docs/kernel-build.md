@@ -136,18 +136,24 @@ leaving `linux/` untouched. Its current tested capabilities include:
   `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
   preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
   `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
-- **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet & TLS Syslog:**
+- **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
   temperature in `/sys/class/thermal/thermal_zone0/temp`, USB HCD power),
   Synopsys DWC2 USB 2.0 Internal-DMA host + LAN9514 hub enumerator
   (`0x3f98_0000`), SMSC9514 (`0424:ec00`) USB Ethernet driver, in-kernel
-  `smoltcp` IPv4/DHCPv4/ICMP/TCP/UDP stack backing Linux `AF_INET` sockets,
-  `SO_ERROR`/`SO_RCVTIMEO`/`SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, and
-  `/sys/class/net/{lo,eth0}`, plus `CLONE_THREAD` pthreads, `futex` wait
-  timeouts, and `CLOCK_SETTIME`/`CLOCK_REALTIME` (verified on physical Pi 3 B
-  with DHCP lease, ICMP ping, UDP/TCP probes, `network.service` active, and
-  unmodified `hatos-init` mutual-TLS RFC 5424/5425 syslog forwarding into
-  Kudzu's `hatos-logd` SQLite collector).
+  `smoltcp` IPv4/DHCPv4/ICMP/TCP/UDP stack (4-socket listen backlog + loopback
+  fallback) backing Linux `AF_INET` sockets, `SO_ERROR`/`SO_RCVTIMEO`/
+  `SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, `/sys/class/net/{lo,eth0}`,
+  and HTTP/1.0 initramfs netboot (`hatos.net_initrd=IP:PORT/PATH`, ~11 MiB/s),
+  plus `CLONE_THREAD` pthreads, `futex`, `CLOCK_SETTIME`/`CLOCK_REALTIME`,
+  `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
+  `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
+  `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
+  `rt_sigprocmask`/`rt_sigreturn` trampoline). Verified on physical Pi 3 B with
+  DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
+  forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
+  `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
+  PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
 
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
@@ -162,27 +168,30 @@ driver skips Full-Speed devices behind the hub).
 Material limits of the current Rust kernel compared to Linux:
 - Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
   USB HID input yet (planned for Milestone 2).
-- No `epoll_*` or full Unix98 PTYs yet (`hatos-sshd` remains Linux-only until
-  those land), and QEMU USB CDC-Ethernet is not yet wired (SMSC9514 Ethernet is
-  tested on physical Pi 3 B hardware).
+- QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
+  loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
+  hardware).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
-- Milestone 1 headless boot + copper Ethernet + mutual-TLS syslog forwarding
-  (4 CPUs, PID 1, `hatos-console`, interactive shell, `/bin/hatosctl status`,
-  `network.service`, DHCPv4, ping, UDP/TCP, and RFC 5424/5425 TLS forwarding to
-  `hatos-logd`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2;
-  headless Milestone 1 + `hatos-uartboot` are also verified on QEMU `-M raspi3b`.
+- Headless Milestone 1 + copper Ethernet + HTTP netboot + mutual-TLS syslog +
+  full OpenSSH (`sshd.service`, `multi-user.target`, `console.target`) are
+  verified on a physical Raspberry Pi 3 Model B Rev 1.2; headless Milestone 1,
+  `hatos-uartboot`, `brush`/`coreutils` pipelines, and `hatos-sshd` startup are
+  also verified on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~250 KiB kernel-only Image (uses external DTB initrd)
+just build-rust-kernel-slim # fast ~290 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
+just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
+just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 
 [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the guest

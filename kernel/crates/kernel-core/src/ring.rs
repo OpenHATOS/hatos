@@ -36,6 +36,11 @@ impl RingBuf {
         self.data.len() >= self.capacity
     }
 
+    #[must_use]
+    pub fn free_space(&self) -> usize {
+        self.capacity.saturating_sub(self.data.len())
+    }
+
     /// Push a single byte if capacity remains, returning `true` on success.
     pub fn push(&mut self, byte: u8) -> bool {
         if self.data.len() >= self.capacity {

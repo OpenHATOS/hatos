@@ -5,7 +5,7 @@
 //! `SIOC*` interface ioctls.
 
 use crate::{drivers, kprintln, sync::SpinLock};
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::abi::{errno, poll, sock};
 use smoltcp::{
@@ -18,16 +18,20 @@ use smoltcp::{
     },
 };
 
-const TCP_BUF_SIZE: usize = 8192;
+const TCP_BUF_SIZE: usize = 16 * 1024;
+const LISTEN_BACKLOG: usize = 4;
 const UDP_META_SLOTS: usize = 16;
 const UDP_PAYLOAD_BYTES: usize = 8192;
 const POLL_INTERVAL_NS: u64 = 5_000_000; // 5 ms background poll interval
 
-struct SmscDevice;
+enum NetDevice {
+    Smsc,
+    Loopback(VecDeque<Vec<u8>>),
+}
 
-struct SmscRxToken(Vec<u8>);
+struct NetRxToken(Vec<u8>);
 
-impl RxToken for SmscRxToken {
+impl RxToken for NetRxToken {
     fn consume<R, F>(mut self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
@@ -36,46 +40,63 @@ impl RxToken for SmscRxToken {
     }
 }
 
-struct SmscTxToken;
+struct NetTxToken<'a>(&'a mut NetDevice);
 
-impl TxToken for SmscTxToken {
+impl TxToken for NetTxToken<'_> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
         let mut buf = vec![0u8; len];
         let result = f(&mut buf);
-        let _ = drivers::smsc95xx::send_frame(&buf);
+        match self.0 {
+            NetDevice::Smsc => {
+                let _ = drivers::smsc95xx::send_frame(&buf);
+            }
+            NetDevice::Loopback(queue) => {
+                if queue.len() < 64 {
+                    queue.push_back(buf);
+                }
+            }
+        }
         result
     }
 }
 
-impl Device for SmscDevice {
-    type RxToken<'a> = SmscRxToken;
-    type TxToken<'a> = SmscTxToken;
+impl Device for NetDevice {
+    type RxToken<'a> = NetRxToken;
+    type TxToken<'a> = NetTxToken<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let frame = drivers::smsc95xx::recv_frame()?;
-        Some((SmscRxToken(frame), SmscTxToken))
+        let frame = match self {
+            Self::Smsc => drivers::smsc95xx::recv_frame()?,
+            Self::Loopback(queue) => queue.pop_front()?,
+        };
+        Some((NetRxToken(frame), NetTxToken(self)))
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        drivers::smsc95xx::is_present().then_some(SmscTxToken)
+        match self {
+            Self::Smsc if !drivers::smsc95xx::is_present() => None,
+            _ => Some(NetTxToken(self)),
+        }
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = 1514;
-        caps.max_burst_size = Some(4);
+        caps.max_burst_size = Some(8);
         caps
     }
 }
 
 struct NetStack {
+    device: NetDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
-    dhcp_handle: SocketHandle,
+    dhcp_handle: Option<SocketHandle>,
+    closing: Vec<SocketHandle>,
     mac: [u8; 6],
     dhcp_active: bool,
     ipv4_cidr: Option<Ipv4Cidr>,
@@ -122,13 +143,29 @@ impl NetStack {
 
     fn poll_once(&mut self) {
         let ts = now_instant();
-        let mut dev = SmscDevice;
-        let _ = self.iface.poll(ts, &mut dev, &mut self.sockets);
+        // Loopback transmits directly into its own RX queue; poll up to 3 times to drain local exchanges.
+        let iters = match self.device {
+            NetDevice::Loopback(_) => 3,
+            NetDevice::Smsc => 1,
+        };
+        for _ in 0..iters {
+            let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
+        }
 
-        let dhcp_event = self
-            .sockets
-            .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
-            .poll();
+        // Reap gracefully closed TCP sockets once their FIN handshake completes.
+        let sockets = &mut self.sockets;
+        self.closing.retain(|&handle| {
+            let done = sockets.get::<tcp::Socket>(handle).state() == tcp::State::Closed;
+            if done {
+                let _ = sockets.remove(handle);
+            }
+            !done
+        });
+
+        let Some(dhcp_handle) = self.dhcp_handle else {
+            return;
+        };
+        let dhcp_event = self.sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
         if let Some(event) = dhcp_event {
             match event {
                 dhcpv4::Event::Configured(cfg) => {
@@ -166,36 +203,64 @@ impl NetStack {
     }
 }
 
-/// Initialize the `smoltcp` IPv4/DHCPv4 stack if the SMSC9514 Ethernet NIC is present.
+/// Initialize the `smoltcp` IPv4 stack (`eth0` + `DHCPv4` on Pi 3 B, or `127.0.0.1/8` loopback fallback).
 pub fn init() {
-    let Some(mac) = drivers::smsc95xx::mac_address() else {
-        return;
-    };
     let mut seed_bytes = [0u8; 8];
     drivers::rng::fill_bytes(&mut seed_bytes);
-    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
-    cfg.random_seed = u64::from_le_bytes(seed_bytes);
 
-    let mut dev = SmscDevice;
-    let iface = Interface::new(cfg, &mut dev, now_instant());
-    let mut sockets = SocketSet::new(Vec::new());
-    let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+    if let Some(mac) = drivers::smsc95xx::mac_address() {
+        let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        cfg.random_seed = u64::from_le_bytes(seed_bytes);
 
-    let mut stack = NetStack {
-        iface,
-        sockets,
-        dhcp_handle,
-        mac,
-        dhcp_active: false,
-        ipv4_cidr: None,
-        gateway: None,
-        dns_server: None,
-        next_ephemeral_port: 49_152,
-        static_ip_pending: None,
-    };
-    stack.poll_once();
-    *NET.lock() = Some(stack);
-    kprintln!("net: smoltcp IPv4 + DHCPv4 started on eth0");
+        let mut device = NetDevice::Smsc;
+        let iface = Interface::new(cfg, &mut device, now_instant());
+        let mut sockets = SocketSet::new(Vec::new());
+        let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+
+        let mut stack = NetStack {
+            device,
+            iface,
+            sockets,
+            dhcp_handle: Some(dhcp_handle),
+            closing: Vec::new(),
+            mac,
+            dhcp_active: false,
+            ipv4_cidr: None,
+            gateway: None,
+            dns_server: None,
+            next_ephemeral_port: 49_152,
+            static_ip_pending: None,
+        };
+        stack.poll_once();
+        *NET.lock() = Some(stack);
+        kprintln!("net: smoltcp IPv4 + DHCPv4 started on eth0");
+    } else {
+        let lo_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(lo_mac)));
+        cfg.random_seed = u64::from_le_bytes(seed_bytes);
+        let mut device = NetDevice::Loopback(VecDeque::new());
+        let mut iface = Interface::new(cfg, &mut device, now_instant());
+        let lo_cidr = Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8);
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::Ipv4(lo_cidr));
+        });
+        let stack = NetStack {
+            device,
+            iface,
+            sockets: SocketSet::new(Vec::new()),
+            dhcp_handle: None,
+            closing: Vec::new(),
+            mac: lo_mac,
+            dhcp_active: false,
+            ipv4_cidr: Some(lo_cidr),
+            gateway: None,
+            dns_server: None,
+            next_ephemeral_port: 49_152,
+            static_ip_pending: None,
+        };
+        *NET.lock() = Some(stack);
+        kprintln!("net: smoltcp IPv4 loopback started on lo (127.0.0.1/8)");
+    }
 }
 
 /// Return whether `eth0` is active in the kernel network stack.
@@ -206,9 +271,6 @@ pub fn has_eth0() -> bool {
 
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
 pub fn poll_periodic() {
-    if !drivers::smsc95xx::is_present() {
-        return;
-    }
     let now = drivers::timer::uptime_ns();
     let prev = LAST_POLL_NS.load(Ordering::Relaxed);
     if now.saturating_sub(prev) < POLL_INTERVAL_NS {
@@ -232,6 +294,190 @@ pub fn poll_now() {
     if let Some(stack) = NET.lock().as_mut() {
         stack.poll_once();
     }
+}
+
+/// Fetch an initramfs CPIO archive over HTTP when `hatos.net_initrd=IP:PORT/PATH` is present
+/// on the kernel command line and copper Ethernet (`eth0`) is available.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Self-contained HTTP/1.0 netboot client keeps socket lifecycle linear"
+)]
+#[must_use]
+pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
+    if !has_eth0() {
+        return None;
+    }
+    let spec = cmdline
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("hatos.net_initrd="))?;
+    let (host_port, path_part) = spec.split_once('/')?;
+    let (ip_str, port_str) = host_port.split_once(':')?;
+    let mut octets = [0u8; 4];
+    for (idx, part) in ip_str.split('.').enumerate() {
+        if idx >= 4 {
+            return None;
+        }
+        octets[idx] = part.parse::<u8>().ok()?;
+    }
+    let port = port_str.parse::<u16>().ok()?;
+    let req_path = format!("/{path_part}");
+
+    kprintln!(
+        "netboot: waiting for eth0 DHCP before fetching http://{}.{}.{}.{}:{port}{req_path}",
+        octets[0],
+        octets[1],
+        octets[2],
+        octets[3]
+    );
+    let dhcp_deadline = drivers::timer::uptime_ns().saturating_add(15_000_000_000);
+    loop {
+        let ready = {
+            let mut guard = NET.lock();
+            let stack = guard.as_mut()?;
+            stack.poll_once();
+            stack.ipv4_cidr.is_some()
+        };
+        if ready {
+            break;
+        }
+        if drivers::timer::uptime_ns() >= dhcp_deadline {
+            kprintln!("netboot: DHCP timeout, falling back to local initrd");
+            return None;
+        }
+        drivers::timer::delay_us(1000);
+    }
+
+    let t0 = drivers::timer::uptime_ns();
+    let handle = {
+        let mut guard = NET.lock();
+        let stack = guard.as_mut()?;
+        let sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 64 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 4 * 1024]),
+        );
+        let h = stack.sockets.add(sock);
+        let local_port = stack.alloc_ephemeral_port();
+        let remote = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(octets)), port);
+        let cx = stack.iface.context();
+        if stack
+            .sockets
+            .get_mut::<tcp::Socket>(h)
+            .connect(cx, remote, local_port)
+            .is_err()
+        {
+            let _ = stack.sockets.remove(h);
+            return None;
+        }
+        stack.poll_once();
+        h
+    };
+
+    let req = format!("GET {req_path} HTTP/1.0\r\nHost: hatos\r\nConnection: close\r\n\r\n");
+    let mut sent = false;
+    let mut header_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut headers_done = false;
+    let mut body: Vec<u8> = Vec::new();
+    let mut expected_len: Option<usize> = None;
+    let mut chunk = vec![0u8; 8192];
+    let xfer_deadline = drivers::timer::uptime_ns().saturating_add(60_000_000_000);
+
+    loop {
+        let (got, eof, failed) = {
+            let mut guard = NET.lock();
+            let stack = guard.as_mut()?;
+            stack.poll_once();
+            let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+            if !sent && tcp_sock.can_send() && tcp_sock.send_slice(req.as_bytes()).is_ok() {
+                sent = true;
+                stack.poll_once();
+            }
+            let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+            if tcp_sock.can_recv() {
+                let n = tcp_sock.recv_slice(&mut chunk).unwrap_or(0);
+                stack.poll_once();
+                (n, false, false)
+            } else if !sent && tcp_sock.state() == tcp::State::Closed {
+                (0, false, true)
+            } else if sent && !tcp_sock.may_recv() {
+                (0, true, false)
+            } else {
+                (0, false, false)
+            }
+        };
+
+        if failed || drivers::timer::uptime_ns() >= xfer_deadline {
+            kprintln!("netboot: HTTP transfer failed or timed out");
+            let mut guard = NET.lock();
+            if let Some(stack) = guard.as_mut() {
+                stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+                let _ = stack.sockets.remove(handle);
+            }
+            return None;
+        }
+        if got > 0 {
+            if headers_done {
+                body.extend_from_slice(&chunk[..got]);
+            } else {
+                header_buf.extend_from_slice(&chunk[..got]);
+                if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_text = core::str::from_utf8(&header_buf[..pos]).unwrap_or("");
+                    if !hdr_text.starts_with("HTTP/1.0 200")
+                        && !hdr_text.starts_with("HTTP/1.1 200")
+                    {
+                        kprintln!(
+                            "netboot: HTTP error status: {}",
+                            hdr_text.lines().next().unwrap_or("")
+                        );
+                        let mut guard = NET.lock();
+                        if let Some(stack) = guard.as_mut() {
+                            stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+                            let _ = stack.sockets.remove(handle);
+                        }
+                        return None;
+                    }
+                    for line in hdr_text.lines() {
+                        if let Some(val) = line
+                            .strip_prefix("Content-Length:")
+                            .or_else(|| line.strip_prefix("content-length:"))
+                            && let Ok(n) = val.trim().parse::<usize>()
+                        {
+                            expected_len = Some(n);
+                            body.reserve(n);
+                        }
+                    }
+                    body.extend_from_slice(&header_buf[pos + 4..]);
+                    headers_done = true;
+                }
+            }
+        } else if eof {
+            break;
+        } else {
+            drivers::timer::delay_us(200);
+        }
+    }
+
+    {
+        let mut guard = NET.lock();
+        if let Some(stack) = guard.as_mut() {
+            stack.sockets.get_mut::<tcp::Socket>(handle).close();
+            stack.closing.push(handle);
+            stack.poll_once();
+        }
+    }
+
+    if !headers_done || expected_len.is_some_and(|want| body.len() < want) {
+        kprintln!(
+            "netboot: truncated HTTP initrd (got {} expected {:?})",
+            body.len(),
+            expected_len
+        );
+        return None;
+    }
+    let dt_ms = (drivers::timer::uptime_ns().saturating_sub(t0) / 1_000_000).max(1);
+    let kib = body.len() as u64 / 1024;
+    let rate = kib.saturating_mul(1000) / dt_ms;
+    kprintln!("netboot: fetched initrd {kib} KiB over HTTP in {dt_ms} ms ({rate} KiB/s)");
+    Some(body)
 }
 
 /// Format current `eth0` IP/MAC/gateway/link state for `/proc/net/ip`.
@@ -342,6 +588,7 @@ pub type Ipv4Endpoint = ([u8; 4], u16);
 pub struct InetSocket {
     pub kind: u64,
     handle: Option<SocketHandle>,
+    listen_handles: Vec<SocketHandle>,
     pub local_port: u16,
     pub remote: Option<([u8; 4], u16)>,
     pub listening_port: Option<u16>,
@@ -370,6 +617,7 @@ impl InetSocket {
         Ok(Self {
             kind,
             handle,
+            listen_handles: Vec::new(),
             local_port: 0,
             remote: None,
             listening_port: None,
@@ -408,7 +656,7 @@ impl InetSocket {
         Ok(())
     }
 
-    /// Start listening on a bound TCP port (`listen`).
+    /// Start listening on a bound TCP port (`listen`) with a multi-socket backlog pool.
     ///
     /// # Errors
     /// Returns `-ENETUNREACH`, `-EADDRINUSE`, or `-EINVAL`.
@@ -418,7 +666,6 @@ impl InetSocket {
         }
         let mut guard = NET.lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
-        let handle = self.handle.ok_or(-errno::ENETUNREACH)?;
         let port = if self.local_port == 0 {
             let p = stack.alloc_ephemeral_port();
             self.local_port = p;
@@ -426,9 +673,21 @@ impl InetSocket {
         } else {
             self.local_port
         };
-        let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if !tcp_sock.is_listening() {
-            tcp_sock.listen(port).map_err(|_| -errno::EADDRINUSE)?;
+        if let Some(handle) = self.handle.take() {
+            let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+            if !tcp_sock.is_listening() {
+                tcp_sock.listen(port).map_err(|_| -errno::EADDRINUSE)?;
+            }
+            self.listen_handles.push(handle);
+        }
+        while self.listen_handles.len() < LISTEN_BACKLOG {
+            let h = stack.sockets.add(new_tcp_socket());
+            if stack.sockets.get_mut::<tcp::Socket>(h).listen(port).is_ok() {
+                self.listen_handles.push(h);
+            } else {
+                let _ = stack.sockets.remove(h);
+                break;
+            }
         }
         self.listening_port = Some(port);
         stack.poll_once();
@@ -444,12 +703,16 @@ impl InetSocket {
         let mut guard = NET.lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
-        let handle = self.handle.ok_or(-errno::ENETUNREACH)?;
-        let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
-        if !tcp_sock.is_active() || tcp_sock.state() == tcp::State::Listen {
+
+        let ready_pos = self.listen_handles.iter().position(|&h| {
+            let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
+            tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+        });
+        let Some(pos) = ready_pos else {
             return Err(-errno::EAGAIN);
-        }
-        let remote_ep = tcp_sock.remote_endpoint();
+        };
+        let handle = self.listen_handles.swap_remove(pos);
+        let remote_ep = stack.sockets.get::<tcp::Socket>(handle).remote_endpoint();
         let (peer_ip, peer_port) = match remote_ep {
             Some(IpEndpoint {
                 addr: IpAddress::Ipv4(ip),
@@ -458,17 +721,18 @@ impl InetSocket {
             None => ([0; 4], 0),
         };
 
-        // Hand the established socket handle to the accepted child and open a fresh listener.
+        // Replenish the listen backlog immediately so concurrent SYNs never get RST.
         let replacement = stack.sockets.add(new_tcp_socket());
         let _ = stack
             .sockets
             .get_mut::<tcp::Socket>(replacement)
             .listen(listen_port);
-        self.handle = Some(replacement);
+        self.listen_handles.push(replacement);
 
         let accepted = Self {
             kind: sock::SOCK_STREAM,
             handle: Some(handle),
+            listen_handles: Vec::new(),
             local_port: listen_port,
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
@@ -641,7 +905,7 @@ impl InetSocket {
         Err(-errno::EAGAIN)
     }
 
-    /// Compute `poll`/`ppoll` readiness bits for this `AF_INET` socket.
+    /// Compute `poll`/`ppoll`/`epoll` readiness bits for this `AF_INET` socket.
     #[must_use]
     pub fn poll_events(&mut self, events: i16) -> i16 {
         let mut guard = NET.lock();
@@ -649,6 +913,17 @@ impl InetSocket {
             return 0;
         };
         stack.poll_once();
+        if self.listening_port.is_some() {
+            let has_client = self.listen_handles.iter().any(|&h| {
+                let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
+                tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+            });
+            return if has_client && (events & poll::POLLIN) != 0 {
+                poll::POLLIN
+            } else {
+                0
+            };
+        }
         let Some(handle) = self.handle else {
             return 0;
         };
@@ -674,13 +949,12 @@ impl InetSocket {
                 }
             }
             if (events & poll::POLLIN) != 0
-                && (tcp_sock.can_recv()
-                    || (!self.connecting && !tcp_sock.may_recv())
-                    || (self.listening_port.is_some()
-                        && tcp_sock.is_active()
-                        && tcp_sock.state() != tcp::State::Listen))
+                && (tcp_sock.can_recv() || (!self.connecting && !tcp_sock.may_recv()))
             {
                 revents |= poll::POLLIN;
+            }
+            if !self.connecting && !tcp_sock.may_recv() && (events & poll::POLLRDHUP) != 0 {
+                revents |= poll::POLLRDHUP;
             }
             if (events & poll::POLLOUT) != 0 && tcp_sock.can_send() {
                 revents |= poll::POLLOUT;
@@ -717,13 +991,27 @@ impl InetSocket {
 impl Drop for InetSocket {
     fn drop(&mut self) {
         let mut guard = NET.lock();
-        if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle.take()) {
+        let Some(stack) = guard.as_mut() else {
+            return;
+        };
+        for h in self.listen_handles.drain(..) {
+            stack.sockets.get_mut::<tcp::Socket>(h).abort();
+            let _ = stack.sockets.remove(h);
+        }
+        if let Some(handle) = self.handle.take() {
             if self.kind == sock::SOCK_STREAM {
-                stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+                let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
+                if tcp_sock.is_active() {
+                    tcp_sock.close();
+                    stack.closing.push(handle);
+                } else {
+                    tcp_sock.abort();
+                    let _ = stack.sockets.remove(handle);
+                }
             } else {
                 stack.sockets.get_mut::<udp::Socket>(handle).close();
+                let _ = stack.sockets.remove(handle);
             }
-            let _ = stack.sockets.remove(handle);
             stack.poll_once();
         }
     }

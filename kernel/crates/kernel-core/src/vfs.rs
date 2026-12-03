@@ -219,20 +219,119 @@ impl MemFs {
         Ok(count)
     }
 
-    /// Look up a normalized path and return its inode ID.
+    /// Look up a normalized path, following symbolic links (up to 16 hops).
     ///
     /// # Errors
-    /// Returns `-ENOENT` or `-ENOTDIR` if lookup fails.
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-ELOOP` if lookup fails.
     pub fn lookup(&self, normalized: &str) -> Result<InodeId, i64> {
+        self.lookup_inner(normalized, true, 0)
+    }
+
+    /// Look up a normalized path without following a symbolic link on the final component.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-ELOOP` if lookup fails.
+    pub fn lookup_nofollow(&self, normalized: &str) -> Result<InodeId, i64> {
+        self.lookup_inner(normalized, false, 0)
+    }
+
+    fn lookup_inner(
+        &self,
+        normalized: &str,
+        follow_final: bool,
+        depth: usize,
+    ) -> Result<InodeId, i64> {
+        if depth > 16 {
+            return Err(-errno::ELOOP);
+        }
+        let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         let mut current = 1u64;
-        for part in normalized.split('/').filter(|s| !s.is_empty()) {
+        let mut prefix = String::new();
+        for (idx, part) in parts.iter().enumerate() {
             let inode = self.inodes.get(&current).ok_or(-errno::ENOENT)?;
             let InodeKind::Dir(children) = &inode.kind else {
                 return Err(-errno::ENOTDIR);
             };
-            current = *children.get(part).ok_or(-errno::ENOENT)?;
+            let next_id = *children.get(*part).ok_or(-errno::ENOENT)?;
+            let is_last = idx + 1 == parts.len();
+            if let Some(Inode {
+                kind: InodeKind::Symlink(target),
+                ..
+            }) = self.inodes.get(&next_id)
+                && (!is_last || follow_final)
+            {
+                let base_dir = if prefix.is_empty() { "/" } else { &prefix };
+                let mut resolved = normalize_path(base_dir, target);
+                for rem in &parts[idx + 1..] {
+                    if !resolved.ends_with('/') {
+                        resolved.push('/');
+                    }
+                    resolved.push_str(rem);
+                }
+                let final_path = normalize_path("/", &resolved);
+                return self.lookup_inner(&final_path, follow_final, depth + 1);
+            }
+            prefix.push('/');
+            prefix.push_str(part);
+            current = next_id;
         }
         Ok(current)
+    }
+
+    /// Read the target string of a symbolic link at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL` (if not a symlink).
+    pub fn readlink(&self, normalized: &str) -> Result<String, i64> {
+        let id = self.lookup_nofollow(normalized)?;
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        match &inode.kind {
+            InodeKind::Symlink(target) => Ok(target.clone()),
+            _ => Err(-errno::EINVAL),
+        }
+    }
+
+    /// Rename/move an entry within this filesystem (`renameat` / `renameat2`).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL`.
+    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), i64> {
+        if old_norm == new_norm {
+            return Ok(());
+        }
+        let (old_parent_path, old_name) = split_parent(old_norm).ok_or(-errno::EINVAL)?;
+        let (new_parent_path, new_name) = split_parent(new_norm).ok_or(-errno::EINVAL)?;
+        let old_parent_id = self.lookup(old_parent_path)?;
+        let new_parent_id = self.lookup(new_parent_path)?;
+        let moved_id = {
+            let parent = self.inodes.get_mut(&old_parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &mut parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            children.remove(old_name).ok_or(-errno::ENOENT)?
+        };
+        let replaced = {
+            let parent = self.inodes.get_mut(&new_parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &mut parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            children.insert(new_name.to_string(), moved_id)
+        };
+        if let Some(old_id) = replaced {
+            let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
+                inode.nlink = inode.nlink.saturating_sub(1);
+                inode.nlink == 0 && inode.open_count == 0
+            } else {
+                false
+            };
+            if should_drop
+                && let Some(removed) = self.inodes.remove(&old_id)
+                && let InodeKind::File(data) = removed.kind
+            {
+                self.used_bytes = self.used_bytes.saturating_sub(data.len() as u64);
+            }
+        }
+        Ok(())
     }
 
     /// Fetch immutable inode reference by ID.
@@ -663,5 +762,23 @@ mod tests {
 
         fs.release(ino);
         assert_eq!(fs.statfs().f_bfree, 2);
+    }
+
+    #[test]
+    fn resolves_relative_and_absolute_symlinks_and_detects_loops() {
+        let mut fs = MemFs::new(1, 0x0102_1994, None);
+        fs.mkdir("/bin", 0o755).unwrap();
+        let target = fs.create_file("/bin/coreutils", 0o755, false).unwrap();
+        fs.create_symlink("/bin/uname", "coreutils").unwrap();
+        assert_eq!(fs.lookup("/bin/uname"), Ok(target));
+        assert_eq!(fs.readlink("/bin/uname"), Ok(String::from("coreutils")));
+
+        fs.create_symlink("/bin/a", "b").unwrap();
+        fs.create_symlink("/bin/b", "a").unwrap();
+        assert_eq!(fs.lookup("/bin/a"), Err(-errno::ELOOP));
+
+        fs.rename("/bin/uname", "/bin/cat").unwrap();
+        assert_eq!(fs.lookup("/bin/uname"), Err(-errno::ENOENT));
+        assert_eq!(fs.lookup("/bin/cat"), Ok(target));
     }
 }

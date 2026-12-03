@@ -3,9 +3,10 @@
 
 use crate::{
     KERNEL_VERSION, arch, drivers,
-    ipc::{self, Pipe, UnixSocket},
+    ipc::{self, EpollInstance, EventFd, Pipe, PtyPair, UnixSocket},
     mm,
     net::{self, InetSocket},
+    sched,
     sync::{IrqSpinLock, SpinLock},
 };
 use alloc::{
@@ -16,7 +17,10 @@ use alloc::{
     vec::Vec,
 };
 use bitflags::bitflags;
-use core::{fmt::Write, sync::atomic::Ordering};
+use core::{
+    fmt::Write,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use kernel_core::{
     abi::{Stat, StatFs, d_type, errno, file_mode, open_flags, poll, seek},
     vfs::{DirEntry, InodeId, InodeKind, MemFs, normalize_path},
@@ -214,6 +218,10 @@ pub enum FileObject {
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
     UnixSocket(Arc<IrqSpinLock<UnixSocket>>),
     InetSocket(Arc<SpinLock<InetSocket>>),
+    EventFd(Arc<IrqSpinLock<EventFd>>),
+    Epoll(Arc<SpinLock<EpollInstance>>),
+    PtyMaster(Arc<IrqSpinLock<PtyPair>>),
+    PtySlave(Arc<IrqSpinLock<PtyPair>>),
 }
 
 impl Drop for FileObject {
@@ -239,12 +247,30 @@ impl Drop for FileObject {
                     sock.lock().close_endpoint();
                 }
             }
+            Self::PtyMaster(pty) => {
+                let idx = {
+                    let mut g = pty.lock();
+                    g.master_open = false;
+                    g.index
+                };
+                ipc::pty::cleanup_if_dead(idx);
+            }
+            Self::PtySlave(pty) => {
+                let idx = {
+                    let mut g = pty.lock();
+                    g.slave_opens = g.slave_opens.saturating_sub(1);
+                    g.index
+                };
+                ipc::pty::cleanup_if_dead(idx);
+            }
             Self::Console
             | Self::Null
             | Self::Tty1
             | Self::SyntheticFile { .. }
             | Self::Dir { .. }
-            | Self::InetSocket(_) => {}
+            | Self::InetSocket(_)
+            | Self::EventFd(_)
+            | Self::Epoll(_) => {}
         }
     }
 }
@@ -253,6 +279,8 @@ impl Drop for FileObject {
 pub struct OpenFile {
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<u32>,
+    /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
+    pub io_seq: AtomicU64,
 }
 
 impl OpenFile {
@@ -261,12 +289,18 @@ impl OpenFile {
         Arc::new(Self {
             object: IrqSpinLock::new(object),
             status_flags: IrqSpinLock::new(status_flags),
+            io_seq: AtomicU64::new(0),
         })
     }
 
     #[must_use]
     pub fn is_nonblocking(&self) -> bool {
         (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+    }
+
+    /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
+    pub fn bump_io_seq(&self) {
+        self.io_seq.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -372,6 +406,18 @@ pub fn resolve_at(fds: &FdTable, cwd: &str, dirfd: i32, raw_path: &str) -> Resul
 /// # Errors
 /// Returns negated Linux errno on failure.
 pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
+    if abs_path == "/proc/self/stat" {
+        let data = sched::current_proc_stat().into_bytes();
+        let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -674,6 +720,10 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
     ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat synthetic /dev device-node dispatch table"
+)]
 fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
     match sub {
         "/" => {
@@ -708,6 +758,11 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     name: "tty1".into(),
                     kind: d_type::DT_CHR,
                 },
+                DirEntry {
+                    ino: 7,
+                    name: "ptmx".into(),
+                    kind: d_type::DT_CHR,
+                },
             ]);
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
@@ -726,49 +781,92 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                 flags,
             ))
         }
-        "/pts" => Ok(OpenFile::new(
-            FileObject::Dir {
-                entries: Vec::from([
-                    DirEntry {
-                        ino: 6,
-                        name: ".".into(),
-                        kind: d_type::DT_DIR,
-                    },
-                    DirEntry {
-                        ino: 1,
-                        name: "..".into(),
-                        kind: d_type::DT_DIR,
-                    },
-                ]),
-                index: 0,
-                stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
-                abs_path: abs_path.to_string(),
-            },
-            flags,
-        )),
+        "/pts" => {
+            let mut entries = Vec::from([
+                DirEntry {
+                    ino: 6,
+                    name: ".".into(),
+                    kind: d_type::DT_DIR,
+                },
+                DirEntry {
+                    ino: 1,
+                    name: "..".into(),
+                    kind: d_type::DT_DIR,
+                },
+            ]);
+            for idx in ipc::pty::active_indices() {
+                entries.push(DirEntry {
+                    ino: 100 + u64::from(idx),
+                    name: format!("{idx}"),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            Ok(OpenFile::new(
+                FileObject::Dir {
+                    entries,
+                    index: 0,
+                    stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
+                    abs_path: abs_path.to_string(),
+                },
+                flags,
+            ))
+        }
         "/null" => Ok(OpenFile::new(FileObject::Null, flags)),
         "/console" | "/ttyAMA0" => Ok(OpenFile::new(FileObject::Console, flags)),
         "/tty1" => Ok(OpenFile::new(FileObject::Tty1, flags)),
-        _ => Err(-errno::ENOENT),
+        "/ptmx" => Ok(OpenFile::new(
+            FileObject::PtyMaster(ipc::pty::alloc_pty()),
+            flags,
+        )),
+        other => {
+            if let Some(num_str) = other.strip_prefix("/pts/")
+                && let Ok(idx) = num_str.parse::<u32>()
+            {
+                let pty = ipc::pty::open_slave(idx)?;
+                return Ok(OpenFile::new(FileObject::PtySlave(pty), flags));
+            }
+            Err(-errno::ENOENT)
+        }
     }
 }
 
-/// Stat any normalized path.
+/// Stat any normalized path (following symlinks on the final component).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
 pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
+    stat_path_ex(abs_path, true)
+}
+
+/// Stat any normalized path with optional final-symlink following (`AT_SYMLINK_NOFOLLOW`).
+///
+/// # Errors
+/// Returns `-ENOENT` if the path does not exist.
+pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
+    if abs_path == "/proc/self/stat" {
+        let data = sched::current_proc_stat();
+        return Ok(synthetic_stat(
+            11,
+            3,
+            file_mode::S_IFREG | 0o444,
+            data.len(),
+        ));
+    }
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
     match mount {
         MountPoint::Root | MountPoint::Run => {
             let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
-            let ino = fs.lookup(sub)?;
+            let ino = if follow_links {
+                fs.lookup(sub)?
+            } else {
+                fs.lookup_nofollow(sub)?
+            };
             fs.stat(ino)
         }
         MountPoint::Proc => {
-            if sub == "/" || sub == "/net" {
+            if sub == "/" || sub == "/net" || sub == "/self" {
                 Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
             } else if sub == "/self/exe" {
                 Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
@@ -807,12 +905,63 @@ pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
         },
         MountPoint::Dev => match sub {
             "/" | "/pts" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
-            "/null" | "/console" | "/ttyAMA0" | "/tty1" => {
+            "/null" | "/console" | "/ttyAMA0" | "/tty1" | "/ptmx" => {
                 Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
             }
-            _ => Err(-errno::ENOENT),
+            other => {
+                if let Some(num_str) = other.strip_prefix("/pts/")
+                    && let Ok(idx) = num_str.parse::<u32>()
+                    && ipc::pty::exists(idx)
+                {
+                    let mut st =
+                        synthetic_stat(100 + u64::from(idx), 5, file_mode::S_IFCHR | 0o620, 0);
+                    st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
+                    return Ok(st);
+                }
+                Err(-errno::ENOENT)
+            }
         },
     }
+}
+
+/// Read symbolic link target from rootfs or `/run`.
+///
+/// # Errors
+/// Returns `-ENOENT` or `-EINVAL`.
+pub fn readlink_path(abs_path: &str) -> Result<String, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    let fs = vfs.memfs(mount).ok_or(-errno::EINVAL)?;
+    fs.readlink(sub)
+}
+
+/// Create a symbolic link at normalized `abs_path`.
+///
+/// # Errors
+/// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
+pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
+    fs.create_symlink(sub, target).map(|_| ())
+}
+
+/// Rename/move an entry within the same mount (`renameat` / `renameat2`).
+///
+/// # Errors
+/// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
+pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (old_m, old_sub) = vfs.classify(old_abs);
+    let (new_m, new_sub) = vfs.classify(new_abs);
+    if old_m != new_m {
+        return Err(-errno::EINVAL);
+    }
+    let fs = vfs.memfs_mut(old_m).ok_or(-errno::EACCES)?;
+    fs.rename(old_sub, new_sub)
 }
 
 /// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).
@@ -1028,10 +1177,25 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
         FileObject::UnixSocket(_) | FileObject::InetSocket(_) => {
             Ok(synthetic_stat(200, 7, file_mode::S_IFSOCK | 0o700, 0))
         }
+        FileObject::EventFd(_) | FileObject::Epoll(_) => {
+            Ok(synthetic_stat(300, 8, file_mode::S_IFREG | 0o600, 0))
+        }
+        FileObject::PtyMaster(pty) => {
+            let idx = pty.lock().index;
+            let mut st = synthetic_stat(400 + u64::from(idx), 5, file_mode::S_IFCHR | 0o666, 0);
+            st.st_rdev = (5 << 8) | 2;
+            Ok(st)
+        }
+        FileObject::PtySlave(pty) => {
+            let idx = pty.lock().index;
+            let mut st = synthetic_stat(100 + u64::from(idx), 5, file_mode::S_IFCHR | 0o620, 0);
+            st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
+            Ok(st)
+        }
     }
 }
 
-/// Check nonblocking poll readiness bits for an open descriptor (`ppoll`).
+/// Check nonblocking poll readiness bits for an open descriptor (`ppoll` / `epoll`).
 #[must_use]
 pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
     let inet = {
@@ -1089,6 +1253,16 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
                 revents |= poll::POLLOUT;
             }
         }
+        FileObject::EventFd(efd) => {
+            revents |= efd.lock().poll_events(events);
+        }
+        FileObject::Epoll(_) => {}
+        FileObject::PtyMaster(pty) => {
+            revents |= pty.lock().poll_master(events);
+        }
+        FileObject::PtySlave(pty) => {
+            revents |= pty.lock().poll_slave(events);
+        }
         FileObject::InetSocket(_) => unreachable!(),
     }
     revents
@@ -1140,48 +1314,61 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         }
     };
     if let Some(sock) = inet {
-        return sock.lock().try_recv(dst).map(|(n, _)| n);
+        let res = sock.lock().try_recv(dst).map(|(n, _)| n);
+        if res == Err(-errno::EAGAIN) {
+            file.bump_io_seq();
+        }
+        return res;
     }
 
-    let mut obj = file.object.lock();
-    match &mut *obj {
-        FileObject::Console => {
-            let n = drivers::pl011::read_rx(dst);
-            if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
-        }
-        FileObject::Null | FileObject::Tty1 => Ok(0),
-        FileObject::MemFile { mount, ino, offset } => {
-            let guard = VFS.lock();
-            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
-            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
-            let n = fs.read_at(*ino, *offset, dst)?;
-            *offset += n;
-            Ok(n)
-        }
-        FileObject::SyntheticFile { data, offset, .. } => {
-            if *offset >= data.len() {
-                return Ok(0);
+    let res = {
+        let mut obj = file.object.lock();
+        match &mut *obj {
+            FileObject::Console => {
+                let n = drivers::pl011::read_rx(dst);
+                if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
-            let n = dst.len().min(data.len() - *offset);
-            dst[..n].copy_from_slice(&data[*offset..*offset + n]);
-            *offset += n;
-            Ok(n)
-        }
-        FileObject::Dir { .. } => Err(-errno::EISDIR),
-        FileObject::PipeRead(pipe) => {
-            let mut g = pipe.lock();
-            if !g.buf.is_empty() {
-                Ok(g.buf.read(dst))
-            } else if g.writers == 0 {
-                Ok(0)
-            } else {
-                Err(-errno::EAGAIN)
+            FileObject::Null | FileObject::Tty1 => Ok(0),
+            FileObject::MemFile { mount, ino, offset } => {
+                let guard = VFS.lock();
+                let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+                let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+                let n = fs.read_at(*ino, *offset, dst)?;
+                *offset += n;
+                Ok(n)
             }
+            FileObject::SyntheticFile { data, offset, .. } => {
+                if *offset >= data.len() {
+                    return Ok(0);
+                }
+                let n = dst.len().min(data.len() - *offset);
+                dst[..n].copy_from_slice(&data[*offset..*offset + n]);
+                *offset += n;
+                Ok(n)
+            }
+            FileObject::Dir { .. } => Err(-errno::EISDIR),
+            FileObject::PipeRead(pipe) => {
+                let mut g = pipe.lock();
+                if !g.buf.is_empty() {
+                    Ok(g.buf.read(dst))
+                } else if g.writers == 0 {
+                    Ok(0)
+                } else {
+                    Err(-errno::EAGAIN)
+                }
+            }
+            FileObject::PipeWrite(_) | FileObject::Epoll(_) => Err(-errno::EBADF),
+            FileObject::UnixSocket(sock) => sock.lock().try_recv(dst).map(|(n, _)| n),
+            FileObject::EventFd(efd) => efd.lock().try_read(dst),
+            FileObject::PtyMaster(pty) => pty.lock().master_read(dst),
+            FileObject::PtySlave(pty) => pty.lock().slave_read(dst),
+            FileObject::InetSocket(_) => unreachable!(),
         }
-        FileObject::PipeWrite(_) => Err(-errno::EBADF),
-        FileObject::UnixSocket(sock) => sock.lock().try_recv(dst).map(|(n, _)| n),
-        FileObject::InetSocket(_) => unreachable!(),
+    };
+    if res == Err(-errno::EAGAIN) {
+        file.bump_io_seq();
     }
+    res
 }
 
 /// Nonblocking write to an open file.
@@ -1198,42 +1385,56 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         }
     };
     if let Some(target) = fast_path {
-        return match target {
+        let res = match target {
             None => {
                 drivers::pl011::write_bytes(src);
                 Ok(src.len())
             }
             Some(sock) => sock.lock().try_send(src, None),
         };
+        if res == Err(-errno::EAGAIN) {
+            file.bump_io_seq();
+        }
+        return res;
     }
 
-    let mut obj = file.object.lock();
-    match &mut *obj {
-        FileObject::Console | FileObject::InetSocket(_) => unreachable!(),
-        FileObject::Null | FileObject::Tty1 => Ok(src.len()),
-        FileObject::MemFile { mount, ino, offset } => {
-            let mut guard = VFS.lock();
-            let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
-            let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
-            let n = fs.write_at(*ino, *offset, src)?;
-            *offset += n;
-            Ok(n)
-        }
-        FileObject::SyntheticFile { .. } | FileObject::Dir { .. } | FileObject::PipeRead(_) => {
-            Err(-errno::EBADF)
-        }
-        FileObject::PipeWrite(pipe) => {
-            let mut g = pipe.lock();
-            if g.readers == 0 {
-                return Err(-errno::EPIPE);
-            }
-            let n = g.buf.write(src);
-            if n == 0 && !src.is_empty() {
-                Err(-errno::EAGAIN)
-            } else {
+    let res = {
+        let mut obj = file.object.lock();
+        match &mut *obj {
+            FileObject::Console | FileObject::InetSocket(_) => unreachable!(),
+            FileObject::Null | FileObject::Tty1 => Ok(src.len()),
+            FileObject::MemFile { mount, ino, offset } => {
+                let mut guard = VFS.lock();
+                let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+                let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
+                let n = fs.write_at(*ino, *offset, src)?;
+                *offset += n;
                 Ok(n)
             }
+            FileObject::SyntheticFile { .. }
+            | FileObject::Dir { .. }
+            | FileObject::PipeRead(_)
+            | FileObject::Epoll(_) => Err(-errno::EBADF),
+            FileObject::PipeWrite(pipe) => {
+                let mut g = pipe.lock();
+                if g.readers == 0 {
+                    return Err(-errno::EPIPE);
+                }
+                let n = g.buf.write(src);
+                if n == 0 && !src.is_empty() {
+                    Err(-errno::EAGAIN)
+                } else {
+                    Ok(n)
+                }
+            }
+            FileObject::UnixSocket(sock) => sock.lock().send(src, None),
+            FileObject::EventFd(efd) => efd.lock().try_write(src),
+            FileObject::PtyMaster(pty) => pty.lock().master_write(src),
+            FileObject::PtySlave(pty) => pty.lock().slave_write(src),
         }
-        FileObject::UnixSocket(sock) => sock.lock().send(src, None),
+    };
+    if res == Err(-errno::EAGAIN) {
+        file.bump_io_seq();
     }
+    res
 }

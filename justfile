@@ -109,6 +109,18 @@ smoke-rust-kernel: build-rust-kernel
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke
 
+# Build and verify brush/coreutils pipelines, signals, and hatos-sshd epoll startup in QEMU.
+smoke-rust-ssh: build-rust-kernel
+    python3 scripts/smoke-rust-ssh.py --target qemu
+
+# Verify full OpenSSH (key auth, PTY, pipelines, concurrency, outbound TCP/UDP) against live Pi 3 B.
+smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
+    python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"
+
+# Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
+ssh-pi3 host="192.168.1.91":
+    ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}
+
 # Power-cycle the Raspberry Pi 3 B via HatchHome Zigbee smart plug.
 powercycle-pi3 relay="Office Work Light":
     hatchhome-cli set "{{relay}}" --power off

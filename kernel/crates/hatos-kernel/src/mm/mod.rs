@@ -20,8 +20,8 @@ use linked_list_allocator::Heap;
 /// Base virtual address of the direct linear physical memory map in `TTBR1_EL1`.
 pub const PHYS_OFFSET: u64 = 0xffff_ff80_0000_0000;
 
-/// Initial kernel heap size carved from physical RAM (16 MiB).
-pub const KERNEL_HEAP_BYTES: usize = 16 * 1024 * 1024;
+/// Initial kernel heap size carved from physical RAM (128 MiB).
+pub const KERNEL_HEAP_BYTES: usize = 128 * 1024 * 1024;
 
 static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::new());
 
@@ -70,14 +70,14 @@ pub const fn virt_to_phys(va: u64) -> u64 {
 /// Initialize the physical frame allocator from DTB ranges and reserve the kernel heap.
 ///
 /// # Panics
-/// Panics if the physical memory map cannot satisfy the initial 16 MiB kernel heap.
+/// Panics if the physical memory map cannot satisfy the initial kernel heap.
 pub fn init(memory: &[PhysRange], reserved: &[PhysRange]) {
     let heap_pa = {
         let mut frames = FRAME_ALLOCATOR.lock();
         frames.init(memory, reserved);
         frames
             .alloc_contiguous(KERNEL_HEAP_BYTES / PAGE_SIZE)
-            .expect("insufficient physical RAM for 16 MiB kernel heap")
+            .expect("insufficient physical RAM for kernel heap")
     };
     let heap_ptr = phys_to_virt(heap_pa) as *mut u8;
     // SAFETY: `heap_pa..heap_pa + KERNEL_HEAP_BYTES` is uniquely owned RAM mapped in PhysMap.

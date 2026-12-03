@@ -20,6 +20,8 @@ use kernel_core::{
 
 /// Top of initial EL0 user stack (256 KiB below this address).
 pub const USER_STACK_TOP: u64 = 0x0000_007f_fff0_0000;
+/// Read+execute signal return trampoline page (`mov x8, #139; svc #0`) mapped in every EL0 space.
+pub const SIGRETURN_TRAMPOLINE_VA: u64 = 0x0000_007f_fff8_0000;
 /// Initial EL0 user stack size (256 KiB).
 pub const USER_STACK_SIZE: u64 = 256 * 1024;
 /// Base virtual address for anonymous `mmap()` allocations.
@@ -207,6 +209,20 @@ impl VmSpace {
             USER_STACK_SIZE,
             MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
         )?;
+        // Map the AArch64 rt_sigreturn trampoline page (`mov x8, #139; svc #0`) for musl signal handlers.
+        let tramp_pa = self.ensure_page(
+            SIGRETURN_TRAMPOLINE_VA,
+            MapFlags::USER | MapFlags::READ | MapFlags::EXEC,
+        )?;
+        let tramp_code: [u32; 2] = [0xd280_1168, 0xd400_0001];
+        // SAFETY: `tramp_pa` is a freshly allocated 4 KiB page accessible through `PhysMap`.
+        unsafe {
+            let dst = mm::phys_to_virt(tramp_pa) as *mut u32;
+            dst.write(tramp_code[0]);
+            dst.add(1).write(tramp_code[1]);
+        }
+        arch::cache::clean_dcache_pou(mm::phys_to_virt(tramp_pa), 64);
+        arch::cache::invalidate_icache_all_is();
 
         let mut sp = USER_STACK_TOP;
 

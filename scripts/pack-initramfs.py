@@ -64,6 +64,18 @@ def main() -> int:
             mode = stat.S_IFREG | int(mode_s, 8)
             data = Path(src).read_bytes()
             write_entry(out, ino, path, mode, int(uid_s), int(gid_s), data=data)
+        elif kind == "slink":
+            _, path, target, mode_s, uid_s, gid_s = parts
+            mode = stat.S_IFLNK | int(mode_s, 8)
+            write_entry(
+                out,
+                ino,
+                path,
+                mode,
+                int(uid_s),
+                int(gid_s),
+                data=target.encode("utf-8"),
+            )
         elif kind == "nod":
             _, path, mode_s, uid_s, gid_s, dev_type, major_s, minor_s = parts
             file_type = stat.S_IFCHR if dev_type == "c" else stat.S_IFBLK

@@ -662,3 +662,28 @@ forwarding thread directly on bare-metal Pi 3 B silicon:
   hardware, reply correctly; 128-byte lines are accepted and 129 are refused; huge `MOUSE`
   deltas are refused; `STATUS usb=configured` and `KEY`, `DOWN`, `UP`, `MOUSE`, `RELEASE`
   answer `OK` on the Linux host. Input events still not observed.
+
+
+---
+
+## 2026-12-03 03:26 EST — Native OpenSSH (`sshd.service`), Unix98 PTYs, `brush`, and 11 MiB/s HTTP Netboot Live on Pi 3 B!
+
+Closed the final Milestone 3 networking/SSH gaps and added reusable VM + hardware
+SSH verification (`scripts/smoke-rust-ssh.py`, `just smoke-rust-ssh`, `just smoke-pi3-ssh`):
+
+- **New kernel subsystems & syscalls:**
+  - `ipc/epoll.rs`: `eventfd2` (`nr=19`) and `epoll_create1`/`epoll_ctl`/`epoll_pwait` (`nr=20..22`) backed by a non-IRQ-disabling `SpinLock` (so polling `smoltcp`/DWC2 never delays PL011 RX) with level-triggered, edge-triggered (`EPOLLET` + `OpenFile::io_seq` EAGAIN re-arming), and `EPOLLONESHOT` support.
+  - `ipc/pty.rs`: full Unix98 PTYs (`/dev/ptmx`, `/dev/pts/<n>`, cooked/raw termios line discipline with `ICRNL`/`ECHO`/`ICANON`/`ONLCR`, Ctrl-D EOF, `-EIO` on master read after all slaves close, `TIOCGPTN`/`TIOCSPTLCK`/`TIOCSCTTY`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TCGETS`/`TCSETS*`/`TIOCGPGRP`/`TIOCSPGRP`/`FIONREAD`) and `/proc/self/stat` `tty_nr` (`(136<<8)|n` vs `0`).
+  - `sched/mod.rs` + `mm/vm.rs`: AArch64 user signal handler delivery (`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`) with an 8-byte RX signal-return trampoline page (`SIGRETURN_TRAMPOLINE_VA`, `mov x8, #139; svc #0`), `SIGCHLD` notification on child exit, `-EINTR` wakeup in blocking syscalls (`futex`, `epoll_pwait`, `ppoll`, `wait4`, `read`, `write`), `waitid` (`WEXITED`/`WNOWAIT`), `uname` (`HATOS 0.1.0-hatos-rust`), `sysinfo`, `fadvise64`, and symlink resolution + `slink` support in `kernel-core::vfs` & `scripts/pack-initramfs.py`.
+  - `net/mod.rs`: 4-socket TCP listen backlog pool (so 3+ concurrent SSH SYNs never get RST), graceful TCP FIN closing list, `127.0.0.1/8` loopback fallback for QEMU, and **HTTP/1.0 initramfs netboot** (`hatos.net_initrd=IP:PORT/PATH` + `--serve-dir` in `scripts/deploy-pi3.py`).
+  - Bumped `KERNEL_HEAP_BYTES` from 16 MiB → 128 MiB (out of 948 MiB RAM) for full `brush` + `coreutils` + GUI initramfs.
+- **Four real ABI/POSIX bugs caught and squashed on the way:**
+  1. **16 MiB kernel heap exhausted** unpacking 13–29 MiB initramfs + `execve` cloning `hatos-sshd` → bumped to 128 MiB.
+  2. **`TCGETS` stack smash in `brush` (`elr=0x960000009600`)**: Linux `TCGETS` (`0x5401`) uses the 36-byte kernel `struct termios` (`NCCS=19`), NOT musl's 60-byte userspace `struct termios`; writing 60 bytes overwrote `brush`'s saved `x30` with `c_ispeed`/`c_ospeed` (`38400 = 0x9600`) → shrunk kernel `Termios` to 36 bytes.
+  3. **AArch64 musl `sa_restorer == 0` + `futex` missing `-EINTR` + Tokio worker `ppid`:** on AArch64 Linux, musl leaves `sa_restorer=0` (relying on kernel trampoline), Tokio worker threads forked children whose `ppid` must be the process's `tgid` (not the worker's `tid`), and `futex` must return `-EINTR` on deliverable `SIGCHLD`; plus `waitid` must NOT reap zombies when `WEXITED` isn't set (`0x3` = `WNOHANG|WSTOPPED`).
+  4. **Sign-extended `TIOCGPTN` (`0xffff_ffff_8004_5430`) on AArch64 musl**: caught in 5 seconds straight from Kudzu's live mutual-TLS SQLite syslog (`SSH PTY: Not a tty (os error 25)`)! Masking `ioctl` `req` to 32 bits (`req & 0xffff_ffff`) fixed PTY allocation immediately.
+- **Live Raspberry Pi 3 B measurements (`192.168.1.91`):**
+  - **HTTP Netboot:** `Image-slim` (289 KiB over UART in 3.24 s) + full 29,499 KiB `initramfs.cpio` fetched over copper Ethernet from Kudzu (`192.168.1.199:18080`) in **2,671 ms (11,044 KiB/s ≈ 88 Mbps!)** — replacing a ~5.5 minute UART upload with a 2.7 second Ethernet fetch!
+  - **100% green targets:** `console.target active`, `multi-user.target active`, `network.service active`, `sshd.service active (ready notification received)`.
+  - **`just smoke-rust-ssh` (QEMU) & `just smoke-pi3-ssh` (Pi 3 B):** BOTH PASS — pinned Ed25519 host key, key-only auth, `root`/untrusted-key rejection, exit code propagation (`exit 42`), PTY vs non-PTY `/proc/self/stat` `tty_nr`, `brush`/`coreutils` quoting/pipes/redirects, interactive PTY `cd`, 3 concurrent OpenSSH sessions, and outbound TCP/UDP probes back to Kudzu.
+  - **Bonus hardware sighting:** DWC2 already spotted the ESP32-S3 HID injector on LAN9514 hub port 4 (`usb: hub port=4 non-HS device (speed=1)`), ready for Milestone 2B split transactions!

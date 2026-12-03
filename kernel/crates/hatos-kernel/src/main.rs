@@ -147,7 +147,18 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
 
-    let initramfs_bytes = if !INITRAMFS.is_empty() {
+    let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
+    let full_cmdline = if extra_cmdline.is_empty() {
+        alloc::string::String::from(board.bootargs.as_str())
+    } else if board.bootargs.as_str().is_empty() {
+        alloc::string::String::from(extra_cmdline)
+    } else {
+        alloc::format!("{} {extra_cmdline}", board.bootargs.as_str())
+    };
+    let net_initrd = net::fetch_http_initramfs(&full_cmdline);
+    let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
+        downloaded.as_slice()
+    } else if !INITRAMFS.is_empty() {
         INITRAMFS
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
         kprintln!(
@@ -159,15 +170,8 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     } else {
         &[]
     };
-    let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
-    let full_cmdline = if extra_cmdline.is_empty() {
-        alloc::string::String::from(board.bootargs.as_str())
-    } else if board.bootargs.as_str().is_empty() {
-        alloc::string::String::from(extra_cmdline)
-    } else {
-        alloc::format!("{} {extra_cmdline}", board.bootargs.as_str())
-    };
     let entries = vfs::init(initramfs_bytes, &full_cmdline);
+    drop(net_initrd);
     kprintln!("vfs: unpacked {} initramfs entries", entries);
 
     sched::init(empty_ttbr0);

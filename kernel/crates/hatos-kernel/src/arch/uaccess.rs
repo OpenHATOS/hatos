@@ -169,3 +169,17 @@ pub fn write_pod<T: Copy>(user_va: u64, value: &T) -> Result<(), i64> {
     let bytes = unsafe { core::slice::from_raw_parts((&raw const *value).cast::<u8>(), len) };
     copy_to_user(user_va, bytes)
 }
+
+/// Read a `#[repr(C)]` plain-old-data value from EL0 virtual address `user_va`.
+///
+/// # Errors
+/// Returns `-EFAULT` on invalid or unmapped user memory.
+pub fn read_pod<T: Copy>(user_va: u64) -> Result<T, i64> {
+    let mut uninit = core::mem::MaybeUninit::<T>::zeroed();
+    let len = core::mem::size_of::<T>();
+    // SAFETY: `uninit` is zeroed writable kernel storage of `len` bytes.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<u8>(), len) };
+    copy_from_user(bytes, user_va)?;
+    // SAFETY: `T` is plain-old-data (`Copy`) and `bytes` was fully initialized from user memory.
+    Ok(unsafe { uninit.assume_init() })
+}

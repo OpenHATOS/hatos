@@ -7,6 +7,28 @@ mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
 cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
+guest_tools="$root/build/guest-tools"
+coreutils_applets=(
+    arch base32 base64 basename basenc cat chmod comm
+    cp csplit cut date dd dir dircolors dirname du echo env expand expr
+    factor false fmt fold head hostid join link ln ls mkdir mktemp mv
+    nl numfmt od paste pathchk pr printenv printf ptx pwd readlink realpath
+    rm rmdir seq shred shuf
+    sleep sort split stat sum tac tail tee test touch tr true truncate tsort
+    tty uname unexpand uniq unlink vdir wc whoami yes
+)
+if [[ ! -x "$guest_tools/bin/brush" ]]; then
+    cargo install --config "$root/.cargo/config.toml" --offline --locked --version '=0.5.0' \
+        --target aarch64-unknown-linux-musl --root "$guest_tools" \
+        --target-dir "$root/target/guest-tools" brush-shell
+fi
+if [[ ! -x "$guest_tools/bin/coreutils" ]]; then
+    coreutils_features=$(IFS=,; printf '%s' "${coreutils_applets[*]}")
+    cargo install --config "$root/.cargo/config.toml" --offline --locked --version '=0.13.0' \
+        --target aarch64-unknown-linux-musl --root "$guest_tools" \
+        --target-dir "$root/target/guest-tools" \
+        --no-default-features --features "$coreutils_features" coreutils
+fi
 # Guest crates with vendored C dependencies (ring, fff-search) need target musl headers.
 guest_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
 guest_packages=(
@@ -32,6 +54,8 @@ file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /tmp 1777 0 0
 dir /bin 755 0 0
+file /bin/brush $guest_tools/bin/brush 755 0 0
+file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
@@ -49,6 +73,9 @@ file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
 LIST
 fi
+for applet in "${coreutils_applets[@]}"; do
+    printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"
+done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done

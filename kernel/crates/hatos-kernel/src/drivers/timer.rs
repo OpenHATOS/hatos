@@ -86,3 +86,11 @@ pub fn realtime_ns() -> u64 {
     let offset = REALTIME_OFFSET_NS.load(Ordering::Acquire);
     mono.wrapping_add(offset).max(0).cast_unsigned()
 }
+
+/// Busy-wait for at least `us` microseconds using the ARM Generic Timer counter.
+pub fn delay_us(us: u64) {
+    let target = uptime_ns().saturating_add(us.saturating_mul(1000));
+    while uptime_ns() < target {
+        core::hint::spin_loop();
+    }
+}

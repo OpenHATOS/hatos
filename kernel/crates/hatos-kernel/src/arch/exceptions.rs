@@ -98,7 +98,7 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         // masks IRQs before restoring `ELR_EL1`/`SPSR_EL1`.
         arch::irq_enable();
         syscall::dispatch(frame);
-        sched::check_pending_signals();
+        sched::deliver_pending_signals(frame);
         let _ = arch::irq_save_disable();
         return;
     }
@@ -116,12 +116,12 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn handle_el0_irq(_frame: &mut TrapFrame) {
+extern "C" fn handle_el0_irq(frame: &mut TrapFrame) {
     let timer_fired = drivers::irq::dispatch();
     if timer_fired {
         sched::on_timer_tick();
     }
-    sched::check_pending_signals();
+    sched::deliver_pending_signals(frame);
 }
 
 #[unsafe(no_mangle)]

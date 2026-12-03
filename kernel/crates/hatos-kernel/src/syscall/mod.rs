@@ -9,7 +9,7 @@ use crate::{
 };
 use alloc::vec;
 use kernel_core::{
-    abi::{RLimit64, Timespec, errno, map_flags, nr, proc},
+    abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc},
     vfs::normalize_path,
 };
 
@@ -35,6 +35,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         return;
     }
+    if syscall_nr == nr::RT_SIGRETURN {
+        sched::sigreturn(frame);
+        return;
+    }
 
     let ret = match syscall_nr {
         nr::OPENAT => fs::sys_openat(args[0], args[1], args[2], args[3]),
@@ -49,11 +53,14 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
-        nr::STATX => -errno::ENOSYS,
+        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN => -errno::ENOSYS,
         nr::STATFS => fs::sys_statfs(args[0], args[1]),
         nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
         nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
+        nr::SYMLINKAT => fs::sys_symlinkat(args[0], args[1], args[2]),
+        nr::RENAMEAT | nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3]),
+        nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
@@ -64,6 +71,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FCNTL => fs::sys_fcntl(args[0], args[1], args[2]),
         nr::IOCTL => fs::sys_ioctl(args[0], args[1], args[2]),
         nr::PIPE2 => ipc::sys_pipe2(args[0], args[1]),
+        nr::EVENTFD2 => ipc::sys_eventfd2(args[0], args[1]),
+        nr::EPOLL_CREATE1 => ipc::sys_epoll_create1(args[0]),
+        nr::EPOLL_CTL => ipc::sys_epoll_ctl(args[0], args[1], args[2], args[3]),
+        nr::EPOLL_PWAIT => ipc::sys_epoll_pwait(args[0], args[1], args[2], args[3]),
         nr::PPOLL => ipc::sys_ppoll(args[0], args[1], args[2]),
         nr::SOCKET => ipc::sys_socket(args[0], args[1]),
         nr::SOCKETPAIR => ipc::sys_socketpair(args[0], args[1], args[3]),
@@ -85,11 +96,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
         nr::CLONE => sys_clone(frame, args[0], args[1], args[2], args[3], args[4]),
         nr::WAIT4 => sys_wait4(args[0], args[1], args[2]),
+        nr::WAITID => sys_waitid(args[0], args[1], args[2], args[3]),
         nr::KILL => sys_kill(args[0], args[1]),
         nr::TKILL | nr::TGKILL => sys_tgkill(args[0], args[1]),
+        nr::RT_SIGACTION => sys_rt_sigaction(args[0], args[1], args[2]),
+        nr::RT_SIGPROCMASK => sys_rt_sigprocmask(args[0], args[1], args[2]),
         nr::SETPGID => sys_setpgid(args[0], args[1]),
         nr::GETPGID => sys_getpgid(args[0]),
         nr::SETSID => sched::setsid().map_or_else(|e| e, i64::from),
+        nr::UNAME => sys_uname(args[0]),
+        nr::SYSINFO => sys_sysinfo(args[0]),
         nr::GETPID => sched::with_current(|t| i64::from(t.tgid)).unwrap_or(0),
         nr::GETTID => i64::from(sched::current_pid()),
         nr::GETPPID => sched::with_current(|t| i64::from(t.ppid)).unwrap_or(0),
@@ -108,12 +124,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
         nr::FCHMOD
+        | nr::FCHOWN
+        | nr::FCHOWNAT
+        | nr::FADVISE64
         | nr::SYNC
         | nr::PRCTL
         | nr::MADVISE
         | nr::SET_ROBUST_LIST
-        | nr::RT_SIGACTION
-        | nr::RT_SIGPROCMASK
         | nr::SIGALTSTACK
         | nr::GETUID
         | nr::GETEUID
@@ -221,6 +238,69 @@ fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
     }
 }
 
+fn sys_waitid(idtype: u64, id: u64, infop_va: u64, options: u64) -> i64 {
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 0x0100_0000;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux waitid PID/PGID fits in signed 32 bits"
+    )]
+    let target = match idtype {
+        0 => -1i32,               // P_ALL
+        1 => id as i32,           // P_PID
+        2 => -(id as i32).max(1), // P_PGID
+        _ => return -errno::EINVAL,
+    };
+    let wnohang = (options & proc::WNOHANG) != 0;
+    // Do not reap exited children if caller only queried stopped/continued status (no WEXITED).
+    if (options & WEXITED) == 0 {
+        if infop_va != 0 {
+            let _ = uaccess::copy_to_user(infop_va, &[0u8; 128]);
+        }
+        return if wnohang { 0 } else { -errno::ECHILD };
+    }
+    let nowait = (options & WNOWAIT) != 0;
+    match sched::wait4_ex(target, wnohang, nowait) {
+        Ok(Some((child_pid, status))) => {
+            if infop_va != 0 {
+                let mut siginfo = [0u8; 128];
+                let (si_code, si_status) = if status.trailing_zeros() >= 7 {
+                    (1i32, (status >> 8) & 0xff) // CLD_EXITED
+                } else {
+                    (2i32, status & 0x7f) // CLD_KILLED
+                };
+                siginfo[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+                siginfo[8..12].copy_from_slice(&si_code.to_le_bytes());
+                siginfo[16..20].copy_from_slice(&child_pid.to_le_bytes());
+                siginfo[24..28].copy_from_slice(&si_status.to_le_bytes());
+                if let Err(err) = uaccess::copy_to_user(infop_va, &siginfo) {
+                    return err;
+                }
+            }
+            0
+        }
+        Ok(None) => {
+            if infop_va != 0 {
+                let _ = uaccess::copy_to_user(infop_va, &[0u8; 128]);
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+fn sys_sysinfo(buf_va: u64) -> i64 {
+    let mut info = [0u8; 112];
+    let uptime = (drivers::timer::uptime_ns() / 1_000_000_000).cast_signed();
+    let (total, free) = crate::mm::memory_bytes();
+    info[0..8].copy_from_slice(&uptime.to_le_bytes());
+    info[32..40].copy_from_slice(&total.to_le_bytes());
+    info[40..48].copy_from_slice(&free.to_le_bytes());
+    info[80..82].copy_from_slice(&8u16.to_le_bytes());
+    info[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit = 1 byte
+    uaccess::copy_to_user(buf_va, &info).map_or_else(|e| e, |()| 0)
+}
+
 fn sys_kill(pid: u64, sig: u64) -> i64 {
     #[expect(
         clippy::cast_possible_truncation,
@@ -237,6 +317,69 @@ fn sys_tgkill(tid: u64, sig: u64) -> i64 {
     )]
     let (target, sig_u32) = (tid as i32, sig as u32);
     sched::kill(target, sig_u32).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_rt_sigaction(sig: u64, act_va: u64, oldact_va: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux signal number is 1..=64"
+    )]
+    let sig_u32 = sig as u32;
+    let new_act = if act_va != 0 {
+        match uaccess::read_pod::<KernelSigAction>(act_va) {
+            Ok(a) => Some(a),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let old = match sched::rt_sigaction(sig_u32, new_act) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    if oldact_va != 0
+        && let Err(e) = uaccess::write_pod(oldact_va, &old)
+    {
+        return e;
+    }
+    0
+}
+
+fn sys_rt_sigprocmask(how: u64, set_va: u64, oldset_va: u64) -> i64 {
+    let new_set = if set_va != 0 {
+        match uaccess::read_user_bytes::<8>(set_va) {
+            Ok(raw) => Some(u64::from_le_bytes(raw)),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let old = match sched::rt_sigprocmask(how, new_set) {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    if oldset_va != 0
+        && let Err(e) = uaccess::copy_to_user(oldset_va, &old.to_le_bytes())
+    {
+        return e;
+    }
+    0
+}
+
+fn write_uts_field(dst: &mut [u8; 65], text: &str) {
+    let bytes = text.as_bytes();
+    let n = bytes.len().min(64);
+    dst[..n].copy_from_slice(&bytes[..n]);
+}
+
+fn sys_uname(buf_va: u64) -> i64 {
+    let mut uts = UtsName::default();
+    write_uts_field(&mut uts.sysname, "HATOS");
+    write_uts_field(&mut uts.nodename, "hatos");
+    write_uts_field(&mut uts.release, "0.1.0-hatos-rust");
+    write_uts_field(&mut uts.version, crate::KERNEL_VERSION);
+    write_uts_field(&mut uts.machine, "aarch64");
+    uaccess::write_pod(buf_va, &uts).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_setpgid(target: u64, group: u64) -> i64 {
@@ -336,6 +479,9 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
             };
             loop {
                 sched::check_pending_signals();
+                if sched::has_deliverable_signal() {
+                    return -errno::EINTR;
+                }
                 let Ok(now_raw) = uaccess::read_user_bytes::<4>(uaddr) else {
                     return -errno::EFAULT;
                 };

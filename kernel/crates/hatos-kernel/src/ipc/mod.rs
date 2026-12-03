@@ -1,4 +1,10 @@
-//! Kernel IPC primitives: anonymous pipes and `AF_UNIX` (`SOCK_DGRAM` + `SOCK_STREAM`) sockets.
+//! Kernel IPC primitives: anonymous pipes, `AF_UNIX` sockets, `eventfd2`, `epoll`, and Unix98 PTYs.
+
+pub mod epoll;
+pub mod pty;
+
+pub use epoll::{EpollInstance, EventFd};
+pub use pty::PtyPair;
 
 use crate::sync::IrqSpinLock;
 use alloc::{

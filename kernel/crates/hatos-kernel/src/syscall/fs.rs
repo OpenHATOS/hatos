@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::{string::String, vec};
 use kernel_core::{
-    abi::{IoVec, errno, fcntl, open_flags},
+    abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
     vfs::normalize_path,
 };
 
@@ -82,6 +82,9 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
                 return i64::try_from(n).unwrap_or(i64::MAX);
             }
             Err(e) if e == -errno::EAGAIN && !entry.file.is_nonblocking() => {
+                if sched::has_deliverable_signal() {
+                    return -errno::EINTR;
+                }
                 if let Some(end) = deadline
                     && crate::drivers::timer::uptime_ns() >= end
                 {
@@ -116,6 +119,9 @@ pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
         match vfs::try_write_file(&entry.file, &kbuf) {
             Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
             Err(e) if e == -errno::EAGAIN && !entry.file.is_nonblocking() => {
+                if sched::has_deliverable_signal() {
+                    return -errno::EINTR;
+                }
                 if let Some(end) = deadline
                     && crate::drivers::timer::uptime_ns() >= end
                 {
@@ -282,7 +288,8 @@ pub fn sys_newfstatat(dirfd: u64, path_va: u64, stat_va: u64, flags: u64) -> i64
         Ok(p) => p,
         Err(e) => return e,
     };
-    match vfs::stat_path(&abs) {
+    let follow = (flags & 0x100) == 0; // AT_SYMLINK_NOFOLLOW
+    match vfs::stat_path_ex(&abs, follow) {
         Ok(st) => uaccess::write_pod(stat_va, &st).map_or_else(|e| e, |()| 0),
         Err(e) => e,
     }
@@ -411,14 +418,49 @@ pub fn sys_readlinkat(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
         Ok(p) => p,
         Err(e) => return e,
     };
-    if abs == "/proc/self/exe" {
-        let exe = sched::with_current(|t| t.exe_path.clone()).unwrap_or_else(|| "/init".into());
-        let bytes = exe.as_bytes();
-        let n = bytes.len().min(usize::try_from(bufsiz).unwrap_or(0));
-        return uaccess::copy_to_user(buf_va, &bytes[..n])
-            .map_or_else(|e| e, |()| i64::try_from(n).unwrap_or(0));
-    }
-    -errno::EINVAL
+    let target = if abs == "/proc/self/exe" {
+        sched::with_current(|t| t.exe_path.clone()).unwrap_or_else(|| String::from("/init"))
+    } else {
+        match vfs::readlink_path(&abs) {
+            Ok(t) => t,
+            Err(e) => return e,
+        }
+    };
+    let bytes = target.as_bytes();
+    let n = bytes.len().min(usize::try_from(bufsiz).unwrap_or(0));
+    uaccess::copy_to_user(buf_va, &bytes[..n])
+        .map_or_else(|e| e, |()| i64::try_from(n).unwrap_or(0))
+}
+
+pub fn sys_faccessat(dirfd: u64, path_va: u64) -> i64 {
+    let abs = match resolve_user_path(dirfd, path_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::stat_path(&abs).map_or_else(|e| e, |_| 0)
+}
+
+pub fn sys_symlinkat(target_va: u64, newdirfd: u64, linkpath_va: u64) -> i64 {
+    let Ok(target) = uaccess::read_cstr(target_va, 4096) else {
+        return -errno::EFAULT;
+    };
+    let abs = match resolve_user_path(newdirfd, linkpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::symlink_path(&abs, &target).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u64) -> i64 {
+    let old_abs = match resolve_user_path(olddirfd, oldpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_abs = match resolve_user_path(newdirfd, newpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::rename_path(&old_abs, &new_abs).map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {
@@ -508,6 +550,8 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 }
 
 pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
+    // Linux ioctl `cmd` is a 32-bit unsigned int; musl passes signed `int`, sign-extending bit 31 (e.g. TIOCGPTN).
+    let req = req & 0xffff_ffff;
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
     };
@@ -540,9 +584,142 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
     if is_inet {
         return handle_net_ioctl(req, arg);
     }
+    let pty_target = {
+        let obj = entry.file.object.lock();
+        match &*obj {
+            FileObject::PtyMaster(p) => Some((true, p.clone())),
+            FileObject::PtySlave(p) => Some((false, p.clone())),
+            _ => None,
+        }
+    };
+    if let Some((is_master, pty)) = pty_target {
+        return handle_pty_ioctl(is_master, &pty, req, arg);
+    }
     match &*entry.file.object.lock() {
+        FileObject::Console => handle_console_ioctl(req, arg),
         // KDSETMODE (0x4b3a) and KDSKBMODE (0x4b45) used by hatos-console / hatos-compositor on /dev/tty1.
         FileObject::Tty1 if req == 0x4b3a || req == 0x4b45 => 0,
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn handle_console_ioctl(req: u64, arg: u64) -> i64 {
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TIOCGPGRP: u64 = 0x540f;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    match req {
+        TCGETS => uaccess::write_pod(arg, &Termios::default()).map_or_else(|e| e, |()| 0),
+        TCSETS | TCSETSW | TCSETSF | TIOCSPGRP | TIOCSWINSZ => 0,
+        TIOCGPGRP => {
+            let pgid = sched::with_current(|t| t.pgid).unwrap_or(1);
+            uaccess::copy_to_user(arg, &pgid.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        TIOCGWINSZ => {
+            let ws = WinSize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            uaccess::write_pod(arg, &ws).map_or_else(|e| e, |()| 0)
+        }
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn handle_pty_ioctl(
+    is_master: bool,
+    pty: &alloc::sync::Arc<crate::sync::IrqSpinLock<crate::ipc::PtyPair>>,
+    req: u64,
+    arg: u64,
+) -> i64 {
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TIOCSCTTY: u64 = 0x540e;
+    const TIOCGPGRP: u64 = 0x540f;
+    const TIOCSPGRP: u64 = 0x5410;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const FIONREAD: u64 = 0x541b;
+    const TIOCGPTN: u64 = 0x8004_5430;
+    const TIOCSPTLCK: u64 = 0x4004_5431;
+
+    match req {
+        TIOCGPTN => {
+            let idx = pty.lock().index;
+            uaccess::copy_to_user(arg, &idx.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        TIOCSPTLCK => {
+            let Ok(raw) = uaccess::read_user_bytes::<4>(arg) else {
+                return -errno::EFAULT;
+            };
+            pty.lock().locked = i32::from_le_bytes(raw) != 0;
+            0
+        }
+        TIOCSCTTY => {
+            let idx = {
+                let mut g = pty.lock();
+                if g.fg_pgrp == 0 {
+                    g.fg_pgrp = sched::with_current(|t| t.pgid).unwrap_or(0);
+                }
+                g.index
+            };
+            sched::set_ctty(idx);
+            0
+        }
+        TCGETS => {
+            let t = pty.lock().termios;
+            uaccess::write_pod(arg, &t).map_or_else(|e| e, |()| 0)
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let Ok(t) = uaccess::read_pod::<Termios>(arg) else {
+                return -errno::EFAULT;
+            };
+            pty.lock().termios = t;
+            0
+        }
+        TIOCGWINSZ => {
+            let ws = pty.lock().winsize;
+            uaccess::write_pod(arg, &ws).map_or_else(|e| e, |()| 0)
+        }
+        TIOCSWINSZ => {
+            let Ok(ws) = uaccess::read_pod::<WinSize>(arg) else {
+                return -errno::EFAULT;
+            };
+            pty.lock().winsize = ws;
+            0
+        }
+        TIOCGPGRP => {
+            let mut pgid = pty.lock().fg_pgrp;
+            if pgid == 0 {
+                pgid = sched::with_current(|t| t.pgid).unwrap_or(0);
+            }
+            uaccess::copy_to_user(arg, &pgid.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        TIOCSPGRP => {
+            let Ok(raw) = uaccess::read_user_bytes::<4>(arg) else {
+                return -errno::EFAULT;
+            };
+            pty.lock().fg_pgrp = u32::from_le_bytes(raw);
+            0
+        }
+        FIONREAD => {
+            let g = pty.lock();
+            let avail = if is_master {
+                g.slave_to_master.len()
+            } else {
+                g.master_to_slave.len()
+            };
+            let val = i32::try_from(avail).unwrap_or(i32::MAX);
+            uaccess::copy_to_user(arg, &val.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
         _ => -errno::ENOTTY,
     }
 }

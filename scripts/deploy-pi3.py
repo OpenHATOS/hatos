@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import functools
+import http.server
 import os
 import select
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import zlib
 from pathlib import Path
@@ -136,19 +139,28 @@ class Transport:
                 self.rx_buf.extend(chunk)
 
 
-def powercycle_relay(relay: str, off_seconds: float = 1.5) -> None:
+def _relay_set(relay: str, state: str, attempts: int = 5) -> None:
+    for attempt in range(1, attempts + 1):
+        res = subprocess.run(
+            ["hatchhome-cli", "set", relay, "--power", state],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode == 0:
+            return
+        if attempt == attempts:
+            raise RuntimeError(
+                f"hatchhome-cli set {relay!r} --power {state} failed after {attempts} tries: {res.stderr.strip()}"
+            )
+        time.sleep(2.0)
+
+
+def powercycle_relay(relay: str, off_seconds: float = 3.0) -> None:
     print(f"[deploy-pi3] Power-cycling Zigbee relay {relay!r}...", flush=True)
-    subprocess.run(
-        ["hatchhome-cli", "set", relay, "--power", "off"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    _relay_set(relay, "off")
     time.sleep(off_seconds)
-    subprocess.run(
-        ["hatchhome-cli", "set", relay, "--power", "on"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
+    _relay_set(relay, "on")
 
 
 def upload_blob(io: Transport, label: str, addr: int, data: bytes) -> None:
@@ -190,6 +202,8 @@ def run_protocol(
     initrd_path: Path | None,
     upload_baud: int,
     smoke: bool,
+    boot_timeout: float = 20.0,
+    wait_marker: bytes = b"hatos> ",
 ) -> None:
     print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
     io.read_until(b"BOOT>\r\n", timeout_s=25.0, echo=True)
@@ -256,7 +270,7 @@ def run_protocol(
 
     if smoke:
         io.read_until(b"HATOS-kernel 0.1.0 (aarch64-rust)", timeout_s=15.0, echo=True)
-        io.read_until(b"hatos> ", timeout_s=15.0, echo=True)
+        io.read_until(b"hatos> ", timeout_s=boot_timeout, echo=True)
 
         io.write_all(b"uname\n")
         io.read_until(b"HATOS-kernel 0.1.0 (aarch64-rust)", timeout_s=10.0, echo=True)
@@ -276,8 +290,23 @@ def run_protocol(
         io.read_until(b"hatos> ", timeout_s=10.0, echo=True)
         print("\nPASS: UART chainloader deploy + full Milestone 1 smoke verified!", flush=True)
     else:
-        io.read_until(b"hatos> ", timeout_s=20.0, echo=True)
-        print("\n[deploy-pi3] Kernel booted to interactive hatos> prompt.", flush=True)
+        io.read_until(wait_marker, timeout_s=boot_timeout, echo=True)
+        print(f"\n[deploy-pi3] Kernel booted and reached marker {wait_marker!r}.", flush=True)
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        print(f"[deploy-pi3-http] {format % args}", flush=True)
+
+
+def start_http_server(directory: Path, port: int) -> http.server.ThreadingHTTPServer:
+    handler = functools.partial(_QuietHandler, directory=str(directory))
+    http.server.ThreadingHTTPServer.allow_reuse_address = True
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    print(f"[deploy-pi3] Serving {directory} on http://0.0.0.0:{port}/", flush=True)
+    return server
 
 
 def main() -> int:
@@ -316,7 +345,32 @@ def main() -> int:
         action="store_true",
         help="Test hatos-uartboot + deploy protocol inside QEMU raspi3b instead of hardware",
     )
+    parser.add_argument(
+        "--serve-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to serve over HTTP for kernel hatos.net_initrd fetch",
+    )
+    parser.add_argument(
+        "--serve-port",
+        type=int,
+        default=18080,
+        help="TCP port for --serve-dir HTTP server (default: 18080)",
+    )
+    parser.add_argument(
+        "--boot-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for guest boot marker (default: 90s with --serve-dir, else 20s)",
+    )
+    parser.add_argument(
+        "--wait-marker",
+        default="hatos> ",
+        help="Serial text marker to wait for when not using --smoke (default: 'hatos> ')",
+    )
     args = parser.parse_args()
+    boot_timeout = args.boot_timeout if args.boot_timeout is not None else (90.0 if args.serve_dir else 20.0)
+    wait_marker = args.wait_marker.encode("utf-8")
 
     if not args.kernel.is_file():
         print(f"ERROR: kernel image not found: {args.kernel}", file=sys.stderr)
@@ -368,6 +422,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
+    http_server = start_http_server(args.serve_dir, args.serve_port) if args.serve_dir else None
     fd = os.open(args.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         io = Transport(fd, fd, is_tty=True)
@@ -375,10 +430,21 @@ def main() -> int:
         io.drain(0.1)
         if args.relay:
             powercycle_relay(args.relay)
-        run_protocol(io, args.kernel, args.initrd, args.baud, args.smoke)
+        run_protocol(
+            io,
+            args.kernel,
+            args.initrd,
+            args.baud,
+            args.smoke,
+            boot_timeout=boot_timeout,
+            wait_marker=wait_marker,
+        )
         return 0
     finally:
         os.close(fd)
+        if http_server is not None:
+            http_server.shutdown()
+            http_server.server_close()
 
 
 if __name__ == "__main__":

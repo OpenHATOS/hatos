@@ -10,7 +10,7 @@ use crate::{
         self,
         context::{CpuContext, child_ret_from_fork, switch_context},
         exceptions::TrapFrame,
-        pmap,
+        pmap, uaccess,
     },
     drivers, kprintln,
     mm::vm::VmSpace,
@@ -20,6 +20,7 @@ use crate::{
 use alloc::{
     boxed::Box,
     collections::{BTreeMap, VecDeque},
+    format,
     string::{String, ToString},
     sync::Arc,
     vec,
@@ -30,7 +31,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel_core::{
-    abi::{errno, proc},
+    abi::{KernelSigAction, errno, proc, signal},
     dtb::MAX_CPUS,
 };
 
@@ -59,8 +60,10 @@ pub struct Task {
     pub fds: Arc<IrqSpinLock<FdTable>>,
     pub cwd: String,
     pub exe_path: String,
+    pub ctty: Option<u32>,
     pub pending_signals: u64,
     pub sig_mask: u64,
+    pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
     pub clear_child_tid: u64,
 }
 
@@ -134,14 +137,7 @@ static CPU_SLOTS: [CpuSchedSlot; MAX_CPUS] = [
 ];
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 
-fn has_fatal_signal(task: &Task) -> bool {
-    let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
-    let deliverable =
-        (task.pending_signals & !task.sig_mask) | (task.pending_signals & sigkill_bit);
-    deliverable != 0
-}
-
-fn first_fatal_signal(task: &Task) -> Option<u32> {
+fn first_deliverable_signal(task: &Task) -> Option<u32> {
     let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
     let deliverable =
         (task.pending_signals & !task.sig_mask) | (task.pending_signals & sigkill_bit);
@@ -150,6 +146,42 @@ fn first_fatal_signal(task: &Task) -> Option<u32> {
     } else {
         Some(deliverable.trailing_zeros() + 1)
     }
+}
+
+fn has_fatal_signal(task: &Task) -> bool {
+    first_deliverable_signal(task).is_some()
+}
+
+/// Return whether the calling task currently has any unmasked pending signal.
+#[must_use]
+pub fn has_deliverable_signal() -> bool {
+    with_current(has_fatal_signal).unwrap_or(false)
+}
+
+/// Format Linux `/proc/self/stat` including the controlling terminal device number (`tty_nr`).
+#[must_use]
+pub fn current_proc_stat() -> String {
+    with_current(|t| {
+        let comm = t
+            .exe_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hatos");
+        let tty_nr: u32 = t.ctty.map_or(0, |idx| (136 << 8) | (idx & 0xff));
+        format!(
+            "{} ({comm}) R {} {} {} {tty_nr} {} 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0\n",
+            t.tgid, t.ppid, t.pgid, t.sid, t.pgid
+        )
+    })
+    .unwrap_or_else(|| String::from("0 (kernel) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0\n"))
+}
+
+/// Attach a controlling PTY index (`TIOCSCTTY`) to the current process.
+pub fn set_ctty(pty_idx: u32) {
+    let _ = with_current_mut(|t| {
+        t.ctty = Some(pty_idx);
+    });
 }
 
 /// Initialize scheduler state with an empty fallback `TTBR0_EL1` page table.
@@ -253,8 +285,10 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
         cwd: String::from("/"),
         exe_path: path.to_string(),
+        ctty: None,
         pending_signals: 0,
         sig_mask: 0,
+        sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
         clear_child_tid: 0,
     });
     sched.tasks.insert(pid, task);
@@ -265,6 +299,10 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
 ///
 /// # Errors
 /// Returns `-ENOMEM` or `-ESRCH` on failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "clone_current snapshots parent state and constructs child Task in one linear sequence"
+)]
 pub fn clone_current(
     parent_frame: &TrapFrame,
     flags: u64,
@@ -283,7 +321,9 @@ pub fn clone_current(
         inherited_session,
         parent_cwd,
         parent_exe,
+        parent_ctty,
         parent_mask,
+        parent_actions,
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
@@ -296,7 +336,9 @@ pub fn clone_current(
             parent.sid,
             parent.cwd.clone(),
             parent.exe_path.clone(),
+            parent.ctty,
             parent.sig_mask,
+            parent.sig_actions.clone(),
         )
     };
 
@@ -312,6 +354,12 @@ pub fn clone_current(
         parent_fds
     } else {
         Arc::new(IrqSpinLock::new(parent_fds.lock().fork_clone()))
+    };
+    let child_actions = if share_vm {
+        parent_actions
+    } else {
+        let copy = *parent_actions.lock();
+        Arc::new(IrqSpinLock::new(copy))
     };
 
     let mut child_frame = *parent_frame;
@@ -348,7 +396,11 @@ pub fn clone_current(
     let task = Box::new(Task {
         pid: child_pid,
         tgid: if share_vm { inherited_tgid } else { child_pid },
-        ppid: if share_vm { inherited_ppid } else { caller_id },
+        ppid: if share_vm {
+            inherited_ppid
+        } else {
+            inherited_tgid
+        },
         pgid: inherited_group,
         sid: inherited_session,
         state: TaskState::Ready,
@@ -358,8 +410,10 @@ pub fn clone_current(
         fds: child_fds,
         cwd: parent_cwd,
         exe_path: parent_exe,
+        ctty: parent_ctty,
         pending_signals: 0,
         sig_mask: parent_mask,
+        sig_actions: child_actions,
         clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
             child_tid_va
         } else {
@@ -400,6 +454,13 @@ pub fn exec_current(
     let old_vm = with_current_mut(|task| {
         task.exe_path = abs_path.to_string();
         task.clear_child_tid = 0;
+        let mut actions = task.sig_actions.lock();
+        for act in actions.iter_mut() {
+            if act.handler >= 2 {
+                *act = KernelSigAction::default();
+            }
+        }
+        drop(actions);
         core::mem::replace(&mut task.vm, Arc::new(IrqSpinLock::new(new_vm)))
     });
     drop(old_vm);
@@ -443,6 +504,7 @@ pub fn exit_current(wait_status: i32) -> ! {
     let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
     // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
     let sched = unsafe { &mut *sched_ptr };
+    let mut notify_parent = None;
     if !is_subthread {
         for child in sched.tasks.values_mut() {
             if child.ppid == pid {
@@ -451,6 +513,9 @@ pub fn exit_current(wait_status: i32) -> ! {
         }
     }
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        if !is_subthread {
+            notify_parent = Some(task.ppid);
+        }
         task.state = TaskState::Zombie(wait_status);
         // Drop our Arc reference to the user VmSpace now that TTBR0_EL1 is empty_ttbr0.
         if let Some(empty_vm) = VmSpace::new() {
@@ -462,6 +527,21 @@ pub fn exit_current(wait_status: i32) -> ! {
         unsafe { SCHEDULER.unlock_raw(saved_daif) };
         arch::halt_forever()
     };
+    if let Some(ppid) = notify_parent
+        && ppid != 0
+        && let Some(parent) = sched.tasks.get_mut(&ppid)
+    {
+        let ignored = parent.sig_actions.lock()[usize::try_from(signal::SIGCHLD - 1).unwrap_or(0)]
+            .handler
+            == 1;
+        if !ignored {
+            parent.pending_signals |= 1u64 << (signal::SIGCHLD - 1);
+            if matches!(parent.state, TaskState::Sleeping(_)) {
+                parent.state = TaskState::Ready;
+                sched.ready.push_back(ppid);
+            }
+        }
+    }
 
     CPU_SLOTS[cpu_id]
         .saved_daif
@@ -474,12 +554,20 @@ pub fn exit_current(wait_status: i32) -> ! {
     arch::halt_forever()
 }
 
-/// Reap an exited child matching `target_pid` (`-1` = any child, `> 0` = exact PID, `< -1` = pgid).
+/// Reap (or peek if `nowait`) an exited child matching `target_pid`.
 ///
 /// # Errors
-/// Returns `-ECHILD` if no matching children exist.
+/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
 pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> {
-    let parent_pid = current_pid();
+    wait4_ex(target_pid, wnohang, false)
+}
+
+/// Extended `wait4`/`waitid` supporting `WNOWAIT` (leave zombie intact when `nowait` is true).
+///
+/// # Errors
+/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
+pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(u32, i32)>, i64> {
+    let parent_tgid = with_current(|t| t.tgid).unwrap_or_else(current_pid);
     loop {
         check_pending_signals();
         let result = {
@@ -487,7 +575,7 @@ pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> 
             let mut has_child = false;
             let mut zombie: Option<(u32, i32)> = None;
             for task in sched.tasks.values() {
-                if task.ppid != parent_pid || task.pid != task.tgid {
+                if task.ppid != parent_tgid || task.pid != task.tgid {
                     continue;
                 }
                 let matches = match target_pid {
@@ -504,7 +592,9 @@ pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> 
                 }
             }
             if let Some((zpid, status)) = zombie {
-                sched.tasks.remove(&zpid);
+                if !nowait {
+                    sched.tasks.remove(&zpid);
+                }
                 Ok(Some((zpid, status)))
             } else if !has_child {
                 Err(-errno::ECHILD)
@@ -517,7 +607,12 @@ pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> 
             Ok(Some(reaped)) => return Ok(Some(reaped)),
             Err(e) => return Err(e),
             Ok(None) if wnohang => return Ok(None),
-            Ok(None) => sleep_ns(2_000_000),
+            Ok(None) => {
+                if has_deliverable_signal() {
+                    return Err(-errno::EINTR);
+                }
+                sleep_ns(2_000_000);
+            }
         }
     }
 }
@@ -561,12 +656,154 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
     if matched { Ok(()) } else { Err(-errno::ESRCH) }
 }
 
-/// Terminate the current task if an unmasked fatal signal is pending.
+/// Saved state pushed onto the EL0 stack when delivering a user signal handler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserSignalFrame {
+    saved_frame: TrapFrame,
+    saved_mask: u64,
+    _pad: u64,
+    siginfo: [u8; 128],
+}
+
+/// Inspect or update a signal handler (`rt_sigaction`).
+///
+/// # Errors
+/// Returns `-EINVAL` for invalid signal numbers.
+pub fn rt_sigaction(sig: u32, new_act: Option<KernelSigAction>) -> Result<KernelSigAction, i64> {
+    if sig == 0 || sig > 64 {
+        return Err(-errno::EINVAL);
+    }
+    let idx = (sig - 1) as usize;
+    let actions = with_current(|t| t.sig_actions.clone()).ok_or(-errno::ESRCH)?;
+    let mut table = actions.lock();
+    let old = table[idx];
+    if let Some(act) = new_act {
+        if sig == proc::SIGKILL || sig == 19 {
+            return Err(-errno::EINVAL);
+        }
+        table[idx] = act;
+    }
+    Ok(old)
+}
+
+/// Inspect or update the current thread's signal mask (`rt_sigprocmask`).
+///
+/// # Errors
+/// Returns `-EINVAL` for unknown `how`.
+pub fn rt_sigprocmask(how: u64, new_set: Option<u64>) -> Result<u64, i64> {
+    let unmaskable = (1u64 << (proc::SIGKILL - 1)) | (1u64 << 18);
+    with_current_mut(|task| {
+        let old = task.sig_mask;
+        if let Some(set) = new_set {
+            match how {
+                signal::SIG_BLOCK => task.sig_mask |= set,
+                signal::SIG_UNBLOCK => task.sig_mask &= !set,
+                signal::SIG_SETMASK => task.sig_mask = set,
+                _ => return Err(-errno::EINVAL),
+            }
+            task.sig_mask &= !unmaskable;
+        }
+        Ok(old)
+    })
+    .unwrap_or(Err(-errno::ESRCH))
+}
+
+/// Terminate the current task if an unmasked fatal signal with default action is pending.
 pub fn check_pending_signals() {
-    if let Some(Some(sig)) = with_current(first_fatal_signal) {
-        let status = i32::try_from(sig & 0x7f).unwrap_or(9);
+    let sig = with_current(|task| {
+        let s = first_deliverable_signal(task)?;
+        let act = task.sig_actions.lock()[(s - 1) as usize];
+        (act.handler == 0 && !is_default_ignored(s)).then_some(s)
+    })
+    .flatten();
+    if let Some(s) = sig {
+        let status = i32::try_from(s & 0x7f).unwrap_or(9);
         exit_current(status);
     }
+}
+
+const fn is_default_ignored(sig: u32) -> bool {
+    matches!(sig, signal::SIGCHLD | signal::SIGURG | signal::SIGWINCH)
+}
+
+/// Deliver one pending unmasked signal right before returning to EL0 (`handle_el0_sync`/`irq`).
+pub fn deliver_pending_signals(frame: &mut TrapFrame) {
+    loop {
+        let next = with_current_mut(|task| {
+            let sig = first_deliverable_signal(task)?;
+            task.pending_signals &= !(1u64 << (sig - 1));
+            let mut actions = task.sig_actions.lock();
+            let act = actions[(sig - 1) as usize];
+            if (act.flags & signal::SA_RESETHAND) != 0 && act.handler >= 2 {
+                actions[(sig - 1) as usize] = KernelSigAction::default();
+            }
+            drop(actions);
+            let old_mask = task.sig_mask;
+            if act.handler >= 2 {
+                task.sig_mask |= act.mask;
+                if (act.flags & signal::SA_NODEFER) == 0 {
+                    task.sig_mask |= 1u64 << (sig - 1);
+                }
+            }
+            Some((sig, act, old_mask))
+        })
+        .flatten();
+
+        let Some((sig, act, old_mask)) = next else {
+            return;
+        };
+        if act.handler == 1 {
+            // SIG_IGN
+            continue;
+        }
+        if act.handler == 0 {
+            if is_default_ignored(sig) {
+                continue;
+            }
+            let status = i32::try_from(sig & 0x7f).unwrap_or(9);
+            exit_current(status);
+        }
+
+        // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
+        let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
+        let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
+        let mut siginfo = [0u8; 128];
+        siginfo[0..4].copy_from_slice(&sig.cast_signed().to_le_bytes());
+        let uframe = UserSignalFrame {
+            saved_frame: *frame,
+            saved_mask: old_mask,
+            _pad: 0,
+            siginfo,
+        };
+        if uaccess::write_pod(sp, &uframe).is_err() {
+            exit_current(11); // SIGSEGV on bad user signal stack
+        }
+        let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
+        frame.sp_el0 = sp;
+        frame.regs[0] = u64::from(sig);
+        frame.regs[1] = siginfo_va;
+        frame.regs[2] = sp;
+        frame.regs[30] = if act.restorer != 0 {
+            act.restorer
+        } else {
+            crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
+        };
+        frame.elr_el1 = act.handler;
+        return;
+    }
+}
+
+/// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
+pub fn sigreturn(frame: &mut TrapFrame) {
+    let sp = frame.sp_el0;
+    let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {
+        exit_current(11);
+    };
+    *frame = uframe.saved_frame;
+    let _ = with_current_mut(|task| {
+        task.sig_mask = uframe.saved_mask;
+    });
 }
 
 /// Yield the calling task back to the ready queue.
@@ -723,6 +960,7 @@ pub fn setsid() -> Result<u32, i64> {
     with_current_mut(|task| {
         task.sid = task.pid;
         task.pgid = task.pid;
+        task.ctty = None;
         task.pid
     })
     .ok_or(-errno::ESRCH)
