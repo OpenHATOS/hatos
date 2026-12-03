@@ -283,4 +283,4 @@ their licenses are in `crates/hatos-ui/assets/`.
 
 The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
 
-SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure; run `cargo nextest run --locked -p hatos-sshd`.
+The SSH server uses a shared configuration constructor for its authentication policy. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure; run `cargo nextest run --locked -p hatos-sshd`.

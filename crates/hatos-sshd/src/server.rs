@@ -242,12 +242,8 @@ pub(crate) fn load_authorized_keys(
     }
     Ok(authorized)
 }
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
-        "/etc/ssh/authorized_keys",
-    ))?);
-    let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
-    let config = server::Config {
+pub(crate) fn server_config(host: russh::keys::PrivateKey) -> server::Config {
+    server::Config {
         methods: [russh::MethodKind::PublicKey].as_slice().into(),
         max_auth_attempts: 5,
         keys: vec![host],
@@ -259,7 +255,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ..russh::Preferred::default()
         },
         ..server::Config::default()
-    };
+    }
+}
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
+        "/etc/ssh/authorized_keys",
+    ))?);
+    let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
+    let config = server_config(host);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 22)).await?;
     eprintln!("SSH READY: 0.0.0.0:22 user=hatos public-key-only");
     hatos_service::ready()?;
