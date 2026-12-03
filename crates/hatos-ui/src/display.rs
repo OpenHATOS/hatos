@@ -68,6 +68,39 @@ mod tests {
     mod positive {
         use super::key_text;
         #[test]
+        fn special_keys_map_to_slint_key_characters() {
+            assert_eq!(key_text(14, false).as_deref(), Some("\u{8}"));
+            assert_eq!(key_text(15, false).as_deref(), Some("\t"));
+            assert_eq!(key_text(28, false).as_deref(), Some("\n"));
+            assert_eq!(key_text(103, false).as_deref(), Some("\u{f700}"));
+            assert_eq!(key_text(108, false).as_deref(), Some("\u{f701}"));
+            assert_eq!(key_text(105, false).as_deref(), Some("\u{f702}"));
+            assert_eq!(key_text(106, false).as_deref(), Some("\u{f703}"));
+            assert_eq!(key_text(43, false).as_deref(), Some("\\"));
+            assert_eq!(key_text(43, true).as_deref(), Some("|"));
+        }
+        #[test]
+        fn modifier_updates_report_consumption() {
+            for code in [42, 54] {
+                let mut modifiers = super::super::Modifiers::default();
+                assert!(modifiers.update(code, true));
+                assert!(modifiers.shift);
+                assert!(!modifiers.control);
+            }
+            for code in [29, 97] {
+                let mut modifiers = super::super::Modifiers::default();
+                assert!(modifiers.update(code, true));
+                assert!(modifiers.control);
+                assert!(!modifiers.shift);
+            }
+            let mut modifiers = super::super::Modifiers::default();
+            assert!(modifiers.update(42, true));
+            assert!(modifiers.update(29, true));
+            assert!(!modifiers.update(30, true));
+            assert!(modifiers.shift && modifiers.control);
+        }
+
+        #[test]
         fn us_keyboard_maps_letters_symbols_and_ignores_unknown_keys() {
             assert_eq!(key_text(30, false).as_deref(), Some("a"));
             assert_eq!(key_text(30, true).as_deref(), Some("A"));

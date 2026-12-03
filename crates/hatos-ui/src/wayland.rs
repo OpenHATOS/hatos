@@ -521,8 +521,86 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod positive {
+        use super::*;
+        use slint::platform::{PointerEventButton, WindowEvent};
+        use wayland_client::WEnum;
+
+        #[test]
+        fn frame_readiness_allows_the_first_frame_while_inactive() {
+            assert!(frame_ready(true, FrameState::Initial, false));
+            assert!(frame_ready(true, FrameState::Initial, true));
+            assert!(frame_ready(true, FrameState::Available, true));
+            assert!(!frame_ready(true, FrameState::Available, false));
+            assert!(!frame_ready(true, FrameState::InFlight, true));
+            assert!(!frame_ready(true, FrameState::InFlight, false));
+            assert!(!frame_ready(false, FrameState::Initial, true));
+        }
+        #[test]
+        fn idle_timeout_rules() {
+            assert_eq!(
+                idle_timeout(false, || panic!("animation"), || panic!("timer")),
+                Duration::from_secs(3600)
+            );
+            assert_eq!(
+                idle_timeout(true, || true, || panic!("timer")),
+                Duration::from_millis(16)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || None),
+                Duration::from_secs(3600)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || Some(Duration::from_millis(5))),
+                Duration::from_millis(5)
+            );
+            assert_eq!(
+                idle_timeout(true, || false, || Some(Duration::from_secs(7200))),
+                Duration::from_secs(3600)
+            );
+        }
+        #[test]
+        fn damage_covers_whole_rows_of_the_buffer() {
+            let (_, span) = damage_span(0, 0, 1024, 768).unwrap();
+            assert_eq!(span, 0..1_572_864);
+            let (rect, span) = damage_span(10, 767, 5, 1).unwrap();
+            assert_eq!((rect.x, rect.y, rect.width, rect.height), (10, 767, 5, 1));
+            assert_eq!(span, 1_570_816..1_572_864);
+        }
+        #[test]
+        fn activation_bumps_the_epoch_only_on_a_rising_edge() {
+            let states = u32::from(xdg_toplevel::State::Activated).to_ne_bytes();
+            assert_eq!(activation(false, &states), (true, true));
+            assert_eq!(activation(true, &states), (true, false));
+            assert_eq!(activation(true, &[]), (false, false));
+        }
+        #[test]
+        fn pointer_motion_button_and_scroll() {
+            let mut pointer = slint::LogicalPosition::default();
+            let position = slint::LogicalPosition::new(3.5, 4.0);
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Motion { time: 0, surface_x: 3.5, surface_y: 4.0 }, &mut pointer), Some(WindowEvent::PointerMoved { position: p }) if p == position)
+            );
+            assert_eq!(pointer, position);
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Button { serial: 0, time: 0, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Pressed) }, &mut pointer), Some(WindowEvent::PointerPressed { position: p, button: PointerEventButton::Left }) if p == position)
+            );
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Button { serial: 0, time: 0, button: 0x110, state: WEnum::Value(wl_pointer::ButtonState::Released) }, &mut pointer), Some(WindowEvent::PointerReleased { position: p, button: PointerEventButton::Left }) if p == position)
+            );
+            assert!(
+                matches!(pointer_event(wl_pointer::Event::Axis { time: 0, axis: WEnum::Value(wl_pointer::Axis::VerticalScroll), value: 10.0 }, &mut pointer), Some(WindowEvent::PointerScrolled { position: p, delta_x: 0.0, delta_y: -10.0 }) if p == position)
+            );
+        }
+    }
     mod negative {
         use super::*;
+        #[test]
+        fn offscreen_damage_is_skipped() {
+            assert!(damage_span(1024, 0, 1, 1).is_none());
+            assert!(damage_span(0, 0, 0, 0).is_none());
+        }
+
         use crate::display::Modifiers;
         use std::cell::Cell;
         #[test]
@@ -545,6 +623,43 @@ mod tests {
     }
     mod robustness {
         use super::*;
+        #[test]
+        fn oversized_damage_falls_back_to_the_display_size_before_clipping() {
+            let (rect, span) = damage_span(-100, -100, u32::MAX, u32::MAX).unwrap();
+            assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 924, 668));
+            assert_eq!(span, 0..1_368_064);
+        }
+        #[test]
+        fn unsupported_buttons_and_horizontal_scroll_are_ignored() {
+            let mut pointer = slint::LogicalPosition::new(3.5, 4.0);
+            let before = pointer;
+            assert!(
+                pointer_event(
+                    wl_pointer::Event::Button {
+                        serial: 0,
+                        time: 0,
+                        button: 0x111,
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
+                    },
+                    &mut pointer
+                )
+                .is_none()
+            );
+            assert_eq!(pointer, before);
+            assert!(
+                pointer_event(
+                    wl_pointer::Event::Axis {
+                        time: 0,
+                        axis: wayland_client::WEnum::Value(wl_pointer::Axis::HorizontalScroll),
+                        value: 10.0
+                    },
+                    &mut pointer
+                )
+                .is_none()
+            );
+            assert_eq!(pointer, before);
+        }
+
         use crate::display::Modifiers;
         #[test]
         fn shift_state_tracks_press_and_release_and_resets_independently() {
