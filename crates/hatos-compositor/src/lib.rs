@@ -628,6 +628,7 @@ pub fn launch_requests(
 ) -> io::Result<()> {
     launch_requests_with_log(control, apps, state, runtime, spawn, &mut diagnostic)
 }
+const LAUNCH_REQUEST_LIMIT: usize = 32;
 fn launch_requests_with_log(
     control: &UnixDatagram,
     apps: &mut HashMap<String, Running>,
@@ -636,8 +637,27 @@ fn launch_requests_with_log(
     spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
     log: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
+    launch_requests_with_limit(
+        control,
+        apps,
+        state,
+        runtime,
+        spawn,
+        log,
+        LAUNCH_REQUEST_LIMIT,
+    )
+}
+fn launch_requests_with_limit(
+    control: &UnixDatagram,
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
+    log: &mut dyn FnMut(&str),
+    limit: usize,
+) -> io::Result<()> {
     let mut request = [0u8; 128];
-    for _ in 0..32 {
+    for _ in 0..limit {
         let size = match control.recv(&mut request) {
             Ok(size) => size,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
