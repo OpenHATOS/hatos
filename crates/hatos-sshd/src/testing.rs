@@ -39,19 +39,9 @@ impl TestServer {
         std::fs::set_permissions(&shell_script, std::fs::Permissions::from_mode(0o700))?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
-        let config = russh::server::Config {
-            methods: [russh::MethodKind::PublicKey].as_slice().into(),
-            max_auth_attempts: 5,
-            keys: vec![key()?],
-            inactivity_timeout: Some(Duration::from_secs(3600)),
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            preferred: russh::Preferred {
-                kex: vec![russh::kex::CURVE25519].into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let mut config = crate::server::server_config(key()?);
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
         let authorized = Arc::new(authorized.to_vec());
         let shell = shell_script.clone();
         let task = tokio::spawn(async move {

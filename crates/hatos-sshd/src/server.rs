@@ -52,6 +52,16 @@ impl Connection {
                 .iter()
                 .any(|allowed| allowed.key_data() == key.key_data())
     }
+    fn admit_session(
+        &mut self,
+        register: impl FnOnce(&mut Self),
+    ) -> Result<(), russh::ChannelOpenFailure> {
+        if !self.authenticated || self.channels.len() >= 8 {
+            return Err(russh::ChannelOpenFailure::AdministrativelyProhibited);
+        }
+        register(self);
+        Ok(())
+    }
     fn start(
         &mut self,
         id: ChannelId,
@@ -133,22 +143,21 @@ impl server::Handler for Connection {
         reply: server::ChannelOpenHandle,
         _: &mut Session,
     ) -> Result<(), Self::Error> {
-        if !self.authenticated || self.channels.len() >= 8 {
-            reply
-                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
-                .await;
-            return Ok(());
+        let result = self.admit_session(|connection| {
+            connection.channels.insert(
+                channel.id(),
+                Context {
+                    channel: Some(channel),
+                    size: None,
+                    master: None,
+                    task: None,
+                },
+            );
+        });
+        match result {
+            Ok(()) => reply.accept().await,
+            Err(reason) => reply.reject(reason).await,
         }
-        self.channels.insert(
-            channel.id(),
-            Context {
-                channel: Some(channel),
-                size: None,
-                master: None,
-                task: None,
-            },
-        );
-        reply.accept().await;
         Ok(())
     }
     async fn channel_close(
@@ -419,20 +428,18 @@ mod tests {
         }
         #[tokio::test]
         async fn unauthenticated_peer_cannot_open_channels() -> Result<(), Error> {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                let server = TestServer::start(&[]).await?;
-                let client = server.connect().await?;
-                assert!(matches!(
-                    client.channel_open_session().await,
-                    Err(russh::Error::Disconnect
-                        | russh::Error::SendError
-                        | russh::Error::ChannelOpenFailure(
-                            russh::ChannelOpenFailure::AdministrativelyProhibited
-                        ))
-                ));
-                Ok::<(), Error>(())
-            })
-            .await??;
+            let mut connection = Connection {
+                authorized: Arc::new(Vec::new()),
+                shell: PathBuf::from("/unused"),
+                authenticated: false,
+                channels: HashMap::new(),
+            };
+            let result = connection.admit_session(|_| panic!("unauthenticated channel registered"));
+            assert!(matches!(
+                result,
+                Err(russh::ChannelOpenFailure::AdministrativelyProhibited)
+            ));
+            assert!(connection.channels.is_empty());
             Ok(())
         }
         #[tokio::test]
@@ -446,7 +453,13 @@ mod tests {
                 channel
                     .exec(
                         true,
-                        format!("sh -c 'echo $$ > {}; sleep 30'", pidfile.display()),
+                        format!(
+                            r#"sh -c 'echo $$ > "$1"; exec /bin/sleep 30' sh '{}'"#,
+                            pidfile
+                                .to_str()
+                                .ok_or("non-UTF-8 PID path")?
+                                .replace('\'', "'\\''")
+                        ),
                     )
                     .await?;
                 let pid = loop {
