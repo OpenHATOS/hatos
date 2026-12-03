@@ -65,8 +65,8 @@ more than two minutes are terminated. The committed lockfile is used, and
 generated API pages are under `target/doc/`.
 
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
-malformed inputs, counter resets, temperature clamping, and bounded CPU and
-memory properties. The filesystem gauge samples the temporary directory's host
+malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
+temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
 filesystem; this does not verify a guest RAM-backed mount.
 
 Catalog tests check every app’s metadata and lookup, plus rejection of invalid
@@ -123,7 +123,7 @@ new crate pass; isolate and justify the specific low-level exceptions it needs.
 The table shows the per-file line counts from `just coverage` followed by
 `cargo llvm-cov report --summary-only` on the host. It includes instrumented
 host test-support files, excludes doctests, and does not measure QEMU smoke
-checks. Overall line coverage is 82.91%; this is not SonarCloud's new-code
+checks. Overall line coverage is 83.00%; this is not SonarCloud's new-code
 coverage figure.
 
 | File | Lines | Missed | Covered |
@@ -153,13 +153,13 @@ coverage figure.
 | `hatos-sshd/src/pty.rs` | 145 | 21 | 85.52% |
 | `hatos-sshd/src/server.rs` | 563 | 44 | 92.18% |
 | `hatos-sshd/src/testing.rs` | 69 | 1 | 98.55% |
-| `hatos-telemetry/src/lib.rs` | 297 | 8 | 97.31% |
+| `hatos-telemetry/src/lib.rs` | 323 | 7 | 97.83% |
 | `hatos-ui/src/apps.rs` | 211 | 75 | 64.45% |
 | `hatos-ui/src/display.rs` | 60 | 9 | 85.00% |
 | `hatos-ui/src/main.rs` | 155 | 155 | 0.00% |
 | `hatos-ui/src/wayland.rs` | 362 | 316 | 12.71% |
 | `hatosctl/src/main.rs` | 197 | 12 | 93.91% |
-| `TOTAL` | 6567 | 1122 | 82.91% |
+| `TOTAL` | 6593 | 1121 | 83.00% |
 
 ## Mutation testing: known gaps, 2026-12-03
 
@@ -188,24 +188,14 @@ survival indicates a gap in these runs, not necessarily a production defect.
 - `crates/hatos-graphics/src/lib.rs:62:24: replace < with <= in Rect::intersects`
 - `crates/hatos-graphics/src/lib.rs:90:25: replace != with == in wait_for_input`
 
-**hatos-telemetry:** 16 missed, 58 caught, 5 unviable.
+**hatos-telemetry:** 6 missed, 78 caught, 5 unviable after the CPU and filesystem boundary tests.
 
-- `crates/hatos-telemetry/src/lib.rs:68:27: replace > with >= in cpu_usage`
 - `crates/hatos-telemetry/src/lib.rs:139:30: replace / with % in Sampler::sample`
 - `crates/hatos-telemetry/src/lib.rs:139:30: replace / with * in Sampler::sample`
 - `crates/hatos-telemetry/src/lib.rs:154:26: replace / with % in Sampler::sample`
 - `crates/hatos-telemetry/src/lib.rs:154:26: replace / with * in Sampler::sample`
 - `crates/hatos-telemetry/src/lib.rs:180:29: replace / with * in Sampler::temperature`
-- `crates/hatos-telemetry/src/lib.rs:206:51: replace || with && in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:206:28: replace || with && in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:206:68: replace > with == in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:206:68: replace > with >= in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:209:39: replace * with + in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:209:39: replace * with / in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:210:56: replace * with + in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:210:56: replace * with / in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:210:32: replace - with + in filesystem`
-- `crates/hatos-telemetry/src/lib.rs:210:32: replace - with / in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:214:39: replace * with / in filesystem_counters`
 
 **hatos-apps:** no survivors (2 caught, 1 unviable).
 

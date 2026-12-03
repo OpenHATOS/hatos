@@ -189,10 +189,6 @@ impl Sampler {
     unsafe_code,
     reason = "POSIX statvfs writes a platform-defined filesystem statistics structure"
 )]
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Filesystem byte ratios tolerate floating-point rounding"
-)]
 fn filesystem(path: &Path) -> Option<(f64, f64)> {
     use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -203,16 +199,24 @@ fn filesystem(path: &Path) -> Option<(f64, f64)> {
     }
     // SAFETY: Successful statvfs initialized the complete structure.
     let stats = unsafe { stats.assume_init() };
-    if stats.f_blocks == 0 || stats.f_frsize == 0 || stats.f_bfree > stats.f_blocks {
+    filesystem_counters(stats.f_blocks, stats.f_frsize, stats.f_bfree)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Filesystem byte ratios tolerate floating-point rounding"
+)]
+fn filesystem_counters(blocks: u64, fragment_size: u64, free: u64) -> Option<(f64, f64)> {
+    if blocks == 0 || fragment_size == 0 || free > blocks {
         return None;
     }
-    let total = stats.f_blocks as f64 * stats.f_frsize as f64;
-    let used = (stats.f_blocks - stats.f_bfree) as f64 * stats.f_frsize as f64;
+    let total = blocks as f64 * fragment_size as f64;
+    let used = (blocks - free) as f64 * fragment_size as f64;
     Some((used, total))
 }
 #[cfg(test)]
 mod tests {
-    use super::{cpu, cpu_usage, memory};
+    use super::{cpu, cpu_usage, filesystem_counters, memory};
     #[test]
     fn cpu_counts_guest_ticks_once_and_uses_deltas() -> Result<(), &'static str> {
         let before = cpu("cpu 10 0 10 80 0 0 0 0 5 0").ok_or("before")?;
@@ -279,6 +283,24 @@ mod tests {
         use super::*;
 
         #[test]
+        fn cpu_idle_delta_equal_to_total_returns_zero() {
+            let before = Cpu {
+                total: 100,
+                idle: 60,
+            };
+            let after = Cpu {
+                total: 120,
+                idle: 80,
+            };
+            assert_eq!(cpu_usage(before, after), Some(0.0));
+        }
+
+        #[test]
+        fn filesystem_free_equal_to_capacity_returns_zero_used() {
+            assert_eq!(filesystem_counters(10, 4, 10), Some((0.0, 40.0)));
+        }
+
+        #[test]
         fn sampler_reads_a_fake_root_end_to_end() {
             let (dir, mut sampler) = fixture();
             let first = sampler.sample();
@@ -317,6 +339,21 @@ mod tests {
 
     mod negative {
         use super::*;
+
+        #[test]
+        fn filesystem_zero_blocks_is_rejected() {
+            assert_eq!(filesystem_counters(0, 4, 0), None);
+        }
+
+        #[test]
+        fn filesystem_zero_fragment_size_is_rejected() {
+            assert_eq!(filesystem_counters(10, 0, 5), None);
+        }
+
+        #[test]
+        fn filesystem_free_above_capacity_is_rejected() {
+            assert_eq!(filesystem_counters(10, 4, 11), None);
+        }
 
         #[test]
         fn cpu_rejects_malformed_lines() {
