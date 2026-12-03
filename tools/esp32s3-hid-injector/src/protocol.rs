@@ -93,8 +93,8 @@ pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
         let (Some(dx), Some(dy)) = (it.next(), it.next()) else {
             return Err(ParseError::MissingArgument);
         };
-        let dx = dx.parse().map_err(|_| ParseError::BadNumber)?;
-        let dy = dy.parse().map_err(|_| ParseError::BadNumber)?;
+        let dx = motion(dx)?;
+        let dy = motion(dy)?;
         Ok(Command::Mouse { dx, dy })
     } else if name.eq_ignore_ascii_case("CLICK") {
         arg(rest)?;
@@ -110,6 +110,19 @@ pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
         }
     } else {
         Err(ParseError::Unknown)
+    }
+}
+
+/// Largest accepted mouse delta per axis. Each 127 units cost one USB report
+/// (about 10 ms), so this bounds one command to a few seconds.
+pub const MAX_MOTION: i32 = 32_767;
+
+fn motion(s: &str) -> Result<i32, ParseError> {
+    let v: i32 = s.parse().map_err(|_| ParseError::BadNumber)?;
+    if v.unsigned_abs() > MAX_MOTION.unsigned_abs() {
+        Err(ParseError::BadNumber)
+    } else {
+        Ok(v)
     }
 }
 
@@ -139,6 +152,21 @@ mod tests {
     #[test]
     fn parses_mouse_deltas() {
         assert_eq!(parse("MOUSE 10 -5"), Ok(Command::Mouse { dx: 10, dy: -5 }));
+    }
+
+    #[test]
+    fn mouse_delta_is_bounded_so_a_command_cannot_block_for_hours() {
+        assert_eq!(
+            parse("MOUSE 32767 -32767"),
+            Ok(Command::Mouse {
+                dx: 32767,
+                dy: -32767
+            })
+        );
+        assert_eq!(parse("MOUSE 32768 0"), Err(ParseError::BadNumber));
+        assert_eq!(parse("MOUSE 0 -32768"), Err(ParseError::BadNumber));
+        assert_eq!(parse("MOUSE 2147483647 0"), Err(ParseError::BadNumber));
+        assert_eq!(parse("MOUSE -2147483648 0"), Err(ParseError::BadNumber));
     }
 
     #[test]

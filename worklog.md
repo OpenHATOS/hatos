@@ -616,3 +616,31 @@ forwarding thread directly on bare-metal Pi 3 B silicon:
   unit test) and updated `hatos-hardware-bench`.
 - Idea: move the ESP's native USB cable to Kudzu once to verify descriptors and
   reports with `lsusb` and a text field, independent of the Pi.
+
+## 2026-12-03 03:05 EST — HID Injector Enumerates on a Linux Host; Correction to the Earlier "Unconfigured" Reading
+
+- Moved the ESP32-S3's native USB cable to Kudzu. It enumerates as `1209:0001` "HATOS
+  HID Injector" (Full-Speed, two boot-subclass HID interfaces, protocols keyboard and
+  mouse, 8-byte endpoints, 10 ms poll). Linux bound `hid-generic` and created a
+  keyboard and a mouse input device.
+- **Correction to my 02:58 entry (a remark there about the USB side being unverified is
+  now partly out of date):** `STATUS` first read `usb=unconfigured` on a host that had
+  configured the device. Cause: opening the CH340 port resets the ESP32-S3 (the Kudzu
+  kernel log shows a disconnect and a new device on every `hid.py` run), so I queried it
+  a moment after each reset, before the host re-enumerated it. `hid.py` now has
+  `--wait-usb`, and the docs say every run resets the board. The earlier claim "opens
+  the port without resetting the board" in the skill was wrong.
+- **Separate real bug found in review:** the `SUSPENDED` flag stuck true when the
+  injector powered up before a host attached (embassy-usb clears its own suspend state
+  on bus reset without reporting a resume). Fixed with a host-tested `UsbState`; `STATUS`
+  can now also say `usb=suspended`.
+- Other fixes from the whole-branch review: `MOUSE` deltas are limited to 32767 per axis
+  (a huge delta would have blocked the injector for hours, and `i32::MIN` would have
+  overflowed); the line accumulator moved into the host-tested lib; a HID request
+  handler now accepts `SET_PROTOCOL` and `SET_REPORT` instead of stalling them;
+  `hid.py` scales its reply timeout for long `TYPE` and `MOUSE` lines.
+- After the fix: `STATUS usb=configured`, and `KEY shift`, `MOUSE 1 0`, `MOUSE -1 0`,
+  `RELEASE` all answer `OK` on a real host. Not observed: the input events themselves
+  (the bench user is not in the `input` group; text would also have gone to the
+  focused desktop window). Pi-side behaviour is still blocked by the kernel's
+  High-Speed-only enumeration, and the Pi has not been rebooted with the injector attached.

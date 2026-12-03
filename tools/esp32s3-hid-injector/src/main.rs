@@ -6,13 +6,14 @@
 #![no_main]
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
 use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb::class::hid::{
-    Config as HidConfig, HidBootProtocol, HidSubclass, HidWriter, State,
+    Config as HidConfig, HidBootProtocol, HidProtocolMode, HidSubclass, HidWriter, ReportId,
+    RequestHandler, State,
 };
+use embassy_usb::control::OutResponse;
 use embassy_usb::{Builder, Config as UsbConfig, Handler, UsbDevice};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{Config as UartConfig, Uart};
@@ -20,8 +21,10 @@ use esp_hal::usb::otg::Usb;
 use esp_hal::usb::otg::embassy_usb_device::{Config as OtgConfig, Driver};
 use esp32s3_hid_injector::descriptors::{KEYBOARD_REPORT_DESCRIPTOR, MOUSE_REPORT_DESCRIPTOR};
 use esp32s3_hid_injector::keymap::{char_key, keycode};
-use esp32s3_hid_injector::protocol::{Command, parse};
+use esp32s3_hid_injector::line::{Line, LineBuffer};
+use esp32s3_hid_injector::protocol::{Command, ParseError, parse};
 use esp32s3_hid_injector::report::{KeyboardState, MouseState, split_motion};
+use esp32s3_hid_injector::usbstate::UsbState;
 use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -37,29 +40,47 @@ type OtgDriver = Driver<'static>;
 type KbdWriter = HidWriter<'static, OtgDriver, 8>;
 type MouseWriter = HidWriter<'static, OtgDriver, 3>;
 
-const LINE_MAX: usize = 128;
 const TAP_MS: u64 = 10;
 const WRITE_TIMEOUT_MS: u64 = 200;
 
-static CONFIGURED: AtomicBool = AtomicBool::new(false);
-static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static USB_STATE: UsbState = UsbState::new();
 
 fn usb_ready() -> bool {
-    CONFIGURED.load(Ordering::Relaxed) && !SUSPENDED.load(Ordering::Relaxed)
+    USB_STATE.ready()
 }
 
-/// Mirrors the USB device state into atomics so `STATUS` can report it.
+/// Mirrors the USB device state into `USB_STATE` so `STATUS` can report it.
 struct StateHandler;
 
 impl Handler for StateHandler {
     fn reset(&mut self) {
-        CONFIGURED.store(false, Ordering::Relaxed);
+        USB_STATE.on_reset();
     }
     fn configured(&mut self, configured: bool) {
-        CONFIGURED.store(configured, Ordering::Relaxed);
+        USB_STATE.on_configured(configured);
     }
     fn suspended(&mut self, suspended: bool) {
-        SUSPENDED.store(suspended, Ordering::Relaxed);
+        USB_STATE.on_suspended(suspended);
+    }
+}
+
+/// Accepts the class requests a host sends to a boot-protocol device. Boot and
+/// report protocol use the same report layouts here, so switching is a no-op;
+/// the keyboard LED output report is accepted and ignored.
+struct HidRequests {
+    protocol: HidProtocolMode,
+}
+
+impl RequestHandler for HidRequests {
+    fn set_report(&mut self, _id: ReportId, _data: &[u8]) -> OutResponse {
+        OutResponse::Accepted
+    }
+    fn get_protocol(&self) -> HidProtocolMode {
+        self.protocol
+    }
+    fn set_protocol(&mut self, protocol: HidProtocolMode) -> OutResponse {
+        self.protocol = protocol;
+        OutResponse::Accepted
     }
 }
 
@@ -120,13 +141,7 @@ impl Ctx {
     async fn run(&mut self, cmd: Command<'_>) -> Result<&'static str, Failure> {
         match cmd {
             Command::Ping => return Ok("PONG"),
-            Command::Status => {
-                return Ok(if usb_ready() {
-                    "STATUS usb=configured"
-                } else {
-                    "STATUS usb=unconfigured"
-                });
-            }
+            Command::Status => return Ok(USB_STATE.status()),
             Command::Release => {
                 self.keys.release_all();
                 self.buttons.release_all();
@@ -204,6 +219,8 @@ static CONTROL: StaticCell<[u8; 64]> = StaticCell::new();
 static KBD_STATE: StaticCell<State<'static>> = StaticCell::new();
 static MOUSE_STATE: StaticCell<State<'static>> = StaticCell::new();
 static HANDLER: StaticCell<StateHandler> = StaticCell::new();
+static KBD_REQUESTS: StaticCell<HidRequests> = StaticCell::new();
+static MOUSE_REQUESTS: StaticCell<HidRequests> = StaticCell::new();
 
 #[embassy_executor::task]
 async fn usb_task(mut usb: UsbDevice<'static, OtgDriver>) -> ! {
@@ -252,7 +269,9 @@ async fn main(spawner: Spawner) {
         KBD_STATE.init(State::new()),
         HidConfig {
             report_descriptor: KEYBOARD_REPORT_DESCRIPTOR,
-            request_handler: None,
+            request_handler: Some(KBD_REQUESTS.init(HidRequests {
+                protocol: HidProtocolMode::Report,
+            })),
             poll_ms: 10,
             max_packet_size: 8,
             hid_subclass: HidSubclass::Boot,
@@ -264,7 +283,9 @@ async fn main(spawner: Spawner) {
         MOUSE_STATE.init(State::new()),
         HidConfig {
             report_descriptor: MOUSE_REPORT_DESCRIPTOR,
-            request_handler: None,
+            request_handler: Some(MOUSE_REQUESTS.init(HidRequests {
+                protocol: HidProtocolMode::Report,
+            })),
             poll_ms: 10,
             max_packet_size: 8,
             hid_subclass: HidSubclass::Boot,
@@ -289,36 +310,27 @@ async fn main(spawner: Spawner) {
         keys: KeyboardState::new(),
         buttons: MouseState::new(),
     };
-    let mut line = [0u8; LINE_MAX];
-    let mut len = 0usize;
-    let mut overflow = false;
+    let mut lines = LineBuffer::new();
 
     loop {
         let mut byte = [0u8; 1];
         if !matches!(uart.read_async(&mut byte).await, Ok(1)) {
             continue;
         }
-        if byte[0] != b'\n' {
-            if len < LINE_MAX {
-                line[len] = byte[0];
-                len += 1;
-            } else {
-                overflow = true;
-            }
-            continue;
-        }
         let mut out = Reply {
             buf: [0; 64],
             len: 0,
         };
-        if overflow {
-            let _ = out.write_str("ERR line too long");
-        } else if let Ok(text) = core::str::from_utf8(&line[..len]) {
-            match parse(text) {
-                Err(esp32s3_hid_injector::protocol::ParseError::Empty) => {
-                    len = 0;
-                    continue;
-                }
+        match lines.push(byte[0]) {
+            None => continue,
+            Some(Line::TooLong) => {
+                let _ = out.write_str("ERR line too long");
+            }
+            Some(Line::NotUtf8) => {
+                let _ = out.write_str("ERR not utf-8");
+            }
+            Some(Line::Text(text)) => match parse(text) {
+                Err(ParseError::Empty) => continue,
                 Err(e) => {
                     let _ = write!(out, "ERR {}", e.reason());
                 }
@@ -333,13 +345,9 @@ async fn main(spawner: Spawner) {
                         let _ = write!(out, "ERR unmappable {i}");
                     }
                 },
-            }
-        } else {
-            let _ = out.write_str("ERR not utf-8");
+            },
         }
         let _ = out.write_str("\r\n");
         write_all(&mut uart, &out.buf[..out.len]).await;
-        len = 0;
-        overflow = false;
     }
 }

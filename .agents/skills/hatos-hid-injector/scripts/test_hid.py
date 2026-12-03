@@ -42,6 +42,38 @@ class ExchangeTests(unittest.TestCase):
         self.assertFalse(hid.sync(FakeSerial([]), attempts=3))
 
 
+class TimeoutTests(unittest.TestCase):
+    def test_short_commands_use_the_base_timeout(self):
+        self.assertEqual(hid.timeout_for("PING"), 1.0)
+        self.assertEqual(hid.timeout_for("KEY a"), 1.0)
+
+    def test_type_scales_with_text_length(self):
+        # about 20 ms per character once USB works; 123 characters is about 2.5 s
+        self.assertGreaterEqual(hid.timeout_for("TYPE " + "a" * 123), 3.5)
+
+    def test_large_mouse_motion_scales_with_distance(self):
+        self.assertGreaterEqual(hid.timeout_for("MOUSE 10000 0"), 2.0)
+        self.assertGreaterEqual(hid.timeout_for("MOUSE 0 -32767"), 4.0)
+
+    def test_malformed_mouse_line_falls_back_to_base(self):
+        self.assertEqual(hid.timeout_for("MOUSE x"), 1.0)
+
+    def test_exchange_applies_the_per_command_timeout(self):
+        ser = FakeSerial([b"OK\r\n"])
+        hid.exchange(ser, "TYPE " + "a" * 100)
+        self.assertGreaterEqual(ser.timeout, 3.0)
+
+
+class WaitUsbTests(unittest.TestCase):
+    def test_returns_true_once_configured(self):
+        ser = FakeSerial([b"STATUS usb=unconfigured\r\n", b"STATUS usb=suspended\r\n", b"STATUS usb=configured\r\n"])
+        self.assertTrue(hid.wait_usb(ser, 5.0, interval=0))
+
+    def test_gives_up_after_the_deadline(self):
+        ser = FakeSerial([b"STATUS usb=unconfigured\r\n"] * 50)
+        self.assertFalse(hid.wait_usb(ser, 0.05, interval=0.01))
+
+
 class RunLinesTests(unittest.TestCase):
     def run_lines(self, replies, lines):
         out = io.StringIO()

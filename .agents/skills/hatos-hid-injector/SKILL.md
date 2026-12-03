@@ -11,10 +11,16 @@ sends it text commands over a UART. Firmware and protocol details:
 
 **Read this first: with the current Pi kernel, this does not reach the Pi.** The
 kernel's DWC2 host only enumerates High-Speed devices behind the LAN9514 hub, and
-the ESP32-S3's USB is Full-Speed only. `STATUS` therefore reads `usb=unconfigured`,
-and key or mouse commands answer `ERR usb not configured`. Treat a Pi-side result as
-unproven until the kernel gains split transactions and HID support (Milestone 2).
-The USB device side has not yet been tested against any host (see Verify the USB side).
+the ESP32-S3's USB is Full-Speed only. On the Pi, `STATUS` will read
+`usb=unconfigured` and key or mouse commands answer `ERR usb not configured`
+(not yet observed on the Pi: it has not been rebooted with the injector attached).
+Until the kernel gains split transactions and HID support (Milestone 2), treat any
+Pi-side result as unproven.
+
+On a Linux host (tested on Kudzu) the injector enumerates and `STATUS` reads
+`usb=configured`. That host test used only a modifier tap and a 1-pixel mouse nudge.
+**Typing into Kudzu's own desktop goes to the focused window, so do not send text
+there without asking the user.**
 
 ## Wiring
 
@@ -23,28 +29,32 @@ The USB device side has not yet been tested against any host (see Verify the USB
 
 ## Send commands
 
-Use the helper. It opens the port without resetting the board, waits out boot text,
-sends each line, prints each reply, and exits 1 on `ERR`, a missing reply, or no
-answer to `PING`:
+Use the helper. **Every run resets the board** (opening the CH340 port does that), so
+the injector's USB device disappears and re-enumerates on the target, and any held
+key is lost. Put all commands for one action in one run, and use `--wait-usb S` to wait
+until the target has configured the device. The helper waits out boot text, sends each
+line, prints each reply, and exits 1 on `ERR`, a missing reply, no answer to `PING`, or
+a `--wait-usb` timeout:
 
 ```sh
 .agents/skills/hatos-hid-injector/scripts/hid.py PING STATUS
+.agents/skills/hatos-hid-injector/scripts/hid.py --wait-usb 15 "KEY shift" "MOUSE 1 0"
 .agents/skills/hatos-hid-injector/scripts/hid.py "KEY enter" "TYPE hello" "MOUSE 20 -10" "CLICK left"
 echo "KEY a" | .agents/skills/hatos-hid-injector/scripts/hid.py -
 ```
 
 | Command | Effect |
 | --- | --- |
-| `PING` / `STATUS` | `PONG` / `STATUS usb=configured\|unconfigured` |
+| `PING` / `STATUS` | `PONG` / `STATUS usb=configured\|unconfigured\|suspended` |
 | `KEY <name>` | Press and release. Names: one ASCII character, `enter`, `esc`, `tab`, `space`, `backspace`, arrows, `f1` to `f12`, `ctrl`, `shift`, `alt`, `gui` |
 | `DOWN <name>` / `UP <name>` | Hold or release |
 | `TYPE <text>` | Printable ASCII only. A bad character gives `ERR unmappable <index>` and types nothing |
-| `MOUSE <dx> <dy>` | Relative motion, split into steps of at most 127 |
+| `MOUSE <dx> <dy>` | Relative motion, each axis at most 32767 in absolute value; split into steps of at most 127 |
 | `CLICK left\|right\|middle` | Press and release |
 | `RELEASE` | Release everything |
 
 If you must use raw serial instead, wait about 1.5 s after opening the port and discard
-the roughly 400 bytes of boot text. Opening the port can reset the board.
+the roughly 400 bytes of boot text.
 
 ## Check that input reached the Pi
 
@@ -67,13 +77,13 @@ just flash-hid-injector   # builds, then flashes over the CH340 port
 Needs the `esp` toolchain (`espup`), `~/export-esp.sh`, and `espflash`. Flashing
 resets the board.
 
-## Verify the USB side (not yet done)
+## Verify that input reached the host
 
-The firmware's USB descriptors and reports have not been tested against a real host.
-To test them, a person must move the ESP32-S3's native USB cable to a Kudzu USB
-port. Then `lsusb -d 1209:0001` should show "HATOS HID Injector", and typing
-`hid.py "TYPE hello"` into a text field should produce the text, with
-`MOUSE 50 0` moving the pointer. Do not move cables yourself. Ask the user.
+The enumeration was verified on Kudzu (`lsusb -d 1209:0001`, kernel log, `STATUS`). Seeing
+the events themselves needs the `input` group, which the bench user lacks. Ask the
+user to run `sudo evtest /dev/input/by-id/usb-HATOS_HID_Injector_0001-event-kbd`
+(and `...-if01-event-mouse`) while you send input. The ESP's native USB cable must be
+on Kudzu for that, and it is the user's to move.
 
 ## Limits
 

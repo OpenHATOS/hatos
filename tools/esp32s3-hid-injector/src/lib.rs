@@ -3,5 +3,7 @@
 
 pub mod descriptors;
 pub mod keymap;
+pub mod line;
 pub mod protocol;
 pub mod report;
+pub mod usbstate;
