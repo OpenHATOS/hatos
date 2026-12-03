@@ -9,6 +9,17 @@ use core::arch::{asm, global_asm};
 
 /// Exception Class for `SVC` instruction executed in `AArch64` EL0.
 const EC_SVC64: u64 = 0x15;
+/// Exception Class for Data Abort from lower EL (EL0).
+const EC_DATA_ABORT_LOWER: u64 = 0x24;
+/// Exception Class for Data Abort from same EL (EL1 `uaccess` writing to `CoW` user page).
+const EC_DATA_ABORT_SAME: u64 = 0x25;
+
+fn is_cow_write_abort(esr: u64, far: u64) -> bool {
+    let is_write = (esr & (1 << 6)) != 0;
+    let dfsc = esr & 0x3f;
+    // AArch64 permission fault levels 0..=3 are DFSC 0x0c..=0x0f; user VA < 0x80_0000_0000.
+    is_write && (0x0c..=0x0f).contains(&dfsc) && far < 0x0000_0080_0000_0000
+}
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
 ///
@@ -67,12 +78,18 @@ fn lookup_fixup(pc: usize) -> Option<usize> {
 
 #[unsafe(no_mangle)]
 extern "C" fn handle_el1_sync(frame: &mut TrapFrame) {
+    let ec = (frame.esr_el1 >> 26) & 0x3f;
+    if ec == EC_DATA_ABORT_SAME
+        && is_cow_write_abort(frame.esr_el1, frame.far_el1)
+        && sched::handle_cow_fault(frame.far_el1)
+    {
+        return;
+    }
     let pc = usize::try_from(frame.elr_el1).unwrap_or(0);
     if let Some(fixup) = lookup_fixup(pc) {
         frame.elr_el1 = fixup as u64;
         return;
     }
-    let ec = (frame.esr_el1 >> 26) & 0x3f;
     kprintln!(
         "FATAL EL1 SYNC cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x}",
         arch::cpu_id(),
@@ -102,6 +119,12 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         let _ = arch::irq_save_disable();
         return;
     }
+    if ec == EC_DATA_ABORT_LOWER
+        && is_cow_write_abort(frame.esr_el1, frame.far_el1)
+        && sched::handle_cow_fault(frame.far_el1)
+    {
+        return;
+    }
     kprintln!(
         "EL0 FAULT pid={} cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x} sp_el0={:#x}",
         sched::current_pid(),
@@ -112,7 +135,7 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         frame.elr_el1,
         frame.sp_el0
     );
-    sched::exit_current(11) // SIGSEGV
+    sched::exit_group(11) // SIGSEGV
 }
 
 #[unsafe(no_mangle)]

@@ -42,6 +42,7 @@ struct VmPage {
     pa: u64,
     flags: MapFlags,
     owned: bool,
+    cow: bool,
 }
 
 /// Owned EL0 virtual address space tracking mapped physical frames, `brk`, and `mmap` regions.
@@ -77,65 +78,130 @@ impl VmSpace {
         self.page_table.root_pa()
     }
 
-    /// Eagerly clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
+    /// Copy-on-Write clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
+    ///
+    /// Read-only pages (`.text`, `.rodata`) are shared directly with zero copying; writable
+    /// pages are downgraded to read-only in both parent and child and copied lazily on write.
     #[must_use]
-    pub fn clone_eager(&self) -> Option<Self> {
+    pub fn clone_cow(&mut self) -> Option<Self> {
         let mut child = Self::new()?;
         child.brk_start = self.brk_start;
         child.brk_current = self.brk_current;
         child.mmap_cursor = self.mmap_cursor;
 
-        let mut has_exec = false;
-        for (&page_va, &page) in &self.pages {
+        for (&page_va, page) in &mut self.pages {
             if !page.owned {
                 child.page_table.map_page(page_va, page.pa, page.flags)?;
-                child.pages.insert(page_va, page);
+                child.pages.insert(page_va, *page);
                 continue;
             }
-            let dst_pa = mm::alloc_zeroed_frame()?;
-            let src_ptr = mm::phys_to_virt(page.pa) as *const u8;
-            let dst_ptr = mm::phys_to_virt(dst_pa) as *mut u8;
-            // SAFETY: Both `page.pa` and `dst_pa` are valid 4 KiB kernel-owned frames in `PhysMap`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
+            mm::inc_frame_ref(page.pa);
+            let is_writable = page.flags.contains(MapFlags::WRITE);
+            let hw_flags = if is_writable {
+                page.flags - MapFlags::WRITE
+            } else {
+                page.flags
+            };
+            if is_writable && !page.cow {
+                self.page_table.update_flags(page_va, hw_flags)?;
+                page.cow = true;
             }
-            if page.flags.contains(MapFlags::EXEC) {
-                arch::cache::clean_dcache_pou(mm::phys_to_virt(dst_pa), PAGE_SIZE);
-                has_exec = true;
-            }
-            child.page_table.map_page(page_va, dst_pa, page.flags)?;
+            child.page_table.map_page(page_va, page.pa, hw_flags)?;
             child.pages.insert(
                 page_va,
                 VmPage {
-                    pa: dst_pa,
+                    pa: page.pa,
                     flags: page.flags,
                     owned: true,
+                    cow: is_writable,
                 },
             );
         }
-        if has_exec {
+        Some(child)
+    }
+
+    /// Resolve a Copy-on-Write write permission fault at `fault_va`.
+    ///
+    /// Returns `true` if the faulting page was a writable `CoW` page and has now been
+    /// privatized/made writable so the faulting instruction can be retried.
+    pub fn resolve_cow_fault(&mut self, fault_va: u64) -> bool {
+        let page_va = align_down(fault_va);
+        let Some(&page) = self.pages.get(&page_va) else {
+            return false;
+        };
+        if !page.flags.contains(MapFlags::WRITE) {
+            return false;
+        }
+        if !page.cow {
+            // A sibling thread sharing this `VmSpace` already resolved the CoW fault concurrently.
+            arch::pmap::tlbi_all();
+            return true;
+        }
+        if mm::frame_ref_count(page.pa) <= 1 {
+            if self.page_table.update_flags(page_va, page.flags).is_none() {
+                return false;
+            }
+            if let Some(entry) = self.pages.get_mut(&page_va) {
+                entry.cow = false;
+            }
+            return true;
+        }
+        let Some(new_pa) = mm::alloc_zeroed_frame() else {
+            return false;
+        };
+        let src_ptr = mm::phys_to_virt(page.pa) as *const u8;
+        let dst_ptr = mm::phys_to_virt(new_pa) as *mut u8;
+        // SAFETY: Both `page.pa` and `new_pa` are valid 4 KiB kernel-owned frames in `PhysMap`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
+        }
+        if page.flags.contains(MapFlags::EXEC) {
+            arch::cache::clean_dcache_pou(mm::phys_to_virt(new_pa), PAGE_SIZE);
             arch::cache::invalidate_icache_all_is();
         }
-        Some(child)
+        if self
+            .page_table
+            .map_page(page_va, new_pa, page.flags)
+            .is_none()
+        {
+            mm::free_frame(new_pa);
+            return false;
+        }
+        if let Some(entry) = self.pages.get_mut(&page_va) {
+            entry.pa = new_pa;
+            entry.cow = false;
+        }
+        mm::free_frame(page.pa);
+        true
     }
 
     /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
     pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
         let aligned = align_down(va_page);
         if let Some(&existing) = self.pages.get(&aligned) {
-            let merged = existing.flags | flags;
-            if merged != existing.flags {
-                self.page_table.update_flags(aligned, merged)?;
+            if existing.cow && flags.contains(MapFlags::WRITE) {
+                let _ = self.resolve_cow_fault(aligned);
+            }
+            let current = *self.pages.get(&aligned)?;
+            let merged = current.flags | flags;
+            if merged != current.flags {
+                let hw_flags = if current.cow {
+                    merged - MapFlags::WRITE
+                } else {
+                    merged
+                };
+                self.page_table.update_flags(aligned, hw_flags)?;
                 self.pages.insert(
                     aligned,
                     VmPage {
-                        pa: existing.pa,
+                        pa: current.pa,
                         flags: merged,
-                        owned: existing.owned,
+                        owned: current.owned,
+                        cow: current.cow,
                     },
                 );
             }
-            return Some(existing.pa);
+            return Some(current.pa);
         }
         let pa = mm::alloc_zeroed_frame()?;
         self.page_table.map_page(aligned, pa, flags)?;
@@ -145,6 +211,7 @@ impl VmSpace {
                 pa,
                 flags,
                 owned: true,
+                cow: false,
             },
         );
         Some(pa)
@@ -165,10 +232,13 @@ impl VmSpace {
     }
 
     /// Write kernel bytes into already-mapped user virtual addresses via the direct `PhysMap`.
-    pub fn write_user_bytes(&self, mut va: u64, mut data: &[u8]) -> Option<()> {
+    pub fn write_user_bytes(&mut self, mut va: u64, mut data: &[u8]) -> Option<()> {
         while !data.is_empty() {
             let page_va = align_down(va);
             let page_off = usize::try_from(va & (PAGE_SIZE as u64 - 1)).ok()?;
+            if self.pages.get(&page_va)?.cow && !self.resolve_cow_fault(page_va) {
+                return None;
+            }
             let pa = self.pages.get(&page_va)?.pa;
             let chunk = data.len().min(PAGE_SIZE - page_off);
             let dst = (mm::phys_to_virt(pa) + page_off) as *mut u8;
@@ -420,6 +490,7 @@ impl VmSpace {
                     pa,
                     flags,
                     owned: false,
+                    cow: false,
                 },
             );
             offset += PAGE_SIZE as u64;
@@ -455,13 +526,19 @@ impl VmSpace {
                 } else {
                     flags
                 };
-                let _ = self.page_table.update_flags(page, next_flags);
+                let hw_flags = if existing.cow {
+                    next_flags - MapFlags::WRITE
+                } else {
+                    next_flags
+                };
+                let _ = self.page_table.update_flags(page, hw_flags);
                 self.pages.insert(
                     page,
                     VmPage {
                         pa: existing.pa,
                         flags: next_flags,
                         owned: existing.owned,
+                        cow: existing.cow,
                     },
                 );
             }

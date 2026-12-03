@@ -44,6 +44,7 @@ pub enum TaskState {
     Running(usize),
     Sleeping(u64),
     Zombie(i32),
+    Dead,
 }
 
 /// A single schedulable process/thread owning a pinned kernel stack and `CpuContext`.
@@ -56,7 +57,7 @@ pub struct Task {
     pub state: TaskState,
     pub ctx: CpuContext,
     _kernel_stack: Vec<u8>,
-    pub vm: Arc<IrqSpinLock<VmSpace>>,
+    pub vm: Option<Arc<IrqSpinLock<VmSpace>>>,
     pub fds: Arc<IrqSpinLock<FdTable>>,
     pub cwd: String,
     pub exe_path: String,
@@ -233,7 +234,16 @@ pub fn with_current_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
 /// Clone the current task's `VmSpace` handle without holding the scheduler lock.
 #[must_use]
 pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
-    with_current(|t| t.vm.clone())
+    with_current(|t| t.vm.clone()).flatten()
+}
+
+/// Resolve a Copy-on-Write write fault in the current task's user address space.
+#[must_use]
+pub fn handle_cow_fault(fault_va: u64) -> bool {
+    let Some(vm) = current_vm() else {
+        return false;
+    };
+    vm.lock().resolve_cow_fault(fault_va)
 }
 
 /// Clone the current task's `FdTable` handle without holding the scheduler lock.
@@ -281,7 +291,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
-        vm: Arc::new(IrqSpinLock::new(vm)),
+        vm: Some(Arc::new(IrqSpinLock::new(vm))),
         fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
         cwd: String::from("/"),
         exe_path: path.to_string(),
@@ -327,8 +337,9 @@ pub fn clone_current(
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
+        let parent_vm = parent.vm.clone().ok_or(-errno::ENOMEM)?;
         (
-            parent.vm.clone(),
+            parent_vm,
             parent.fds.clone(),
             parent.tgid,
             parent.ppid,
@@ -344,9 +355,9 @@ pub fn clone_current(
 
     let share_vm = (flags & proc::CLONE_THREAD) != 0;
     let child_vm = if share_vm {
-        parent_vm
+        parent_vm.clone()
     } else {
-        let cloned = parent_vm.lock().clone_eager().ok_or(-errno::ENOMEM)?;
+        let cloned = parent_vm.lock().clone_cow().ok_or(-errno::ENOMEM)?;
         Arc::new(IrqSpinLock::new(cloned))
     };
 
@@ -388,7 +399,7 @@ pub fn clone_current(
             .write_user_bytes(child_tid_va, &child_pid.to_le_bytes());
     }
     if (flags & proc::CLONE_PARENT_SETTID) != 0 && parent_tid_va != 0 {
-        let _ = child_vm
+        let _ = parent_vm
             .lock()
             .write_user_bytes(parent_tid_va, &child_pid.to_le_bytes());
     }
@@ -406,7 +417,7 @@ pub fn clone_current(
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
-        vm: child_vm,
+        vm: Some(child_vm),
         fds: child_fds,
         cwd: parent_cwd,
         exe_path: parent_exe,
@@ -461,7 +472,7 @@ pub fn exec_current(
             }
         }
         drop(actions);
-        core::mem::replace(&mut task.vm, Arc::new(IrqSpinLock::new(new_vm)))
+        task.vm.replace(Arc::new(IrqSpinLock::new(new_vm)))
     });
     drop(old_vm);
 
@@ -473,12 +484,21 @@ pub fn exec_current(
     Ok(())
 }
 
-/// Terminate the calling process or thread, cleaning up FDs for process leaders only.
+/// Terminate the calling thread only (`exit`), or the whole process if it is the leader.
 pub fn exit_current(wait_status: i32) -> ! {
+    exit_impl(wait_status, false)
+}
+
+/// Terminate the entire thread group (`exit_group` / fatal signal), releasing all shared resources.
+pub fn exit_group(wait_status: i32) -> ! {
+    exit_impl(wait_status, true)
+}
+
+fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let pid = current_pid();
-    let (is_subthread, clear_tid) =
-        with_current(|t| (t.pid != t.tgid, t.clear_child_tid)).unwrap_or((false, 0));
-    if pid == 1 {
+    let (tgid, is_subthread, clear_tid) =
+        with_current(|t| (t.tgid, t.pid != t.tgid, t.clear_child_tid)).unwrap_or((pid, false, 0));
+    if pid == 1 || (whole_group && tgid == 1) {
         kprintln!("HATOS-kernel: PID 1 attempted to exit (status={wait_status:#x}); halting");
         arch::halt_forever();
     }
@@ -489,8 +509,8 @@ pub fn exit_current(wait_status: i32) -> ! {
         let _ = vm.lock().write_user_bytes(clear_tid, &0u32.to_le_bytes());
     }
 
-    // Release FDs immediately for process leaders; subthreads share their leader's FdTable.
-    if !is_subthread && let Some(fds) = current_fds() {
+    let teardown_process = whole_group || !is_subthread;
+    if teardown_process && let Some(fds) = current_fds() {
         fds.lock().clear();
     }
 
@@ -499,34 +519,56 @@ pub fn exit_current(wait_status: i32) -> ! {
         pmap::clear_boot_identity_map(empty_ttbr0);
     }
 
-    // Reparent children to PID 1 (for process leaders), mark Zombie, and switch away.
     let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
     let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
     // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
     let sched = unsafe { &mut *sched_ptr };
     let mut notify_parent = None;
-    if !is_subthread {
-        for child in sched.tasks.values_mut() {
-            if child.ppid == pid {
-                child.ppid = 1;
+    let mut dropped_vms: Vec<Arc<IrqSpinLock<VmSpace>>> = Vec::new();
+
+    if teardown_process {
+        for task in sched.tasks.values_mut() {
+            if task.ppid == tgid {
+                task.ppid = 1;
+            }
+            if task.tgid == tgid && task.pid != pid {
+                if task.pid == tgid {
+                    // Subthread called exit_group: convert process leader into Zombie.
+                    notify_parent = Some(task.ppid);
+                    task.state = TaskState::Zombie(wait_status);
+                    if let Some(vm) = task.vm.take() {
+                        dropped_vms.push(vm);
+                    }
+                } else if let TaskState::Running(_) = task.state {
+                    task.pending_signals |= 1u64 << (proc::SIGKILL - 1);
+                } else {
+                    task.state = TaskState::Dead;
+                    if let Some(vm) = task.vm.take() {
+                        dropped_vms.push(vm);
+                    }
+                }
             }
         }
     }
+
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
-        if !is_subthread {
-            notify_parent = Some(task.ppid);
+        if let Some(vm) = task.vm.take() {
+            dropped_vms.push(vm);
         }
-        task.state = TaskState::Zombie(wait_status);
-        // Drop our Arc reference to the user VmSpace now that TTBR0_EL1 is empty_ttbr0.
-        if let Some(empty_vm) = VmSpace::new() {
-            task.vm = Arc::new(IrqSpinLock::new(empty_vm));
+        if is_subthread {
+            task.state = TaskState::Dead;
+        } else {
+            notify_parent = Some(task.ppid);
+            task.state = TaskState::Zombie(wait_status);
         }
         &raw mut task.ctx
     } else {
         // SAFETY: Releasing lock before halting.
         unsafe { SCHEDULER.unlock_raw(saved_daif) };
+        drop(dropped_vms);
         arch::halt_forever()
     };
+
     if let Some(ppid) = notify_parent
         && ppid != 0
         && let Some(parent) = sched.tasks.get_mut(&ppid)
@@ -542,6 +584,9 @@ pub fn exit_current(wait_status: i32) -> ! {
             }
         }
     }
+
+    // Release `dropped_vms` via `drop` safely on this kernel stack before switching out.
+    drop(dropped_vms);
 
     CPU_SLOTS[cpu_id]
         .saved_daif
@@ -719,7 +764,7 @@ pub fn check_pending_signals() {
     .flatten();
     if let Some(s) = sig {
         let status = i32::try_from(s & 0x7f).unwrap_or(9);
-        exit_current(status);
+        exit_group(status);
     }
 }
 
@@ -762,7 +807,7 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
                 continue;
             }
             let status = i32::try_from(sig & 0x7f).unwrap_or(9);
-            exit_current(status);
+            exit_group(status);
         }
 
         // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
@@ -777,7 +822,7 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             siginfo,
         };
         if uaccess::write_pod(sp, &uframe).is_err() {
-            exit_current(11); // SIGSEGV on bad user signal stack
+            exit_group(11); // SIGSEGV on bad user signal stack
         }
         let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
         frame.sp_el0 = sp;
@@ -881,9 +926,10 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
         while let Some(pid) = sched.ready.pop_front() {
             if let Some(task) = sched.tasks.get_mut(&pid)
                 && task.state == TaskState::Ready
+                && let Some(ref vm) = task.vm
             {
                 task.state = TaskState::Running(slot);
-                let ttbr0 = task.vm.lock().root_pa();
+                let ttbr0 = vm.lock().root_pa();
                 let ctx_ptr: *const CpuContext = &raw const task.ctx;
                 picked = Some((pid, ttbr0, ctx_ptr));
                 break;
@@ -904,11 +950,24 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
             }
             // Returned from `switch_out` / `exit_current` with `SCHEDULER` lock held!
             CPU_SLOTS[slot].current_pid.store(0, Ordering::Release);
+            // Collect dead subthreads now that this CPU is safely back on `sched_ctx`.
+            let dead_pids: Vec<u32> = sched
+                .tasks
+                .iter()
+                .filter_map(|(&p, t)| (t.state == TaskState::Dead).then_some(p))
+                .collect();
+            let mut reaped = Vec::with_capacity(dead_pids.len());
+            for dp in dead_pids {
+                if let Some(t) = sched.tasks.remove(&dp) {
+                    reaped.push(t);
+                }
+            }
             let returned_daif = CPU_SLOTS[slot].saved_daif.load(Ordering::Relaxed);
             // SAFETY: The switched-out task handed `SCHEDULER` lock back to us.
             unsafe {
                 SCHEDULER.unlock_raw(returned_daif);
             }
+            drop(reaped);
         } else {
             // SAFETY: No runnable task; release lock before polling net / idling in `wfi`.
             unsafe {

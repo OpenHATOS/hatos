@@ -71,3 +71,13 @@ pub fn poweroff() -> io::Result<()> {
     }
     Err(io::Error::last_os_error())
 }
+
+#[expect(unsafe_code, reason = "PID 1 invokes the kernel reboot operation")]
+pub fn reboot() -> io::Result<()> {
+    // SAFETY: sync takes no arguments; reboot takes a valid Linux command.
+    unsafe {
+        libc::sync();
+        libc::reboot(libc::RB_AUTOBOOT);
+    }
+    Err(io::Error::last_os_error())
+}

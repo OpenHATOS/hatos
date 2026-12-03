@@ -129,12 +129,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control::poll(&socket, &mut manager);
         manager.tick();
         if manager.shutdown_complete() {
-            let sequence = manager.system_event("System shutdown complete");
+            let reboot = manager.reboot_requested();
+            let sequence = manager.system_event(if reboot {
+                "System reboot complete"
+            } else {
+                "System shutdown complete"
+            });
             if let Some(progress) = forwarding.as_deref() {
                 forward::flush(progress, sequence);
             }
             eprintln!("HATOS system shutdown complete");
-            return process::poweroff().map_err(Into::into);
+            return if reboot {
+                process::reboot().map_err(Into::into)
+            } else {
+                process::poweroff().map_err(Into::into)
+            };
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }

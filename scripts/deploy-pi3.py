@@ -204,13 +204,15 @@ def run_protocol(
     smoke: bool,
     boot_timeout: float = 20.0,
     wait_marker: bytes = b"hatos> ",
+    already_synced: bool = False,
 ) -> None:
-    print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
-    io.read_until(b"BOOT>\r\n", timeout_s=25.0, echo=True)
+    if not already_synced:
+        print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
+        io.read_until(b"BOOT>\r\n", timeout_s=25.0, echo=True)
 
-    # Synchronize with chainloader.
-    io.write_all(b"HBT1")
-    io.read_until(b"RDY\n", timeout_s=5.0)
+        # Synchronize with chainloader.
+        io.write_all(b"HBT1")
+        io.read_until(b"RDY\n", timeout_s=5.0)
     print("[deploy-pi3] Chainloader synced.", flush=True)
 
     # Optionally negotiate higher upload baud rate on real serial ports.
@@ -368,6 +370,11 @@ def main() -> int:
         default="hatos> ",
         help="Serial text marker to wait for when not using --smoke (default: 'hatos> ')",
     )
+    parser.add_argument(
+        "--ssh-reboot",
+        default=None,
+        help="Try fast SSH '/bin/hatosctl reboot' against this Pi IP before falling back to --relay",
+    )
     args = parser.parse_args()
     boot_timeout = args.boot_timeout if args.boot_timeout is not None else (90.0 if args.serve_dir else 20.0)
     wait_marker = args.wait_marker.encode("utf-8")
@@ -428,7 +435,59 @@ def main() -> int:
         io = Transport(fd, fd, is_tty=True)
         io.set_baud(115200)
         io.drain(0.1)
-        if args.relay:
+        already_synced = False
+        # First probe if HATOS-UARTBOOT is already waiting at BOOT> on the serial link.
+        io.write_all(b"HBT1")
+        try:
+            io.read_until(b"RDY\n", timeout_s=0.4)
+            already_synced = True
+            print("[deploy-pi3] Detected active HATOS-UARTBOOT session (skipping reboot).", flush=True)
+        except TimeoutError:
+            io.drain(0.05)
+
+        rebooted = already_synced
+        if not rebooted and args.ssh_reboot:
+            print(f"[deploy-pi3] Requesting clean watchdog reboot via SSH ({args.ssh_reboot})...", flush=True)
+            try:
+                res = subprocess.run(
+                    [
+                        "ssh",
+                        "-F",
+                        "/dev/null",
+                        "-i",
+                        "build/ssh/id_ed25519",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "IdentitiesOnly=yes",
+                        "-o",
+                        "HostKeyAlias=hatos",
+                        "-o",
+                        "UserKnownHostsFile=build/ssh/known_hosts",
+                        "-o",
+                        "StrictHostKeyChecking=yes",
+                        "-o",
+                        "ConnectTimeout=4",
+                        f"hatos@{args.ssh_reboot}",
+                        "/bin/hatosctl reboot",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    check=False,
+                )
+                if res.returncode == 0 or "System reboot queued" in res.stdout:
+                    rebooted = True
+                else:
+                    print(
+                        f"[deploy-pi3] SSH reboot unavailable ({res.stderr.strip() or res.returncode}); "
+                        "falling back to --relay if provided.",
+                        flush=True,
+                    )
+            except subprocess.TimeoutExpired:
+                # Reboot can drop TCP before sshd sends channel EOF; treat as rebooted.
+                rebooted = True
+        if not rebooted and args.relay:
             powercycle_relay(args.relay)
         run_protocol(
             io,
@@ -438,6 +497,7 @@ def main() -> int:
             args.smoke,
             boot_timeout=boot_timeout,
             wait_marker=wait_marker,
+            already_synced=already_synced,
         )
         return 0
     finally:

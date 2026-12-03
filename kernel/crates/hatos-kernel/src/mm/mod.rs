@@ -10,6 +10,7 @@ use crate::sync::IrqSpinLock;
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::NonNull,
+    sync::atomic::{AtomicU16, Ordering},
 };
 use kernel_core::{
     dtb::PhysRange,
@@ -23,7 +24,11 @@ pub const PHYS_OFFSET: u64 = 0xffff_ff80_0000_0000;
 /// Initial kernel heap size carved from physical RAM (192 MiB).
 pub const KERNEL_HEAP_BYTES: usize = 192 * 1024 * 1024;
 
+/// Maximum number of 4 KiB physical frames tracked with Copy-on-Write reference counts (1 GiB).
+const MAX_REF_FRAMES: usize = 262_144;
+
 static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::new());
+static FRAME_REFS: [AtomicU16; MAX_REF_FRAMES] = [const { AtomicU16::new(0) }; MAX_REF_FRAMES];
 
 struct KernelHeap(IrqSpinLock<Heap>);
 
@@ -86,10 +91,15 @@ pub fn init(memory: &[PhysRange], reserved: &[PhysRange]) {
     }
 }
 
-/// Allocate one 4 KiB physical frame and zero its contents.
+/// Allocate one 4 KiB physical frame with reference count `1` and zero its contents.
 #[must_use]
 pub fn alloc_zeroed_frame() -> Option<u64> {
     let pa = FRAME_ALLOCATOR.lock().alloc_frame()?;
+    if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
+        && idx < MAX_REF_FRAMES
+    {
+        FRAME_REFS[idx].store(1, Ordering::Release);
+    }
     let va = phys_to_virt(pa) as *mut u8;
     // SAFETY: `pa` is a freshly allocated, uniquely owned 4 KiB RAM page mapped in PhysMap.
     unsafe {
@@ -98,8 +108,42 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
     Some(pa)
 }
 
-/// Free a previously allocated 4 KiB physical frame.
+/// Increment the Copy-on-Write share count for physical frame `pa`.
+pub fn inc_frame_ref(pa: u64) {
+    if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
+        && idx < MAX_REF_FRAMES
+    {
+        let prev = FRAME_REFS[idx].fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev < u16::MAX);
+    }
+}
+
+/// Read the current Copy-on-Write share count for physical frame `pa`.
+#[must_use]
+pub fn frame_ref_count(pa: u64) -> u16 {
+    if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
+        && idx < MAX_REF_FRAMES
+    {
+        FRAME_REFS[idx].load(Ordering::Acquire)
+    } else {
+        1
+    }
+}
+
+/// Decrement the reference count of `pa` and return it to the frame allocator when it reaches `0`.
 pub fn free_frame(pa: u64) {
+    if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
+        && idx < MAX_REF_FRAMES
+    {
+        let prev = FRAME_REFS[idx].fetch_sub(1, Ordering::AcqRel);
+        if prev == 0 {
+            FRAME_REFS[idx].store(0, Ordering::Release);
+            return;
+        }
+        if prev > 1 {
+            return;
+        }
+    }
     FRAME_ALLOCATOR.lock().free_frame(pa);
 }
 

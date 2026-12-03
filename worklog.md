@@ -747,3 +747,29 @@ ESP32-S3 virtual HID injector and Flint HDMI capture card!
     - `just smoke-pi3-ssh`: `PASS [pi3 192.168.1.91:22]` (all targets green, pinned Ed25519 key-only OpenSSH, PTY/non-PTY, pipelines, 3 concurrent sessions, outbound TCP/UDP).
     - `just smoke-pi3-hid`: `PASS [pi3 192.168.1.91]` — ESP32-S3 hotplug re-enumeration (`STATUS usb=configured` on every run), mouse homing + click on Console, keyboard `TYPE uname -sr` + `KEY enter` (visually confirmed `HATOS 0.1.0-hatos-rust` printed on HDMI in `/tmp/hatos-bench/hid-console-typed.png` and `uname -a` in `/tmp/hatos-bench/after-type.png`), `KEY gui` (Super) returning to launcher, and mouse click launching System Monitor showing live BCM2837 die temp `38.6 C` & `948 MiB` RAM (`/tmp/hatos-bench/hid-monitor.png`, diff=0.364)!
     - `just smoke-pi3-gui`: `PASS [pi3 192.168.1.91]` — Flint HDMI launcher capture (`/tmp/hatos-bench/hdmi.png`, 1920×1080, 606 colors, mint=757, text=250) + C920 webcam bench photo (`/tmp/hatos-bench/boards.png`).
+
+
+---
+
+## 2026-12-03 08:07 EST — Phase 1 Memory & Stability Polish: CoW `fork()`, Zero-Leak Thread Reaping, 1.2 GHz ARM Boost, ACT LED & All 6 Apps
+
+Audited and fixed the memory climb seen during Milestone 2B (`253 → 575 MiB`),
+upgraded `fork()` to true Copy-on-Write, doubled the Pi 3 B ARM CPU clock, and
+added clean software watchdog reboot:
+
+- **Root cause of the ~320 MiB memory leak (`sched/mod.rs`):**
+  1. `wait4_ex` rightly skips subthreads (`pid != tgid`), so exited `CLONE_THREAD` Tokio workers stayed in `sched.tasks` forever as `Zombie` holding their 32 KiB kernel stacks + a newly allocated empty L1 page table!
+  2. `nr::EXIT_GROUP` called `exit_current`, leaving sibling threads holding `Arc<VmSpace>` references that pinned entire exited processes in RAM forever.
+  - **Fix:** Switched `Task.vm` to `Option<Arc<IrqSpinLock<VmSpace>>>`, added `TaskState::Dead` + `sched::exit_group` tearing down sibling threads cleanly, and reaped `Dead` tasks in `run_scheduler_loop` right after switching back to `sched_ctx` (dropping `Box<Task>` outside `SCHEDULER` lock).
+- **Copy-on-Write `fork()` (`mm/mod.rs`, `mm/vm.rs`, `arch/exceptions.rs`):**
+  - Added lock-free `AtomicU16` per-frame refcounts (`MAX_REF_FRAMES = 262_144`, 512 KiB BSS) + `VmSpace::clone_cow()` sharing `.text`/`.rodata` zero-copy and downgrading writable pages to read-only.
+  - Handled CoW write faults in BOTH `handle_el0_sync` (`EC=0x24`) AND `handle_el1_sync` (`EC=0x25`, before `.ex_table` fixup so kernel `copy_to_user` onto a CoW user stack/buffer faults cleanly instead of returning `-EFAULT`!).
+  - **Real SMP concurrency bug caught & fixed on hardware at 1200 MHz:** when two Tokio threads in the same `VmSpace` faulted on the same CoW page on two Cortex-A53 cores simultaneously, the second core entered `resolve_cow_fault` after the first core had already cleared `page.cow = false` — returning `false` killed `brush`/`hatos-sshd` with `SIGSEGV`! Fixing `if !page.cow && page.flags.contains(WRITE) { tlbi_all(); return true; }` resolved the race completely.
+- **1.2 GHz ARM CPU boost + green ACT LED (`drivers/mailbox.rs`, `main.rs`):**
+  - Queried `CLOCK_ARM` max rate and called `TAG_SET_CLOCK_RATE` → logged `mbox: arm_clk=600->1200 MHz vc_mem=76 MiB` on real Pi 3 B silicon!
+  - Lit the Pi 3 B's green ACT LED for the first time via `TAG_SET_GPIO_STATE(130, 1)` (confirmed visually in `/tmp/hatos-bench/boards.png` right next to the red PWR LED — also proving the Mailbox Virtual GPIO Expander works for Phase 4 `WL_ON`!).
+- **Software watchdog reboot (`hatosctl reboot` + `deploy-pi3.py --ssh-reboot`):**
+  - Wired `reboot` in `hatosctl` and `hatos-init` (`libc::RB_AUTOBOOT` → BCM2835 watchdog) + `--ssh-reboot` (with 6 s timeout) and automatic active `HATOS-UARTBOOT` probe (`HBT1` → `RDY`) in `scripts/deploy-pi3.py`, skipping Zigbee whenever the Pi is reachable over SSH or waiting at `BOOT>`.
+- **Verified results on physical Pi 3 B (`192.168.1.91`):**
+  - **Zero memory leak:** `MemFree` measured `720,580 kB` (boot) → `720,572 kB` (after 1× `just smoke-pi3-ssh`) → `720,564 kB` (after 2× `just smoke-pi3-ssh`, ~30 SSH sessions!). Launching all 6 Slint apps concurrently used ~64 MiB (`656,240 kB` free), and `/bin/hatosctl restart compositor.service` reclaimed cleanly back to **`720,524 kB`**!
+  - **All 6 Slint apps verified on real HDMI via Flint:** Console, System Monitor, Notes (`"Hello from Pi 3 B!"`), Uptime Clock (`00:01:42`), Files (`/` listing), and About HATOS (`Kernel: HATOS-kernel 0.1.0 (aarch64-rust)`).

@@ -209,6 +209,25 @@ fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {
 
 fn init_network_stack(board: &BoardInfo) {
     drivers::mailbox::init(board.mailbox_base);
+    if let (Some(cur_hz), Some(max_hz)) = (
+        drivers::mailbox::get_clock_rate(drivers::mailbox::CLOCK_ARM),
+        drivers::mailbox::get_max_clock_rate(drivers::mailbox::CLOCK_ARM),
+    ) {
+        let boosted = if max_hz > cur_hz {
+            drivers::mailbox::set_clock_rate(drivers::mailbox::CLOCK_ARM, max_hz, false)
+                .unwrap_or(cur_hz)
+        } else {
+            cur_hz
+        };
+        let vc_mb = drivers::mailbox::get_vc_memory().map_or(0, |(_, sz)| sz / (1024 * 1024));
+        kprintln!(
+            "mbox: arm_clk={}->{} MHz vc_mem={} MiB",
+            cur_hz / 1_000_000,
+            boosted / 1_000_000,
+            vc_mb
+        );
+    }
+    let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
     let mac = drivers::mailbox::get_board_mac();
     let temp_mc = drivers::mailbox::get_temperature_millicelsius();

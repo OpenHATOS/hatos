@@ -186,6 +186,19 @@ leaving `linux/` untouched. Its current tested capabilities include:
   Monitor, `TYPE uname -sr` output in Console, and `KEY gui` (Super) returning
   to the launcher.
 
+- **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
+  Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
+  `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
+  full `exit_group` sibling-thread teardown and `TaskState::Dead` subthread
+  reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
+  holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
+  `compositor.service` restart), VideoCore Mailbox ARM clock boost
+  (`600 → 1200 MHz`) + virtual GPIO expander (`EXPGPIO_ACT_LED` lighting the Pi's
+  green ACT LED), and `hatosctl reboot` (`RB_AUTOBOOT` → BCM2835 watchdog) +
+  `deploy-pi3.py --ssh-reboot` with automatic active-chainloader detection. All
+  6 Slint launcher apps (Console, System Monitor, Notes, Uptime Clock, Files,
+  About HATOS) verified on physical Pi 3 B HDMI.
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -204,8 +217,7 @@ Material limits of the current Rust kernel compared to Linux:
 - QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
   loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
   hardware).
-- Uses eager `fork()` page copying (instead of CoW) and single-user root-only
-  permissions (`UID = 0`).
+- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` is active.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet + HTTP netboot + mutual-TLS syslog +

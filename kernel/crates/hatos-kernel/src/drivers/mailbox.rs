@@ -23,8 +23,13 @@ const MBOX_RESPONSE_OK: u32 = 0x8000_0000;
 const VC_BUS_UNCACHED_BASE: u32 = 0xc000_0000;
 
 const TAG_GET_BOARD_MAC: u32 = 0x0001_0003;
+const TAG_GET_VC_MEMORY: u32 = 0x0001_0006;
 const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
+const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
+const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
+const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
+const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
 const TAG_FB_ALLOCATE: u32 = 0x0004_0001;
 const TAG_FB_GET_PITCH: u32 = 0x0004_0008;
 const TAG_FB_SET_PHYS_WH: u32 = 0x0004_8003;
@@ -46,6 +51,10 @@ pub struct FramebufferInfo {
 
 /// `VideoCore` power domain ID for the Synopsys DWC2 USB Host Controller.
 pub const POWER_DEVICE_USB_HCD: u32 = 3;
+/// `VideoCore` clock ID for the ARM Cortex-A53 CPU cluster.
+pub const CLOCK_ARM: u32 = 3;
+/// Virtual GPIO expander pin for the Pi 3 B green `ACT` LED.
+pub const EXPGPIO_ACT_LED: u32 = 130;
 
 static MBOX_VA: AtomicUsize = AtomicUsize::new(0);
 
@@ -191,6 +200,62 @@ pub fn get_temperature_millicelsius() -> Option<u32> {
     }
     let temp = msg[6];
     (temp > 0 && temp < 150_000).then_some(temp)
+}
+
+/// Query `(base_phys, size_bytes)` of RAM reserved for the `VideoCore` GPU.
+#[must_use]
+pub fn get_vc_memory() -> Option<(u32, u32)> {
+    let mut msg = [8 * 4, 0, TAG_GET_VC_MEMORY, 8, 0, 0, 0, 0];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[6] > 0).then_some((msg[5], msg[6]))
+}
+
+/// Query the current clock rate in Hz for `clock_id` (`CLOCK_ARM`, `CLOCK_CORE`, `CLOCK_EMMC`, ...).
+#[must_use]
+pub fn get_clock_rate(clock_id: u32) -> Option<u32> {
+    let mut msg = [8 * 4, 0, TAG_GET_CLOCK_RATE, 8, 4, clock_id, 0, 0];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[6] > 0).then_some(msg[6])
+}
+
+/// Query the maximum supported clock rate in Hz for `clock_id`.
+#[must_use]
+pub fn get_max_clock_rate(clock_id: u32) -> Option<u32> {
+    let mut msg = [8 * 4, 0, TAG_GET_MAX_CLOCK_RATE, 8, 4, clock_id, 0, 0];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[6] > 0).then_some(msg[6])
+}
+
+/// Set the clock rate in Hz for `clock_id` (returns the new rate in Hz on success).
+#[must_use]
+pub fn set_clock_rate(clock_id: u32, rate_hz: u32, skip_turbo: bool) -> Option<u32> {
+    let mut msg = [
+        9 * 4,
+        0,
+        TAG_SET_CLOCK_RATE,
+        12,
+        12,
+        clock_id,
+        rate_hz,
+        u32::from(skip_turbo),
+        0,
+    ];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[6] > 0).then_some(msg[6])
+}
+
+/// Drive a Pi 3 B virtual GPIO expander pin (`EXPGPIO_ACT_LED`, `EXPGPIO_WL_ON`, ...) high or low.
+pub fn set_gpio_expander(pin: u32, high: bool) -> bool {
+    let mut msg = [8 * 4, 0, TAG_SET_GPIO_STATE, 8, 8, pin, u32::from(high), 0];
+    call_property(&mut msg)
 }
 
 /// Request a linear RGB framebuffer (`width x height x depth` bpp) from `VideoCore`.
