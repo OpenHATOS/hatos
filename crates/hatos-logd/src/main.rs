@@ -68,14 +68,14 @@ fn receive_frames(
 }
 
 fn acknowledges(received: &Received) -> bool {
-    let _ = received.partial;
     received.read.is_ok()
-        || received.read.as_ref().is_err_and(|error| {
-            matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            )
-        })
+        || (!received.partial
+            && received.read.as_ref().is_err_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                )
+            }))
 }
 
 fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> Result<()> {
@@ -364,6 +364,27 @@ mod tests {
                 assert!(acknowledges(&received));
                 assert_eq!(store::tests::stored_sequences(&store), vec![Some(1)]);
             }
+        }
+        #[test]
+        fn a_stall_inside_a_frame_is_not_acknowledged() {
+            let mut decisions = Vec::new();
+            for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+                for suffix in [b"12".as_slice(), b"30 abc".as_slice()] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut store = Store::open(dir.path()).unwrap();
+                    let mut data = frame(1);
+                    data.extend_from_slice(suffix);
+                    let received = receive_frames(&mut scripted(data, kind), |batch| {
+                        store.insert_at(batch, 1_700_000_000)
+                    })
+                    .unwrap();
+                    assert_eq!(received.read.as_ref().unwrap_err().kind(), kind);
+                    assert!(received.partial);
+                    assert_eq!(store::tests::stored_sequences(&store), vec![Some(1)]);
+                    decisions.push(acknowledges(&received));
+                }
+            }
+            assert_eq!(decisions, vec![false, false, false, false]);
         }
         #[test]
         fn other_read_errors_are_not_acknowledged() {

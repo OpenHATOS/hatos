@@ -151,7 +151,10 @@ existing clock.
 The forwarder retries from the guest's retained journal when the receiver becomes
 unreachable, reading a retried page again at the same cursor. A long outage or
 burst can evict entries from the 4,096-entry ring before delivery. Kudzu commits
-received frames before completing the TLS close.
+received frames before completing the TLS close. A timeout between frames is an
+RFC 5425 §4.4 idle closure and is acknowledged with `close_notify`. A timeout
+inside a frame closes without `close_notify`, so the forwarder resends the page;
+collector deduplication drops frames already stored from that page.
 Other syslog receivers may use different storage semantics. An abrupt VM exit
 can lose entries still in the guest.
 

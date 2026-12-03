@@ -396,3 +396,5 @@ Unknown client connections are shut down immediately before backend cleanup.
 Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
 
 The collector host tests cover argument parsing, batch and tail ingestion, and acknowledgement decisions using in-memory framed input and a temporary database. TLS construction and the accept and maintenance loops remain guest-test glue.
+
+The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
