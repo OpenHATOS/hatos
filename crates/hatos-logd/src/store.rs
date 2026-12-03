@@ -978,6 +978,10 @@ mod tests {
             let future = archive(&store, 1, 1);
             file_at(&notes, 1, time - Duration::from_secs(100));
             fs::create_dir(&directory).unwrap();
+            File::open(&directory)
+                .unwrap()
+                .set_modified(time - Duration::from_secs(100))
+                .unwrap();
             file_at(&future, 1, time + Duration::from_hours(24));
             store
                 .prune_archives(
