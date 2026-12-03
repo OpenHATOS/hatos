@@ -261,12 +261,37 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                 stride,
                 format,
             } => {
-                let bytes_per_pixel = match format {
-                    wayland_server::WEnum::Value(wl_shm::Format::Rgb565) => 2,
-                    wayland_server::WEnum::Value(
-                        wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888,
-                    ) => 4,
-                    _ => {
+                let validation = (|| {
+                    let bytes_per_pixel = match format {
+                        wayland_server::WEnum::Value(wl_shm::Format::Rgb565) => 2,
+                        wayland_server::WEnum::Value(
+                            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888,
+                        ) => 4,
+                        _ => return Err((0u32, "unsupported pixel format")),
+                    };
+                    if offset < 0
+                        || width != 1024
+                        || height != 768
+                        || stride != 1024 * bytes_per_pixel
+                    {
+                        return Err((
+                            0u32,
+                            "only fullscreen 1024x768 buffers with packed stride supported",
+                        ));
+                    }
+                    let stride = usize::try_from(stride).unwrap_or_default();
+                    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+                    if offset
+                        .checked_add(stride * 768)
+                        .is_none_or(|end| end > pool.size)
+                    {
+                        return Err((1u32, "buffer exceeds pool"));
+                    }
+                    Ok((offset, stride))
+                })();
+                let (offset, stride) = match validation {
+                    Ok(valid) => valid,
+                    Err((code, message)) => {
                         init.init(
                             id,
                             Buffer {
@@ -275,43 +300,10 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                                 stride: 0,
                             },
                         )
-                        .post_error(0u32, "unsupported pixel format");
+                        .post_error(code, message);
                         return;
                     }
                 };
-                if offset < 0 || width != 1024 || height != 768 || stride != 1024 * bytes_per_pixel
-                {
-                    init.init(
-                        id,
-                        Buffer {
-                            pool: pool.clone(),
-                            offset: 0,
-                            stride: 0,
-                        },
-                    )
-                    .post_error(
-                        0u32,
-                        "only fullscreen 1024x768 buffers with packed stride supported",
-                    );
-                    return;
-                }
-                let stride = usize::try_from(stride).unwrap_or_default();
-                let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-                if offset
-                    .checked_add(stride * 768)
-                    .is_none_or(|end| end > pool.size)
-                {
-                    init.init(
-                        id,
-                        Buffer {
-                            pool: pool.clone(),
-                            offset: 0,
-                            stride: 0,
-                        },
-                    )
-                    .post_error(1u32, "buffer exceeds pool");
-                    return;
-                }
                 init.init(
                     id,
                     Buffer {
