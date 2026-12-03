@@ -129,12 +129,14 @@ For a new interactive behavior, exercise it in `just gui` as well.
 ```sh
 just check-kernel
 just smoke-rust-kernel
+just smoke-uartboot
 ```
 
 `just check-kernel` formats, lints (`kernel-core` on the host and the full
 `kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
-host unit tests (ABI struct sizes, CPIO, DTB, ELF64, frame allocator, ring
-buffer, and in-memory VFS), and builds kernel rustdoc with warnings denied.
+host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
+ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
+rustdoc with warnings denied.
 
 `just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
 HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
@@ -144,6 +146,12 @@ interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`), four online
 CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating with PID 1
 over `/run/hatos-init/control.sock`. Logs are saved to
 `build/rust-kernel-smoke.log`.
+
+`just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
+chainloader, CRC32 upload of `build/rust-kernel/Image-slim`, external DTB
+initrd loading, and an 80-byte serial burst check inside QEMU. On a physical
+Raspberry Pi 3 B with `uartboot.img` staged on SD and connected through the
+XIAO RP2040 bridge, `just smoke-pi3` runs the same verification on real silicon.
 
 ## Before committing
 

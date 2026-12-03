@@ -181,7 +181,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | Component | Responsibility |
 | --- | --- |
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
-| `kernel/` | Experimental Linux-ABI AArch64 Rust kernel workspace (`kernel-core`, `hatos-kernel`: Milestone 1 headless PID 1, shell, 4-core SMP, VFS, `AF_UNIX`) |
+| `kernel/` | Experimental Linux-ABI AArch64 Rust kernel workspace (`kernel-core`, `hatos-kernel`, `hatos-uartboot`: Milestone 1 headless PID 1, shell, 4-core SMP, VFS, `AF_UNIX`, UART chainloader) |
 | `tools/xiao-uart-bridge` | Standalone `#![no_std]` Embassy USB CDC-ACM to 3.3V UART0 bridge firmware for Seeed Studio XIAO RP2040 |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |

@@ -138,14 +138,20 @@ Material limits of the current Rust kernel compared to Linux:
   and `hatos-sshd` remain Linux-only; planned for Milestone 3).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
-- Tested on QEMU `-M raspi3b` only; physical Raspberry Pi 3 B boot has not been
-  tested yet.
+- Milestone 1 headless boot (4 CPUs, PID 1, `hatos-console`, interactive shell,
+  and `/bin/hatosctl status`) is verified on both QEMU `-M raspi3b` and a
+  physical Raspberry Pi 3 Model B Rev 1.2 via PL011 serial console.
 
 ```sh
-just check-kernel       # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
-just build-rust-kernel  # build userspace initramfs, compile standalone DTB, build Rust Image
-just boot-rust-kernel   # boot build/rust-kernel/Image in headless QEMU raspi3b
-just smoke-rust-kernel  # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
+just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
+just build-rust-kernel-slim # fast ~160 KiB kernel-only Image (uses external DTB initrd)
+just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
+just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
+just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
+just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
+just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 ```
 
 [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the same
@@ -155,12 +161,33 @@ userspace binaries into `build/rust-kernel/initramfs.cpio` via
 writes `build/rust-kernel/Image`. Requires the
 `aarch64-unknown-none-softfloat` Rust target (`kernel/rust-toolchain.toml`).
 
-## Physical Pi deployment
+## Physical Pi deployment (UART chainloader workflow)
 
-Hardware deployment still needs a separate procedure for Pi firmware, boot
-partition files, matching device trees, storage/root filesystem, and hardware
-validation. The VM's generated framebuffer node and fixed temperature model do
-not prove physical-board operation. Do not copy this QEMU command into a physical
-installation guide without doing that work.
+For rapid bare-metal iteration on a physical Raspberry Pi 3 B without swapping
+the SD card:
+
+1. Copy the official Pi 3 B boot firmware (`bootcode.bin`, `start.elf`,
+   `fixup.dat`, `bcm2710-rpi-3-b.dtb`, `overlays/disable-bt.dtbo`),
+   `build/rust-kernel/uartboot.img` as `kernel8.img`, and
+   `build/rust-kernel/initramfs.cpio` onto a FAT32 SD card once.
+2. Set `config.txt` to enable 64-bit boot, PL011 on GPIO14/15, and external
+   initrd loading:
+   ```ini
+   arm_64bit=1
+   kernel=kernel8.img
+   initramfs initramfs.cpio 0x08000000
+   enable_uart=1
+   dtoverlay=disable-bt
+   uart_2ndstage=1
+   ```
+3. Run `just deploy-pi3` or `just smoke-pi3` over the
+   [XIAO RP2040 UART bridge](../tools/xiao-uart-bridge/README.md) to stream a
+   fresh `Image-slim` (~160 KiB) at `921600` baud with CRC32 verification and
+   boot straight into HATOS (pass `--initrd build/rust-kernel/initramfs.cpio`
+   to `scripts/deploy-pi3.py` whenever userspace also changes).
+
+The VM's generated framebuffer node and fixed temperature model still do not
+prove physical-board GUI operation; physical HDMI/framebuffer and USB HID
+validation remain planned for Milestone 2.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

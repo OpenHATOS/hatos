@@ -67,6 +67,18 @@ check-kernel:
 build-rust-kernel:
     bash scripts/build-rust-kernel.sh
 
+# Fast kernel-only slim Image (~160 KiB, no embedded initramfs) for UART chainloader deploys.
+build-rust-kernel-slim:
+    mkdir -p build/rust-kernel
+    HATOS_INITRAMFS_CPIO="" cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
+    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel build/rust-kernel/Image-slim
+
+# Build the self-relocating AArch64 UART chainloader (installed once as kernel8.img on Pi 3 B SD).
+build-uartboot:
+    mkdir -p build/rust-kernel
+    cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-uartboot
+    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-uartboot build/rust-kernel/uartboot.img
+
 # Boot the existing Rust kernel build artifacts with serial output. Exit: Ctrl+A, X.
 boot-rust-kernel:
     qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
@@ -74,6 +86,24 @@ boot-rust-kernel:
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
     python3 scripts/smoke-rust-kernel.py
+
+# Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
+smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
+    python3 scripts/deploy-pi3.py --qemu --smoke
+
+# Power-cycle the Raspberry Pi 3 B via HatchHome Zigbee smart plug.
+powercycle-pi3 relay="Office Work Light":
+    hatchhome-cli set "{{relay}}" --power off
+    sleep 1.5
+    hatchhome-cli set "{{relay}}" --power on
+
+# Build slim kernel, power-cycle Pi 3 B, upload over XIAO UART bridge, and boot to hatos>.
+deploy-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
+    python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}"
+
+# Build slim kernel, power-cycle Pi 3 B, upload over UART, and run Milestone 1 + burst smoke check.
+smoke-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
+    python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}" --smoke
 
 # Format and lint the Seeed XIAO RP2040 USB-to-UART bridge firmware.
 check-uart-bridge:
