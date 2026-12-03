@@ -7,7 +7,7 @@ use hatos_syslog::{
 };
 use std::{
     io::{self, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
     sync::{Arc, Mutex},
     thread,
@@ -53,24 +53,36 @@ fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> R
     }
 }
 
+fn parse_listen_addr(spec: &str) -> Result<SocketAddr> {
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    spec.parse::<SocketAddr>()
+        .map_err(|error| format!("invalid listen address or port {spec:?}: {error}").into())
+}
+
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let [tls, state, ..] = args.as_slice() else {
-        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]".into());
+        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT|ADDR:PORT]".into());
     };
     if args.len() > 3 {
-        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]".into());
+        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT|ADDR:PORT]".into());
     }
-    let port = args
-        .get(2)
-        .map(|port| port.to_string_lossy().parse::<u16>())
-        .transpose()?
-        .unwrap_or(6514);
+    let listen = if let Some(spec) = args.get(2) {
+        parse_listen_addr(&spec.to_string_lossy())?
+    } else if let Ok(spec) = std::env::var("HATOS_LOGD_BIND")
+        && !spec.is_empty()
+    {
+        parse_listen_addr(&spec)?
+    } else {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 6514))
+    };
     let tls = Arc::new(hatos_syslog::server_config(Path::new(tls))?);
     let mut database = Store::open(Path::new(state))?;
     database.maintain()?;
     let store = Arc::new(Mutex::new(database));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
     eprintln!("Listening for syslog TLS on {}", listener.local_addr()?);
     let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -109,5 +121,23 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::FAILURE
     } else {
         std::process::ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_port_or_socket_addr() {
+        assert_eq!(
+            parse_listen_addr("6514").expect("port"),
+            SocketAddr::from(([127, 0, 0, 1], 6514))
+        );
+        assert_eq!(
+            parse_listen_addr("0.0.0.0:6514").expect("wildcard"),
+            SocketAddr::from(([0, 0, 0, 0], 6514))
+        );
+        assert!(parse_listen_addr("not-an-addr").is_err());
     }
 }
