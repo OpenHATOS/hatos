@@ -39,7 +39,10 @@ impl Store {
     }
 
     pub fn insert(&mut self, frames: &[Vec<u8>]) -> Result<()> {
-        let received = now();
+        self.insert_at(frames, now())
+    }
+
+    pub(super) fn insert_at(&mut self, frames: &[Vec<u8>], received: i64) -> Result<()> {
         let transaction = self.db.transaction()?;
         {
             let mut insert = transaction.prepare_cached(
