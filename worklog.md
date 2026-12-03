@@ -414,3 +414,23 @@ reproduces:
     - **Memory leak check:** `MemFree: 943952 kB` before → `MemFree: 943952 kB`
       after (**0 KiB leaked** across 50 `fork`/`execve`/`AF_UNIX`/`exit`/`wait4`
       cycles!).
+
+---
+
+## 2026-12-03 01:29 EST — VideoCore Property Mailbox Driver Verified on Pi 3 B
+
+Added BCM2837 VideoCore Property Mailbox driver (`drivers/mailbox.rs`, MMIO
+`0x3f00_b880`, uncached bus alias `pa | 0xc000_0000`, `dc civac` around DMA
+buffer) and DTB discovery for `brcm,bcm2835-mbox` and `brcm,bcm2708-usb`
+(`0x3f98_0000`).
+
+- **Live Pi 3 B output (1.80 s UART deploy):**
+  `mbox: mac=b8:27:eb:0f:5f:2e temp=35399mC usb_pwr=None`
+  - Real factory Raspberry Pi MAC address (`b8:27:eb:0f:5f:2e`) and live SoC die
+    temperature (**35.4 °C**, wired into `/sys/class/thermal/thermal_zone0/temp`)
+    worked on the first try!
+  - **Real-silicon quirk caught:** `SetPowerState(USB_HCD, ON|WAIT)` timed out
+    against our initial 150 ms mailbox poll timeout on real hardware (physical
+    USB domain power stabilization takes ~200+ ms, whereas QEMU replies
+    instantly). Raised mailbox response timeout to 1000 ms (matching Linux
+    `bcm2835-mailbox.c`).

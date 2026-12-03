@@ -135,6 +135,29 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     drivers::rng::init(board.rng_base);
     drivers::watchdog::init(board.pm_base);
+    drivers::mailbox::init(board.mailbox_base);
+    let mac = drivers::mailbox::get_board_mac();
+    let temp_mc = drivers::mailbox::get_temperature_millicelsius();
+    let usb_pwr = drivers::mailbox::set_power_state(drivers::mailbox::POWER_DEVICE_USB_HCD, true);
+    if let Some(m) = mac {
+        kprintln!(
+            "mbox: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} temp={}mC usb_pwr={:?}",
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+            m[4],
+            m[5],
+            temp_mc.unwrap_or(0),
+            usb_pwr
+        );
+    } else {
+        kprintln!(
+            "mbox: mac=none temp={}mC usb_pwr={:?}",
+            temp_mc.unwrap_or(0),
+            usb_pwr
+        );
+    }
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",

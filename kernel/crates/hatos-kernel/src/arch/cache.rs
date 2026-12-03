@@ -31,6 +31,27 @@ pub fn clean_dcache_poc(addr: usize, len: usize) {
     }
 }
 
+/// Clean and invalidate the data cache to Point of Coherency (`dc civac`) for `[addr, addr + len)`.
+///
+/// Required around non-coherent DMA transfers (`VideoCore` Mailbox and DWC2 USB DMA buffers)
+/// on real Cortex-A53 silicon so the CPU observes peripheral writes in DRAM.
+pub fn clean_invalidate_dcache_poc(addr: usize, len: usize) {
+    let start = addr & !(CACHE_LINE_BYTES - 1);
+    let end = addr.saturating_add(len);
+    let mut current = start;
+    while current < end {
+        // SAFETY: `dc civac` flushes dirty data to DRAM and invalidates the cache line.
+        unsafe {
+            asm!("dc civac, {0}", in(reg) current, options(nostack, preserves_flags));
+        }
+        current = current.saturating_add(CACHE_LINE_BYTES);
+    }
+    // SAFETY: Full system barrier ensures DMA coherency before/after peripheral access.
+    unsafe {
+        asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
 /// Clean the data cache to Point of Unification (`dc cvau`) for `[addr, addr + len)`.
 ///
 /// Cortex-A53's L1 D-cache is PIPT, so cleaning via the kernel `PhysMap` alias is exact.

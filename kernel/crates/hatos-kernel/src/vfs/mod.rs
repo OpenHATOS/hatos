@@ -600,7 +600,10 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
     }
     let data = match sub {
         "/class/thermal/thermal_zone0/type" => b"cpu-thermal\n".to_vec(),
-        "/class/thermal/thermal_zone0/temp" => b"25000\n".to_vec(),
+        "/class/thermal/thermal_zone0/temp" => {
+            let temp = drivers::mailbox::get_temperature_millicelsius().unwrap_or(25_000);
+            format!("{temp}\n").into_bytes()
+        }
         _ => return Err(-errno::ENOENT),
     };
     let stat = synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, data.len());

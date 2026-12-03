@@ -19,6 +19,8 @@ pub const DEFAULT_LOCAL_INTC_BASE: u64 = 0x4000_0000;
 pub const DEFAULT_ARMCTRL_INTC_BASE: u64 = 0x3f00_b200;
 pub const DEFAULT_RNG_BASE: u64 = 0x3f10_4000;
 pub const DEFAULT_PM_BASE: u64 = 0x3f10_0000;
+pub const DEFAULT_MAILBOX_BASE: u64 = 0x3f00_b880;
+pub const DEFAULT_DWC2_BASE: u64 = 0x3f98_0000;
 pub const DEFAULT_CPU_RELEASE_ADDRS: [u64; MAX_CPUS] = [0xd8, 0xe0, 0xe8, 0xf0];
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -90,6 +92,8 @@ pub struct BoardInfo {
     pub armctrl_intc_base: u64,
     pub rng_base: u64,
     pub pm_base: u64,
+    pub mailbox_base: u64,
+    pub dwc2_base: u64,
     pub initrd: PhysRange,
 }
 
@@ -109,6 +113,8 @@ impl Default for BoardInfo {
             armctrl_intc_base: DEFAULT_ARMCTRL_INTC_BASE,
             rng_base: DEFAULT_RNG_BASE,
             pm_base: DEFAULT_PM_BASE,
+            mailbox_base: DEFAULT_MAILBOX_BASE,
+            dwc2_base: DEFAULT_DWC2_BASE,
             initrd: PhysRange::default(),
         }
     }
@@ -166,6 +172,8 @@ enum DeviceKind {
     ArmCtrlIntc,
     Rng,
     PmWatchdog,
+    Mailbox,
+    Dwc2,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -297,6 +305,13 @@ fn apply_property<'a>(
                 || compat_contains(value, "brcm,bcm2835-pm")
             {
                 node.kind = DeviceKind::PmWatchdog;
+            } else if compat_contains(value, "brcm,bcm2835-mbox") {
+                node.kind = DeviceKind::Mailbox;
+            } else if compat_contains(value, "brcm,bcm2708-usb")
+                || compat_contains(value, "brcm,bcm2835-usb")
+                || compat_contains(value, "snps,dwc2")
+            {
+                node.kind = DeviceKind::Dwc2;
             }
         }
         "reg" => node.reg_raw = Some(value),
@@ -419,6 +434,8 @@ fn finish_node(
             DeviceKind::ArmCtrlIntc => info.armctrl_intc_base = phys,
             DeviceKind::Rng => info.rng_base = phys,
             DeviceKind::PmWatchdog => info.pm_base = phys,
+            DeviceKind::Mailbox => info.mailbox_base = phys,
+            DeviceKind::Dwc2 => info.dwc2_base = phys,
             DeviceKind::Other | DeviceKind::Memory | DeviceKind::Cpu => {}
         }
     }

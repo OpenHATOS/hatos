@@ -1,6 +1,7 @@
 //! Hardware drivers behind clean traits so QEMU and physical Raspberry Pi 3 B share kernel logic.
 
 pub mod irq;
+pub mod mailbox;
 pub mod pl011;
 pub mod rng;
 pub mod timer;
