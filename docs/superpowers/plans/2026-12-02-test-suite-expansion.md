@@ -455,7 +455,7 @@ The project's own Rust guide (`rusty-dev` `testing.md`) recommends nextest for t
   - `input::robustness::any_24_byte_event_keeps_the_pointer_in_bounds_and_never_panics` (proptest over arbitrary bytes, plus `serial == u32::MAX` wrap).
   - `output::negative::present_rejects_wrong_buffer_lengths_and_out_of_range_rects` (D4, red first).
   - `output::robustness::present_matches_a_naive_pixel_model` (proptest: random clipped rect sets and cursor positions; compare against a per-pixel reference that copies cache to framebuffer and then draws the cursor).
-  - `output::robustness::cursor_rect_handles_nan_negative_and_infinite_positions` (falls back to the 1x1 rect; pins current behavior).
+  - `output::robustness::cursor_rect_handles_nan_negative_and_infinite_positions` (pins current behavior: NaN gives a 10x18 cursor at the origin; (-1,-1) clips to 9x17; fully off-screen and infinite positions fall back to a 1x1 rect).
   - `launch::positive::request_spawns_once_and_writes_the_running_file`: `"notes"` spawns one `/bin/sleep 30` fixture and the file contains `notes <pid>`; a repeat request resumes instead of respawning; `"launcher"` is allowed.
   - `launch::negative::unknown_oversized_and_non_utf8_requests_do_not_spawn` (`"bogus"`, `"/bin/sh"`, 129 bytes, invalid UTF-8).
   - `launch::negative::spawn_failure_rejects_the_request_and_keeps_the_session` (D6: the spawner returns `Err`; `launch_requests` returns `Ok`, `apps` is unchanged; red until fixed).

@@ -546,7 +546,7 @@ pub mod input;
 /// Admit a client owned by a running application, or disconnect an unknown peer.
 ///
 /// # Errors
-/// Returns an error if peer credentials cannot be read or converted.
+/// Returns an error if peer credentials cannot be read or converted, or socket shutdown fails.
 pub fn admit_client(
     client: &Client,
     stream: &std::os::unix::net::UnixStream,
@@ -616,7 +616,8 @@ pub fn status_file(apps: &HashMap<String, Running>, runtime: &Path) -> io::Resul
     std::fs::rename(runtime.join("running.tmp"), runtime.join("running"))
 }
 /// # Errors
-/// Returns an error if application launch or status writing fails.
+/// Logs and rejects failed application spawns. Returns an error if receiving a request
+/// or writing the status file fails.
 pub fn launch_requests(
     control: &UnixDatagram,
     apps: &mut HashMap<String, Running>,
