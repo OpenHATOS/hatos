@@ -47,6 +47,9 @@ Loopback tests exercise clone, tags outside branch history and fetch of an alrea
 host `git http-backend`; configuration tests check TLS refusals. The
 transport tests check redirects, connection failures, certificate trust, hostname and expiration verification;
 a 401 test verifies that a configured credential helper is not invoked.
+The broader planned network test matrix is incomplete: protocol v0, forced and
+rejected updates, hostile tree variants, proxy errors, and reader-drop handling
+have not been covered by automated tests.
 
 `tests/cli.rs` runs the real `hgit` binary on temporary repositories and checks
 the result with the host `git` command: `git fsck --strict`, `git log`,
