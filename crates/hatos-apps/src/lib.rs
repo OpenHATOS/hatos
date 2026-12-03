@@ -47,12 +47,10 @@ pub fn find(id: &str) -> Option<&'static AppSpec> {
 mod tests {
     mod positive {
         #[test]
-        fn catalog_ids_are_unique_and_paths_are_not_launchable() {
+        fn catalog_ids_are_unique_and_notes_is_launchable() {
             let ids: std::collections::HashSet<_> =
                 super::super::APPS.iter().map(|app| app.id).collect();
             assert_eq!(ids.len(), super::super::APPS.len());
-            assert!(super::super::find("/bin/hatos-shell").is_none());
-            assert!(super::super::find("console --command reboot").is_none());
             assert!(super::super::find("notes").is_some());
         }
 
@@ -102,6 +100,8 @@ mod tests {
                 "console\0",
                 "launcher",
                 "../console",
+                "/bin/hatos-shell",
+                "console --command reboot",
                 &long_id,
             ] {
                 assert!(find(id).is_none(), "unexpected match for {id:?}");
