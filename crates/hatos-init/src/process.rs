@@ -24,12 +24,22 @@ pub fn reap() -> io::Result<Option<(u32, ExitStatus)>> {
         Err(error)
     }
 }
-#[expect(unsafe_code, reason = "Signal a dedicated service process group")]
 pub fn signal_group(pid: u32, force: bool) -> io::Result<()> {
+    signal_group_with(pid, force, kill_group)
+}
+fn signal_group_with(
+    pid: u32,
+    force: bool,
+    kill: impl FnOnce(i32, bool) -> io::Result<()>,
+) -> io::Result<()> {
     let group = i32::try_from(pid).map_err(io::Error::other)?;
     if group <= 1 {
         return Err(io::Error::other("refusing to signal init process group"));
     }
+    kill(group, force)
+}
+#[expect(unsafe_code, reason = "Signal a dedicated service process group")]
+fn kill_group(group: i32, force: bool) -> io::Result<()> {
     // SAFETY: negative group identifies only the dedicated service group created at spawn.
     if unsafe { libc::kill(-group, if force { libc::SIGKILL } else { libc::SIGTERM }) } == 0 {
         return Ok(());
@@ -64,7 +74,13 @@ mod tests {
         #[test]
         fn signal_group_refuses_pid_0_1_and_values_above_i32_max() {
             for pid in [0, 1, 2_147_483_648, u32::MAX] {
-                assert!(signal_group(pid, false).is_err());
+                let called = std::cell::Cell::new(false);
+                let result = signal_group_with(pid, false, |_, _| {
+                    called.set(true);
+                    Ok(())
+                });
+                assert!(result.is_err());
+                assert!(!called.get());
             }
         }
     }

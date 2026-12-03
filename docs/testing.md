@@ -75,8 +75,8 @@ launch IDs. These host tests do not establish that an app launches in QEMU.
 PID 1 host tests exercise real control datagrams, malformed and oversized requests,
 per-poll limits, boot-target parsing, process guards, command responses, dependency
 ordering, failure and restart handling, random service-graph operations, and
-process-group cleanup. The 40-datagram queue test requires the host Unix datagram
-queue limit to accommodate 40 queued messages.
+process-group cleanup. A small injected poll limit verifies the queue boundary;
+the real 16-request limit is exercised when the host accepts a 17-message backlog.
 The process-group test waits for a shell/child handshake and treats a Linux
 zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.

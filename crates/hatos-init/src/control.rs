@@ -10,9 +10,13 @@ pub fn bind(directory: &Path) -> io::Result<UnixDatagram> {
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
+const POLL_LIMIT: usize = 16;
 pub fn poll(socket: &UnixDatagram, manager: &mut Manager) {
+    poll_with_limit(socket, manager, POLL_LIMIT);
+}
+fn poll_with_limit(socket: &UnixDatagram, manager: &mut Manager, limit: usize) {
     let mut buffer = [0; 4097];
-    for _ in 0..16 {
+    for _ in 0..limit {
         let (size, peer) = match socket.recv_from(&mut buffer) {
             Ok(message) => message,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -205,17 +209,45 @@ mod tests {
     mod robustness {
         use super::*;
         #[test]
-        fn at_most_sixteen_requests_are_handled_per_poll() {
+        fn poll_limit_is_sixteen() {
+            assert_eq!(POLL_LIMIT, 16);
+        }
+        #[test]
+        fn poll_with_small_limit_handles_only_three_requests() {
             let dir = tempfile::tempdir().unwrap();
             let socket = bind(dir.path()).unwrap();
             let client = client(dir.path());
             let mut manager = manager(dir.path());
-            for _ in 0..40 {
+            for _ in 0..4 {
                 client
                     .send_to(br#"{"command":"status"}"#, dir.path().join("control.sock"))
                     .unwrap();
             }
-            for expected in [16, 16, 8] {
+            for expected in [3, 1] {
+                poll_with_limit(&socket, &mut manager, 3);
+                for _ in 0..expected {
+                    assert!(receive(&client).ok);
+                }
+                assert_eq!(
+                    client.recv(&mut [0; 1]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+        }
+        #[test]
+        fn real_poll_handles_sixteen_when_backlog_fits() {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = bind(dir.path()).unwrap();
+            let client = client(dir.path());
+            let mut manager = manager(dir.path());
+            for _ in 0..17 {
+                match client.send_to(br#"{"command":"status"}"#, dir.path().join("control.sock")) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+                    Err(error) => panic!("unexpected send error: {error}"),
+                }
+            }
+            for expected in [16, 1] {
                 poll(&socket, &mut manager);
                 for _ in 0..expected {
                     assert!(receive(&client).ok);
@@ -235,7 +267,6 @@ mod tests {
             gone.send_to(br#"{"command":"status"}"#, dir.path().join("control.sock"))
                 .unwrap();
             drop(gone);
-            std::fs::remove_file(dir.path().join("gone.sock")).unwrap();
             let client = client(dir.path());
             client
                 .send_to(br#"{"command":"status"}"#, dir.path().join("control.sock"))
