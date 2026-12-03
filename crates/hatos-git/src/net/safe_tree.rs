@@ -15,6 +15,15 @@ pub fn check_tree_safe(
     commit: gix::ObjectId,
     worktree: &Path,
 ) -> Result<()> {
+    check(repo, commit, Some(worktree))
+}
+
+#[allow(clippy::unnecessary_debug_formatting)] // Escape hostile path characters.
+pub(crate) fn check(
+    repo: &gix::Repository,
+    commit: gix::ObjectId,
+    worktree: Option<&Path>,
+) -> Result<()> {
     let tree = repo.find_commit(commit)?.tree()?;
     let mut pending = vec![(tree.id, PathBuf::new(), 0usize)];
     let mut count = 0usize;
@@ -62,11 +71,13 @@ pub fn check_tree_safe(
             if !(mode.is_tree() || mode.is_blob() || mode.is_link()) {
                 return Err(fail("unsupported mode"));
             }
-            match std::fs::symlink_metadata(worktree.join(&path)) {
-                Ok(metadata) if mode.is_tree() && metadata.file_type().is_dir() => (),
-                Ok(_) => return Err(fail("worktree path is occupied or a symlink")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
+            if let Some(worktree) = worktree {
+                match std::fs::symlink_metadata(worktree.join(&path)) {
+                    Ok(metadata) if mode.is_tree() && metadata.file_type().is_dir() => (),
+                    Ok(_) => return Err(fail("worktree path is occupied or a symlink")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
             }
             if mode.is_tree() {
                 pending.push((entry.id().detach(), path, depth + 1));

@@ -22,8 +22,21 @@ fn validate_url(url: &gix::Url) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)] // Used by the upcoming fetch command.
 fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Outcome> {
+    let config = repo.config_snapshot();
+    if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
+        || config.boolean("http.sslVerify") == Some(false)
+    {
+        return Err(Error::msg("disabling TLS verification is not supported"));
+    }
+    if std::env::var_os("GIT_SSL_CAINFO").is_some()
+        || config.string("http.sslCAInfo").is_some()
+        || config.string("http.sslCAPath").is_some()
+    {
+        return Err(Error::msg(
+            "custom CA files are not supported; hgit trusts only the built-in Mozilla roots",
+        ));
+    }
     let remote = repo
         .find_remote(name)
         .map_err(|_| Error::msg(format!("unknown remote '{name}'")))?;
@@ -59,7 +72,16 @@ fn receive(repo: &gix::Repository, name: &str) -> Result<gix::remote::fetch::Out
             })
             .receive(gix::progress::Discard, &AtomicBool::new(false))
         });
-    result.map_err(|_| Error::msg(format!("could not fetch from '{name}'")))
+    result.map_err(|error| {
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        while let Some(cause) = source {
+            if let Some(transport) = cause.downcast_ref::<crate::net_http::TransportError>() {
+                return Error::msg(format!("could not fetch from '{name}': {transport}"));
+            }
+            source = cause.source();
+        }
+        Error::msg(format!("could not fetch from '{name}'"))
+    })
 }
 
 #[cfg(test)]
@@ -97,7 +119,10 @@ mod tests {
         let dest = root.join("dest");
         run(&dest, &["remote", "add", "origin", &server.url]);
         let repo = gix::open(dest).unwrap();
-        receive(&repo, "origin").unwrap();
+        let (_, updates) = fetch(&repo, Some("origin")).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(matches!(updates[0].kind, RefUpdateKind::NewBranch));
+        assert!(fetch(&repo, Some("origin")).unwrap().1.is_empty());
         assert!(repo.find_reference("refs/remotes/origin/main").is_ok());
     }
 }
@@ -156,4 +181,96 @@ pub fn remote_add(repo: &gix::Repository, name: &str, url: &str) -> Result<()> {
     config.write_to(&mut lock)?;
     lock.commit()?;
     Ok(())
+}
+
+/// The result of updating a remote-tracking reference.
+#[derive(Debug)]
+pub enum RefUpdateKind {
+    NewBranch,
+    NewTag,
+    FastForward,
+    Forced,
+    Rejected(String),
+}
+/// A reference update reported by fetch.
+#[derive(Debug)]
+pub struct FetchUpdate {
+    pub remote_ref: String,
+    pub local_ref: String,
+    pub old: Option<gix::ObjectId>,
+    pub new: gix::ObjectId,
+    pub kind: RefUpdateKind,
+}
+/// Fetch branches and auto-followed tags from a configured remote.
+///
+/// # Errors
+/// Returns an error when configuration, transport, or object storage fails.
+pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<FetchUpdate>)> {
+    let config = repo.config_snapshot();
+    let branch_remote = crate::current_branch(repo).and_then(|b| {
+        config
+            .string(&format!("branch.{b}.remote"))
+            .map(|v| v.to_string())
+    });
+    let name = name.map_or_else(
+        || branch_remote.unwrap_or_else(|| "origin".to_owned()),
+        str::to_owned,
+    );
+    let outcome = receive(repo, &name)?;
+    let updates = match &outcome.status {
+        gix::remote::fetch::Status::Change { update_refs, .. }
+        | gix::remote::fetch::Status::NoPackReceived { update_refs, .. } => update_refs,
+    };
+    let mut result = Vec::new();
+    for (update, mapping, _, edit) in updates.iter_mapping_updates(
+        &outcome.ref_map.mappings,
+        &outcome.ref_map.refspecs,
+        &outcome.ref_map.extra_refspecs,
+    ) {
+        use gix::remote::fetch::refs::update::Mode;
+        let Some(local) = &mapping.local else {
+            continue;
+        };
+        let Some(new) = mapping.remote.as_id() else {
+            continue;
+        };
+        let local_ref = local.to_string();
+        let kind = match &update.mode {
+            Mode::New => {
+                if local_ref.starts_with("refs/tags/") {
+                    RefUpdateKind::NewTag
+                } else {
+                    RefUpdateKind::NewBranch
+                }
+            }
+            Mode::FastForward => RefUpdateKind::FastForward,
+            Mode::Forced => RefUpdateKind::Forced,
+            Mode::NoChangeNeeded | Mode::ImplicitTagNotSentByRemote => continue,
+            mode => RefUpdateKind::Rejected(mode.to_string()),
+        };
+        let old = edit
+            .and_then(|e| e.change.previous_value())
+            .and_then(|target| match target {
+                gix::refs::TargetRef::Object(id) => Some(id.to_owned()),
+                gix::refs::TargetRef::Symbolic(_) => None,
+            });
+        let remote_ref = mapping
+            .remote
+            .as_name()
+            .map_or_else(String::new, ToString::to_string);
+        if !matches!(kind, RefUpdateKind::Rejected(_))
+            && repo.find_commit(new.to_owned()).is_ok()
+            && crate::net_safe_tree::check(repo, new.to_owned(), None).is_err()
+        {
+            eprintln!("warning: {local_ref} contains paths that are unsafe to check out");
+        }
+        result.push(FetchUpdate {
+            remote_ref,
+            local_ref,
+            old,
+            new: new.to_owned(),
+            kind,
+        });
+    }
+    Ok((name, result))
 }

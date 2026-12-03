@@ -79,9 +79,9 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
 #[path = "net/http.rs"]
 mod net_http;
 
-#[allow(dead_code)]
 #[path = "net/safe_tree.rs"]
 mod net_safe_tree;
+pub use net_safe_tree::check_tree_safe;
 
 mod net;
-pub use net::{Remote, remote_add, remotes};
+pub use net::{FetchUpdate, RefUpdateKind, Remote, fetch, remote_add, remotes};
