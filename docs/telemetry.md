@@ -12,7 +12,7 @@ host. No host temperature or memory values are forwarded to HATOS.
 Console and System Monitor each own a mutable `Sampler`, takes an initial sample, and schedules repeated
 sampling with a retained Slint timer. The configured interval is one second while the app is visible. Hidden app
 sampling pauses; activation resets CPU history, so a fresh pair of samples is
-needed. Long-running synchronous GUI commands can delay sampling. A model conversion maps
+needed. A model conversion maps
 library `Reading` values into Slint `GaugeReading` records.
 
 ## Temperature

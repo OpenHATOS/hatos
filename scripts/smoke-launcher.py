@@ -58,8 +58,10 @@ try:
         command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
         time.sleep(0.12)
     def text(value):
+        codes = {' ': 'spc', '-': 'minus', '/': 'slash', '>': 'shift-dot',
+                 'A': 'shift-a', 'M': 'shift-m'}
         for letter in value:
-            key({' ': 'spc', '-': 'minus'}.get(letter, letter))
+            key(codes.get(letter, letter))
     def move(x, y):
         command('input-send-event', {'events': [
             {'type': 'abs', 'data': {'axis': 'x', 'value': round(x / 1023 * 32767)}},
@@ -89,9 +91,9 @@ try:
     # Top-left Console; prove click-to-launch and command input first.
     click(200, 220)
     wait_for('APP FOCUS: console')
-    text('echo launcher-ok')
+    text('echo launcher-ok >/dev/ttyAMA0')
     key('ret')
-    wait_for('HATOS COMMAND: echo launcher-ok => launcher-ok')
+    wait_for('\nlauncher-ok\r\n')
     home(2)
     # Second-row Notes; its editor is a separate process from Console.
     click(200, 440)

@@ -111,18 +111,13 @@ it to the host.
 
 ## Command behaves differently from Fedora
 
-HATOS does not ship Bash or coreutils. Its shell splits arguments on whitespace;
-it does not parse quotes, pipes, redirection, or flags like the Fedora commands
-you may expect. Use the [guest command reference](commands.md).
+Graphical Console and SSH run Brush with uutils coreutils. The serial
+diagnostic interpreter has its own small command set. See the
+[command reference](commands.md).
 
-A graphical `cd` does not persist because the next command starts a fresh shell
-process. `exit` is not a VM shutdown command. `reboot` and `poweroff` are refused
-by a shell that is not PID 1. Close QEMU to stop the VM.
-
-A long command blocks that app's event loop and pauses its gauges; Super still
-returns to the launcher through the independent compositor. The current
-console has no general cancellation/job-control mechanism. Return to the launcher to use another app, or restart the VM if needed.
-General cancellation still requires asynchronous execution support.
+Use Ctrl+C in Console to interrupt a foreground command. If the shell exits,
+press Enter to open a new terminal session. Closing the QEMU window stops the
+VM.
 
 ## Gauges are unavailable or surprising
 

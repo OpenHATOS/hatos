@@ -47,7 +47,7 @@ struct Client {
     configured: bool,
     active: bool,
     frame: FrameState,
-    shift: bool,
+    modifiers: crate::display::Modifiers,
     pointer: slint::LogicalPosition,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
@@ -114,7 +114,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             event,
             wl_keyboard::Event::Enter { .. } | wl_keyboard::Event::Leave { .. }
         ) {
-            state.shift = false;
+            state.modifiers = crate::display::Modifiers::default();
         }
         if let wl_keyboard::Event::Key {
             key,
@@ -123,13 +123,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
         } = event
         {
             let down = pressed == wl_keyboard::KeyState::Pressed;
-            if key == 42 || key == 54 {
-                state.shift = down;
+            let Ok(key) = u16::try_from(key) else { return };
+            if state.modifiers.update(key, down)
+                || crate::terminal::key(key, state.modifiers.shift, state.modifiers.control, down)
+            {
                 return;
             }
-            if let Ok(key) = u16::try_from(key)
-                && let Some(text) = crate::display::key_text(key, state.shift)
-            {
+            if let Some(text) = crate::display::key_text(key, state.modifiers.shift) {
                 state.window.dispatch_event(if down {
                     slint::platform::WindowEvent::KeyPressed { text: text.into() }
                 } else {
@@ -323,7 +323,8 @@ impl Platform for Backend {
                     .dispatch_pending(&mut self.state.borrow_mut())
                     .map_err(platform_error)?;
             }
-            // Drop the state borrow before rendering: Slint callbacks may process commands.
+            crate::terminal::update();
+            // Drop the state borrow before rendering: Slint callbacks can access it.
             let ready = {
                 let state = self.state.borrow();
                 state.configured
@@ -389,7 +390,7 @@ impl Platform for Backend {
                     .min(Duration::from_secs(3600))
             };
             drop(state);
-            hatos_graphics::wait_for_input(&[self.connection.as_fd()], timeout)
+            crate::terminal::wait_for_input(self.connection.as_fd(), timeout)
                 .map_err(platform_error)?;
         }
     }
@@ -415,7 +416,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         configured: false,
         active: false,
         frame: FrameState::Initial,
-        shift: false,
+        modifiers: crate::display::Modifiers::default(),
         pointer: slint::LogicalPosition::default(),
     };
     queue.roundtrip(&mut state)?;

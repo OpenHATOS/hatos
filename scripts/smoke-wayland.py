@@ -59,15 +59,31 @@ try:
             raise RuntimeError('Console launch from launcher timed out')
         time.sleep(0.1)
     time.sleep(0.2)
-    for key in 'echo wayland-poc-ok':
-        qcode = {' ': 'spc', '-': 'minus'}.get(key, key)
-        command('human-monitor-command', {'command-line': f'sendkey {qcode} 40'})
+    def key(code):
+        command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
         time.sleep(0.12)
-    command('human-monitor-command', {'command-line': 'sendkey ret 40'})
-    expected = b'HATOS COMMAND: echo wayland-poc-ok => wayland-poc-ok'
+
+    def type_command(line):
+        keys = {' ': 'spc', '-': 'minus', '/': 'slash', '|': 'shift-backslash',
+                '>': 'shift-dot', 'A': 'shift-a', 'M': 'shift-m'}
+        for letter in line:
+            key(keys.get(letter, letter))
+        key('ret')
+
+    type_command('cd /tmp')
+    type_command('sleep 90')
+    key('ctrl-c')
+    type_command('pwd | sort >/dev/ttyAMA0')
+    # Check the new cwd and pipeline ran in the same keyboard-driven shell.
+    expected = b'\n/tmp\r\n'
     while expected not in log_path.read_bytes():
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Wayland keyboard/command roundtrip timeout')
+        time.sleep(0.1)
+    type_command('readlink /proc/self/fd/0 >/dev/ttyAMA0')
+    while b'\n/dev/pts/' not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('Console shell has no PTY')
         time.sleep(0.1)
     while b'TELEMETRY UPDATE 3:' not in log_path.read_bytes():
         if process.poll() is not None or time.monotonic() > deadline:
@@ -79,6 +95,9 @@ try:
         if '(true)' not in value or 'Unavailable' in value:
             raise RuntimeError('Missing guest reading: ' + name + ': ' + value)
     time.sleep(0.4)
+    type_command('seq 24')
+    type_command('ls -l /bin/brush')
+    time.sleep(0.25)
     command('screendump', {'filename': str(build / 'wayland-smoke.ppm')})
     screenshot = (build / 'wayland-smoke.ppm').read_bytes()
     if len(set(screenshot[-1024*768*3:])) < 10:

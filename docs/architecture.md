@@ -19,13 +19,13 @@ flowchart TD
     M --> T[Load unit graph and select target]
     T --> N[network.service: one-shot IPv4]
     N --> D[sshd.service: SSH readiness]
-    D --> X
+    D --> X[Brush on SSH]
     T --> C[compositor.service: graphical session]
     T --> S[console.service: text session]
     C --> L[hatos-ui: launcher role]
     C --> U[hatos-ui: independent app roles]
     U --> R[hatos-telemetry library]
-    U --> X[hatos-shell --command]
+    U --> B[Console: Brush on a local PTY]
     C --> F[/dev/fb0]
     C --> E[/dev/input/event*]
 ```
@@ -63,7 +63,7 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
 | `hatos-apps` | Library | Application metadata and allowed launch IDs |
-| `hatos-ui` | Binary + build script | Slint view, client rendering loop, command submission, sampling timer |
+| `hatos-ui` | Binary + build script | Slint view, client rendering loop, PTY terminal, sampling timer |
 | `hatos-shell` | Binary | Built-in commands and external command execution |
 | `hatos-telemetry` | Library | Reading and interpreting guest kernel measurements |
 
@@ -97,9 +97,11 @@ mapped framebuffer. XRGB/ARGB clients retain a compatibility conversion path.
 Input flows from USB keyboard/tablet → evdev → compositor → Wayland → active
 Slint client. See [launcher lifecycle](launcher.md) and [GUI and Wayland](gui-wayland.md).
 
-The UI starts `/bin/hatos-shell --command` for each command and captures stdout
-and stderr. This is not a PTY connection. The shell's working directory and
-other state disappear when that command process exits.
+The Console role starts one Brush process on a controlling Linux PTY.
+Wayland keyboard events become terminal input. The Console polls the PTY
+alongside its Wayland socket and uses the `vt100` parser to turn output into
+screen rows and a cursor for Slint. Output is drained while the app is hidden,
+so foreground jobs can keep running without blocking the GUI.
 
 ## Filesystem ownership
 

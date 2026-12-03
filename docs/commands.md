@@ -30,9 +30,10 @@ The GUI recipes require a graphical host session. Headless tests use QEMU's
 to `build/qemu-gui.pid`. See [troubleshooting](troubleshooting.md) before acting
 on a PID file, since stale PIDs can be reused.
 
-## Serial and graphical diagnostic commands
+## Serial diagnostic commands
 
-For the SSH terminal and uutils commands, see [networking and SSH](networking-ssh.md).
+For the graphical Brush terminal, see the [user guide](user-guide.md). For SSH
+and the bundled utilities, see [networking and SSH](networking-ssh.md).
 
 The diagnostic interpreter implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
 
@@ -59,15 +60,9 @@ default guest image.
 
 ## One-command mode
 
-The UI invokes:
-
-```text
-/bin/hatos-shell --command "echo hello"
-```
-
-Here the surrounding quotes describe one process argument supplied by Rust's
-`Command`; the guest console itself does not parse shell quotes. In graphical
-use, simply type `echo hello`.
+Run `/bin/hatos-shell --command "echo hello"` to invoke the diagnostic
+interpreter for a single command. The surrounding quotes pass the command as
+one process argument.
 
 In a host terminal you can exercise the native executable with:
 

@@ -65,8 +65,9 @@ just smoke-wayland
    emulated framebuffer and USB keyboard present.
 2. Opens a private QMP connection and waits for the compositor to present a frame.
 3. Waits for USB keyboard enumeration.
-4. Sends `echo wayland-poc-ok` using virtual key presses.
-5. Opens Console from the launcher and requires it to execute the command and report the expected response.
+4. Launches Console with Enter using a virtual key press.
+5. Checks a persistent working directory, Ctrl+C interruption, a uutils
+   pipeline, and the PTY device through the virtual keyboard.
 6. Requires all four telemetry values to be available on a later update.
 7. Captures the framebuffer and rejects a blank screenshot.
 8. Stops its QEMU process and removes its QMP socket.

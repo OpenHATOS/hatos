@@ -141,7 +141,7 @@ See [testing](docs/testing.md) for what each check proves.
 
 | App | What it does |
 | --- | --- |
-| Console | Runs guest shell commands, with live gauges |
+| Console | Interactive Brush terminal with uutils coreutils and live gauges |
 | System Monitor | Shows sensors and resource usage |
 | Notes | A RAM-only scratchpad that stays open |
 | Uptime Clock | Time since the VM booted |
@@ -212,7 +212,7 @@ only; the physical Raspberry Pi 3 B has not been tried.
 - Basic US key map; no international layouts or key repeat
 - No general-purpose Wayland clients, GPU acceleration, or clipboard
 - No privilege isolation between apps
-- The Console is not a PTY terminal: no pipes, quoting, or job control
+- The Console displays a fixed 80×20 monochrome terminal with no scrollback
 - QEMU's temperature reading is a fixed emulated value near 25 °C
 
 The generated display device tree describes QEMU's framebuffer and needs

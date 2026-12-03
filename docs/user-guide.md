@@ -10,37 +10,26 @@ commands, System Monitor for gauges, or another app. A running app resumes its
 existing process. Super/Windows returns to the launcher without closing it;
 the Apps button does the same. See [launcher and app lifecycle](launcher.md).
 
-Mouse/tablet input supports motion, left click, and wheel scrolling. Keyboard
-input uses a basic US layout. In Console, the top row shows measurements, the
-main area shows output, and the bottom field accepts a command on Enter.
+Mouse and tablet input supports motion, left click, and wheel scrolling.
+Keyboard input uses a basic US layout. Open Console to start a local Brush
+session on a guest PTY. Type directly at the prompt below the gauges.
 
-Try these **guest** commands, one line at a time:
-
-```text
-help
-uname
-pid
-ls /bin
-cat /proc/uptime
-echo hello from HATOS
+```sh
+cd /tmp
+pwd
+ls -la /bin
+printf '%s\n' "two words" alpha | sort
 ```
 
-`pid` reports the shell process that executes that submission, not the PID of
-the GUI or of init. PID 1 is always `hatos-init` in the normal boot workflow.
+Arrow keys edit commands and recall session history. Tab completes commands and
+paths, Ctrl+C interrupts a foreground command, and Ctrl+D at an empty prompt
+exits the shell. Press Enter to start a new session after it exits. Returning
+to Applications keeps the current session, working directory, and history.
 
-The console retains the last ten transcript lines. There is no scrollback UI,
-command history, completion, clipboard integration, quoting, redirection,
-pipeline support, or job control. It is a command console, not a terminal
-emulator running a POSIX shell.
-
-Each graphical submission starts a new `/bin/hatos-shell --command` process.
-Consequently, `cd /somewhere` does not change the next submission's directory.
-Use absolute paths such as `ls /proc` and `/bin/hatos-hello` for predictable
-results. All arguments are split on whitespace; quote characters are not parsed
-as shell syntax. See [command semantics](commands.md).
-
-Commands run synchronously. A slow command blocks that app's input and gauges until it finishes; the separate
-compositor can still return to the launcher with Super. Run only short commands while exploring this proof of concept.
+The terminal displays 80×20 monochrome cells. Scrollback, clipboard access,
+and mouse reporting are unavailable. Some full-screen programs require more
+terminal features than Console provides. See [networking and SSH](networking-ssh.md)
+for the bundled Brush and uutils versions.
 
 ## The four gauges
 
