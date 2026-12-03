@@ -131,6 +131,86 @@ the summary.
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.
 
+<a id="coverage-by-crate-measured-2026-12-03-new-code-tests"></a>
+
+## Coverage by crate, measured 2026-12-03
+
+A fresh `just coverage` run followed by `cargo llvm-cov report --summary-only`
+measured **84.52%** overall host line coverage. The per-file counts include
+instrumented host test-support files, exclude doctests and QEMU smoke checks,
+and are not SonarCloud's new-code coverage figure.
+
+| File | Lines | Missed | Covered |
+| --- | ---: | ---: | ---: |
+| `hatos-apps/src/lib.rs` | 45 | 0 | 100.00% |
+| `hatos-compositor/src/console.rs` | 14 | 14 | 0.00% |
+| `hatos-compositor/src/framebuffer.rs` | 10 | 10 | 0.00% |
+| `hatos-compositor/src/input.rs` | 146 | 26 | 82.19% |
+| `hatos-compositor/src/lib.rs` | 498 | 37 | 92.57% |
+| `hatos-compositor/src/main.rs` | 114 | 114 | 0.00% |
+| `hatos-compositor/src/output.rs` | 198 | 3 | 98.48% |
+| `hatos-compositor/src/testing.rs` | 1246 | 36 | 97.11% |
+| `hatos-console/src/main.rs` | 22 | 22 | 0.00% |
+| `hatos-fff/src/lib.rs` | 60 | 17 | 71.67% |
+| `hatos-fff/src/main.rs` | 36 | 2 | 94.44% |
+| `hatos-graphics/src/lib.rs` | 128 | 6 | 95.31% |
+| `hatos-init/src/control.rs` | 226 | 5 | 97.79% |
+| `hatos-init/src/forward.rs` | 306 | 86 | 71.90% |
+| `hatos-init/src/journal.rs` | 132 | 2 | 98.48% |
+| `hatos-init/src/main.rs` | 343 | 96 | 72.01% |
+| `hatos-init/src/process.rs` | 138 | 30 | 78.26% |
+| `hatos-init/src/services.rs` | 1008 | 19 | 98.12% |
+| `hatos-logd/src/main.rs` | 287 | 60 | 79.09% |
+| `hatos-logd/src/store.rs` | 821 | 12 | 98.54% |
+| `hatos-net/src/interface.rs` | 111 | 24 | 78.38% |
+| `hatos-net/src/main.rs` | 58 | 32 | 44.83% |
+| `hatos-service/src/lib.rs` | 109 | 3 | 97.25% |
+| `hatos-service/src/unit.rs` | 297 | 4 | 98.65% |
+| `hatos-shell/src/main.rs` | 92 | 27 | 70.65% |
+| `hatos-sshd/src/keys.rs` | 123 | 1 | 99.19% |
+| `hatos-sshd/src/main.rs` | 13 | 13 | 0.00% |
+| `hatos-sshd/src/process.rs` | 198 | 15 | 92.42% |
+| `hatos-sshd/src/pty.rs` | 145 | 21 | 85.52% |
+| `hatos-sshd/src/server.rs` | 563 | 44 | 92.18% |
+| `hatos-sshd/src/testing.rs` | 74 | 1 | 98.65% |
+| `hatos-syslog/src/lib.rs` | 222 | 12 | 94.59% |
+| `hatos-telemetry/src/lib.rs` | 323 | 7 | 97.83% |
+| `hatos-ui/src/apps.rs` | 179 | 64 | 64.25% |
+| `hatos-ui/src/display.rs` | 102 | 9 | 91.18% |
+| `hatos-ui/src/files.rs` | 129 | 49 | 62.02% |
+| `hatos-ui/src/main.rs` | 143 | 143 | 0.00% |
+| `hatos-ui/src/terminal.rs` | 421 | 152 | 63.90% |
+| `hatos-ui/src/wayland.rs` | 556 | 303 | 45.50% |
+| `hatosctl/src/main.rs` | 342 | 24 | 92.98% |
+| `TOTAL` | 9978 | 1545 | 84.52% |
+
+## Host coverage and guest smoke gaps
+
+The following ranges refer to current sources; host decision or wrapper tests do
+not cover the surrounding runtime integration. Guest scenarios describe what the
+scripts exercise, not every error branch in the range.
+
+| Path or scenario | Host evidence | Guest evidence or gap |
+| --- | --- | --- |
+| `hatos-logd/src/main.rs:81-93,110-148` TLS stream setup, `run`, accept loop and maintenance timer | Framing, batching, acknowledgement decisions, arguments and maintenance logic are tested separately. | `just smoke-forwarding` exercises startup, handshake, valid delivery and recovery from an initial connection failure. The 60-second periodic maintenance firing is a gap. |
+| `hatos-logd/src/main.rs:41-93` acknowledgement after a stall inside a frame (D3) | Scripted partial-frame timeout pins the no-acknowledgement decision and prior-frame commit. | Gap: no smoke scripts the stall; guest page loss under the shipped timeouts is inferred. |
+| `hatos-logd/src/store.rs:62-90` deduplication of a committed and resent page | A regression inserts the same formatted frame twice and checks it is stored once. | Gap: no smoke forces a resend after a commit. |
+| `hatos-init/src/forward.rs:24-74,100-125` forwarding thread, random boot ID, send and TLS session | Formatting, cursor, retry and expiry decisions use injected seams. | `just smoke-forwarding` covers ordinary delivery and initial-connection recovery. |
+| `hatos-init/src/main.rs:143-184` mounts, `control::bind`, `/proc/cmdline`, 50 ms loop and fatal-error park | Boot option, clock, forwarding and shutdown decisions have injected host tests. | `just smoke-services` exercises normal startup and service lifecycle; the fatal-error park loop is a gap. |
+| `hatos-syslog/src/lib.rs:46-89` TLS configuration and mutual authentication; `hatos-init/src/forward.rs:100-125` and `hatos-logd/src/main.rs:81-93` handshake | Configuration errors and framing are tested without certificates. | `just smoke-forwarding` exercises the handshake and mutual authentication. T1 rejected committed private keys, so there are no host handshake tests. |
+| `hatos-ui/src/terminal.rs:34-41,51-101,148-152` `Session::start` and PTY lifecycle | In-memory I/O and a recording child test direct-child kill and wait calls. | `just smoke-launcher` covers Console startup and I/O; real-child reap and PTY session drop/reap are gaps. D6 characterizes that background descendants can survive, depending on job group and SIGHUP disposition. |
+| `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
+| `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
+| `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
+| `hatos-fff/src/lib.rs:19-36` external FFF engine call | Wrapper rejection and CLI error paths are tested. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. F1 closes host FFF engine testing. |
+| `hatos-init/src/journal.rs:106,118` error and final-read exhaustion paths | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
+
+D4 was characterized: an invalid frame rolls back the whole batch. D6 was
+characterized without changing teardown. D2 rejects signed or out-of-range
+values, while leading zeros in PRI remain tolerated. T1 rejected committed TLS
+keys and F1 closed host tests of the external FFF engine. These rulings limit
+what the host measurements establish.
+
 ## Coverage by crate, measured 2026-12-03
 
 The table shows the per-file line counts from `just coverage` followed by

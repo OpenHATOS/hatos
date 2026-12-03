@@ -121,8 +121,8 @@ just check          # Format, lint, test, and document the workspace
 ```
 
 `just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
-Host line coverage measured 83.00% on 2026-12-03, including test support;
-[testing](docs/testing.md#coverage-by-crate-measured-2026-12-03) lists the files
+Host line coverage measured 84.52% on 2026-12-03, including test support;
+[testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
 and measurement limits. The recipe runs workspace tests with nextest and
 doctests separately with Cargo. Service tests cover unit validation, readiness
 notifications, generated service inputs, and consistency of the shipped unit graph.
@@ -133,6 +133,8 @@ Catalog tests check app metadata and exact launch allowlist lookup.
 `hatosctl` tests cover command parsing, output formatting, and fake PID 1 replies.
 Network tests cover ioctl argument encoding and TCP/UDP probes with bounded loopback fixtures.
 Shell host tests cover built-in commands, error exits, interactive recovery, and input boundaries.
+Syslog, collector, forwarding, journal, FFF, and UI tests cover framing, storage,
+decision logic, wrapper errors, and in-memory Console and Files behavior.
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
