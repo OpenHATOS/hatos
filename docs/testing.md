@@ -81,11 +81,15 @@ The process-group test waits for a shell/child handshake and treats a Linux
 zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.
 
+The `hatosctl` tests exercise command parsing, status rendering, fake control-server
+replies, timeouts, and client socket cleanup in temporary directories.
+
 For a focused iteration:
 
 ```sh
 cargo nextest run --locked -p hatos-apps
 cargo nextest run --locked -p hatos-init
+cargo nextest run --locked -p hatosctl
 cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell

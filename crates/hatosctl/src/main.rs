@@ -1,13 +1,17 @@
 use hatos_service::{RUNTIME, Request, Response};
-use std::{io, os::unix::net::UnixDatagram, path::PathBuf, time::Duration};
+use std::{
+    io,
+    os::unix::net::UnixDatagram,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 struct SocketPath(PathBuf);
 impl Drop for SocketPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+fn parse(args: &[String]) -> Result<Request, String> {
     let command = args.first().map_or("status", String::as_str);
     if !["status", "start", "stop", "restart", "isolate"].contains(&command)
         || args.len() > 2
@@ -17,15 +21,40 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET".into(),
         );
     }
-    let request = Request {
+    Ok(Request {
         command: command.into(),
         unit: args.get(1).cloned(),
-    };
-    let path = PathBuf::from(format!("{RUNTIME}/client-{}.sock", std::process::id()));
+    })
+}
+fn render(response: &Response) -> String {
+    let mut output = response.message.clone();
+    for status in &response.units {
+        use std::fmt::Write;
+        write!(
+            output,
+            "\n{} {} pid={} starts={} desired={} — {}",
+            status.name,
+            status.state,
+            status.pid.map_or_else(|| "-".into(), |p| p.to_string()),
+            status.starts,
+            status.desired,
+            status.detail
+        )
+        .unwrap();
+    }
+    output
+}
+fn run_with(
+    runtime: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let request = parse(args)?;
+    let path = runtime.join(format!("client-{}.sock", std::process::id()));
     let socket = UnixDatagram::bind(&path)?;
     let _cleanup = SocketPath(path);
-    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-    socket.connect(format!("{RUNTIME}/control.sock"))?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.connect(runtime.join("control.sock"))?;
     socket.send(&serde_json::to_vec(&request)?)?;
     let mut buffer = vec![0; 65_536];
     let size = socket.recv(&mut buffer)?;
@@ -33,26 +62,183 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !response.ok {
         return Err(io::Error::other(response.message).into());
     }
-    println!("{}", response.message);
-    for status in response.units {
-        println!(
-            "{} {} pid={} starts={} desired={} — {}",
-            status.name,
-            status.state,
-            status.pid.map_or_else(|| "-".into(), |p| p.to_string()),
-            status.starts,
-            status.desired,
-            status.detail
-        );
-    }
-    Ok(())
+    Ok(render(&response))
+}
+fn run() -> Result<String, Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    run_with(Path::new(RUNTIME), &args, Duration::from_secs(3))
 }
 fn main() -> std::process::ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(output) => {
+            println!("{output}");
+            std::process::ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("hatosctl: {error}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hatos_service::Status;
+    use std::thread;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).into()).collect()
+    }
+    fn response() -> Response {
+        Response {
+            ok: true,
+            message: "ok".into(),
+            units: vec![Status {
+                name: "sshd.service".into(),
+                description: "SSH".into(),
+                state: "active".into(),
+                pid: Some(12),
+                starts: 1,
+                desired: true,
+                detail: "ready notification received".into(),
+            }],
+        }
+    }
+    fn client_path(runtime: &Path) -> PathBuf {
+        runtime.join(format!("client-{}.sock", std::process::id()))
+    }
+    fn server(runtime: &Path, reply: Option<&'static [u8]>) -> thread::JoinHandle<Request> {
+        let socket = UnixDatagram::bind(runtime.join("control.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        thread::spawn(move || {
+            let mut buf = [0; 4096];
+            let (len, peer) = socket.recv_from(&mut buf).unwrap();
+            let request = serde_json::from_slice(&buf[..len]).unwrap();
+            if let Some(bytes) = reply {
+                socket.send_to(bytes, peer.as_pathname().unwrap()).unwrap();
+            }
+            request
+        })
+    }
+    const OK: &[u8] = br#"{"ok":true,"message":"ok","units":[{"name":"sshd.service","description":"SSH","state":"active","pid":12,"starts":1,"desired":true,"detail":"ready notification received"}]}"#;
+    const EXPECTED: &str =
+        "ok\nsshd.service active pid=12 starts=1 desired=true — ready notification received";
+    mod positive {
+        use super::*;
+        #[test]
+        fn parse_accepts_every_documented_form() {
+            for (input, command, unit) in [
+                (&[][..], "status", None),
+                (&["status"][..], "status", None),
+                (
+                    &["status", "sshd.service"][..],
+                    "status",
+                    Some("sshd.service"),
+                ),
+                (&["start", "a"][..], "start", Some("a")),
+                (&["stop", "a"][..], "stop", Some("a")),
+                (&["restart", "a"][..], "restart", Some("a")),
+                (
+                    &["isolate", "graphical.target"][..],
+                    "isolate",
+                    Some("graphical.target"),
+                ),
+            ] {
+                let request = parse(&args(input)).unwrap();
+                assert_eq!(
+                    (request.command.as_str(), request.unit.as_deref()),
+                    (command, unit)
+                );
+            }
+        }
+        #[test]
+        fn render_matches_the_documented_line_format() {
+            let mut reply = response();
+            assert_eq!(render(&reply), EXPECTED);
+            reply.units[0].pid = None;
+            assert_eq!(
+                render(&reply),
+                "ok\nsshd.service active pid=- starts=1 desired=true — ready notification received"
+            );
+        }
+        #[test]
+        fn run_with_talks_to_a_fake_pid1() {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = server(dir.path(), Some(OK));
+            assert_eq!(
+                run_with(
+                    dir.path(),
+                    &args(&["status", "sshd.service"]),
+                    Duration::from_secs(1)
+                )
+                .unwrap(),
+                EXPECTED
+            );
+            let request = worker.join().unwrap();
+            assert_eq!(
+                (request.command.as_str(), request.unit.as_deref()),
+                ("status", Some("sshd.service"))
+            );
+            assert!(!client_path(dir.path()).exists());
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn parse_rejects_usage_errors() {
+            for input in [
+                &["a", "b", "c"][..],
+                &["start"][..],
+                &["status", "a", "b"][..],
+                &["unknown"][..],
+                &[""][..],
+            ] {
+                assert!(parse(&args(input)).unwrap_err().starts_with("usage:"));
+            }
+        }
+        #[test]
+        fn run_with_surfaces_server_refusal() {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = server(
+                dir.path(),
+                Some(br#"{"ok":false,"message":"access denied","units":[]}"#),
+            );
+            assert_eq!(
+                run_with(dir.path(), &[], Duration::from_secs(1))
+                    .unwrap_err()
+                    .to_string(),
+                "access denied"
+            );
+            worker.join().unwrap();
+        }
+        #[test]
+        fn no_server_malformed_reply_and_silent_server_all_error() {
+            let missing = tempfile::tempdir().unwrap();
+            assert!(run_with(missing.path(), &[], Duration::from_millis(100)).is_err());
+            let malformed = tempfile::tempdir().unwrap();
+            let worker = server(malformed.path(), Some(b"not JSON"));
+            assert!(run_with(malformed.path(), &[], Duration::from_millis(100)).is_err());
+            worker.join().unwrap();
+            let silent = tempfile::tempdir().unwrap();
+            let worker = server(silent.path(), None);
+            assert!(run_with(silent.path(), &[], Duration::from_millis(100)).is_err());
+            worker.join().unwrap();
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn stale_client_socket_does_not_block_the_next_run() {
+            let dir = tempfile::tempdir().unwrap();
+            drop(UnixDatagram::bind(client_path(dir.path())).unwrap());
+            let worker = server(dir.path(), Some(OK));
+            let result = run_with(dir.path(), &[], Duration::from_secs(1));
+            assert_eq!(result.unwrap(), EXPECTED);
+            worker.join().unwrap();
+            assert!(!client_path(dir.path()).exists());
         }
     }
 }
