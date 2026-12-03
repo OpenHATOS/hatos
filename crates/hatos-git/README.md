@@ -1,6 +1,6 @@
 # hatos-git (`hgit`)
 
-`hgit` is a small local Git client for HATOS, written for this project on top of
+`hgit` is a small Git client for HATOS, written for this project on top of
 [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`, MIT OR Apache-2.0).
 gitoxide is pure Rust, so the guest build stays free of C. This is original HATOS
 code that uses the unmodified `gix` crates; it is not a copy of `git`.
@@ -8,7 +8,7 @@ The network transport uses ureq and rustls with the pure Rust
 `rustls-rustcrypto` provider.
 
 It exists so code can be checked in and reviewed on a HATOS device. It is not a
-replacement for `git`: it covers the local workflow below and nothing else.
+replacement for `git`: it covers the commands below.
 
 | Command | What it does |
 | --- | --- |
@@ -29,7 +29,21 @@ Commit identity comes from `user.name` and `user.email` in the repository or
 global Git configuration, or from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL`.
 
+## Network
+
+Clone and fetch use anonymous smart HTTP(S); redirects, credentials and custom
+CA files are not supported. The compiled-in Mozilla roots are the sole trust
+store. Proxies come from the environment and `protocol.version` is honored.
+After fetch, use `hgit checkout -b X origin/X` to create a local branch. TLS uses
+ureq and rustls (MIT OR Apache-2.0; rustls also ISC), the pre-release and
+unaudited rustls-rustcrypto 0.1.0-pre.0 provider (MIT OR Apache-2.0), and
+webpki-roots (CDLA-Permissive-2.0). Guest HTTPS needs a correct clock and DNS
+from `hatos-net`; `hatos.clock_unix=` sets the clock for QEMU.
+
 ## Tested
+
+Loopback tests exercise clone and fetch against host `git http-backend`; the
+transport tests check redirect refusal and connection failures.
 
 `tests/cli.rs` runs the real `hgit` binary on temporary repositories and checks
 the result with the host `git` command: `git fsck --strict`, `git log`,
@@ -43,7 +57,7 @@ session inside the QEMU guest.
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
   roots. Custom CA files and disabling certificate verification are refused.
-  It does not prune; checkout of fetched refs does not yet enforce tree safety.
+  URLs with userinfo, queries or fragments are rejected and hidden when listed.
 - **Missing commands:** merge, rebase, reset, restore, stash, tag, rm, mv,
   amend, cherry-pick, blame, and `diff` between two commits.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
@@ -56,3 +70,9 @@ session inside the QEMU guest.
   which `hgit` does not print, and in the exact choice among equally good diffs
   for some inputs.
 - Conflicts from a merge made elsewhere are reported but cannot be resolved here.
+
+- HTTP(S) only; no SSH, file URLs, dumb HTTP, credentials, redirects, custom
+  CAs, shallow clones, pruning, progress display, or total body timeout.
+- Clone refuses unsafe trees and submodules. Fetch warns on unsafe commit tips;
+  later checkout does not yet perform this preflight. SHA-1 only; pack indexing
+  is single-threaded and memory grows with object count.

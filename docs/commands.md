@@ -58,10 +58,10 @@ was `fff` before the engine was vendored.
 
 ## Git with `hgit`
 
-Console and SSH include `hgit`, a small local Git client written for HATOS on pure
+Console and SSH include `hgit`, a small Git client written for HATOS on pure
 Rust [gitoxide](https://github.com/GitoxideLabs/gitoxide). It is not `git`. It
 supports `init`, `status`, `add`, `commit`, `log`, `diff`, `branch` and `checkout`
-and has no network access. Set the commit identity with `user.name` and
+and supports anonymous clone, remote and fetch over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
 
@@ -72,6 +72,16 @@ hgit add . && hgit commit -m first
 echo more >> a.txt && hgit status && hgit diff
 hgit checkout -b work
 ```
+
+```sh
+hgit clone https://example.org/project.git && cd project
+hgit remote -v
+hgit fetch
+```
+
+Guest HTTPS needs a correct clock (`hatos.clock_unix=` or a synced clock) and
+DNS from `hatos-net`. Without these, use an HTTP IP address such as
+`http://10.0.2.2` for the QEMU host.
 
 The [package README](../crates/hatos-git/README.md) lists the exact scope and limits.
 

@@ -205,7 +205,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-russh` | HATOS build of russh with pure Rust ciphers instead of `ring` |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `crates/hatos-ff` | `hff`: fuzzy file path search CLI |
-| `crates/hatos-git` | `hgit`: small local Git client on pure Rust gitoxide |
+| `crates/hatos-git` | `hgit`: small Git client with anonymous HTTP(S) clone/fetch on pure Rust gitoxide |
 | `crates/hatos-ff-search` | HATOS build of the FFF search engine, modified to remove C dependencies |
 | `crates/hatos-rg` | `hrg`: HATOS build of ripgrep, modified to remove C dependencies |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
@@ -282,6 +282,8 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
 - [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
-  pure Rust Git used by `hff` (MIT OR Apache-2.0), unmodified
+  pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
+- [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
+- [webpki-roots](https://github.com/rustls/webpki-roots): unmodified Mozilla trust anchors (CDLA-Permissive-2.0)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
   `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

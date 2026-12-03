@@ -1,9 +1,9 @@
-//! Local Git operations for the `hgit` command, built on gitoxide (`gix`).
+//! Git operations for the `hgit` command, built on gitoxide (`gix`).
 //!
 //! This is original HATOS code that uses the unmodified `gix` crates from
 //! <https://github.com/GitoxideLabs/gitoxide> (MIT OR Apache-2.0). It is not a
-//! drop-in `git`: it covers a small set of local commands and no network
-//! transport. See the package README for the exact scope and limits.
+//! drop-in `git`: it covers a small set of commands and anonymous network
+//! access over HTTP(S) only. See the package README for the exact scope and limits.
 
 mod branch;
 mod commit;

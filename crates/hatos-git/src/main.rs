@@ -7,7 +7,7 @@ use std::{path::PathBuf, process::ExitCode};
 #[derive(Parser)]
 #[command(
     name = "hgit",
-    about = "A small local Git client for HATOS (gitoxide, pure Rust)",
+    about = "A small Git client for HATOS (gitoxide, pure Rust)",
     version
 )]
 struct Args {
