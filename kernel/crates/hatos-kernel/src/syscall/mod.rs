@@ -1,61 +1,134 @@
 //! Linux `AArch64` system call dispatch (`svc #0`, syscall number in `x8`, args in `x0..x5`).
 
+mod fs;
+mod ipc;
+
 use crate::{
-    arch::{self, uaccess},
-    drivers::{self, pl011::Console},
-    kprintln,
-    mm::vm::VmSpace,
-    sync::IrqSpinLock,
+    arch::{self, exceptions::TrapFrame, uaccess},
+    drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::abi::{IoVec, RLimit64, Timespec, errno, map_flags, nr};
+use kernel_core::{
+    abi::{RLimit64, Timespec, errno, map_flags, nr, proc},
+    vfs::normalize_path,
+};
 
-/// Active EL0 address space (replaced by per-process scheduler state in Phase 2).
-static ACTIVE_VM: IrqSpinLock<Option<VmSpace>> = IrqSpinLock::new(None);
+/// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat Linux syscall dispatch table is clearest as a single match"
+)]
+pub fn dispatch(frame: &mut TrapFrame) {
+    let syscall_nr = frame.regs[8];
+    let args = [
+        frame.regs[0],
+        frame.regs[1],
+        frame.regs[2],
+        frame.regs[3],
+        frame.regs[4],
+        frame.regs[5],
+    ];
 
-/// Install the active user [`VmSpace`] before entering EL0.
-pub fn install_active_vm(vm: VmSpace) {
-    vm.activate();
-    *ACTIVE_VM.lock() = Some(vm);
-}
+    if syscall_nr == nr::EXECVE {
+        if let Err(err) = sys_execve(frame, args[0], args[1], args[2]) {
+            frame.regs[0] = err.cast_unsigned();
+        }
+        return;
+    }
 
-/// Dispatch an `AArch64` Linux syscall invoked from EL0.
-pub fn dispatch(syscall_nr: u64, args: [u64; 6]) -> i64 {
-    match syscall_nr {
-        nr::WRITE => sys_write(args[0], args[1], args[2]),
-        nr::WRITEV => sys_writev(args[0], args[1], args[2]),
-        nr::PPOLL => sys_ppoll(args[0], args[1]),
-        nr::IOCTL => -errno::ENOTTY,
+    let ret = match syscall_nr {
+        nr::OPENAT => fs::sys_openat(args[0], args[1], args[2], args[3]),
+        nr::CLOSE => fs::sys_close(args[0]),
+        nr::READ => fs::sys_read(args[0], args[1], args[2]),
+        nr::WRITE => fs::sys_write(args[0], args[1], args[2]),
+        nr::READV => fs::sys_readv(args[0], args[1], args[2]),
+        nr::WRITEV => fs::sys_writev(args[0], args[1], args[2]),
+        nr::PREAD64 => fs::sys_pread64(args[0], args[1], args[2], args[3]),
+        nr::PWRITE64 => fs::sys_pwrite64(args[0], args[1], args[2], args[3]),
+        nr::LSEEK => fs::sys_lseek(args[0], args[1], args[2]),
+        nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
+        nr::FSTAT => fs::sys_fstat(args[0], args[1]),
+        nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
+        nr::STATX => -errno::ENOSYS,
+        nr::STATFS => fs::sys_statfs(args[0], args[1]),
+        nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
+        nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
+        nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
+        nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
+        nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
+        nr::CHDIR => fs::sys_chdir(args[0]),
+        nr::READLINKAT => fs::sys_readlinkat(args[0], args[1], args[2], args[3]),
+        nr::MOUNT => fs::sys_mount(args[0], args[1], args[2], args[3], args[4]),
+        nr::DUP => fs::sys_dup(args[0]),
+        nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
+        nr::FCNTL => fs::sys_fcntl(args[0], args[1], args[2]),
+        nr::IOCTL => fs::sys_ioctl(args[0], args[1], args[2]),
+        nr::PIPE2 => ipc::sys_pipe2(args[0], args[1]),
+        nr::PPOLL => ipc::sys_ppoll(args[0], args[1], args[2]),
+        nr::SOCKET => ipc::sys_socket(args[0], args[1]),
+        nr::SOCKETPAIR => ipc::sys_socketpair(args[0], args[1], args[3]),
+        nr::BIND => ipc::sys_bind(args[0], args[1], args[2]),
+        nr::ACCEPT => ipc::sys_accept4(args[0], args[1], args[2], 0),
+        nr::ACCEPT4 => ipc::sys_accept4(args[0], args[1], args[2], args[3]),
+        nr::CONNECT => ipc::sys_connect(args[0], args[1], args[2]),
+        nr::SENDTO => ipc::sys_sendto(args[0], args[1], args[2], args[3], args[4], args[5]),
+        nr::RECVFROM => ipc::sys_recvfrom(args[0], args[1], args[2], args[3], args[4], args[5]),
+        nr::SETSOCKOPT => ipc::sys_setsockopt(args[0], args[1], args[2], args[3], args[4]),
+        nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
         nr::BRK => sys_brk(args[0]),
-        nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
+        nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
-        nr::MADVISE
+        nr::CLONE => sys_clone(frame, args[0], args[1], args[3], args[4]),
+        nr::WAIT4 => sys_wait4(args[0], args[1], args[2]),
+        nr::KILL => sys_kill(args[0], args[1]),
+        nr::TKILL | nr::TGKILL => sys_tgkill(args[0], args[1]),
+        nr::SETPGID => sys_setpgid(args[0], args[1]),
+        nr::GETPGID => sys_getpgid(args[0]),
+        nr::SETSID => sched::setsid().map_or_else(|e| e, i64::from),
+        nr::GETPID | nr::GETTID => i64::from(sched::current_pid()),
+        nr::GETPPID => sched::with_current(|t| i64::from(t.ppid)).unwrap_or(0),
+        nr::SET_TID_ADDRESS => sys_set_tid_address(args[0]),
+        nr::NANOSLEEP => sys_nanosleep(args[0]),
+        nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(args[1], args[2]),
+        nr::CLOCK_GETTIME => sys_clock_gettime(args[1]),
+        nr::FUTEX => sys_futex(args[0], args[1], args[2], args[3]),
+        nr::SCHED_YIELD => {
+            sched::yield_now();
+            0
+        }
+        nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
+        nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
+        nr::GETRANDOM => sys_getrandom(args[0], args[1]),
+        nr::UMASK => 0o022,
+        nr::FCHMOD
+        | nr::LISTEN
+        | nr::GETSOCKOPT
+        | nr::MADVISE
         | nr::SET_ROBUST_LIST
         | nr::RT_SIGACTION
         | nr::RT_SIGPROCMASK
         | nr::SIGALTSTACK
-        | nr::GETPPID
         | nr::GETUID
         | nr::GETEUID
         | nr::GETGID
         | nr::GETEGID => 0,
-        nr::SET_TID_ADDRESS | nr::GETPID | nr::GETTID => 1,
-        nr::PRLIMIT64 => sys_prlimit64(args[0], args[1], args[2], args[3]),
-        nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
-        nr::CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
-        nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::EXIT | nr::EXIT_GROUP => {
-            let status = args[0];
-            kprintln!("el0: process exited with status {status}");
-            if status == 0 {
-                kprintln!("HATOS-kernel Phase 1B EL0 boot OK");
-            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Linux exit status uses low 8 bits"
+            )]
+            let code = (args[0] as i32) & 0xff;
+            sched::exit_current(code << 8)
+        }
+        nr::REBOOT => {
+            kprintln!("HATOS-kernel: reboot/poweroff requested; halting");
             arch::halt_forever()
         }
         _ => {
             kprintln!(
-                "syscall: unimplemented nr={syscall_nr} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
+                "syscall: unimplemented pid={} nr={syscall_nr} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
+                sched::current_pid(),
                 args[0],
                 args[1],
                 args[2],
@@ -63,126 +136,198 @@ pub fn dispatch(syscall_nr: u64, args: [u64; 6]) -> i64 {
             );
             -errno::ENOSYS
         }
-    }
-}
-
-fn write_console_bytes(data: &[u8]) {
-    let mut console = drivers::pl011::CONSOLE.lock();
-    for &byte in data {
-        if byte == b'\n' {
-            console.write_byte(b'\r');
-        }
-        console.write_byte(byte);
-    }
-}
-
-fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return -errno::EBADF;
-    }
-    let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
-    let mut kernel_buf = vec![0u8; len];
-    if let Err(err) = uaccess::copy_from_user(&mut kernel_buf, buf_va) {
-        return err;
-    }
-    write_console_bytes(&kernel_buf);
-    i64::try_from(len).unwrap_or(i64::MAX)
-}
-
-fn sys_writev(fd: u64, iov_va: u64, iovcnt: u64) -> i64 {
-    if fd != 1 && fd != 2 {
-        return -errno::EBADF;
-    }
-    let count = usize::try_from(iovcnt).unwrap_or(0).min(1024);
-    let mut total = 0i64;
-    for idx in 0..count {
-        let entry_va = iov_va.saturating_add((idx * core::mem::size_of::<IoVec>()) as u64);
-        let Ok(raw) = uaccess::read_user_bytes::<16>(entry_va) else {
-            return -errno::EFAULT;
-        };
-        let iov = IoVec {
-            base: u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default()),
-            len: u64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()),
-        };
-        if iov.len == 0 {
-            continue;
-        }
-        let written = sys_write(fd, iov.base, iov.len);
-        if written < 0 {
-            return written;
-        }
-        total = total.saturating_add(written);
-    }
-    total
-}
-
-fn sys_ppoll(fds_va: u64, nfds: u64) -> i64 {
-    // Each `struct pollfd` is 8 bytes: { fd: i32, events: i16, revents: i16 }.
-    let count = usize::try_from(nfds).unwrap_or(0).min(1024);
-    let mut ready = 0i64;
-    for idx in 0..count {
-        let entry_va = fds_va.saturating_add((idx * 8) as u64);
-        let Ok(mut raw) = uaccess::read_user_bytes::<8>(entry_va) else {
-            return -errno::EFAULT;
-        };
-        let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap_or_default());
-        let events = i16::from_le_bytes(raw[4..6].try_into().unwrap_or_default());
-        let revents: i16 = if (0..=2).contains(&fd) {
-            events & 0x0004 // POLLOUT ready on stdio
-        } else {
-            0x0020 // POLLNVAL for closed descriptors
-        };
-        if revents != 0 {
-            ready += 1;
-        }
-        raw[6..8].copy_from_slice(&revents.to_le_bytes());
-        if let Err(err) = uaccess::copy_to_user(entry_va, &raw) {
-            return err;
-        }
-    }
-    ready
+    };
+    frame.regs[0] = ret.cast_unsigned();
 }
 
 fn sys_brk(addr: u64) -> i64 {
-    let mut guard = ACTIVE_VM.lock();
-    let Some(vm) = guard.as_mut() else {
+    let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.set_brk(addr).cast_signed()
+    vm.lock().set_brk(addr).cast_signed()
 }
 
-fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, _fd: u64, _off: u64) -> i64 {
+fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> i64 {
     if (flags & map_flags::ANONYMOUS) == 0 {
         return -errno::ENOSYS;
     }
     let fixed = (flags & map_flags::FIXED) != 0;
-    let mut guard = ACTIVE_VM.lock();
-    let Some(vm) = guard.as_mut() else {
+    let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.mmap_anon(addr, len, prot, fixed)
+    vm.lock()
+        .mmap_anon(addr, len, prot, fixed)
         .map_or(-errno::ENOMEM, u64::cast_signed)
 }
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {
-    if let Some(vm) = ACTIVE_VM.lock().as_mut() {
-        vm.munmap(addr, len);
+    if let Some(vm) = sched::current_vm() {
+        vm.lock().munmap(addr, len);
     }
     0
 }
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
-    if let Some(vm) = ACTIVE_VM.lock().as_mut() {
-        vm.mprotect(addr, len, prot);
+    if let Some(vm) = sched::current_vm() {
+        vm.lock().mprotect(addr, len, prot);
     }
     0
 }
 
-fn sys_prlimit64(_pid: u64, resource: u64, _new_limit: u64, old_limit_va: u64) -> i64 {
+fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, tls: u64, ctid: u64) -> i64 {
+    sched::clone_current(frame, flags, stack, tls, ctid).map_or_else(|e| e, i64::from)
+}
+
+fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64, envp_va: u64) -> Result<(), i64> {
+    let raw_path = uaccess::read_cstr(path_va, 4096)?;
+    let cwd = sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| "/".into());
+    let abs = normalize_path(&cwd, &raw_path);
+    let argv = uaccess::read_cstr_array(argv_va, 64, 4096)?;
+    let envp = uaccess::read_cstr_array(envp_va, 64, 4096)?;
+    sched::exec_current(frame, &abs, &argv, &envp)
+}
+
+fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux wait4 pid is a signed 32-bit int"
+    )]
+    let target = pid as i32;
+    let wnohang = (options & proc::WNOHANG) != 0;
+    match sched::wait4(target, wnohang) {
+        Ok(Some((child_pid, status))) => {
+            if wstatus_va != 0
+                && let Err(err) = uaccess::copy_to_user(wstatus_va, &status.to_le_bytes())
+            {
+                return err;
+            }
+            i64::from(child_pid)
+        }
+        Ok(None) => 0,
+        Err(e) => e,
+    }
+}
+
+fn sys_kill(pid: u64, sig: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux kill pid/sig are 32-bit values"
+    )]
+    let (target, sig_u32) = (pid as i32, sig as u32);
+    sched::kill(target, sig_u32).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_tgkill(tid: u64, sig: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux tid/sig are 32-bit values"
+    )]
+    let (target, sig_u32) = (tid as i32, sig as u32);
+    sched::kill(target, sig_u32).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_setpgid(target: u64, group: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux pid/pgid are 32-bit values"
+    )]
+    let (t, g) = (target as u32, group as u32);
+    sched::setpgid(t, g).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_getpgid(pid: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux pid is a 32-bit value"
+    )]
+    let p = pid as u32;
+    sched::getpgid(p).map_or_else(|e| e, i64::from)
+}
+
+fn sys_set_tid_address(tidptr: u64) -> i64 {
+    sched::with_current_mut(|t| t.clear_child_tid = tidptr);
+    i64::from(sched::current_pid())
+}
+
+fn sys_nanosleep(req_va: u64) -> i64 {
+    let Ok(raw) = uaccess::read_user_bytes::<16>(req_va) else {
+        return -errno::EFAULT;
+    };
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return -errno::EINVAL;
+    }
+    let dur = sec
+        .cast_unsigned()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec.cast_unsigned());
+    sched::sleep_ns(dur);
+    0
+}
+
+fn sys_clock_nanosleep(flags: u64, req_va: u64) -> i64 {
+    let Ok(raw) = uaccess::read_user_bytes::<16>(req_va) else {
+        return -errno::EFAULT;
+    };
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return -errno::EINVAL;
+    }
+    let target = sec
+        .cast_unsigned()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec.cast_unsigned());
+    let dur = if (flags & 1) != 0 {
+        // TIMER_ABSTIME
+        target.saturating_sub(drivers::timer::uptime_ns())
+    } else {
+        target
+    };
+    if dur > 0 {
+        sched::sleep_ns(dur);
+    }
+    0
+}
+
+fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
+    let cmd = op & 0x7f;
+    match cmd {
+        0 => {
+            // FUTEX_WAIT
+            let Ok(raw) = uaccess::read_user_bytes::<4>(uaddr) else {
+                return -errno::EFAULT;
+            };
+            let current = u64::from(u32::from_le_bytes(raw));
+            if current != (val & 0xffff_ffff) {
+                return -errno::EAGAIN;
+            }
+            if timeout_va != 0
+                && let Ok(t) = uaccess::read_user_bytes::<16>(timeout_va)
+            {
+                let sec = i64::from_le_bytes(t[0..8].try_into().unwrap_or_default());
+                let nsec = i64::from_le_bytes(t[8..16].try_into().unwrap_or_default());
+                let dur = sec
+                    .max(0)
+                    .cast_unsigned()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec.max(0).cast_unsigned());
+                sched::sleep_ns(dur);
+            } else {
+                sched::sleep_ns(5_000_000);
+            }
+            0
+        }
+        1 => 1, // FUTEX_WAKE
+        _ => -errno::ENOSYS,
+    }
+}
+
+fn sys_prlimit64(resource: u64, old_limit_va: u64) -> i64 {
     if old_limit_va == 0 {
         return 0;
     }
-    // RLIMIT_STACK = 3 (256 KiB), RLIMIT_NOFILE = 7 (1024), others generous default.
     let limit = match resource {
         3 => RLimit64 {
             rlim_cur: 256 * 1024,
@@ -197,34 +342,25 @@ fn sys_prlimit64(_pid: u64, resource: u64, _new_limit: u64, old_limit_va: u64) -
             rlim_max: u64::MAX,
         },
     };
-    let mut bytes = [0u8; 16];
-    bytes[0..8].copy_from_slice(&limit.rlim_cur.to_le_bytes());
-    bytes[8..16].copy_from_slice(&limit.rlim_max.to_le_bytes());
-    uaccess::copy_to_user(old_limit_va, &bytes).map_or_else(|e| e, |()| 0)
+    uaccess::write_pod(old_limit_va, &limit).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_sched_getaffinity(cpusetsize: u64, mask_va: u64) -> i64 {
-    let size = usize::try_from(cpusetsize).unwrap_or(0);
-    if size < 8 {
+    if usize::try_from(cpusetsize).unwrap_or(0) < 8 {
         return -errno::EINVAL;
     }
     let online = arch::smp::online_count().clamp(1, 64);
     let mask = (1u64 << online) - 1;
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&mask.to_le_bytes());
-    uaccess::copy_to_user(mask_va, &buf).map_or_else(|e| e, |()| 8)
+    uaccess::copy_to_user(mask_va, &mask.to_le_bytes()).map_or_else(|e| e, |()| 8)
 }
 
-fn sys_clock_gettime(_clock_id: u64, tp_va: u64) -> i64 {
+fn sys_clock_gettime(tp_va: u64) -> i64 {
     let ns = drivers::timer::uptime_ns();
     let ts = Timespec {
         tv_sec: (ns / 1_000_000_000).cast_signed(),
         tv_nsec: (ns % 1_000_000_000).cast_signed(),
     };
-    let mut bytes = [0u8; 16];
-    bytes[0..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
-    bytes[8..16].copy_from_slice(&ts.tv_nsec.to_le_bytes());
-    uaccess::copy_to_user(tp_va, &bytes).map_or_else(|e| e, |()| 0)
+    uaccess::write_pod(tp_va, &ts).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_getrandom(buf_va: u64, len: u64) -> i64 {

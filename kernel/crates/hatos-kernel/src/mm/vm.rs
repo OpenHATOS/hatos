@@ -61,6 +61,37 @@ impl VmSpace {
         self.page_table.activate();
     }
 
+    /// Physical address of this address space's L1 page-table root (`TTBR0_EL1`).
+    #[must_use]
+    pub const fn root_pa(&self) -> u64 {
+        self.page_table.root_pa()
+    }
+
+    /// Eagerly clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
+    #[must_use]
+    pub fn clone_eager(&self) -> Option<Self> {
+        let mut child = Self::new()?;
+        child.brk_start = self.brk_start;
+        child.brk_current = self.brk_current;
+        child.mmap_cursor = self.mmap_cursor;
+
+        for (&page_va, &(src_pa, flags)) in &self.pages {
+            let dst_pa = mm::alloc_zeroed_frame()?;
+            let src_ptr = mm::phys_to_virt(src_pa) as *const u8;
+            let dst_ptr = mm::phys_to_virt(dst_pa) as *mut u8;
+            // SAFETY: Both `src_pa` and `dst_pa` are valid 4 KiB kernel-owned frames in `PhysMap`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
+            }
+            if flags.contains(MapFlags::EXEC) {
+                arch::cache::sync_icache_range(mm::phys_to_virt(dst_pa), PAGE_SIZE);
+            }
+            child.page_table.map_page(page_va, dst_pa, flags)?;
+            child.pages.insert(page_va, (dst_pa, flags));
+        }
+        Some(child)
+    }
+
     /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
     pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
         let aligned = align_down(va_page);

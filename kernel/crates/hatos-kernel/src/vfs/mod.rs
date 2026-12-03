@@ -1,0 +1,1101 @@
+//! Mounted Virtual Filesystem (`/`, `/run` bounded `tmpfs`, `/proc`, `/sys`, `/dev`, `/dev/pts`)
+//! and per-process file descriptor table.
+
+use crate::{
+    KERNEL_VERSION, arch, drivers,
+    ipc::{self, Pipe, UnixSocket},
+    mm,
+    sync::IrqSpinLock,
+};
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec::Vec,
+};
+use bitflags::bitflags;
+use core::{fmt::Write, sync::atomic::Ordering};
+use kernel_core::{
+    abi::{Stat, StatFs, d_type, errno, file_mode, open_flags, poll, seek},
+    vfs::{DirEntry, InodeId, InodeKind, MemFs, normalize_path},
+};
+
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+const ROOTFS_MAGIC: u64 = 0x8584_58f6;
+const PROC_MAGIC: u64 = 0x9fa0;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
+const RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Which backing filesystem owns a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountPoint {
+    Root,
+    Run,
+    Proc,
+    Sys,
+    Dev,
+}
+
+bitflags! {
+    /// Bitmask of mounted kernel virtual filesystems.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct MountedFs: u8 {
+        const PROC   = 1 << 0;
+        const SYS    = 1 << 1;
+        const DEV    = 1 << 2;
+        const RUN    = 1 << 3;
+        const DEVPTS = 1 << 4;
+    }
+}
+
+/// Kernel-wide mounted filesystem state.
+pub struct VfsState {
+    pub root: MemFs,
+    pub run: MemFs,
+    pub bootargs: String,
+    pub mounted: MountedFs,
+}
+
+impl VfsState {
+    fn new() -> Self {
+        Self {
+            root: MemFs::new(1, ROOTFS_MAGIC, None),
+            run: MemFs::new(2, TMPFS_MAGIC, Some(RUN_MAX_BYTES)),
+            bootargs: String::new(),
+            mounted: MountedFs::empty(),
+        }
+    }
+
+    fn classify<'a>(&self, abs_path: &'a str) -> (MountPoint, &'a str) {
+        if self.mounted.contains(MountedFs::RUN)
+            && (abs_path == "/run" || abs_path.starts_with("/run/"))
+        {
+            let sub = abs_path.strip_prefix("/run").unwrap_or("");
+            return (MountPoint::Run, if sub.is_empty() { "/" } else { sub });
+        }
+        if self.mounted.contains(MountedFs::PROC)
+            && (abs_path == "/proc" || abs_path.starts_with("/proc/"))
+        {
+            let sub = abs_path.strip_prefix("/proc").unwrap_or("");
+            return (MountPoint::Proc, if sub.is_empty() { "/" } else { sub });
+        }
+        if self.mounted.contains(MountedFs::SYS)
+            && (abs_path == "/sys" || abs_path.starts_with("/sys/"))
+        {
+            let sub = abs_path.strip_prefix("/sys").unwrap_or("");
+            return (MountPoint::Sys, if sub.is_empty() { "/" } else { sub });
+        }
+        if self.mounted.contains(MountedFs::DEV)
+            && (abs_path == "/dev" || abs_path.starts_with("/dev/"))
+        {
+            let sub = abs_path.strip_prefix("/dev").unwrap_or("");
+            return (MountPoint::Dev, if sub.is_empty() { "/" } else { sub });
+        }
+        (MountPoint::Root, abs_path)
+    }
+
+    fn memfs_mut(&mut self, mount: MountPoint) -> Option<&mut MemFs> {
+        match mount {
+            MountPoint::Root => Some(&mut self.root),
+            MountPoint::Run => Some(&mut self.run),
+            _ => None,
+        }
+    }
+
+    fn memfs(&self, mount: MountPoint) -> Option<&MemFs> {
+        match mount {
+            MountPoint::Root => Some(&self.root),
+            MountPoint::Run => Some(&self.run),
+            _ => None,
+        }
+    }
+}
+
+static VFS: IrqSpinLock<Option<VfsState>> = IrqSpinLock::new(None);
+
+/// Unpack the embedded CPIO initramfs into the root RAM filesystem and record `bootargs`.
+///
+/// # Panics
+/// Panics if the embedded CPIO archive is corrupted.
+pub fn init(initramfs: &[u8], bootargs: &str) -> usize {
+    let mut state = VfsState::new();
+    state.bootargs = bootargs.to_string();
+    let count = if initramfs.is_empty() {
+        0
+    } else {
+        state
+            .root
+            .unpack_cpio(initramfs)
+            .expect("embedded initramfs CPIO must be valid")
+    };
+    *VFS.lock() = Some(state);
+    count
+}
+
+/// Read an entire file from root/run `MemFs` (used by `execve` to load ELF64 executables).
+///
+/// # Errors
+/// Returns `-ENOENT` or `-EISDIR`.
+pub fn read_file_bytes(abs_path: &str) -> Result<Vec<u8>, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
+    let ino = fs.lookup(sub)?;
+    let inode = fs.inode(ino).ok_or(-errno::ENOENT)?;
+    match &inode.kind {
+        InodeKind::File(data) => Ok(data.clone()),
+        _ => Err(-errno::EISDIR),
+    }
+}
+
+/// Handle Linux `mount(source, target, fstype, flags, data)`.
+///
+/// # Errors
+/// Returns `-ENOENT` or `-EINVAL`.
+pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::EINVAL)?;
+    let norm = normalize_path("/", target);
+    match (fstype, norm.as_str()) {
+        ("proc", "/proc") => vfs.mounted.insert(MountedFs::PROC),
+        ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
+        ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
+        ("tmpfs", "/run") => {
+            let cap = parse_tmpfs_size(data).unwrap_or(RUN_MAX_BYTES);
+            vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
+            vfs.mounted.insert(MountedFs::RUN);
+        }
+        ("devpts", "/dev/pts") => vfs.mounted.insert(MountedFs::DEVPTS),
+        _ => return Err(-errno::EINVAL),
+    }
+    Ok(())
+}
+
+fn parse_tmpfs_size(options: &str) -> Option<u64> {
+    for part in options.split(',') {
+        if let Some(val) = part.strip_prefix("size=") {
+            if let Some(num) = val.strip_suffix('m').or_else(|| val.strip_suffix('M')) {
+                return num.parse::<u64>().ok().map(|n| n * 1024 * 1024);
+            }
+            if let Some(num) = val.strip_suffix('k').or_else(|| val.strip_suffix('K')) {
+                return num.parse::<u64>().ok().map(|n| n * 1024);
+            }
+            return val.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Underlying open object referenced by a file descriptor.
+pub enum FileObject {
+    Console,
+    Null,
+    Tty1,
+    MemFile {
+        mount: MountPoint,
+        ino: InodeId,
+        offset: usize,
+    },
+    SyntheticFile {
+        data: Vec<u8>,
+        offset: usize,
+        stat: Stat,
+    },
+    Dir {
+        entries: Vec<DirEntry>,
+        index: usize,
+        stat: Stat,
+        abs_path: String,
+    },
+    PipeRead(Arc<IrqSpinLock<Pipe>>),
+    PipeWrite(Arc<IrqSpinLock<Pipe>>),
+    UnixSocket(Arc<IrqSpinLock<UnixSocket>>),
+}
+
+impl Drop for FileObject {
+    fn drop(&mut self) {
+        match self {
+            Self::MemFile { mount, ino, .. } => {
+                if let Some(vfs) = VFS.lock().as_mut()
+                    && let Some(fs) = vfs.memfs_mut(*mount)
+                {
+                    fs.release(*ino);
+                }
+            }
+            Self::PipeRead(pipe) => {
+                let mut g = pipe.lock();
+                g.readers = g.readers.saturating_sub(1);
+            }
+            Self::PipeWrite(pipe) => {
+                let mut g = pipe.lock();
+                g.writers = g.writers.saturating_sub(1);
+            }
+            Self::UnixSocket(sock) => {
+                if Arc::strong_count(sock) == 1 {
+                    sock.lock().close_endpoint();
+                }
+            }
+            Self::Console
+            | Self::Null
+            | Self::Tty1
+            | Self::SyntheticFile { .. }
+            | Self::Dir { .. } => {}
+        }
+    }
+}
+
+/// Shared open file description (duplicated across `dup`/`fork`).
+pub struct OpenFile {
+    pub object: IrqSpinLock<FileObject>,
+    pub status_flags: IrqSpinLock<u32>,
+}
+
+impl OpenFile {
+    #[must_use]
+    pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
+        Arc::new(Self {
+            object: IrqSpinLock::new(object),
+            status_flags: IrqSpinLock::new(status_flags),
+        })
+    }
+
+    #[must_use]
+    pub fn is_nonblocking(&self) -> bool {
+        (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+    }
+}
+
+/// One entry in a process's file descriptor table.
+#[derive(Clone)]
+pub struct FdEntry {
+    pub file: Arc<OpenFile>,
+    pub cloexec: bool,
+}
+
+/// Per-process open file descriptor table.
+#[derive(Clone)]
+pub struct FdTable {
+    entries: BTreeMap<i32, FdEntry>,
+}
+
+impl FdTable {
+    /// Create the initial FD table with `0`, `1`, `2` connected to the PL011 serial console.
+    #[must_use]
+    pub fn with_stdio() -> Self {
+        let mut entries = BTreeMap::new();
+        let console = OpenFile::new(FileObject::Console, open_flags::O_RDWR);
+        for fd in 0..=2 {
+            entries.insert(
+                fd,
+                FdEntry {
+                    file: console.clone(),
+                    cloexec: false,
+                },
+            );
+        }
+        Self { entries }
+    }
+
+    /// Allocate the lowest unused descriptor >= `min_fd`.
+    pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
+        let mut fd = min_fd.max(0);
+        while self.entries.contains_key(&fd) {
+            fd += 1;
+        }
+        self.entries.insert(fd, FdEntry { file, cloexec });
+        fd
+    }
+
+    /// Install `file` at exact descriptor `fd`, closing any previous descriptor there.
+    pub fn insert_at(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
+        self.entries.insert(fd, FdEntry { file, cloexec });
+    }
+
+    #[must_use]
+    pub fn get(&self, fd: i32) -> Option<FdEntry> {
+        self.entries.get(&fd).cloned()
+    }
+
+    pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), i64> {
+        let entry = self.entries.get_mut(&fd).ok_or(-errno::EBADF)?;
+        entry.cloexec = cloexec;
+        Ok(())
+    }
+
+    pub fn close(&mut self, fd: i32) -> Result<(), i64> {
+        self.entries.remove(&fd).map(|_| ()).ok_or(-errno::EBADF)
+    }
+
+    /// Close all open descriptors (used on process exit).
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Close all descriptors marked `FD_CLOEXEC` during `execve`.
+    pub fn close_cloexec(&mut self) {
+        self.entries.retain(|_, entry| !entry.cloexec);
+    }
+
+    /// Clone table for `fork()`. Shared `Arc<OpenFile>` handles naturally track open-file-description lifetime.
+    #[must_use]
+    pub fn fork_clone(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// Resolve a path relative to `dirfd` (or `cwd` if `AT_FDCWD`).
+///
+/// # Errors
+/// Returns `-EBADF` if `dirfd` is invalid.
+pub fn resolve_at(fds: &FdTable, cwd: &str, dirfd: i32, raw_path: &str) -> Result<String, i64> {
+    if raw_path.starts_with('/') {
+        return Ok(normalize_path("/", raw_path));
+    }
+    if dirfd == open_flags::AT_FDCWD {
+        return Ok(normalize_path(cwd, raw_path));
+    }
+    let entry = fds.get(dirfd).ok_or(-errno::EBADF)?;
+    let obj = entry.file.object.lock();
+    let FileObject::Dir { abs_path, .. } = &*obj else {
+        return Err(-errno::ENOTDIR);
+    };
+    Ok(normalize_path(abs_path, raw_path))
+}
+
+/// Open a file, directory, or device at normalized `abs_path`.
+///
+/// # Errors
+/// Returns negated Linux errno on failure.
+pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+
+    match mount {
+        MountPoint::Proc => open_proc(vfs, sub, abs_path, flags),
+        MountPoint::Sys => open_sys(sub, abs_path, flags),
+        MountPoint::Dev => open_dev(vfs, sub, abs_path, flags),
+        MountPoint::Root | MountPoint::Run => {
+            let fs = vfs.memfs_mut(mount).ok_or(-errno::ENOENT)?;
+            let create = (flags & open_flags::O_CREAT) != 0;
+            let excl = (flags & open_flags::O_EXCL) != 0;
+            let trunc = (flags & open_flags::O_TRUNC) != 0;
+            let want_dir = (flags & open_flags::O_DIRECTORY) != 0;
+
+            let ino = match fs.lookup(sub) {
+                Ok(existing) => {
+                    if create && excl {
+                        return Err(-errno::EEXIST);
+                    }
+                    existing
+                }
+                Err(e) if e == -errno::ENOENT && create => {
+                    fs.create_file(sub, mode & 0o777, false)?
+                }
+                Err(err) => return Err(err),
+            };
+            let stat = fs.stat(ino)?;
+            let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
+            if want_dir && !kind_is_dir {
+                return Err(-errno::ENOTDIR);
+            }
+            if kind_is_dir {
+                let entries = fs.readdir(ino)?;
+                return Ok(OpenFile::new(
+                    FileObject::Dir {
+                        entries,
+                        index: 0,
+                        stat,
+                        abs_path: abs_path.to_string(),
+                    },
+                    flags,
+                ));
+            }
+            if let Some(InodeKind::CharDev { major, minor }) = fs.inode(ino).map(|i| &i.kind) {
+                return match (*major, *minor) {
+                    (5, 1) => Ok(OpenFile::new(FileObject::Console, flags)),
+                    (1, 3) => Ok(OpenFile::new(FileObject::Null, flags)),
+                    _ => Err(-errno::ENOENT),
+                };
+            }
+            if trunc {
+                fs.truncate(ino, 0)?;
+            }
+            let offset = if (flags & open_flags::O_APPEND) != 0 {
+                usize::try_from(fs.stat(ino)?.st_size.max(0)).unwrap_or(0)
+            } else {
+                0
+            };
+            fs.retain(ino);
+            Ok(OpenFile::new(
+                FileObject::MemFile { mount, ino, offset },
+                flags,
+            ))
+        }
+    }
+}
+
+fn synthetic_stat(ino: u64, dev: u64, mode: u32, size: usize) -> Stat {
+    Stat {
+        st_dev: dev,
+        st_ino: ino,
+        st_mode: mode,
+        st_nlink: 1,
+        st_size: i64::try_from(size).unwrap_or(i64::MAX),
+        st_blksize: 4096,
+        ..Stat::default()
+    }
+}
+
+fn generate_proc_bytes(vfs: &VfsState, sub: &str) -> Option<Vec<u8>> {
+    match sub {
+        "/cmdline" => Some(format!("{}\n", vfs.bootargs).into_bytes()),
+        "/version" => Some(format!("{KERNEL_VERSION}\n").into_bytes()),
+        "/cpuinfo" => {
+            let mut out = String::new();
+            let count = arch::smp::online_count().max(1);
+            for cpu in 0..count {
+                let _ = write!(
+                    out,
+                    "processor\t: {cpu}\nBogoMIPS\t: 125.00\nFeatures\t: fp asimd evtstrm crc32 cpuid\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 4\n\n"
+                );
+            }
+            Some(out.into_bytes())
+        }
+        "/meminfo" => {
+            let (total, free) = mm::memory_bytes();
+            let total_kb = total / 1024;
+            let free_kb = free / 1024;
+            Some(
+                format!(
+                    "MemTotal:       {total_kb:>8} kB\nMemFree:        {free_kb:>8} kB\nMemAvailable:   {free_kb:>8} kB\n"
+                )
+                .into_bytes(),
+            )
+        }
+        "/stat" => {
+            let total_ticks: u64 = (0..arch::smp::online_count().max(1))
+                .map(|c| arch::smp::cpu(c).timer_ticks.load(Ordering::Relaxed))
+                .sum();
+            let busy = total_ticks / 10;
+            let idle = total_ticks.saturating_sub(busy);
+            Some(format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n").into_bytes())
+        }
+        "/uptime" => {
+            let ms = drivers::timer::uptime_ns() / 1_000_000;
+            let secs = ms / 1000;
+            let centis = (ms % 1000) / 10;
+            Some(format!("{secs}.{centis:02} {secs}.{centis:02}\n").into_bytes())
+        }
+        _ => None,
+    }
+}
+
+fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if sub == "/" {
+        let entries = Vec::from([
+            DirEntry {
+                ino: 1,
+                name: ".".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 1,
+                name: "..".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 2,
+                name: "cmdline".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 3,
+                name: "version".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 4,
+                name: "cpuinfo".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 5,
+                name: "meminfo".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 6,
+                name: "stat".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 7,
+                name: "uptime".into(),
+                kind: d_type::DT_REG,
+            },
+        ]);
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
+                abs_path: abs_path.to_string(),
+            },
+            flags,
+        ));
+    }
+    let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
+    let stat = synthetic_stat(10, 3, file_mode::S_IFREG | 0o444, data.len());
+    Ok(OpenFile::new(
+        FileObject::SyntheticFile {
+            data,
+            offset: 0,
+            stat,
+        },
+        flags,
+    ))
+}
+
+fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    let dir_entries: Option<&[(&str, u8)]> = match sub {
+        "/" => Some(&[("class", d_type::DT_DIR)]),
+        "/class" => Some(&[("thermal", d_type::DT_DIR)]),
+        "/class/thermal" => Some(&[("thermal_zone0", d_type::DT_DIR)]),
+        "/class/thermal/thermal_zone0" => {
+            Some(&[("type", d_type::DT_REG), ("temp", d_type::DT_REG)])
+        }
+        _ => None,
+    };
+    if let Some(items) = dir_entries {
+        let mut entries = Vec::with_capacity(items.len() + 2);
+        entries.push(DirEntry {
+            ino: 1,
+            name: ".".into(),
+            kind: d_type::DT_DIR,
+        });
+        entries.push(DirEntry {
+            ino: 1,
+            name: "..".into(),
+            kind: d_type::DT_DIR,
+        });
+        for (idx, &(name, kind)) in items.iter().enumerate() {
+            entries.push(DirEntry {
+                ino: (idx + 2) as u64,
+                name: name.into(),
+                kind,
+            });
+        }
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
+                abs_path: abs_path.to_string(),
+            },
+            flags,
+        ));
+    }
+    let data = match sub {
+        "/class/thermal/thermal_zone0/type" => b"cpu-thermal\n".to_vec(),
+        "/class/thermal/thermal_zone0/temp" => b"25000\n".to_vec(),
+        _ => return Err(-errno::ENOENT),
+    };
+    let stat = synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, data.len());
+    Ok(OpenFile::new(
+        FileObject::SyntheticFile {
+            data,
+            offset: 0,
+            stat,
+        },
+        flags,
+    ))
+}
+
+fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    match sub {
+        "/" => {
+            let mut entries = Vec::from([
+                DirEntry {
+                    ino: 1,
+                    name: ".".into(),
+                    kind: d_type::DT_DIR,
+                },
+                DirEntry {
+                    ino: 1,
+                    name: "..".into(),
+                    kind: d_type::DT_DIR,
+                },
+                DirEntry {
+                    ino: 2,
+                    name: "null".into(),
+                    kind: d_type::DT_CHR,
+                },
+                DirEntry {
+                    ino: 3,
+                    name: "console".into(),
+                    kind: d_type::DT_CHR,
+                },
+                DirEntry {
+                    ino: 4,
+                    name: "ttyAMA0".into(),
+                    kind: d_type::DT_CHR,
+                },
+                DirEntry {
+                    ino: 5,
+                    name: "tty1".into(),
+                    kind: d_type::DT_CHR,
+                },
+            ]);
+            if vfs.mounted.contains(MountedFs::DEVPTS) {
+                entries.push(DirEntry {
+                    ino: 6,
+                    name: "pts".into(),
+                    kind: d_type::DT_DIR,
+                });
+            }
+            Ok(OpenFile::new(
+                FileObject::Dir {
+                    entries,
+                    index: 0,
+                    stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
+                    abs_path: abs_path.to_string(),
+                },
+                flags,
+            ))
+        }
+        "/pts" => Ok(OpenFile::new(
+            FileObject::Dir {
+                entries: Vec::from([
+                    DirEntry {
+                        ino: 6,
+                        name: ".".into(),
+                        kind: d_type::DT_DIR,
+                    },
+                    DirEntry {
+                        ino: 1,
+                        name: "..".into(),
+                        kind: d_type::DT_DIR,
+                    },
+                ]),
+                index: 0,
+                stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
+                abs_path: abs_path.to_string(),
+            },
+            flags,
+        )),
+        "/null" => Ok(OpenFile::new(FileObject::Null, flags)),
+        "/console" | "/ttyAMA0" => Ok(OpenFile::new(FileObject::Console, flags)),
+        "/tty1" => Ok(OpenFile::new(FileObject::Tty1, flags)),
+        _ => Err(-errno::ENOENT),
+    }
+}
+
+/// Stat any normalized path.
+///
+/// # Errors
+/// Returns `-ENOENT` if the path does not exist.
+pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    match mount {
+        MountPoint::Root | MountPoint::Run => {
+            let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
+            let ino = fs.lookup(sub)?;
+            fs.stat(ino)
+        }
+        MountPoint::Proc => {
+            if sub == "/" {
+                Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
+            } else if sub == "/self/exe" {
+                Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
+            } else {
+                let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
+                Ok(synthetic_stat(
+                    10,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            }
+        }
+        MountPoint::Sys => match sub {
+            "/" | "/class" | "/class/thermal" | "/class/thermal/thermal_zone0" => {
+                Ok(synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0))
+            }
+            "/class/thermal/thermal_zone0/type" => {
+                Ok(synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, 12))
+            }
+            "/class/thermal/thermal_zone0/temp" => {
+                Ok(synthetic_stat(21, 4, file_mode::S_IFREG | 0o444, 6))
+            }
+            _ => Err(-errno::ENOENT),
+        },
+        MountPoint::Dev => match sub {
+            "/" | "/pts" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
+            "/null" | "/console" | "/ttyAMA0" | "/tty1" => {
+                Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
+            }
+            _ => Err(-errno::ENOENT),
+        },
+    }
+}
+
+/// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).
+///
+/// # Errors
+/// Returns `-ENOENT` if the VFS is uninitialized.
+pub fn statfs_path(abs_path: &str) -> Result<StatFs, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let (mount, _) = vfs.classify(abs_path);
+    match mount {
+        MountPoint::Run => Ok(vfs.run.statfs()),
+        MountPoint::Root => Ok(vfs.root.statfs()),
+        MountPoint::Proc => Ok(StatFs {
+            f_type: PROC_MAGIC,
+            f_bsize: 4096,
+            f_frsize: 4096,
+            f_namelen: 255,
+            ..StatFs::default()
+        }),
+        MountPoint::Sys | MountPoint::Dev => Ok(StatFs {
+            f_type: SYSFS_MAGIC,
+            f_bsize: 4096,
+            f_frsize: 4096,
+            f_namelen: 255,
+            ..StatFs::default()
+        }),
+    }
+}
+
+/// Create a directory at normalized `abs_path`.
+///
+/// # Errors
+/// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
+pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    if mount == MountPoint::Dev && sub == "/pts" {
+        return Ok(());
+    }
+    let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
+    fs.mkdir(sub, mode).map(|_| ())
+}
+
+/// Create a Unix socket node at normalized `abs_path`.
+///
+/// # Errors
+/// Returns `-EADDRINUSE`, `-ENOENT`, or `-EACCES`.
+pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
+    match fs.create_socket(sub, 0o700) {
+        Ok(_) => Ok(()),
+        Err(e) if e == -errno::EEXIST => Err(-errno::EADDRINUSE),
+        Err(err) => Err(err),
+    }
+}
+
+/// Unlink a file, socket, or empty directory at normalized `abs_path`.
+///
+/// # Errors
+/// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, or `-ENOTEMPTY`.
+pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
+    fs.unlink(sub, rmdir)?;
+    if !rmdir {
+        ipc::unregister_unix_path(abs_path);
+    }
+    Ok(())
+}
+
+/// Update permissions on a normalized path (`fchmodat`).
+///
+/// # Errors
+/// Returns `-ENOENT` if the path does not exist.
+pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (mount, sub) = vfs.classify(abs_path);
+    if let Some(fs) = vfs.memfs_mut(mount) {
+        let ino = fs.lookup(sub)?;
+        fs.chmod(ino, mode);
+    }
+    Ok(())
+}
+
+/// Read from an open regular/synthetic file at explicit offset (`pread64`).
+///
+/// # Errors
+/// Returns `-ESPIPE` or `-EBADF`.
+pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    match &*file.object.lock() {
+        FileObject::MemFile { mount, ino, .. } => {
+            let guard = VFS.lock();
+            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+            fs.read_at(*ino, offset, dst)
+        }
+        FileObject::SyntheticFile { data, .. } => {
+            if offset >= data.len() {
+                return Ok(0);
+            }
+            let n = dst.len().min(data.len() - offset);
+            dst[..n].copy_from_slice(&data[offset..offset + n]);
+            Ok(n)
+        }
+        _ => Err(-errno::ESPIPE),
+    }
+}
+
+/// Write to an open regular file at explicit offset (`pwrite64`).
+///
+/// # Errors
+/// Returns `-ESPIPE`, `-EBADF`, or `-ENOSPC`.
+pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, i64> {
+    match &*file.object.lock() {
+        FileObject::MemFile { mount, ino, .. } => {
+            let mut guard = VFS.lock();
+            let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
+            fs.write_at(*ino, offset, src)
+        }
+        _ => Err(-errno::ESPIPE),
+    }
+}
+
+/// Truncate an open regular file (`ftruncate`).
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ENOSPC`.
+pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
+    match &*file.object.lock() {
+        FileObject::MemFile { mount, ino, .. } => {
+            let mut guard = VFS.lock();
+            let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
+            fs.truncate(*ino, len)
+        }
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// Seek on an open regular or synthetic file (`lseek`).
+///
+/// # Errors
+/// Returns `-ESPIPE` or `-EINVAL`.
+pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64> {
+    let mut obj = file.object.lock();
+    let (cur, size) = match &*obj {
+        FileObject::MemFile {
+            mount,
+            ino,
+            offset: off,
+        } => {
+            let guard = VFS.lock();
+            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+            (
+                *off,
+                usize::try_from(fs.stat(*ino)?.st_size.max(0)).unwrap_or(0),
+            )
+        }
+        FileObject::SyntheticFile {
+            data, offset: off, ..
+        } => (*off, data.len()),
+        _ => return Err(-errno::ESPIPE),
+    };
+    let base: i64 = match whence {
+        seek::SEEK_SET => 0,
+        seek::SEEK_CUR => i64::try_from(cur).unwrap_or(0),
+        seek::SEEK_END => i64::try_from(size).unwrap_or(0),
+        _ => return Err(-errno::EINVAL),
+    };
+    let next = base.checked_add(offset).ok_or(-errno::EINVAL)?;
+    if next < 0 {
+        return Err(-errno::EINVAL);
+    }
+    let next_usize = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
+    match &mut *obj {
+        FileObject::MemFile { offset: off, .. } | FileObject::SyntheticFile { offset: off, .. } => {
+            *off = next_usize;
+        }
+        _ => {}
+    }
+    Ok(next)
+}
+
+/// Return `Stat` for an open file descriptor (`fstat`).
+///
+/// # Errors
+/// Returns `-EBADF` on failure.
+pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
+    match &*file.object.lock() {
+        FileObject::Console | FileObject::Null | FileObject::Tty1 => {
+            Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
+        }
+        FileObject::MemFile { mount, ino, .. } => {
+            let guard = VFS.lock();
+            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+            fs.stat(*ino)
+        }
+        FileObject::SyntheticFile { stat, .. } | FileObject::Dir { stat, .. } => Ok(*stat),
+        FileObject::PipeRead(_) | FileObject::PipeWrite(_) => {
+            Ok(synthetic_stat(100, 6, file_mode::S_IFIFO | 0o600, 0))
+        }
+        FileObject::UnixSocket(_) => Ok(synthetic_stat(200, 7, file_mode::S_IFSOCK | 0o700, 0)),
+    }
+}
+
+/// Check nonblocking poll readiness bits for an open descriptor (`ppoll`).
+#[must_use]
+pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
+    let mut revents = 0i16;
+    match &*file.object.lock() {
+        FileObject::Console => {
+            if (events & poll::POLLIN) != 0 && drivers::pl011::has_rx_data() {
+                revents |= poll::POLLIN;
+            }
+            if (events & poll::POLLOUT) != 0 {
+                revents |= poll::POLLOUT;
+            }
+        }
+        FileObject::Null
+        | FileObject::Tty1
+        | FileObject::MemFile { .. }
+        | FileObject::SyntheticFile { .. }
+        | FileObject::Dir { .. } => {
+            revents |= events & (poll::POLLIN | poll::POLLOUT);
+        }
+        FileObject::PipeRead(pipe) => {
+            let g = pipe.lock();
+            if !g.buf.is_empty() && (events & poll::POLLIN) != 0 {
+                revents |= poll::POLLIN;
+            }
+            if g.writers == 0 {
+                revents |= poll::POLLHUP;
+            }
+        }
+        FileObject::PipeWrite(pipe) => {
+            let g = pipe.lock();
+            if g.readers == 0 {
+                revents |= poll::POLLERR;
+            } else if !g.buf.is_full() && (events & poll::POLLOUT) != 0 {
+                revents |= poll::POLLOUT;
+            }
+        }
+        FileObject::UnixSocket(sock) => {
+            let s = sock.lock();
+            if (events & poll::POLLIN) != 0 && s.is_readable() {
+                revents |= poll::POLLIN;
+            }
+            if (events & poll::POLLOUT) != 0 {
+                revents |= poll::POLLOUT;
+            }
+        }
+    }
+    revents
+}
+
+/// Nonblocking read from an open file (`read` retries via scheduler yield if `-EAGAIN`).
+///
+/// # Errors
+/// Returns `-EAGAIN`, `-EISDIR`, or `-EBADF`.
+pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
+    let mut obj = file.object.lock();
+    match &mut *obj {
+        FileObject::Console => {
+            let n = drivers::pl011::read_rx(dst);
+            if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
+        }
+        FileObject::Null | FileObject::Tty1 => Ok(0),
+        FileObject::MemFile { mount, ino, offset } => {
+            let guard = VFS.lock();
+            let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
+            let n = fs.read_at(*ino, *offset, dst)?;
+            *offset += n;
+            Ok(n)
+        }
+        FileObject::SyntheticFile { data, offset, .. } => {
+            if *offset >= data.len() {
+                return Ok(0);
+            }
+            let n = dst.len().min(data.len() - *offset);
+            dst[..n].copy_from_slice(&data[*offset..*offset + n]);
+            *offset += n;
+            Ok(n)
+        }
+        FileObject::Dir { .. } => Err(-errno::EISDIR),
+        FileObject::PipeRead(pipe) => {
+            let mut g = pipe.lock();
+            if !g.buf.is_empty() {
+                Ok(g.buf.read(dst))
+            } else if g.writers == 0 {
+                Ok(0)
+            } else {
+                Err(-errno::EAGAIN)
+            }
+        }
+        FileObject::PipeWrite(_) => Err(-errno::EBADF),
+        FileObject::UnixSocket(sock) => sock.lock().try_recv(dst).map(|(n, _)| n),
+    }
+}
+
+/// Nonblocking write to an open file.
+///
+/// # Errors
+/// Returns `-EAGAIN`, `-EPIPE`, `-ENOSPC`, or `-EBADF`.
+pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
+    use crate::drivers::pl011::Console;
+
+    let mut obj = file.object.lock();
+    match &mut *obj {
+        FileObject::Console => {
+            let mut console = drivers::pl011::CONSOLE.lock();
+            for &byte in src {
+                if byte == b'\n' {
+                    console.write_byte(b'\r');
+                }
+                console.write_byte(byte);
+            }
+            Ok(src.len())
+        }
+        FileObject::Null | FileObject::Tty1 => Ok(src.len()),
+        FileObject::MemFile { mount, ino, offset } => {
+            let mut guard = VFS.lock();
+            let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+            let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
+            let n = fs.write_at(*ino, *offset, src)?;
+            *offset += n;
+            Ok(n)
+        }
+        FileObject::SyntheticFile { .. } | FileObject::Dir { .. } | FileObject::PipeRead(_) => {
+            Err(-errno::EBADF)
+        }
+        FileObject::PipeWrite(pipe) => {
+            let mut g = pipe.lock();
+            if g.readers == 0 {
+                return Err(-errno::EPIPE);
+            }
+            let n = g.buf.write(src);
+            if n == 0 && !src.is_empty() {
+                Err(-errno::EAGAIN)
+            } else {
+                Ok(n)
+            }
+        }
+        FileObject::UnixSocket(sock) => sock.lock().send(src, None),
+    }
+}

@@ -47,6 +47,26 @@ impl<T> IrqSpinLock<T> {
             saved_daif,
         }
     }
+
+    /// Acquire the spinlock and return `(raw_ptr, saved_daif)` for manual lock handoff across
+    /// context switches (xv6 scheduler pattern).
+    pub fn lock_raw(&self) -> (*mut T, u64) {
+        let saved_daif = arch::irq_save_disable();
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        while self.now_serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+        }
+        (self.value.get(), saved_daif)
+    }
+
+    /// Release a lock previously acquired with [`Self::lock_raw`] and restore `saved_daif`.
+    ///
+    /// # Safety
+    /// Caller must currently own this spinlock via [`Self::lock_raw`].
+    pub unsafe fn unlock_raw(&self, saved_daif: u64) {
+        self.now_serving.fetch_add(1, Ordering::Release);
+        arch::irq_restore(saved_daif);
+    }
 }
 
 /// RAII guard holding an [`IrqSpinLock`] and restoring `DAIF` on drop.

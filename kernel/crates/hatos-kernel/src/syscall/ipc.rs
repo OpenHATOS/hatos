@@ -1,0 +1,393 @@
+//! IPC system calls (`pipe2`, `AF_UNIX` sockets, `ppoll`).
+
+use crate::{
+    arch::uaccess,
+    drivers,
+    ipc::{Pipe, UnixSocket},
+    sched,
+    sync::IrqSpinLock,
+    vfs::{self, FileObject, OpenFile},
+};
+use alloc::{string::String, sync::Arc, vec};
+use kernel_core::{
+    abi::{errno, open_flags, poll, sock},
+    vfs::normalize_path,
+};
+
+fn current_cwd() -> String {
+    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
+}
+
+fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
+    let len = usize::try_from(addrlen).unwrap_or(0);
+    if len <= 2 || len > 110 {
+        return Err(-errno::EINVAL);
+    }
+    let mut buf = vec![0u8; len];
+    uaccess::copy_from_user(&mut buf, addr_va)?;
+    let family = u16::from_le_bytes([buf[0], buf[1]]);
+    if u64::from(family) != sock::AF_UNIX {
+        return Err(-errno::EAFNOSUPPORT);
+    }
+    let path_bytes = &buf[2..];
+    let nul = path_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(path_bytes.len());
+    let text = core::str::from_utf8(&path_bytes[..nul]).map_err(|_| -errno::EINVAL)?;
+    if text.is_empty() {
+        return Err(-errno::EINVAL);
+    }
+    Ok(normalize_path(&current_cwd(), text))
+}
+
+fn write_sockaddr_un(addr_va: u64, addrlen_va: u64, path: Option<&str>) -> Result<(), i64> {
+    if addr_va == 0 || addrlen_va == 0 {
+        return Ok(());
+    }
+    let cap_bytes = uaccess::read_user_bytes::<4>(addrlen_va)?;
+    let cap = u32::from_le_bytes(cap_bytes) as usize;
+    let mut out = vec![0u8; 2];
+    out[0..2].copy_from_slice(&1u16.to_le_bytes()); // AF_UNIX
+    if let Some(p) = path {
+        out.extend_from_slice(p.as_bytes());
+        out.push(0);
+    }
+    let copy_len = out.len().min(cap);
+    uaccess::copy_to_user(addr_va, &out[..copy_len])?;
+    let actual_len = u32::try_from(out.len()).unwrap_or(u32::MAX);
+    uaccess::copy_to_user(addrlen_va, &actual_len.to_le_bytes())
+}
+
+fn get_unix_socket(fd: u64) -> Result<(Arc<OpenFile>, Arc<IrqSpinLock<UnixSocket>>), i64> {
+    let fd_i32 = i32::try_from(fd).map_err(|_| -errno::EBADF)?;
+    let fds = sched::current_fds().ok_or(-errno::EBADF)?;
+    let entry = fds.lock().get(fd_i32).ok_or(-errno::EBADF)?;
+    let sock = match &*entry.file.object.lock() {
+        FileObject::UnixSocket(s) => s.clone(),
+        _ => return Err(-errno::ENOTSOCK),
+    };
+    Ok((entry.file, sock))
+}
+
+pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
+    let pipe = Pipe::new();
+    let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
+    let status = if (flags & u64::from(open_flags::O_NONBLOCK)) != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    let read_file = OpenFile::new(FileObject::PipeRead(pipe.clone()), status);
+    let write_file = OpenFile::new(FileObject::PipeWrite(pipe), status);
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let (rfd, wfd) = {
+        let mut table = fds.lock();
+        let r = table.insert_from(0, read_file, cloexec);
+        let w = table.insert_from(0, write_file, cloexec);
+        (r, w)
+    };
+    let mut pair = [0u8; 8];
+    pair[0..4].copy_from_slice(&rfd.to_le_bytes());
+    pair[4..8].copy_from_slice(&wfd.to_le_bytes());
+    if let Err(err) = uaccess::copy_to_user(fds_va, &pair) {
+        let mut table = fds.lock();
+        let _ = table.close(rfd);
+        let _ = table.close(wfd);
+        return err;
+    }
+    0
+}
+
+pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
+    if domain != sock::AF_UNIX {
+        return -errno::EAFNOSUPPORT;
+    }
+    let kind = raw_type & 0xff;
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM {
+        return -errno::EINVAL;
+    }
+    let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
+    let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    let file = OpenFile::new(
+        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(UnixSocket::new(kind)))),
+        status,
+    );
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    i64::from(fds.lock().insert_from(0, file, cloexec))
+}
+
+pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
+    if domain != sock::AF_UNIX {
+        return -errno::EAFNOSUPPORT;
+    }
+    let kind = raw_type & 0xff;
+    let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
+    let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    let (a, b) = UnixSocket::pair(kind);
+    let fa = OpenFile::new(
+        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(a))),
+        status,
+    );
+    let fb = OpenFile::new(
+        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(b))),
+        status,
+    );
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let (fd0, fd1) = {
+        let mut table = fds.lock();
+        (
+            table.insert_from(0, fa, cloexec),
+            table.insert_from(0, fb, cloexec),
+        )
+    };
+    let mut pair = [0u8; 8];
+    pair[0..4].copy_from_slice(&fd0.to_le_bytes());
+    pair[4..8].copy_from_slice(&fd1.to_le_bytes());
+    uaccess::copy_to_user(sv_va, &pair).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_bind(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
+    let Ok((_, sock)) = get_unix_socket(fd) else {
+        return -errno::ENOTSOCK;
+    };
+    let path = match read_sockaddr_un(addr_va, addrlen) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if let Err(err) = vfs::create_socket_node(&path) {
+        return err;
+    }
+    if let Err(err) = sock.lock().bind(&path) {
+        let _ = vfs::unlink_path(&path, false);
+        return err;
+    }
+    0
+}
+
+pub fn sys_connect(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
+    let Ok((_, sock)) = get_unix_socket(fd) else {
+        return -errno::ENOTSOCK;
+    };
+    let path = match read_sockaddr_un(addr_va, addrlen) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    sock.lock().connect(&path).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
+    let (file, sock) = match get_unix_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let peer = loop {
+        sched::check_pending_signals();
+        match sock.lock().try_accept() {
+            Ok(s) => break s,
+            Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => sched::sleep_ns(2_000_000),
+            Err(e) => return e,
+        }
+    };
+    if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, None) {
+        return err;
+    }
+    let cloexec = (flags & sock::SOCK_CLOEXEC) != 0;
+    let status = if (flags & sock::SOCK_NONBLOCK) != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    let peer_file = OpenFile::new(
+        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(peer))),
+        status,
+    );
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+}
+
+pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, _flags: u64, addr_va: u64, addrlen: u64) -> i64 {
+    let (file, sock) = match get_unix_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let dest = if addr_va != 0 && addrlen > 0 {
+        match read_sockaddr_un(addr_va, addrlen) {
+            Ok(p) => Some(p),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    let count = usize::try_from(len).unwrap_or(0).min(64 * 1024);
+    let mut kbuf = vec![0u8; count];
+    if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
+        return err;
+    }
+    loop {
+        sched::check_pending_signals();
+        match sock.lock().send(&kbuf, dest.as_deref()) {
+            Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
+            Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => sched::sleep_ns(2_000_000),
+            Err(e) => return e,
+        }
+    }
+}
+
+pub fn sys_recvfrom(
+    fd: u64,
+    buf_va: u64,
+    len: u64,
+    flags: u64,
+    addr_va: u64,
+    addrlen_va: u64,
+) -> i64 {
+    let (file, sock) = match get_unix_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let count = usize::try_from(len).unwrap_or(0).min(64 * 1024);
+    let mut kbuf = vec![0u8; count];
+    let dontwait = (flags & 0x40) != 0; // MSG_DONTWAIT
+    let deadline = sock
+        .lock()
+        .rcv_timeout_ns
+        .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+
+    loop {
+        sched::check_pending_signals();
+        match sock.lock().try_recv(&mut kbuf) {
+            Ok((n, sender)) => {
+                if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
+                    return err;
+                }
+                if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, sender.as_deref()) {
+                    return err;
+                }
+                return i64::try_from(n).unwrap_or(i64::MAX);
+            }
+            Err(e) if e == -errno::EAGAIN => {
+                if file.is_nonblocking() || dontwait {
+                    return -errno::EAGAIN;
+                }
+                if let Some(end) = deadline
+                    && drivers::timer::uptime_ns() >= end
+                {
+                    return -errno::EAGAIN;
+                }
+                sched::sleep_ns(2_000_000);
+            }
+            Err(e) => return e,
+        }
+    }
+}
+
+pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen: u64) -> i64 {
+    let Ok((_, sock)) = get_unix_socket(fd) else {
+        return -errno::ENOTSOCK;
+    };
+    // SOL_SOCKET = 1, SO_RCVTIMEO = 20 (timeval: { tv_sec: i64, tv_usec: i64 }).
+    if level == 1
+        && optname == 20
+        && optlen >= 16
+        && optval_va != 0
+        && let Ok(raw) = uaccess::read_user_bytes::<16>(optval_va)
+    {
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+        let usec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+        if sec > 0 || usec > 0 {
+            let ns = sec
+                .max(0)
+                .cast_unsigned()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(usec.max(0).cast_unsigned().saturating_mul(1_000));
+            sock.lock().rcv_timeout_ns = Some(ns);
+        } else {
+            sock.lock().rcv_timeout_ns = None;
+        }
+    }
+    0
+}
+
+pub fn sys_shutdown(fd: u64) -> i64 {
+    let Ok((_, sock)) = get_unix_socket(fd) else {
+        return -errno::ENOTSOCK;
+    };
+    sock.lock().close_endpoint();
+    0
+}
+
+pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
+    let count = usize::try_from(nfds).unwrap_or(0).min(1024);
+    let deadline = if timeout_va != 0 {
+        let Ok(raw) = uaccess::read_user_bytes::<16>(timeout_va) else {
+            return -errno::EFAULT;
+        };
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+        let dur = sec
+            .max(0)
+            .cast_unsigned()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec.max(0).cast_unsigned());
+        Some(drivers::timer::uptime_ns().saturating_add(dur))
+    } else {
+        None
+    };
+
+    let Some(fd_table_arc) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+
+    loop {
+        sched::check_pending_signals();
+        let mut ready = 0i64;
+        for idx in 0..count {
+            let entry_va = fds_va.saturating_add((idx * 8) as u64);
+            let Ok(mut raw) = uaccess::read_user_bytes::<8>(entry_va) else {
+                return -errno::EFAULT;
+            };
+            let fd = i32::from_le_bytes(raw[0..4].try_into().unwrap_or_default());
+            let events = i16::from_le_bytes(raw[4..6].try_into().unwrap_or_default());
+            let revents = if fd < 0 {
+                0
+            } else if let Some(entry) = fd_table_arc.lock().get(fd) {
+                vfs::poll_file(&entry.file, events)
+            } else {
+                poll::POLLNVAL
+            };
+            if revents != 0 {
+                ready += 1;
+            }
+            raw[6..8].copy_from_slice(&revents.to_le_bytes());
+            if let Err(err) = uaccess::copy_to_user(entry_va, &raw) {
+                return err;
+            }
+        }
+        if ready > 0 {
+            return ready;
+        }
+        if let Some(end) = deadline
+            && drivers::timer::uptime_ns() >= end
+        {
+            return 0;
+        }
+        sched::sleep_ns(2_000_000);
+    }
+}

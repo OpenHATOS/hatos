@@ -115,26 +115,37 @@ select a reviewed upstream revision, rebuild and test both guest paths, update
 the documentation, and commit the new gitlink in the parent repository. Fetching
 an upstream tag alone does not update that parent gitlink.
 
-## Experimental Rust kernel build (Phase 1B)
+## Experimental Rust kernel build (Milestone 1)
 
 An experimental AArch64 Linux-ABI Rust kernel lives in a separate Cargo
 workspace under `kernel/` (`kernel-core` + `hatos-kernel`), leaving `linux/`
-untouched. Its current tested capability is **Phase 1B**: ARM64 Linux `Image`
-boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition, higher-half
-`TTBR1_EL1` MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB bitmap frame
-allocator + 16 MiB kernel heap, `VBAR_EL1` exception vectors, 100 Hz ARM
-Generic Timer IRQs, BCM2835 HW RNG, 4-core SMP spin-table bring-up, PL011
-serial output, `FDT_NOP`-safe DTB discovery, static ELF64 loading with I-cache
-sync, `.ex_table`-protected `uaccess`, bootstrap Linux syscalls, and EL0
-execution of the unmodified `musl` `/bin/hatos-shell --command pid` binary from
-the embedded CPIO initramfs. Preemptive scheduling, VFS, IPC, and PID 1
-supervision are planned next (Phase 2).
+untouched. Its current tested capability is **Milestone 1 (headless HATOS)**:
+ARM64 Linux `Image` boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition,
+higher-half `TTBR1_EL1` MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB
+bitmap frame allocator + 16 MiB kernel heap, `VBAR_EL1` exception vectors,
+100 Hz ARM Generic Timer IRQs, BCM2835 HW RNG, 4-core SMP spin-table bring-up,
+PL011 TX/RX UART interrupts, `FDT_NOP`-safe DTB discovery, static ELF64 loading
+with I-cache sync, `.ex_table`-protected `uaccess`, preemptive SMP scheduling
+with eager `fork()`/`execve()`/NEON preservation, VFS (`/` CPIO rootfs,
+64 MiB `/run` tmpfs, `/proc`, `/sys`, `/dev`, `/dev/pts` stub), pipes, and
+`AF_UNIX` sockets. This boots unmodified `/init` (`hatos-init` PID 1) into
+`console.target`, `hatos-console`, interactive `hatos-shell`, and `hatosctl`.
+
+Material limits of the current Rust kernel compared to Linux:
+- Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
+  DWC2 USB HID input yet (planned for Milestone 2).
+- No USB CDC-Ethernet, TCP/IP (`smoltcp`), or full Unix98 PTYs yet (`hatos-net`
+  and `hatos-sshd` remain Linux-only; planned for Milestone 3).
+- Uses eager `fork()` page copying (instead of CoW) and single-user root-only
+  permissions (`UID = 0`).
+- Tested on QEMU `-M raspi3b` only; physical Raspberry Pi 3 B boot has not been
+  tested yet.
 
 ```sh
 just check-kernel       # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel  # build userspace initramfs, compile standalone DTB, build Rust Image
 just boot-rust-kernel   # boot build/rust-kernel/Image in headless QEMU raspi3b
-just smoke-rust-kernel  # build and verify Phase 0 serial/DTB/initramfs boot
+just smoke-rust-kernel  # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 ```
 
 [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the same

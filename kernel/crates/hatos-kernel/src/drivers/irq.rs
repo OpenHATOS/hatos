@@ -8,17 +8,18 @@ use crate::{arch, drivers, mm};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_core::dtb::{DEFAULT_ARMCTRL_INTC_BASE, DEFAULT_LOCAL_INTC_BASE};
 
-/// ARM Local Timer IRQ control register base (`+ 4 * cpu_id`).
 const LOCAL_TIMER_INT_CTRL: usize = 0x40;
-/// ARM Local Core IRQ source register base (`+ 4 * cpu_id`).
 const LOCAL_IRQ_SOURCE: usize = 0x60;
-/// Bit 1 = Non-secure physical timer IRQ (`CNTPNSIRQ`).
 const LOCAL_CNTPNSIRQ_BIT: u32 = 1 << 1;
+const LOCAL_GPU_IRQ_BIT: u32 = 1 << 8;
 
-/// BCM2835 interrupt controller disable registers (mask all firmware-leftover IRQs at boot).
+const ARMCTRL_IRQ_PENDING_2: usize = 0x208;
+const ARMCTRL_ENABLE_IRQS_2: usize = 0x214;
 const ARMCTRL_DISABLE_IRQS_1: usize = 0x21c;
 const ARMCTRL_DISABLE_IRQS_2: usize = 0x220;
 const ARMCTRL_DISABLE_BASIC: usize = 0x224;
+/// BCM2835 GPU IRQ 57 (PL011 UART0) = bit 25 in IRQ bank 2 (`57 - 32`).
+const UART0_IRQ_BANK2_BIT: u32 = 1 << 25;
 
 static LOCAL_INTC_VA: AtomicUsize = AtomicUsize::new(0);
 static ARMCTRL_VA: AtomicUsize = AtomicUsize::new(0);
@@ -58,17 +59,41 @@ pub fn enable_local_timer(cpu_id: usize) {
     arch::dsb_sy();
 }
 
-/// Dispatch pending IRQs for the calling CPU core.
-pub fn dispatch() {
+/// Unmask PL011 UART0 (GPU IRQ 57) in the BCM2835 peripheral interrupt controller.
+pub fn enable_uart0_irq() {
+    let arm_base = ARMCTRL_VA.load(Ordering::Acquire);
+    if arm_base == 0 {
+        return;
+    }
+    arch::dsb_sy();
+    write_u32(arm_base + ARMCTRL_ENABLE_IRQS_2, UART0_IRQ_BANK2_BIT);
+    arch::dsb_sy();
+}
+
+/// Dispatch pending IRQs for the calling CPU core; returns `true` if a timer tick fired.
+pub fn dispatch() -> bool {
     let base = LOCAL_INTC_VA.load(Ordering::Acquire);
     if base == 0 {
-        return;
+        return false;
     }
     let cpu_id = arch::cpu_id();
     let src = read_u32(base + LOCAL_IRQ_SOURCE + (cpu_id & 3) * 4);
+    let mut timer_fired = false;
+
     if (src & LOCAL_CNTPNSIRQ_BIT) != 0 {
         drivers::timer::handle_tick(cpu_id);
+        timer_fired = true;
     }
+    if (src & LOCAL_GPU_IRQ_BIT) != 0 {
+        let arm_base = ARMCTRL_VA.load(Ordering::Acquire);
+        if arm_base != 0 {
+            let pending2 = read_u32(arm_base + ARMCTRL_IRQ_PENDING_2);
+            if (pending2 & UART0_IRQ_BANK2_BIT) != 0 {
+                drivers::pl011::drain_rx();
+            }
+        }
+    }
+    timer_fired
 }
 
 #[inline]

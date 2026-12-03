@@ -109,6 +109,7 @@ impl PageTable {
     }
 
     /// Translate a mapped 4 KiB virtual address `va` to its physical frame address.
+    #[allow(dead_code)]
     #[must_use]
     pub fn translate(&self, va: u64) -> Option<u64> {
         let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;

@@ -5,13 +5,16 @@
 ## Scope
 
 HATOS uses Linux as its current production kernel and builds Rust applications
-and services above it. An experimental AArch64 Rust kernel workspace also lives
-under `kernel/` (currently tested through Phase 1B: higher-half MMU, `TTBR0`
-page tables, physical frame allocator, 16 MiB kernel heap, exception vectors,
-100 Hz ARM Generic Timer IRQs, BCM2835 RNG, 4-core SMP, static ELF64 loading,
-`.ex_table`-protected `uaccess`, and EL0 execution of unmodified `musl`
-`/bin/hatos-shell --command pid`; full preemptive multitasking, VFS, IPC, and
-PID 1 supervision are planned in Phase 2). Native libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
+and services above it. An experimental Linux-ABI AArch64 Rust kernel workspace
+also lives under `kernel/` (tested through **Milestone 1**: higher-half MMU,
+`TTBR0` page tables, physical frame allocator, 16 MiB kernel heap, exception
+vectors, 100 Hz ARM Generic Timer IRQs, BCM2835 RNG, 4-core SMP, static ELF64
+loading, `.ex_table`-protected `uaccess`, preemptive multitasking with eager
+`fork()`/`execve()`/NEON save, mounted VFS with `/proc`/`/sys`/`/dev`/64 MiB
+`/run` tmpfs, pipes, and `AF_UNIX` IPC—booting unmodified `/init` (`hatos-init`
+PID 1) through `console.target`, `hatos-console`, interactive `hatos-shell`,
+and `hatosctl status` on QEMU `raspi3b`; framebuffer/Wayland GUI, DWC2 USB,
+PTYs, and TCP/IP networking remain Linux-only for now). Native libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
 physical Pi support has not been validated. It is a bootable proof of concept
 with a small system service manager, not a complete distribution or desktop.
 

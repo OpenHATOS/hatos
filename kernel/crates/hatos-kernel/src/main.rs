@@ -6,16 +6,15 @@ extern crate alloc;
 
 mod arch;
 mod drivers;
+mod ipc;
 mod mm;
+mod sched;
 mod sync;
 mod syscall;
+mod vfs;
 
-use alloc::vec::Vec;
 use core::{panic::PanicInfo, sync::atomic::Ordering};
-use kernel_core::{
-    cpio,
-    dtb::{self, BoardInfo, DEFAULT_PL011_BASE, PhysRange},
-};
+use kernel_core::dtb::{self, BoardInfo, DEFAULT_PL011_BASE, PhysRange};
 
 /// Honest kernel identification exposed at boot and in `/proc/version`.
 pub const KERNEL_VERSION: &str = "HATOS-kernel 0.1.0 (aarch64-rust)";
@@ -69,7 +68,7 @@ fn read_dtb_slice(dtb_phys: usize) -> Option<&'static [u8]> {
 /// Primary CPU kernel entry point invoked from `arch::boot` after enabling higher-half MMU.
 ///
 /// # Panics
-/// Panics if early memory allocation or page-table setup fails.
+/// Panics if early memory allocation, initramfs unpacking, or PID 1 loading fails.
 #[expect(
     unsafe_code,
     reason = "Kernel entry point symbol is invoked directly by arch::boot assembly"
@@ -108,133 +107,49 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     log_board(&board);
     init_memory(&board, dtb_pa as u64, dtb_size);
 
-    // Verify 3-level TTBR0_EL1 user page-table mapping, translation, and teardown.
-    let mut test_pt = arch::pmap::PageTable::new().expect("test page table");
-    let test_frame = mm::alloc_zeroed_frame().expect("test user frame");
-    test_pt
-        .map_page(
-            0x0040_0000,
-            test_frame,
-            arch::pmap::MapFlags::READ | arch::pmap::MapFlags::WRITE | arch::pmap::MapFlags::USER,
-        )
-        .expect("map test page");
-    assert_eq!(test_pt.translate(0x0040_0123), Some(test_frame + 0x123));
-    test_pt.activate();
-    let test_pt_root = test_pt.root_pa();
     let empty_ttbr0 = mm::alloc_zeroed_frame().expect("empty ttbr0 frame");
     arch::pmap::clear_boot_identity_map(empty_ttbr0);
-    drop(test_pt);
-    mm::free_frame(test_frame);
-    kprintln!("mm: ttbr0_pmap=ok (test_root={test_pt_root:#x})");
 
-    // Self-check kernel heap allocation via `alloc`.
-    let mut probe = Vec::with_capacity(64);
-    for i in 0u32..64 {
-        probe.push(i);
-    }
-    let sum: u32 = probe.iter().sum();
-    kprintln!(
-        "mm: heap={} MiB alloc_check={} (sum={sum})",
-        mm::KERNEL_HEAP_BYTES / (1024 * 1024),
-        if sum == 2016 { "ok" } else { "fail" }
-    );
-
-    // Install exception vectors, interrupt controller, timer, and hardware RNG on CPU 0.
     arch::exceptions::init();
     arch::smp::init_cpu(0);
     drivers::irq::init(board.local_intc_base, board.armctrl_intc_base);
     drivers::timer::init_global();
     drivers::timer::init_cpu(0);
+    drivers::pl011::init_rx();
     arch::irq_enable();
 
     drivers::rng::init(board.rng_base);
-    let mut entropy = [0u8; 16];
-    drivers::rng::fill_bytes(&mut entropy);
-    kprintln!(
-        "rng: ok sample={:02x}{:02x}{:02x}{:02x}",
-        entropy[0],
-        entropy[1],
-        entropy[2],
-        entropy[3]
-    );
-
-    // Bring up secondary Cortex-A53 cores and wait briefly to observe SMP timer ticks.
     arch::smp::boot_secondary_cpus(&board);
-    let wait_until = drivers::timer::uptime_ns().saturating_add(50_000_000);
-    while drivers::timer::uptime_ns() < wait_until {
-        arch::wfi();
-    }
     kprintln!(
-        "smp: online_cpus={} self_cpu={} ticks=[{}, {}, {}, {}]",
+        "smp: online_cpus={} ticks=[{}, {}, {}, {}]",
         arch::smp::online_count(),
-        arch::smp::current_cpu().cpu_id,
         arch::smp::cpu(0).timer_ticks.load(Ordering::Relaxed),
         arch::smp::cpu(1).timer_ticks.load(Ordering::Relaxed),
         arch::smp::cpu(2).timer_ticks.load(Ordering::Relaxed),
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
 
-    log_initramfs();
-    launch_phase1b_shell();
-}
+    let entries = vfs::init(INITRAMFS, board.bootargs.as_str());
+    kprintln!("vfs: unpacked {} initramfs entries", entries);
 
-fn launch_phase1b_shell() -> ! {
-    let elf_bytes = cpio::iter(INITRAMFS)
-        .filter_map(Result::ok)
-        .find(|entry| entry.path == "bin/hatos-shell")
-        .map(|entry| entry.data)
-        .expect("embedded initramfs must contain bin/hatos-shell");
-
-    let mut vm = mm::vm::VmSpace::new().expect("user VmSpace");
-    let loaded = vm
-        .load_elf(elf_bytes)
-        .expect("load static ELF64 hatos-shell");
-    let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16);
-    let sp = vm
-        .setup_user_stack(
-            &["/bin/hatos-shell", "--command", "pid"],
-            &["PATH=/bin"],
-            loaded,
-            random16,
-        )
-        .expect("setup initial EL0 stack");
-
-    kprintln!(
-        "el0: launching /bin/hatos-shell entry={:#x} sp={:#x}",
-        loaded.entry,
-        sp
-    );
-    syscall::install_active_vm(vm);
-    arch::exceptions::enter_user_mode(loaded.entry, sp)
+    sched::init(empty_ttbr0);
+    sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);
+    sched::mark_ready();
+    kprintln!("sched: starting PID 1 (/init)");
+    sched::run_scheduler_loop(0)
 }
 
 fn log_board(board: &BoardInfo) {
     kprintln!("dtb: model=\"{}\"", board.model.as_str());
     kprintln!("dtb: bootargs=\"{}\"", board.bootargs.as_str());
     kprintln!(
-        "dtb: cpus={} release_addrs=[{:#x}, {:#x}, {:#x}, {:#x}]",
+        "dtb: cpus={} pl011={:#x} local_intc={:#x} armctrl={:#x} rng={:#x}",
         board.cpu_count,
-        board.cpu_release_addrs[0],
-        board.cpu_release_addrs[1],
-        board.cpu_release_addrs[2],
-        board.cpu_release_addrs[3]
-    );
-    kprintln!(
-        "dtb: pl011={:#x} local_intc={:#x} armctrl={:#x} rng={:#x}",
         board.pl011_base,
         board.local_intc_base,
         board.armctrl_intc_base,
         board.rng_base
     );
-    for (index, range) in board.memory().iter().enumerate() {
-        kprintln!(
-            "dtb: memory[{index}] base={:#x} size={:#x} ({} MiB)",
-            range.base,
-            range.size,
-            range.size / (1024 * 1024)
-        );
-    }
 }
 
 fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
@@ -269,31 +184,10 @@ fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
     mm::init(memory, &reserved[..count]);
     let (total, free) = mm::memory_bytes();
     kprintln!(
-        "mm: frames total={} MiB free={} MiB",
+        "mm: frames total={} MiB free={} MiB heap={} MiB",
         total / (1024 * 1024),
-        free / (1024 * 1024)
-    );
-}
-
-fn log_initramfs() {
-    if INITRAMFS.is_empty() {
-        kprintln!("initramfs: none embedded");
-        return;
-    }
-    let mut count = 0usize;
-    for entry in cpio::iter(INITRAMFS) {
-        match entry {
-            Ok(_) => count += 1,
-            Err(error) => {
-                kprintln!("initramfs: cpio error: {error:?}");
-                return;
-            }
-        }
-    }
-    kprintln!(
-        "initramfs: {} bytes, {} cpio entries",
-        INITRAMFS.len(),
-        count
+        free / (1024 * 1024),
+        mm::KERNEL_HEAP_BYTES / (1024 * 1024)
     );
 }
 

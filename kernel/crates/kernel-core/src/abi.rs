@@ -38,6 +38,7 @@ pub mod errno {
 /// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
 pub mod nr {
     pub const GETCWD: u64 = 17;
+    pub const DUP: u64 = 23;
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
@@ -45,6 +46,7 @@ pub mod nr {
     pub const UNLINKAT: u64 = 35;
     pub const MOUNT: u64 = 40;
     pub const STATFS: u64 = 43;
+    pub const FTRUNCATE: u64 = 46;
     pub const CHDIR: u64 = 49;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
@@ -74,11 +76,13 @@ pub mod nr {
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
     pub const KILL: u64 = 129;
+    pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
     pub const SIGALTSTACK: u64 = 132;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const REBOOT: u64 = 142;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
@@ -94,7 +98,10 @@ pub mod nr {
     pub const SOCKETPAIR: u64 = 199;
     pub const BIND: u64 = 200;
     pub const LISTEN: u64 = 201;
+    pub const ACCEPT: u64 = 202;
     pub const CONNECT: u64 = 203;
+    pub const GETSOCKNAME: u64 = 204;
+    pub const GETPEERNAME: u64 = 205;
     pub const SENDTO: u64 = 206;
     pub const RECVFROM: u64 = 207;
     pub const SETSOCKOPT: u64 = 208;
@@ -143,6 +150,94 @@ pub mod map_flags {
     pub const ANONYMOUS: u64 = 0x20;
 }
 
+/// `AArch64` `openat` flags (matching `musl/b64/aarch64`).
+pub mod open_flags {
+    pub const AT_FDCWD: i32 = -100;
+    pub const AT_REMOVEDIR: u32 = 0x200;
+    pub const O_ACCMODE: u32 = 0x3;
+    pub const O_RDONLY: u32 = 0;
+    pub const O_WRONLY: u32 = 1;
+    pub const O_RDWR: u32 = 2;
+    pub const O_CREAT: u32 = 64;
+    pub const O_EXCL: u32 = 128;
+    pub const O_TRUNC: u32 = 512;
+    pub const O_APPEND: u32 = 1024;
+    pub const O_NONBLOCK: u32 = 2048;
+    pub const O_DIRECTORY: u32 = 0x4000;
+    pub const O_CLOEXEC: u32 = 0x80000;
+}
+
+/// POSIX file type mode bits (`S_IFMT` and friends).
+pub mod file_mode {
+    pub const S_IFMT: u32 = 0o170_000;
+    pub const S_IFSOCK: u32 = 0o140_000;
+    pub const S_IFLNK: u32 = 0o120_000;
+    pub const S_IFREG: u32 = 0o100_000;
+    pub const S_IFDIR: u32 = 0o040_000;
+    pub const S_IFCHR: u32 = 0o020_000;
+    pub const S_IFIFO: u32 = 0o010_000;
+}
+
+/// `getdents64` `d_type` constants.
+pub mod d_type {
+    pub const DT_FIFO: u8 = 1;
+    pub const DT_CHR: u8 = 2;
+    pub const DT_DIR: u8 = 4;
+    pub const DT_REG: u8 = 8;
+    pub const DT_LNK: u8 = 10;
+    pub const DT_SOCK: u8 = 12;
+}
+
+/// `fcntl` commands and descriptor flags.
+pub mod fcntl {
+    pub const F_DUPFD: u64 = 0;
+    pub const F_GETFD: u64 = 1;
+    pub const F_SETFD: u64 = 2;
+    pub const F_GETFL: u64 = 3;
+    pub const F_SETFL: u64 = 4;
+    pub const F_DUPFD_CLOEXEC: u64 = 1030;
+    pub const FD_CLOEXEC: u32 = 1;
+}
+
+/// `lseek` whence values.
+pub mod seek {
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+}
+
+/// Socket domain/type constants.
+pub mod sock {
+    pub const AF_UNIX: u64 = 1;
+    pub const SOCK_STREAM: u64 = 1;
+    pub const SOCK_DGRAM: u64 = 2;
+    pub const SOCK_NONBLOCK: u64 = 0o4000;
+    pub const SOCK_CLOEXEC: u64 = 0o200_0000;
+}
+
+/// Process creation, signal, and `wait4` constants.
+pub mod proc {
+    pub const CLONE_VM: u64 = 0x0000_0100;
+    pub const CLONE_VFORK: u64 = 0x0000_4000;
+    pub const CLONE_THREAD: u64 = 0x0001_0000;
+    pub const CLONE_SETTLS: u64 = 0x0008_0000;
+    pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    pub const WNOHANG: u64 = 1;
+    pub const SIGKILL: u32 = 9;
+    pub const SIGTERM: u32 = 15;
+    pub const SIGCHLD: u32 = 17;
+}
+
+/// `poll` event mask bits.
+pub mod poll {
+    pub const POLLIN: i16 = 0x0001;
+    pub const POLLOUT: i16 = 0x0004;
+    pub const POLLERR: i16 = 0x0008;
+    pub const POLLHUP: i16 = 0x0010;
+    pub const POLLNVAL: i16 = 0x0020;
+}
+
 /// `struct iovec` for `readv` / `writev`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -165,4 +260,61 @@ pub struct Timespec {
 pub struct RLimit64 {
     pub rlim_cur: u64,
     pub rlim_max: u64,
+}
+
+/// Linux `AArch64` `struct stat` (128 bytes, matching `musl/b64/aarch64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u64,
+    pub pad0: u64,
+    pub st_size: i64,
+    pub st_blksize: i32,
+    pub pad1: i32,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_atime_nsec: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: i64,
+    pub unused: [u32; 2],
+}
+
+/// Linux `AArch64` `struct statfs` (120 bytes, matching `musl/mod.rs`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatFs {
+    pub f_type: u64,
+    pub f_bsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: u64,
+    pub f_frsize: u64,
+    pub f_flags: u64,
+    pub f_spare: [u64; 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aarch64_musl_struct_sizes_match_linux_abi() {
+        assert_eq!(core::mem::size_of::<Stat>(), 128);
+        assert_eq!(core::mem::size_of::<StatFs>(), 120);
+        assert_eq!(core::mem::size_of::<IoVec>(), 16);
+        assert_eq!(core::mem::size_of::<Timespec>(), 16);
+        assert_eq!(core::mem::size_of::<RLimit64>(), 16);
+    }
 }

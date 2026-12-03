@@ -4,6 +4,8 @@
     reason = "Unprivileged EL0 memory transfers require ldtrb/sttrb inline assembly and .ex_table entries"
 )]
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::asm;
 use kernel_core::abi::errno;
 
@@ -100,7 +102,7 @@ pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), i64> {
     if rc == 0 { Ok(()) } else { Err(rc) }
 }
 
-/// Read a `#[repr(C)]` plain-old-data value from EL0 virtual address `user_va`.
+/// Read a fixed-size byte array from EL0 virtual address `user_va`.
 ///
 /// # Errors
 /// Returns `-EFAULT` on invalid or unmapped user memory.
@@ -108,4 +110,62 @@ pub fn read_user_bytes<const N: usize>(user_va: u64) -> Result<[u8; N], i64> {
     let mut buf = [0u8; N];
     copy_from_user(&mut buf, user_va)?;
     Ok(buf)
+}
+
+/// Read a NUL-terminated UTF-8 string from EL0 virtual address `user_va`.
+///
+/// # Errors
+/// Returns `-EFAULT` or `-EINVAL` if unreadable, unterminated, or invalid UTF-8.
+pub fn read_cstr(user_va: u64, max_len: usize) -> Result<String, i64> {
+    let mut bytes = Vec::new();
+    for offset in 0..max_len {
+        let mut ch = [0u8; 1];
+        copy_from_user(
+            &mut ch,
+            user_va.checked_add(offset as u64).ok_or(-errno::EFAULT)?,
+        )?;
+        if ch[0] == 0 {
+            return String::from_utf8(bytes).map_err(|_| -errno::EINVAL);
+        }
+        bytes.push(ch[0]);
+    }
+    Err(-errno::EINVAL)
+}
+
+/// Read a NULL-terminated array of C string pointers (`argv` / `envp`) from EL0.
+///
+/// # Errors
+/// Returns `-EFAULT` or `-EINVAL` on invalid pointers or excessive counts.
+pub fn read_cstr_array(
+    array_va: u64,
+    max_items: usize,
+    max_str_len: usize,
+) -> Result<Vec<String>, i64> {
+    let mut out = Vec::new();
+    if array_va == 0 {
+        return Ok(out);
+    }
+    for idx in 0..max_items {
+        let ptr_va = array_va
+            .checked_add((idx * 8) as u64)
+            .ok_or(-errno::EFAULT)?;
+        let raw = read_user_bytes::<8>(ptr_va)?;
+        let str_va = u64::from_le_bytes(raw);
+        if str_va == 0 {
+            return Ok(out);
+        }
+        out.push(read_cstr(str_va, max_str_len)?);
+    }
+    Err(-errno::EINVAL)
+}
+
+/// Copy a `#[repr(C)]` plain-old-data value into EL0 virtual address `user_va`.
+///
+/// # Errors
+/// Returns `-EFAULT` on invalid or unmapped user memory.
+pub fn write_pod<T: Copy>(user_va: u64, value: &T) -> Result<(), i64> {
+    let len = core::mem::size_of::<T>();
+    // SAFETY: `T: Copy` and `&T` points to `len` initialized bytes for the duration of `copy_to_user`.
+    let bytes = unsafe { core::slice::from_raw_parts((&raw const *value).cast::<u8>(), len) };
+    copy_to_user(user_va, bytes)
 }

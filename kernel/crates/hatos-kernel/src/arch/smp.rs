@@ -52,6 +52,7 @@ pub fn init_cpu(cpu_id: usize) {
 }
 
 /// Return a shared reference to the calling core's [`PerCpu`] record.
+#[allow(dead_code)]
 #[must_use]
 pub fn current_cpu() -> &'static PerCpu {
     &PER_CPU[arch::cpu_id().min(MAX_CPUS - 1)]
@@ -117,7 +118,8 @@ pub extern "C" fn secondary_main(cpu_id: usize) -> ! {
     init_cpu(cpu_id);
     drivers::timer::init_cpu(cpu_id);
     arch::irq_enable();
-    loop {
+    while !crate::sched::is_ready() {
         arch::wfi();
     }
+    crate::sched::run_scheduler_loop(cpu_id)
 }
