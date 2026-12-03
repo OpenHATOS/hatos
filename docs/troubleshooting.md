@@ -64,10 +64,11 @@ If GTK cannot use the current host backend, try `GDK_BACKEND=x11 just gui`.
 For a server without a display, use `just smoke-wayland` to exercise the guest
 renderer without opening a host window.
 
-A second GUI launch can conflict with `build/qemu-gui.pid`. Close the existing
-window first. If a PID file appears stale, inspect the recorded process and
-its command line before terminating anything; PIDs can be reused. The project
-uses daemonized QEMU, so the launching shell's exit does not mean the VM stopped.
+Run `just gui` to build and replace this checkout’s GUI VM. The restart script
+checks that the process listed in `build/qemu-gui.pid` is QEMU and has that
+file open before sending SIGTERM. It waits up to ten seconds for QEMU to exit.
+If the PID-file lock or SSH port still conflicts, check for another QEMU
+instance using the file or port.
 
 ## Blank framebuffer or compositor restart loop
 
@@ -138,7 +139,7 @@ default image; the filesystem gauge uses the kernel API directly.
 ## An edit has no effect
 
 `just boot` and `just boot-gui` do not rebuild. `just build` does not update an
-already-running VM. Rebuild, close the old VM, and launch the new artifacts.
+already-running VM. Run `just gui` to build and replace the GUI in one step.
 A new binary also needs an entry in the source manifest heredoc; see
 [creating crates](creating-crates.md).
 

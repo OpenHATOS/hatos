@@ -16,13 +16,13 @@ boot:
 smoke: build
     python3 scripts/smoke-qemu.py
 
-# Build and open the custom Wayland compositor and app launcher.
+# Build and replace the GUI VM with the new image.
 gui: build
     just boot-gui
 
-# Open existing artifacts in the Wayland GUI.
+# Replace the GUI VM using existing build artifacts.
 boot-gui:
-    qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize -pidfile build/qemu-gui.pid
+    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
 
 # Format, lint, test, and document all workspace crates.
 check:

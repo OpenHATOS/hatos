@@ -10,8 +10,8 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | Command | Builds first? | Result |
 | --- | --- | --- |
 | `just build` | Yes | ARM64 Rust binaries, initramfs, Linux Image, DTBs |
-| `just gui` | Yes | Opens graphical launcher/Wayland session in a daemonized QEMU window |
-| `just boot-gui` | No | Opens the graphical session using existing artifacts |
+| `just gui` | Yes | Builds and replaces the graphical QEMU session |
+| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts |
 | `just run` | Yes | Starts interactive headless serial shell |
 | `just boot` | No | Starts serial shell using existing artifacts |
 | `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
@@ -27,8 +27,9 @@ Do not assume changing one changes the other.
 
 The GUI recipes require a graphical host session. Headless tests use QEMU's
 `-display none`; they do not need a host display server. The GUI PID is written
-to `build/qemu-gui.pid`. See [troubleshooting](troubleshooting.md) before acting
-on a PID file, since stale PIDs can be reused.
+to `build/qemu-gui.pid`. Both GUI recipes stop the QEMU process that owns this
+checkout’s PID file before launching a replacement. Guest state in RAM is lost
+on replacement. See [troubleshooting](troubleshooting.md).
 
 ## Serial diagnostic commands
 

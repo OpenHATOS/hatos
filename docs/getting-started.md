@@ -82,8 +82,8 @@ GDK_BACKEND=x11 just gui
 ```
 
 To build without opening a window, use `just build`. To start the existing
-build without rebuilding, use `just boot-gui`. Close an existing GUI VM before
-starting another GUI instance; the launcher uses one PID-file path.
+build without rebuilding, use `just boot-gui`. Either GUI launch recipe
+replaces this checkout’s running GUI VM.
 
 ## Headless mode and verification
 
@@ -121,7 +121,8 @@ just build
 ```
 
 A new kernel or userspace executable does not replace code in an already-running
-VM. Close it and launch `just boot-gui` or `just boot` to use the rebuilt image.
+VM. Run `just boot-gui` to replace a GUI VM with the rebuilt image. For a
+headless VM, stop it and run `just boot`.
 
 Related: [command reference](commands.md) · [development workflow](development.md)
 

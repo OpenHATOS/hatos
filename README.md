@@ -49,7 +49,8 @@ just gui
 ```
 
 `just gui` builds the kernel and apps, then opens QEMU's Raspberry Pi 3 B
-in a GTK window. The first kernel build takes a while. Click an icon to
+in a GTK window. On subsequent runs it replaces this checkout’s GUI VM after
+the build succeeds, discarding its in-memory guest state. Click an icon to
 launch an app. Press Super (the Windows key) to return to the launcher.
 
 ## 📑 Table of Contents
@@ -109,8 +110,8 @@ fontconfig, or udev daemon. The font is embedded at build time.
 
 ```sh
 just build          # Static ARM64 apps, initramfs, kernel, device trees
-just gui            # Build, then open the Wayland compositor and launcher
-just boot-gui       # Open existing graphical build artifacts
+just gui            # Build and replace the GUI VM
+just boot-gui       # Replace the GUI VM with existing artifacts
 just run            # Build and start the headless diagnostic shell
 just boot           # Start existing artifacts with serial diagnostics
 just ssh            # Connect to a running VM over SSH
