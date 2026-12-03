@@ -560,3 +560,33 @@ forwarding thread directly on bare-metal Pi 3 B silicon:
     5 restart attempts failing with `Os { code: 38, kind: Unsupported }`
     (`ENOSYS` on `epoll_create1`, `nr=20`) — real remote diagnostics flowing from
     physical Pi 3 B silicon into Kudzu's collector!
+
+## 2026-12-03 02:40 EST — Camera, Capture Card, and Microphone Bench for the Pi 3 B
+
+- Pointed the Logitech C920 down at the Pi 3 B and XIAO RP2040, and plugged the
+  CA-FLINT4KP-PRO HDMI capture card into the Pi's HDMI port. The Pi's 3.5 mm jack
+  now drives powered desktop speakers, and the C920's microphone listens to them.
+- **Bug:** `v4l2-ctl -c focus_automatic_continuous=0 -c focus_absolute=10` fails with
+  `Permission denied`. The cause is that the C920 rejects a manual value while its
+  auto mode is on, even within one call. Setting auto off in a separate call first
+  fixes it. It is not a file-permission problem (the user is in the `video` group).
+- **Focus:** the lens moves in steps of 5. Laplacian-variance sweeps gave a peak at 10
+  for the RJ45 jack (350 vs 267 at 5), and 5 and 10 tied for the Pi's LED corner.
+  25 and above is blurry. Auto-exposure and exposure 120 wash the LEDs out against
+  the white desk. Exposure 50 to 60 with gain 60 works.
+- **Ethernet activity LED (green, right-hand end of the RJ45 jack):** a 25 s burst
+  at 30 fps during a Pi reboot showed it lit in 77 % of 750 frames, with 69
+  dropouts that were all 3 frames (about 100 ms). It looks like real traffic, but the
+  yellow link LED is hidden from this angle and the camera timing may contribute, so
+  this is supporting evidence only.
+- The Pi's SoC ACT LED (beside the red PWR LED) was never lit in 240 frames.
+- XIAO: red and green LEDs lit, NeoPixel blue. The bridge firmware drives GPIO17
+  (red) high, which is off, so the red LED is probably the power indicator (not
+  confirmed).
+- Flint: YUYV 1920×1080 at 30 fps works. It showed a colour-gradient pattern, 1080×1080
+  centred with black bars.
+- Microphone: the baseline already held a steady tone at about 360 Hz (about −22 dBFS
+  RMS) from an unidentified source, so audio checks must compare against a
+  baseline. The kernel has no documented audio driver yet.
+- Captured all of this as the repo skill `.agents/skills/hatos-hardware-bench`
+  (`bench.sh`, `led_trace.py`, `audio_stats.py`), linked from `.claude/skills`.

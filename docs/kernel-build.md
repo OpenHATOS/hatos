@@ -149,6 +149,11 @@ leaving `linux/` untouched. Its current tested capabilities include:
   unmodified `hatos-init` mutual-TLS RFC 5424/5425 syslog forwarding into
   Kudzu's `hatos-logd` SQLite collector).
 
+For agent-assisted checks of the physical bench (photographing the Pi and
+XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
+jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
+The bench scripts have been tested on Kudzu only.
+
 Material limits of the current Rust kernel compared to Linux:
 - Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
   USB HID input yet (planned for Milestone 2).
