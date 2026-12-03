@@ -38,6 +38,13 @@ cargo fmt --check
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.
 
+### Continuous integration
+
+`.github/workflows/ci.yml` runs `just check` on Ubuntu for every push to `main`
+and every pull request. It does not fetch the Linux submodule, build the guest
+image, or boot QEMU, so the smoke tests below remain a local step. The workflow
+is new and has not yet run on GitHub; confirm the first run before relying on it.
+
 ## Headless guest smoke test
 
 ```sh
