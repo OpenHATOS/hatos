@@ -389,6 +389,25 @@ pub struct CloneOutcome {
     pub directory: std::path::PathBuf,
     pub branch: Option<String>,
 }
+fn clone_options() -> gix::open::Options {
+    let mut permissions = gix::open::Permissions::all();
+    permissions.env.git_prefix = gix::sec::Permission::Deny;
+    permissions.env.objects = gix::sec::Permission::Deny;
+    gix::open::Options::default().permissions(permissions)
+}
+
+fn check_clone_paths(repo: &gix::Repository, stage: &std::path::Path) -> Result<()> {
+    let stage = stage.canonicalize()?;
+    let git = stage.join(".git");
+    if repo.git_dir() != git
+        || repo.common_dir() != git
+        || repo.workdir() != Some(stage.as_path())
+        || repo.index_path() != git.join("index")
+    {
+        return Err(Error::msg("clone repository paths escape staging"));
+    }
+    Ok(())
+}
 /// Clone an anonymous HTTP(S) repository into a private staging directory.
 ///
 /// # Errors
@@ -452,9 +471,17 @@ pub fn clone(
     }
     let stage = stage.ok_or_else(|| Error::msg("could not create clone staging directory"))?;
     let result = (|| -> Result<Option<String>> {
-        let repo = crate::init(&stage)?;
+        let repo = gix::ThreadSafeRepository::init_opts(
+            &stage,
+            gix::create::Kind::WithWorktree,
+            Default::default(),
+            clone_options(),
+        )?
+        .to_thread_local();
+        check_clone_paths(&repo, &stage)?;
         remote_add(&repo, "origin", url)?;
-        let repo = gix::open(&stage)?;
+        let repo = gix::open_opts(&stage, clone_options())?;
+        check_clone_paths(&repo, &stage)?;
         let outcome = receive(&repo, "origin", true)?;
         let head = outcome
             .ref_map
@@ -488,7 +515,13 @@ pub fn clone(
             });
         let branch = if head_id.is_some() { branch } else { None };
         if let (Some(branch), Some(id)) = (&branch, head_id) {
-            crate::net_safe_tree::check_tree_safe(&repo, id, &stage)?;
+            check_clone_paths(&repo, &stage)?;
+            crate::net_safe_tree::check_tree_safe(
+                &repo,
+                id,
+                repo.workdir()
+                    .ok_or_else(|| Error::msg("clone has no worktree"))?,
+            )?;
             crate::checkout(&repo, &id.to_string(), false)?;
             crate::create_branch(&repo, branch, Some(&id.to_string()))?;
             let target: gix::refs::FullName = format!("refs/heads/{branch}")
@@ -556,7 +589,7 @@ pub fn clone(
     })();
     match result {
         Ok(branch) => Ok(CloneOutcome {
-            repo: gix::open(&dest)?,
+            repo: gix::open_opts(&dest, clone_options())?,
             directory: dest,
             branch,
         }),

@@ -159,3 +159,67 @@ fn unsupported_tls_configuration_is_refused_before_connecting() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("custom CA files"));
 }
+mod http_server;
+
+#[test]
+fn clone_ignores_worktree_and_index_overrides() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(
+        root.join(".gitconfig"),
+        "[user]\n name = Test\n email = test@example.org\n",
+    )
+    .unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(root, &["init", "-q", "--bare", "r.git"]);
+    git(root, &["init", "-q", "source"]);
+    let source = root.join("source");
+    git(&source, &["config", "user.name", "Test"]);
+    git(&source, &["config", "user.email", "test@example.org"]);
+    std::fs::write(source.join("file"), "tracked").unwrap();
+    git(&source, &["add", "file"]);
+    git(&source, &["commit", "-qm", "test"]);
+    git(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
+    git(
+        root,
+        &["--git-dir=r.git", "symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let index = root.join("outside-index");
+    std::fs::write(&index, "sentinel").unwrap();
+    let server = http_server::Server::new(root.to_owned());
+    let output = Command::new(env!("CARGO_BIN_EXE_hgit"))
+        .current_dir(root)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_WORK_TREE", &outside)
+        .env("GIT_INDEX_FILE", &index)
+        .args(["clone", &server.url, "clone"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(root.join("clone/file")).unwrap(), b"tracked");
+    assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+    assert_eq!(std::fs::read(index).unwrap(), b"sentinel");
+}

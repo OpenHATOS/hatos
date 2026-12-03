@@ -64,8 +64,8 @@ impl Server {
                             if let Some((key, value)) = line.split_once(':') {
                                 match key.to_ascii_lowercase().as_str() {
                                     "content-length" => length = value.trim().parse().unwrap_or(0),
-                                    "content-type" => content_type = value.trim().to_owned(),
-                                    "git-protocol" => protocol = value.trim().to_owned(),
+                                    "content-type" => value.trim().clone_into(&mut content_type),
+                                    "git-protocol" => value.trim().clone_into(&mut protocol),
                                     _ => (),
                                 }
                             }
