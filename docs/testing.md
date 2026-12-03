@@ -134,7 +134,7 @@ git status --short
 
 The Linux checkout should be clean unless a kernel source change was intentional.
 Keep generated artifacts out of the commit. Update relevant wiki pages and
-README, then commit on `main` as described in [development workflow](development.md).
+README, then commit on the current branch as described in [development workflow](development.md).
 
 For failures, use [troubleshooting](troubleshooting.md).
 

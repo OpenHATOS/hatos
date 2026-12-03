@@ -44,7 +44,7 @@ refer to VM memory, not your workstation's files.
 
 Pages link to related pages and to the code they describe. Start a contribution
 with [AGENTS.md](../AGENTS.md); keep affected documentation updated in the same
-commit as the implementation. Work stays on `main` until the project owner
-requests otherwise. See [development workflow](development.md).
+commit as the implementation. Do not create or switch branches or worktrees unless the project owner
+directs it; commit on the current branch. See [development workflow](development.md).
 
 [Project overview](../README.md) · [Source repository](https://github.com/kerryhatcher/hatos)
