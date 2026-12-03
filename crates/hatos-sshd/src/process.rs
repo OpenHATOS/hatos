@@ -36,9 +36,10 @@ pub async fn run(
     handle: Handle,
     command: Option<String>,
     terminal: Option<(pty::Master, std::fs::File, String)>,
+    shell: &Path,
 ) -> io::Result<()> {
     let id = channel.id();
-    let mut child_command = shell_command(Path::new("/bin/brush"), command, terminal.is_some());
+    let mut child_command = shell_command(shell, command, terminal.is_some());
     // Keep the channel open until finish sends the exit status after output drains.
     let (mut ssh_input, ssh_output) = channel.split();
     let mut ssh_write = ssh_output.make_writer();

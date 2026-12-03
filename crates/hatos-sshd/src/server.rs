@@ -5,7 +5,7 @@ use russh::{
     keys::PublicKey,
     server::{self, Msg, PublicKeyOffer, Session, VerifiedPublicKey},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 struct Context {
     channel: Option<Channel<Msg>>,
     size: Option<(pty::Size, String)>,
@@ -22,12 +22,14 @@ impl Drop for Context {
 #[derive(Clone)]
 struct Server {
     authorized: Arc<Vec<PublicKey>>,
+    shell: PathBuf,
 }
 impl server::Server for Server {
     type Handler = Connection;
     fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Connection {
         Connection {
             authorized: self.authorized.clone(),
+            shell: self.shell.clone(),
             authenticated: false,
             channels: HashMap::new(),
         }
@@ -38,6 +40,7 @@ impl server::Server for Server {
 }
 struct Connection {
     authorized: Arc<Vec<PublicKey>>,
+    shell: PathBuf,
     authenticated: bool,
     channels: HashMap<ChannelId, Context>,
 }
@@ -80,8 +83,11 @@ impl Connection {
         };
         session.channel_success(id)?;
         let handle = session.handle();
+        let shell = self.shell.clone();
         let task = tokio::spawn(async move {
-            if let Err(error) = process::run(channel, handle.clone(), command, terminal).await {
+            if let Err(error) =
+                process::run(channel, handle.clone(), command, terminal, &shell).await
+            {
                 let _ = handle
                     .extended_data(id, 1, format!("{error}\n").into_bytes())
                     .await;
@@ -228,7 +234,6 @@ pub(crate) fn load_authorized_keys(
     Ok(authorized)
 }
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use russh::server::Server as _;
     let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
         "/etc/ssh/authorized_keys",
     ))?);
@@ -249,8 +254,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 22)).await?;
     eprintln!("SSH READY: 0.0.0.0:22 user=hatos public-key-only");
     hatos_service::ready()?;
-    Server { authorized }
-        .run_on_socket(Arc::new(config), &listener)
+    serve(
+        listener,
+        Arc::new(config),
+        authorized,
+        PathBuf::from("/bin/brush"),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn serve(
+    listener: tokio::net::TcpListener,
+    config: Arc<server::Config>,
+    authorized: Arc<Vec<PublicKey>>,
+    shell: PathBuf,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use russh::server::Server as _;
+    Server { authorized, shell }
+        .run_on_socket(config, &listener)
         .await?;
     Ok(())
 }
@@ -266,6 +288,7 @@ mod tests {
             russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
         let connection = Connection {
             authorized: Arc::new(vec![trusted.public_key().clone()]),
+            shell: PathBuf::from("/bin/brush"),
             authenticated: false,
             channels: HashMap::new(),
         };
