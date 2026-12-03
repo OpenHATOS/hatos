@@ -44,6 +44,16 @@ struct Connection {
     authenticated: bool,
     channels: HashMap<ChannelId, Context>,
 }
+fn session_open_reply(
+    authenticated: bool,
+    channel_count: usize,
+) -> Result<(), russh::ChannelOpenFailure> {
+    if !authenticated || channel_count >= 8 {
+        Err(russh::ChannelOpenFailure::AdministrativelyProhibited)
+    } else {
+        Ok(())
+    }
+}
 impl Connection {
     fn allowed(&self, user: &str, key: &PublicKey) -> bool {
         user == "hatos"
@@ -56,9 +66,7 @@ impl Connection {
         &mut self,
         register: impl FnOnce(&mut Self),
     ) -> Result<(), russh::ChannelOpenFailure> {
-        if !self.authenticated || self.channels.len() >= 8 {
-            return Err(russh::ChannelOpenFailure::AdministrativelyProhibited);
-        }
+        session_open_reply(self.authenticated, self.channels.len())?;
         register(self);
         Ok(())
     }
