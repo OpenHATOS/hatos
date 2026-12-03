@@ -283,6 +283,10 @@ mod tests {
                 assert_eq!(message(&e, HOST).split_whitespace().nth(1), Some("-"));
             }
         }
+    }
+
+    mod robustness {
+        use super::*;
 
         #[test]
         fn a_failed_send_keeps_the_cursor() {
@@ -296,10 +300,6 @@ mod tests {
             }
             assert_eq!(cursor, 4);
         }
-    }
-
-    mod robustness {
-        use super::*;
 
         #[test]
         fn an_empty_page_sends_nothing() {
@@ -394,17 +394,23 @@ mod tests {
             let progress = AtomicU64::new(0);
             let t0 = Instant::now();
             let mut pauses = 0;
+            let mut readings = 0;
             assert!(wait_delivered(
                 &progress,
                 3,
                 t0 + Duration::from_millis(200),
-                || t0,
+                || {
+                    readings += 1;
+                    assert!(readings <= 4, "polling exceeded the deadline");
+                    t0 + Duration::from_millis(50 * readings)
+                },
                 || {
                     pauses += 1;
                     progress.fetch_add(1, Ordering::Release);
                 }
             ));
             assert_eq!(pauses, 3);
+            assert_eq!(readings, 3);
         }
 
         #[test]
@@ -419,6 +425,7 @@ mod tests {
                 t0 + Duration::from_millis(200),
                 || {
                     readings += 1;
+                    assert!(readings <= 4, "polling exceeded the deadline");
                     t0 + Duration::from_millis(50 * readings)
                 },
                 || pauses += 1
