@@ -5,7 +5,10 @@
 )]
 
 use crate::{arch, drivers, sync::IrqSpinLock};
-use core::fmt::{self, Write};
+use core::{
+    fmt::{self, Write},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use kernel_core::{dtb::DEFAULT_PL011_BASE, ring::RingBuf};
 
 const DR: usize = 0x00;
@@ -89,9 +92,9 @@ impl Pl011 {
         Some((self.read_reg(DR) & 0xff) as u8)
     }
 
-    /// Clear PL011 interrupt status flags.
-    pub fn clear_irqs(&self) {
-        self.write_reg(ICR, 0x7ff);
+    /// Clear PL011 receive and receive-timeout interrupt flags (`RXIC | RTIC`).
+    pub fn clear_rx_irqs(&self) {
+        self.write_reg(ICR, IMSC_RXIM | IMSC_RTIM);
     }
 
     #[inline]
@@ -133,46 +136,98 @@ impl Write for Pl011 {
     }
 }
 
-/// Global IRQ-safe serial console protected by [`IrqSpinLock`].
+/// Non-IRQ-disabling TX spinlock so 115200-baud TX FIFO waits never mask PL011 RX IRQ 57.
+static TX_LOCK: AtomicBool = AtomicBool::new(false);
+
 #[expect(
     clippy::cast_possible_truncation,
     reason = "hatos-kernel targets 64-bit AArch64 where usize is 64 bits"
 )]
-pub static CONSOLE: IrqSpinLock<Pl011> = IrqSpinLock::new(Pl011::new(DEFAULT_PL011_BASE as usize));
+static UART_BASE: AtomicUsize = AtomicUsize::new(DEFAULT_PL011_BASE as usize);
+static UART_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 static RX_QUEUE: IrqSpinLock<Option<RingBuf>> = IrqSpinLock::new(None);
 
+struct TxGuard;
+
+impl TxGuard {
+    fn lock() -> Self {
+        while TX_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        TX_LOCK.store(false, Ordering::Release);
+    }
+}
+
+fn current_uart() -> Pl011 {
+    Pl011 {
+        base: UART_BASE.load(Ordering::Acquire),
+        initialized: UART_INITIALIZED.load(Ordering::Acquire),
+    }
+}
+
 /// Initialize or rebind the global PL011 console.
 pub fn init_console(base: usize) {
-    CONSOLE.lock().init(base);
+    let _tx = TxGuard::lock();
+    let mut uart = Pl011::new(base);
+    uart.init(base);
+    UART_BASE.store(base, Ordering::Release);
+    UART_INITIALIZED.store(true, Ordering::Release);
 }
 
 /// Allocate the RX ring buffer and unmask PL011 RX interrupts on BCM2835 IRQ 57.
 pub fn init_rx() {
     *RX_QUEUE.lock() = Some(RingBuf::new(4096));
-    CONSOLE.lock().enable_rx_irq();
+    let _tx = TxGuard::lock();
+    let mut uart = current_uart();
+    uart.enable_rx_irq();
     drivers::irq::enable_uart0_irq();
 }
 
 /// Drain the hardware RX FIFO into the software queue (invoked by IRQ 57 and polling paths).
+///
+/// Never acquires the TX lock so RX IRQ 57 can preempt slow serial TX without deadlocking.
 pub fn drain_rx() {
+    if !UART_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let uart = current_uart();
+    let mut queue_guard = RX_QUEUE.lock();
     let mut tmp = [0u8; 64];
     let mut n = 0usize;
-    {
-        let console = CONSOLE.lock();
-        while n < tmp.len() {
-            let Some(byte) = console.try_read_hw() else {
-                break;
-            };
-            tmp[n] = if byte == b'\r' { b'\n' } else { byte };
-            n += 1;
-        }
-        console.clear_irqs();
+    while n < tmp.len() {
+        let Some(byte) = uart.try_read_hw() else {
+            break;
+        };
+        tmp[n] = if byte == b'\r' { b'\n' } else { byte };
+        n += 1;
     }
+    uart.clear_rx_irqs();
     if n > 0
-        && let Some(queue) = RX_QUEUE.lock().as_mut()
+        && let Some(queue) = queue_guard.as_mut()
     {
         let _ = queue.write(&tmp[..n]);
+    }
+}
+
+/// Write raw console bytes (translating `\n` -> `\r\n`) without masking IRQs.
+pub fn write_bytes(src: &[u8]) {
+    let _tx = TxGuard::lock();
+    let mut uart = current_uart();
+    for &byte in src {
+        if byte == b'\n' {
+            uart.write_byte(b'\r');
+        }
+        uart.write_byte(byte);
     }
 }
 
@@ -194,8 +249,9 @@ pub fn read_rx(dst: &mut [u8]) -> usize {
 
 /// Formatted write helper invoked by `kprint!` / `kprintln!`.
 pub fn _print(args: fmt::Arguments<'_>) {
-    let mut console = CONSOLE.lock();
-    let _ = console.write_fmt(args);
+    let _tx = TxGuard::lock();
+    let mut uart = current_uart();
+    let _ = uart.write_fmt(args);
 }
 
 #[macro_export]

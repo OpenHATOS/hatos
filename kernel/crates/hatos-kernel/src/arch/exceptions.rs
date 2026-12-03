@@ -93,8 +93,13 @@ extern "C" fn handle_el1_irq(_frame: &mut TrapFrame) {
 extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
     let ec = (frame.esr_el1 >> 26) & 0x3f;
     if ec == EC_SVC64 {
+        // Keep peripheral IRQs (e.g. PL011 UART RX) serviced during slow syscalls
+        // such as serial console writes or `execve` ELF loading; `RESTORE_TRAP_FRAME`
+        // masks IRQs before restoring `ELR_EL1`/`SPSR_EL1`.
+        arch::irq_enable();
         syscall::dispatch(frame);
         sched::check_pending_signals();
+        let _ = arch::irq_save_disable();
         return;
     }
     kprintln!(
@@ -161,6 +166,7 @@ global_asm!(
     .endm
 
     .macro RESTORE_TRAP_FRAME
+        msr     daifset, #2
         ldp     x11, x12, [sp, #(32 * 8)]
         msr     elr_el1, x11
         msr     spsr_el1, x12

@@ -132,6 +132,7 @@ switch_context:
     .type child_ret_from_fork, %function
 child_ret_from_fork:
     bl      sched_after_switch
+    msr     daifset, #2
     ldp     x11, x12, [sp, #(32 * 8)]
     msr     elr_el1, x11
     msr     spsr_el1, x12

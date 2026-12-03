@@ -1058,20 +1058,16 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
 /// # Errors
 /// Returns `-EAGAIN`, `-EPIPE`, `-ENOSPC`, or `-EBADF`.
 pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
-    use crate::drivers::pl011::Console;
+    if matches!(&*file.object.lock(), FileObject::Console) {
+        // Write to PL011 without holding any IRQ-disabling lock so RX IRQ 57
+        // stays active across slow 115200-baud TX FIFO waits.
+        drivers::pl011::write_bytes(src);
+        return Ok(src.len());
+    }
 
     let mut obj = file.object.lock();
     match &mut *obj {
-        FileObject::Console => {
-            let mut console = drivers::pl011::CONSOLE.lock();
-            for &byte in src {
-                if byte == b'\n' {
-                    console.write_byte(b'\r');
-                }
-                console.write_byte(byte);
-            }
-            Ok(src.len())
-        }
+        FileObject::Console => unreachable!(),
         FileObject::Null | FileObject::Tty1 => Ok(src.len()),
         FileObject::MemFile { mount, ino, offset } => {
             let mut guard = VFS.lock();
