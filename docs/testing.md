@@ -86,7 +86,8 @@ replies, timeouts, and client socket cleanup in temporary directories. The clien
 removes a stale socket at its PID-derived path before binding.
 
 Network host tests cover interface-name validation, ioctl argument encoding,
-missing-interface failures, and TCP/UDP probes using loopback fixtures. The
+missing-interface failures, and TCP/UDP probes using loopback fixtures with a
+five-second deadline. The
 address ioctl may return either permission denied or missing device, depending
 on the caller’s capabilities. These tests do not configure a guest network.
 

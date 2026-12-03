@@ -125,7 +125,7 @@ process guards, dependency invariants, failures, and process-group cleanup.
 Telemetry tests cover fake-root sampling, invalid counters, and bounded readings.
 Catalog tests check app metadata and exact launch allowlist lookup.
 `hatosctl` tests cover command parsing, output formatting, and fake PID 1 replies.
-Network tests cover ioctl argument encoding and TCP/UDP probes on loopback.
+Network tests cover ioctl argument encoding and TCP/UDP probes with bounded loopback fixtures.
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
