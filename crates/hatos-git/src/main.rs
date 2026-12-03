@@ -54,7 +54,7 @@ enum Command {
         /// Compare the index with HEAD instead of the working tree with the index
         #[arg(long, alias = "staged")]
         cached: bool,
-        paths: Vec<PathBuf>,
+        args: Vec<std::ffi::OsString>,
     },
     /// List branches, or create one
     Branch {
@@ -69,6 +69,22 @@ enum Command {
         create: bool,
         target: String,
     },
+}
+
+fn diff_args() -> Vec<std::ffi::OsString> {
+    let mut boundary = false;
+    let raw: Vec<_> = std::env::args_os()
+        .skip_while(|a| a != "diff")
+        .skip(1)
+        .filter(|a| {
+            if a == "--" {
+                boundary = true;
+                return true;
+            }
+            boundary || (a != "--cached" && a != "--staged")
+        })
+        .collect();
+    raw
 }
 
 fn run(args: Args) -> Result<()> {
@@ -137,8 +153,9 @@ fn run(args: Args) -> Result<()> {
                 }
             }
         }
-        Command::Diff { cached, paths } => {
-            print!("{}", hatos_git::diff(&repo, cached, &paths, &cwd)?);
+        Command::Diff { cached, args: _ } => {
+            let raw = diff_args();
+            print!("{}", hatos_git::revision_diff(&repo, &cwd, cached, &raw)?);
         }
         Command::Branch {
             name: Some(name),

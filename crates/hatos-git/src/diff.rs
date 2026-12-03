@@ -46,7 +46,7 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|b| *b == 0)
 }
 
-fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
+pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
     if let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
         && old.executable == new.executable
@@ -111,7 +111,11 @@ fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> 
     Ok(out)
 }
 
-fn blob_side(repo: &gix::Repository, id: gix::ObjectId, executable: bool) -> Result<Side> {
+pub(crate) fn blob_side(
+    repo: &gix::Repository,
+    id: gix::ObjectId,
+    executable: bool,
+) -> Result<Side> {
     Ok(Side {
         bytes: repo.find_blob(id)?.data.clone(),
         executable,

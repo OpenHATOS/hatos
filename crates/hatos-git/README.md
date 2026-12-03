@@ -18,7 +18,7 @@ replacement for `git`: it covers the local workflow below and nothing else.
 | `hgit tag [-l] [-d NAME...] [-f] [-a] [-m MSG] [NAME [REV]]` | List, create or delete tags |
 | `hgit rm [--cached] [-r] [-f] [-q] PATH...` | Remove tracked files |
 | `hgit restore [-W] [-S] [-s REV] PATH...` | Restore tracked files from the index or a revision |
-| `hgit diff [--cached] [PATH...]` | Unified diff of the working tree (or staged changes) |
+| `hgit diff [--cached] [REV [REV]] [--] [PATH...]` | Unified diff of the working tree (or staged changes) |
 | `hgit branch [NAME [START]]` | List branches, or create one |
 | `hgit checkout [-b] TARGET` | Switch to a branch or commit, or create and switch to a branch |
 
@@ -40,7 +40,7 @@ dangling symbolic links.
 - **No network.** There is no clone, fetch, push or remote handling. Moving work
   on or off a device needs another route, for example SSH file copy.
 - **Missing commands:** merge, rebase, reset, stash, mv,
-  cherry-pick, blame, and `diff` between two commits.
+  cherry-pick, blame, and revert.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
   not reported.
 - **Files are written byte for byte.** There is no line-ending conversion, no

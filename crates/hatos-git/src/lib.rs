@@ -88,3 +88,6 @@ pub use tag::{create_tag, delete_tag, tags};
 
 mod amend;
 pub use amend::amend;
+
+mod revdiff;
+pub use revdiff::revision_diff;

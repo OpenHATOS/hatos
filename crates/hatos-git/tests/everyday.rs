@@ -231,3 +231,43 @@ fn amend_keeps_author_parent_and_message() {
             .contains("commit (amend): second")
     );
 }
+
+#[test]
+fn revision_diff_matches_git_for_tree_and_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap()
+    };
+    assert!(run("git", &["init"]).status.success());
+    fs::write(dir.path().join("a"), "one\n").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    assert!(run("git", &["commit", "-m", "first"]).status.success());
+    fs::write(dir.path().join("a"), "two\n").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    assert!(run("git", &["commit", "-m", "second"]).status.success());
+    for args in [
+        &["diff", "HEAD~1", "HEAD"][..],
+        &["diff", "HEAD~1..HEAD"][..],
+        &["diff", "HEAD~1"][..],
+        &["diff", "--cached", "HEAD~1"][..],
+        &["diff", "HEAD", "--", "missing"][..],
+    ] {
+        let actual = run(env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(
+            actual.status.success(),
+            "{}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
+        assert_eq!(actual.stdout, run("git", args).stdout, "{args:?}");
+    }
+}
