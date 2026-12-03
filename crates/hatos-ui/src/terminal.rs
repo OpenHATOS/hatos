@@ -499,13 +499,6 @@ mod tests {
         use super::*;
 
         #[test]
-        fn a_read_error_is_returned() {
-            let mut session = session(vec![Err(io::Error::other("bad"))], vec![], b"");
-            let error = session.pump(|_| panic!("unexpected view")).unwrap_err();
-            assert_eq!(error.to_string(), "bad");
-        }
-
-        #[test]
         fn unmapped_or_non_letter_control_keys_send_nothing() {
             assert_eq!(key_bytes(0, false, false, false), None);
             assert_eq!(key_bytes(255, false, false, false), None);
@@ -527,6 +520,13 @@ mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn a_read_error_is_returned() {
+            let mut session = session(vec![Err(io::Error::other("bad"))], vec![], b"");
+            let error = session.pump(|_| panic!("unexpected view")).unwrap_err();
+            assert_eq!(error.to_string(), "bad");
+        }
 
         #[test]
         fn eio_closes_the_session() {

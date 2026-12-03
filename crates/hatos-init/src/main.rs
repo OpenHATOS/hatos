@@ -344,6 +344,16 @@ mod tests {
             ); // characterize std
         }
         #[test]
+        fn boot_target_does_not_match_lookalikes() {
+            for input in ["xhatos.target=y", "hatos.target", "hatos.gui=10"] {
+                assert_eq!(boot_target(input), "console.target");
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+
+        #[test]
         fn a_failed_forwarder_start_is_journaled() {
             let dir = tempfile::tempdir().unwrap();
             let manager = manager(dir.path());
@@ -358,6 +368,7 @@ mod tests {
                 "Syslog forwarding disabled: no credentials"
             );
         }
+
         #[test]
         fn a_poweroff_error_is_returned_after_shutdown_is_recorded() {
             let dir = tempfile::tempdir().unwrap();
@@ -375,15 +386,6 @@ mod tests {
             assert_eq!(last_message(&manager), "System shutdown complete");
             assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         }
-        #[test]
-        fn boot_target_does_not_match_lookalikes() {
-            for input in ["xhatos.target=y", "hatos.target", "hatos.gui=10"] {
-                assert_eq!(boot_target(input), "console.target");
-            }
-        }
-    }
-    mod robustness {
-        use super::*;
         #[test]
         fn absent_options_have_no_side_effects() {
             let dir = tempfile::tempdir().unwrap();

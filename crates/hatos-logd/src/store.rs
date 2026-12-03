@@ -804,25 +804,6 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn the_uuid_form_is_no_longer_deduplicated() {
-            let dir = tempfile::tempdir().unwrap();
-            let mut store = Store::open(dir.path()).unwrap();
-            let wire = frame("hatos-00112233-4455-6677-8899-aabbccddeeff", 7);
-            store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
-            store.insert_at(&[wire], 0).unwrap();
-            assert_eq!(count(&store, "logs"), 2);
-            let nulls: i64 = store
-                .db
-                .query_row(
-                    "SELECT count(*) FROM logs WHERE sequence IS NULL",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            assert_eq!(nulls, 2);
-        }
-
-        #[test]
         fn malformed_headers_are_rejected() {
             let base = format!(
                 "<14>1 2023-11-14T22:13:20.000Z {HOST} sshd.service 42 stdout [meta sequenceId=\"7\"] hello"
@@ -893,6 +874,25 @@ pub(crate) mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn the_uuid_form_is_no_longer_deduplicated() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let wire = frame("hatos-00112233-4455-6677-8899-aabbccddeeff", 7);
+            store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
+            store.insert_at(&[wire], 0).unwrap();
+            assert_eq!(count(&store, "logs"), 2);
+            let nulls: i64 = store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM logs WHERE sequence IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(nulls, 2);
+        }
 
         #[test]
         fn a_pending_queue_is_resumed_with_the_same_rows_and_name() {

@@ -158,10 +158,6 @@ mod tests {
     mod negative {
         use super::*;
         #[test]
-        fn search_text_formats_errors() {
-            assert_eq!(search_text(Err("boom".into())), "Search failed: boom");
-        }
-        #[test]
         fn a_rejected_root_uses_the_wrapper_message() {
             assert_eq!(
                 search_text(hatos_fff::search(Path::new("/"), "x", 16)),
@@ -182,6 +178,11 @@ mod tests {
     }
     mod robustness {
         use super::*;
+
+        #[test]
+        fn search_text_formats_errors() {
+            assert_eq!(search_text(Err("boom".into())), "Search failed: boom");
+        }
         #[test]
         fn an_empty_directory_has_a_message_instead_of_a_blank_listing() {
             let dir = tempfile::tempdir().unwrap();

@@ -56,6 +56,14 @@ mod tests {
         }
     }
     mod robustness {
+
+        #[test]
+        fn report_prefixes_other_errors() {
+            assert_eq!(
+                super::super::report(Err(std::io::Error::other("x").into())),
+                Some("fff: x".into())
+            );
+        }
         #[test]
         fn report_treats_a_broken_pipe_as_success() {
             assert_eq!(
@@ -63,15 +71,6 @@ mod tests {
                     std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
                 )),
                 None
-            );
-        }
-    }
-    mod negative {
-        #[test]
-        fn report_prefixes_other_errors() {
-            assert_eq!(
-                super::super::report(Err(std::io::Error::other("x").into())),
-                Some("fff: x".into())
             );
         }
     }

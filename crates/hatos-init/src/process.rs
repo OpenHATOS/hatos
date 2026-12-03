@@ -152,20 +152,6 @@ mod tests {
             }
         }
         #[test]
-        fn poweroff_syncs_before_reboot_and_returns_the_reboot_error() {
-            let calls = std::cell::RefCell::new(Vec::new());
-            let error = poweroff_with(
-                || calls.borrow_mut().push("sync"),
-                || {
-                    calls.borrow_mut().push("reboot");
-                    io::Error::from_raw_os_error(libc::EPERM)
-                },
-            )
-            .unwrap_err();
-            assert_eq!(*calls.borrow(), ["sync", "reboot"]);
-            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
-        }
-        #[test]
         fn signal_group_refuses_pid_0_1_and_values_above_i32_max() {
             for pid in [0, 1, 2_147_483_648, u32::MAX] {
                 let called = std::cell::Cell::new(false);
@@ -180,6 +166,21 @@ mod tests {
     }
     mod robustness {
         use super::*;
+
+        #[test]
+        fn poweroff_syncs_before_reboot_and_returns_the_reboot_error() {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = poweroff_with(
+                || calls.borrow_mut().push("sync"),
+                || {
+                    calls.borrow_mut().push("reboot");
+                    io::Error::from_raw_os_error(libc::EPERM)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(*calls.borrow(), ["sync", "reboot"]);
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        }
         #[test]
         fn a_failing_clock_syscall_is_returned() {
             let error = seed_clock_with(1_577_836_800, |_| {
