@@ -549,6 +549,7 @@ pub mod input;
 /// Returns an error if peer credentials cannot be read or converted.
 pub fn admit_client(
     client: &Client,
+    stream: &std::os::unix::net::UnixStream,
     handle: &DisplayHandle,
     apps: &HashMap<String, Running>,
     state: &mut State,
@@ -567,6 +568,7 @@ pub fn admit_client(
         state.windows.insert(client.id(), window);
     } else {
         log("APP REJECT: unexpected Wayland client PID");
+        stream.shutdown(std::net::Shutdown::Both)?;
         handle.backend_handle().kill_client(
             client.id(),
             wayland_server::backend::DisconnectReason::ConnectionClosed,

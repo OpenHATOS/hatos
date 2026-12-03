@@ -89,8 +89,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut discovery = Instant::now();
     loop {
         while let Ok((stream, _)) = listener.accept() {
+            let admission_stream = stream.try_clone()?;
             let client = display.handle().insert_client(stream, Arc::new(()))?;
-            admit_client(&client, &handle, &apps, &mut state, &mut diagnostic)?;
+            admit_client(
+                &client,
+                &admission_stream,
+                &handle,
+                &apps,
+                &mut state,
+                &mut diagnostic,
+            )?;
         }
         launch_requests(
             &control,

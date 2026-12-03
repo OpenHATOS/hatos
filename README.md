@@ -298,3 +298,5 @@ The compositor processes at most 32 launch requests per loop iteration.
 Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
 
 Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
+
+Unknown client connections are shut down immediately before backend cleanup.

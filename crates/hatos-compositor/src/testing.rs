@@ -1214,10 +1214,11 @@ mod admission {
         #[test]
         fn unexpected_client_is_logged_and_disconnected_without_ending_session() {
             use std::io::Read as _;
-            let display = wayland_server::Display::<State>::new().unwrap();
+            let mut display = wayland_server::Display::<State>::new().unwrap();
             let handle = display.handle();
             let (server, mut peer) = UnixStream::pair().unwrap();
             peer.set_nonblocking(true).unwrap();
+            let admission_stream = server.try_clone().unwrap();
             let client = display
                 .handle()
                 .insert_client(server, Arc::new(()))
@@ -1226,6 +1227,7 @@ mod admission {
             let mut messages = Vec::new();
             let result = admit_client(
                 &client,
+                &admission_stream,
                 &handle,
                 &HashMap::new(),
                 &mut state,
@@ -1234,9 +1236,11 @@ mod admission {
             assert!(result.is_ok(), "{result:?}");
             assert_eq!(messages, ["APP REJECT: unexpected Wayland client PID"]);
             assert!(state.windows.is_empty());
+            drop(client);
             let deadline = Instant::now() + Duration::from_secs(2);
             let mut byte = [0];
             loop {
+                display.dispatch_clients(&mut state).unwrap();
                 match peer.read(&mut byte) {
                     Ok(0) => break,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
