@@ -260,3 +260,5 @@ They also exercise hostile damage, truncated pool files, server-observed disconn
 The compositor rejects presentation damage rectangles outside the display bounds.
 
 Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+
+Launched UI applications do not inherit the service readiness notification socket.

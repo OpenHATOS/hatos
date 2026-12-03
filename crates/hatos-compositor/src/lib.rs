@@ -565,7 +565,8 @@ fn app_command(program: &str, app: &str) -> std::process::Command {
         .env("XDG_RUNTIME_DIR", "/run/hatos")
         .env("WAYLAND_DISPLAY", "wayland-0")
         .env("HATOS_UI_BACKEND", "wayland")
-        .env("HATOS_APP_ID", app);
+        .env("HATOS_APP_ID", app)
+        .env_remove("NOTIFY_SOCKET");
     command
 }
 /// # Errors
