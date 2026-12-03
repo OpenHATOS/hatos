@@ -63,8 +63,8 @@ on the host. The new commands have not yet been tested in a guest.
 - **Revision diffs** refuse unmerged index paths and symbolic tags are unsupported.
 - **Show merge commits** prints the header and message without a diff.
 - **Amend** retains the author and parents but drops signatures and other extra headers.
-- **Restore file/directory transitions** are not supported and are refused before
-  changing files.
+- **Restore file/directory transitions** between the original index and source
+  are not supported and are refused before changing the index or files.
 - **Diff worktree paths** reject symbolic-link parent directories; leaf links are
   read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,

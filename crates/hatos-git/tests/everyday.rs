@@ -625,3 +625,44 @@ fn mixed_stage_gitlinks_refuse_rm_and_mv() {
         assert_eq!(fs::read(p.join("src")).unwrap(), b"source");
     }
 }
+
+#[test]
+fn restore_refuses_both_index_tree_file_directory_transitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::create_dir(p.join("d")).unwrap();
+    fs::write(p.join("d/a"), b"old descendant").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    support::ok(p, "git", &["commit", "-m", "directory"]);
+    fs::remove_dir_all(p.join("d")).unwrap();
+    fs::write(p.join("d"), b"new file").unwrap();
+    support::ok(p, "git", &["add", "-A"]);
+    support::ok(p, "git", &["commit", "-m", "file"]);
+    fs::remove_file(p.join("d")).unwrap();
+    fs::create_dir(p.join("d")).unwrap();
+    fs::write(p.join("d/a"), b"untracked sentinel").unwrap();
+    let before = fs::read(p.join(".git/index")).unwrap();
+    let result = support::run(
+        p,
+        env!("CARGO_BIN_EXE_hgit"),
+        &["restore", "-W", "-S", "-s", "HEAD~1", "d"],
+    );
+    assert!(!result.status.success());
+    assert_eq!(fs::read(p.join(".git/index")).unwrap(), before);
+    assert_eq!(fs::read(p.join("d/a")).unwrap(), b"untracked sentinel");
+
+    fs::remove_dir_all(p.join("d")).unwrap();
+    support::ok(p, "git", &["read-tree", "HEAD~1"]);
+    fs::write(p.join("sentinel"), b"untouched").unwrap();
+    let before = fs::read(p.join(".git/index")).unwrap();
+    let result = support::run(
+        p,
+        env!("CARGO_BIN_EXE_hgit"),
+        &["restore", "-W", "-S", "-s", "HEAD", "d"],
+    );
+    assert!(!result.status.success());
+    assert_eq!(fs::read(p.join(".git/index")).unwrap(), before);
+    assert!(!p.join("d").exists());
+    assert_eq!(fs::read(p.join("sentinel")).unwrap(), b"untouched");
+}

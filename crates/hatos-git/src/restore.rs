@@ -74,6 +74,20 @@ pub fn restore(
     let mut candidates: BTreeSet<String> = original.keys().cloned().collect();
     candidates.extend(source.keys().cloned());
     let selected = pathspec::select(&specs, &candidates, true)?;
+    if tree_backed {
+        for path in &selected {
+            let overlaps = |other: &String| {
+                other != path && (commit::matches(path, other) || commit::matches(other, path))
+            };
+            if (original.contains_key(path) && source.keys().any(overlaps))
+                || (source.contains_key(path) && original.keys().any(overlaps))
+            {
+                return Err(Error::msg(format!(
+                    "restore: path {path} changes between file and directory; not supported"
+                )));
+            }
+        }
+    }
     if options.staged {
         let mut proposed: BTreeSet<_> = original
             .keys()
