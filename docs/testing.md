@@ -91,6 +91,10 @@ five-second deadline. The
 address ioctl may return either permission denied or missing device, depending
 on the caller’s capabilities. These tests do not configure a guest network.
 
+Shell host tests run the actual binary with temporary files and bounded process
+deadlines. They cover command output, error exits, interactive recovery, whitespace
+parsing, long input, and EOF. They do not establish guest boot behavior.
+
 For a focused iteration:
 
 ```sh
