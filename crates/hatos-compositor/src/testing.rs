@@ -11,11 +11,11 @@ use wayland_client::{
     protocol::{
         wl_buffer as cb, wl_callback as callback, wl_compositor as cc, wl_keyboard as keyboard,
         wl_pointer as pointer, wl_registry, wl_seat as seat, wl_shm as cs, wl_shm_pool as cp,
-        wl_surface as c_surface,
+        wl_surface as c_surface, wl_touch,
     },
 };
 use wayland_protocols::xdg::shell::client::{
-    xdg_surface as xs, xdg_toplevel as top, xdg_wm_base as wm,
+    xdg_popup, xdg_positioner, xdg_surface as xs, xdg_toplevel as top, xdg_wm_base as wm,
 };
 
 #[derive(Default)]
@@ -174,7 +174,10 @@ ignore_client!(
     cp::WlShmPool,
     c_surface::WlSurface,
     wm::XdgWmBase,
-    seat::WlSeat
+    seat::WlSeat,
+    wl_touch::WlTouch,
+    xdg_popup::XdgPopup,
+    xdg_positioner::XdgPositioner
 );
 
 struct TestSession {
@@ -561,7 +564,7 @@ mod tests {
         use super::*;
         use wayland_client::{DispatchError, Proxy, backend::WaylandError};
 
-        fn error_and_peer(
+        pub(super) fn error_and_peer(
             mut s: TestSession,
             mut peer: Peer,
             object: u32,
@@ -698,6 +701,126 @@ mod tests {
         }
 
         #[test]
+        fn buffer_before_configure_ack() {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let (surface, _) = s.surface();
+            let buffer = s.shm_buffer(cs::Format::Rgb565);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            error_and_peer(
+                s,
+                peer,
+                surface.id().protocol_id(),
+                "wl_surface",
+                3,
+                "buffer committed before configure ack",
+            );
+
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let (surface, xdg) = s.surface();
+            xdg.ack_configure(s.events.serials[0].wrapping_add(1));
+            s.pump().unwrap();
+            assert!(!s.state.windows[&s.id].configured);
+            let buffer = s.shm_buffer(cs::Format::Rgb565);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            error_and_peer(
+                s,
+                peer,
+                surface.id().protocol_id(),
+                "wl_surface",
+                3,
+                "buffer committed before configure ack",
+            );
+        }
+
+        #[test]
+        fn second_xdg_surface_popup_and_touch_are_refused() {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let _ = s.surface();
+            let q = s.queue.handle();
+            let surface = s.events.compositor.as_ref().unwrap().create_surface(&q, ());
+            let xdg = s
+                .events
+                .wm
+                .as_ref()
+                .unwrap()
+                .get_xdg_surface(&surface, &q, ());
+            error_and_peer(
+                s,
+                peer,
+                xdg.id().protocol_id(),
+                "xdg_surface",
+                0,
+                "one surface per app supported",
+            );
+
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let (_, xdg) = s.surface();
+            let q = s.queue.handle();
+            let positioner = s.events.wm.as_ref().unwrap().create_positioner(&q, ());
+            let popup = xdg.get_popup(None, &positioner, &q, ());
+            error_and_peer(
+                s,
+                peer,
+                popup.id().protocol_id(),
+                "xdg_popup",
+                0,
+                "popups unsupported",
+            );
+
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let touch = s
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_touch(&s.queue.handle(), ());
+            error_and_peer(
+                s,
+                peer,
+                touch.id().protocol_id(),
+                "wl_touch",
+                0,
+                "touch not advertised",
+            );
+        }
+
+        #[test]
+        fn client_with_no_window_entry_gets_unknown_session() {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            s.state.windows.remove(&s.id);
+            let q = s.queue.handle();
+            let surface = s.events.compositor.as_ref().unwrap().create_surface(&q, ());
+            surface.damage(1, 1, 2, 2);
+            surface.commit();
+            s.pump().unwrap();
+            assert!(!s.state.windows.contains_key(&s.id));
+            assert_eq!(s.state.damage, [] as [Rect; 0]);
+            assert_eq!(s.state.frame_count, 0);
+            let xdg = s
+                .events
+                .wm
+                .as_ref()
+                .unwrap()
+                .get_xdg_surface(&surface, &q, ());
+            error_and_peer(
+                s,
+                peer,
+                xdg.id().protocol_id(),
+                "xdg_surface",
+                0,
+                "unknown session",
+            );
+        }
+
+        #[test]
         fn pool_resize_is_refused() {
             let mut s = TestSession::new("bad");
             let peer = s.peer("healthy");
@@ -716,6 +839,58 @@ mod tests {
                 "wl_shm_pool",
                 1,
                 "pool resizing unsupported in this proof of concept",
+            );
+        }
+    }
+    mod robustness {
+        use super::*;
+        use wayland_client::Proxy;
+
+        #[test]
+        fn client_truncates_its_pool_file_after_buffer_creation() {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let (surface, xdg) = s.surface();
+            xdg.ack_configure(*s.events.serials.last().unwrap());
+            let file = TestSession::memfd_pool(2048 * 768);
+            let buffer = s.shm_buffer_from_file(cs::Format::Rgb565, &file);
+            s.pump().unwrap();
+            file.set_len(0).unwrap();
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            super::negative::error_and_peer(
+                s,
+                peer,
+                surface.id().protocol_id(),
+                "wl_surface",
+                2,
+                "failed to fill whole buffer",
+            );
+        }
+
+        #[test]
+        fn hostile_damage_values_are_clipped() {
+            let mut s = TestSession::new("app");
+            let (surface, xdg) = s.surface();
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            s.state.damage.clear();
+            surface.damage_buffer(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+            surface.damage_buffer(i32::MAX, 0, i32::MAX, 1);
+            surface.damage_buffer(0, 0, -1, -1);
+            surface.damage_buffer(i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+            surface.damage_buffer(1023, 767, i32::MAX, i32::MAX);
+            let buffer = s.shm_buffer(cs::Format::Rgb565);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.commit();
+            s.pump().unwrap();
+            assert_eq!(
+                s.state.damage,
+                vec![Rect {
+                    x: 1023,
+                    y: 767,
+                    width: 1,
+                    height: 1
+                }]
             );
         }
     }

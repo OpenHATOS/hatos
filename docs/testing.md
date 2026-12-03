@@ -254,4 +254,4 @@ Nextest terminates `hatos-sshd` tests exceeding three seconds, except the 10 MB 
 
 The compositor host suite uses the same global registration as the guest and paired Unix streams and temporary shared-memory files to exercise positive Wayland protocol flows, presentation, focus, and input without a framebuffer or QEMU.
 
-The compositor host tests check that invalid shared-memory pools and buffers return protocol errors without terminating a healthy client on the same display.
+The compositor host tests check that invalid shared-memory pools, buffers, and session requests return protocol errors without terminating a healthy client on the same display.

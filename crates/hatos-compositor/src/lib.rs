@@ -13,14 +13,14 @@ use std::{
 #[cfg(not(test))]
 use std::{fs::OpenOptions, io::Write};
 use wayland_protocols::xdg::shell::server::{
-    xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
     backend::ClientId,
     protocol::{
         wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 
@@ -432,11 +432,12 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
         match req {
             xdg_wm_base::Request::GetXdgSurface { id, surface } => {
                 let Some(window) = state.windows.get_mut(&client.id()) else {
-                    init.post_error(id, 0u32, "unknown session");
+                    init.init(id, ()).post_error(0u32, "unknown session");
                     return;
                 };
                 if window.xdg.is_some() {
-                    init.post_error(id, 0u32, "one surface per app supported");
+                    init.init(id, ())
+                        .post_error(0u32, "one surface per app supported");
                     return;
                 }
                 window.surface = Some(surface);
@@ -468,7 +469,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
                 window.configured = true;
             }
             xdg_surface::Request::GetPopup { id, .. } => {
-                init.post_error(id, 0u32, "popups unsupported");
+                init.init(id, ()).post_error(0u32, "popups unsupported");
             }
             _ => {}
         }
@@ -513,7 +514,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
                 window.pointers.push(pointer);
             }
-            wl_seat::Request::GetTouch { id } => init.post_error(id, 0u32, "touch not advertised"),
+            wl_seat::Request::GetTouch { id } => {
+                init.init(id, ()).post_error(0u32, "touch not advertised");
+            }
             _ => {}
         }
     }
@@ -541,6 +544,8 @@ ignore!(wl_keyboard::WlKeyboard, ());
 ignore!(wl_pointer::WlPointer, ());
 ignore!(xdg_toplevel::XdgToplevel, ());
 ignore!(xdg_positioner::XdgPositioner, ());
+ignore!(xdg_popup::XdgPopup, ());
+ignore!(wl_touch::WlTouch, ());
 pub mod input;
 pub struct Running {
     pub child: std::process::Child,
