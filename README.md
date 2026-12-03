@@ -161,8 +161,9 @@ QEMU forwards localhost port 2222 to guest port 22. With a VM running,
 run `just ssh` from another terminal. The Rust SSH server supports
 public-key login and runs Brush for remote commands and interactive terminals.
 Brush supports line editing, tab completion, and pipelines. The guest ships
-uutils coreutils, including `ls -la`, `sort`, and `uname -a`. See
-[networking and SSH](docs/networking-ssh.md) for keys and limits.
+uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `fff hatos /bin`
+in Console or SSH to fuzzy-search guest file paths.
+See [networking and SSH](docs/networking-ssh.md) for keys and limits.
 
 </details>
 
@@ -194,6 +195,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
+| `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user

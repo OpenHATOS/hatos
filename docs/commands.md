@@ -31,6 +31,23 @@ to `build/qemu-gui.pid`. Both GUI recipes stop the QEMU process that owns this
 checkout’s PID file before launching a replacement. Guest state in RAM is lost
 on replacement. See [troubleshooting](troubleshooting.md).
 
+## Fuzzy file search
+
+Console and SSH include `fff QUERY [DIRECTORY]`, a one-shot CLI built on the
+[upstream FFF search engine](https://github.com/dmtrKovalenko/fff). For example:
+
+```sh
+fff hatos /bin
+cd /etc
+fff resolv
+```
+
+Matches are ranked by FFF and printed as paths relative to the search
+directory, up to 100 per invocation. Quote a query containing spaces. The
+directory defaults to the current directory. From the initial guest prompt at
+`/`, supply a narrower directory explicitly. The CLI scans on each run and
+does not keep a background index or history.
+
 ## Serial diagnostic commands
 
 For the graphical Brush terminal, see the [user guide](user-guide.md). For SSH

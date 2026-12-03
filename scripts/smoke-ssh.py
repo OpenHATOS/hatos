@@ -52,6 +52,11 @@ try:
     version = success(ssh('uname -sr'))
     if 'Linux 7.3.7-hatos-qemu' not in version:
         raise RuntimeError('SSH did not execute inside the expected guest: ' + version)
+    matches = success(ssh('fff hatos-shell /bin')).splitlines()
+    if not matches or matches[0] != 'hatos-shell':
+        raise RuntimeError('FFF did not rank the exact guest filename first: ' + repr(matches))
+    if ssh('fff anything /no-such-directory').returncode == 0:
+        raise RuntimeError('FFF accepted a missing search directory')
     network = success(ssh('cat /run/network.ready'))
     if 'address=10.0.2.15/24' not in network or 'gateway=10.0.2.2' not in network:
         raise RuntimeError('Incorrect guest IPv4 configuration: ' + network)
@@ -120,7 +125,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, FFF file search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()
