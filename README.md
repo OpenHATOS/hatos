@@ -120,6 +120,7 @@ just check          # Format, lint, test, and document the workspace
 `just check` requires `cargo-nextest`; it runs workspace tests with nextest and
 doctests separately with Cargo. Service tests cover unit validation, readiness
 notifications, generated service inputs, and consistency of the shipped unit graph.
+PID 1 tests cover service commands, dependency invariants, failures, and process-group cleanup.
 Telemetry tests cover fake-root sampling, invalid counters, and bounded readings.
 Catalog tests check app metadata and exact launch allowlist lookup.
 

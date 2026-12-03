@@ -1830,6 +1830,7 @@ version = "0.1.0"
 dependencies = [
  "hatos-service",
  "libc",
+ "proptest",
  "serde_json",
 ]
 

@@ -72,10 +72,15 @@ filesystem; this does not verify a guest RAM-backed mount.
 Catalog tests check every app’s metadata and lookup, plus rejection of invalid
 launch IDs. These host tests do not establish that an app launches in QEMU.
 
+PID 1 host tests exercise command responses, dependency ordering, failure and
+restart handling, random service-graph operations, and process-group cleanup.
+They do not establish guest boot or service behavior in QEMU.
+
 For a focused iteration:
 
 ```sh
 cargo nextest run --locked -p hatos-apps
+cargo nextest run --locked -p hatos-init
 cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell
