@@ -354,6 +354,8 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
+Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the send path and TLS session have guest evidence only from `just smoke-forwarding` with ordinary entries. The largest-frame host test does not show collector ingestion.
+
 Host syslog tests check the production boot hostname formatter with fixed identifiers.
 The collector deduplication regression uses that production formatter and inserts
 the same frame twice; it also checks that the UUID-form hostname is not deduplicated.
