@@ -6,6 +6,7 @@ use hatos_syslog::{
     rustls::{ServerConfig, ServerConnection, StreamOwned},
 };
 use std::{
+    cell::Cell,
     ffi::OsString,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
@@ -27,10 +28,36 @@ struct Received {
 struct CountingReader<'a, R> {
     input: &'a mut R,
     consumed: usize,
+    /// Transport bytes read since the current plaintext read began.
+    raw: &'a Cell<usize>,
+}
+
+/// Counts bytes read below TLS so a partly received record is visible when no plaintext emerged.
+struct RawCounter<'a, R> {
+    input: R,
+    raw: &'a Cell<usize>,
+}
+
+impl<R: Read> Read for RawCounter<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(buf)?;
+        self.raw.set(self.raw.get() + count);
+        Ok(count)
+    }
+}
+
+impl<R: Write> Write for RawCounter<'_, R> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.input.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.input.flush()
+    }
 }
 
 impl<R: Read> Read for CountingReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.raw.set(0);
         let count = self.input.read(buf)?;
         self.consumed += count;
         Ok(count)
@@ -38,11 +65,26 @@ impl<R: Read> Read for CountingReader<'_, R> {
 }
 
 /// An outer error indicates a store failure; the connection is dropped without `close_notify`.
+#[cfg(test)]
 fn receive_frames(
     input: &mut impl Read,
+    insert: impl FnMut(&[Vec<u8>]) -> Result<()>,
+) -> Result<Received> {
+    receive_frames_raw(input, &Cell::new(0), insert)
+}
+
+/// `raw` counts transport bytes read by the final plaintext read; a timeout after TLS consumed
+/// part of a record yields no plaintext but still leaves a partial frame in flight.
+fn receive_frames_raw(
+    input: &mut impl Read,
+    raw: &Cell<usize>,
     mut insert: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<Received> {
-    let mut input = CountingReader { input, consumed: 0 };
+    let mut input = CountingReader {
+        input,
+        consumed: 0,
+        raw,
+    };
     let mut batch = Vec::with_capacity(64);
     loop {
         match read_frame(&mut input) {
@@ -60,7 +102,7 @@ fn receive_frames(
                 }
                 return Ok(Received {
                     read: result.map(|_| ()),
-                    partial: input.consumed != 0,
+                    partial: input.consumed != 0 || raw.get() != 0,
                 });
             }
         }
@@ -81,8 +123,13 @@ fn acknowledges(received: &Received) -> bool {
 fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> Result<()> {
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
-    let mut stream = StreamOwned::new(ServerConnection::new(tls)?, socket);
-    let received = receive_frames(&mut stream, |batch| {
+    let raw = Cell::new(0);
+    let transport = RawCounter {
+        input: socket,
+        raw: &raw,
+    };
+    let mut stream = StreamOwned::new(ServerConnection::new(tls)?, transport);
+    let received = receive_frames_raw(&mut stream, &raw, |batch| {
         store.lock().expect("store available").insert(batch)
     })?;
     if acknowledges(&received) {
@@ -392,6 +439,35 @@ mod tests {
                 }
             }
             assert_eq!(decisions, vec![false, false, false, false]);
+        }
+        #[test]
+        fn a_timeout_after_transport_bytes_without_plaintext_is_not_acknowledged() {
+            struct Tls<'a> {
+                raw: &'a Cell<usize>,
+                bytes: std::io::Cursor<Vec<u8>>,
+            }
+            impl Read for Tls<'_> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    let count = self.bytes.read(buf)?;
+                    if count == 0 {
+                        self.raw.set(self.raw.get() + 5);
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Ok(count)
+                }
+            }
+            let raw = Cell::new(0);
+            let received = receive_frames_raw(
+                &mut Tls {
+                    raw: &raw,
+                    bytes: std::io::Cursor::new(frame(1)),
+                },
+                &raw,
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert!(received.partial);
+            assert!(!acknowledges(&received));
         }
         #[test]
         fn other_read_errors_are_not_acknowledged() {
