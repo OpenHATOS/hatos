@@ -59,17 +59,19 @@ pub fn run(command: Network, cwd: &std::path::Path) -> Result<()> {
                     || "0000000".to_owned(),
                     |id| id.to_hex_with_len(7).to_string(),
                 );
+                let forced = matches!(update.kind, RefUpdateKind::Forced);
                 let label = match update.kind {
                     RefUpdateKind::NewBranch => " * [new branch]     ".to_owned(),
                     RefUpdateKind::NewTag => " * [new tag]        ".to_owned(),
                     RefUpdateKind::FastForward => format!("   {old}..{new}"),
-                    RefUpdateKind::Forced => format!(" + {old}...{new} (forced update)"),
+                    RefUpdateKind::Forced => format!(" + {old}...{new}"),
                     RefUpdateKind::Rejected(reason) => {
                         rejected = true;
                         format!(" ! [{reason}]")
                     }
                 };
-                eprintln!("{label}  {source} -> {dest}");
+                let suffix = if forced { " (forced update)" } else { "" };
+                eprintln!("{label}  {source} -> {dest}{suffix}");
             }
             if rejected {
                 return Err(
