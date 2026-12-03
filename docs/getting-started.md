@@ -44,11 +44,9 @@ The `rg` check uses ripgrep; if it is not installed, inspect
 The GTK display backend is needed for the interactive GUI; inspect available
 backends with `qemu-system-aarch64 -display help`.
 
-The guest build caches a pinned, checksum-verified Zig toolchain under
-`build/toolchains/` on Linux x86-64 and ARM64. Zig provides the target musl
-headers for FFF's vendored C dependencies. The first build downloads the
-toolchain from ziglang.org. To skip the download, set `HATOS_ZIG` to the
-absolute path of an existing Zig executable.
+The guest build needs no C library headers: guest packages are checked to be
+C-free with `just check-no-c`, except `hatos-sshd`, whose SSH crypto library
+still compiles C with `clang`.
 
 ## Obtain the source
 

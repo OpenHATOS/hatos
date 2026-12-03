@@ -1,5 +1,5 @@
 use clap::Parser;
-use fff_search::{FilePicker, FilePickerOptions, FuzzySearchOptions, QueryParser};
+use hatos_ff_search::{FilePicker, FilePickerOptions, FuzzySearchOptions, QueryParser};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -7,7 +7,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(about = "Find file paths by fuzzy matching with FFF")]
+#[command(about = "Find file paths by fuzzy matching (HATOS build of the FFF engine)")]
 struct Args {
     /// Fuzzy file name or path query
     query: String,
@@ -52,7 +52,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("fff: {error}");
+            eprintln!("hff: {error}");
             ExitCode::FAILURE
         }
     }

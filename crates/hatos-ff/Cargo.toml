@@ -1,20 +1,20 @@
 [package]
-name = "hatos-fff"
+name = "hatos-ff"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Fuzzy file path search using the upstream FFF engine"
+description = "hff: fuzzy file path search, a HATOS CLI built on hatos-ff-search (a modified build of the FFF engine, https://github.com/dmtrKovalenko/fff)"
 publish = false
 
 [[bin]]
-name = "fff"
+name = "hff"
 path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-fff-search = "=0.11.1-nightly.f9760ac"
+hatos-ff-search = { path = "../hatos-ff-search" }
 
 [lints]
 workspace = true

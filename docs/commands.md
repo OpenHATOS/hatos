@@ -32,22 +32,28 @@ to `build/qemu-gui.pid`. Both GUI recipes stop the QEMU process that owns this
 checkout’s PID file before launching a replacement. Guest state in RAM is lost
 on replacement. See [troubleshooting](troubleshooting.md).
 
-## Fuzzy file search
+## Fuzzy file search with `hff`
 
-Console and SSH include `fff QUERY [DIRECTORY]`, a one-shot CLI built on the
-[upstream FFF search engine](https://github.com/dmtrKovalenko/fff). For example:
+Console and SSH include `hff QUERY [DIRECTORY]`, a one-shot CLI built on
+[hatos-ff-search](../crates/hatos-ff-search/README.md), the HATOS build of the
+[FFF search engine](https://github.com/dmtrKovalenko/fff). It is based on
+upstream `fff-search` 0.11.1-nightly.f9760ac but modified: renamed, and built
+without libgit2, LMDB and zlib so the guest stays C-free. The
+[change list](../crates/hatos-ff-search/HATOS-CHANGES.md) has the details. For
+example:
 
 ```sh
-fff hatos /bin
+hff hatos /bin
 cd /etc
-fff resolv
+hff resolv
 ```
 
-Matches are ranked by FFF and printed as paths relative to the search
-directory, up to 100 per invocation. Quote a query containing spaces. The
-directory defaults to the current directory. From the initial guest prompt at
-`/`, supply a narrower directory explicitly. The CLI scans on each run and
-does not keep a background index or history.
+Matches are ranked and printed as paths relative to the search directory, up to
+100 per invocation. Quote a query containing spaces. The directory defaults to
+the current directory. From the initial guest prompt at `/`, supply a narrower
+directory explicitly. The CLI scans on each run and does not keep a background
+index or history. Git-status ranking is not available in this build. The command
+was `fff` before the engine was vendored.
 
 ## Content search with `hrg`
 

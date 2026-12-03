@@ -1,0 +1,71 @@
+[package]
+name = "hatos-ff-search"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+description = "HATOS build of the FFF search engine (fff-search 0.11.1-nightly.f9760ac, https://github.com/dmtrKovalenko/fff), modified to remove C dependencies"
+publish = false
+
+[lib]
+name = "hatos_ff_search"
+path = "src/lib.rs"
+
+[features]
+default = ["ripgrep"]
+definitions = []
+ffi = []
+rescan-stats = []
+ripgrep = ["dep:ignore", "dep:globset", "fff-query-parser/ripgrep"]
+
+[dependencies]
+ahash = "0.8"
+aho-corasick = "1"
+# HATOS: "pure" disables blake3's C/assembly implementations (it builds C NEON code on aarch64).
+blake3 = { version = "1.8.2", features = ["pure"] }
+dirs = "5.0"
+fff-grep = "0.11.1-nightly.f9760ac"
+fff-query-parser = { version = "0.11.1-nightly.f9760ac", default-features = false }
+glidesort = "0.1"
+globset = { version = "0.4", optional = true }
+ignore = { version = "0.4.22", optional = true }
+libc = "0.2"
+memchr = "2"
+memmap2 = "0.9"
+neo_frizbee = { version = "0.13.3", features = ["match_end_col"] }
+notify = "9.0.0-rc.3"
+notify-debouncer-full = { version = "0.9.4", package = "fff-notify-debouncer-full" }
+parking_lot = "0.12"
+pathdiff = "0.2.1"
+rayon = "1.8.0"
+regex = "1.11"
+regex-syntax = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+smallvec = { version = "1.13", features = ["const_generics", "union"] }
+thiserror = "2.0.10"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.8"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = "1.4"
+
+# The zlob and mimalloc-collect cfg blocks stay in the source (they are C and
+# are never enabled in HATOS).
+[lints.rust]
+unsafe_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("zlob", "mimalloc-collect"))'] }
+
+# Upstream's rustdoc has a few broken or private intra-doc links. Left as upstream wrote them.
+[lints.rustdoc]
+broken_intra_doc_links = "allow"
+private_intra_doc_links = "allow"
+redundant_explicit_links = "allow"
+
+[lints.clippy]
+all = { level = "allow", priority = -1 }
+module_inception = "allow"

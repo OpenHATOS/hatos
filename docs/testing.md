@@ -145,9 +145,11 @@ For failures, use [troubleshooting](troubleshooting.md).
 
 `just check-no-c` runs `cargo check` for the guest target with the target C
 compiler replaced by `/bin/false`, for the guest packages that have been made
-C-free. Any build script that compiles C fails the check. `hatos-fff` and
-`hatos-sshd` are not yet in the list. `crates/hatos-rg` also has host tests
-(`cargo test -p hatos-rg`) that run the `hrg` binary against a temporary tree.
+C-free. Any build script that compiles C fails the check. `hatos-sshd` is not yet in the list.
+
+`crates/hatos-rg` and `crates/hatos-ff` also have host tests
+(`cargo test -p hatos-rg -p hatos-ff`) that run the `hrg` and `hff` binaries against
+a temporary tree, and `crates/hatos-ff-search` carries 253 inline unit tests.
 
 ## Network and SSH
 
@@ -155,7 +157,7 @@ C-free. Any build script that compiles C fails the check. `hatos-fff` and
 OpenSSH client against the guest Rust server. It checks pinned host identity,
 authorized and rejected keys/users, remote command failure status, PTY allocation,
 interactive directory state, exact exit status, quoting, redirects, pipelines
-with uutils applets, FFF search and invalid-directory handling, `hrg` content
+with uutils applets, `hff` fuzzy search and invalid-directory handling, `hrg` content
 search, file listing, version and no-match exit status, concurrent
 connections, and outbound TCP/UDP echo
 round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and

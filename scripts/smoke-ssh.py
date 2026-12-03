@@ -52,11 +52,11 @@ try:
     version = success(ssh('uname -sr'))
     if 'Linux 7.3.7-hatos-qemu' not in version:
         raise RuntimeError('SSH did not execute inside the expected guest: ' + version)
-    matches = success(ssh('fff hatos-shell /bin')).splitlines()
+    matches = success(ssh('hff hatos-shell /bin')).splitlines()
     if not matches or matches[0] != 'hatos-shell':
-        raise RuntimeError('FFF did not rank the exact guest filename first: ' + repr(matches))
-    if ssh('fff anything /no-such-directory').returncode == 0:
-        raise RuntimeError('FFF accepted a missing search directory')
+        raise RuntimeError('hff did not rank the exact guest filename first: ' + repr(matches))
+    if ssh('hff anything /no-such-directory').returncode == 0:
+        raise RuntimeError('hff accepted a missing search directory')
     found = success(ssh('hrg -n address /run/network.ready'))
     if not re.fullmatch(r'\d+:address=10\.0\.2\.15/24\n', found):
         raise RuntimeError('hrg did not find the guest address line: ' + repr(found))
@@ -135,7 +135,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, FFF file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, hff fuzzy file search, hrg content search, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()
