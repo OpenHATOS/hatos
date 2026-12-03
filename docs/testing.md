@@ -95,6 +95,10 @@ Shell host tests run the actual binary with temporary files and bounded process
 deadlines. They cover command output, error exits, interactive recovery, whitespace
 parsing, long input, and EOF. They do not establish guest boot behavior.
 
+Syslog host tests cover framing boundaries, round trips, and configuration errors
+using PEM placeholders without certificate material; TLS handshakes are covered
+by `just smoke-forwarding` only.
+
 For a focused iteration:
 
 ```sh
@@ -107,6 +111,7 @@ cargo nextest run --locked -p hatos-sshd
 cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell
+cargo nextest run --locked -p hatos-syslog
 cargo fmt --check
 ```
 

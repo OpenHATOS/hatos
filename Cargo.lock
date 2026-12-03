@@ -2228,7 +2228,9 @@ dependencies = [
 name = "hatos-syslog"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rustls",
+ "tempfile",
 ]
 
 [[package]]
