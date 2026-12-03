@@ -294,6 +294,18 @@ mod tests {
         format!("<14>1 2023-11-14T22:13:20.000Z {host} sshd.service 42 stdout [meta sequenceId=\"{sequence}\"] \u{feff}hello").into_bytes()
     }
 
+    fn stored_sequences(store: &Store) -> Vec<Option<u32>> {
+        let mut query = store
+            .db
+            .prepare("SELECT sequence FROM logs ORDER BY id")
+            .unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
     fn count(store: &Store, table: &str) -> i64 {
         store
             .db
@@ -313,15 +325,7 @@ mod tests {
             store
                 .insert_at(&[frame(HOST, 1), frame(HOST, 2_147_483_647)], 0)
                 .unwrap();
-            let mut query = store
-                .db
-                .prepare("SELECT sequence FROM logs ORDER BY id")
-                .unwrap();
-            let values: Vec<Option<u32>> = query
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .map(|row| row.unwrap())
-                .collect();
+            let values = stored_sequences(&store);
             assert_eq!(values, vec![Some(1), Some(2_147_483_647)]);
         }
 
@@ -336,15 +340,7 @@ mod tests {
             let wire = frame(&host, 7);
             store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
             store.insert_at(&[wire], 0).unwrap();
-            let mut query = store
-                .db
-                .prepare("SELECT sequence FROM logs ORDER BY id")
-                .unwrap();
-            let sequences: Vec<Option<u32>> = query
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .map(|row| row.unwrap())
-                .collect();
+            let sequences = stored_sequences(&store);
             assert_eq!(sequences, vec![Some(7)]);
         }
 
@@ -484,15 +480,7 @@ mod tests {
                     0,
                 )
                 .unwrap();
-            let mut query = store
-                .db
-                .prepare("SELECT sequence FROM logs ORDER BY id")
-                .unwrap();
-            let sequences: Vec<Option<u32>> = query
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .map(|row| row.unwrap())
-                .collect();
+            let sequences = stored_sequences(&store);
             assert_eq!(sequences, vec![Some(7), None, None]);
         }
 
@@ -504,15 +492,7 @@ mod tests {
             store.insert_at(&[valid.clone().into_bytes()], 0).unwrap();
             let signed_sequence = valid.replace("sequenceId=\"7\"", "sequenceId=\"+7\"");
             store.insert_at(&[signed_sequence.into_bytes()], 0).unwrap();
-            let mut query = store
-                .db
-                .prepare("SELECT sequence FROM logs ORDER BY id")
-                .unwrap();
-            let sequences: Vec<Option<u32>> = query
-                .query_map([], |row| row.get(0))
-                .unwrap()
-                .map(|row| row.unwrap())
-                .collect();
+            let sequences = stored_sequences(&store);
             let signed_pri = valid.replacen("<14>1", "<+14>1", 1);
             let error = parse(signed_pri.as_bytes())
                 .err()
