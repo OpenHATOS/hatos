@@ -195,6 +195,74 @@ mod tests {
         assert!(path.join("sentinel").exists());
     }
     #[test]
+    fn concurrent_replacements_are_preserved() {
+        if isolated_test("net::tests::concurrent_replacements_are_preserved") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert!(
+            Command::new("timeout")
+                .args(["20s", "git", "init", "-q", "--bare", "r.git"])
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for replace_stage in [true, false] {
+            let dest = root.join(if replace_stage {
+                "failed"
+            } else {
+                "destination"
+            });
+            if !replace_stage {
+                std::fs::create_dir(&dest).unwrap();
+            }
+            let (server, ready, resume) = http_server::Server::paused(root.to_owned());
+            let url = if replace_stage {
+                server.url.replace("r.git", "missing.git")
+            } else {
+                server.url.clone()
+            };
+            let destination = dest.clone();
+            let base = root.to_owned();
+            let worker =
+                std::thread::spawn(move || clone(&url, Some(&destination), &base).map(|_| ()));
+            ready
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            if replace_stage {
+                let container = std::fs::read_dir(root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with(".hgit-clone-")
+                    })
+                    .unwrap();
+                let stage = container.join("repo");
+                std::fs::rename(&stage, container.join("original")).unwrap();
+                std::fs::create_dir(&stage).unwrap();
+                std::fs::write(stage.join("sentinel"), "keep").unwrap();
+                resume.send(()).unwrap();
+                assert!(worker.join().unwrap().is_err());
+                assert_eq!(std::fs::read(stage.join("sentinel")).unwrap(), b"keep");
+                std::fs::remove_dir_all(container).unwrap();
+            } else {
+                std::fs::rename(&dest, root.join("original-destination")).unwrap();
+                std::fs::create_dir(&dest).unwrap();
+                resume.send(()).unwrap();
+                assert!(worker.join().unwrap().is_err());
+                assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+            }
+        }
+    }
+    #[test]
     fn empty_clone_and_failure_preserve_destination() {
         if isolated_test("net::tests::empty_clone_and_failure_preserve_destination") {
             return;

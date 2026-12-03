@@ -18,6 +18,28 @@ pub struct Server {
 }
 impl Server {
     pub fn new(root: PathBuf) -> Self {
+        Self::start(root, None)
+    }
+    #[allow(dead_code)]
+    pub fn paused(
+        root: PathBuf,
+    ) -> (
+        Self,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        (
+            Self::start(root, Some((ready_tx, resume_rx))),
+            ready_rx,
+            resume_tx,
+        )
+    }
+    fn start(
+        root: PathBuf,
+        mut gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/r.git", listener.local_addr().unwrap());
@@ -27,6 +49,10 @@ impl Server {
             while !stopped.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        if let Some((ready, resume)) = gate.take() {
+                            let _ = ready.send(());
+                            let _ = resume.recv_timeout(Duration::from_secs(10));
+                        }
                         stream
                             .set_read_timeout(Some(Duration::from_secs(10)))
                             .unwrap();

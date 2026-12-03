@@ -48,7 +48,8 @@ fixed diagnostics that do not expose endpoint or certificate names.
 ## Tested
 
 Loopback tests exercise clone, tags outside branch history and fetch of an already-known object against
-host `git http-backend`; configuration tests check TLS refusals. The
+host `git http-backend`, including concurrent staging and destination replacement;
+configuration tests check TLS refusals. The
 transport tests check redirects, connection failures, certificate trust, hostname and expiration verification;
 a 401 test verifies that a configured credential helper is not invoked.
 Network fixtures clear inherited environment variables, use loopback listeners,
