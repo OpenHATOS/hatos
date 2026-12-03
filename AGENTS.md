@@ -55,3 +55,24 @@ customize it (for example to remove C dependencies), follow this pattern:
   is ready to build and run. Include affected documentation in that commit.
 
 - Do not create or switch branches or worktrees without the user's direction. Commit verified changes on the current branch; if you start in a worktree or branch, stay there.
+
+## Pull request workflow
+
+`main` is protected by a repository ruleset. Nothing is pushed to `main` directly.
+
+- Work lands through a pull request from a branch. Push the branch and open the
+  pull request only when the user asks; never merge one unless the user asks.
+- The ruleset requires a pull request (no approving review is required) and these
+  status checks to pass before it merges: the CI `check` job (`just check`), the
+  SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, and the
+  `CodeRabbit` check. It also blocks force pushes and deletion of `main`, and has no
+  bypass actors. The `scan` job is skipped on fork pull requests, so a passing
+  check there does not prove it ran. Run `just check` and the relevant smoke
+  recipes locally first; see [docs/testing.md](docs/testing.md).
+- The SonarCloud gate judges each pull request's own new lines: at least 80%
+  coverage, at most 3% duplication, A ratings for reliability, security and
+  maintainability, and every security hotspot reviewed. Add tests with the code.
+  Suppress a finding only by rule and file in `sonar-project.properties`, with a
+  comment saying why.
+- Record known limits and deferred work as GitHub issues (labels `limitation`,
+  `testing`, `hgit`, `hatosctl`), and keep the README "Limits" text in step.
