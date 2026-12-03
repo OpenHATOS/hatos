@@ -14,7 +14,7 @@ pub(crate) enum TransportError {
     Status(u16),
     Unauthorized,
     Redirect(u16),
-    Tls(String),
+    Tls(&'static str),
     Timeout,
     Connect(io::ErrorKind),
     Dns,
@@ -44,19 +44,30 @@ impl std::fmt::Display for TransportError {
 impl std::error::Error for TransportError {}
 fn convert(error: ureq::Error) -> TransportError {
     match error {
-        ureq::Error::Rustls(e) => TransportError::Tls(e.to_string()),
+        ureq::Error::Rustls(e) => tls_error(&e),
         ureq::Error::Timeout(_) => TransportError::Timeout,
         ureq::Error::HostNotFound => TransportError::Dns,
         ureq::Error::Io(e) => e
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-            .map_or_else(
-                || TransportError::Connect(e.kind()),
-                |inner| TransportError::Tls(inner.to_string()),
-            ),
+            .map_or_else(|| TransportError::Connect(e.kind()), tls_error),
         ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => TransportError::Proxy,
         _ => TransportError::Other,
     }
+}
+fn tls_error(error: &rustls::Error) -> TransportError {
+    use rustls::CertificateError as C;
+    let message = match error {
+        rustls::Error::InvalidCertificate(
+            C::NotValidForName | C::NotValidForNameContext { .. },
+        ) => "certificate hostname mismatch",
+        rustls::Error::InvalidCertificate(C::Expired | C::ExpiredContext { .. }) => {
+            "certificate expired"
+        }
+        rustls::Error::InvalidCertificate(C::UnknownIssuer) => "certificate issuer is unknown",
+        _ => "TLS verification or handshake failed",
+    };
+    TransportError::Tls(message)
 }
 #[derive(Clone)]
 pub(crate) struct Client {
@@ -387,13 +398,17 @@ mod tests {
             .get(&url, "", std::iter::empty::<&str>())
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
-        assert!(err.contains("UnknownIssuer"), "{err}");
+        assert!(err.contains("issuer is unknown"), "{err}");
         let wrong = format!("https://127.0.0.2:{}/", addr.port());
         let mut response = Client::with_test_root(ca.as_ref())
             .get(&wrong, "", std::iter::empty::<&str>())
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
-        assert!(err.contains("not valid for name"), "{err}");
+        assert!(err.contains("hostname mismatch"), "{err}");
+        assert!(
+            !err.contains("127.0.0.2") && !err.contains("127.0.0.1") && !err.contains("localhost"),
+            "{err}"
+        );
         let mut response = Client::with_test_root(ca.as_ref())
             .get(&url, "", std::iter::empty::<&str>())
             .unwrap();

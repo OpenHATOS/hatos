@@ -39,7 +39,8 @@ Fetch accepts a configured remote name. After fetch, use
 ureq and rustls (MIT OR Apache-2.0; rustls also ISC), the pre-release and
 unaudited rustls-rustcrypto 0.1.0-pre.0 provider (MIT OR Apache-2.0), and
 webpki-roots (CDLA-Permissive-2.0). Guest HTTPS needs a correct clock and DNS
-from `hatos-net`; `hatos.clock_unix=` sets the clock for QEMU.
+from `hatos-net`; `hatos.clock_unix=` sets the clock for QEMU. TLS errors use
+fixed diagnostics that do not expose endpoint or certificate names.
 
 ## Tested
 
