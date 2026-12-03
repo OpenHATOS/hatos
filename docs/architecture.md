@@ -4,10 +4,13 @@
 
 ## Scope
 
-HATOS keeps Linux as the kernel and builds Rust applications and services above
-it. Native libraries may be linked statically. The current target is ARM64
-QEMU `raspi3b`; physical Pi support has not been validated. It is a bootable
-proof of concept with a small system service manager, not a complete distribution or desktop.
+HATOS uses Linux as its current production kernel and builds Rust applications
+and services above it. An experimental AArch64 Rust kernel workspace also lives
+under `kernel/` (currently tested through Phase 0 bare-metal serial, DTB, and
+initramfs bring-up; EL0 userspace execution is not yet implemented). Native
+libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
+physical Pi support has not been validated. It is a bootable proof of concept
+with a small system service manager, not a complete distribution or desktop.
 
 ## Boot and process ownership
 

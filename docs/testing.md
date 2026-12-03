@@ -124,6 +124,24 @@ command output, text clipping, input focus, and footer placement. A screenshot
 with many colors proves only that pixels exist, not that the layout is correct.
 For a new interactive behavior, exercise it in `just gui` as well.
 
+## Experimental Rust kernel checks
+
+```sh
+just check-kernel
+just smoke-rust-kernel
+```
+
+`just check-kernel` formats, lints (`kernel-core` on the host and the full
+`kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
+host unit tests (CPIO and DTB parsing), and builds kernel rustdoc with warnings
+denied.
+
+`just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
+HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
+verifying Phase 0 EL1 boot, DTB hardware discovery (`4` CPUs, PL011, RAM, and
+`bootargs`), and embedded CPIO initramfs validation on QEMU `raspi3b`. Logs are
+saved to `build/rust-kernel-smoke.log`.
+
 ## Before committing
 
 ```sh

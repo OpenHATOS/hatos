@@ -54,3 +54,23 @@ smoke-ssh: build
 # Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle.
 smoke-services: build
     python3 scripts/smoke-services.py
+
+# Format, lint, test, and document the Rust kernel workspace.
+check-kernel:
+    cargo fmt --manifest-path kernel/Cargo.toml --check
+    cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --all-targets --locked -- -D warnings
+    cargo clippy --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --locked -- -D warnings
+    cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --no-deps --locked
+
+# Build the ARM64 Rust kernel Image, embedded initramfs, and standalone QEMU DTB.
+build-rust-kernel:
+    bash scripts/build-rust-kernel.sh
+
+# Boot the existing Rust kernel build artifacts with serial output. Exit: Ctrl+A, X.
+boot-rust-kernel:
+    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+
+# Build and verify the Rust kernel in headless QEMU.
+smoke-rust-kernel: build-rust-kernel
+    python3 scripts/smoke-rust-kernel.py

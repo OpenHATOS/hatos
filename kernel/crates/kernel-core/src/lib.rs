@@ -1,0 +1,5 @@
+//! Hardware-independent, host-testable core building blocks for the HATOS Rust kernel.
+#![cfg_attr(not(test), no_std)]
+
+pub mod cpio;
+pub mod dtb;

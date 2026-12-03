@@ -1,0 +1,15 @@
+[package]
+name = "hatos-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal Linux-ABI AArch64 Rust kernel for HATOS on Raspberry Pi 3 B"
+publish = false
+
+[dependencies]
+kernel-core = { path = "../kernel-core" }
+
+[lints]
+workspace = true

@@ -115,6 +115,8 @@ just run            # Build and start the headless diagnostic shell
 just boot           # Start existing artifacts with serial diagnostics
 just ssh            # Connect to a running VM over SSH
 just check          # Format, lint, test, and document the workspace
+just check-kernel   # Format, lint, host-test, and document the Rust kernel
+just smoke-rust-kernel # Build and verify the experimental Rust kernel (Phase 0)
 ```
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
@@ -179,6 +181,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | Component | Responsibility |
 | --- | --- |
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
+| `kernel/` | Experimental AArch64 Rust kernel workspace (`kernel-core`, `hatos-kernel`, Phase 0 serial/DTB/initramfs bring-up) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service status/start/stop/restart and target isolation |

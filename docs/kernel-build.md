@@ -115,6 +115,29 @@ select a reviewed upstream revision, rebuild and test both guest paths, update
 the documentation, and commit the new gitlink in the parent repository. Fetching
 an upstream tag alone does not update that parent gitlink.
 
+## Experimental Rust kernel build (Phase 0)
+
+An experimental AArch64 Linux-ABI Rust kernel lives in a separate Cargo
+workspace under `kernel/` (`kernel-core` + `hatos-kernel`), leaving `linux/`
+untouched. Its current tested capability is **Phase 0**: ARM64 Linux `Image`
+boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition, PL011 serial output,
+`FDT_NOP`-safe DTB discovery, and embedded `newc` CPIO initramfs verification.
+MMU/paging, SMP bring-up, EL0 execution, and syscalls are planned next.
+
+```sh
+just check-kernel       # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
+just build-rust-kernel  # build userspace initramfs, compile standalone DTB, build Rust Image
+just boot-rust-kernel   # boot build/rust-kernel/Image in headless QEMU raspi3b
+just smoke-rust-kernel  # build and verify Phase 0 serial/DTB/initramfs boot
+```
+
+[scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the same
+userspace binaries into `build/rust-kernel/initramfs.cpio` via
+[scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
+`kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
+writes `build/rust-kernel/Image`. Requires the
+`aarch64-unknown-none-softfloat` Rust target (`kernel/rust-toolchain.toml`).
+
 ## Physical Pi deployment
 
 Hardware deployment still needs a separate procedure for Pi firmware, boot
