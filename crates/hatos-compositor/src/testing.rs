@@ -1480,8 +1480,8 @@ mod tests {
                 let mut seeded = std::process::Command::new("/bin/sh");
                 seeded
                     .arg("-c")
-                    .arg("test -z \"${NOTIFY_SOCKET+x}\" && test \"$HATOS_APP_ID\" = notes");
-                seeded.env("NOTIFY_SOCKET", "/fixture/notify");
+                    .arg("test -z \"${HATOS_NOTIFY_SOCKET+x}\" && test \"$HATOS_APP_ID\" = notes");
+                seeded.env("HATOS_NOTIFY_SOCKET", "/fixture/notify");
                 let mut child = configure_app_command(seeded, "notes").spawn().unwrap();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let status = loop {

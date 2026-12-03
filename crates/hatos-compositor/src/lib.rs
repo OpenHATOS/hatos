@@ -601,7 +601,8 @@ fn configure_app_command(mut command: std::process::Command, app: &str) -> std::
         .env("WAYLAND_DISPLAY", "wayland-0")
         .env("HATOS_UI_BACKEND", "wayland")
         .env("HATOS_APP_ID", app)
-        .env_remove("NOTIFY_SOCKET");
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("HATOS_NOTIFY_SOCKET");
     command
 }
 /// # Errors
