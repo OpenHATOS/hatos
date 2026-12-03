@@ -7,6 +7,7 @@ use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
     io::{self},
+    ops::Range,
     os::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
@@ -126,6 +127,94 @@ fn toplevel_active(states: &[u8]) -> bool {
         .iter()
         .any(|bytes| u32::from_ne_bytes(*bytes) == u32::from(xdg_toplevel::State::Activated))
 }
+fn activation(previously_active: bool, states: &[u8]) -> (bool, bool) {
+    let active = toplevel_active(states);
+    (active, active && !previously_active)
+}
+
+fn frame_ready(configured: bool, frame: FrameState, active: bool) -> bool {
+    configured && frame != FrameState::InFlight && (active || frame == FrameState::Initial)
+}
+
+fn idle_timeout(
+    active: bool,
+    animating: impl FnOnce() -> bool,
+    next_timer: impl FnOnce() -> Option<Duration>,
+) -> Duration {
+    if !active {
+        Duration::from_secs(3600)
+    } else if animating() {
+        Duration::from_millis(16)
+    } else {
+        next_timer()
+            .unwrap_or(Duration::from_secs(3600))
+            .min(Duration::from_secs(3600))
+    }
+}
+
+fn damage_span(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Option<(hatos_graphics::Rect, Range<usize>)> {
+    let rect = hatos_graphics::Rect::clip(
+        x,
+        y,
+        i32::try_from(width).unwrap_or(1024),
+        i32::try_from(height).unwrap_or(768),
+    )?;
+    let start = rect.y * 2048;
+    let end = start + rect.height * 2048;
+    Some((rect, start..end))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::needless_pass_by_value,
+    reason = "Wayland event dispatch owns the event; coordinates and wheel deltas are display-sized"
+)]
+fn pointer_event(
+    event: wl_pointer::Event,
+    pointer: &mut slint::LogicalPosition,
+) -> Option<slint::platform::WindowEvent> {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    match event {
+        wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        } => {
+            *pointer = slint::LogicalPosition::new(surface_x as f32, surface_y as f32);
+            Some(WindowEvent::PointerMoved { position: *pointer })
+        }
+        wl_pointer::Event::Button {
+            button: 0x110,
+            state: wayland_client::WEnum::Value(button),
+            ..
+        } => Some(if button == wl_pointer::ButtonState::Pressed {
+            WindowEvent::PointerPressed {
+                position: *pointer,
+                button: PointerEventButton::Left,
+            }
+        } else {
+            WindowEvent::PointerReleased {
+                position: *pointer,
+                button: PointerEventButton::Left,
+            }
+        }),
+        wl_pointer::Event::Axis {
+            axis: wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value,
+            ..
+        } => Some(WindowEvent::PointerScrolled {
+            position: *pointer,
+            delta_x: 0.0,
+            delta_y: -value as f32,
+        }),
+        _ => None,
+    }
+}
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
     fn event(
         state: &mut Self,
@@ -170,57 +259,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Client {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use slint::platform::{PointerEventButton, WindowEvent};
         match event {
             wl_pointer::Event::Enter {
                 surface_x,
                 surface_y,
                 ..
-            }
-            | wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
             } => {
                 state.pointer = slint::LogicalPosition::new(surface_x as f32, surface_y as f32);
-                state.window.dispatch_event(WindowEvent::PointerMoved {
-                    position: state.pointer,
-                });
-            }
-            wl_pointer::Event::Leave { .. } => {
-                state.window.dispatch_event(WindowEvent::PointerExited);
-            }
-            wl_pointer::Event::Button {
-                button: 0x110,
-                state: wayland_client::WEnum::Value(button),
-                ..
-            } => {
                 state
                     .window
-                    .dispatch_event(if button == wl_pointer::ButtonState::Pressed {
-                        WindowEvent::PointerPressed {
-                            position: state.pointer,
-                            button: PointerEventButton::Left,
-                        }
-                    } else {
-                        WindowEvent::PointerReleased {
-                            position: state.pointer,
-                            button: PointerEventButton::Left,
-                        }
+                    .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                        position: state.pointer,
                     });
             }
-            wl_pointer::Event::Axis {
-                axis: wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll),
-                value,
-                ..
-            } => {
-                state.window.dispatch_event(WindowEvent::PointerScrolled {
-                    position: state.pointer,
-                    delta_x: 0.0,
-                    delta_y: -value as f32,
-                });
+            wl_pointer::Event::Leave { .. } => state
+                .window
+                .dispatch_event(slint::platform::WindowEvent::PointerExited),
+            event => {
+                if let Some(event) = pointer_event(event, &mut state.pointer) {
+                    state.window.dispatch_event(event);
+                }
             }
-            _ => {}
         }
     }
 }
@@ -266,8 +325,8 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_toplevel::Event::Configure { states, .. } = event {
-            let active = toplevel_active(&states);
-            if active && !state.active {
+            let (active, bump) = activation(state.active, &states);
+            if bump {
                 EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
             }
             state.active = active;
@@ -343,9 +402,7 @@ impl Platform for Backend {
             // Drop the state borrow before rendering: Slint callbacks can access it.
             let ready = {
                 let state = self.state.borrow();
-                state.configured
-                    && state.frame != FrameState::InFlight
-                    && (state.active || state.frame == FrameState::Initial)
+                frame_ready(state.configured, state.frame, state.active)
             };
             if ready {
                 let window = self.state.borrow().window.clone();
@@ -357,19 +414,13 @@ impl Platform for Backend {
                     if let Some(surface) = &state.surface {
                         let mut damaged = false;
                         for (origin, size) in region.iter() {
-                            let Some(rect) = hatos_graphics::Rect::clip(
-                                origin.x,
-                                origin.y,
-                                i32::try_from(size.width).unwrap_or(1024),
-                                i32::try_from(size.height).unwrap_or(768),
-                            ) else {
+                            let Some((rect, span)) =
+                                damage_span(origin.x, origin.y, size.width, size.height)
+                            else {
                                 continue;
                             };
-                            let start = rect.y * 2048;
-                            let write = self.memory.write_all_at(
-                                &bytes[start..start + rect.height * 2048],
-                                start as u64,
-                            );
+                            let start = span.start;
+                            let write = self.memory.write_all_at(&bytes[span], start as u64);
                             if let Err(error) = write {
                                 eprintln!("wl_shm: {error}");
                                 return;
@@ -396,15 +447,11 @@ impl Platform for Backend {
             }
             self.connection.flush().map_err(platform_error)?;
             let state = self.state.borrow();
-            let timeout = if !state.active {
-                Duration::from_secs(3600)
-            } else if state.window.window().has_active_animations() {
-                Duration::from_millis(16)
-            } else {
-                slint::platform::duration_until_next_timer_update()
-                    .unwrap_or(Duration::from_secs(3600))
-                    .min(Duration::from_secs(3600))
-            };
+            let timeout = idle_timeout(
+                state.active,
+                || state.window.window().has_active_animations(),
+                slint::platform::duration_until_next_timer_update,
+            );
             drop(state);
             crate::terminal::wait_for_input(self.connection.as_fd(), timeout)
                 .map_err(platform_error)?;
