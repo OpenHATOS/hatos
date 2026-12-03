@@ -247,4 +247,6 @@ launcher action before input discovery has completed on a busy host.
 
 The UI host tests cover launcher datagrams, running-file parsing, directory listings, uptime formatting, and keyboard and activation translation. Run them with `cargo nextest run --locked -p hatos-ui`.
 
-The SSH server host tests exercise key lifecycle and authorization, PTY EOF and size bounds, and shell command construction, including removal of the readiness notification socket, without starting an SSH listener.
+The SSH server host tests exercise key lifecycle and authorization, PTY EOF, kernel-reported initial and resized dimensions, and size bounds, and shell command construction, including removal of the readiness notification socket, without starting an SSH listener.
+
+Nextest terminates any `hatos-sshd` test exceeding three seconds, including synchronous key and command fixtures.

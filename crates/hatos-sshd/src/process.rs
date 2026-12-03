@@ -189,14 +189,10 @@ mod tests {
                 ["--noprofile", "--norc", "--no-config"]
             );
             let env = plain.as_std().get_envs().collect::<Vec<_>>();
-            for (key, value) in [
-                ("PATH", "/bin"),
-                ("HOME", "/"),
-                ("USER", "hatos"),
-                ("HISTFILE", ""),
-            ] {
-                assert!(env.contains(&(key.as_ref(), Some(value.as_ref()))));
-            }
+            assert!(env.contains(&("PATH".as_ref(), Some("/bin".as_ref()))));
+            assert!(env.contains(&("HOME".as_ref(), Some("/".as_ref()))));
+            assert!(env.contains(&("USER".as_ref(), Some("hatos".as_ref()))));
+            assert!(env.contains(&("HISTFILE".as_ref(), Some("".as_ref()))));
             assert_eq!(plain.as_std().get_current_dir(), Some(Path::new("/")));
         }
     }
@@ -204,14 +200,32 @@ mod tests {
         use super::*;
         #[test]
         fn hostile_command_text_is_never_split_or_expanded() {
+            let hostile = shell_command(
+                Path::new("/bin/brush"),
+                Some("$(reboot); rm -rf /".into()),
+                false,
+            );
+            assert_eq!(
+                hostile.as_std().get_args().collect::<Vec<_>>(),
+                [
+                    "--noprofile",
+                    "--norc",
+                    "--no-config",
+                    "-c",
+                    "$(reboot); rm -rf /"
+                ]
+            );
+            let leading = shell_command(Path::new("/bin/brush"), Some("-leading".into()), false);
+            assert_eq!(
+                leading.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", "-leading"]
+            );
             let long = "x".repeat(4096);
-            for command in ["$(reboot); rm -rf /", "-leading", long.as_str()] {
-                let cmd = shell_command(Path::new("/bin/brush"), Some(command.into()), false);
-                assert_eq!(
-                    cmd.as_std().get_args().collect::<Vec<_>>(),
-                    ["--noprofile", "--norc", "--no-config", "-c", command]
-                );
-            }
+            let command = shell_command(Path::new("/bin/brush"), Some(long.clone()), false);
+            assert_eq!(
+                command.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", long.as_str()]
+            );
         }
     }
     mod robustness {

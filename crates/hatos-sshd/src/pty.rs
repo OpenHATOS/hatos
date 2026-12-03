@@ -159,8 +159,36 @@ impl AsyncWrite for Master {
 mod tests {
     use super::*;
 
+    #[expect(
+        unsafe_code,
+        reason = "test-only TIOCGWINSZ read; libc is already a dependency"
+    )]
+    fn slave_size(slave: &File) -> (u16, u16) {
+        let mut size = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: The slave is a valid open descriptor and size is a correctly sized output pointer.
+        let result = unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCGWINSZ, &raw mut size) };
+        assert_eq!(result, 0, "TIOCGWINSZ: {}", io::Error::last_os_error());
+        (size.ws_col, size.ws_row)
+    }
+
     mod positive {
         use super::*;
+        #[tokio::test]
+        async fn open_applies_the_requested_size() {
+            let (_master, slave) = open(Size::new(100, 40)).unwrap();
+            assert_eq!(slave_size(&slave), (100, 40));
+        }
+        #[tokio::test]
+        async fn resize_changes_it() {
+            let (master, slave) = open(Size::new(100, 40)).unwrap();
+            resize(&master, Size::new(120, 50)).unwrap();
+            assert_eq!(slave_size(&slave), (120, 50));
+        }
         use tokio::io::AsyncReadExt;
         #[tokio::test]
         async fn master_reads_eof_when_the_slave_closes() {

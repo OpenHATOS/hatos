@@ -112,7 +112,7 @@ mod tests {
             let public = fs::read_to_string(temp.path().join("id_ed25519.pub")).unwrap();
             let path = temp.path().join("authorized");
             fs::write(&path, format!("{public}invalid\n")).unwrap();
-            assert_eq!(authorized(&path).unwrap_err().kind(), io::ErrorKind::Other);
+            assert_eq!(authorized(&path).unwrap_err().to_string(), "length invalid");
             assert_eq!(
                 authorized(&temp.path().join("missing")).unwrap_err().kind(),
                 io::ErrorKind::NotFound
@@ -134,10 +134,12 @@ mod tests {
             let dir = temp.path().join("corrupt");
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join("host_key"), "invalid").unwrap();
-            assert_eq!(
-                generate(&dir).unwrap_err().to_string(),
-                "Could not read key"
-            );
+            let error = generate(&dir).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<russh::keys::Error>(),
+                Some(russh::keys::Error::CouldNotReadKey)
+            ));
+            assert_eq!(error.to_string(), "Could not read key");
         }
     }
     mod robustness {
