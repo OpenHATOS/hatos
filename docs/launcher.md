@@ -100,7 +100,7 @@ apps are focused directly.
 
 The compositor retains child handles and reaps app exits. An exited app loses
 its cached state; a later tile click launches a fresh process. If the foreground
-app exits, focus returns to the launcher. If the launcher exits, it is restarted.
+app exits, focus returns to the launcher. If the launcher exits, it is restarted; if the respawn fails, the compositor logs `APP REJECT` once and retries about once a second.
 Ordinary compositor error cleanup stops its owned app processes. PID 1 manages
 `compositor.service`, cleans up its process group, and restarts it within its
 configured start limit. It also reaps adopted children. See

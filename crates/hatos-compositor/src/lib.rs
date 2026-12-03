@@ -67,6 +67,8 @@ pub struct State {
     pub pointer: (f64, f64),
     pub held: HashSet<u16>,
     pub suppressed: HashSet<u16>,
+    /// Reap passes since the launcher was lost; `Some` while it still needs respawning.
+    pub launcher_retry: Option<u32>,
 }
 pub fn diagnostic(message: &str) {
     eprintln!("{message}");
@@ -726,15 +728,41 @@ fn reap_apps_with_log(
             state.focus_app("launcher");
         }
         if id == "launcher" {
-            match spawn("launcher") {
-                Ok(running) => {
-                    apps.insert(id, running);
-                    state.pending_app = Some("launcher".into());
-                }
-                Err(error) => log(&format!("APP REJECT: launcher: {error}")),
-            }
+            state.launcher_retry = Some(0);
         }
         status_file(apps, runtime)?;
+    }
+    retry_launcher(apps, state, runtime, spawn, log)
+}
+/// Reap passes between launcher respawn attempts after a failure (about one second).
+const LAUNCHER_RETRY_PASSES: u32 = 10;
+fn retry_launcher(
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
+    log: &mut dyn FnMut(&str),
+) -> io::Result<()> {
+    let Some(passes) = state.launcher_retry else {
+        return Ok(());
+    };
+    if passes % LAUNCHER_RETRY_PASSES != 0 {
+        state.launcher_retry = Some(passes + 1);
+        return Ok(());
+    }
+    match spawn("launcher") {
+        Ok(running) => {
+            apps.insert("launcher".into(), running);
+            state.pending_app = Some("launcher".into());
+            state.launcher_retry = None;
+            status_file(apps, runtime)?;
+        }
+        Err(error) => {
+            if passes == 0 {
+                log(&format!("APP REJECT: launcher: {error}"));
+            }
+            state.launcher_retry = Some(passes + 1);
+        }
     }
     Ok(())
 }

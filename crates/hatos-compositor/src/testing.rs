@@ -1192,10 +1192,41 @@ mod tests {
                 );
                 assert!(apps.is_empty());
                 assert_eq!(state.pending_app, None);
+                assert_eq!(state.launcher_retry, Some(1));
                 assert_eq!(
                     std::fs::read_to_string(dir.path().join("running")).unwrap(),
                     ""
                 );
+            }
+            #[test]
+            fn failed_launcher_respawn_is_retried_until_it_succeeds() {
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("launcher".to_string(), exited())]);
+                let mut state = State::default();
+                let mut attempts = 0;
+                let mut messages = Vec::new();
+                for _ in 0..=LAUNCHER_RETRY_PASSES {
+                    reap_apps_with_log(
+                        &mut apps,
+                        &mut state,
+                        dir.path(),
+                        &mut |_| {
+                            attempts += 1;
+                            if attempts == 1 {
+                                Err(io::Error::other("fixture failure"))
+                            } else {
+                                Ok(exited())
+                            }
+                        },
+                        &mut |message| messages.push(message.to_owned()),
+                    )
+                    .unwrap();
+                }
+                assert_eq!(attempts, 2);
+                assert_eq!(messages.len(), 2, "{messages:?}");
+                assert!(apps.contains_key("launcher"));
+                assert_eq!(state.launcher_retry, None);
+                assert_eq!(state.pending_app.as_deref(), Some("launcher"));
             }
         }
     }
