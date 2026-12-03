@@ -43,7 +43,9 @@ so changes stay small, tested, and documented. Please read the
 | `just gui` | Build and open the graphical VM |
 
 CI runs `just check` on every pull request, so run it locally first. Also run the smoke test that
-matches your change. The `qemu-smoke` job is advisory. See [docs/testing.md](docs/testing.md).
+matches your change. The required checks are `check`, `scan`,
+`SonarCloud Code Analysis`, and `CodeRabbit`. The `qemu-smoke` job is advisory.
+See [docs/testing.md](docs/testing.md).
 
 ## Code rules
 

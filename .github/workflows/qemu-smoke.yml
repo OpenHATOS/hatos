@@ -132,8 +132,17 @@ jobs:
           FORWARDING: ${{ steps.forwarding.outcome || 'skipped' }}
           CARGO_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
           KERNEL_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
+          CARGO_CACHE_STEP: ${{ steps.cargo-cache.outcome || 'skipped' }}
+          KERNEL_CACHE_STEP: ${{ steps.kernel-cache.outcome || 'skipped' }}
           KVM: ${{ steps.kernel.outputs.kvm || 'unknown' }}
         run: |
+          cache_hint() {
+            if [ "$2" != success ]; then echo 'unknown (cache step did not succeed)'
+            elif [ "$1" = true ]; then echo 'warm (exact hit)'
+            elif [ "$1" = false ]; then echo 'partial restore'
+            else echo 'cold (miss)'
+            fi
+          }
           {
             echo '## QEMU smoke results'
             echo '| Smoke | Outcome |'
@@ -145,6 +154,6 @@ jobs:
             echo "| Launcher (advisory) | $LAUNCHER |"
             echo "| Forwarding (advisory) | $FORWARDING |"
             echo
-            echo "Cache hint: Cargo exact hit: ${CARGO_HIT:-unknown}; kernel objects exact hit: ${KERNEL_HIT:-unknown}. A non-exact hit may be a partial restore or a cold cache."
+            echo "Cache hint: Cargo: $(cache_hint "$CARGO_HIT" "$CARGO_CACHE_STEP"); kernel objects: $(cache_hint "$KERNEL_HIT" "$KERNEL_CACHE_STEP")."
             echo "KVM device: $KVM (QEMU uses software emulation)."
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
