@@ -17,6 +17,38 @@ A host unit test does not establish ARM64 boot compatibility. A kernel log that
 reaches `/init` does not establish that the GUI rendered or accepted input.
 Use the smallest set of checks that establishes the behavior you changed.
 
+## Test classes and conventions
+
+Put tests in `positive`, `negative`, or `robustness` modules inside the existing
+`#[cfg(test)] mod tests`. The class describes what is checked; property-based
+inputs, fuzzing, boundary values, and fault injection are techniques used within
+those classes.
+
+| Class (module) | Also called | Checks | Example in this plan |
+| --- | --- | --- | --- |
+| `positive` | happy-path testing | Valid input and normal conditions produce the specified result. | `hatosctl status` against a fake PID 1 prints the documented line format. |
+| `negative` | error-path or "unhappy path" testing | Invalid input or conditions are rejected or fail in the specified way. | `shm` pool of size 0 gives the protocol error "invalid pool size". |
+| `robustness` | robustness testing | The code survives, and stays correct, under input or conditions it was not written around. | A client disconnects mid-command and the child process is killed. |
+
+When a case fits two classes, use `negative` for input invalid by specification
+and `robustness` when the specification is silent and the test pins survival or
+cleanup. Name tests for their scenario and expectation; name property tests for
+the property. Assert observable outcomes, including for ignored inputs.
+
+Write characterization tests against current behavior first. Record suspected
+production defects and fix each in its own test-first `fix:` commit. Correct a
+mistaken plan expectation instead of changing production to match it.
+
+Keep tests hermetic: no root, `/run`, `/dev/fb0`, QEMU, or network except
+loopback on port 0. Use temporary directories for fixed paths; do not mutate the
+process environment. Allowed host process fixtures are `/bin/sleep`, `/bin/true`,
+`/bin/false`, and `/bin/sh`. Aim for each test to finish within about 3 seconds.
+
+Filter classes with `cargo nextest run negative` or `cargo nextest run robustness`.
+Cargo's `cargo test negative` and `cargo test robustness` also filter by name,
+but are not supported runners for this suite: shared process state and child
+reaping can interfere between tests. Nextest isolates each test in a process.
+
 ## Workspace checks
 
 ```sh

@@ -9,5 +9,7 @@ description = "Shared framebuffer damage geometry and event waiting"
 publish = false
 [dependencies]
 libc = "0.2"
+[dev-dependencies]
+proptest = "1"
 [lints]
 workspace = true

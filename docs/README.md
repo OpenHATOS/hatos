@@ -22,7 +22,7 @@ current limits. Physical-board deployment is a future step.
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
 | Measure or investigate responsiveness | [Performance](performance.md) |
-| Verify a change | [Testing](testing.md) |
+| Verify a change | [Testing](testing.md), [test classes and conventions](testing.md#test-classes-and-conventions) |
 | Diagnose a failure | [Troubleshooting](troubleshooting.md) |
 
 ## Reading paths

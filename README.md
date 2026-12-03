@@ -135,7 +135,7 @@ just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
 just bench-ui        # Multi-app performance measurements
 ```
 
-See [testing](docs/testing.md) for what each check proves.
+See [testing](docs/testing.md) for what each check proves and the [test classes and conventions](docs/testing.md#test-classes-and-conventions).
 
 </details>
 

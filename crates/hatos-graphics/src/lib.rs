@@ -96,20 +96,148 @@ pub fn wait_for_input(fds: &[BorrowedFd<'_>], timeout: Duration) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::Rect;
-    #[test]
-    fn wire_damage_is_clipped_without_integer_overflow() {
-        assert_eq!(
-            Rect::clip(-10, -10, 20, 20),
-            Some(Rect {
-                x: 0,
-                y: 0,
-                width: 10,
-                height: 10
-            })
-        );
-        assert_eq!(Rect::clip(0, 0, i32::MAX, i32::MAX), Some(Rect::FULL));
-        assert_eq!(Rect::clip(i32::MAX, 0, i32::MAX, 1), None);
-        assert_eq!(Rect::clip(0, 0, -1, 1), None);
-        assert_eq!(Rect::clip(1024, 0, 1, 1), None);
+    mod positive {
+        use super::Rect;
+        use crate::wait_for_input;
+        use std::{
+            io::Write,
+            os::{fd::AsFd, unix::net::UnixStream},
+            time::{Duration, Instant},
+        };
+
+        #[test]
+        fn clip_inside_display_is_identity() {
+            assert_eq!(
+                Rect::clip(10, 20, 30, 40),
+                Some(Rect {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40
+                })
+            );
+        }
+
+        #[test]
+        fn union_covers_both_inputs() {
+            let a = Rect::clip(10, 20, 30, 40).unwrap();
+            let b = Rect::clip(100, 200, 30, 40).unwrap();
+            let union = a.union(b);
+            for rect in [a, b] {
+                assert!(union.x <= rect.x && union.y <= rect.y);
+                assert!(union.x + union.width >= rect.x + rect.width);
+                assert!(union.y + union.height >= rect.y + rect.height);
+            }
+            assert_eq!(a.union(a), a);
+        }
+
+        #[test]
+        fn wait_returns_promptly_when_readable() {
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let start = Instant::now();
+            assert!(wait_for_input(&[reader.as_fd()], Duration::from_secs(1)).is_ok());
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+    }
+
+    mod negative {
+        use super::Rect;
+        use crate::wait_for_input;
+        use std::{
+            os::{fd::AsFd, unix::net::UnixStream},
+            time::{Duration, Instant},
+        };
+
+        #[test]
+        fn clip_rejects_empty_and_offscreen() {
+            for (x, y, width, height) in [
+                (0, 0, 0, 1),
+                (0, 0, -1, 1),
+                (0, 0, 1, 0),
+                (0, 0, 1, -1),
+                (1024, 0, 1, 1),
+                (0, 768, 1, 1),
+                (-10, 0, 10, 1),
+                (0, -10, 1, 10),
+            ] {
+                assert_eq!(Rect::clip(x, y, width, height), None);
+            }
+        }
+
+        #[test]
+        fn wait_times_out_when_nothing_is_readable() {
+            let (reader, _writer) = UnixStream::pair().unwrap();
+            let start = Instant::now();
+            assert!(wait_for_input(&[reader.as_fd()], Duration::from_millis(30)).is_ok());
+            assert!(start.elapsed() >= Duration::from_millis(25));
+        }
+    }
+
+    mod robustness {
+        #[test]
+        fn wire_damage_is_clipped_without_integer_overflow() {
+            assert_eq!(
+                Rect::clip(-10, -10, 20, 20),
+                Some(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 10
+                })
+            );
+            assert_eq!(Rect::clip(0, 0, i32::MAX, i32::MAX), Some(Rect::FULL));
+            assert_eq!(Rect::clip(i32::MAX, 0, i32::MAX, 1), None);
+            assert_eq!(Rect::clip(0, 0, -1, 1), None);
+            assert_eq!(Rect::clip(1024, 0, 1, 1), None);
+        }
+        use super::Rect;
+        use crate::wait_for_input;
+        use proptest::prelude::*;
+        use std::{
+            io::Write,
+            os::{fd::AsFd, unix::net::UnixStream},
+            time::{Duration, Instant},
+        };
+
+        proptest! {
+            #[test]
+            fn clip_is_always_inside_the_display(x in any::<i32>(), y in any::<i32>(), width in any::<i32>(), height in any::<i32>()) {
+                if let Some(r) = Rect::clip(x, y, width, height) {
+                    prop_assert!(r.width > 0 && r.height > 0);
+                    prop_assert!(r.x + r.width <= 1024 && r.y + r.height <= 768);
+                }
+            }
+
+            #[test]
+            fn union_is_commutative_and_intersects_is_symmetric(
+                x1 in -1024i32..1024, y1 in -768i32..768, w1 in 1i32..2049, h1 in 1i32..1537,
+                x2 in -1024i32..1024, y2 in -768i32..768, w2 in 1i32..2049, h2 in 1i32..1537,
+            ) {
+                if let (Some(a), Some(b)) = (Rect::clip(x1, y1, w1, h1), Rect::clip(x2, y2, w2, h2)) {
+                    prop_assert_eq!(a.union(b), b.union(a));
+                    prop_assert_eq!(a.intersects(b), b.intersects(a));
+                }
+            }
+        }
+
+        #[test]
+        fn wait_returns_promptly_when_the_peer_has_hung_up() {
+            let (reader, peer) = UnixStream::pair().unwrap();
+            drop(peer);
+            let start = Instant::now();
+            assert!(wait_for_input(&[reader.as_fd()], Duration::from_secs(2)).is_ok());
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
+
+        #[test]
+        fn wait_with_no_descriptors_and_huge_timeout() {
+            assert!(wait_for_input(&[], Duration::from_millis(1)).is_ok());
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let start = Instant::now();
+            assert!(wait_for_input(&[reader.as_fd()], Duration::MAX).is_ok());
+            assert!(start.elapsed() < Duration::from_millis(500));
+        }
     }
 }
