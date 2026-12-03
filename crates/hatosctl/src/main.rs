@@ -231,17 +231,33 @@ mod tests {
             worker.join().unwrap();
         }
         #[test]
-        fn no_server_malformed_reply_and_silent_server_all_error() {
-            let missing = tempfile::tempdir().unwrap();
-            assert!(run_with(missing.path(), &[], Duration::from_millis(100)).is_err());
-            let malformed = tempfile::tempdir().unwrap();
-            let worker = server(malformed.path(), Some(b"not JSON"));
-            assert!(run_with(malformed.path(), &[], Duration::from_millis(100)).is_err());
+        fn missing_server_returns_io_error() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                run_with(dir.path(), &[], Duration::from_secs(1))
+                    .unwrap_err()
+                    .is::<io::Error>()
+            );
+        }
+        #[test]
+        fn malformed_reply_returns_json_error() {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = server(dir.path(), Some(b"not JSON"));
+            let error = run_with(dir.path(), &[], Duration::from_secs(1)).unwrap_err();
             worker.join().unwrap();
-            let silent = tempfile::tempdir().unwrap();
-            let worker = server(silent.path(), None);
-            assert!(run_with(silent.path(), &[], Duration::from_millis(100)).is_err());
+            assert!(error.is::<serde_json::Error>(), "{error}");
+        }
+        #[test]
+        fn silent_server_times_out() {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = server(dir.path(), None);
+            let error = run_with(dir.path(), &[], Duration::from_millis(100)).unwrap_err();
             worker.join().unwrap();
+            let kind = error.downcast_ref::<io::Error>().unwrap().kind();
+            assert!(matches!(
+                kind,
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ));
         }
     }
     mod robustness {
