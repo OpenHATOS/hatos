@@ -5,11 +5,13 @@
 )]
 use std::{
     collections::{HashMap, HashSet},
-    fs::{File, OpenOptions},
-    io::{self, Write},
+    fs::File,
+    io,
     os::{fd::AsFd, unix::net::UnixDatagram},
     sync::Arc,
 };
+#[cfg(not(test))]
+use std::{fs::OpenOptions, io::Write};
 use wayland_protocols::xdg::shell::server::{
     xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -66,6 +68,11 @@ pub struct State {
     pub suppressed: HashSet<u16>,
 }
 pub fn diagnostic(message: &str) {
+    #[cfg(test)]
+    {
+        eprintln!("{message}");
+    }
+    #[cfg(not(test))]
     if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
         let _ = writeln!(serial, "{message}");
     } else {
@@ -455,7 +462,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         match req {
             wl_seat::Request::GetKeyboard { id } => {
                 let keyboard = init.init(id, ());
-                if let Ok(file) = File::open("/dev/null") {
+                #[cfg(not(test))]
+                let keymap = File::open("/dev/null");
+                #[cfg(test)]
+                let keymap = tempfile::tempfile();
+                if let Ok(file) = keymap {
                     keyboard.keymap(wl_keyboard::KeymapFormat::NoKeymap, file.as_fd(), 0);
                 }
                 keyboard.repeat_info(25, 500);
@@ -594,3 +605,6 @@ pub fn reap_apps(apps: &mut HashMap<String, Running>, state: &mut State) -> io::
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod testing;
