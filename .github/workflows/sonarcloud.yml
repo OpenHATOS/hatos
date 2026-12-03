@@ -27,7 +27,7 @@ jobs:
       - name: Generate Clippy report
         run: |
           mkdir -p build/sonar
-          cargo clippy --workspace --all-targets --message-format=json > build/sonar/clippy-report.json || true
+          cargo clippy --locked --workspace --all-targets --message-format=json > build/sonar/clippy-report.json || true
       - name: Generate coverage report
         run: |
           mkdir -p build/sonar

@@ -123,7 +123,8 @@ just check          # Format, lint, test, and document the workspace
 ```
 
 `just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
-Host line coverage measured 84.52% on 2026-12-03, including test support;
+Host line coverage on main before merge commit `9b584e1` measured 84.52% on
+2026-12-03, including test support;
 [testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
 and measurement limits. The recipe runs workspace tests with nextest and
 doctests separately with Cargo. Service tests cover unit validation, readiness

@@ -109,7 +109,7 @@ the entire batch and its full-text index entries.
 For a focused iteration:
 
 ```sh
-cargo nextest run --locked -p hatos-fff
+cargo nextest run --locked -p hatos-ff
 cargo nextest run --locked -p hatos-ui
 cargo nextest run --locked -p hatos-compositor
 cargo nextest run --locked -p hatos-apps
@@ -137,8 +137,9 @@ new crate pass; isolate and justify the specific low-level exceptions it needs.
 
 ## Coverage by crate, measured 2026-12-03
 
-A fresh `just coverage` run followed by `cargo llvm-cov report --summary-only`
-measured **84.52%** overall host line coverage. The per-file counts include
+A `just coverage` run on main before merge commit `9b584e1`, followed by
+`cargo llvm-cov report --summary-only`, measured **84.52%** overall host line
+coverage. The per-file counts include
 instrumented host test-support files, exclude doctests and QEMU smoke checks,
 and are not SonarCloud's new-code coverage figure.
 
@@ -204,7 +205,7 @@ scripts exercise, not every error branch in the range.
 | `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
 | `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
 | `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
-| `hatos-fff/src/lib.rs:19-36` external FFF engine call | Wrapper rejection and CLI error paths are tested. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. F1 closes host FFF engine testing. |
+| `hatos-fff/src/lib.rs:19-36` external FFF engine call (pre-merge main) | Wrapper rejection and CLI error paths were tested; the merged vendored search engine also has host unit tests. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. |
 | `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
 
 D4 was characterized: an invalid frame rolls back the whole batch. D6 was
@@ -506,4 +507,4 @@ The collector host test shows its acknowledgement decision for a timeout inside 
 
 Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
 
-The `hatos-fff` host tests cover wrapper directory rejections, exit reporting, and CLI usage and error exits. The FFF search engine itself has guest evidence only from `just smoke-ssh` and `just smoke-launcher`.
+The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.

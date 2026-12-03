@@ -100,6 +100,67 @@ mod tests {
         parse(s.iter().map(ToString::to_string))
     }
     #[test]
+    fn parse_accepts_every_documented_form() {
+        for (input, expected_command, expected_unit) in [
+            (&[][..], "status", None),
+            (&["status"][..], "status", None),
+            (
+                &["status", "sshd.service"][..],
+                "status",
+                Some("sshd.service"),
+            ),
+            (&["start", "a"][..], "start", Some("a")),
+            (&["stop", "a"][..], "stop", Some("a")),
+            (&["restart", "a"][..], "restart", Some("a")),
+            (
+                &["isolate", "graphical.target"][..],
+                "isolate",
+                Some("graphical.target"),
+            ),
+            (&["poweroff"][..], "poweroff", None),
+            (&["logs"][..], "logs", None),
+            (&["logs", "sshd.service"][..], "logs", Some("sshd.service")),
+        ] {
+            match p(input).unwrap() {
+                Command::Other { command, unit } => {
+                    assert_eq!(
+                        (command.as_str(), unit.as_deref()),
+                        (expected_command, expected_unit),
+                        "{input:?}"
+                    );
+                }
+                Command::Logs(options) => {
+                    assert_eq!(expected_command, "logs", "{input:?}");
+                    assert_eq!(options.unit.as_deref(), expected_unit, "{input:?}");
+                    assert!(!options.follow, "{input:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn parse_accepts_follow_only_for_logs_in_either_position() {
+        for (input, expected_unit) in [
+            (&["logs", "--follow"][..], None),
+            (&["logs", "-f"][..], None),
+            (&["logs", "sshd.service", "-f"][..], Some("sshd.service")),
+            (&["logs", "-f", "sshd.service"][..], Some("sshd.service")),
+            (
+                &["logs", "sshd.service", "--follow"][..],
+                Some("sshd.service"),
+            ),
+            (
+                &["logs", "--follow", "sshd.service"][..],
+                Some("sshd.service"),
+            ),
+        ] {
+            let Command::Logs(options) = p(input).unwrap() else {
+                panic!("expected logs: {input:?}");
+            };
+            assert!(options.follow, "{input:?}");
+            assert_eq!(options.unit.as_deref(), expected_unit, "{input:?}");
+        }
+    }
+    #[test]
     fn forms() {
         let Command::Logs(o) =
             p(&["logs", "--grep=-x", "--since", "-5m", "-n5", "--", "-unit"]).unwrap()
@@ -171,7 +232,7 @@ mod tests {
             &["logs", "a", "b"][..],
             &["logs", "-f", "-f"][..],
         ] {
-            assert!(p(input).is_err(), "{input:?}");
+            assert!(p(input).unwrap_err().starts_with("usage:"), "{input:?}");
         }
     }
 }
