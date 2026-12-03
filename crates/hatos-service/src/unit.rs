@@ -147,32 +147,239 @@ fn visit<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn target(requires: &[&str], after: &[&str]) -> Unit {
+    use proptest::prelude::*;
+
+    fn target() -> Unit {
         Unit {
             description: "test".into(),
-            requires: requires.iter().map(|s| (*s).into()).collect(),
-            after: after.iter().map(|s| (*s).into()).collect(),
-            service: None,
+            requires: vec![],
+            after: vec![],
             conflicts: vec![],
+            service: None,
         }
     }
-    #[test]
-    fn missing_references_and_mixed_cycles_are_rejected() {
-        let mut units = BTreeMap::from([("a.target".into(), target(&["b.target"], &[]))]);
-        assert!(validate(&units).is_err());
-        units.insert("b.target".into(), target(&[], &["a.target"]));
-        assert!(validate(&units).is_err());
-        units.insert("b.target".into(), target(&[], &[]));
-        assert!(validate(&units).is_ok());
+    fn service() -> Unit {
+        toml::from_str("description='test'\n[service]\nexec=['/bin/test']").unwrap()
     }
-    #[test]
-    fn unknown_fields_are_errors() {
-        assert!(toml::from_str::<Unit>("description='test'\nrestart='always'").is_err());
+    fn shipped() -> BTreeMap<String, Unit> {
+        load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units")).unwrap()
     }
-    #[test]
-    fn shipped_units_are_valid() -> io::Result<()> {
-        let units = load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units"))?;
-        assert!(units.contains_key("graphical.target"));
-        Ok(())
+    mod positive {
+        use super::*;
+        #[test]
+        fn defaults_match_documented_values() {
+            let s = service().service.unwrap();
+            assert_eq!(
+                (
+                    s.kind,
+                    s.restart,
+                    s.restart_ms,
+                    s.timeout_start_ms,
+                    s.console
+                ),
+                (Kind::Simple, Restart::No, 1000, 30_000, false)
+            );
+        }
+        #[test]
+        fn kebab_case_enums_parse() {
+            let u: Unit = toml::from_str("description='test'\n[service]\nexec=['/bin/test']\nkind='notify'\nrestart='on-failure'").unwrap();
+            let s = u.service.unwrap();
+            assert_eq!((s.kind, s.restart), (Kind::Notify, Restart::OnFailure));
+        }
+        #[test]
+        fn load_ignores_non_unit_files() {
+            let d = tempfile::tempdir().unwrap();
+            fs::write(d.path().join("ok.target"), "description='ok'").unwrap();
+            fs::write(d.path().join("README.txt"), "invalid").unwrap();
+            fs::write(d.path().join("bad.service.bak"), "invalid").unwrap();
+            let units = load(d.path()).unwrap();
+            assert_eq!(
+                units.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["ok.target"]
+            );
+        }
+        #[test]
+        fn shipped_units_have_expected_graph() {
+            let u = shipped();
+            assert!(
+                u["graphical.target"]
+                    .requires
+                    .contains(&"compositor.service".into())
+            );
+            assert!(
+                !u["graphical.target"]
+                    .requires
+                    .contains(&"console.service".into())
+            );
+            assert!(
+                u["compositor.service"]
+                    .conflicts
+                    .contains(&"console.service".into())
+            );
+            assert!(
+                u["console.service"]
+                    .conflicts
+                    .contains(&"compositor.service".into())
+            );
+            assert!(
+                u["sshd.service"]
+                    .requires
+                    .contains(&"network.service".into())
+            );
+            assert!(u["sshd.service"].after.contains(&"network.service".into()));
+            let s = u["network.service"].service.as_ref().unwrap();
+            assert_eq!((s.kind, s.restart), (Kind::Oneshot, Restart::OnFailure));
+        }
+        #[test]
+        fn every_shipped_exec_names_a_workspace_crate() {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates");
+            for (name, unit) in shipped() {
+                if let Some(s) = unit.service {
+                    let executable = Path::new(&s.exec[0]).file_name().unwrap();
+                    assert!(root.join(executable).is_dir(), "{name}: {}", s.exec[0]);
+                }
+            }
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn validation_rejections() {
+            let mut cases: Vec<(BTreeMap<String, Unit>, &str)> =
+                vec![(BTreeMap::new(), "expected 1..128 units")];
+            cases.push((
+                (0..129)
+                    .map(|i| (format!("u{i}.target"), target()))
+                    .collect(),
+                "expected 1..128 units",
+            ));
+            for name in [
+                "bad name.target".to_string(),
+                "bad/name.target".to_string(),
+                format!("{}.target", "a".repeat(90)),
+            ] {
+                cases.push((BTreeMap::from([(name, target())]), "invalid unit name"));
+            }
+            cases.push((
+                BTreeMap::from([("a.service".into(), target())]),
+                "service section does not match filename",
+            ));
+            cases.push((
+                BTreeMap::from([("a.target".into(), service())]),
+                "service section does not match filename",
+            ));
+            for exec in [vec!["relative".into()], vec![], vec!["/bin/a\0b".into()]] {
+                let mut u = service();
+                u.service.as_mut().unwrap().exec = exec;
+                cases.push((
+                    BTreeMap::from([("a.service".into(), u)]),
+                    "invalid exec or timeout",
+                ));
+            }
+            for timeout in [true, false] {
+                let mut u = service();
+                let s = u.service.as_mut().unwrap();
+                if timeout {
+                    s.timeout_start_ms = 0;
+                } else {
+                    s.restart_ms = 0;
+                }
+                cases.push((
+                    BTreeMap::from([("a.service".into(), u)]),
+                    "invalid exec or timeout",
+                ));
+            }
+            let mut u = service();
+            let s = u.service.as_mut().unwrap();
+            s.kind = Kind::Oneshot;
+            s.restart = Restart::Always;
+            cases.push((
+                BTreeMap::from([("a.service".into(), u)]),
+                "oneshot cannot restart always",
+            ));
+            for edge in 0..3 {
+                let mut u = target();
+                match edge {
+                    0 => &mut u.conflicts,
+                    1 => &mut u.requires,
+                    _ => &mut u.after,
+                }
+                .push("missing.target".into());
+                cases.push((
+                    BTreeMap::from([("a.target".into(), u)]),
+                    "missing missing.target",
+                ));
+            }
+            let mut u = target();
+            u.requires.push("a.target".into());
+            cases.push((BTreeMap::from([("a.target".into(), u)]), "dependency cycle"));
+            let mut first = target();
+            first.requires.push("b.target".into());
+            let mut second = target();
+            second.after.push("c.target".into());
+            let mut third = target();
+            third.requires.push("a.target".into());
+            cases.push((
+                BTreeMap::from([
+                    ("a.target".into(), first),
+                    ("b.target".into(), second),
+                    ("c.target".into(), third),
+                ]),
+                "dependency cycle",
+            ));
+            for (units, expected) in cases {
+                let error = validate(&units).unwrap_err().to_string();
+                assert!(error.contains(expected), "expected {expected}: {error}");
+            }
+        }
+        #[test]
+        fn load_rejects_bad_toml_unknown_field_and_unreadable_directory() {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("bad.service");
+            for input in ["[", "description='x'\nunknown=true"] {
+                fs::write(&path, input).unwrap();
+                assert!(
+                    load(d.path())
+                        .unwrap_err()
+                        .to_string()
+                        .contains("bad.service")
+                );
+            }
+            assert!(load(&d.path().join("missing")).is_err());
+        }
+    }
+    mod robustness {
+        use super::*;
+        fn cycle(i: usize, graph: &[Vec<usize>], state: &mut [u8]) -> bool {
+            if state[i] == 1 {
+                return true;
+            }
+            if state[i] == 2 {
+                return false;
+            }
+            state[i] = 1;
+            if graph[i].iter().any(|&j| cycle(j, graph, state)) {
+                return true;
+            }
+            state[i] = 2;
+            false
+        }
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn arbitrary_toml_never_panics(input in prop_oneof![".*", "[a-z=\\[\\]\\n]{0,32}"]) {
+                let result = toml::from_str::<Unit>(&input);
+                prop_assert!(result.is_ok() || result.is_err());
+            }
+            #[test]
+            fn random_graphs_validate_without_panic_and_cycles_are_always_rejected(n in prop_oneof![0usize..=8, Just(1), Just(8)], edges in proptest::collection::vec((0usize..8, 0usize..8, any::<bool>()), 0..=80)) {
+                let n = n.max(1);
+                let mut units: BTreeMap<String, Unit> = (0..n).map(|i| (format!("u{i}.target"), target())).collect();
+                let mut graph = vec![vec![]; n];
+                for (a,b,after) in edges { let (a,b) = (a%n,b%n); graph[a].push(b); let u = units.get_mut(&format!("u{a}.target")).unwrap(); if after { &mut u.after } else { &mut u.requires }.push(format!("u{b}.target")); }
+                let mut state = vec![0; n]; let cyclic = (0..n).any(|i| cycle(i, &graph, &mut state));
+                prop_assert_eq!(validate(&units).is_err(), cyclic);
+            }
+        }
     }
 }

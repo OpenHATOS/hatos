@@ -118,7 +118,8 @@ just check          # Format, lint, test, and document the workspace
 ```
 
 `just check` requires `cargo-nextest`; it runs workspace tests with nextest and
-doctests separately with Cargo.
+doctests separately with Cargo. Service tests cover unit validation, readiness
+notifications, and consistency of the shipped unit graph.
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.

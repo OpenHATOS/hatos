@@ -67,6 +67,7 @@ generated API pages are under `target/doc/`.
 For a focused iteration:
 
 ```sh
+cargo nextest run --locked -p hatos-service
 cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell
 cargo fmt --check
@@ -198,8 +199,9 @@ through real SSH and the serial shell. It proves network-before-SSH readiness,
 GUI restart with old-launcher cleanup, target switching, SSH continuity across GUI
 changes, persistent stop and explicit start of SSH, and invalid-unit rejection.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
-Rust tests also cover graph validation, conflicts, readiness, restart policy, and
-rate limits. See [services and targets](services.md).
+Rust tests also cover unit parsing and validation, shipped service graph and executable
+consistency, readiness datagrams, control JSON, restart policy, and rate limits.
+Property tests exercise arbitrary TOML and dependency graphs without persistent seeds. See [services and targets](services.md).
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
