@@ -2,7 +2,7 @@ name: QEMU smoke
 
 on:
   push:
-    branches: [main, qemu-smoke]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -102,14 +102,6 @@ jobs:
           chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
           PATH="$RUNNER_TEMP/mock-bin:$PATH" bash scripts/install-journal.sh
           time just smoke-forwarding
-      - name: Inspect build outputs
-        if: always()
-        run: |
-          if [ -d build ]; then
-            find build -maxdepth 2 -type f -printf '%p\n' | sort
-            find build/linux-qemu/usr -maxdepth 1 -type f -printf '%p\n' | sort
-            ls -l build/linux-qemu/vmlinux* build/linux-qemu/arch/arm64/boot/Image
-          fi
       - name: Upload diagnostics
         if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
         uses: actions/upload-artifact@v4
