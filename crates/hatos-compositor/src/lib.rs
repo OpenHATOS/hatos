@@ -746,6 +746,10 @@ fn retry_launcher(
     let Some(passes) = state.launcher_retry else {
         return Ok(());
     };
+    if apps.contains_key("launcher") {
+        state.launcher_retry = None;
+        return Ok(());
+    }
     if passes % LAUNCHER_RETRY_PASSES != 0 {
         state.launcher_retry = Some(passes + 1);
         return Ok(());

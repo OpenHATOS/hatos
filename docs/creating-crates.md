@@ -118,9 +118,6 @@ policy without introducing another process:
 cargo new --lib --vcs none crates/hatos-example-core
 ```
 
-Run `cargo check -p hatos-example-core` without `--locked` to register the package in
-`Cargo.lock`. Review and commit that update before you run the `--locked` commands below.
-
 Use the same inherited manifest settings, with an appropriate package name and
 description. A library needs no initramfs entry. Reference it from another crate:
 
@@ -128,6 +125,10 @@ description. A library needs no initramfs entry. Reference it from another crate
 [dependencies]
 hatos-example-core = { path = "../hatos-example-core" }
 ```
+
+Run `cargo check -p hatos-example-core` without `--locked` so `Cargo.lock` records the
+new package and this dependency. Review and commit that update before you run the
+`--locked` commands below.
 
 Keep the public API small. For example:
 

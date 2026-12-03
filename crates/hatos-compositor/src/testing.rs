@@ -1199,6 +1199,39 @@ mod tests {
                 );
             }
             #[test]
+            fn a_restored_launcher_is_not_respawned_by_a_pending_retry() {
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("launcher".to_string(), exited())]);
+                let mut state = State::default();
+                let mut messages = Vec::new();
+                let mut fail = |_: &str| Err(io::Error::other("fixture failure"));
+                reap_apps_with_log(&mut apps, &mut state, dir.path(), &mut fail, &mut |m| {
+                    messages.push(m.to_owned());
+                })
+                .unwrap();
+                assert!(state.launcher_retry.is_some());
+                let restored = Running {
+                    child: std::process::Command::new("/bin/sleep")
+                        .arg("30")
+                        .spawn()
+                        .unwrap(),
+                };
+                let pid = restored.child.id();
+                apps.insert("launcher".into(), restored);
+                for _ in 0..=LAUNCHER_RETRY_PASSES {
+                    reap_apps_with_log(
+                        &mut apps,
+                        &mut state,
+                        dir.path(),
+                        &mut |_| panic!("unexpected spawn"),
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                }
+                assert_eq!(apps["launcher"].child.id(), pid);
+                assert_eq!(state.launcher_retry, None);
+            }
+            #[test]
             fn failed_launcher_respawn_is_retried_until_it_succeeds() {
                 let dir = tempfile::tempdir().unwrap();
                 let mut apps = HashMap::from([("launcher".to_string(), exited())]);
@@ -1387,7 +1420,6 @@ mod tests {
                 assert_eq!(apps["notes"].child.id(), pid);
                 client.send(b"launcher").unwrap();
                 launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
-                drop(spawn);
                 assert_eq!(calls, ["notes", "launcher"]);
                 assert_eq!(state.pending_app.as_deref(), Some("launcher"));
             }
