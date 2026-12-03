@@ -307,7 +307,10 @@ Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
 (`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
 uploads Clippy findings and `cargo llvm-cov nextest` LCOV coverage (`just coverage`
 reproduces the coverage report locally with `cargo-nextest`, `cargo-llvm-cov`,
-and `llvm-tools-preview`). Doctests are not included in coverage. The scan needs
+and `llvm-tools-preview`). Doctests are not included in coverage. A few reviewed, rule-and-file scoped findings
+(upstream russh test keys, an upstream ripgrep macro, a deliberate umask probe, a
+developer-run script) are suppressed in `sonar-project.properties`; all other code,
+including the vendored copies, is analysed. The scan needs
 the repository secret `SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
 turned off, and the CodeRabbit GitHub app on the repository. The scan runs in CI;
 whether SonarCloud applies the Clippy and LCOV reports to Rust files is not yet
