@@ -6,7 +6,7 @@
 
 | File | Purpose |
 | --- | --- |
-| [main.slint](../crates/hatos-ui/ui/main.slint) | Window, command field, transcript, reusable gauge view |
+| [main.slint](../crates/hatos-ui/ui/main.slint) | Window, terminal screen, reusable gauge view |
 | [App catalog](../crates/hatos-apps/src/lib.rs) | Allowed app IDs and metadata |
 | [App roles](../crates/hatos-ui/src/apps.rs) | Launcher requests, running badges, role behavior |
 | [Presentation](../crates/hatos-compositor/src/output.rs) | Damage reads, mapped framebuffer, cursor restoration |
@@ -126,10 +126,10 @@ Dynamic text can require glyphs not included by the embedded font build.
 Verify the actual ARM64 screenshot when adding units, symbols, or new languages;
 use supported glyphs or extend font embedding, rather than accepting blank units.
 
-The Console callback starts a shell synchronously. Long-running work blocks
-that app; Super remains responsive because the compositor is independent. A
-new asynchronous result/lifecycle design is still needed for cancellable jobs.
-The transcript currently retains ten lines to leave room for the gauges.
+The Console opens a local PTY with a persistent Brush shell. Its event loop
+watches the PTY alongside the Wayland socket. The VT parser tracks the screen
+and cursor as output arrives, including while Console is hidden. The compositor
+continues to route keyboard input only to the active app.
 
 ## Limits and next extensions
 
@@ -146,10 +146,10 @@ implementing their behavior and appropriate tests.
 
 ## Verify a graphics change
 
-Run `just check`, `just smoke-wayland`, and `just smoke-launcher`. Inspect `build/wayland-smoke.ppm` for
-layout, units, gauge fill direction, and command output. The smoke test exercises
-input through QMP into a virtual USB keyboard; it is stronger evidence than
-calling the UI's submit callback directly. See [testing](testing.md).
+Run `just check`, `just smoke-wayland`, and `just smoke-launcher`. Inspect `build/wayland-smoke.ppm` for terminal layout and output, and
+`build/wayland-monitor-smoke.ppm` for gauge labels, units, and fill direction. The smoke test exercises
+input through QMP into a virtual USB keyboard and checks the shell through its
+PTY. See [testing](testing.md).
 
 Protocol definitions are available in the checked dependency source and the
 [Wayland protocol reference](https://wayland.freedesktop.org/docs/html/).

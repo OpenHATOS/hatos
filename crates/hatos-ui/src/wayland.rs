@@ -47,7 +47,7 @@ struct Client {
     configured: bool,
     active: bool,
     frame: FrameState,
-    shift: bool,
+    modifiers: crate::display::Modifiers,
     pointer: slint::LogicalPosition,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
@@ -101,12 +101,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for Client {
         }
     }
 }
-fn key_event(key: u32, down: bool, shift: &mut bool) -> Option<slint::platform::WindowEvent> {
-    if key == 42 || key == 54 {
-        *shift = down;
+/// Translates a key event into a Slint event, or `None` when a modifier or the terminal consumed it.
+fn key_event(
+    key: u32,
+    down: bool,
+    modifiers: &mut crate::display::Modifiers,
+    terminal_key: impl FnOnce(u16, bool, bool, bool) -> bool,
+) -> Option<slint::platform::WindowEvent> {
+    let key = u16::try_from(key).ok()?;
+    if modifiers.update(key, down) || terminal_key(key, modifiers.shift, modifiers.control, down) {
         return None;
     }
-    let text = crate::display::key_text(u16::try_from(key).ok()?, *shift)?.into();
+    let text = crate::display::key_text(key, modifiers.shift)?.into();
     Some(if down {
         slint::platform::WindowEvent::KeyPressed { text }
     } else {
@@ -133,7 +139,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             event,
             wl_keyboard::Event::Enter { .. } | wl_keyboard::Event::Leave { .. }
         ) {
-            state.shift = false;
+            state.modifiers = crate::display::Modifiers::default();
         }
         if let wl_keyboard::Event::Key {
             key,
@@ -143,7 +149,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             && let Some(event) = key_event(
                 key,
                 pressed == wl_keyboard::KeyState::Pressed,
-                &mut state.shift,
+                &mut state.modifiers,
+                crate::terminal::key,
             )
         {
             state.window.dispatch_event(event);
@@ -332,7 +339,8 @@ impl Platform for Backend {
                     .dispatch_pending(&mut self.state.borrow_mut())
                     .map_err(platform_error)?;
             }
-            // Drop the state borrow before rendering: Slint callbacks may process commands.
+            crate::terminal::update();
+            // Drop the state borrow before rendering: Slint callbacks can access it.
             let ready = {
                 let state = self.state.borrow();
                 state.configured
@@ -398,7 +406,7 @@ impl Platform for Backend {
                     .min(Duration::from_secs(3600))
             };
             drop(state);
-            hatos_graphics::wait_for_input(&[self.connection.as_fd()], timeout)
+            crate::terminal::wait_for_input(self.connection.as_fd(), timeout)
                 .map_err(platform_error)?;
         }
     }
@@ -424,7 +432,7 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
         configured: false,
         active: false,
         frame: FrameState::Initial,
-        shift: false,
+        modifiers: crate::display::Modifiers::default(),
         pointer: slint::LogicalPosition::default(),
     };
     queue.roundtrip(&mut state)?;
@@ -468,32 +476,75 @@ mod tests {
     use super::*;
     mod negative {
         use super::*;
+        use crate::display::Modifiers;
+        use std::cell::Cell;
         #[test]
         fn key_event_ignores_codes_above_u16_and_unmapped_keys() {
             for key in [70000, 0, 255] {
-                let mut shift = false;
-                assert!(key_event(key, true, &mut shift).is_none());
-                assert!(!shift);
+                let mut modifiers = Modifiers::default();
+                let terminal_calls = Cell::new(0);
+                assert!(
+                    key_event(key, true, &mut modifiers, |_, _, _, _| {
+                        terminal_calls.set(terminal_calls.get() + 1);
+                        false
+                    })
+                    .is_none()
+                );
+                assert!(!modifiers.shift && !modifiers.control);
+                // Codes above u16 never reach the terminal; unmapped codes reach it once.
+                assert_eq!(terminal_calls.get(), u32::from(key <= 255));
             }
         }
     }
     mod robustness {
         use super::*;
+        use crate::display::Modifiers;
         #[test]
         fn shift_state_tracks_press_and_release_and_resets_independently() {
             for code in [42, 54] {
-                let mut shift = false;
-                assert!(key_event(code, true, &mut shift).is_none());
-                assert!(shift);
+                let mut modifiers = Modifiers::default();
+                assert!(key_event(code, true, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(modifiers.shift);
                 assert!(
-                    matches!(key_event(30, true, &mut shift), Some(slint::platform::WindowEvent::KeyPressed { text }) if text == "A")
+                    matches!(key_event(30, true, &mut modifiers, |_, _, _, _| false), Some(slint::platform::WindowEvent::KeyPressed { text }) if text == "A")
                 );
-                assert!(key_event(code, false, &mut shift).is_none());
-                assert!(!shift);
+                assert!(key_event(code, false, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(!modifiers.shift);
                 assert!(
-                    matches!(key_event(30, false, &mut shift), Some(slint::platform::WindowEvent::KeyReleased { text }) if text == "a")
+                    matches!(key_event(30, false, &mut modifiers, |_, _, _, _| false), Some(slint::platform::WindowEvent::KeyReleased { text }) if text == "a")
                 );
             }
+        }
+        #[test]
+        fn control_keys_update_modifiers_without_reaching_the_terminal() {
+            for code in [29, 97] {
+                let mut modifiers = Modifiers::default();
+                assert!(
+                    key_event(code, true, &mut modifiers, |_, _, _, _| panic!(
+                        "terminal must not see modifier keys"
+                    ))
+                    .is_none()
+                );
+                assert!(modifiers.control && !modifiers.shift);
+                assert!(key_event(code, false, &mut modifiers, |_, _, _, _| false).is_none());
+                assert!(!modifiers.control);
+            }
+        }
+        #[test]
+        fn a_key_consumed_by_the_terminal_produces_no_window_event_and_sees_modifiers() {
+            let mut modifiers = Modifiers {
+                shift: true,
+                control: true,
+            };
+            let mut seen = None;
+            assert!(
+                key_event(30, true, &mut modifiers, |code, shift, control, down| {
+                    seen = Some((code, shift, control, down));
+                    true
+                })
+                .is_none()
+            );
+            assert_eq!(seen, Some((30, true, true, true)));
         }
         #[test]
         fn toplevel_active_handles_odd_lengths() {

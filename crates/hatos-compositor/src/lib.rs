@@ -69,15 +69,11 @@ pub struct State {
     pub suppressed: HashSet<u16>,
 }
 pub fn diagnostic(message: &str) {
-    #[cfg(test)]
-    {
-        eprintln!("{message}");
-    }
+    eprintln!("{message}");
+    // Tests must never open the real serial device.
     #[cfg(not(test))]
     if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
         let _ = writeln!(serial, "{message}");
-    } else {
-        eprintln!("{message}");
     }
 }
 

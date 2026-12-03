@@ -24,6 +24,8 @@ fn ready_to(path: Option<&OsStr>) -> io::Result<()> {
 pub struct Request {
     pub command: String,
     pub unit: Option<String>,
+    #[serde(default)]
+    pub cursor: u64,
 }
 /// Snapshot returned by PID 1.
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,6 +44,29 @@ pub struct Response {
     pub ok: bool,
     pub message: String,
     pub units: Vec<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<JournalPage>,
+}
+
+/// One entry in the current boot's service journal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub sequence: u64,
+    pub unix_ms: u64,
+    pub unit: String,
+    pub pid: u32,
+    pub stream: String,
+    pub message: String,
+    pub truncated: bool,
+}
+
+/// Bounded page of journal entries and its position in the boot's history.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JournalPage {
+    pub entries: Vec<JournalEntry>,
+    pub cursor: u64,
+    pub latest: u64,
+    pub skipped: bool,
 }
 
 #[cfg(test)]
@@ -67,12 +92,13 @@ mod tests {
             let request = Request {
                 command: "status".into(),
                 unit: Some("a.service".into()),
+                cursor: 9,
             };
             let parsed: Request =
                 serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
             assert_eq!(
-                (parsed.command, parsed.unit),
-                (request.command, request.unit)
+                (parsed.command, parsed.unit, parsed.cursor),
+                (request.command, request.unit, request.cursor)
             );
             let response = Response {
                 ok: true,
@@ -86,11 +112,42 @@ mod tests {
                     starts: 3,
                     detail: "ready".into(),
                 }],
+                journal: Some(JournalPage {
+                    entries: vec![JournalEntry {
+                        sequence: 7,
+                        unix_ms: 1_500,
+                        unit: "a.service".into(),
+                        pid: 42,
+                        stream: "stdout".into(),
+                        message: "hello".into(),
+                        truncated: true,
+                    }],
+                    cursor: 7,
+                    latest: 8,
+                    skipped: true,
+                }),
             };
             let parsed: Response =
                 serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
             assert_eq!(parsed.ok, response.ok);
             assert_eq!(parsed.message, response.message);
+            let page = parsed
+                .journal
+                .expect("journal page survives the round trip");
+            assert_eq!((page.cursor, page.latest, page.skipped), (7, 8, true));
+            let entry = &page.entries[0];
+            assert_eq!(
+                (
+                    entry.sequence,
+                    entry.unix_ms,
+                    entry.unit.as_str(),
+                    entry.pid,
+                    entry.stream.as_str(),
+                    entry.message.as_str(),
+                    entry.truncated
+                ),
+                (7, 1_500, "a.service", 42, "stdout", "hello", true)
+            );
             assert_eq!(parsed.units.len(), response.units.len());
             for (actual, expected) in parsed.units.iter().zip(&response.units) {
                 assert_eq!(actual.name, expected.name);
@@ -110,6 +167,20 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             assert!(ready_to(Some(dir.path().join("missing").as_os_str())).is_err());
             assert!(ready_to(None).is_ok());
+        }
+        #[test]
+        fn request_without_cursor_defaults_to_zero_and_empty_journal_is_omitted() {
+            let request: Request =
+                serde_json::from_str(r#"{"command":"status","unit":null}"#).unwrap();
+            assert_eq!(request.cursor, 0);
+            let json = serde_json::to_string(&Response {
+                ok: true,
+                message: String::new(),
+                units: Vec::new(),
+                journal: None,
+            })
+            .unwrap();
+            assert!(!json.contains("journal"), "{json}");
         }
         #[test]
         fn request_with_unknown_field_is_rejected() {

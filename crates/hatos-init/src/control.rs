@@ -39,6 +39,7 @@ fn poll_with_limit(socket: &UnixDatagram, manager: &mut Manager, limit: usize) {
                 ok: false,
                 message,
                 units: vec![],
+                journal: None,
             },
         };
         if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -76,6 +77,7 @@ mod tests {
         serde_json::to_vec(&manager.request(&Request {
             command: "status".into(),
             unit: None,
+            cursor: 0,
         }))
         .unwrap()
     }

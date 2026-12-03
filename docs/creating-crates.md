@@ -160,7 +160,6 @@ simple exec readiness, or the Rust notify helper as appropriate. Follow the
 rules. Adding an ordinary service does not require editing PID 1's Rust code.
 
 The compositor separately starts and monitors the launcher and app processes.
-Do not launch long-lived system services from a synchronous GUI command callback.
 Keep system services under PID 1 and app/session behavior in the compositor.
 
 Never let a new application replace or exit PID 1 by accident. The normal

@@ -19,7 +19,10 @@ See [kernel and image build](kernel-build.md).
 Install these host packages:
 
 ```sh
-sudo dnf install just make gcc clang openssh-clients gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
+sudo dnf install just make gcc clang openssh-clients \
+  gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+  flex bison bc dtc qemu-system-aarch64 python3 \
+  sqlite sqlite-devel pkgconf-pkg-config openssl
 ```
 
 Install Rust using rustup if it is not already available. Follow the
@@ -43,6 +46,12 @@ The `rg` check uses ripgrep; if it is not installed, inspect
 `qemu-system-aarch64 -machine help` directly. You should find a `raspi3b` entry.
 The GTK display backend is needed for the interactive GUI; inspect available
 backends with `qemu-system-aarch64 -display help`.
+
+The guest build caches a pinned, checksum-verified Zig toolchain under
+`build/toolchains/` on Linux x86-64 and ARM64. Zig provides the target musl
+headers for FFF's vendored C dependencies. The first build downloads the
+toolchain from ziglang.org. To skip the download, set `HATOS_ZIG` to the
+absolute path of an existing Zig executable.
 
 ## Obtain the source
 
@@ -82,8 +91,8 @@ GDK_BACKEND=x11 just gui
 ```
 
 To build without opening a window, use `just build`. To start the existing
-build without rebuilding, use `just boot-gui`. Close an existing GUI VM before
-starting another GUI instance; the launcher uses one PID-file path.
+build without rebuilding, use `just boot-gui`. Either GUI launch recipe
+replaces this checkout’s running GUI VM.
 
 ## Headless mode and verification
 
@@ -121,7 +130,8 @@ just build
 ```
 
 A new kernel or userspace executable does not replace code in an already-running
-VM. Close it and launch `just boot-gui` or `just boot` to use the rebuilt image.
+VM. Run `just boot-gui` to replace a GUI VM with the rebuilt image. For a
+headless VM, stop it and run `just boot`.
 
 Related: [command reference](commands.md) · [development workflow](development.md)
 

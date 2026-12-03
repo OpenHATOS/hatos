@@ -15,12 +15,31 @@ pub fn graphics_mode() -> io::Result<()> {
     }
     Ok(())
 }
+#[derive(Default)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub control: bool,
+}
+
+impl Modifiers {
+    pub fn update(&mut self, code: u16, down: bool) -> bool {
+        match code {
+            42 | 54 => self.shift = down,
+            29 | 97 => self.control = down,
+            _ => return false,
+        }
+        true
+    }
+}
+
 pub fn key_text(code: u16, shift: bool) -> Option<String> {
     use slint::platform::Key;
     let special = match code {
         14 => Some(Key::Backspace),
         28 => Some(Key::Return),
         15 => Some(Key::Tab),
+        103 => Some(Key::UpArrow),
+        108 => Some(Key::DownArrow),
         105 => Some(Key::LeftArrow),
         106 => Some(Key::RightArrow),
         _ => None,
@@ -33,6 +52,7 @@ pub fn key_text(code: u16, shift: bool) -> Option<String> {
         16..=27 => ("qwertyuiop[]", "QWERTYUIOP{}", code - 16),
         30..=41 => ("asdfghjkl;'`", "ASDFGHJKL:\"~", code - 30),
         44..=53 => ("zxcvbnm,./", "ZXCVBNM<>?", code - 44),
+        43 => return Some(if shift { "|" } else { "\\" }.into()),
         57 => return Some(" ".into()),
         _ => return None,
     };

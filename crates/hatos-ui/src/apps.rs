@@ -71,23 +71,6 @@ pub fn entries() -> slint::ModelRc<AppEntry> {
         .collect();
     Rc::new(slint::VecModel::from(values)).into()
 }
-fn directory(path: &str) -> String {
-    match fs::read_dir(path) {
-        Ok(entries) => {
-            let mut paths: Vec<_> = entries
-                .flatten()
-                .map(|entry| entry.path().display().to_string())
-                .collect();
-            paths.sort();
-            format!(
-                "{}\n\n{}",
-                path,
-                paths.into_iter().take(16).collect::<Vec<_>>().join("\n")
-            )
-        }
-        Err(error) => format!("{path}: {error}"),
-    }
-}
 pub fn install(app: &App, role: &str) {
     app.set_mode(role.into());
     app.set_app_title(
@@ -111,15 +94,6 @@ pub fn install(app: &App, role: &str) {
             eprintln!("launcher: {e}");
         }
     });
-    let weak = app.as_weak();
-    app.on_browse(move |path| {
-        if let Some(app) = weak.upgrade() {
-            app.set_details(directory(&path).into());
-        }
-    });
-    if role == "files" {
-        app.set_details(directory("/").into());
-    }
     if role == "monitor" {
         app.set_details("Guest readings refresh once a second.\n\nTemperature is QEMU-emulated.\nCPU and RAM are guest resources.\n/run is a 64 MiB RAM-backed filesystem.\n\nOther apps keep running while you return to the launcher.".into());
     }
@@ -198,21 +172,6 @@ mod tests {
             assert_eq!(format_uptime(3661), "01:01:01");
             assert_eq!(format_uptime(360_000), "100:00:00");
         }
-        #[test]
-        fn directory_listing_is_sorted_and_capped_at_16_entries() {
-            let dir = tempfile::tempdir().unwrap();
-            for i in (0..20).rev() {
-                fs::write(dir.path().join(format!("{i:02}")), "").unwrap();
-            }
-            let expected = (0..16)
-                .map(|i| dir.path().join(format!("{i:02}")).display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                directory(dir.path().to_str().unwrap()),
-                format!("{}\n\n{expected}", dir.path().display())
-            );
-        }
     }
     mod negative {
         use super::*;
@@ -238,17 +197,6 @@ mod tests {
             assert_eq!(parsed.get("notes"), Some(&"10"));
             assert_eq!(parsed.get(""), Some(&"clock 30"));
             assert_eq!(parsed.get("clock"), Some(&" 40"));
-        }
-        #[test]
-        fn directory_reports_errors_as_text() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("file");
-            fs::write(&file, "").unwrap();
-            for path in [dir.path().join("missing"), file] {
-                let text = directory(path.to_str().unwrap());
-                assert!(text.starts_with(&format!("{}: ", path.display())));
-                assert!(text.len() > path.display().to_string().len() + 2);
-            }
         }
         #[test]
         fn parse_uptime_rejects_garbage() {

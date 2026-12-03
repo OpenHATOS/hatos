@@ -58,8 +58,10 @@ try:
         command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
         time.sleep(0.12)
     def text(value):
+        codes = {' ': 'spc', '-': 'minus', '/': 'slash', '>': 'shift-dot',
+                 'A': 'shift-a', 'M': 'shift-m'}
         for letter in value:
-            key({' ': 'spc', '-': 'minus'}.get(letter, letter))
+            key(codes.get(letter, letter))
     def move(x, y):
         command('input-send-event', {'events': [
             {'type': 'abs', 'data': {'axis': 'x', 'value': round(x / 1023 * 32767)}},
@@ -89,9 +91,9 @@ try:
     # Top-left Console; prove click-to-launch and command input first.
     click(200, 220)
     wait_for('APP FOCUS: console')
-    text('echo launcher-ok')
+    text('echo launcher-ok >/dev/ttyAMA0')
     key('ret')
-    wait_for('HATOS COMMAND: echo launcher-ok => launcher-ok')
+    wait_for('\nlauncher-ok\r\n')
     home(2)
     # Second-row Notes; its editor is a separate process from Console.
     click(200, 440)
@@ -118,6 +120,19 @@ try:
         raise RuntimeError('Launcher grid did not visibly scroll')
     click(200, 600)
     wait_for('APP FOCUS: files')
+    click(181, 132)
+    text('bin')
+    key('ret')
+    listing = capture('files-listing')
+    click(200, 182)
+    text('htosshll')
+    key('ret')
+    time.sleep(0.5)
+    results = capture('files-search')
+    # Compare the results region below the input fields.
+    start, stop = 220 * 1024 * 3, 445 * 1024 * 3
+    if listing[start:stop] == results[start:stop]:
+        raise RuntimeError('Files results did not change after fuzzy search')
     home(5)
     # Notes remains in row two after the launcher preserves its scroll position.
     click(200, 420)
@@ -181,7 +196,7 @@ try:
                   'scope': 'Headless QEMU TCG, all six apps open; focus diagnostics measure control-plane latency, not pixel-to-display latency'}
         options.report.write_text(json.dumps(report, indent=2) + '\n')
         print('PERFORMANCE:', json.dumps(report))
-    print('PASS: app clicks, scrolling, Super navigation, focus isolation, distinct PIDs, and Notes resume')
+    print('PASS: app clicks, scrolling, Files fuzzy search, Super navigation, focus isolation, distinct PIDs, and Notes resume')
 
 finally:
     if qmp is not None:

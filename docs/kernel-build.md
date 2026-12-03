@@ -7,7 +7,9 @@
 The build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
 invoked by `just build`. It performs these steps:
 
-1. Build the complete Cargo workspace in release mode for ARM64 musl.
+1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
+   The host collector builds separately. The guest workspace build uses Zig for target C compilation, including the vendored
+   libraries used by the FFF CLI and graphical Files app.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
 3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
    `config/units/*` definitions under `/etc/hatos/units/`.
@@ -54,7 +56,8 @@ procfs/sysfs/devtmpfs, and full shared-memory/tmpfs support.
 IPv4 TCP/UDP (`CONFIG_INET`), USB networking (`USB_USBNET`, `USB_NET_CDCETHER`,
 `USB_NET_RNDIS_HOST`), Unix98 PTYs, and BCM2835 hardware randomness are enabled
 for [networking and SSH](networking-ssh.md). Block storage, loadable modules,
-and unrelated platforms remain omitted.
+and unrelated platforms remain omitted. The BCM2835 watchdog driver provides the
+board poweroff path used by `hatosctl poweroff`.
 
 Full `CONFIG_SHMEM=y` and `CONFIG_TMPFS=y` matter: the minimal fallback with
 shared memory disabled can provide a tmpfs-named filesystem without the bounded
@@ -97,7 +100,9 @@ The seed includes `CONFIG_INITRAMFS_SOURCE` with the manifest's absolute path.
 Linux embeds the file contents in the kernel, so a userspace change requires a
 new `Image`, even if kernel source did not change.
 
-See [creating crates](creating-crates.md) for a complete packaging example.
+Forwarding-enabled QEMU launches supply TLS credentials through a separate,
+private initramfs. See [journal forwarding](services.md#forward-the-journal-to-kudzu)
+for setup and [creating crates](creating-crates.md) for a packaging example.
 
 ## Working with the Linux submodule
 

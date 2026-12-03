@@ -1,0 +1,131 @@
+//! Read-only directory browsing and background fuzzy file search.
+use crate::App;
+use slint::{ComponentHandle, Timer, TimerMode};
+use std::{
+    fs,
+    path::Path,
+    rc::Rc,
+    sync::mpsc::{self, TryRecvError},
+    time::Duration,
+};
+
+const VISIBLE_RESULTS: usize = 16;
+
+fn directory(path: &str) -> String {
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            paths.sort();
+            paths.truncate(VISIBLE_RESULTS);
+            if paths.is_empty() {
+                "Directory is empty.".into()
+            } else {
+                paths.join("\n")
+            }
+        }
+        Err(error) => format!("{path}: {error}"),
+    }
+}
+
+pub fn install(app: &App) {
+    app.set_details(directory("/").into());
+    let timer = Rc::new(Timer::default());
+    let weak = app.as_weak();
+    app.on_browse(move |path, query| {
+        let Some(app) = weak.upgrade() else { return };
+        if app.get_files_searching() {
+            return;
+        }
+        if query.trim().is_empty() {
+            app.set_details(directory(&path).into());
+            return;
+        }
+
+        let path = path.to_string();
+        let query = query.to_string();
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("files-search".into())
+            .spawn(move || {
+                let result =
+                    match hatos_fff::search(Path::new(path.as_str()), &query, VISIBLE_RESULTS) {
+                        Ok(paths) if paths.is_empty() => "No matching files.".into(),
+                        Ok(paths) => paths.join("\n"),
+                        Err(error) => format!("Search failed: {error}"),
+                    };
+                let _ = sender.send(result);
+            });
+        if let Err(error) = worker {
+            app.set_details(format!("Could not start search: {error}").into());
+            return;
+        }
+
+        app.set_files_searching(true);
+        app.set_details("Searching…".into());
+        let weak_timer = Rc::downgrade(&timer);
+        let weak_app = app.as_weak();
+        timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => "Search ended unexpectedly.".into(),
+            };
+            if let Some(app) = weak_app.upgrade() {
+                app.set_details(result.into());
+                app.set_files_searching(false);
+            }
+            if let Some(timer) = weak_timer.upgrade() {
+                timer.stop();
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn directory_listing_is_sorted_and_capped_at_16_entries() {
+            let dir = tempfile::tempdir().unwrap();
+            for i in (0..20).rev() {
+                fs::write(dir.path().join(format!("{i:02}")), "").unwrap();
+            }
+            let expected = (0..16)
+                .map(|i| format!("{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(directory(dir.path().to_str().unwrap()), expected);
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn directory_reports_errors_as_text() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("file");
+            fs::write(&file, "").unwrap();
+            for path in [dir.path().join("missing"), file] {
+                let text = directory(path.to_str().unwrap());
+                assert!(text.starts_with(&format!("{}: ", path.display())));
+                assert!(text.len() > path.display().to_string().len() + 2);
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn an_empty_directory_has_a_message_instead_of_a_blank_listing() {
+            let dir = tempfile::tempdir().unwrap();
+            assert_eq!(
+                directory(dir.path().to_str().unwrap()),
+                "Directory is empty."
+            );
+        }
+    }
+}

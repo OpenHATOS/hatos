@@ -1,5 +1,8 @@
 //! System service state machine; GUI policy lives in packaged unit definitions.
-use crate::process;
+use crate::{
+    journal::{CONTROL_PAGE_SIZE, Capture, Journal},
+    process,
+};
 use hatos_service::{Kind, Request, Response, Restart, Status, Unit};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -7,6 +10,7 @@ use std::{
     os::unix::{net::UnixDatagram, process::CommandExt},
     path::Path,
     process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,10 +45,13 @@ struct Runtime {
     notify: Option<UnixDatagram>,
     notify_path: String,
     timed_out: bool,
+    output: Vec<Capture>,
 }
 pub struct Manager {
     units: BTreeMap<String, Runtime>,
     target: String,
+    pub journal: Arc<Mutex<Journal>>,
+    shutting_down: bool,
 }
 impl Manager {
     pub fn new(definitions: BTreeMap<String, Unit>, runtime: &Path) -> Self {
@@ -71,13 +78,26 @@ impl Manager {
                                 .to_string_lossy()
                                 .into_owned(),
                             timed_out: false,
+                            output: Vec::new(),
                         },
                     )
                 })
                 .collect(),
             target: String::new(),
+            journal: Arc::new(Mutex::new(Journal::default())),
+            shutting_down: false,
         }
     }
+    pub fn shutdown_complete(&self) -> bool {
+        self.shutting_down && self.units.values().all(|runtime| runtime.pid.is_none())
+    }
+
+    pub fn system_event(&self, message: &str) -> u64 {
+        let mut journal = self.journal.lock().expect("journal available");
+        journal.record("hatos-init", 1, "manager", message.as_bytes(), false);
+        journal.latest()
+    }
+
     fn closure(&self, name: &str, result: &mut BTreeSet<String>) -> io::Result<()> {
         let runtime = self
             .units
@@ -174,6 +194,38 @@ impl Manager {
     pub fn request(&mut self, request: &Request) -> Response {
         let result = match (request.command.as_str(), request.unit.as_deref()) {
             ("status", unit) => return self.status(unit),
+            ("logs", unit) => {
+                if unit.is_some_and(|name| name != "hatos-init" && !self.units.contains_key(name)) {
+                    Err(io::Error::other("unknown unit"))
+                } else {
+                    return Response {
+                        ok: true,
+                        message: String::new(),
+                        units: vec![],
+                        journal: Some(self.journal.lock().expect("journal available").page(
+                            request.cursor,
+                            unit,
+                            CONTROL_PAGE_SIZE,
+                        )),
+                    };
+                }
+            }
+            ("poweroff", None) => {
+                if !self.shutting_down {
+                    self.system_event("System shutdown requested");
+                    self.shutting_down = true;
+                    for runtime in self.units.values_mut() {
+                        runtime.desired = false;
+                    }
+                }
+                return Response {
+                    ok: true,
+                    message: "System shutdown queued".into(),
+                    units: vec![],
+                    journal: None,
+                };
+            }
+            _ if self.shutting_down => Err(io::Error::other("system is shutting down")),
             ("start", Some(name)) => self.activate(name, false),
             ("isolate", Some(name)) => self.activate(name, true),
             ("stop", Some(name)) if self.units.contains_key(name) => {
@@ -194,11 +246,13 @@ impl Manager {
                 ok: true,
                 message: "operation queued; use status to observe completion".into(),
                 units: vec![],
+                journal: None,
             },
             Err(error) => Response {
                 ok: false,
                 message: error.to_string(),
                 units: vec![],
+                journal: None,
             },
         }
     }
@@ -208,11 +262,13 @@ impl Manager {
                 ok: false,
                 message: "unknown unit".into(),
                 units: vec![],
+                journal: None,
             };
         }
         Response {
             ok: true,
             message: format!("HATOS PID 1 target={}", self.target),
+            journal: None,
             units: self
                 .units
                 .iter()
@@ -243,6 +299,12 @@ impl Manager {
                     runtime.detail = "waiting for required units".into();
                 }
             }
+            if let Some(pid) = runtime.pid {
+                let mut journal = self.journal.lock().expect("journal available");
+                runtime
+                    .output
+                    .retain_mut(|output| output.drain(&mut journal, name, pid, false));
+            }
             advance(runtime);
         }
         for name in names {
@@ -264,8 +326,30 @@ impl Manager {
             if runtime.unit.service.is_none() {
                 runtime.state = State::Active;
                 runtime.detail = "target reached".into();
-            } else if let Err(error) = start(&name, runtime) {
-                failed(runtime, &error.to_string(), false);
+            } else {
+                match start(&name, runtime) {
+                    Ok(()) => {
+                        if let Some(pid) = runtime.pid {
+                            self.journal.lock().expect("journal available").record(
+                                &name,
+                                pid,
+                                "manager",
+                                b"process started",
+                                false,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        failed(runtime, &error.to_string(), false);
+                        self.journal.lock().expect("journal available").record(
+                            &name,
+                            1,
+                            "manager",
+                            runtime.detail.as_bytes(),
+                            false,
+                        );
+                    }
+                }
             }
         }
     }
@@ -274,6 +358,18 @@ impl Manager {
             if runtime.pid != Some(pid) {
                 continue;
             }
+            let mut journal = self.journal.lock().expect("journal available");
+            for mut output in runtime.output.drain(..) {
+                output.drain(&mut journal, name, pid, true);
+            }
+            journal.record(
+                name,
+                pid,
+                "manager",
+                format!("process exited: {status}").as_bytes(),
+                false,
+            );
+            drop(journal);
             eprintln!("UNIT EXIT {name} pid={pid}: {status}");
             if let Err(error) = process::signal_group(pid, true) {
                 eprintln!("{name} cleanup: {error}");
@@ -380,7 +476,16 @@ fn start(name: &str, runtime: &mut Runtime) -> io::Result<()> {
         runtime.notify = Some(socket);
         command.env("HATOS_NOTIFY_SOCKET", &runtime.notify_path);
     }
+    let mut output = Vec::new();
+    if !service.console {
+        let (stdout, writer) = Capture::pair("stdout")?;
+        command.stdout(writer);
+        let (stderr, writer) = Capture::pair("stderr")?;
+        command.stderr(writer);
+        output.extend([stdout, stderr]);
+    }
     let child = command.spawn()?;
+    runtime.output = output;
     runtime.pid = Some(child.id());
     runtime.starts += 1;
     runtime.timed_out = false;
@@ -443,6 +548,7 @@ mod tests {
         manager.request(&Request {
             command: command.into(),
             unit: unit.map(str::to_string),
+            cursor: 0,
         })
     }
     fn unit(requires: &[&str], conflicts: &[&str]) -> Unit {
@@ -936,7 +1042,11 @@ mod process_tests {
             after: vec![],
             conflicts: vec![],
             service: Some(hatos_service::Service {
-                exec: vec!["/bin/false".into()],
+                exec: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'output\\n'; printf 'error' >&2; exit 1".into(),
+                ],
                 kind: Kind::Simple,
                 restart: Restart::Always,
                 restart_ms: 1,
@@ -955,6 +1065,17 @@ mod process_tests {
         manager.activate("test.service", false)?;
         drive_until(manager, State::Failed)?;
         assert_eq!(manager.units["test.service"].starts, 5);
+        let page = manager.journal.lock().expect("journal available").page(
+            0,
+            Some("test.service"),
+            CONTROL_PAGE_SIZE,
+        );
+        let pid = page.entries[0].pid;
+        for (stream, message) in [("stdout", "output"), ("stderr", "error")] {
+            assert!(page.entries.iter().any(|entry| {
+                entry.pid == pid && entry.stream == stream && entry.message == message
+            }));
+        }
         assert!(manager.units["test.service"].detail.contains("start limit"));
         let runtime = manager.units.get_mut("test.service").expect("fixture");
         let service = runtime.unit.service.as_mut().expect("fixture");

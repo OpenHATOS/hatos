@@ -4,4 +4,3 @@ conflicts = ["console.service"]
 exec = ["/bin/hatos-compositor"]
 kind = "notify"
 restart = "always"
-console = true
