@@ -193,6 +193,7 @@ fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
         .next()
         .and_then(|field| field.strip_prefix('<'))
         .and_then(|field| field.strip_suffix(">1"))
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|value| value.parse::<u8>().ok());
     if priority.is_none_or(|value| value > 191) {
         return Err(invalid());
@@ -219,6 +220,7 @@ fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
         .filter(|host| hatos_syslog::is_boot_hostname(host))
         .and_then(|_| structured.strip_prefix("[meta sequenceId=\""))
         .and_then(|data| data.strip_suffix("\"]"))
+        .filter(|sequence| sequence.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|sequence| sequence.parse().ok());
     Ok(ParsedFrame {
         timestamp: timestamp.into(),
@@ -470,6 +472,39 @@ mod tests {
 
     mod negative {
         use super::*;
+
+        #[test]
+        fn signed_numeric_fields_are_rejected() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let valid = String::from_utf8(frame(HOST, 7)).unwrap();
+            store.insert_at(&[valid.clone().into_bytes()], 0).unwrap();
+            let signed_sequence = valid.replace("sequenceId=\"7\"", "sequenceId=\"+7\"");
+            store.insert_at(&[signed_sequence.into_bytes()], 0).unwrap();
+            let mut query = store
+                .db
+                .prepare("SELECT sequence FROM logs ORDER BY id")
+                .unwrap();
+            let sequences: Vec<Option<u32>> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            let signed_pri = valid.replacen("<14>1", "<+14>1", 1);
+            let error = parse(signed_pri.as_bytes())
+                .err()
+                .map(|error| (error.kind(), error.to_string()));
+            assert_eq!(
+                (error, sequences),
+                (
+                    Some((
+                        io::ErrorKind::InvalidData,
+                        "invalid RFC 5424 syslog header".to_owned()
+                    )),
+                    vec![Some(7), None]
+                )
+            );
+        }
 
         #[test]
         fn the_uuid_form_is_no_longer_deduplicated() {

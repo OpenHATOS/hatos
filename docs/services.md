@@ -129,6 +129,8 @@ lowercase hexadecimal digits and has its own syslog sequence numbers. The collec
 deduplicates on `(host, sequenceId)` while entries remain in SQLite. A hostname
 with a 36-character UUID-form suffix is stored without a sequence and is not
 deduplicated; this changes the collector's previous recognition of that form.
+The collector accepts only ASCII digits in PRI and sequenceId; it still tolerates
+a leading zero in PRI. A non-numeric sequenceId is stored without a sequence.
 [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.html) ·
 [RFC 5425](https://www.rfc-editor.org/rfc/rfc5425.html)
 

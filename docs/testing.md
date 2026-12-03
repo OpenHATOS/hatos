@@ -358,6 +358,7 @@ Host syslog tests check the production boot hostname formatter with fixed identi
 The collector deduplication regression uses that production formatter and inserts
 the same frame twice; it also checks that the UUID-form hostname is not deduplicated.
 Collector tests also pin both sequenceId endpoints and tolerance of a leading zero in PRI.
+Signed PRI and sequenceId regression tests exercise rejection and NULL storage.
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
