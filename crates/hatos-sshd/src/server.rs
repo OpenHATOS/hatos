@@ -471,7 +471,9 @@ mod tests {
                     .exec(
                         true,
                         format!(
-                            r#"sh -c 'echo $$ > "$1"; exec /bin/sleep 30' sh '{}'"#,
+                            // The leading `exec` makes the recorded PID the server's direct child under any
+                            // POSIX shell; without it, a shell that forks leaves a grandchild this test cannot expect to die.
+                            r#"exec sh -c 'echo $$ > "$1"; exec /bin/sleep 30' sh '{}'"#,
                             pidfile
                                 .to_str()
                                 .ok_or("non-UTF-8 PID path")?
