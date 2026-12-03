@@ -62,7 +62,8 @@ on the host. The new commands have not yet been tested in a guest.
 - **Tag and commit messages** gain a final newline without Git whitespace cleanup.
   Annotated tags require `-m`; signing and tag listing options are unavailable.
   A concurrent creation of the same tag at the same target may go unreported.
-- **Revision diffs** refuse unmerged index paths and symbolic tags are unsupported.
+- **Revision diffs** resolve revision expressions before validating implicit path
+  arguments; they refuse unmerged index paths. Symbolic tags are unsupported.
 - **Show merge commits** prints the header and message without a diff.
 - **Amend** retains the author and parents but drops signatures and other extra headers.
 - **Restore file/directory transitions** between the original index and source

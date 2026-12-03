@@ -99,7 +99,6 @@ pub fn revision_diff(
             paths.push(PathBuf::from(arg));
             continue;
         }
-        let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
         match repo.rev_parse(word) {
             Ok(spec) => {
                 if separator.is_none() && std::fs::symlink_metadata(cwd.join(word)).is_ok() {
@@ -118,18 +117,20 @@ pub fn revision_diff(
             Err(_) if separator.is_some_and(|pos| i < pos) => {
                 return Err(Error::msg(format!("bad revision '{word}'")));
             }
-            Err(_)
-                if std::fs::symlink_metadata(cwd.join(word)).is_ok()
+            Err(_) => {
+                let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
+                let exists = std::fs::symlink_metadata(cwd.join(word)).is_ok()
                     || repo.open_index().is_ok_and(|index| {
                         index.entries().iter().any(|e| {
                             commit::matches(&relative, e.path(&index).to_str_lossy().as_ref())
                         })
-                    }) =>
-            {
+                    });
+                if !exists {
+                    return Err(Error::msg(format!("bad revision or path '{word}'")));
+                }
                 in_paths = true;
                 paths.push(PathBuf::from(arg));
             }
-            Err(_) => return Err(Error::msg(format!("bad revision or path '{word}'"))),
         }
     }
     if revisions.len() > 2 || (cached && revisions.len() == 2) {

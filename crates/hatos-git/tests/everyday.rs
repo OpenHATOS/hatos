@@ -712,3 +712,28 @@ fn skip_worktree_refuses_rm_and_restore_without_mutation() {
         assert_eq!(fs::read(p.join("a")).unwrap(), b"local sentinel");
     }
 }
+
+#[test]
+fn revision_diff_resolves_revisions_before_paths() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("a"), b"old\n").unwrap();
+    support::ok(p, "git", &["add", "a"]);
+    support::ok(p, "git", &["commit", "-m", "../../token"]);
+    fs::write(p.join("a"), b"new\n").unwrap();
+    support::ok(p, "git", &["commit", "-am", "second"]);
+    let args = &["diff", ":/../../token", "HEAD", "--"];
+    assert_eq!(
+        support::ok(p, env!("CARGO_BIN_EXE_hgit"), args).stdout,
+        support::ok(p, "git", args).stdout
+    );
+    let invalid = p.join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+    fs::create_dir(&invalid).unwrap();
+    let args = &["diff", "HEAD"];
+    assert_eq!(
+        support::ok(&invalid, env!("CARGO_BIN_EXE_hgit"), args).stdout,
+        support::ok(&invalid, "git", args).stdout
+    );
+}
