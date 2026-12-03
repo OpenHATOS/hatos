@@ -76,7 +76,7 @@ pub fn install(app: &App) {
         let worker = std::thread::Builder::new()
             .name("files-search".into())
             .spawn(move || {
-                let result = search_text(hatos_fff::search(
+                let result = search_text(hatos_ff::search(
                     Path::new(path.as_str()),
                     &query,
                     VISIBLE_RESULTS,
@@ -160,7 +160,7 @@ mod tests {
         #[test]
         fn a_rejected_root_uses_the_wrapper_message() {
             assert_eq!(
-                search_text(hatos_fff::search(Path::new("/"), "x", 16)),
+                search_text(hatos_ff::search(Path::new("/"), "x", 16)),
                 "Search failed: choose a search directory below the filesystem root"
             );
         }

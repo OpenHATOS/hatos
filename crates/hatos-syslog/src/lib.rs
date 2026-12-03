@@ -63,7 +63,7 @@ fn roots(directory: &Path) -> io::Result<RootCertStore> {
 /// Returns an error for missing or invalid TLS credentials.
 pub fn client_config(directory: &Path) -> io::Result<ClientConfig> {
     let (certificates, key) = identity(directory, "client")?;
-    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    ClientConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
         .with_root_certificates(roots(directory)?)
@@ -76,7 +76,7 @@ pub fn client_config(directory: &Path) -> io::Result<ClientConfig> {
 /// Returns an error for missing or invalid TLS credentials.
 pub fn server_config(directory: &Path) -> io::Result<ServerConfig> {
     let (certificates, key) = identity(directory, "server")?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls_rustcrypto::provider());
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots(directory)?),
         Arc::clone(&provider),

@@ -58,7 +58,9 @@ just check
 
 The recipe checks formatting, runs Clippy on all workspace targets with warnings
 denied, runs workspace tests with cargo-nextest, runs doctests separately with
-`cargo test --doc`, and builds rustdoc with warnings denied. Install
+`cargo test --doc`
+(excluding the vendored `hatos-russh`, whose upstream doc examples need fixtures and
+dev-dependencies that are not vendored), and builds rustdoc with warnings denied. Install
 `cargo-nextest` before running `just check`. Each nextest test runs in its own
 process, isolating process reaping and other process-global state. Tests taking
 more than two minutes are terminated. The committed lockfile is used, and
@@ -107,7 +109,7 @@ the entire batch and its full-text index entries.
 For a focused iteration:
 
 ```sh
-cargo nextest run --locked -p hatos-fff
+cargo nextest run --locked -p hatos-ff
 cargo nextest run --locked -p hatos-ui
 cargo nextest run --locked -p hatos-compositor
 cargo nextest run --locked -p hatos-apps
@@ -135,8 +137,9 @@ new crate pass; isolate and justify the specific low-level exceptions it needs.
 
 ## Coverage by crate, measured 2026-12-03
 
-A fresh `just coverage` run followed by `cargo llvm-cov report --summary-only`
-measured **84.52%** overall host line coverage. The per-file counts include
+A `just coverage` run on main before merge commit `9b584e1`, followed by
+`cargo llvm-cov report --summary-only`, measured **84.52%** overall host line
+coverage. The per-file counts include
 instrumented host test-support files, exclude doctests and QEMU smoke checks,
 and are not SonarCloud's new-code coverage figure.
 
@@ -202,7 +205,7 @@ scripts exercise, not every error branch in the range.
 | `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
 | `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
 | `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
-| `hatos-fff/src/lib.rs:19-36` external FFF engine call | Wrapper rejection and CLI error paths are tested. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. F1 closes host FFF engine testing. |
+| `hatos-fff/src/lib.rs:19-36` external FFF engine call (pre-merge main) | Wrapper rejection and CLI error paths were tested; the merged vendored search engine also has host unit tests. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. |
 | `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
 
 D4 was characterized: an invalid frame rolls back the whole batch. D6 was
@@ -404,19 +407,34 @@ README, then commit on the current branch as described in [development workflow]
 
 For failures, use [troubleshooting](troubleshooting.md).
 
+## C-free guest check
+
+`just check-no-c` runs `cargo check` for the guest target with the target C
+compiler replaced by `/bin/false`, for the guest packages that have been made
+C-free. Any build script that compiles C fails the check. All guest packages are in the list. It also builds the crates.io guest tools (`brush-shell`, `coreutils`) the same way; their versions and applets live in `scripts/guest-tools.sh`, shared with `build-qemu.sh`. musl libc itself is the one accepted C dependency.
+
+`crates/hatos-git` has host tests that compare `hgit` with the real `git` command (`cargo test -p hatos-git`). `crates/hatos-rg` and `crates/hatos-ff` also have host tests
+(`cargo test -p hatos-rg -p hatos-ff`) that run the `hrg` and `hff` binaries against
+a temporary tree, and `crates/hatos-ff-search` carries 262 inline unit tests. `crates/hatos-russh` carries
+236, including tests that compare its pure Rust ciphers with `ring` byte for byte
+(`ring` is a dev-dependency only).
+
 ## Network and SSH
 
 `just smoke-ssh` boots an isolated VM on an ephemeral host port and uses the host
 OpenSSH client against the guest Rust server. It checks pinned host identity,
 authorized and rejected keys/users, remote command failure status, PTY allocation,
 interactive directory state, exact exit status, quoting, redirects, pipelines
-with uutils applets, FFF search and invalid-directory handling, concurrent
+with uutils applets, `hff` fuzzy search and invalid-directory handling, `hrg` content
+search, file listing, version and no-match exit status, concurrent
 connections, and outbound TCP/UDP echo
 round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `build/ssh-smoke-session.txt`, then stops only its own VM. See
 [networking and SSH](networking-ssh.md).
 
 ## System-manager lifecycle
+
+`just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,
@@ -489,4 +507,4 @@ The collector host test shows its acknowledgement decision for a timeout inside 
 
 Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
 
-The `hatos-fff` host tests cover wrapper directory rejections, exit reporting, and CLI usage and error exits. The FFF search engine itself has guest evidence only from `just smoke-ssh` and `just smoke-launcher`.
+The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.

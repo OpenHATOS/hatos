@@ -36,6 +36,8 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
 - **🔐 Built-in SSH server** — public-key login, remote exec, and PTY shell
 - **📦 Static and tiny** — musl binaries in an initramfs, no disk image
+- **🔒 C-free HATOS packages** — `just check-no-c` fails if any listed guest package compiles C; vendored
+  ripgrep, FFF and russh builds are renamed `hrg`, `hff` and `hatos-russh`
 - **🧪 Scripted QEMU checks** — boot, input, launcher, and SSH smoke tests
 
 ## 🚀 Quick Start
@@ -121,7 +123,8 @@ just check          # Format, lint, test, and document the workspace
 ```
 
 `just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
-Host line coverage measured 84.52% on 2026-12-03, including test support;
+Host line coverage on main before merge commit `9b584e1` measured 84.52% on
+2026-12-03, including test support;
 [testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
 and measurement limits. The recipe runs workspace tests with nextest and
 doctests separately with Cargo. Service tests cover unit validation, readiness
@@ -148,6 +151,7 @@ just smoke-wayland   # Wayland rendering and USB keyboard command entry
 just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
 just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
 just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
+just smoke-hgit      # hgit everyday commands and clone/remote/fetch in the guest over host git http-backend
 just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive retention (after journal-install)
 just bench-ui        # Multi-app performance measurements
 ```
@@ -180,8 +184,9 @@ QEMU forwards localhost port 2222 to guest port 22. With a VM running,
 run `just ssh` from another terminal. The Rust SSH server supports
 public-key login and runs Brush for remote commands and interactive terminals.
 Brush supports line editing, tab completion, and pipelines. The guest ships
-uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `fff hatos /bin`
-in Console or SSH to fuzzy-search guest file paths.
+uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `hff hatos /bin`
+in Console or SSH to fuzzy-search guest file paths, and `hrg PATTERN PATH` to
+search file contents (see [command reference](docs/commands.md)).
 See [networking and SSH](docs/networking-ssh.md) for keys and limits.
 
 </details>
@@ -206,7 +211,7 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, poweroff, and journal queries |
 | `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
-| `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
+| `crates/hatos-syslog` | Shared TLS configuration (rustls on the pure Rust RustCrypto provider, not `ring`) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
@@ -215,14 +220,18 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with exec and PTY sessions |
+| `crates/hatos-russh` | HATOS build of russh with pure Rust ciphers instead of `ring` |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
-| `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
+| `crates/hatos-ff` | `hff`: fuzzy file path search CLI |
+| `crates/hatos-git` | `hgit`: small Git client with anonymous HTTP(S) clone/fetch on pure Rust gitoxide |
+| `crates/hatos-ff-search` | HATOS build of the FFF search engine, modified to remove C dependencies |
+| `crates/hatos-rg` | `hrg`: HATOS build of ripgrep, modified to remove C dependencies |
 | `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
-`/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
-[system services](docs/services.md) for administration. Use `just journal-install`
+`/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
+[system services](docs/services.md#read-the-service-journal) for administration. Use `just journal-install`
 and `just run-forwarding` to retain logs on the host. See the
 [collector guide](docs/services.md#forward-the-journal-to-kudzu) for queries and
 graceful poweroff.
@@ -245,6 +254,29 @@ only; the physical Raspberry Pi 3 B has not been tried.
 
 The generated display device tree describes QEMU's framebuffer and needs
 review for real hardware.
+
+## Host test notes
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
+
+The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
+
+The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+
+Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
+
+The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
+
+The compositor processes at most 32 launch requests per loop iteration.
+
+Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
+
+Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
+
+Unknown client connections are shut down immediately before backend cleanup.
+
+Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
 
 ## 📚 Documentation
 
@@ -275,7 +307,10 @@ Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
 (`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
 uploads Clippy findings and `cargo llvm-cov nextest` LCOV coverage (`just coverage`
 reproduces the coverage report locally with `cargo-nextest`, `cargo-llvm-cov`,
-and `llvm-tools-preview`). Doctests are not included in coverage. The scan needs
+and `llvm-tools-preview`). Doctests are not included in coverage. A few reviewed, rule-and-file scoped findings
+(upstream russh test keys, an upstream ripgrep macro, a deliberate umask probe, a
+developer-run script) are suppressed in `sonar-project.properties`; all other code,
+including the vendored copies, is analysed. The scan needs
 the repository secret `SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
 turned off, and the CodeRabbit GitHub app on the repository. The scan runs in CI;
 whether SonarCloud applies the Clippy and LCOV reports to Rust files is not yet
@@ -297,25 +332,13 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [musl libc](https://musl.libc.org) for static linking
 - [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
-
-The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
-
-The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
-
-The compositor rejects presentation damage rectangles outside the display bounds.
-
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
-
-Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
-
-The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
-
-The compositor processes at most 32 launch requests per loop iteration.
-
-Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
-
-Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
-
-Unknown client connections are shut down immediately before backend cleanup.
-
-Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
+- [russh](https://github.com/warp-tech/russh) by Pierre-Étienne Meunier and contributors:
+  `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
+- [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
+  `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
+  pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
+- [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
+- [webpki-roots](https://github.com/rustls/webpki-roots): unmodified Mozilla trust anchors (CDLA-Permissive-2.0)
+- [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
+  `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

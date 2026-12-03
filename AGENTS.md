@@ -26,6 +26,24 @@ Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
 
+## Vendored and modified upstream code
+
+When an upstream project must be copied into this repository so HATOS can
+customize it (for example to remove C dependencies), follow this pattern:
+
+- Give the vendored package a new HATOS name. Never ship a modified copy under
+  the upstream name, crate name, or binary name.
+- Keep upstream's license text and copyright notices, and add the license to
+  `config/licenses/` when the binary ships in the guest.
+- Link and name the original project, its version or commit, and its license in
+  the package's `Cargo.toml` description, the crate-level docs or top-of-file
+  comments, and the package `README.md`.
+- Mark every change from upstream. Keep a `HATOS-CHANGES.md` in the package that
+  lists each modification and why, and comment modified code with `HATOS:`.
+- Document the package in the top-level README, `docs/`, and the licenses/credits
+  section, saying plainly that it is based on upstream but modified.
+- Keep the diff from upstream small so upstream updates can be merged.
+
 ## Development
 
 - Use a Cargo workspace with Rust Edition 2024 and shared package/lint settings.

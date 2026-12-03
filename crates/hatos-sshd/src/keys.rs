@@ -1,5 +1,5 @@
 //! Local development key material; no private key is checked into the source tree.
-use russh::keys::{Algorithm, PrivateKey, PublicKey, ssh_key::LineEnding};
+use hatos_russh::keys::{Algorithm, PrivateKey, PublicKey, ssh_key::LineEnding};
 use std::{
     fs, io,
     io::Write,
@@ -20,7 +20,7 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 .open(&path)?;
             file.write_all(key.to_openssh(LineEnding::LF)?.as_bytes())?;
         }
-        let key = russh::keys::load_secret_key(&path, None)?;
+        let key = hatos_russh::keys::load_secret_key(&path, None)?;
         fs::write(
             directory.join(format!("{name}.pub")),
             format!("{}\n", key.public_key().to_openssh()?),
@@ -142,8 +142,8 @@ mod tests {
             fs::write(dir.join("host_key"), "invalid").unwrap();
             let error = generate(&dir).unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<russh::keys::Error>(),
-                Some(russh::keys::Error::CouldNotReadKey)
+                error.downcast_ref::<hatos_russh::keys::Error>(),
+                Some(hatos_russh::keys::Error::CouldNotReadKey)
             ));
             assert_eq!(error.to_string(), "Could not read key");
         }

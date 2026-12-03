@@ -70,11 +70,16 @@ payload exchange through controlled host services, without relying on Internet a
 
 ## Rust SSH server and keys
 
-`hatos-sshd` uses `russh`, Tokio, and ring from Cargo. It implements public-key
+`hatos-sshd` uses [`hatos-russh`](../crates/hatos-russh/README.md) and Tokio from
+Cargo. `hatos-russh` is based on [russh](https://github.com/warp-tech/russh) 0.65.4
+but modified: renamed, and built on pure Rust RustCrypto ciphers instead of `ring`
+or `aws-lc-rs`, so the server compiles no C code. It implements public-key
 login, remote exec, interactive PTYs, window resizing, and concurrent sessions.
 The guest contains no OpenSSH, Dropbear, BusyBox, or external network utilities.
-The host OpenSSH program is only a client and test driver. ring's native crypto
-is statically linked; cross compilation requires host Clang.
+The host OpenSSH program is only a client and test driver. `just smoke-ssh` forces
+`chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` and `aes256-ctr` to
+prove interoperability with OpenSSH. The server's default cipher list (upstream's)
+does not offer `aes128-gcm`.
 
 The build runs the Rust key generator and reuses files in ignored `build/ssh/`:
 

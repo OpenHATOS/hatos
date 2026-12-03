@@ -1,7 +1,11 @@
+mod cli;
+mod logs;
+mod timespec;
+mod transport;
 use hatos_service::{RUNTIME, Request, Response};
 use std::{
-    io::{self, Write},
-    os::unix::{fs::FileTypeExt, net::UnixDatagram},
+    error::Error,
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -11,42 +15,20 @@ impl Drop for SocketPath {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow] | poweroff";
-
-/// Parses command-line arguments into a control request and whether `logs` should follow.
-fn parse(args: &[String]) -> Result<(Request, bool), String> {
-    let mut args = args.iter();
-    let command = args.next().map_or("status", String::as_str).to_owned();
-    let mut unit = None;
-    let mut follow = false;
-    for arg in args {
-        if command == "logs" && (arg == "--follow" || arg == "-f") && !follow {
-            follow = true;
-        } else if !arg.starts_with('-') && unit.is_none() {
-            unit = Some(arg.clone());
-        } else {
-            return Err(USAGE.into());
-        }
-    }
-    match command.as_str() {
-        "status" | "logs" => {}
-        "poweroff" if unit.is_none() => {}
-        "start" | "stop" | "restart" | "isolate" if unit.is_some() => {}
-        _ => return Err(USAGE.into()),
-    }
-    Ok((
-        Request {
-            command,
-            unit,
-            cursor: 0,
-        },
-        follow,
-    ))
+fn run() -> Result<(), Box<dyn Error>> {
+    run_with(
+        std::env::args().skip(1),
+        Path::new(RUNTIME),
+        transport::TIMEOUT,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    )
 }
+/// Renders a status response as the message followed by one line per unit.
 fn render(response: &Response) -> String {
     let mut output = response.message.clone();
     for status in &response.units {
-        use std::fmt::Write;
+        use std::fmt::Write as _;
         write!(
             output,
             "\n{} {} pid={} starts={} desired={} — {}",
@@ -61,136 +43,65 @@ fn render(response: &Response) -> String {
     }
     output
 }
-/// Binds this process's client socket under `runtime`, removing only a stale socket left at that path.
-fn connect(
-    runtime: &Path,
-    timeout: Duration,
-) -> Result<(UnixDatagram, SocketPath), Box<dyn std::error::Error>> {
-    let path = runtime.join(format!("client-{}.sock", std::process::id()));
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_socket() => match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        },
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("unexpected entry at {}", path.display()),
-            )
-            .into());
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let socket = UnixDatagram::bind(&path)?;
-    let cleanup = SocketPath(path);
-    socket.set_read_timeout(Some(timeout))?;
-    socket.connect(runtime.join("control.sock"))?;
-    Ok((socket, cleanup))
-}
-fn query(socket: &UnixDatagram, request: &Request) -> Result<Response, Box<dyn std::error::Error>> {
-    socket.send(&serde_json::to_vec(request)?)?;
-    let mut buffer = vec![0; 65_536];
-    let size = socket.recv(&mut buffer)?;
-    let response: Response = serde_json::from_slice(&buffer[..size])?;
-    if !response.ok {
-        return Err(io::Error::other(response.message).into());
-    }
-    Ok(response)
-}
-fn show_logs(
-    socket: &UnixDatagram,
-    request: &mut Request,
-    follow: bool,
-    output: &mut dyn Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut snapshot_end = None;
-    loop {
-        let page = query(socket, request)?
-            .journal
-            .ok_or("missing journal page")?;
-        let end = *snapshot_end.get_or_insert(page.latest);
-        if page.skipped {
-            eprintln!("hatosctl: journal entries expired while reading");
-        }
-        for entry in page
-            .entries
-            .iter()
-            .filter(|entry| follow || entry.sequence <= end)
-        {
-            // Keep terminal control characters in log messages printable.
-            let mut message = String::new();
-            for ch in entry.message.chars() {
-                if ch.is_control() {
-                    message.extend(ch.escape_default());
-                } else {
-                    message.push(ch);
-                }
-            }
-            let suffix = if entry.truncated { " [truncated]" } else { "" };
-            writeln!(
-                output,
-                "{}.{:03} {}[{}] {}: {message}{suffix}",
-                entry.unix_ms / 1000,
-                entry.unix_ms % 1000,
-                entry.unit,
-                entry.pid,
-                entry.stream,
-            )?;
-        }
-        output.flush()?;
-        request.cursor = page.cursor;
-        if !follow && request.cursor >= end {
-            return Ok(());
-        }
-        if request.cursor == page.latest {
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    }
-}
+/// Runs one command against the control socket under `runtime`, writing to `out` and `err`.
 fn run_with(
+    args: impl Iterator<Item = String>,
     runtime: &Path,
-    args: &[String],
     timeout: Duration,
-    output: &mut dyn Write,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut request, follow) = parse(args)?;
-    let (socket, _cleanup) = connect(runtime, timeout)?;
-    if request.command == "logs" {
-        return show_logs(&socket, &mut request, follow, output);
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(), Box<dyn Error>> {
+    let command = cli::parse(args)?;
+    match command {
+        cli::Command::Logs(options) => {
+            let filter = logs::Filter::new(&options, logs::system_now_ms())?;
+            let mut control = transport::Control::connect_with(runtime, timeout)?;
+            logs::run(
+                &mut control,
+                &mut logs::SystemClock,
+                &options,
+                &filter,
+                out,
+                err,
+            )
+        }
+        cli::Command::Other { command, unit } => {
+            let control = transport::Control::connect_with(runtime, timeout)?;
+            let response = control.query(&Request {
+                command,
+                unit,
+                cursor: 0,
+            })?;
+            writeln!(out, "{}", render(&response))?;
+            Ok(())
+        }
     }
-    let response = query(&socket, &request)?;
-    writeln!(output, "{}", render(&response))?;
-    Ok(())
-}
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    run_with(
-        Path::new(RUNTIME),
-        &args,
-        Duration::from_secs(3),
-        &mut io::stdout().lock(),
-    )
 }
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hatosctl: {error}");
+            report_error(error.as_ref(), &mut std::io::stderr().lock()).ok();
             std::process::ExitCode::FAILURE
         }
     }
+}
+fn report_error(error: &dyn Error, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "hatosctl: {error}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hatos_service::Status;
-    use std::thread;
+    use std::{io, os::unix::net::UnixDatagram, thread};
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|s| (*s).into()).collect()
+    fn args(values: &[&str]) -> impl Iterator<Item = String> {
+        values
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
     }
     fn response() -> Response {
         Response {
@@ -211,11 +122,11 @@ mod tests {
     /// Runs the CLI and returns its output without the trailing newline.
     fn run_str(
         runtime: &Path,
-        args: &[String],
+        values: &[&str],
         timeout: Duration,
-    ) -> Result<String, Box<dyn std::error::Error>> {
+    ) -> Result<String, Box<dyn Error>> {
         let mut output = Vec::new();
-        run_with(runtime, args, timeout, &mut output)?;
+        run_with(args(values), runtime, timeout, &mut output, &mut Vec::new())?;
         Ok(String::from_utf8(output)?.trim_end_matches('\n').to_owned())
     }
     fn client_path(runtime: &Path) -> PathBuf {
@@ -242,55 +153,12 @@ mod tests {
     mod positive {
         use super::*;
         #[test]
-        fn parse_accepts_every_documented_form() {
-            for (input, command, unit) in [
-                (&[][..], "status", None),
-                (&["status"][..], "status", None),
-                (
-                    &["status", "sshd.service"][..],
-                    "status",
-                    Some("sshd.service"),
-                ),
-                (&["start", "a"][..], "start", Some("a")),
-                (&["stop", "a"][..], "stop", Some("a")),
-                (&["restart", "a"][..], "restart", Some("a")),
-                (
-                    &["isolate", "graphical.target"][..],
-                    "isolate",
-                    Some("graphical.target"),
-                ),
-                (&["poweroff"][..], "poweroff", None),
-                (&["logs"][..], "logs", None),
-                (&["logs", "sshd.service"][..], "logs", Some("sshd.service")),
-            ] {
-                let (request, follow) = parse(&args(input)).unwrap();
-                assert!(!follow);
-                assert_eq!(
-                    (request.command.as_str(), request.unit.as_deref()),
-                    (command, unit)
-                );
-            }
-        }
-        #[test]
-        fn parse_accepts_follow_only_for_logs_in_either_position() {
-            for input in [
-                &["logs", "--follow"][..],
-                &["logs", "-f"][..],
-                &["logs", "sshd.service", "-f"][..],
-                &["logs", "-f", "sshd.service"][..],
-            ] {
-                let (request, follow) = parse(&args(input)).unwrap();
-                assert_eq!(request.command, "logs");
-                assert!(follow, "{input:?}");
-            }
-        }
-        #[test]
         fn logs_prints_one_escaped_line_per_journal_entry() {
             const PAGE: &[u8] = br#"{"ok":true,"message":"ok","units":[],"journal":{"entries":[{"sequence":1,"unix_ms":1500,"unit":"a.service","pid":3,"stream":"stdout","message":"hi\u001b[0m","truncated":false},{"sequence":2,"unix_ms":2007,"unit":"b.service","pid":4,"stream":"stderr","message":"long","truncated":true}],"cursor":2,"latest":2,"skipped":false}}"#;
             let dir = tempfile::tempdir().unwrap();
             let worker = server(dir.path(), Some(PAGE));
             assert_eq!(
-                run_str(dir.path(), &args(&["logs"]), Duration::from_secs(1)).unwrap(),
+                run_str(dir.path(), &["logs"], Duration::from_secs(1)).unwrap(),
                 "1.500 a.service[3] stdout: hi\\u{1b}[0m\n2.007 b.service[4] stderr: long [truncated]"
             );
             let request = worker.join().unwrap();
@@ -316,7 +184,7 @@ mod tests {
             assert_eq!(
                 run_str(
                     dir.path(),
-                    &args(&["status", "sshd.service"]),
+                    &["status", "sshd.service"],
                     Duration::from_secs(1)
                 )
                 .unwrap(),
@@ -333,26 +201,24 @@ mod tests {
     mod negative {
         use super::*;
         #[test]
-        fn parse_rejects_usage_errors() {
-            for input in [
-                &["a", "b", "c"][..],
-                &["start"][..],
-                &["status", "a", "b"][..],
-                &["unknown"][..],
-                &[""][..],
-                &["poweroff", "a"][..],
-                &["status", "--follow"][..],
-                &["logs", "a", "b"][..],
-                &["logs", "-f", "-f"][..],
+        fn invalid_filters_precede_connection() {
+            let runtime = Path::new("/nonexistent/hatosctl-test-runtime");
+            for (values, expected) in [
+                (vec!["logs", "--grep", "("], "regex parse error"),
+                (
+                    vec!["logs", "--since", "2", "--until", "1"],
+                    "--since is later than --until",
+                ),
             ] {
-                assert!(parse(&args(input)).unwrap_err().starts_with("usage:"));
+                let error = run_str(runtime, &values, Duration::from_secs(1)).unwrap_err();
+                assert!(error.to_string().contains(expected), "{error}");
             }
         }
         #[test]
         fn logs_without_a_journal_page_is_an_error() {
             let dir = tempfile::tempdir().unwrap();
             let worker = server(dir.path(), Some(OK));
-            let error = run_str(dir.path(), &args(&["logs"]), Duration::from_secs(1)).unwrap_err();
+            let error = run_str(dir.path(), &["logs"], Duration::from_secs(1)).unwrap_err();
             worker.join().unwrap();
             assert_eq!(error.to_string(), "missing journal page");
         }

@@ -8,7 +8,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# HATOS: the crypto provider is RustCrypto (pure Rust). The default `ring` provider compiles C.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "=0.1.0-pre.0"
 
 [dev-dependencies]
 proptest = "1"

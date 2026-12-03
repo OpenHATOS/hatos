@@ -1,4 +1,4 @@
-use russh::{
+use hatos_russh::{
     Channel, ChannelMsg, client,
     keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate},
 };
@@ -11,7 +11,7 @@ pub type Error = Box<dyn std::error::Error>;
 pub type Client = client::Handle<AcceptHost>;
 pub struct AcceptHost;
 impl client::Handler for AcceptHost {
-    type Error = russh::Error;
+    type Error = hatos_russh::Error;
     fn check_server_key(
         &mut self,
         _: &PublicKeyOrCertificate,

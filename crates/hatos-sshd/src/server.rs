@@ -1,6 +1,6 @@
 //! Public-key-only SSH server. Forwarding and subsystems remain disabled.
 use crate::{process, pty};
-use russh::{
+use hatos_russh::{
     Channel, ChannelId,
     keys::PublicKey,
     server::{self, Msg, PublicKeyOffer, Session, VerifiedPublicKey},
@@ -47,9 +47,9 @@ struct Connection {
 fn session_open_reply(
     authenticated: bool,
     channel_count: usize,
-) -> Result<(), russh::ChannelOpenFailure> {
+) -> Result<(), hatos_russh::ChannelOpenFailure> {
     if !authenticated || channel_count >= 8 {
-        Err(russh::ChannelOpenFailure::AdministrativelyProhibited)
+        Err(hatos_russh::ChannelOpenFailure::AdministrativelyProhibited)
     } else {
         Ok(())
     }
@@ -65,7 +65,7 @@ impl Connection {
     fn admit_session(
         &mut self,
         register: impl FnOnce(&mut Self),
-    ) -> Result<(), russh::ChannelOpenFailure> {
+    ) -> Result<(), hatos_russh::ChannelOpenFailure> {
         session_open_reply(self.authenticated, self.channels.len())?;
         register(self);
         Ok(())
@@ -75,7 +75,7 @@ impl Connection {
         id: ChannelId,
         command: Option<String>,
         session: &mut Session,
-    ) -> Result<(), russh::Error> {
+    ) -> Result<(), hatos_russh::Error> {
         let Some(context) = self.channels.get_mut(&id) else {
             session.channel_failure(id)?;
             return Ok(());
@@ -121,7 +121,7 @@ impl Connection {
     reason = "russh handler callbacks use async signatures even for synchronous decisions"
 )]
 impl server::Handler for Connection {
-    type Error = russh::Error;
+    type Error = hatos_russh::Error;
     async fn auth_publickey_offered(
         &mut self,
         user: &str,
@@ -184,7 +184,7 @@ impl server::Handler for Connection {
         rows: u32,
         _: u32,
         _: u32,
-        _: &[(russh::Pty, u32)],
+        _: &[(hatos_russh::Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         if let Some(context) = self.channels.get_mut(&channel)
@@ -252,24 +252,24 @@ impl server::Handler for Connection {
 }
 pub(crate) fn load_authorized_keys(
     path: &std::path::Path,
-) -> std::io::Result<Vec<russh::keys::PublicKey>> {
+) -> std::io::Result<Vec<hatos_russh::keys::PublicKey>> {
     let authorized = crate::keys::authorized(path)?;
     if authorized.is_empty() {
         return Err(std::io::Error::other("no authorized SSH keys"));
     }
     Ok(authorized)
 }
-pub(crate) fn server_config(host: russh::keys::PrivateKey) -> server::Config {
+pub(crate) fn server_config(host: hatos_russh::keys::PrivateKey) -> server::Config {
     server::Config {
-        methods: [russh::MethodKind::PublicKey].as_slice().into(),
+        methods: [hatos_russh::MethodKind::PublicKey].as_slice().into(),
         max_auth_attempts: 5,
         keys: vec![host],
         inactivity_timeout: Some(Duration::from_secs(3600)),
         auth_rejection_time: Duration::from_millis(500),
         auth_rejection_time_initial: Some(Duration::ZERO),
-        preferred: russh::Preferred {
-            kex: vec![russh::kex::CURVE25519].into(),
-            ..russh::Preferred::default()
+        preferred: hatos_russh::Preferred {
+            kex: vec![hatos_russh::kex::CURVE25519].into(),
+            ..hatos_russh::Preferred::default()
         },
         ..server::Config::default()
     }
@@ -278,7 +278,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
         "/etc/ssh/authorized_keys",
     ))?);
-    let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
+    let host = hatos_russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
     let config = server_config(host);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 22)).await?;
     eprintln!("SSH READY: 0.0.0.0:22 user=hatos public-key-only");
@@ -299,7 +299,7 @@ pub(crate) async fn serve(
     authorized: Arc<Vec<PublicKey>>,
     shell: PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use russh::server::Server as _;
+    use hatos_russh::server::Server as _;
     Server { authorized, shell }
         .run_on_socket(config, &listener)
         .await?;
@@ -311,10 +311,14 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_configured_user_and_key_are_authorized() -> Result<(), Box<dyn std::error::Error>> {
-        let trusted =
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
-        let other =
-            russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)?;
+        let trusted = hatos_russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            hatos_russh::keys::Algorithm::Ed25519,
+        )?;
+        let other = hatos_russh::keys::PrivateKey::random(
+            &mut rand::rng(),
+            hatos_russh::keys::Algorithm::Ed25519,
+        )?;
         let connection = Connection {
             authorized: Arc::new(vec![trusted.public_key().clone()]),
             shell: PathBuf::from("/bin/brush"),
@@ -373,12 +377,12 @@ mod tests {
                     .await?;
                 assert!(matches!(
                     channel.wait().await,
-                    Some(russh::ChannelMsg::Success)
+                    Some(hatos_russh::ChannelMsg::Success)
                 ));
                 channel.request_shell(true).await?;
                 assert!(matches!(
                     channel.wait().await,
-                    Some(russh::ChannelMsg::Success)
+                    Some(hatos_russh::ChannelMsg::Success)
                 ));
                 channel.window_change(100, 30, 0, 0).await?;
                 channel.data(&b"echo pty-ok\nexit\n"[..]).await?;
@@ -454,7 +458,7 @@ mod tests {
             let result = connection.admit_session(|_| panic!("unauthenticated channel registered"));
             assert!(matches!(
                 result,
-                Err(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                Err(hatos_russh::ChannelOpenFailure::AdministrativelyProhibited)
             ));
             assert!(connection.channels.is_empty());
             Ok(())
@@ -517,12 +521,12 @@ mod tests {
     }
     mod negative {
         use super::*;
-        use russh::{ChannelMsg, client::AuthResult, keys::PrivateKeyWithHashAlg};
+        use hatos_russh::{ChannelMsg, client::AuthResult, keys::PrivateKeyWithHashAlg};
         use std::sync::Arc;
         async fn rejected(
             server: &TestServer,
             user: &str,
-            key: &russh::keys::PrivateKey,
+            key: &hatos_russh::keys::PrivateKey,
         ) -> Result<(), Error> {
             let mut client = server.connect().await?;
             assert!(matches!(
@@ -595,7 +599,7 @@ mod tests {
                 assert_eq!(
                     sixth?,
                     AuthResult::Failure {
-                        remaining_methods: russh::MethodSet::empty(),
+                        remaining_methods: hatos_russh::MethodSet::empty(),
                         partial_success: false
                     }
                 );
@@ -621,8 +625,8 @@ mod tests {
                 let c8 = client.channel_open_session().await?;
                 assert!(matches!(
                     client.channel_open_session().await,
-                    Err(russh::Error::ChannelOpenFailure(
-                        russh::ChannelOpenFailure::AdministrativelyProhibited
+                    Err(hatos_russh::Error::ChannelOpenFailure(
+                        hatos_russh::ChannelOpenFailure::AdministrativelyProhibited
                     ))
                 ));
                 c1.exec(true, vec![b'x'; 4097]).await?;
@@ -659,13 +663,13 @@ mod tests {
                     client
                         .channel_open_direct_tcpip("127.0.0.1", 0, "127.0.0.1", 0)
                         .await,
-                    Err(russh::Error::ChannelOpenFailure(
-                        russh::ChannelOpenFailure::AdministrativelyProhibited
+                    Err(hatos_russh::Error::ChannelOpenFailure(
+                        hatos_russh::ChannelOpenFailure::AdministrativelyProhibited
                     ))
                 ));
                 assert!(matches!(
                     client.tcpip_forward("127.0.0.1", 0).await,
-                    Err(russh::Error::RequestDenied)
+                    Err(hatos_russh::Error::RequestDenied)
                 ));
                 let mut channel = client.channel_open_session().await?;
                 channel.request_subsystem(true, "sftp").await?;
