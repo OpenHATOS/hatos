@@ -1,0 +1,329 @@
+# HATOS Rust Kernel Worklog
+
+> **Append-only engineering journal** tracking design decisions, hardware bring-up,
+> bugs caught (especially QEMU vs. real Raspberry Pi 3 B silicon differences),
+> tooling, and ideas for a future blog series.
+>
+> **Rule:** Never edit or delete earlier entries. If a later discovery contradicts
+> or refines an earlier note, append a new entry referencing the earlier one and
+> explaining what actually happened.
+
+---
+
+## 2026-12-02 22:30 EST — Architecture & Reference Study
+
+Before writing any kernel code, we surveyed five classic open-source OS kernels
+(`FreeRTOS-Kernel`, NetBSD, GNU Hurd, Apple XNU, and `phil-opp/blog_os`) to
+extract concrete architectural lessons rather than copying any one design blindly:
+
+- **Linux AArch64 ABI compatibility:** Rather than inventing a custom userspace ABI
+  and porting all of HATOS, we decided our Rust kernel should run the **exact,
+  unmodified `aarch64-unknown-linux-musl` HATOS binaries** (`hatos-init`,
+  `hatos-console`, `hatos-shell`, `hatosctl`, and later `hatos-compositor` /
+  `hatos-ui`). Honesty rule: `/proc/version` reports `HATOS-kernel 0.1.0 (aarch64-rust)`.
+- **Lean workspace separation:** Keep the upstream `linux/` submodule completely
+  untouched and create a standalone `kernel/` Cargo workspace (`kernel-core`
+  host-testable `no_std` library + `hatos-kernel` bare-metal AArch64 binary)
+  using Rust Edition 2024 and workspace-wide `unsafe_code = "deny"` with narrow,
+  justified `#[expect(unsafe_code, reason = ...)]` modules for hardware/MMU/asm.
+- **Pragmatic crates:** Use small `no_std` utility crates (`bitflags`,
+  `linked_list_allocator`, and later `smoltcp`) while writing core OS subsystems
+  (DTB, CPIO, ELF64, frame allocator, page tables, scheduler, VFS, IPC, drivers)
+  ourselves.
+- **Bare-metal Raspberry Pi 3 B readiness from Day 1:** Treat QEMU `-M raspi3b` as
+  an accelerator, not the truth. Include `EL3`/`EL2` → `EL1` boot transition,
+  `MAIR_EL1` device memory attributes, explicit D/I-cache & TLB maintenance,
+  dynamic `CNTFRQ_EL0`, BCM2835 HW RNG warmup, and DTB-driven MMIO discovery from
+  the first commit.
+- **Phased milestones:**
+  - **Milestone 1 (MVP):** Headless boot of unmodified `/init` (`hatos-init` PID 1)
+    → `console.target` → `hatos-console` → interactive `hatos-shell` +
+    `/bin/hatosctl status` across all 4 Cortex-A53 CPUs, `/proc`, `/sys`, `/dev`,
+    bounded 64 MiB `/run` tmpfs, pipes, and `AF_UNIX`.
+  - **Milestone 2 (GUI & USB HID):** `/dev/fb0` + Wayland `SCM_RIGHTS` FD passing
+    first (decoupled from USB), then Synopsys DWC2 USB host + HID keyboard/tablet.
+  - **Milestone 3 (Networking & SSH):** `epoll_*`/`eventfd2`, Unix98 PTYs, USB
+    Ethernet over DWC2, and in-kernel `smoltcp` TCP/UDP/IPv4.
+
+---
+
+## 2026-12-02 22:46 EST — Phase 0: Bare-Metal Boot, PL011, DTB, and Initramfs (`5ec6e66`)
+
+Stood up the `kernel/` workspace (`kernel-core`, `hatos-kernel`), standalone
+`kernel/dts/qemu-raspi3b.dts` (so we can build and test without checking out the
+`linux/` submodule), ARM64 Linux `Image` header, `EL3`/`EL2` → `EL1` drop, PL011
+serial output, `newc` CPIO parser, `scripts/pack-initramfs.py`,
+`scripts/build-rust-kernel.sh`, and `scripts/smoke-rust-kernel.py`.
+
+### Bug #1: `fdt-0.1.5` panicked on QEMU's runtime DTB
+- **Symptom:** Booting with the `fdt` crate panicked immediately with
+  `"/cpus is a required node"` on QEMU's patched DTB.
+- **Root cause:** Both QEMU (for `-append` / `/memory`) and Raspberry Pi
+  `start.elf` (for `dtoverlay=`) patch DTBs in place by overwriting removed nodes
+  or properties with `FDT_NOP` (`0x0000_0004`) tokens. `fdt-0.1.5`'s `find_node()`
+  fails to skip `FDT_NOP` tokens between sibling nodes.
+- **Fix:** Dropped the `fdt` dependency entirely and wrote our own zero-dependency,
+  zero-panic, `FDT_NOP`-safe DTB parser in `kernel/crates/kernel-core/src/dtb.rs`
+  with host unit tests that deliberately inject `FDT_NOP` tokens into compiled DTBs.
+  *(Blog note: great example of why writing a 200-line parser you control beats a
+  black-box `no_std` crate when real firmware starts mutating DTBs.)*
+
+---
+
+## 2026-12-02 22:52 EST — Phase 1A: Higher-Half MMU, Allocators, Exceptions, Timers, RNG, and 4-Core SMP (`825f715`)
+
+Added the core AArch64 platform layer:
+- Higher-half `TTBR1_EL1` PhysMap (`PHYS_OFFSET = 0xffff_ff80_0000_0000`) with
+  `MAIR_EL1` attributes (Normal-WB, Device-nGnRnE, Normal-NC) and 3-level 4 KiB
+  `TTBR0_EL1` user page tables.
+- 4 KiB bitmap physical frame allocator (`kernel-core::frame`) + 16 MiB kernel
+  heap (`linked_list_allocator`).
+- `VBAR_EL1` exception vectors + `.ex_table` fault recovery table, 100 Hz ARM
+  Generic Timer IRQs (`CNTFRQ_EL0`), BCM2835 HW RNG, and 4-core SMP spin-table
+  bring-up (`0xd8`, `0xe0`, `0xe8`, `0xf0`).
+
+### Bug #2: Linker relocation overflow on higher-half symbols
+- **Symptom:** `R_AARCH64_ADR_PREL_PG_HI21 out of range` when `kmain` referenced
+  low physical linker symbols (`__kernel_start_pa`).
+- **Fix:** Reference the higher-half symbols (`__kernel_start` / `__kernel_end`)
+  in Rust and convert via `mm::virt_to_phys()`.
+
+---
+
+## 2026-12-02 22:57 EST — Phase 1B: First Unmodified `musl` Binary in EL0 (`f2e1f77`)
+
+Added static ELF64 loader (`kernel-core::elf`), Linux AArch64 ABI constants
+(`kernel-core::abi`), `.ex_table`-protected `uaccess` (`ldtrb`/`sttrb`),
+`VmSpace` with I-cache sync + `auxv` stack setup, and bootstrap syscalls.
+
+- **Milestone:** Executed unmodified `aarch64-unknown-linux-musl`
+  `/bin/hatos-shell --command pid` in EL0!
+- **Bug #3 (`nr=73` / `ppoll`):** Rust's `std` calls `ppoll` on FDs `0..=2`
+  during startup (`sanitize_standard_fds`), aborting before `main()` ran. Adding
+  `sys_ppoll` unblocked Rust `std` initialization cleanly.
+
+---
+
+## 2026-12-02 23:14 EST — Phase 2: Milestone 1 Complete in QEMU (`ae2a7a9`)
+
+Implemented the preemptive xv6-style SMP scheduler (`sched/mod.rs`), callee-saved
++ `TPIDR_EL0` + eager NEON `q0..q31` context switching (`arch/context.rs`), eager
+`fork()`/`execve()`/`wait4`/`kill(-pgid)`/orphan reparenting, PL011 RX ring
+buffer, mounted VFS (`/`, bounded 64 MiB `/run` tmpfs, `/proc`, `/sys`, `/dev`,
+`/dev/pts` stub), pipes, and `AF_UNIX` (`SOCK_DGRAM` with peer `sockaddr_un` +
+`SOCK_STREAM`).
+
+Three memorable bugs caught during PID 1 bring-up:
+- **Bug #4 (Soft-float kernel vs. EL0 NEON save):** Kernel compiles for
+  `aarch64-unknown-none-softfloat` (no accidental kernel FP), so `mrs fpcr` /
+  `stp q0..q31` failed to assemble. Fixed by bracketing `switch_context` with
+  `.arch_extension fp` … `.arch_extension nofp`.
+- **Bug #5 (`Not a tty (os error 25)` fatal PID 1 exit):** Rust's
+  `UnixDatagram::set_nonblocking(true)` issues `ioctl(fd, FIONBIO=0x5421, &1)`,
+  not just `fcntl(O_NONBLOCK)`. Implementing `FIONBIO`, `FIOCLEX`, and `FIONCLEX`
+  fixed `/run/hatos-init/control.sock` immediately.
+- **Bug #6 (`hatosctl` timed out because PID 1 hung inside `Command::spawn`):**
+  `FdTable::fork_clone()` manually incremented `pipe.writers` even though
+  `Arc<OpenFile>` already reference-counts open file descriptions! When the
+  exec'd child closed its `O_CLOEXEC` error pipe, `FileObject::drop()` only ran
+  once instead of twice, leaving `writers == 1` forever so PID 1 blocked forever
+  waiting for EOF on Rust's internal `Command::spawn` error pipe. Removing the
+  duplicate count increment fixed it instantly.
+
+Verified: `just check`, `just check-kernel` (12 host unit tests), and
+`just smoke-rust-kernel` all passed with PID 1, 4 CPUs, interactive shell, and
+`/bin/hatosctl status`.
+
+---
+
+## 2026-12-02 23:27 EST — Pre-Flight Bare-Metal Raspberry Pi 3 B Audit (`7691e03`)
+
+Before touching real hardware, we downloaded official Raspberry Pi 3 B firmware
+(`bootcode.bin`, `start.elf`, `fixup.dat`, `bcm2710-rpi-3-b.dtb`,
+`overlays/disable-bt.dtbo`) into `build/pi3-firmware/`, staged a 3.7 GiB FAT32 SD
+card (`/dev/sdb1`, label `HATOS`), and audited our kernel against the real Pi 3 B
+boot environment:
+
+1. **PL011 baud fallback:** Added `IBRD=26, FBRD=3` (115200 baud on 48 MHz clock)
+   if both are zero, while preserving firmware-configured divisors when present.
+2. **Explicit GPU IRQ routing:** Explicitly wrote `0` to `LOCAL_GPU_ROUTING`
+   (`0x4000_000c`) so BCM2835 peripheral IRQs route to Core 0 on real silicon.
+3. **Low 512 KiB reservation:** Reserved `0x0..0x80000` in `mm::init` to protect
+   Pi 3 B's `armstub8.bin` and spin-table mailboxes (`0xd8..0xf0`).
+
+Verified booting our kernel in QEMU against the **official Raspberry Pi
+`bcm2710-rpi-3-b.dtb`** before moving to hardware.
+
+---
+
+## 2026-12-02 23:37–23:53 EST — Building Our Own USB-to-UART Bridge on a Seeed XIAO RP2040 (`95eed69`, `512cad3`, `93ef8a3`)
+
+Instead of hunting for an FTDI cable, we plugged a **Seeed Studio XIAO RP2040**
+into the System76 Launch Heavy keyboard USB hub and wrote a standalone
+`#![no_std]` Embassy firmware crate (`tools/xiao-uart-bridge/`) turning it into a
+custom 3.3V USB CDC-ACM (`/dev/ttyACM0`) ↔ `UART0` (`D6`/`GPIO0` TX, `D7`/`GPIO1`
+RX) bridge:
+
+- **Build/link discoveries on Cortex-M0+ (`thumbv6m-none-eabi`):**
+  - `static_cell` failed because Cortex-M0+ lacks hardware atomic CAS → fixed with
+    `portable-atomic = { version = "1", features = ["critical-section"] }`.
+  - Cargo ignores subproject `.cargo/config.toml` when invoked from repo root with
+    `--manifest-path`, silently omitting `-Tlink.x` → fixed by emitting
+    `cargo:rustc-link-arg=--nmagic` and `-Tlink.x` from `build.rs` and confirming
+    `.boot2` at `0x10000000` and `.vector_table` at `0x10000100` with `readelf -S`.
+  - `picotool uf2 convert` requires `-t elf --family rp2040` for extensionless ELF
+    files.
+- **Onboard WS2812B NeoPixel live diagnostics (`512cad3`):** Powered `GPIO11`
+  HIGH and drove `GPIO12` via `PIO0`/`DMA_CH0` at 30 Hz so you can tell link
+  state at a glance across the desk:
+  - White (120 ms pulse) = boot / rebooting
+  - Amber = idle (no host terminal open)
+  - Amber ↔ Cyan blink = Pi transmitting while no host terminal is open
+  - Blue = host terminal connected (DTR asserted), waiting for Pi
+  - Green = active Pi link (received bytes within 5 s)
+  - Cyan / Magenta / Red flashes = RX from Pi / TX to Pi / UART error
+- **Hands-free USB BOOTSEL updates (`93ef8a3`):** Implemented **both** the
+  standard Raspberry Pi Pico **USB Reset Interface** (`0xff/0x00/0x01`, `bRequest
+  0x01` = BOOTSEL, `0x02` = Flash reset) AND Arduino/Pico **1200-baud CDC touch**,
+  so we never have to press the tiny B+R buttons on the XIAO again. Verified
+  `picotool reboot -f -u` → `2e8a:0003` → `picotool reboot -a` → `/dev/ttyACM0`.
+
+---
+
+## 2026-12-03 00:33 EST — First Physical Raspberry Pi 3 B Boot + Real-Silicon Bugs Caught! (`ae4b4f0`, `4833233`)
+
+After soldering headers onto the XIAO RP2040 and wiring `GND ↔ Pin 6`,
+`D6 (TX) ↔ Pin 10 (RXD0)`, and `D7 (RX) ↔ Pin 8 (TXD0)`, we opened `/dev/ttyACM0`
+and powered on the **Raspberry Pi 3 Model B Rev 1.2**.
+
+**It booted HATOS on real silicon on the very first try!**
+
+```text
+HATOS-kernel 0.1.0 (aarch64-rust)
+boot: cpu=0 EL=1 cntfrq=19200000 Hz dtb=0x2eff7400
+dtb: model="Raspberry Pi 3 Model B Rev 1.2"
+dtb: cpus=4 pl011=0x3f201000 local_intc=0x40000000 armctrl=0x3f00b200 rng=0x3f104000
+mm: frames total=948 MiB free=923 MiB heap=16 MiB
+smp: online_cpus=4 ticks=[0, 0, 0, 0]
+vfs: unpacked 29 initramfs entries
+sched: starting PID 1 (/init)
+HATOS system manager PID 1 target=console.target
+HATOS init PID 1 starting /bin/hatos-console pid=2 unit=console.service
+```
+
+- All **4 Cortex-A53 cores** came online (`processor 0..3`, `CPU part: 0xd03`).
+- Real physical memory discovered: **948 MiB** (`MemTotal: 970752 kB`, 1 GiB minus
+  VideoCore GPU split).
+- Interactive `hatos>` shell responded to `help`, `uname`, `cpuinfo`, `meminfo`,
+  and `cat /proc/version`.
+
+### Real-Silicon Bug #1: Double-offset BCM2835 `armctrl-ic` registers (`ae4b4f0`)
+- **Symptom:** Short commands (`uname`, `cpuinfo`, `meminfo`) worked, but
+  `/bin/hatosctl status\n` (21 bytes) got truncated at byte 16 (`/bin/hatosctl st`).
+- **Root cause:** QEMU's virtual UART FIFO hid a classic MMIO offset bug: both
+  `qemu-raspi3b.dts` and official `bcm2710-rpi-3-b.dtb` give `armctrl-ic` base
+  `0x3f00_b200` (size `0x200`), which *already* includes `+0x200` from the
+  BCM2835 `0x3f00_b000` block. `drivers/irq.rs` added `0x214` (`ENABLE_IRQS_2`)
+  on top of `0x3f00_b200`, writing `0x3f00_b414` (past the register block!). GPU
+  IRQ 57 never fired; only the 10 ms tick polled RX, so any burst > 16 bytes
+  overflowed the 16-byte hardware PL011 RX FIFO.
+- **Fix:** Corrected offsets in `drivers/irq.rs` to `0x08`/`0x14`/`0x1c`/`0x20`/`0x24`
+  and explicitly set PL011 `IFLS` RX watermark to 1/4 full (4 bytes) in
+  `drivers/pl011.rs`. After copying the updated `kernel8.img`, `/bin/hatosctl status`
+  passed cleanly on the Pi 3 B!
+
+### Real-Silicon Bug #2: IRQs masked during syscalls and slow 115200-baud TX (`4833233`)
+- **Symptom:** Stress-testing a 78-byte burst (`echo 0123456789...`) *at the exact
+  moment* `network.service` printed an 80-byte error line dropped 7 bytes every
+  ~16 bytes (`0123456789abcdefghijklmn[dropped 7]vwxyzABCDEFGHIJKL[dropped 7]TUVWXYZ-pi3-irq-[dropped 3]`).
+- **Root cause:** Two compounding locks kept Core 0's IRQs masked for ~6–8 ms
+  (80 byte-times at 115200 baud) during console writes:
+  1. `handle_el0_sync` ran syscalls with `DAIF.I = 1` (AArch64 masks IRQs on
+     exception entry).
+  2. Both `file.object` in `vfs/mod.rs` and `CONSOLE` in `drivers/pl011.rs` held
+     `IrqSpinLock` across the entire `FR_TXFF` busy-wait loop.
+- **Fix:**
+  - Unmasked IRQs during `EC_SVC64` syscalls in `arch/exceptions.rs` and ensured
+    `msr daifset, #2` runs at the top of `RESTORE_TRAP_FRAME` and after
+    `sched_after_switch` in `child_ret_from_fork` (`arch/context.rs`) so
+    `ELR_EL1`/`SPSR_EL1` can never be clobbered before `eret`.
+  - Separated PL011 TX (non-IRQ-disabling `TX_LOCK`) from RX (`RX_QUEUE` leaf
+    `IrqSpinLock`), and dropped `file.object` lock before `pl011::write_bytes()`
+    in `vfs/mod.rs`. Now GPU IRQ 57 preempts slow serial TX every 4 RX bytes with
+    zero lock contention.
+
+---
+
+## 2026-12-03 00:46–01:14 EST — Deep Dive: Zero-SD-Swap Hardware-in-the-Loop (HIL) Auto-Reload Rig (`f12c9d6`..`e35df20`)
+
+Swapping a microSD card back and forth for every kernel bugfix gets old fast —
+especially when iterating on real-silicon concurrency and driver bugs. And because
+the Raspberry Pi 3 B has a LAN9514 USB hub chip wired in front of its DWC2 port,
+USB gadget `rpiboot` isn't available on Pi 3 B.
+
+Instead, we assembled a **completely hands-free bare-metal HIL deploy & test
+pipeline** using hardware already on the desk:
+
+```text
+Host (`just smoke-pi3`)
+  ├─► hatchhome-cli ──► Sonoff Zigbee 3.0 Dongle (/dev/ttyUSB0)
+  │                        └─► SONOFF S31 Lite zb smart plug ("Office Work Light")
+  │                               └─► Hard power-cycle of Raspberry Pi 3 B
+  └─► scripts/deploy-pi3.py ──► XIAO RP2040 UART Bridge (/dev/ttyACM0)
+         │                        • Dynamic CDC baud: 115200 ↔ 921600 (up to 3 Mbps)
+         │                        • 4 KiB RX/TX ring buffers + WS2812B live status LED
+         │                        • Hands-free USB BOOTSEL (picotool Reset Interface)
+         ▼
+      Raspberry Pi 3 B (SD card installed ONCE, never swapped again)
+         ├─ config.txt: `kernel=kernel8.img` + `initramfs initramfs.cpio 0x08000000`
+         ├─ start.elf loads 7.7 MiB `initramfs.cpio` into RAM @ 0x08000000 in <0.5 s
+         │  and writes `/chosen/linux,initrd-start` & `linux,initrd-end` into DTB
+         └─ `kernel8.img` = `hatos-uartboot` (4.1 KiB Rust chainloader)
+              1. Relocates itself from 0x80000 → 0x0400_0000 (64 MiB), preserving `x0` (DTB)
+              2. Records firmware's exact PL011 `(IBRD, FBRD)` 115200 divisor (`div64`)
+              3. Emits `BOOT>` beacon; host syncs with `HBT1` → `RDY\n`
+              4. Host negotiates `921600` baud (`B` + u32); both Pi PL011 (scaled directly
+                 from firmware `div64`, no guessed clock!) and XIAO switch baud + `P` ping
+              5. Host streams slim 161 KiB `Image-slim` (kernel only, no embedded initramfs)
+                 to `0x80000` in 4 KiB paced chunks (`K` ACK per chunk) + IEEE CRC32 check
+                 (~1.8 s total!) — optional `L` + `I` updates `initramfs.cpio` @ `0x08000000`
+                 and patches DTB `/chosen/linux,initrd-*` in place whenever userspace changes
+              6. Host sends `G` (Go 0x80000); chainloader restores 115200 baud, runs
+                 `dsb sy; ic iallu; dsb sy; isb`, restores `x0 = dtb_pa`, and jumps to `0x80000`
+              7. `hatos-kernel` boots, discovers `/chosen/linux,initrd-*`, and `deploy-pi3.py
+                 --smoke` verifies PID 1, 4 CPUs, `/bin/hatosctl status`, and 80-byte bursts!
+```
+
+### Key engineering details built in this step
+1. **Dynamic baud rate on XIAO RP2040 (`f12c9d6`):**
+   - Combined USB/UART forwarding into a single `select3` task using
+     `uart.split_ref()` so host `SET_LINE_CODING` changes (`19200..=3000000` baud)
+     safely drain `uart.busy()` and call `uart.set_baudrate(new_baud)` at runtime
+     while still preserving `1200` baud for BOOTSEL touch and ignoring Linux's
+     unconfigured `9600` default.
+   - **Bonus `picotool` quirk caught:** `picotool load -f` tracks the running
+     device's USB serial string (`HATOS-UART0`) across the reboot and fails to
+     match the RP2040 ROM bootloader's factory flash UID. Updating `just
+     flash-uart-bridge` to run `picotool reboot -f -u && sleep 1` before
+     `picotool load -f` made one-shot hands-free XIAO flashing 100% reliable.
+2. **External DTB initrd + BCM2835 Watchdog `reboot` (`2be6b3b`):**
+   - Added `/chosen/linux,initrd-start` & `linux,initrd-end` parsing (with host
+     unit test) to `kernel-core::dtb`, reserved the initrd range in `mm::init`,
+     and fell back to it whenever `hatos-kernel` is built slim
+     (`HATOS_INITRAMFS_CPIO=""`, shrinking the binary from **7.9 MiB** to **161 KiB**).
+   - Added `drivers/watchdog.rs` (`PM_RSTC`/`PM_WDOG` at `0x3f10_0000`) wired to
+     Linux `SYS_REBOOT` (`0x0123_4567`).
+3. **Self-relocating Rust chainloader `hatos-uartboot` (`bde4ec4`):**
+   - Pure `#![no_std]` Rust + 45 lines of position-independent AArch64 relocation
+     asm; compiles to **4.1 KiB** (`build/rust-kernel/uartboot.img`).
+   - Linked at `0x0400_0000` (64 MiB), staying completely clear of the uploaded
+     kernel (`0x80000..32 MiB`), QEMU DTB (`0x0260_0000` / `0x0880_0000`),
+     initramfs (`0x0800_0000`), and Pi 3 B DTB (`0x2eff_7400`).
+4. **Unified QEMU + hardware deploy harness (`e35df20`):**
+   - `scripts/deploy-pi3.py` uses pure Python stdlib (`termios`, `select`,
+     `zlib`, `struct`) and supports `--qemu` so `just smoke-uartboot` verifies
+     the exact chainloader binary + protocol + slim kernel + external initrd in
+     QEMU (verified passing in 3 seconds: 160 KiB uploaded in 0.85 s, CRC32
+     `0x9035ff02`, 4 CPUs, `hatosctl status`, 80-byte burst).
+   - Staged `uartboot.img` (`kernel8.img`), `initramfs.cpio`, and updated
+     `config.txt` onto `/dev/sdb1` for the one-time SD install.

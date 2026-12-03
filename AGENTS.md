@@ -26,6 +26,18 @@ Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
 
+## Worklog (append-only engineering journal)
+
+Keep [worklog.md](worklog.md) updated as we go with discoveries, hardware/QEMU
+bugs, root causes, actions taken, measurements, and ideas (it serves as raw
+material for a future blog series).
+
+- **Strictly append-only:** Never rewrite, edit, or delete prior entries in
+  `worklog.md`. If new evidence contradicts or refines an earlier note, append a
+  new dated entry explaining the correction and referencing the earlier entry.
+- Append new entries alongside code/hardware milestones and include `worklog.md`
+  in the corresponding commit.
+
 ## Development
 
 - Use a Cargo workspace with Rust Edition 2024 and shared package/lint settings.
