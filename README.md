@@ -271,5 +271,7 @@ their licenses are in `crates/hatos-ui/assets/`.
   `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
 - [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
   `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
+  pure Rust Git used by `hff` (MIT OR Apache-2.0), unmodified
 - [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
   `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

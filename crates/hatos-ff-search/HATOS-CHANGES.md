@@ -7,11 +7,11 @@ a `HATOS:` comment, or sits in a file that opens with one.
 | Area | Change | Why |
 | --- | --- | --- |
 | Name | Package `hatos-ff-search`, library `hatos_ff_search` (upstream: `fff-search`, `fff_search`) | A modified copy must not share the upstream name |
-| `Cargo.toml` | Removed `git2`, `heed`, `libmimalloc-sys`, `mimalloc`, `zlob`, the `zlob` and `mimalloc-collect` features, the bench/test targets, and most dev-dependencies | All C or unused. Upstream's external tests and benches are not vendored |
+| `Cargo.toml` | Added `gix` 0.91 (default features off: `sha1`, `status`, `revision`, `blob-diff`, `excludes`, `dirwalk`). Removed `git2`, `heed`, `libmimalloc-sys`, `mimalloc`, `zlob`, the `zlob` and `mimalloc-collect` features, the bench/test targets, and most dev-dependencies | All C or unused. Upstream's external tests and benches are not vendored |
 | `Cargo.toml` | `blake3` uses the `pure` feature | blake3 compiles C NEON code on aarch64 otherwise |
 | `build.rs` | Dropped the Zig probe for `zlob` | `zlob` is removed |
-| `src/git.rs` | Rewritten. `Status` is a local flag type with libgit2's bit values; `Repository` is an uninhabited type whose `open`/`discover` always fail; `StatusOptions` is a no-op builder; `GitDiscovery::discover` returns `None`. Label and predicate helpers are unchanged | libgit2 is C. Uninhabited `Repository` makes every git path statically unreachable instead of faked |
-| `src/git_recency.rs` | `compute_git_recency` is unreachable (needs a `Repository`). `GitRecencyConfig` is unchanged | Revwalk and diff used libgit2 |
+| `src/git.rs` | Rewritten on `gix`. `Status` is a local flag type with libgit2's bit values; `Repository` wraps `gix::Repository` (`open`, `discover`, `path`, `commondir`, `workdir`, `is_path_ignored`, plus crate-internal status queries); `GitStatusCache` combines tree-to-index and index-to-worktree status and untracked files; `GitDiscovery` resolves linked worktrees. `StatusOptions` is a no-op builder. Label and predicate helpers are unchanged | libgit2 is C. Behavior differences: no rename detection, ignored files not listed, submodules not inspected |
+| `src/git_recency.rs` | `compute_git_recency` rewritten on `gix`: same window, merge-commit skip, bulk-commit skip, sub-directory re-rooting and base-branch hiding | Revwalk and diff used libgit2 |
 | `src/dbs/frecency.rs` | `FrecencyTracker` stores history in memory. Constants, decay, normalization and modification scoring are unchanged | LMDB is C |
 | `src/dbs/query_tracker.rs` | `QueryTracker` stores everything in memory with the same API and behavior | LMDB is C |
 | `src/dbs/store.rs` | New. A sealed `MemStore` trait replaces `LmdbStore` | |
@@ -24,4 +24,4 @@ a `HATOS:` comment, or sits in a file that opens with one.
 | `src/lib.rs` | Crate docs say this is the HATOS build; examples use `hatos_ff_search` | |
 | Formatting | `cargo fmt` applied to the files above | The workspace enforces `cargo fmt --check` |
 
-Added: `git.rs` tests for status labels and the no-repository behavior.
+Added: `git.rs` and `git_recency.rs` tests that build real repositories and compare status, ignore rules, linked worktrees and recency scores with the `git` CLI's results.

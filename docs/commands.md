@@ -52,7 +52,8 @@ Matches are ranked and printed as paths relative to the search directory, up to
 100 per invocation. Quote a query containing spaces. The directory defaults to
 the current directory. From the initial guest prompt at `/`, supply a narrower
 directory explicitly. The CLI scans on each run and does not keep a background
-index or history. Git-status ranking is not available in this build. The command
+index or history. Inside a Git repository, changed files rank higher (status and recent
+commits are read with pure Rust gitoxide). History is not kept. The command
 was `fff` before the engine was vendored.
 
 ## Content search with `hrg`

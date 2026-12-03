@@ -16,4 +16,5 @@ cd /etc && hff resolv
 
 Matches are ranked and printed relative to the search directory, up to 100 per
 run. The scan runs on each invocation; there is no background index and no
-history. Git-status ranking is not available in this build.
+history. Inside a Git repository, changed files and recently committed files rank
+higher; Git is read with pure Rust gitoxide.

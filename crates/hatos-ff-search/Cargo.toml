@@ -28,6 +28,8 @@ dirs = "5.0"
 fff-grep = "0.11.1-nightly.f9760ac"
 fff-query-parser = { version = "0.11.1-nightly.f9760ac", default-features = false }
 glidesort = "0.1"
+# HATOS: pure Rust git (replaces libgit2). Only the features the git layer needs.
+gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "blob-diff", "excludes", "dirwalk"] }
 globset = { version = "0.4", optional = true }
 ignore = { version = "0.4.22", optional = true }
 libc = "0.2"
