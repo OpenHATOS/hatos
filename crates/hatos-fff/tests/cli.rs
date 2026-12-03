@@ -4,27 +4,37 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Guard(Child);
+struct Guard {
+    child: Child,
+    deadline: Instant,
+}
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        while Instant::now() < self.deadline {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::yield_now();
+        }
     }
 }
 
 fn run(args: &[&str]) -> (ExitStatus, String, String) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut child = Guard(
-        Command::new(env!("CARGO_BIN_EXE_fff"))
+    let capture_deadline = deadline.checked_sub(Duration::from_secs(2)).unwrap();
+    let mut child = Guard {
+        child: Command::new(env!("CARGO_BIN_EXE_fff"))
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
-    );
-    let stdout = child.0.stdout.take().unwrap();
-    let stderr = child.0.stderr.take().unwrap();
+        deadline,
+    };
+    let stdout = child.child.stdout.take().unwrap();
+    let stderr = child.child.stderr.take().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
     for (index, mut pipe) in [
         (0, Box::new(stdout) as Box<dyn Read + Send>),
@@ -42,16 +52,17 @@ fn run(args: &[&str]) -> (ExitStatus, String, String) {
     let mut outputs = [None, None];
     loop {
         if status.is_none() {
-            status = child.0.try_wait().unwrap();
+            status = child.child.try_wait().unwrap();
         }
-        while let Ok((index, output)) = receiver.try_recv() {
+        let remaining = capture_deadline.saturating_duration_since(Instant::now());
+        if let Ok((index, output)) = receiver.recv_timeout(remaining.min(Duration::from_millis(10)))
+        {
             outputs[index] = Some(output.unwrap());
         }
         if status.is_some() && outputs.iter().all(Option::is_some) {
             break;
         }
-        assert!(Instant::now() < deadline, "fff timed out");
-        std::thread::yield_now();
+        assert!(Instant::now() < capture_deadline, "fff timed out");
     }
     (
         status.unwrap(),
