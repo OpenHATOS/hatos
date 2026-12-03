@@ -3,3 +3,4 @@
 
 pub mod cpio;
 pub mod dtb;
+pub mod frame;

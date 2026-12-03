@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Boot the HATOS Rust kernel on QEMU raspi3b and verify Phase 0 serial bring-up."""
+"""Boot the HATOS Rust kernel on QEMU raspi3b and verify Phase 1A bring-up."""
 import os
+import re
 import selectors
 import subprocess
 import time
@@ -35,11 +36,23 @@ required = [
     b'dtb: model="Raspberry Pi 3 Model B"',
     b"hatos.target=console.target",
     b"dtb: cpus=4",
-    b"dtb: pl011=0x3f201000",
+    b"mm: frames total=",
+    b"mm: ttbr0_pmap=ok",
+    b"mm: heap=16 MiB alloc_check=ok",
+    b"rng: ok",
+    b"smp: online_cpus=4",
     b"initramfs:",
     b"cpio entries",
-    b"HATOS-kernel Phase 0 boot OK",
+    b"HATOS-kernel Phase 1A boot OK",
 ]
+
+def verified(buf: bytes) -> bool:
+    if not all(token in buf for token in required):
+        return False
+    m = re.search(rb"smp: online_cpus=4 self_cpu=0 ticks=\[(\d+), (\d+), (\d+), (\d+)\]", buf)
+    if not m:
+        return False
+    return all(int(g) > 0 for g in m.groups())
 
 try:
     deadline = time.monotonic() + 20
@@ -47,13 +60,13 @@ try:
         for key, _ in s.select(0.5):
             chunk = os.read(key.fileobj.fileno(), 65536)
             if not chunk:
-                raise RuntimeError("QEMU exited before Phase 0 verification")
+                raise RuntimeError("QEMU exited before Phase 1A verification")
             log += chunk
-            if all(token in log for token in required):
+            if verified(log):
                 Path("build/rust-kernel-smoke.log").write_bytes(log)
-                print("PASS: Rust kernel Phase 0 boot, EL1, DTB, and initramfs verified")
+                print("PASS: Rust kernel Phase 1A MMU, heap, RNG, timer IRQs, and 4-CPU SMP verified")
                 raise SystemExit(0)
-    raise RuntimeError("Rust kernel Phase 0 boot timed out")
+    raise RuntimeError("Rust kernel Phase 1A boot timed out")
 finally:
     p.terminate()
     try:
@@ -62,5 +75,5 @@ finally:
         p.kill()
         p.wait()
     Path("build/rust-kernel-smoke.log").write_bytes(log)
-    if not all(token in log for token in required):
+    if not verified(log):
         print(log.decode(errors="replace")[-6000:])

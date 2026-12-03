@@ -6,9 +6,10 @@
 
 HATOS uses Linux as its current production kernel and builds Rust applications
 and services above it. An experimental AArch64 Rust kernel workspace also lives
-under `kernel/` (currently tested through Phase 0 bare-metal serial, DTB, and
-initramfs bring-up; EL0 userspace execution is not yet implemented). Native
-libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
+under `kernel/` (currently tested through Phase 1A: higher-half MMU, `TTBR0`
+page tables, physical frame allocator, 16 MiB kernel heap, exception vectors,
+100 Hz ARM Generic Timer IRQs, BCM2835 RNG, and 4-core SMP spin-table bring-up;
+EL0 userspace execution and syscalls are planned next). Native libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
 physical Pi support has not been validated. It is a bootable proof of concept
 with a small system service manager, not a complete distribution or desktop.
 

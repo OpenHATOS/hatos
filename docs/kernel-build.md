@@ -115,14 +115,18 @@ select a reviewed upstream revision, rebuild and test both guest paths, update
 the documentation, and commit the new gitlink in the parent repository. Fetching
 an upstream tag alone does not update that parent gitlink.
 
-## Experimental Rust kernel build (Phase 0)
+## Experimental Rust kernel build (Phase 1A)
 
 An experimental AArch64 Linux-ABI Rust kernel lives in a separate Cargo
 workspace under `kernel/` (`kernel-core` + `hatos-kernel`), leaving `linux/`
-untouched. Its current tested capability is **Phase 0**: ARM64 Linux `Image`
-boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition, PL011 serial output,
-`FDT_NOP`-safe DTB discovery, and embedded `newc` CPIO initramfs verification.
-MMU/paging, SMP bring-up, EL0 execution, and syscalls are planned next.
+untouched. Its current tested capability is **Phase 1A**: ARM64 Linux `Image`
+boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition, higher-half
+`TTBR1_EL1` MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB bitmap frame
+allocator + 16 MiB kernel heap, `VBAR_EL1` exception vectors, 100 Hz ARM
+Generic Timer IRQs, BCM2835 HW RNG, 4-core SMP spin-table bring-up, PL011
+serial output, `FDT_NOP`-safe DTB discovery, and embedded `newc` CPIO initramfs
+validation. Static ELF64 loading, EL0 execution, scheduler, VFS, IPC, and
+syscalls are planned next.
 
 ```sh
 just check-kernel       # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs

@@ -6,6 +6,9 @@
 
 pub mod boot;
 pub mod cache;
+pub mod exceptions;
+pub mod pmap;
+pub mod smp;
 
 use core::arch::asm;
 
@@ -42,12 +45,32 @@ pub fn cntfrq_el0() -> u64 {
     val
 }
 
+/// Read the ARM Generic Timer physical counter (`CNTPCT_EL0`).
+#[must_use]
+pub fn cntpct_el0() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `CNTPCT_EL0` has no side effects.
+    unsafe {
+        asm!("mrs {0}, cntpct_el0", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
 /// Full system data synchronization barrier (`dsb sy`).
 #[inline]
 pub fn dsb_sy() {
     // SAFETY: `dsb sy` is a pure memory ordering barrier.
     unsafe {
         asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+/// Enable local CPU IRQs (`daifclr #2`).
+#[inline]
+pub fn irq_enable() {
+    // SAFETY: Unmasking IRQs in EL1 after installing `VBAR_EL1` and IRQ handlers.
+    unsafe {
+        asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags));
     }
 }
 
@@ -83,6 +106,15 @@ pub fn wfe() {
     // SAFETY: `wfe` is a benign low-power wait hint.
     unsafe {
         asm!("wfe", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Wait for an interrupt (`wfi`).
+#[inline]
+pub fn wfi() {
+    // SAFETY: `wfi` is a benign low-power idle hint.
+    unsafe {
+        asm!("wfi", options(nomem, nostack, preserves_flags));
     }
 }
 
