@@ -102,7 +102,8 @@ new entries. Press Ctrl+C to stop following from an interactive shell.
 Options combine with a unit and with `--follow` (`-f`):
 
 - `-n N` or `--lines N` shows the newest N matching retained entries. With
-  follow, `-n 0` skips history and prints only new entries.
+  follow, `-n 0` starts after the journal position in the first, unit-validating
+  reply and prints subsequent entries, including entries added while following starts.
 - `--grep PATTERN` matches the raw message only, before display escaping or the
   truncation suffix. Matching is unanchored and uses [Rust regex syntax](https://docs.rs/regex/),
   which does not support backreferences or look-around. `-i` or `--ignore-case`
@@ -112,16 +113,18 @@ Options combine with a unit and with `--follow` (`-f`):
   is `now`, absolute Unix seconds with up to three fractional digits, or one
   relative duration such as `5m`, `-5m`, `2h`, or `1d`. An integer alone is
   absolute; compound durations are unsupported. Relative times resolve once at
-  startup and do not slide while following.
+  startup and do not slide while following. Relative times before the Unix epoch
+  clamp to zero.
 
 With `--until --follow`, the client stops after the deadline has passed and a
 subsequent request catches up. A guest clock step can make that happen early or
 late. Times use the guest wall clock, which normally starts near the epoch unless
 forwarding seeds it. Copying absolute timestamps from this journal is useful even
 without a seeded clock; clock steps can change timestamp order, but each entry is
-still checked. Filters other than unit are client-side. Every history scan,
-including `-n`, reads the retained journal in pages of eight and can take about
-25 seconds for 4,096 entries. Entries that expire during a scan cause a warning.
+still checked. Filters other than unit are client-side. History scans read the
+retained journal in pages of eight and can take about 25 seconds for 4,096
+entries, including when `-n` limits the output. `-n 0 --follow` skips the
+history scan after its first reply. Entries that expire during a scan cause a warning.
 
 The journal keeps the newest 4,096 entries across all services in RAM for the
 current boot and retains up to 1,024 input bytes per message. It marks longer

@@ -83,6 +83,13 @@ mod tests {
             assert_eq!(parse_time_arg(s).unwrap(), expected);
         }
         assert_eq!(parse_time_arg("1d").unwrap().resolve(1000), 0);
+        assert_eq!(parse_time_arg("now").unwrap().resolve(900_000), 900_000);
+        assert_eq!(parse_time_arg("-5m").unwrap().resolve(900_000), 600_000);
+        assert!(
+            parse_time_arg("1h30m")
+                .unwrap_err()
+                .contains("compound durations are not supported")
+        );
         for s in ["", "m", "5x", "1h30m", "1.2500", "18446744073709551615d"] {
             assert!(parse_time_arg(s).is_err(), "{s}");
         }

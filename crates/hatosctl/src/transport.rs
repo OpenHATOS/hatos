@@ -42,7 +42,7 @@ impl JournalSource for Control {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logs::{self, Clock, LogOptions};
+    use crate::logs::{self, Clock, Filter, LogOptions};
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
         thread,
@@ -72,6 +72,8 @@ mod tests {
             let (n, addr) = server.recv_from(&mut buf).unwrap();
             let request: Request = serde_json::from_slice(&buf[..n]).unwrap();
             assert_eq!(request.unit.as_deref(), Some("missing"));
+            assert_eq!(request.command, "logs");
+            assert_eq!(request.cursor, 0);
             let response = Response {
                 ok: false,
                 message: "unknown unit".into(),
@@ -91,21 +93,70 @@ mod tests {
             &mut ClockStub,
             &LogOptions {
                 unit: Some("missing".into()),
+                lines: Some(0),
                 ..LogOptions::default()
             },
+            &Filter::new(&LogOptions::default(), 0).unwrap(),
             &mut Vec::new(),
             &mut Vec::new(),
         );
-        assert_eq!(
-            format!("hatosctl: {}", result.unwrap_err()),
-            "hatosctl: unknown unit"
-        );
+        let mut diagnostic = Vec::new();
+        crate::report_error(result.unwrap_err().as_ref(), &mut diagnostic).unwrap();
+        assert_eq!(diagnostic, b"hatosctl: unknown unit\n");
         drop(control);
         thread.join().unwrap();
         assert!(
             !dir.join(format!("client-{}.sock", std::process::id()))
                 .exists()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn synthetic_unit_page() {
+        let dir = std::env::temp_dir().join(format!(
+            "hctl-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let server = UnixDatagram::bind(dir.join("control.sock")).unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let thread = thread::spawn(move || {
+            let mut buf = [0; 4096];
+            let (n, addr) = server.recv_from(&mut buf).unwrap();
+            let request: Request = serde_json::from_slice(&buf[..n]).unwrap();
+            assert_eq!(
+                (
+                    request.command.as_str(),
+                    request.unit.as_deref(),
+                    request.cursor
+                ),
+                ("logs", Some("hatos-init"), 0)
+            );
+            let response = Response {
+                ok: true,
+                message: String::new(),
+                units: vec![],
+                journal: Some(JournalPage {
+                    entries: vec![],
+                    cursor: 0,
+                    latest: 0,
+                    skipped: false,
+                }),
+            };
+            server
+                .send_to(
+                    &serde_json::to_vec(&response).unwrap(),
+                    addr.as_pathname().unwrap(),
+                )
+                .unwrap();
+        });
+        let mut control = Control::connect(&dir).unwrap();
+        assert_eq!(control.page(0, Some("hatos-init")).unwrap().cursor, 0);
+        drop(control);
+        thread.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

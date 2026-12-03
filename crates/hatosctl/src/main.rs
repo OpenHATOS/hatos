@@ -14,17 +14,25 @@ impl Drop for SocketPath {
     }
 }
 fn run() -> Result<(), Box<dyn Error>> {
-    let command = cli::parse(std::env::args().skip(1))?;
-    let mut control = transport::Control::connect(Path::new(RUNTIME))?;
+    run_at(std::env::args().skip(1), Path::new(RUNTIME))
+}
+fn run_at(args: impl Iterator<Item = String>, runtime: &Path) -> Result<(), Box<dyn Error>> {
+    let command = cli::parse(args)?;
     match command {
-        cli::Command::Logs(options) => logs::run(
-            &mut control,
-            &mut logs::SystemClock,
-            &options,
-            &mut std::io::stdout().lock(),
-            &mut std::io::stderr().lock(),
-        ),
+        cli::Command::Logs(options) => {
+            let filter = logs::Filter::new(&options, logs::system_now_ms())?;
+            let mut control = transport::Control::connect(runtime)?;
+            logs::run(
+                &mut control,
+                &mut logs::SystemClock,
+                &options,
+                &filter,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            )
+        }
         cli::Command::Other { command, unit } => {
+            let control = transport::Control::connect(runtime)?;
             let response = control.query(&Request {
                 command,
                 unit,
@@ -50,8 +58,30 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hatosctl: {error}");
+            report_error(error.as_ref(), &mut std::io::stderr().lock()).ok();
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+fn report_error(error: &dyn Error, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    writeln!(out, "hatosctl: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_filters_precede_connection() {
+        let runtime = Path::new("/nonexistent/hatosctl-test-runtime");
+        for (args, expected) in [
+            (vec!["logs", "--grep", "("], "regex parse error"),
+            (
+                vec!["logs", "--since", "2", "--until", "1"],
+                "--since is later than --until",
+            ),
+        ] {
+            let error = run_at(args.into_iter().map(str::to_owned), runtime).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
         }
     }
 }
