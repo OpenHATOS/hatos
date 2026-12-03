@@ -22,7 +22,8 @@ Use the smallest set of checks that establishes the behavior you changed.
 Put tests in `positive`, `negative`, or `robustness` modules inside the existing
 `#[cfg(test)] mod tests`. The class describes what is checked; property-based
 inputs, fuzzing, boundary values, and fault injection are techniques used within
-those classes.
+those classes. Disable proptest failure persistence to avoid reading or writing
+seed files in the checkout, and include boundary-adjacent values in generators.
 
 | Class (module) | Also called | Checks | Example in this plan |
 | --- | --- | --- | --- |

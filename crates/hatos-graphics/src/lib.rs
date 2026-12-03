@@ -201,9 +201,17 @@ mod tests {
         };
 
         proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
             #[test]
-            fn clip_is_always_inside_the_display(x in any::<i32>(), y in any::<i32>(), width in any::<i32>(), height in any::<i32>()) {
+            fn clip_is_always_inside_the_display(
+                x in prop_oneof![any::<i32>(), -32i32..1057],
+                y in prop_oneof![any::<i32>(), -32i32..801],
+                width in prop_oneof![any::<i32>(), -32i32..1057],
+                height in prop_oneof![any::<i32>(), -32i32..801],
+            ) {
                 if let Some(r) = Rect::clip(x, y, width, height) {
+                    prop_assert!(i64::try_from(r.x).unwrap() >= 0 && i64::try_from(r.y).unwrap() >= 0);
                     prop_assert!(r.width > 0 && r.height > 0);
                     prop_assert!(r.x + r.width <= 1024 && r.y + r.height <= 768);
                 }
