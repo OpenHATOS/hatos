@@ -2,24 +2,12 @@
 
 mod support;
 
-use std::{fs, os::unix::fs::symlink, process::Command};
+use std::{fs, os::unix::fs::symlink};
 
 #[test]
 fn diff_reads_a_dangling_symlinks_target() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     symlink("old", dir.path().join("link")).unwrap();
     assert!(run("git", &["add", "link"]).status.success());
@@ -39,25 +27,7 @@ fn diff_reads_a_dangling_symlinks_target() {
 #[test]
 fn restore_both_removes_a_staged_addition() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        let out = Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out
-    };
+    let run = |program: &str, args: &[&str]| support::ok(dir.path(), program, args);
     run("git", &["init"]);
     fs::write(dir.path().join("a"), "a").unwrap();
     run("git", &["add", "a"]);
@@ -72,19 +42,7 @@ fn restore_both_removes_a_staged_addition() {
 #[test]
 fn restore_refuses_file_to_directory_transition_without_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::create_dir(dir.path().join("p")).unwrap();
     fs::write(dir.path().join("p/a"), "a").unwrap();
@@ -104,19 +62,7 @@ fn restore_refuses_file_to_directory_transition_without_changes() {
 #[test]
 fn rm_refuses_dirty_paths_before_removing_anything() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "a").unwrap();
     fs::write(dir.path().join("b"), "b").unwrap();
@@ -142,19 +88,7 @@ fn rm_refuses_dirty_paths_before_removing_anything() {
 #[test]
 fn tags_match_git_and_refuse_duplicates() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "a").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -194,19 +128,7 @@ fn tags_match_git_and_refuse_duplicates() {
 #[test]
 fn amend_keeps_author_parent_and_message() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Author")
-            .env("GIT_AUTHOR_EMAIL", "author@example.com")
-            .env("GIT_COMMITTER_NAME", "Committer")
-            .env("GIT_COMMITTER_EMAIL", "committer@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "a").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -237,19 +159,7 @@ fn amend_keeps_author_parent_and_message() {
 #[test]
 fn revision_diff_matches_git_for_tree_and_worktree() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "one\n").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -277,21 +187,7 @@ fn revision_diff_matches_git_for_tree_and_worktree() {
 #[test]
 fn show_matches_git_for_commit_tag_tree_and_blob() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), b"binary\0\xff").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -315,19 +211,7 @@ fn show_matches_git_for_commit_tag_tree_and_blob() {
 #[test]
 fn mv_keeps_staged_and_unstaged_content() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "original").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -355,19 +239,7 @@ fn mv_keeps_staged_and_unstaged_content() {
 #[test]
 fn index_lock_prevents_changes_and_restore_source_leaves_index_untouched() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::write(dir.path().join("a"), "original").unwrap();
     assert!(run("git", &["add", "a"]).status.success());
@@ -400,19 +272,7 @@ fn index_lock_prevents_changes_and_restore_source_leaves_index_untouched() {
 #[test]
 fn commands_reject_a_symlinked_parent_without_touching_sentinel() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .output()
-            .unwrap()
-    };
+    let run = |program: &str, args: &[&str]| support::run(dir.path(), program, args);
     assert!(run("git", &["init"]).status.success());
     fs::create_dir(dir.path().join("tracked")).unwrap();
     fs::write(dir.path().join("tracked/a"), "original").unwrap();
@@ -538,4 +398,189 @@ fn mv_force_replaces_tracked_destination_and_refuses_duplicate_targets() {
     support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["mv", "-f", "a", "b"]);
     assert_eq!(fs::read(p.join("b")).unwrap(), b"source");
     assert_eq!(support::ok(p, "git", &["show", ":b"]).stdout, b"source");
+}
+
+#[test]
+fn review_path_and_index_regressions() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    let invalid = p.join(std::ffi::OsString::from_vec(vec![b'x', 0xff]));
+    let sibling = p.join("x�");
+    fs::create_dir(&invalid).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    fs::write(invalid.join("a"), "invalid").unwrap();
+    fs::write(sibling.join("a"), "sibling").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    let before = fs::read(p.join(".git/index")).unwrap();
+    assert!(
+        !support::run(&invalid, env!("CARGO_BIN_EXE_hgit"), &["rm", "a"])
+            .status
+            .success()
+    );
+    assert_eq!(before, fs::read(p.join(".git/index")).unwrap());
+    assert_eq!(fs::read(invalid.join("a")).unwrap(), b"invalid");
+    assert_eq!(fs::read(sibling.join("a")).unwrap(), b"sibling");
+}
+
+#[test]
+fn review_restore_rm_and_mv_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::create_dir(p.join("d")).unwrap();
+    fs::write(p.join("d/a"), "a").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    support::ok(p, "git", &["commit", "-m", "old"]);
+    fs::remove_dir_all(p.join("d")).unwrap();
+    fs::write(p.join("d"), "replacement").unwrap();
+    support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["rm", "d/a"]);
+    assert_eq!(fs::read(p.join("d")).unwrap(), b"replacement");
+    support::ok(p, "git", &["add", "-A"]);
+    support::ok(p, "git", &["commit", "-m", "new"]);
+    fs::remove_file(p.join("d")).unwrap();
+    let before = fs::read(p.join(".git/index")).unwrap();
+    assert!(
+        !support::run(
+            p,
+            env!("CARGO_BIN_EXE_hgit"),
+            &["restore", "-S", "-s", "HEAD~1", "d/a"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(before, fs::read(p.join(".git/index")).unwrap());
+    fs::write(p.join("src"), "src").unwrap();
+    support::ok(p, "git", &["add", "src"]);
+    let id = String::from_utf8(support::ok(p, "git", &["rev-parse", "HEAD"]).stdout).unwrap();
+    support::ok(
+        p,
+        "git",
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub", id.trim()),
+        ],
+    );
+    let before = fs::read(p.join(".git/index")).unwrap();
+    assert!(
+        !support::run(p, env!("CARGO_BIN_EXE_hgit"), &["mv", "-f", "src", "sub"])
+            .status
+            .success()
+    );
+    assert_eq!(before, fs::read(p.join(".git/index")).unwrap());
+    assert_eq!(fs::read(p.join("src")).unwrap(), b"src");
+}
+
+#[test]
+fn review_tags_and_diff_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("a"), "a\n").unwrap();
+    fs::write(p.join("--"), "old\n").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    support::ok(p, "git", &["commit", "-m", "one"]);
+    support::ok(p, "git", &["tag", "v"]);
+    for args in [
+        &["tag", "-d", "-l", "v"][..],
+        &["tag", "-d", "-m", "x", "v"][..],
+    ] {
+        assert!(
+            !support::run(p, env!("CARGO_BIN_EXE_hgit"), args)
+                .status
+                .success()
+        );
+    }
+    support::ok(p, "git", &["symbolic-ref", "refs/tags/sym", "refs/tags/v"]);
+    assert!(
+        !support::run(p, env!("CARGO_BIN_EXE_hgit"), &["tag", "-d", "sym"])
+            .status
+            .success()
+    );
+    assert!(p.join(".git/refs/tags/sym").exists());
+    assert!(p.join(".git/refs/tags/v").exists());
+    fs::write(p.join("--"), "new\n").unwrap();
+    fs::write(p.join("a"), "changed\n").unwrap();
+    let git = support::ok(p, "git", &["diff", "HEAD", "--", "--"]);
+    let hgit = support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["diff", "HEAD", "--", "--"]);
+    assert_eq!(git.stdout, hgit.stdout);
+    assert!(
+        !support::run(
+            p,
+            env!("CARGO_BIN_EXE_hgit"),
+            &["diff", "HEAD", "a", "nope"]
+        )
+        .status
+        .success()
+    );
+    let id = String::from_utf8(support::ok(p, "git", &["rev-parse", "HEAD"]).stdout).unwrap();
+    support::ok(
+        p,
+        "git",
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{},sub", id.trim()),
+        ],
+    );
+    assert!(
+        support::run(p, env!("CARGO_BIN_EXE_hgit"), &["diff", "HEAD", "HEAD"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn review_amend_replaces_legacy_encoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    support::ok(p, "git", &["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    fs::write(p.join("a"), "a").unwrap();
+    support::ok(p, "git", &["add", "a"]);
+    fs::write(p.join("message"), b"ancien \xe9\n").unwrap();
+    support::ok(p, "git", &["commit", "-F", "message"]);
+    support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["commit", "--amend"]);
+    let retained = support::ok(p, "git", &["cat-file", "commit", "HEAD"]);
+    assert!(
+        retained
+            .stdout
+            .windows(19)
+            .any(|w| w == b"encoding ISO-8859-1")
+    );
+    assert!(retained.stdout.ends_with(b"ancien \xe9\n"));
+    support::ok(
+        p,
+        env!("CARGO_BIN_EXE_hgit"),
+        &["commit", "--amend", "-m", "prévu"],
+    );
+    let raw = support::ok(p, "git", &["cat-file", "commit", "HEAD"]);
+    assert!(!raw.stdout.windows(9).any(|w| w == b"encoding "));
+    assert!(raw.stdout.ends_with("prévu\n".as_bytes()));
+}
+
+#[test]
+fn review_revision_diff_refuses_unmerged_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("a"), "base\n").unwrap();
+    support::ok(p, "git", &["add", "a"]);
+    support::ok(p, "git", &["commit", "-m", "base"]);
+    support::ok(p, "git", &["checkout", "-b", "other"]);
+    fs::write(p.join("a"), "other\n").unwrap();
+    support::ok(p, "git", &["commit", "-am", "other"]);
+    support::ok(p, "git", &["checkout", "main"]);
+    fs::write(p.join("a"), "main\n").unwrap();
+    support::ok(p, "git", &["commit", "-am", "main"]);
+    assert!(!support::run(p, "git", &["merge", "other"]).status.success());
+    for args in [&["diff", "HEAD"][..], &["diff", "--cached", "HEAD"][..]] {
+        let output = support::run(p, env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unmerged"));
+    }
 }

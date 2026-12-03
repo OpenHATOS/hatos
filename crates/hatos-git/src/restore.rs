@@ -41,6 +41,7 @@ pub fn restore(
             .to_str()
             .map_err(|_| Error::msg(format!("'{bytes}' is not valid UTF-8")))?
             .to_owned();
+        worktree::validate_path(&path)?;
         if entry.mode == Mode::COMMIT {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"
@@ -73,6 +74,25 @@ pub fn restore(
     let mut candidates: BTreeSet<String> = original.keys().cloned().collect();
     candidates.extend(source.keys().cloned());
     let selected = pathspec::select(&specs, &candidates, true)?;
+    if options.staged {
+        let mut proposed: BTreeSet<_> = original
+            .keys()
+            .filter(|p| !selected.contains(*p))
+            .cloned()
+            .collect();
+        proposed.extend(selected.iter().filter(|p| source.contains_key(*p)).cloned());
+        for path in &proposed {
+            let mut parent = Path::new(path).parent();
+            while let Some(part) = parent.filter(|p| !p.as_os_str().is_empty()) {
+                if part.to_str().is_some_and(|name| proposed.contains(name)) {
+                    return Err(Error::msg(format!(
+                        "restore: path {path} changes between file and directory; not supported"
+                    )));
+                }
+                parent = part.parent();
+            }
+        }
+    }
     let work = options.worktree || !options.staged;
     for path in &selected {
         if work {

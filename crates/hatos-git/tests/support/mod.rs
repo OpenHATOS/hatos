@@ -6,20 +6,24 @@ use std::{
 
 pub fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
     let mut command = Command::new(program);
+    if program == "git" {
+        command.args([
+            "-c",
+            "core.abbrev=7",
+            "-c",
+            "diff.renames=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "init.defaultObjectFormat=sha1",
+            "-c",
+            "init.defaultBranch=main",
+        ]);
+    }
     command.args(args).current_dir(dir);
     for (name, _) in std::env::vars_os() {
         let name_str = name.to_string_lossy();
-        if name_str.starts_with("GIT_CONFIG")
-            || [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_INDEX_FILE",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_EXTERNAL_DIFF",
-                "GIT_DIFF_OPTS",
-            ]
-            .contains(&name_str.as_ref())
-        {
+        if name_str.starts_with("GIT_") {
             command.env_remove(name);
         }
     }
@@ -30,6 +34,8 @@ pub fn run(dir: &Path, program: &str, args: &[&str]) -> Output {
         .env("GIT_AUTHOR_EMAIL", "author@example.com")
         .env("GIT_COMMITTER_NAME", "Committer")
         .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
         .env("LC_ALL", "C")

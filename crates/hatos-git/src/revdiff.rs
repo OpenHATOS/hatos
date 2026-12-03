@@ -76,7 +76,7 @@ pub fn revision_diff(
     let mut paths = Vec::new();
     let mut in_paths = false;
     for (i, arg) in args.iter().enumerate() {
-        if arg == "--" {
+        if separator == Some(i) {
             in_paths = true;
             continue;
         }
@@ -84,9 +84,22 @@ pub fn revision_diff(
             .to_str()
             .ok_or_else(|| Error::msg(format!("'{}' is not valid UTF-8", arg.to_string_lossy())))?;
         if in_paths {
+            if separator.is_none() {
+                let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
+                let exists = std::fs::symlink_metadata(cwd.join(word)).is_ok()
+                    || repo.open_index().is_ok_and(|index| {
+                        index.entries().iter().any(|e| {
+                            commit::matches(&relative, e.path(&index).to_str_lossy().as_ref())
+                        })
+                    });
+                if !exists {
+                    return Err(Error::msg(format!("bad revision or path '{word}'")));
+                }
+            }
             paths.push(PathBuf::from(arg));
             continue;
         }
+        let relative = commit::repo_relative(&root, &cwd, Path::new(word))?;
         match repo.rev_parse(word) {
             Ok(spec) => {
                 if separator.is_none() && std::fs::symlink_metadata(cwd.join(word)).is_ok() {
@@ -109,11 +122,7 @@ pub fn revision_diff(
                 if std::fs::symlink_metadata(cwd.join(word)).is_ok()
                     || repo.open_index().is_ok_and(|index| {
                         index.entries().iter().any(|e| {
-                            commit::matches(
-                                &commit::repo_relative(&root, &cwd, Path::new(word))
-                                    .unwrap_or_default(),
-                                e.path(&index).to_str_lossy().as_ref(),
-                            )
+                            commit::matches(&relative, e.path(&index).to_str_lossy().as_ref())
                         })
                     }) =>
             {
@@ -130,6 +139,20 @@ pub fn revision_diff(
         return diff::diff(repo, cached, &paths, &cwd);
     }
     let old = tree(repo, revisions[0])?;
+    if revisions.len() == 2 {
+        let other = tree(repo, revisions[1])?;
+        let all: BTreeSet<_> = old.keys().chain(other.keys()).cloned().collect();
+        let limits = if paths.is_empty() {
+            None
+        } else {
+            Some(pathspec::select(
+                &pathspec::resolve_specs(&root, &cwd, &paths)?,
+                &all,
+                false,
+            )?)
+        };
+        return render_maps(repo, &old, &other, limits.as_ref());
+    }
     let mut index_files = Files::new();
     let index = commit::load_index(repo)?;
     for entry in index.entries() {
@@ -137,6 +160,10 @@ pub fn revision_diff(
         let path = raw
             .to_str()
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?;
+        worktree::validate_path(path)?;
+        if entry.stage_raw() != 0 {
+            return Err(Error::msg(format!("path '{path}' is unmerged")));
+        }
         if entry.mode == gix::index::entry::Mode::COMMIT {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"

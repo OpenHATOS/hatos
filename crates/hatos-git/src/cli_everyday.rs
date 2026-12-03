@@ -52,6 +52,7 @@ pub enum Everyday {
     },
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::Result<()> {
     match command {
         Everyday::Mv { force, mut paths } => {
@@ -71,6 +72,11 @@ pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::
             message,
             names,
         } => {
+            if delete && (list || force || annotated || message.is_some()) {
+                return Err(hatos_git::Error::from(std::io::Error::other(
+                    "incompatible tag delete options",
+                )));
+            }
             if annotated && message.is_none() {
                 return Err(hatos_git::Error::from(std::io::Error::other(
                     "annotated tags need -m",

@@ -36,14 +36,20 @@ pub fn create_tag(
     let full = name(tag)?;
     let old = repo
         .try_find_reference(full.as_ref())?
-        .map(|r| r.id().detach());
+        .map(|r| match r.target() {
+            gix::refs::TargetRef::Object(id) => Ok(id.to_owned()),
+            gix::refs::TargetRef::Symbolic(_) => Err(Error::msg("symbolic tags are not supported")),
+        })
+        .transpose()?;
     if old.is_some() && !force {
         return Err(Error::msg(format!("tag '{tag}' already exists")));
     }
     let id = repo.rev_parse_single(revision.unwrap_or("HEAD"))?;
     let kind = id.object()?.kind;
     let constraint = if force {
-        PreviousValue::Any
+        old.map_or(PreviousValue::MustNotExist, |id| {
+            PreviousValue::MustExistAndMatch(gix::refs::Target::Object(id))
+        })
     } else {
         PreviousValue::MustNotExist
     };
@@ -64,9 +70,13 @@ pub fn create_tag(
     } else {
         repo.tag_reference(tag, id, constraint)?.id().detach()
     };
-    Ok(old
-        .filter(|old| *old != new)
-        .map(|old| format!("Updated tag '{tag}' (was {})", old.to_hex_with_len(7))))
+    if let Some(old) = old.filter(|old| *old != new) {
+        return Ok(Some(format!(
+            "Updated tag '{tag}' (was {})",
+            old.attach(repo).shorten()?
+        )));
+    }
+    Ok(None)
 }
 
 /// Delete a tag and return the old abbreviated object id.
@@ -74,11 +84,20 @@ pub fn create_tag(
 /// # Errors
 /// Returns an error if the tag cannot be deleted.
 pub fn delete_tag(repo: &gix::Repository, tag: &str) -> Result<String> {
+    let reference = repo
+        .try_find_reference(name(tag)?.as_ref())?
+        .ok_or_else(|| Error::msg(format!("tag '{tag}' not found")))?;
+    let previous = match reference.target() {
+        gix::refs::TargetRef::Object(id) => id.to_owned(),
+        gix::refs::TargetRef::Symbolic(_) => {
+            return Err(Error::msg("symbolic tags are not supported"));
+        }
+    };
     let edits = repo.edit_reference(RefEdit {
         name: name(tag)?,
         deref: false,
         change: Change::Delete {
-            expected: PreviousValue::MustExist,
+            expected: PreviousValue::MustExistAndMatch(gix::refs::Target::Object(previous)),
             log: RefLog::AndReference,
         },
     })?;

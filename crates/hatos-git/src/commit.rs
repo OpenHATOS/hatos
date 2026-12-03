@@ -31,11 +31,15 @@ pub(crate) fn repo_relative(workdir: &Path, cwd: &Path, spec: &Path) -> Result<S
     let relative = normalized
         .strip_prefix(workdir)
         .map_err(|_| Error::msg(format!("'{}' is outside the repository", spec.display())))?;
-    Ok(relative
+    relative
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/"))
+        .map(|c| {
+            c.as_os_str()
+                .to_str()
+                .ok_or_else(|| Error::msg("repository-relative path is not valid UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|parts| parts.join("/"))
 }
 
 pub(crate) fn matches(spec: &str, path: &str) -> bool {

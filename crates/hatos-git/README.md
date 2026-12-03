@@ -13,14 +13,14 @@ replacement for `git`: it covers the local workflow below and nothing else.
 | `hgit init [DIR]` | Create a repository with a `main` branch |
 | `hgit status` | Branch line, then `XY path` in `git status --short` format |
 | `hgit add PATH...` | Stage new, modified and deleted files; honors `.gitignore`; `.` means everything below the current directory |
-| `hgit commit [-m MSG] [--amend] [--allow-empty]` | Commit the index |
+| `hgit commit -m MSG [--allow-empty]` or `hgit commit --amend [-m MSG] [--allow-empty]` | Commit the index |
 | `hgit log [-n N] [--oneline]` | History from HEAD, newest first |
 | `hgit mv [-f] SOURCE... DESTINATION` | Move tracked files or directories |
 | `hgit show [REV]` | Show a commit, tag, tree or blob |
-| `hgit tag [-l] [-d NAME...] [-f] [-a] [-m MSG] [NAME [REV]]` | List, create or delete tags |
+| `hgit tag [-l]`, `hgit tag -d NAME...`, or `hgit tag [-f] [-a] [-m MSG] NAME [REV]` | List, create or delete tags |
 | `hgit rm [--cached] [-r] [-f] [-q] PATH...` | Remove tracked files |
 | `hgit restore [-W] [-S] [-s REV] PATH...` | Restore tracked files from the index or a revision |
-| `hgit diff [--cached|--staged] [REV [REV]] [--] [PATH...]` | Unified diff of the working tree (or staged changes) |
+| `hgit diff [--cached|--staged] [REV [REV]] [--] [PATH...]` | Without a revision, compare worktree or index to their usual baseline; one revision compares its tree to the worktree (or index with `--cached`); two revisions or `A..B` compare trees |
 | `hgit branch [NAME [START]]` | List branches, or create one |
 | `hgit checkout [-b] TARGET` | Switch to a branch or commit, or create and switch to a branch |
 
@@ -45,18 +45,21 @@ on the host. The new commands have not yet been tested in a guest.
 - **Missing commands:** merge, rebase, reset, stash,
   cherry-pick, blame, and revert.
 - **Path handling:** literal paths only; glob pathspecs, submodules, non-UTF-8
-  paths and symbolic-link parent directories are unsupported.
+  paths and symbolic-link parent directories are unsupported. hgit assumes no
+  concurrent hostile process modifies the working tree: parent checks and filesystem
+  operations are separate, so a concurrent replacement can redirect an operation.
 - **No rename detection** in `status` or `diff`. Status does not report ignored files or submodules.
 - **Files are written byte for byte.** There is no line-ending conversion, no
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
-- **Writes are byte for byte:** restore, rm and mv do not apply filters. An I/O
+- **Worktree changes:** An I/O
   failure partway through can leave the worktree partly changed; the index is
   published only after the worktree operations succeed. `mv` records no rename.
 - **Tag and commit messages** gain a final newline without Git whitespace cleanup.
   Annotated tags require `-m`; signing and tag listing options are unavailable.
   A concurrent creation of the same tag at the same target may go unreported.
+- **Revision diffs** refuse unmerged index paths and symbolic tags are unsupported.
 - **Show merge commits** prints the header and message without a diff.
 - **Amend** retains the author and parents but drops signatures and other extra headers.
 - **Restore file/directory transitions** are not supported and are refused before
@@ -64,6 +67,6 @@ on the host. The new commands have not yet been tested in a guest.
 - **Diff worktree paths** reject symbolic-link parent directories; leaf links are
   read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,
-  which `hgit` does not print, and in the exact choice among equally good diffs
+  which `hgit` does not print, missing no-final-newline markers, and in the exact choice among equally good diffs
   for some inputs; symlinks are labelled `100644` and blob operands are unsupported.
 - Combined merge diffs, patch mode and editor-based messages are unavailable.

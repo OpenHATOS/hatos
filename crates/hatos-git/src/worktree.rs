@@ -10,7 +10,21 @@ pub(crate) enum Entry {
     Dir,
 }
 
+pub(crate) fn validate_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || (rel
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git")
+            && !rel.starts_with('/'))
+    {
+        Ok(())
+    } else {
+        Err(Error::msg(format!("unsafe repository path '{rel}'")))
+    }
+}
+
 pub(crate) fn check_parents(root: &Path, rel: &str) -> Result<()> {
+    validate_path(rel)?;
     let mut path = root.to_path_buf();
     if let Some(parent) = Path::new(rel).parent() {
         for component in parent.components() {
@@ -29,6 +43,26 @@ pub(crate) fn check_parents(root: &Path, rel: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn missing_beneath_file(root: &Path, rel: &str) -> Result<bool> {
+    validate_path(rel)?;
+    let mut path = root.to_path_buf();
+    if let Some(parent) = Path::new(rel).parent() {
+        for component in parent.components() {
+            path.push(component);
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(Error::msg(format!("'{rel}' is beyond a symbolic link")));
+                }
+                Ok(m) if !m.is_dir() => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn classify(root: &Path, rel: &str) -> Result<Entry> {
@@ -108,7 +142,12 @@ pub(crate) fn write_blob(
     if mode == gix::index::entry::Mode::SYMLINK {
         std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&blob.data), &path)?;
     } else {
-        std::fs::write(&path, &blob.data)?;
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(&blob.data)?;
         let permissions = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
             0o755
         } else {
@@ -149,6 +188,7 @@ pub(crate) fn tree_files(
             .to_str()
             .map_err(|_| Error::msg(format!("'{}' is not valid UTF-8", entry.filepath)))?
             .to_owned();
+        validate_path(&path)?;
         if entry.mode.is_commit() {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"

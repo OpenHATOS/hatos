@@ -33,12 +33,17 @@ pub fn remove(
     let lock = worktree::IndexLock::acquire(repo)?;
     let mut index = commit::load_index(repo)?;
     let mut entries = BTreeMap::new();
+    let mut conflicts = std::collections::BTreeSet::new();
     for entry in index.entries() {
         let raw = entry.path(&index);
         let name = raw
             .to_str()
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?
             .to_owned();
+        worktree::validate_path(&name)?;
+        if entry.stage_raw() != 0 {
+            conflicts.insert(name.clone());
+        }
         entries.insert(name, (entry.id, entry.mode, entry.flags));
     }
     let selected = pathspec::select(&specs, entries.keys(), true)?;
@@ -70,8 +75,10 @@ pub fn remove(
                 "'{path}' is a submodule (not supported)"
             )));
         }
-        worktree::check_parents(&root, path)?;
-        if options.force
+        let missing = worktree::missing_beneath_file(&root, path)?;
+        if missing
+            || conflicts.contains(path)
+            || options.force
             || matches!(
                 worktree::classify(&root, path)?,
                 worktree::Entry::Missing | worktree::Entry::Dir
@@ -102,10 +109,12 @@ pub fn remove(
     }
     if !options.cached {
         for path in &selected {
-            if matches!(
-                worktree::classify(&root, path)?,
-                worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
-            ) {
+            if !worktree::missing_beneath_file(&root, path)?
+                && matches!(
+                    worktree::classify(&root, path)?,
+                    worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
+                )
+            {
                 worktree::remove_and_prune(&root, path)?;
             }
         }

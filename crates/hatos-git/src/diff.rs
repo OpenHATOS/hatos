@@ -141,7 +141,16 @@ pub(crate) fn worktree_side(
     let (bytes, executable) = match crate::worktree::classify(root, path)? {
         crate::worktree::Entry::Missing | crate::worktree::Entry::Dir => return Ok(None),
         crate::worktree::Entry::File { executable } => {
-            (std::fs::read(root.join(path))?, executable)
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            // Linux O_NOFOLLOW protects the leaf if it changes after classification.
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x20000)
+                .open(root.join(path))?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            (bytes, executable)
         }
         crate::worktree::Entry::Symlink(bytes) => (bytes, false),
     };

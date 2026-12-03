@@ -51,6 +51,7 @@ pub fn amend(
         .to_owned()?;
     if let Some(message) = message {
         object.message = commit::finish_message(message).into();
+        object.encoding = None;
     }
     object.extra_headers.clear();
     let subject = object

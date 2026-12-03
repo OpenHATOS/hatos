@@ -38,6 +38,7 @@ pub fn rename(
             .to_str()
             .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?
             .to_owned();
+        worktree::validate_path(&path)?;
         entries.insert(path, (entry.id, entry.mode, entry.flags, entry.stage_raw()));
     }
     worktree::check_parents(&root, &dst)?;
@@ -96,6 +97,14 @@ pub fn rename(
         let parent = Path::new(&target).parent().unwrap_or(Path::new(""));
         if !root.join(parent).is_dir() {
             return Err(Error::msg("destination directory does not exist"));
+        }
+        if entries
+            .get(&target)
+            .is_some_and(|entry| entry.1 == Mode::COMMIT)
+        {
+            return Err(Error::msg(format!(
+                "'{target}' is a submodule (not supported)"
+            )));
         }
         let destination_kind = worktree::classify(&root, &target)?;
         let disk_exists = !matches!(destination_kind, worktree::Entry::Missing);
