@@ -170,7 +170,8 @@ mod tests {
         use super::*;
         #[test]
         fn exec_command_is_one_argument_to_dash_c() {
-            let cmd = shell_command(Path::new("/bin/brush"), Some("echo hello".into()), false);
+            let cmd = shell_command(Path::new("/test/shell"), Some("echo hello".into()), false);
+            assert_eq!(cmd.as_std().get_program(), "/test/shell");
             assert_eq!(
                 cmd.as_std().get_args().collect::<Vec<_>>(),
                 ["--noprofile", "--norc", "--no-config", "-c", "echo hello"]

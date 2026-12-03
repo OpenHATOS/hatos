@@ -101,6 +101,12 @@ mod tests {
             let keys = authorized(&path).unwrap();
             assert_eq!(keys.len(), 1);
             assert_eq!(keys[0], PublicKey::from_openssh(public.trim()).unwrap());
+            let startup_keys = crate::server::load_authorized_keys(&path).unwrap();
+            assert_eq!(startup_keys.len(), 1);
+            assert_eq!(
+                startup_keys[0],
+                PublicKey::from_openssh(public.trim()).unwrap()
+            );
         }
     }
     mod negative {
@@ -144,15 +150,13 @@ mod tests {
     }
     mod robustness {
         use super::*;
-        #[tokio::test]
-        async fn empty_authorized_file_parses_to_no_keys() {
+        #[test]
+        fn empty_authorized_file_parses_to_no_keys() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("authorized");
             fs::write(&path, "").unwrap();
             assert_eq!(authorized(&path).unwrap(), []);
-            let error = crate::server::run_with_authorized_path(&path)
-                .await
-                .unwrap_err();
+            let error = crate::server::load_authorized_keys(&path).unwrap_err();
             assert_eq!(error.to_string(), "no authorized SSH keys");
         }
     }

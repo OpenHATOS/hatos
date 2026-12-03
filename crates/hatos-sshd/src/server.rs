@@ -228,13 +228,10 @@ pub(crate) fn load_authorized_keys(
     Ok(authorized)
 }
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_with_authorized_path(std::path::Path::new("/etc/ssh/authorized_keys")).await
-}
-pub(crate) async fn run_with_authorized_path(
-    path: &std::path::Path,
-) -> Result<(), Box<dyn std::error::Error>> {
     use russh::server::Server as _;
-    let authorized = Arc::new(load_authorized_keys(path)?);
+    let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
+        "/etc/ssh/authorized_keys",
+    ))?);
     let host = russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
     let config = server::Config {
         methods: [russh::MethodKind::PublicKey].as_slice().into(),
