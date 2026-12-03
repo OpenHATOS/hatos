@@ -1,7 +1,7 @@
 //! Replay retained journal entries over RFC 5424 syslog and RFC 5425 TLS.
 use crate::journal::Journal;
 use chrono::{DateTime, SecondsFormat, Utc};
-use hatos_service::JournalEntry;
+use hatos_service::{JournalEntry, JournalPage};
 use hatos_syslog::{
     rustls::{ClientConfig, ClientConnection, StreamOwned, pki_types::ServerName},
     write_frame,
@@ -42,23 +42,25 @@ pub fn start(endpoint: SocketAddr, journal: Arc<Mutex<Journal>>) -> io::Result<A
                     .lock()
                     .expect("journal available")
                     .page(cursor, None, 64);
-                if page.entries.is_empty() {
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
-                match send(endpoint, &config, &hostname, &page.entries) {
-                    Ok(()) => {
-                        if page.skipped || (cursor == 0 && page.entries[0].sequence != 1) {
+                match step(cursor, &page, |entries| {
+                    send(endpoint, &config, &hostname, entries)
+                }) {
+                    Step::Idle => thread::sleep(Duration::from_millis(200)),
+                    Step::Delivered {
+                        cursor: next,
+                        expired,
+                    } => {
+                        if expired {
                             eprintln!("HATOS syslog: retained history expired before forwarding");
                         }
                         if failed {
                             eprintln!("HATOS syslog: forwarding resumed");
                         }
                         failed = false;
-                        cursor = page.cursor;
+                        cursor = next;
                         progress.store(cursor, Ordering::Release);
                     }
-                    Err(error) => {
+                    Step::Failed(error) => {
                         if !failed {
                             eprintln!("HATOS syslog: {error}; retrying");
                         }
@@ -69,6 +71,30 @@ pub fn start(endpoint: SocketAddr, journal: Arc<Mutex<Journal>>) -> io::Result<A
             }
         })?;
     Ok(delivered)
+}
+
+enum Step {
+    Idle,
+    Delivered { cursor: u64, expired: bool },
+    Failed(io::Error),
+}
+
+/// One loop pass: an empty page sends nothing; the cursor advances only after a successful send.
+fn step(
+    cursor: u64,
+    page: &JournalPage,
+    send: impl FnOnce(&[JournalEntry]) -> io::Result<()>,
+) -> Step {
+    if page.entries.is_empty() {
+        return Step::Idle;
+    }
+    match send(&page.entries) {
+        Ok(()) => Step::Delivered {
+            cursor: page.cursor,
+            expired: page.skipped || (cursor == 0 && page.entries[0].sequence != 1),
+        },
+        Err(error) => Step::Failed(error),
+    }
 }
 
 fn send(
@@ -124,13 +150,30 @@ fn message(entry: &JournalEntry, hostname: &str) -> String {
     )
 }
 
-pub fn flush(progress: &AtomicU64, sequence: u64) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+fn wait_delivered(
+    progress: &AtomicU64,
+    sequence: u64,
+    deadline: Instant,
+    mut now: impl FnMut() -> Instant,
+    mut pause: impl FnMut(),
+) -> bool {
     while progress.load(Ordering::Acquire) < sequence {
-        if Instant::now() >= deadline {
-            eprintln!("HATOS syslog: shutdown forwarding deadline expired");
-            return;
+        if now() >= deadline {
+            return false;
         }
-        thread::sleep(Duration::from_millis(50));
+        pause();
+    }
+    true
+}
+
+pub fn flush(progress: &AtomicU64, sequence: u64) {
+    if !wait_delivered(
+        progress,
+        sequence,
+        Instant::now() + Duration::from_secs(8),
+        Instant::now,
+        || thread::sleep(Duration::from_millis(50)),
+    ) {
+        eprintln!("HATOS syslog: shutdown forwarding deadline expired");
     }
 }
