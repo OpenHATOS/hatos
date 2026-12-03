@@ -590,3 +590,29 @@ forwarding thread directly on bare-metal Pi 3 B silicon:
   baseline. The kernel has no documented audio driver yet.
 - Captured all of this as the repo skill `.agents/skills/hatos-hardware-bench`
   (`bench.sh`, `led_trace.py`, `audio_stats.py`), linked from `.claude/skills`.
+
+## 2026-12-03 02:58 EST — ESP32-S3 USB HID Injector: Firmware Flashed, UART Verified, USB Side Blocked by the Kernel
+
+- Wired an ESP32-S3 (QFN56 rev v0.2, CH340 UART port at `/dev/ttyUSB1`) to Kudzu, with
+  its native USB port on a Pi USB port. New crate `tools/esp32s3-hid-injector`
+  (`esp-hal` 1.2.3, `esp-rtos` 0.4.0, `embassy-usb` 0.6.0) presents a boot keyboard
+  and boot mouse. Line commands arrive on UART0.
+- **Build notes:** the `esp` toolchain has no prebuilt `core`, so builds need
+  `-Zbuild-std=core`. Cargo reads `.cargo/config.toml` from the working directory,
+  not from `--manifest-path`, so the `just` recipes `cd` into the crate. `esp-backtrace`
+  needs `esp-println`, which would print onto UART0 (the command channel), so a panic
+  now resets the chip.
+- **Verified on hardware:** flashing; `PING`, `STATUS`, and the error replies over the
+  real CH340 UART (confirms GPIO43/44). `STATUS` reports `usb=unconfigured`, and
+  keys and motion answer `ERR usb not configured` instead of hanging.
+- **Not verified:** the USB side against any host. The Pi's UART log was silent for 6 s,
+  and I did not power-cycle it.
+- **Root cause found by reading the kernel:** `kernel/crates/hatos-kernel/src/drivers/dwc2.rs`
+  (about line 861) only enumerates High-Speed hub devices ("Only High-Speed downstream
+  devices can be enumerated directly without split transactions"). The ESP32-S3 is
+  Full-Speed only, so the Pi kernel will log `non-HS device ... skipping for now`. Typing
+  tests on the Pi need split-transaction support and HID in the kernel (Milestone 2).
+- Added skill `.agents/skills/hatos-hid-injector` (with `scripts/hid.py` and a fake-serial
+  unit test) and updated `hatos-hardware-bench`.
+- Idea: move the ESP's native USB cable to Kudzu once to verify descriptors and
+  reports with `lsusb` and a text field, independent of the Pi.

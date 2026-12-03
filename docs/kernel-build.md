@@ -154,6 +154,11 @@ XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
 The bench scripts have been tested on Kudzu only.
 
+The [HID injector skill](../.agents/skills/hatos-hid-injector/SKILL.md) and
+[firmware README](../tools/esp32s3-hid-injector/README.md) cover the ESP32-S3 that types
+and moves the mouse on the Pi. The current kernel cannot enumerate it yet (the DWC2
+driver skips Full-Speed devices behind the hub).
+
 Material limits of the current Rust kernel compared to Linux:
 - Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
   USB HID input yet (planned for Milestone 2).

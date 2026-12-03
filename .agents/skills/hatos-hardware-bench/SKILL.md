@@ -99,6 +99,13 @@ because the first frames after opening the device are not reliable.
 - The Flint's own audio input (`alsa_input.usb-RUIPU-WIFI_CA-FLINT4KP-PRO…`) carries
   HDMI audio. The speakers are on the 3.5 mm jack, so it will not hear them.
 
+## Typing on the Pi
+
+The ESP32-S3 HID injector (`hatos-hid-injector` skill) can send keys and mouse input to
+the Pi. To see the result, capture `bench.sh hdmi` before and after the input and
+compare. That flow is untested: the current Pi kernel cannot enumerate the injector
+(its USB is Full-Speed, the kernel only enumerates High-Speed devices).
+
 ## Check the Pi's analog audio with the C920 microphone
 
 1. With the Pi silent, run `bench.sh audio 5 base`.
