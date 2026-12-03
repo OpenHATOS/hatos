@@ -590,7 +590,12 @@ pub fn launch_requests(
     spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
 ) -> io::Result<()> {
     let mut request = [0u8; 128];
-    while let Ok(size) = control.recv(&mut request) {
+    for _ in 0..32 {
+        let size = match control.recv(&mut request) {
+            Ok(size) => size,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error),
+        };
         let Ok(id) = std::str::from_utf8(&request[..size]) else {
             continue;
         };

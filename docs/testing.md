@@ -264,3 +264,5 @@ Compositor session supervision accepts an injected runtime directory and applica
 Launched UI applications do not inherit the service readiness notification socket.
 
 The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
+
+The compositor processes at most 32 launch requests per loop iteration.
