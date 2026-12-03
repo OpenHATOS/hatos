@@ -1,4 +1,6 @@
 //! Loopback smart HTTP fixture backed by the host Git CGI implementation.
+#[path = "../test_env/mod.rs"]
+pub(super) mod test_env;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -11,6 +13,7 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+use test_env::IsolatedCommand;
 pub struct Server {
     pub url: String,
     stop: Arc<AtomicBool>,
@@ -109,7 +112,7 @@ impl Server {
                         let mut child = Command::new("timeout")
                             .args(["20s", "git"])
                             .arg("http-backend")
-                            .env_clear()
+                            .isolated_env()
                             .env("PATH", "/usr/bin:/bin")
                             .env("GIT_PROJECT_ROOT", &root)
                             .env("GIT_HTTP_EXPORT_ALL", "1")
