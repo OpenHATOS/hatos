@@ -64,7 +64,11 @@ pub fn parse(line: &str) -> Result<Command<'_>, ParseError> {
         None => (line, ""),
     };
     let arg = |rest: &'_ str| -> Result<(), ParseError> {
-        if rest.is_empty() { Err(ParseError::MissingArgument) } else { Ok(()) }
+        if rest.is_empty() {
+            Err(ParseError::MissingArgument)
+        } else {
+            Ok(())
+        }
     };
     if name.eq_ignore_ascii_case("PING") {
         Ok(Command::Ping)
