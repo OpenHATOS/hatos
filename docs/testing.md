@@ -258,3 +258,5 @@ The compositor host tests check that invalid shared-memory pools, buffers, and s
 They also exercise hostile damage, truncated pool files, server-observed disconnects with pending callbacks and fresh survivor frames, ignored frame requests without a window, and bidirectional keyboard and pointer isolation for clients sharing an app ID.
 
 The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.

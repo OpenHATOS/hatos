@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io,
     os::{fd::AsFd, unix::net::UnixDatagram},
+    path::Path,
     sync::Arc,
 };
 #[cfg(not(test))]
@@ -565,14 +566,14 @@ pub fn spawn_app(app: &str) -> io::Result<Running> {
 }
 /// # Errors
 /// Returns an error if the status file cannot be written.
-pub fn status_file(apps: &HashMap<String, Running>) -> io::Result<()> {
+pub fn status_file(apps: &HashMap<String, Running>, runtime: &Path) -> io::Result<()> {
     use std::fmt::Write as _;
     let mut text = String::new();
     for (id, app) in apps {
         let _ = writeln!(text, "{id} {}", app.child.id());
     }
-    std::fs::write("/run/hatos/running.tmp", text)?;
-    std::fs::rename("/run/hatos/running.tmp", "/run/hatos/running")
+    std::fs::write(runtime.join("running.tmp"), text)?;
+    std::fs::rename(runtime.join("running.tmp"), runtime.join("running"))
 }
 /// # Errors
 /// Returns an error if application launch or status writing fails.
@@ -580,6 +581,8 @@ pub fn launch_requests(
     control: &UnixDatagram,
     apps: &mut HashMap<String, Running>,
     state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
 ) -> io::Result<()> {
     let mut request = [0u8; 128];
     while let Ok(size) = control.recv(&mut request) {
@@ -594,8 +597,8 @@ pub fn launch_requests(
             diagnostic(&format!("APP RESUME: {id}"));
         } else {
             if !apps.contains_key(id) {
-                apps.insert(id.to_string(), spawn_app(id)?);
-                status_file(apps)?;
+                apps.insert(id.to_string(), spawn(id)?);
+                status_file(apps, runtime)?;
             }
             state.pending_app = Some(id.to_string());
         }
@@ -604,7 +607,12 @@ pub fn launch_requests(
 }
 /// # Errors
 /// Returns an error if child status or session updates fail.
-pub fn reap_apps(apps: &mut HashMap<String, Running>, state: &mut State) -> io::Result<()> {
+pub fn reap_apps(
+    apps: &mut HashMap<String, Running>,
+    state: &mut State,
+    runtime: &Path,
+    spawn: &mut dyn FnMut(&str) -> io::Result<Running>,
+) -> io::Result<()> {
     let mut exited = Vec::new();
     for (id, running) in apps.iter_mut() {
         if let Some(status) = running.child.try_wait()? {
@@ -628,10 +636,10 @@ pub fn reap_apps(apps: &mut HashMap<String, Running>, state: &mut State) -> io::
             state.focus_app("launcher");
         }
         if id == "launcher" {
-            apps.insert(id, spawn_app("launcher")?);
+            apps.insert(id, spawn("launcher")?);
             state.pending_app = Some("launcher".into());
         }
-        status_file(apps)?;
+        status_file(apps, runtime)?;
     }
     Ok(())
 }

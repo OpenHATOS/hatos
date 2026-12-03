@@ -286,3 +286,5 @@ The compositor host tests exercise Wayland globals, first-frame presentation, da
 The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
 
 The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.

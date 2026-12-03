@@ -51,7 +51,7 @@ fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
 }
 
 fn session_ready(apps: &HashMap<String, Running>) -> Result<(), Box<dyn std::error::Error>> {
-    status_file(apps)?;
+    status_file(apps, std::path::Path::new("/run/hatos"))?;
     hatos_service::ready()?;
     Ok(())
 }
@@ -99,7 +99,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err(io::Error::other("unexpected Wayland client PID").into());
             }
         }
-        launch_requests(&control, &mut apps, &mut state)?;
+        launch_requests(
+            &control,
+            &mut apps,
+            &mut state,
+            std::path::Path::new("/run/hatos"),
+            &mut spawn_app,
+        )?;
         display.dispatch_clients(&mut state)?;
         if discovery.elapsed() >= Duration::from_millis(250) {
             discovery = Instant::now();
@@ -130,7 +136,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.damage.clear();
         }
         display.flush_clients()?;
-        reap_apps(&mut apps, &mut state)?;
+        reap_apps(
+            &mut apps,
+            &mut state,
+            std::path::Path::new("/run/hatos"),
+            &mut spawn_app,
+        )?;
         let mut fds = vec![listener.as_fd(), control.as_fd(), display.as_fd()];
         fds.extend(input.values().map(AsFd::as_fd));
         hatos_graphics::wait_for_input(&fds, Duration::from_millis(100))?;
