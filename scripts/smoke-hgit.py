@@ -130,18 +130,17 @@ try:
     expect(out, 'one\n', 'D  b.txt', 'v1', 'v2', 'second-amended', '-keep', 'diff --git')
     if 'R  c.txt -> d.txt' not in out and 'D  c.txt' not in out:
         raise RuntimeError('mv status missing:\n' + out)
+    # Network commands run with no committer identity configured (the guest proves the fallback).
     # Network commands against the host http-backend.
     url = f'http://10.0.2.2:{http_port}/repo.git'
-    out = run(ident + f'rm -rf /tmp/n && mkdir /tmp/n && cd /tmp/n && hgit clone {url} c 2>&1 && cd c && cat hello.txt && hgit remote -v && hgit log --oneline && hgit tag -l')
+    out = run(f'rm -rf /tmp/n && mkdir /tmp/n && cd /tmp/n && hgit clone {url} c 2>&1 && cd c && cat hello.txt && hgit remote -v && hgit log --oneline && hgit tag -l')
     expect(out, 'hello from host', 'origin', 'host one', 'v0')
     (src / 'hello.txt').write_text('hello again\n')
     git('commit', '-am', 'host two', cwd=src)
     git('tag', 'v1', cwd=src)
     git('push', str(root / 'repo.git'), 'main', 'v1', cwd=src)
-    out = run(ident + f'cd /tmp/n/c && hgit fetch 2>&1 && hgit show origin/main && hgit tag -l && hgit remote add second {url} && hgit remote && hgit fetch second 2>&1')
+    out = run(f'cd /tmp/n/c && hgit fetch 2>&1 && hgit show origin/main && hgit tag -l && hgit remote add second {url} && hgit remote && hgit fetch second 2>&1')
     expect(out, 'host two', 'v1', 'origin', 'second')
-    # Known integration finding: fetch without a committer identity fails (reflog needs one).
-    print('note: fetch without committer identity is not exercised here')
     print('PASS: hgit restore/rm/mv/tag/amend/revision diff/show, and clone/remote/fetch over host git http-backend at 10.0.2.2')
 finally:
     server.shutdown()

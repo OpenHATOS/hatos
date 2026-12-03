@@ -92,7 +92,26 @@ fn validate_config_url(repo: &gix::Repository, name: &str, effective: &gix::Url)
     validate_url(effective)
 }
 
+/// A copy of `repo` whose reflog committer falls back to `hgit <hgit@localhost>`
+/// when none is configured, so ref updates never fail for lack of identity.
+fn with_fallback_committer(repo: &gix::Repository) -> Result<gix::Repository> {
+    let mut repo = repo.clone();
+    {
+        let mut config = repo.config_snapshot_mut();
+        config.set_value(
+            &gix::config::tree::gitoxide::Committer::NAME_FALLBACK,
+            "hgit",
+        )?;
+        config.set_value(
+            &gix::config::tree::gitoxide::Committer::EMAIL_FALLBACK,
+            "hgit@localhost",
+        )?;
+    }
+    Ok(repo)
+}
+
 fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remote::fetch::Outcome> {
+    let repo = &with_fallback_committer(repo)?;
     let config = repo.config_snapshot();
     if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
         || config.boolean("http.sslVerify") == Some(false)
@@ -153,8 +172,34 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
         if let Some(transport) = error.downcast_any_ref::<crate::net_http::TransportError>() {
             return Error::msg(format!("could not fetch from '{name}': {transport}"));
         }
-        Error::msg(format!("could not fetch from '{name}'"))
+        Error::msg(format!(
+            "could not fetch from '{name}': {}",
+            cause_category(&error)
+        ))
     })
+}
+
+/// A fixed, non-identifying description of why a fetch failed; never echoes
+/// the underlying message, which can contain URLs or paths.
+fn cause_category(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    let mut text = String::new();
+    let mut source = Some(error);
+    while let Some(error) = source {
+        text.push_str(&error.to_string().to_ascii_lowercase());
+        text.push('\n');
+        source = error.source();
+    }
+    if text.contains("reflog") || text.contains("update references") {
+        "could not update local references"
+    } else if text.contains("authentication") || text.contains("credentials") {
+        "authentication is not supported"
+    } else if text.contains("pack") || text.contains("object") {
+        "invalid or incomplete pack data"
+    } else if text.contains("refspec") || text.contains("mapping") {
+        "no matching references"
+    } else {
+        "transport or protocol error"
+    }
 }
 
 #[cfg(test)]
@@ -783,7 +828,7 @@ pub fn clone(
         .to_thread_local();
         check_clone_paths(&repo, &stage)?;
         remote_add(&repo, "origin", url)?;
-        let repo = gix::open_opts(&stage, clone_options())?;
+        let repo = with_fallback_committer(&gix::open_opts(&stage, clone_options())?)?;
         check_clone_paths(&repo, &stage)?;
         let outcome = receive(&repo, "origin", true)?;
         let head = outcome

@@ -471,3 +471,84 @@ fn clone_refuses_shared_parent_without_sticky_bit() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("clone parent directory is writable"));
 }
+
+#[test]
+fn fetch_works_without_a_configured_committer() {
+    use std::process::Command;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // The isolated home has no .gitconfig, so hgit sees no user.name or user.email.
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("timeout")
+            .args(["20s", "git"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let hgit = |dir: &std::path::Path, args: &[&str]| {
+        Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    git(root, &["init", "-q", "--bare", "r.git"]);
+    git(root, &["init", "-q", "source"]);
+    let source = root.join("source");
+    git(&source, &["config", "user.name", "Test"]);
+    git(&source, &["config", "user.email", "test@example.org"]);
+    std::fs::write(source.join("file"), "one").unwrap();
+    git(&source, &["add", "file"]);
+    git(&source, &["commit", "-qm", "one"]);
+    git(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
+    git(
+        root,
+        &["--git-dir=r.git", "symbolic-ref", "HEAD", "refs/heads/main"],
+    );
+    let server = http_server::Server::new(root.to_owned());
+    let cloned = hgit(root, &["clone", &server.url, "clone"]);
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    std::fs::write(source.join("file"), "two").unwrap();
+    git(&source, &["commit", "-qam", "two"]);
+    git(&source, &["push", "-q", "../r.git", "HEAD:refs/heads/main"]);
+    let fetched = hgit(&root.join("clone"), &["fetch"]);
+    assert!(
+        fetched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    let log = git(&root.join("clone"), &["log", "--format=%s", "origin/main"]);
+    assert_eq!(log.lines().collect::<Vec<_>>(), ["two", "one"]);
+    let reflog = git(
+        &root.join("clone"),
+        &["reflog", "show", "--format=%gn <%ge> %gs", "origin/main"],
+    );
+    assert!(
+        reflog.contains("hgit <hgit@localhost> fetch from origin"),
+        "{reflog}"
+    );
+}

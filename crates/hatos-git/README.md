@@ -36,7 +36,9 @@ global Git configuration, or from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 
 ## Network
 
-Clone and fetch use anonymous smart HTTP(S); redirects, credentials and custom
+Clone and fetch use anonymous smart HTTP(S); they need no `user.name`/`user.email`
+(reference-log entries use `hgit <hgit@localhost>` when none is configured), and a failed
+fetch names a fixed cause category; redirects, credentials and custom
 CA files are not supported. The compiled-in Mozilla roots are the sole trust
 store. Proxies come from the environment and `protocol.version` is honored.
 Fetch accepts a configured remote name. After fetch, use
@@ -77,9 +79,6 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
 
 ## Limits
 
-- **Fetch needs a committer identity** (`user.name`/`user.email` or the
-  `GIT_COMMITTER_*` variables); without one it fails with "could not fetch" because
-  the reflog write requires a committer. Clone did not need one in the guest test.
 - **Limited network.** There is no pull or push. Moving work
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
