@@ -3,6 +3,20 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Everyday {
+    /// List, create or delete tags
+    Tag {
+        #[arg(short = 'l', long)]
+        list: bool,
+        #[arg(short = 'd', long)]
+        delete: bool,
+        #[arg(short, long)]
+        force: bool,
+        #[arg(short = 'a')]
+        annotated: bool,
+        #[arg(short, long)]
+        message: Option<String>,
+        names: Vec<String>,
+    },
     /// Remove tracked paths
     Rm {
         #[arg(long)]
@@ -31,6 +45,50 @@ pub enum Everyday {
 
 pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::Result<()> {
     match command {
+        Everyday::Tag {
+            list,
+            delete,
+            force,
+            annotated,
+            message,
+            names,
+        } => {
+            if delete {
+                if names.is_empty() {
+                    return Err(hatos_git::Error::from(std::io::Error::other(
+                        "tag -d needs a name",
+                    )));
+                }
+                for name in names {
+                    println!("{}", hatos_git::delete_tag(repo, &name)?);
+                }
+            } else if list || names.is_empty() {
+                for name in hatos_git::tags(repo)? {
+                    println!("{name}");
+                }
+            } else {
+                if annotated && message.is_none() {
+                    return Err(hatos_git::Error::from(std::io::Error::other(
+                        "annotated tags need -m",
+                    )));
+                }
+                if names.len() > 2 {
+                    return Err(hatos_git::Error::from(std::io::Error::other(
+                        "too many tag arguments",
+                    )));
+                }
+                if let Some(update) = hatos_git::create_tag(
+                    repo,
+                    &names[0],
+                    names.get(1).map(String::as_str),
+                    message.as_deref(),
+                    force,
+                )? {
+                    println!("{update}");
+                }
+            }
+            Ok(())
+        }
         Everyday::Rm {
             cached,
             recursive,

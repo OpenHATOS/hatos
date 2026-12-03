@@ -82,3 +82,6 @@ pub use restore::{RestoreOptions, restore};
 
 mod remove;
 pub use remove::{RemoveOptions, remove};
+
+mod tag;
+pub use tag::{create_tag, delete_tag, tags};
