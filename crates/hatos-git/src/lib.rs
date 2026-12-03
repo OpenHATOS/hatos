@@ -1,9 +1,9 @@
-//! Local Git operations for the `hgit` command, built on gitoxide (`gix`).
+//! Git operations for the `hgit` command, built on gitoxide (`gix`).
 //!
 //! This is original HATOS code that uses the unmodified `gix` crates from
 //! <https://github.com/GitoxideLabs/gitoxide> (MIT OR Apache-2.0). It is not a
-//! drop-in `git`: it covers a small set of local commands and no network
-//! transport. See the package README for the exact scope and limits.
+//! drop-in `git`: it covers a small set of commands and anonymous network
+//! access over HTTP(S) only. See the package README for the exact scope and limits.
 
 mod branch;
 mod commit;
@@ -97,3 +97,16 @@ pub use show::show;
 
 mod rename;
 pub use rename::rename;
+
+#[allow(dead_code)]
+#[path = "net/http.rs"]
+mod net_http;
+
+#[path = "net/safe_tree.rs"]
+mod net_safe_tree;
+pub use net_safe_tree::check_tree_safe;
+
+mod net;
+pub use net::{
+    CloneOutcome, FetchUpdate, RefUpdateKind, Remote, clone, fetch, remote_add, remotes,
+};

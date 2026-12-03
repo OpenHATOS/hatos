@@ -1,4 +1,5 @@
 mod cli_everyday;
+mod cli_net;
 
 use clap::{Parser, Subcommand};
 use hatos_git::{Change, Result};
@@ -7,7 +8,7 @@ use std::{path::PathBuf, process::ExitCode};
 #[derive(Parser)]
 #[command(
     name = "hgit",
-    about = "A small local Git client for HATOS (gitoxide, pure Rust)",
+    about = "A small Git client for HATOS (gitoxide, pure Rust)",
     version
 )]
 struct Args {
@@ -19,6 +20,8 @@ struct Args {
 enum Command {
     #[command(flatten)]
     Everyday(cli_everyday::Everyday),
+    #[command(flatten)]
+    Net(cli_net::Network),
     /// Create a repository
     Init {
         #[arg(default_value = ".")]
@@ -97,10 +100,13 @@ fn run(args: Args) -> Result<()> {
         );
         return Ok(());
     }
+    if let Command::Net(command) = args.command {
+        return cli_net::run(command, &cwd);
+    }
     let repo = hatos_git::open(&cwd)?;
     match args.command {
         Command::Everyday(command) => cli_everyday::run(command, &repo, &cwd)?,
-        Command::Init { .. } => unreachable!("handled above"),
+        Command::Net(_) | Command::Init { .. } => unreachable!("handled above"),
         Command::Status => {
             match hatos_git::current_branch(&repo) {
                 Some(name) => println!("## {name}"),
