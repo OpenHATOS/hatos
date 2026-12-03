@@ -43,7 +43,8 @@ from `hatos-net`; `hatos.clock_unix=` sets the clock for QEMU.
 ## Tested
 
 Loopback tests exercise clone and fetch against host `git http-backend`; the
-transport tests check redirects, connection failures, certificate trust and hostname verification.
+transport tests check redirects, connection failures, certificate trust and hostname verification;
+a 401 test verifies that a configured credential helper is not invoked.
 
 `tests/cli.rs` runs the real `hgit` binary on temporary repositories and checks
 the result with the host `git` command: `git fsck --strict`, `git log`,

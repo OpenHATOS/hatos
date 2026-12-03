@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum TransportError {
     Status(u16),
     Unauthorized,
@@ -61,6 +61,7 @@ fn convert(error: ureq::Error) -> TransportError {
 #[derive(Clone)]
 pub(crate) struct Client {
     agent: ureq::Agent,
+    last_error: Arc<std::sync::Mutex<Option<TransportError>>>,
 }
 impl Client {
     pub(crate) fn new() -> Self {
@@ -93,7 +94,11 @@ impl Client {
             .build();
         Self {
             agent: config.into(),
+            last_error: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+    pub(crate) fn last_error(&self) -> Option<TransportError> {
+        self.last_error.lock().ok().and_then(|error| error.clone())
     }
     fn start(
         &self,
@@ -105,6 +110,7 @@ impl Client {
         let (bw, br) = pipe::unidirectional(0);
         let (pw, mut pr) = pipe::unidirectional(0);
         let agent = self.agent.clone();
+        let last_error = Arc::clone(&self.last_error);
         let url = url.to_owned();
         std::thread::spawn(move || {
             let mut data = Vec::new();
@@ -147,6 +153,9 @@ impl Client {
                     }
                 }
                 Err(e) => {
+                    if let Ok(mut last) = last_error.lock() {
+                        *last = Some(e.clone());
+                    }
                     let kind = if matches!(e, TransportError::Unauthorized) {
                         io::ErrorKind::PermissionDenied
                     } else {

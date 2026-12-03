@@ -78,3 +78,51 @@ fn secret_urls_are_refused_or_hidden() {
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("sentinel"));
 }
+
+#[test]
+fn authentication_is_refused_without_running_helpers() {
+    use std::io::{Read, Write};
+    let temp = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut buf = [0; 2048];
+        let _ = stream.read(&mut buf);
+        stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .status()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).success());
+    assert!(git(&["remote", "add", "origin", &format!("http://{addr}/r.git")]).success());
+    let marker = temp.path().join("helper-ran");
+    assert!(
+        git(&[
+            "config",
+            "credential.helper",
+            &format!("!touch {}", marker.display())
+        ])
+        .success()
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        .current_dir(temp.path())
+        .args(["fetch"])
+        .output()
+        .unwrap();
+    worker.join().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("authentication required"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!marker.exists());
+}

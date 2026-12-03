@@ -64,12 +64,9 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
         .sanitized_url_and_version(gix::remote::Direction::Fetch)
         .map_err(|_| Error::msg("invalid remote URL or protocol configuration"))?;
     validate_url(&url)?;
-    let transport = gix_transport::client::blocking_io::http::connect_http(
-        crate::net_http::Client::new(),
-        url,
-        version,
-        false,
-    );
+    let client = crate::net_http::Client::new();
+    let transport =
+        gix_transport::client::blocking_io::http::connect_http(client.clone(), url, version, false);
     let mut options = gix::remote::ref_map::Options::default();
     if clone {
         options.extra_refspecs.push(
@@ -91,12 +88,11 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
             .receive(gix::progress::Discard, &AtomicBool::new(false))
         });
     result.map_err(|error| {
-        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-        while let Some(cause) = source {
-            if let Some(transport) = cause.downcast_ref::<crate::net_http::TransportError>() {
-                return Error::msg(format!("could not fetch from '{name}': {transport}"));
-            }
-            source = cause.source();
+        if let Some(transport) = client.last_error() {
+            return Error::msg(format!("could not fetch from '{name}': {transport}"));
+        }
+        if let Some(transport) = error.downcast_any_ref::<crate::net_http::TransportError>() {
+            return Error::msg(format!("could not fetch from '{name}': {transport}"));
         }
         Error::msg(format!("could not fetch from '{name}'"))
     })
