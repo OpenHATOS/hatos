@@ -128,11 +128,20 @@ cargo fmt --check
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
 doctests. Network integration tests retain `LLVM_PROFILE_FILE` when clearing
-subprocess environments so instrumented `hgit` executions are counted. SonarCloud
+subprocess environments so instrumented `hgit` executions are counted. Focused
+regression tests also cover rejected revisions and tags, unsafe remote trees,
+HTTP error responses, and `hatosctl` command-line diagnostics. SonarCloud
 keeps Python scripts in its analysis but excludes them from coverage: the QEMU
 smoke scripts exercise a guest and do not produce Python unit-test coverage.
 Use `cargo llvm-cov report --summary-only` after the recipe to inspect
 the summary.
+
+On `coverage-tests`, the 2026-12-03 LCOV source-line measurement after
+forwarding profiles and adding regression tests was 2,742/3,093 (88.65%) for
+`hatos-git` and 1,068/1,091 (97.89%) for `hatosctl`. Before the profile fix,
+the existing LCOV report measured 1,907/3,046 (62.61%) and 1,054/1,091
+(96.61%), respectively. These counts include instrumented test code inside
+source files and are not SonarCloud new-code gate results.
 
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.

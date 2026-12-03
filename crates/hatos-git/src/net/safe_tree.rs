@@ -124,4 +124,38 @@ mod tests {
         assert!(check_tree_safe(&repo, id, &worktree).is_err());
         assert!(!outside.join("file").exists());
     }
+    #[test]
+    fn rejects_symlinked_control_files() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.org"]);
+        symlink("outside", dir.join(".gitignore")).unwrap();
+        git(&["add", "-f", ".gitignore"]);
+        git(&["commit", "-qm", "control link"]);
+        let repo = gix::open(dir).unwrap();
+        let id = repo.head_commit().unwrap().id;
+        let destination = tmp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let error = check_tree_safe(&repo, id, &destination).unwrap_err();
+        assert!(
+            error.to_string().contains("symlinked control file"),
+            "{error}"
+        );
+        assert!(std::fs::read_dir(destination).unwrap().next().is_none());
+    }
 }
