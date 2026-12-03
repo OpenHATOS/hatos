@@ -188,3 +188,46 @@ fn tags_match_git_and_refuse_duplicates() {
         run("git", &["tag"]).stdout
     );
 }
+
+#[test]
+fn amend_keeps_author_parent_and_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Author")
+            .env("GIT_AUTHOR_EMAIL", "author@example.com")
+            .env("GIT_COMMITTER_NAME", "Committer")
+            .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+            .output()
+            .unwrap()
+    };
+    assert!(run("git", &["init"]).status.success());
+    fs::write(dir.path().join("a"), "a").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    assert!(run("git", &["commit", "-m", "first"]).status.success());
+    fs::write(dir.path().join("a"), "b").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    assert!(run("git", &["commit", "-m", "second"]).status.success());
+    let parent = run("git", &["rev-parse", "HEAD^"]).stdout;
+    fs::write(dir.path().join("a"), "c").unwrap();
+    assert!(run("git", &["add", "a"]).status.success());
+    let out = run(env!("CARGO_BIN_EXE_hgit"), &["commit", "--amend"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(run("git", &["rev-parse", "HEAD^"]).stdout, parent);
+    assert_eq!(
+        run("git", &["log", "-1", "--format=%an|%cn|%s"]).stdout,
+        b"Author|Committer|second\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&run("git", &["reflog", "-1"]).stdout)
+            .contains("commit (amend): second")
+    );
+}

@@ -40,13 +40,14 @@ dangling symbolic links.
 - **No network.** There is no clone, fetch, push or remote handling. Moving work
   on or off a device needs another route, for example SSH file copy.
 - **Missing commands:** merge, rebase, reset, stash, mv,
-  amend, cherry-pick, blame, and `diff` between two commits.
+  cherry-pick, blame, and `diff` between two commits.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
   not reported.
 - **Files are written byte for byte.** There is no line-ending conversion, no
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
+- **Amend** retains the author and parents but drops signatures and other extra headers.
 - **Restore file/directory transitions** are not supported and are refused before
   changing files.
 - **Diff worktree paths** reject symbolic-link parent directories; leaf links are

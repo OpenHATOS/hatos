@@ -33,8 +33,10 @@ enum Command {
     },
     /// Commit the staged changes
     Commit {
-        #[arg(short, long)]
-        message: String,
+        #[arg(short, long, required_unless_present = "amend")]
+        message: Option<String>,
+        #[arg(long)]
+        amend: bool,
         #[arg(long)]
         allow_empty: bool,
     },
@@ -103,15 +105,20 @@ fn run(args: Args) -> Result<()> {
         }
         Command::Commit {
             message,
+            amend,
             allow_empty,
         } => {
-            let id = hatos_git::commit(&repo, &message, allow_empty)?;
+            let (id, subject) = if amend {
+                hatos_git::amend(&repo, message.as_deref(), allow_empty)?
+            } else {
+                let message = message.as_deref().expect("clap requires a message");
+                (
+                    hatos_git::commit(&repo, message, allow_empty)?,
+                    message.lines().next().unwrap_or_default().to_owned(),
+                )
+            };
             let branch = hatos_git::current_branch(&repo).unwrap_or_else(|| "HEAD".to_owned());
-            println!(
-                "[{branch} {}] {}",
-                id.to_hex_with_len(7),
-                message.lines().next().unwrap_or_default()
-            );
+            println!("[{branch} {}] {}", id.to_hex_with_len(7), subject);
         }
         Command::Log { max_count, oneline } => {
             for entry in hatos_git::log(&repo, max_count)? {
