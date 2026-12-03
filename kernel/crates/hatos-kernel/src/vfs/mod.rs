@@ -198,6 +198,9 @@ pub enum FileObject {
     Console,
     Null,
     Tty1,
+    Framebuffer {
+        offset: usize,
+    },
     MemFile {
         mount: MountPoint,
         ino: InodeId,
@@ -266,6 +269,7 @@ impl Drop for FileObject {
             Self::Console
             | Self::Null
             | Self::Tty1
+            | Self::Framebuffer { .. }
             | Self::SyntheticFile { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
@@ -763,7 +767,19 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     name: "ptmx".into(),
                     kind: d_type::DT_CHR,
                 },
+                DirEntry {
+                    ino: 9,
+                    name: "input".into(),
+                    kind: d_type::DT_DIR,
+                },
             ]);
+            if drivers::fb::info().is_some() {
+                entries.push(DirEntry {
+                    ino: 8,
+                    name: "fb0".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
                     ino: 6,
@@ -814,6 +830,36 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
         "/null" => Ok(OpenFile::new(FileObject::Null, flags)),
         "/console" | "/ttyAMA0" => Ok(OpenFile::new(FileObject::Console, flags)),
         "/tty1" => Ok(OpenFile::new(FileObject::Tty1, flags)),
+        "/fb0" => {
+            if drivers::fb::info().is_some() {
+                Ok(OpenFile::new(FileObject::Framebuffer { offset: 0 }, flags))
+            } else {
+                Err(-errno::ENOENT)
+            }
+        }
+        "/input" => {
+            let entries = Vec::from([
+                DirEntry {
+                    ino: 9,
+                    name: ".".into(),
+                    kind: d_type::DT_DIR,
+                },
+                DirEntry {
+                    ino: 1,
+                    name: "..".into(),
+                    kind: d_type::DT_DIR,
+                },
+            ]);
+            Ok(OpenFile::new(
+                FileObject::Dir {
+                    entries,
+                    index: 0,
+                    stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
+                    abs_path: abs_path.to_string(),
+                },
+                flags,
+            ))
+        }
         "/ptmx" => Ok(OpenFile::new(
             FileObject::PtyMaster(ipc::pty::alloc_pty()),
             flags,
@@ -904,9 +950,14 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             _ => Err(-errno::ENOENT),
         },
         MountPoint::Dev => match sub {
-            "/" | "/pts" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
+            "/" | "/pts" | "/input" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
             "/null" | "/console" | "/ttyAMA0" | "/tty1" | "/ptmx" => {
                 Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
+            }
+            "/fb0" if drivers::fb::info().is_some() => {
+                let mut st = synthetic_stat(8, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = 29 << 8;
+                Ok(st)
             }
             other => {
                 if let Some(num_str) = other.strip_prefix("/pts/")
@@ -1066,6 +1117,7 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.read_at(*ino, offset, dst)
         }
+        FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
         FileObject::SyntheticFile { data, .. } => {
             if offset >= data.len() {
                 return Ok(0);
@@ -1090,6 +1142,7 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
             let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
             fs.write_at(*ino, offset, src)
         }
+        FileObject::Framebuffer { .. } => Ok(drivers::fb::write_at(offset, src)),
         _ => Err(-errno::ESPIPE),
     }
 }
@@ -1130,6 +1183,9 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
                 usize::try_from(fs.stat(*ino)?.st_size.max(0)).unwrap_or(0),
             )
         }
+        FileObject::Framebuffer { offset: off } => {
+            (*off, drivers::fb::info().map_or(0, |f| f.size))
+        }
         FileObject::SyntheticFile {
             data, offset: off, ..
         } => (*off, data.len()),
@@ -1147,7 +1203,9 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
     }
     let next_usize = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
     match &mut *obj {
-        FileObject::MemFile { offset: off, .. } | FileObject::SyntheticFile { offset: off, .. } => {
+        FileObject::MemFile { offset: off, .. }
+        | FileObject::SyntheticFile { offset: off, .. }
+        | FileObject::Framebuffer { offset: off } => {
             *off = next_usize;
         }
         _ => {}
@@ -1163,6 +1221,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
     match &*file.object.lock() {
         FileObject::Console | FileObject::Null | FileObject::Tty1 => {
             Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
+        }
+        FileObject::Framebuffer { .. } => {
+            let mut st = synthetic_stat(8, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = 29 << 8;
+            Ok(st)
         }
         FileObject::MemFile { mount, ino, .. } => {
             let guard = VFS.lock();
@@ -1198,16 +1261,29 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
 /// Check nonblocking poll readiness bits for an open descriptor (`ppoll` / `epoll`).
 #[must_use]
 pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
-    let inet = {
+    enum SpinTarget {
+        Inet(Arc<SpinLock<InetSocket>>),
+        Epoll(Arc<SpinLock<EpollInstance>>),
+    }
+    let spin_target = {
         let guard = file.object.lock();
-        if let FileObject::InetSocket(s) = &*guard {
-            Some(s.clone())
-        } else {
-            None
+        match &*guard {
+            FileObject::InetSocket(s) => Some(SpinTarget::Inet(s.clone())),
+            FileObject::Epoll(e) => Some(SpinTarget::Epoll(e.clone())),
+            _ => None,
         }
     };
-    if let Some(sock) = inet {
-        return sock.lock().poll_events(events);
+    if let Some(target) = spin_target {
+        return match target {
+            SpinTarget::Inet(sock) => sock.lock().poll_events(events),
+            SpinTarget::Epoll(ep) => {
+                if (events & poll::POLLIN) != 0 && ep.lock().has_ready() {
+                    poll::POLLIN
+                } else {
+                    0
+                }
+            }
+        };
     }
 
     let mut revents = 0i16;
@@ -1222,6 +1298,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         }
         FileObject::Null
         | FileObject::Tty1
+        | FileObject::Framebuffer { .. }
         | FileObject::MemFile { .. }
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
@@ -1329,6 +1406,11 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
             FileObject::Null | FileObject::Tty1 => Ok(0),
+            FileObject::Framebuffer { offset } => {
+                let n = drivers::fb::read_at(*offset, dst);
+                *offset += n;
+                Ok(n)
+            }
             FileObject::MemFile { mount, ino, offset } => {
                 let guard = VFS.lock();
                 let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
@@ -1403,6 +1485,11 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         match &mut *obj {
             FileObject::Console | FileObject::InetSocket(_) => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),
+            FileObject::Framebuffer { offset } => {
+                let n = drivers::fb::write_at(*offset, src);
+                *offset += n;
+                Ok(n)
+            }
             FileObject::MemFile { mount, ino, offset } => {
                 let mut guard = VFS.lock();
                 let vfs = guard.as_mut().ok_or(-errno::EBADF)?;

@@ -152,6 +152,23 @@ impl EpollInstance {
         }
     }
 
+    /// Return whether any armed watched descriptor currently has pending events (for `ppoll` on an epoll FD).
+    #[must_use]
+    pub fn has_ready(&self) -> bool {
+        for watch in self.watches.values() {
+            if !watch.armed {
+                continue;
+            }
+            let req = epoll_to_poll_mask(watch.events);
+            let rev = vfs::poll_file(&watch.file, req);
+            let cur = poll_to_epoll_mask(rev) & (watch.events | epoll::EPOLLERR | epoll::EPOLLHUP);
+            if cur != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Collect currently ready events (up to `max_events`) into `out`, honoring
     /// level-triggered, edge-triggered (`EPOLLET`), and `EPOLLONESHOT` semantics.
     pub fn poll_ready(&mut self, max_events: usize, out: &mut Vec<EpollEvent>) {

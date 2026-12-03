@@ -20,8 +20,8 @@ use linked_list_allocator::Heap;
 /// Base virtual address of the direct linear physical memory map in `TTBR1_EL1`.
 pub const PHYS_OFFSET: u64 = 0xffff_ff80_0000_0000;
 
-/// Initial kernel heap size carved from physical RAM (128 MiB).
-pub const KERNEL_HEAP_BYTES: usize = 128 * 1024 * 1024;
+/// Initial kernel heap size carved from physical RAM (192 MiB).
+pub const KERNEL_HEAP_BYTES: usize = 192 * 1024 * 1024;
 
 static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::new());
 

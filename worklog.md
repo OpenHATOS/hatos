@@ -687,3 +687,31 @@ SSH verification (`scripts/smoke-rust-ssh.py`, `just smoke-rust-ssh`, `just smok
   - **100% green targets:** `console.target active`, `multi-user.target active`, `network.service active`, `sshd.service active (ready notification received)`.
   - **`just smoke-rust-ssh` (QEMU) & `just smoke-pi3-ssh` (Pi 3 B):** BOTH PASS — pinned Ed25519 host key, key-only auth, `root`/untrusted-key rejection, exit code propagation (`exit 42`), PTY vs non-PTY `/proc/self/stat` `tty_nr`, `brush`/`coreutils` quoting/pipes/redirects, interactive PTY `cd`, 3 concurrent OpenSSH sessions, and outbound TCP/UDP probes back to Kudzu.
   - **Bonus hardware sighting:** DWC2 already spotted the ESP32-S3 HID injector on LAN9514 hub port 4 (`usb: hub port=4 non-HS device (speed=1)`), ready for Milestone 2B split transactions!
+
+
+---
+
+## 2026-12-03 03:49 EST — Milestone 2A: Slint 6-App Wayland GUI Live on QEMU and Physical Pi 3 B HDMI!
+
+Zero Linux kernel code, real Wayland `SCM_RIGHTS` FD passing, and a pixel-perfect
+1024×768 RGB565 HATOS Slint launcher running on BOTH QEMU and physical Raspberry Pi 3 B HDMI!
+
+- **Kernel subsystems implemented:**
+  - `drivers/mailbox.rs` + `drivers/fb.rs`: VideoCore Property Mailbox framebuffer allocation (`0x48003..0x48009`, `0x40001`, `0x40008`) requesting `1024×768` 16-bit RGB565 (`pitch=2048`, `1536 KiB`, `pa=0x3c100000` in QEMU and `pa=0x3ea7a000` on physical Pi 3 B), cleared to dark slate (`0x10c4`) and flushed to PoC.
+  - `mm/vm.rs` + `syscall/mod.rs`: `VmPage { pa, flags, owned }` + `VmSpace::mmap_device(..., nocache=true)` mapping `/dev/fb0` into EL0 via `MAIR` Attr2 (`Normal Non-Cacheable`) without freeing GPU memory on unmap/exit, plus 6-argument `sys_mmap`. Bumped `KERNEL_HEAP_BYTES` from 128 MiB → 192 MiB for the 37.8 MiB full GUI initramfs.
+  - `ipc/mod.rs` + `syscall/ipc.rs` + `kernel-core/src/abi.rs`: `AF_UNIX` `sendmsg`/`recvmsg` (`nr=211`/`212`) with `SCM_RIGHTS` FD passing (`MSG_CMSG_CLOEXEC`, `MSG_DONTWAIT`), `SO_PEERCRED` (`UCred { pid, uid, gid }`, required by `hatos-compositor` to authenticate spawned Wayland clients), and `EpollInstance::has_ready()` wired into `vfs::poll_file` so `hatos-compositor`'s `ppoll()` over `wayland-server`'s `epoll` FD wakes immediately.
+  - `vfs/mod.rs` + `syscall/fs.rs`: `/dev/fb0` (`FileObject::Framebuffer`, `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, `read`/`write`/`pread`/`pwrite`/`lseek`), `/dev/input` stub directory for Milestone 2B, and `merge_bootargs()` in `main.rs` so `HATOS_EXTRA_CMDLINE` keys override SD card `cmdline.txt` keys cleanly.
+- **First-try QEMU victory (`just smoke-rust-gui`):**
+  - Booted `build/rust-kernel/Image` (38 MiB) straight into `graphical.target`:
+    - `0.21 s`: `fb: /dev/fb0 1024x768 16bpp pitch=2048 pa=0x3c100000 size=1536 KiB`
+    - `0.76 s`: `WAYLAND COMPOSITOR READY: /run/hatos/wayland-0`
+    - `1.05 s`: `WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768`
+    - `1.06 s`: `APP FOCUS: launcher` — **zero crashes, zero missing syscalls!**
+  - Visual inspection of QEMU `screendump` showed all 6 Slint launcher tiles (Console, System Monitor, Notes, Uptime Clock, Files, About HATOS), mint-green accents, dark slate theme, scrollbar, and centered cursor with zero channel swap or pitch artifacts.
+- **Physical Raspberry Pi 3 B HDMI verification (`just smoke-pi3-gui` + `just smoke-pi3-ssh`):**
+  - Netbooted 310 KiB `Image-slim` over UART (3.46 s) + 37,777 KiB `initramfs-pi3.cpio` over copper Ethernet in **3,431 ms (11,010 KiB/s ≈ 88 Mbps)**.
+  - Activated `graphical.target` (`compositor.service active`, `graphical.target active`, `multi-user.target active`, `sshd.service active`, `network.service active`).
+  - Captured physical Pi 3 B HDMI output via the Flint capture card (`/tmp/hatos-bench/hdmi.png`, 1920×1080 pillarboxed 1024×768, 523 colors, mint=702, text=248) and photographed the bench with the C920 webcam (`/tmp/hatos-bench/boards.png`): crisp Slint 6-app launcher confirmed visually on real HDMI silicon!
+  - Re-ran `just smoke-pi3-ssh` while `graphical.target` was active: 100% PASS (SSH + GUI running concurrently).
+  - Note: discovered `cmdline.txt`'s `hatos.target=console.target` preceded `HATOS_EXTRA_CMDLINE`'s `hatos.target=graphical.target`, which `hatos-init` parsed first-wins — fixed in `main.rs` via `merge_bootargs()` so `HATOS_EXTRA_CMDLINE` overrides matching keys.
+- **Next:** Milestone 2B — DWC2 Split Transactions + LAN9514 hub hotplug re-enumeration + USB HID Boot Keyboard/Mouse → `/dev/input/event*` `evdev`, verified end-to-end on physical Pi 3 B using the ESP32-S3 virtual HID injector and Flint HDMI capture!

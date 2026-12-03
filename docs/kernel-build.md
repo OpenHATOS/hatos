@@ -155,6 +155,20 @@ leaving `linux/` untouched. Its current tested capabilities include:
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
 
+- **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
+  Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
+  Property Mailbox (`0x48003..0x48009`, `0x40001`, `0x40008`), exposed via
+  `mmap(MAP_SHARED)` with `MapFlags::NOCACHE` (`MAIR` Attr2 Normal
+  Non-Cacheable) and `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, plus
+  `AF_UNIX` `sendmsg`/`recvmsg` `SCM_RIGHTS` FD passing (`MSG_CMSG_CLOEXEC`,
+  `MSG_DONTWAIT`), `SO_PEERCRED` peer PID credentials, `EpollInstance::has_ready`
+  for `ppoll()` over `epoll` FDs, `HATOS_EXTRA_CMDLINE` key override merging,
+  and a 192 MiB kernel heap. Verified rendering the unmodified Slint 6-app
+  `hatos-compositor` + `hatos-ui` launcher on both QEMU `-M raspi3b` (1.06 s
+  from kernel entry to `APP FOCUS: launcher`) and physical Raspberry Pi 3 B HDMI
+  (captured through the Flint capture card and C920 webcam alongside active
+  OpenSSH).
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -166,31 +180,34 @@ and moves the mouse on the Pi. The current kernel cannot enumerate it yet (the D
 driver skips Full-Speed devices behind the hub).
 
 Material limits of the current Rust kernel compared to Linux:
-- Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
-  USB HID input yet (planned for Milestone 2).
+- No USB HID input yet: the DWC2 host skips Full-Speed devices behind the
+  LAN9514 hub (including the ESP32-S3 HID injector on hub port 4) until
+  split-transaction and `evdev` support land in Milestone 2B.
 - QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
   loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
   hardware).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
-- Headless Milestone 1 + copper Ethernet + HTTP netboot + mutual-TLS syslog +
-  full OpenSSH (`sshd.service`, `multi-user.target`, `console.target`) are
-  verified on a physical Raspberry Pi 3 Model B Rev 1.2; headless Milestone 1,
-  `hatos-uartboot`, `brush`/`coreutils` pipelines, and `hatos-sshd` startup are
-  also verified on QEMU `-M raspi3b`.
+- Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
+  launcher) + copper Ethernet + HTTP netboot + mutual-TLS syslog + full OpenSSH
+  (`graphical.target`, `compositor.service`, `multi-user.target`, `sshd.service`)
+  are verified on a physical Raspberry Pi 3 Model B Rev 1.2 (HDMI verified via
+  Flint capture card) and on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~290 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-rust-kernel-slim # fast ~310 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
+just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
+just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 
@@ -232,8 +249,8 @@ the SD card:
    boot straight into HATOS (pass `--initrd build/rust-kernel/initramfs.cpio`
    to `scripts/deploy-pi3.py` whenever userspace also changes).
 
-The VM's generated framebuffer node and fixed temperature model still do not
-prove physical-board GUI operation; physical HDMI/framebuffer and USB HID
-validation remain planned for Milestone 2.
+Physical HDMI framebuffer rendering is now verified on the Pi 3 B via the Flint
+capture card (`just smoke-pi3-gui`); USB HID split-transaction input validation
+remains planned for Milestone 2B.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

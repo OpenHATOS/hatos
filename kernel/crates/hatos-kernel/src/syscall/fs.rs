@@ -597,8 +597,46 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
     }
     match &*entry.file.object.lock() {
         FileObject::Console => handle_console_ioctl(req, arg),
+        FileObject::Framebuffer { .. } => handle_fb_ioctl(req, arg),
         // KDSETMODE (0x4b3a) and KDSKBMODE (0x4b45) used by hatos-console / hatos-compositor on /dev/tty1.
         FileObject::Tty1 if req == 0x4b3a || req == 0x4b45 => 0,
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn handle_fb_ioctl(req: u64, arg: u64) -> i64 {
+    const FBIOGET_VSCREENINFO: u64 = 0x4600;
+    const FBIOGET_FSCREENINFO: u64 = 0x4602;
+    let Some(info) = crate::drivers::fb::info() else {
+        return -errno::ENOTTY;
+    };
+    match req {
+        FBIOGET_VSCREENINFO => {
+            let mut var = [0u8; 160];
+            var[0..4].copy_from_slice(&info.width.to_le_bytes());
+            var[4..8].copy_from_slice(&info.height.to_le_bytes());
+            var[8..12].copy_from_slice(&info.width.to_le_bytes());
+            var[12..16].copy_from_slice(&info.height.to_le_bytes());
+            var[24..28].copy_from_slice(&info.bpp.to_le_bytes());
+            // RGB565 bitfields: red 11..16, green 5..11, blue 0..5.
+            var[36..40].copy_from_slice(&11u32.to_le_bytes());
+            var[40..44].copy_from_slice(&5u32.to_le_bytes());
+            var[48..52].copy_from_slice(&5u32.to_le_bytes());
+            var[52..56].copy_from_slice(&6u32.to_le_bytes());
+            var[60..64].copy_from_slice(&0u32.to_le_bytes());
+            var[64..68].copy_from_slice(&5u32.to_le_bytes());
+            uaccess::copy_to_user(arg, &var).map_or_else(|e| e, |()| 0)
+        }
+        FBIOGET_FSCREENINFO => {
+            let mut fix = [0u8; 68];
+            fix[0..9].copy_from_slice(b"hatos-fb0");
+            fix[16..24].copy_from_slice(&info.phys_addr.to_le_bytes());
+            let smem_len = u32::try_from(info.size).unwrap_or(u32::MAX);
+            fix[24..28].copy_from_slice(&smem_len.to_le_bytes());
+            fix[36..40].copy_from_slice(&2u32.to_le_bytes()); // FB_VISUAL_TRUECOLOR
+            fix[44..48].copy_from_slice(&info.pitch.to_le_bytes());
+            uaccess::copy_to_user(arg, &fix).map_or_else(|e| e, |()| 0)
+        }
         _ => -errno::ENOTTY,
     }
 }

@@ -148,13 +148,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     );
 
     let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
-    let full_cmdline = if extra_cmdline.is_empty() {
-        alloc::string::String::from(board.bootargs.as_str())
-    } else if board.bootargs.as_str().is_empty() {
-        alloc::string::String::from(extra_cmdline)
-    } else {
-        alloc::format!("{} {extra_cmdline}", board.bootargs.as_str())
-    };
+    let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
     let net_initrd = net::fetch_http_initramfs(&full_cmdline);
     let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
         downloaded.as_slice()
@@ -181,8 +175,41 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     sched::run_scheduler_loop(0)
 }
 
+fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {
+    if extra.is_empty() {
+        return alloc::string::String::from(base);
+    }
+    if base.is_empty() {
+        return alloc::string::String::from(extra);
+    }
+    let override_keys: alloc::vec::Vec<&str> = extra
+        .split_whitespace()
+        .filter_map(|tok| tok.split_once('=').map(|(k, _)| k))
+        .collect();
+    let mut out = alloc::string::String::new();
+    for tok in base.split_whitespace() {
+        if let Some((k, _)) = tok.split_once('=')
+            && override_keys.contains(&k)
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    for tok in extra.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
+}
+
 fn init_network_stack(board: &BoardInfo) {
     drivers::mailbox::init(board.mailbox_base);
+    drivers::fb::init();
     let mac = drivers::mailbox::get_board_mac();
     let temp_mc = drivers::mailbox::get_temperature_millicelsius();
     let usb_pwr = drivers::mailbox::set_power_state(drivers::mailbox::POWER_DEVICE_USB_HCD, true);

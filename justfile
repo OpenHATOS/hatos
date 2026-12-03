@@ -117,6 +117,14 @@ smoke-rust-ssh: build-rust-kernel
 smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
     python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"
 
+# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Slint launcher) in QEMU.
+smoke-rust-gui: build-rust-kernel
+    python3 scripts/smoke-rust-gui.py --target qemu
+
+# Verify graphical.target + Slint launcher on physical Pi 3 B HDMI via Flint capture card.
+smoke-pi3-gui host="192.168.1.91":
+    python3 scripts/smoke-rust-gui.py --target pi3 --host "{{host}}" --boards
+
 # Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
 ssh-pi3 host="192.168.1.91":
     ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}

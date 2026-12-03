@@ -129,6 +129,8 @@ pub mod nr {
     pub const SETSOCKOPT: u64 = 208;
     pub const GETSOCKOPT: u64 = 209;
     pub const SHUTDOWN: u64 = 210;
+    pub const SENDMSG: u64 = 211;
+    pub const RECVMSG: u64 = 212;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
     pub const CLONE: u64 = 220;
@@ -173,6 +175,8 @@ pub mod prot {
 
 /// `mmap` flags.
 pub mod map_flags {
+    pub const SHARED: u64 = 0x01;
+    pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
 }
@@ -241,6 +245,14 @@ pub mod sock {
     pub const SOCK_DGRAM: u64 = 2;
     pub const SOCK_NONBLOCK: u64 = 0o4000;
     pub const SOCK_CLOEXEC: u64 = 0o200_0000;
+    pub const SOL_SOCKET: u64 = 1;
+    pub const SO_ERROR: u64 = 4;
+    pub const SO_PEERCRED: u64 = 17;
+    pub const SO_RCVTIMEO: u64 = 20;
+    pub const SO_SNDTIMEO: u64 = 21;
+    pub const SCM_RIGHTS: i32 = 1;
+    pub const MSG_DONTWAIT: u64 = 0x40;
+    pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 }
 
 /// Process creation, signal, and `wait4` constants.
@@ -399,6 +411,39 @@ pub struct IoVec {
     pub len: u64,
 }
 
+/// Linux `AArch64` `struct msghdr` for `sendmsg` / `recvmsg` (56 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MsgHdr {
+    pub msg_name: u64,
+    pub msg_namelen: u32,
+    pub pad0: u32,
+    pub msg_iov: u64,
+    pub msg_iovlen: u64,
+    pub msg_control: u64,
+    pub msg_controllen: u64,
+    pub msg_flags: i32,
+    pub pad1: u32,
+}
+
+/// Linux `AArch64` `struct cmsghdr` for ancillary control messages such as `SCM_RIGHTS` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CMsgHdr {
+    pub cmsg_len: u64,
+    pub cmsg_level: i32,
+    pub cmsg_type: i32,
+}
+
+/// Linux `struct ucred` returned by `getsockopt(SOL_SOCKET, SO_PEERCRED)` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 /// `struct timespec` for `clock_gettime` / `nanosleep`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -475,5 +520,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<WinSize>(), 8);
         assert_eq!(core::mem::size_of::<Termios>(), 36);
         assert_eq!(core::mem::size_of::<UtsName>(), 390);
+        assert_eq!(core::mem::size_of::<MsgHdr>(), 56);
+        assert_eq!(core::mem::offset_of!(MsgHdr, msg_iov), 16);
+        assert_eq!(core::mem::offset_of!(MsgHdr, msg_control), 32);
+        assert_eq!(core::mem::size_of::<CMsgHdr>(), 16);
+        assert_eq!(core::mem::size_of::<UCred>(), 12);
     }
 }

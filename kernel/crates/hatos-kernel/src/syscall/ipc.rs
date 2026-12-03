@@ -11,7 +11,9 @@ use crate::{
 };
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use kernel_core::{
-    abi::{EpollEvent, epoll, errno, eventfd, open_flags, poll, sock},
+    abi::{
+        CMsgHdr, EpollEvent, IoVec, MsgHdr, UCred, epoll, errno, eventfd, open_flags, poll, sock,
+    },
     vfs::normalize_path,
 };
 
@@ -506,6 +508,289 @@ pub fn sys_recvfrom(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sendmsg combines iovec gather, SCM_RIGHTS control-message lookup, and blocking retry"
+)]
+pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
+    let (file, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Ok(msg) = uaccess::read_pod::<MsgHdr>(msg_va) else {
+        return -errno::EFAULT;
+    };
+    let iov_count = usize::try_from(msg.msg_iovlen).unwrap_or(0).min(64);
+    let mut kbuf = Vec::new();
+    for idx in 0..iov_count {
+        let entry_va = msg
+            .msg_iov
+            .saturating_add((idx * core::mem::size_of::<IoVec>()) as u64);
+        let Ok(iov) = uaccess::read_pod::<IoVec>(entry_va) else {
+            return -errno::EFAULT;
+        };
+        let len = usize::try_from(iov.len)
+            .unwrap_or(0)
+            .min((64 * 1024usize).saturating_sub(kbuf.len()));
+        if len == 0 {
+            continue;
+        }
+        let start = kbuf.len();
+        kbuf.resize(start + len, 0);
+        if let Err(err) = uaccess::copy_from_user(&mut kbuf[start..], iov.base) {
+            return err;
+        }
+    }
+
+    let mut passed_fds = Vec::new();
+    if msg.msg_control != 0 && msg.msg_controllen >= 16 {
+        let ctrl_len = usize::try_from(msg.msg_controllen).unwrap_or(0).min(4096);
+        let mut ctrl = vec![0u8; ctrl_len];
+        if let Err(err) = uaccess::copy_from_user(&mut ctrl, msg.msg_control) {
+            return err;
+        }
+        let Some(fds) = sched::current_fds() else {
+            return -errno::EBADF;
+        };
+        let mut off = 0usize;
+        while off + 16 <= ctrl.len() {
+            let cmsg_len = usize::try_from(u64::from_le_bytes(
+                ctrl[off..off + 8].try_into().unwrap_or_default(),
+            ))
+            .unwrap_or(0);
+            let cmsg_level =
+                i32::from_le_bytes(ctrl[off + 8..off + 12].try_into().unwrap_or_default());
+            let cmsg_type =
+                i32::from_le_bytes(ctrl[off + 12..off + 16].try_into().unwrap_or_default());
+            if cmsg_len < 16 || off + cmsg_len > ctrl.len() {
+                break;
+            }
+            if cmsg_level == 1 && cmsg_type == sock::SCM_RIGHTS {
+                let table = fds.lock();
+                for &chunk in ctrl[off + 16..off + cmsg_len].as_chunks::<4>().0 {
+                    let raw_fd = i32::from_le_bytes(chunk);
+                    let Some(entry) = table.get(raw_fd) else {
+                        return -errno::EBADF;
+                    };
+                    passed_fds.push(entry.file);
+                }
+            }
+            off += cmsg_len.next_multiple_of(8);
+        }
+    }
+
+    let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
+    match sock {
+        AnySocket::Unix(u) => {
+            let dest = if msg.msg_name != 0 && msg.msg_namelen > 0 {
+                match read_sockaddr_un(msg.msg_name, u64::from(msg.msg_namelen)) {
+                    Ok(p) => Some(p),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            loop {
+                sched::check_pending_signals();
+                match u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds) {
+                    Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
+                        if sched::has_deliverable_signal() {
+                            return -errno::EINTR;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+        AnySocket::Inet(inet) => {
+            let dest = if msg.msg_name != 0 && msg.msg_namelen >= 16 {
+                match read_sockaddr_in(msg.msg_name, u64::from(msg.msg_namelen)) {
+                    Ok(v) => Some(v),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            let deadline = inet
+                .lock()
+                .snd_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+            loop {
+                sched::check_pending_signals();
+                match inet.lock().try_send(&kbuf, dest) {
+                    Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "recvmsg combines iovec scatter, SCM_RIGHTS control-message installation, and blocking retry"
+)]
+pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
+    let (file, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Ok(mut msg) = uaccess::read_pod::<MsgHdr>(msg_va) else {
+        return -errno::EFAULT;
+    };
+    let iov_count = usize::try_from(msg.msg_iovlen).unwrap_or(0).min(64);
+    let mut iovs = Vec::with_capacity(iov_count);
+    let mut total_cap = 0usize;
+    for idx in 0..iov_count {
+        let entry_va = msg
+            .msg_iov
+            .saturating_add((idx * core::mem::size_of::<IoVec>()) as u64);
+        let Ok(iov) = uaccess::read_pod::<IoVec>(entry_va) else {
+            return -errno::EFAULT;
+        };
+        total_cap = total_cap
+            .saturating_add(usize::try_from(iov.len).unwrap_or(0))
+            .min(64 * 1024);
+        iovs.push(iov);
+    }
+
+    let mut kbuf = vec![0u8; total_cap];
+    let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
+    let cmsg_cloexec = (flags & sock::MSG_CMSG_CLOEXEC) != 0;
+    let max_fds = if msg.msg_control != 0 && msg.msg_controllen >= 16 {
+        usize::try_from((msg.msg_controllen - 16) / 4)
+            .unwrap_or(0)
+            .min(64)
+    } else {
+        0
+    };
+
+    let (n, rx_fds) = match sock {
+        AnySocket::Unix(u) => {
+            let deadline = u
+                .lock()
+                .rcv_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+            loop {
+                sched::check_pending_signals();
+                match u.lock().try_recv_with_fds(&mut kbuf, max_fds) {
+                    Ok(res) => break (res.bytes, res.fds),
+                    Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
+                        if file.is_nonblocking() || dontwait {
+                            return -errno::EAGAIN;
+                        }
+                        if sched::has_deliverable_signal() {
+                            return -errno::EINTR;
+                        }
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+        AnySocket::Inet(inet) => {
+            let deadline = inet
+                .lock()
+                .rcv_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+            loop {
+                sched::check_pending_signals();
+                match inet.lock().try_recv(&mut kbuf) {
+                    Ok((n, _peer)) => break (n, Vec::new()),
+                    Err(e) if e == -errno::EAGAIN => {
+                        file.bump_io_seq();
+                        if file.is_nonblocking() || dontwait {
+                            return -errno::EAGAIN;
+                        }
+                        if sched::has_deliverable_signal() {
+                            return -errno::EINTR;
+                        }
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+    };
+
+    let mut off = 0usize;
+    for iov in &iovs {
+        if off >= n {
+            break;
+        }
+        let take = usize::try_from(iov.len).unwrap_or(0).min(n - off);
+        if take > 0 {
+            if let Err(err) = uaccess::copy_to_user(iov.base, &kbuf[off..off + take]) {
+                return err;
+            }
+            off += take;
+        }
+    }
+
+    if !rx_fds.is_empty() && msg.msg_control != 0 {
+        let Some(fds) = sched::current_fds() else {
+            return -errno::EBADF;
+        };
+        let installed: Vec<i32> = {
+            let mut table = fds.lock();
+            rx_fds
+                .into_iter()
+                .map(|f| table.insert_from(0, f, cmsg_cloexec))
+                .collect()
+        };
+        let payload_len = 16 + installed.len() * 4;
+        let space = payload_len.next_multiple_of(8);
+        let mut ctrl = vec![0u8; space];
+        let hdr = CMsgHdr {
+            cmsg_len: payload_len as u64,
+            cmsg_level: 1, // SOL_SOCKET
+            cmsg_type: sock::SCM_RIGHTS,
+        };
+        ctrl[0..8].copy_from_slice(&hdr.cmsg_len.to_le_bytes());
+        ctrl[8..12].copy_from_slice(&hdr.cmsg_level.to_le_bytes());
+        ctrl[12..16].copy_from_slice(&hdr.cmsg_type.to_le_bytes());
+        for (idx, fd_num) in installed.iter().enumerate() {
+            let pos = 16 + idx * 4;
+            ctrl[pos..pos + 4].copy_from_slice(&fd_num.to_le_bytes());
+        }
+        let write_len = ctrl
+            .len()
+            .min(usize::try_from(msg.msg_controllen).unwrap_or(0));
+        if let Err(err) = uaccess::copy_to_user(msg.msg_control, &ctrl[..write_len]) {
+            return err;
+        }
+        msg.msg_controllen = write_len as u64;
+    } else {
+        msg.msg_controllen = 0;
+    }
+    msg.msg_flags = 0;
+    if let Err(err) = uaccess::write_pod(msg_va, &msg) {
+        return err;
+    }
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
 pub fn sys_getsockname(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {
     let (_, sock) = match get_socket(fd) {
         Ok(v) => v,
@@ -587,8 +872,33 @@ pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen_
     let Ok((_, sock)) = get_socket(fd) else {
         return -errno::ENOTSOCK;
     };
-    let val = if level == 1 && optname == 4 {
-        // SOL_SOCKET / SO_ERROR
+    if level == sock::SOL_SOCKET && optname == sock::SO_PEERCRED {
+        let AnySocket::Unix(u) = sock else {
+            return -errno::EINVAL;
+        };
+        let cred = UCred {
+            pid: u.lock().peer_pid().cast_signed(),
+            uid: 0,
+            gid: 0,
+        };
+        if optval_va != 0 && optlen_va != 0 {
+            let Ok(cap_bytes) = uaccess::read_user_bytes::<4>(optlen_va) else {
+                return -errno::EFAULT;
+            };
+            let cap = u32::from_le_bytes(cap_bytes) as usize;
+            if cap < core::mem::size_of::<UCred>() {
+                return -errno::EINVAL;
+            }
+            if let Err(err) = uaccess::write_pod(optval_va, &cred) {
+                return err;
+            }
+            if let Err(err) = uaccess::copy_to_user(optlen_va, &12u32.to_le_bytes()) {
+                return err;
+            }
+        }
+        return 0;
+    }
+    let val = if level == sock::SOL_SOCKET && optname == sock::SO_ERROR {
         match sock {
             AnySocket::Unix(_) => 0,
             AnySocket::Inet(inet) => inet.lock().take_error(),

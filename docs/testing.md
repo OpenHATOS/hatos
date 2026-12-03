@@ -167,6 +167,16 @@ codes, PTY vs non-PTY `/proc/self/stat` `tty_nr`, interactive PTY `cd`,
 pipelines, 3 concurrent SSH sessions, rejected user/key auth, and outbound
 TCP/UDP round trips.
 
+`just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
+against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
+and Wayland compositor/launcher readiness markers, and verifying a QEMU
+`screendump` PPM contains the rendered HATOS Slint launcher palette.
+`just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3 --boards`), verifying active `graphical.target`,
+`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
+capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
+and bench webcam (`bench.sh boards`).
+
 ## Before committing
 
 ```sh

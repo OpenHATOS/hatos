@@ -90,8 +90,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SETSOCKOPT => ipc::sys_setsockopt(args[0], args[1], args[2], args[3], args[4]),
         nr::GETSOCKOPT => ipc::sys_getsockopt(args[0], args[1], args[2], args[3], args[4]),
         nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
+        nr::SENDMSG => ipc::sys_sendmsg(args[0], args[1], args[2]),
+        nr::RECVMSG => ipc::sys_recvmsg(args[0], args[1], args[2]),
         nr::BRK => sys_brk(args[0]),
-        nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3]),
+        nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
         nr::CLONE => sys_clone(frame, args[0], args[1], args[2], args[3], args[4]),
@@ -177,17 +179,46 @@ fn sys_brk(addr: u64) -> i64 {
     vm.lock().set_brk(addr).cast_signed()
 }
 
-fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64) -> i64 {
-    if (flags & map_flags::ANONYMOUS) == 0 {
-        return -errno::ENOSYS;
-    }
+fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     let fixed = (flags & map_flags::FIXED) != 0;
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.lock()
-        .mmap_anon(addr, len, prot, fixed)
-        .map_or(-errno::ENOMEM, u64::cast_signed)
+    if (flags & map_flags::ANONYMOUS) != 0 {
+        return vm
+            .lock()
+            .mmap_anon(addr, len, prot, fixed)
+            .map_or(-errno::ENOMEM, u64::cast_signed);
+    }
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    if matches!(
+        &*entry.file.object.lock(),
+        crate::vfs::FileObject::Framebuffer { .. }
+    ) {
+        let Some(fb) = drivers::fb::info() else {
+            return -errno::ENOENT;
+        };
+        if (offset & 0xfff) != 0 || len == 0 {
+            return -errno::EINVAL;
+        }
+        let fb_pages_bytes = fb.size.next_multiple_of(4096) as u64;
+        if offset.saturating_add(len) > fb_pages_bytes {
+            return -errno::EINVAL;
+        }
+        return vm
+            .lock()
+            .mmap_device(addr, len, fb.phys_addr + offset, prot, fixed, true)
+            .map_or(-errno::ENOMEM, u64::cast_signed);
+    }
+    -errno::ENOSYS
 }
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {

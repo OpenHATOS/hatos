@@ -36,10 +36,18 @@ pub struct LoadedElf {
     pub phnum: u16,
 }
 
+/// One mapped 4 KiB page inside a [`VmSpace`].
+#[derive(Debug, Clone, Copy)]
+struct VmPage {
+    pa: u64,
+    flags: MapFlags,
+    owned: bool,
+}
+
 /// Owned EL0 virtual address space tracking mapped physical frames, `brk`, and `mmap` regions.
 pub struct VmSpace {
     page_table: PageTable,
-    pages: BTreeMap<u64, (u64, MapFlags)>,
+    pages: BTreeMap<u64, VmPage>,
     brk_start: u64,
     brk_current: u64,
     mmap_cursor: u64,
@@ -78,20 +86,32 @@ impl VmSpace {
         child.mmap_cursor = self.mmap_cursor;
 
         let mut has_exec = false;
-        for (&page_va, &(src_pa, flags)) in &self.pages {
+        for (&page_va, &page) in &self.pages {
+            if !page.owned {
+                child.page_table.map_page(page_va, page.pa, page.flags)?;
+                child.pages.insert(page_va, page);
+                continue;
+            }
             let dst_pa = mm::alloc_zeroed_frame()?;
-            let src_ptr = mm::phys_to_virt(src_pa) as *const u8;
+            let src_ptr = mm::phys_to_virt(page.pa) as *const u8;
             let dst_ptr = mm::phys_to_virt(dst_pa) as *mut u8;
-            // SAFETY: Both `src_pa` and `dst_pa` are valid 4 KiB kernel-owned frames in `PhysMap`.
+            // SAFETY: Both `page.pa` and `dst_pa` are valid 4 KiB kernel-owned frames in `PhysMap`.
             unsafe {
                 core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, PAGE_SIZE);
             }
-            if flags.contains(MapFlags::EXEC) {
+            if page.flags.contains(MapFlags::EXEC) {
                 arch::cache::clean_dcache_pou(mm::phys_to_virt(dst_pa), PAGE_SIZE);
                 has_exec = true;
             }
-            child.page_table.map_page(page_va, dst_pa, flags)?;
-            child.pages.insert(page_va, (dst_pa, flags));
+            child.page_table.map_page(page_va, dst_pa, page.flags)?;
+            child.pages.insert(
+                page_va,
+                VmPage {
+                    pa: dst_pa,
+                    flags: page.flags,
+                    owned: true,
+                },
+            );
         }
         if has_exec {
             arch::cache::invalidate_icache_all_is();
@@ -102,17 +122,31 @@ impl VmSpace {
     /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
     pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
         let aligned = align_down(va_page);
-        if let Some(&(pa, existing_flags)) = self.pages.get(&aligned) {
-            let merged = existing_flags | flags;
-            if merged != existing_flags {
+        if let Some(&existing) = self.pages.get(&aligned) {
+            let merged = existing.flags | flags;
+            if merged != existing.flags {
                 self.page_table.update_flags(aligned, merged)?;
-                self.pages.insert(aligned, (pa, merged));
+                self.pages.insert(
+                    aligned,
+                    VmPage {
+                        pa: existing.pa,
+                        flags: merged,
+                        owned: existing.owned,
+                    },
+                );
             }
-            return Some(pa);
+            return Some(existing.pa);
         }
         let pa = mm::alloc_zeroed_frame()?;
         self.page_table.map_page(aligned, pa, flags)?;
-        self.pages.insert(aligned, (pa, flags));
+        self.pages.insert(
+            aligned,
+            VmPage {
+                pa,
+                flags,
+                owned: true,
+            },
+        );
         Some(pa)
     }
 
@@ -135,7 +169,7 @@ impl VmSpace {
         while !data.is_empty() {
             let page_va = align_down(va);
             let page_off = usize::try_from(va & (PAGE_SIZE as u64 - 1)).ok()?;
-            let &(pa, _) = self.pages.get(&page_va)?;
+            let pa = self.pages.get(&page_va)?.pa;
             let chunk = data.len().min(PAGE_SIZE - page_off);
             let dst = (mm::phys_to_virt(pa) + page_off) as *mut u8;
             // SAFETY: `pa` is a kernel-owned RAM page mapped in `PhysMap` and `page_off + chunk <= PAGE_SIZE`.
@@ -174,8 +208,8 @@ impl VmSpace {
                 let mut page = align_down(seg.vaddr);
                 let end = align_up(seg.vaddr + seg.memsz as u64);
                 while page < end {
-                    if let Some(&(pa, _)) = self.pages.get(&page) {
-                        arch::cache::clean_dcache_pou(mm::phys_to_virt(pa), PAGE_SIZE);
+                    if let Some(p) = self.pages.get(&page) {
+                        arch::cache::clean_dcache_pou(mm::phys_to_virt(p.pa), PAGE_SIZE);
                     }
                     page += PAGE_SIZE as u64;
                 }
@@ -352,7 +386,48 @@ impl VmSpace {
         Some(base)
     }
 
-    /// Unmap `[addr, addr + len)` and release backing physical frames.
+    /// Map a contiguous physical device/framebuffer range (`owned = false`) into user space.
+    pub fn mmap_device(
+        &mut self,
+        addr_hint: u64,
+        len: u64,
+        phys_base: u64,
+        prot_bits: u64,
+        fixed: bool,
+        nocache: bool,
+    ) -> Option<u64> {
+        let aligned_len = align_up(len.max(1));
+        let mut flags = prot_to_flags(prot_bits);
+        if nocache {
+            flags |= MapFlags::NOCACHE;
+        }
+        let base = if fixed && addr_hint != 0 {
+            align_down(addr_hint)
+        } else {
+            let start = self.mmap_cursor;
+            self.mmap_cursor = self.mmap_cursor.checked_add(aligned_len)?;
+            start
+        };
+        let mut offset = 0u64;
+        while offset < aligned_len {
+            let va = base.checked_add(offset)?;
+            let pa = align_down(phys_base.checked_add(offset)?);
+            self.unmap_single(va);
+            self.page_table.map_page(va, pa, flags)?;
+            self.pages.insert(
+                va,
+                VmPage {
+                    pa,
+                    flags,
+                    owned: false,
+                },
+            );
+            offset += PAGE_SIZE as u64;
+        }
+        Some(base)
+    }
+
+    /// Unmap `[addr, addr + len)` and release owned backing physical frames.
     pub fn munmap(&mut self, addr: u64, len: u64) {
         if len == 0 {
             return;
@@ -374,26 +449,42 @@ impl VmSpace {
         let mut page = align_down(addr);
         let end = align_up(addr.saturating_add(len));
         while page < end {
-            if let Some(&(pa, _)) = self.pages.get(&page) {
-                let _ = self.page_table.update_flags(page, flags);
-                self.pages.insert(page, (pa, flags));
+            if let Some(&existing) = self.pages.get(&page) {
+                let next_flags = if existing.flags.contains(MapFlags::NOCACHE) {
+                    flags | MapFlags::NOCACHE
+                } else {
+                    flags
+                };
+                let _ = self.page_table.update_flags(page, next_flags);
+                self.pages.insert(
+                    page,
+                    VmPage {
+                        pa: existing.pa,
+                        flags: next_flags,
+                        owned: existing.owned,
+                    },
+                );
             }
             page += PAGE_SIZE as u64;
         }
     }
 
     fn unmap_single(&mut self, page_va: u64) {
-        if let Some((pa, _)) = self.pages.remove(&page_va) {
+        if let Some(page) = self.pages.remove(&page_va) {
             let _ = self.page_table.unmap_page(page_va);
-            mm::free_frame(pa);
+            if page.owned {
+                mm::free_frame(page.pa);
+            }
         }
     }
 }
 
 impl Drop for VmSpace {
     fn drop(&mut self) {
-        for &(pa, _) in self.pages.values() {
-            mm::free_frame(pa);
+        for page in self.pages.values() {
+            if page.owned {
+                mm::free_frame(page.pa);
+            }
         }
         self.pages.clear();
     }

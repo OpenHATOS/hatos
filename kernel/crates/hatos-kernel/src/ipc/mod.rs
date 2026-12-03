@@ -6,7 +6,7 @@ pub mod pty;
 pub use epoll::{EpollInstance, EventFd};
 pub use pty::PtyPair;
 
-use crate::sync::IrqSpinLock;
+use crate::{sched, sync::IrqSpinLock, vfs::OpenFile};
 use alloc::{
     collections::{BTreeMap, VecDeque},
     string::{String, ToString},
@@ -62,20 +62,28 @@ impl DgramEndpoint {
     }
 }
 
-/// Shared bidirectional buffers for a connected `AF_UNIX` `SOCK_STREAM` pair.
+/// Shared bidirectional buffers and `SCM_RIGHTS` FD queues for a connected `AF_UNIX` `SOCK_STREAM` pair.
 pub struct StreamConn {
     pub a_to_b: RingBuf,
     pub b_to_a: RingBuf,
+    pub a_to_b_fds: VecDeque<Arc<OpenFile>>,
+    pub b_to_a_fds: VecDeque<Arc<OpenFile>>,
+    pub a_pid: u32,
+    pub b_pid: u32,
     pub a_closed: bool,
     pub b_closed: bool,
 }
 
 impl StreamConn {
     #[must_use]
-    pub fn new() -> Arc<IrqSpinLock<Self>> {
+    pub fn new(a_pid: u32, b_pid: u32) -> Arc<IrqSpinLock<Self>> {
         Arc::new(IrqSpinLock::new(Self {
             a_to_b: RingBuf::new(STREAM_CAPACITY),
             b_to_a: RingBuf::new(STREAM_CAPACITY),
+            a_to_b_fds: VecDeque::new(),
+            b_to_a_fds: VecDeque::new(),
+            a_pid,
+            b_pid,
             a_closed: false,
             b_closed: false,
         }))
@@ -84,13 +92,15 @@ impl StreamConn {
 
 /// Shared accept queue for a listening `AF_UNIX` `SOCK_STREAM` socket.
 pub struct StreamListener {
+    pub owner_pid: u32,
     pub pending: VecDeque<Arc<IrqSpinLock<StreamConn>>>,
 }
 
 impl StreamListener {
     #[must_use]
-    pub fn new() -> Arc<IrqSpinLock<Self>> {
+    pub fn new(owner_pid: u32) -> Arc<IrqSpinLock<Self>> {
         Arc::new(IrqSpinLock::new(Self {
+            owner_pid,
             pending: VecDeque::new(),
         }))
     }
@@ -123,6 +133,13 @@ pub enum UnixRole {
         conn: Arc<IrqSpinLock<StreamConn>>,
         side_a: bool,
     },
+}
+
+/// Result returned by [`UnixSocket::try_recv_with_fds`].
+pub struct RecvMsgResult {
+    pub bytes: usize,
+    pub sender_path: Option<String>,
+    pub fds: Vec<Arc<OpenFile>>,
 }
 
 /// Per-FD `AF_UNIX` socket object.
@@ -180,7 +197,8 @@ impl UnixSocket {
             };
             (a, b)
         } else {
-            let conn = StreamConn::new();
+            let pid = sched::with_current(|t| t.tgid).unwrap_or(0);
+            let conn = StreamConn::new(pid, pid);
             let a = Self {
                 sock_type,
                 role: UnixRole::StreamConn {
@@ -219,7 +237,8 @@ impl UnixSocket {
                 Ok(())
             }
             UnixRole::Unbound if self.sock_type == sock::SOCK_STREAM => {
-                let listener = StreamListener::new();
+                let owner_pid = sched::with_current(|t| t.tgid).unwrap_or(0);
+                let listener = StreamListener::new(owner_pid);
                 reg.insert(path.to_string(), BoundUnix::Stream(listener.clone()));
                 self.role = UnixRole::StreamListener {
                     bound_path: path.to_string(),
@@ -249,8 +268,11 @@ impl UnixSocket {
             (UnixRole::Unbound, BoundUnix::Stream(listener))
                 if self.sock_type == sock::SOCK_STREAM =>
             {
-                let conn = StreamConn::new();
-                listener.lock().pending.push_back(conn.clone());
+                let client_pid = sched::with_current(|t| t.tgid).unwrap_or(0);
+                let mut lguard = listener.lock();
+                let conn = StreamConn::new(client_pid, lguard.owner_pid);
+                lguard.pending.push_back(conn.clone());
+                drop(lguard);
                 self.role = UnixRole::StreamConn { conn, side_a: true };
                 Ok(())
             }
@@ -277,11 +299,36 @@ impl UnixSocket {
         })
     }
 
+    /// Return peer process ID (`tgid`) for `SO_PEERCRED`, or `0` if not connected.
+    #[must_use]
+    pub fn peer_pid(&self) -> u32 {
+        match &self.role {
+            UnixRole::StreamConn { conn, side_a } => {
+                let g = conn.lock();
+                if *side_a { g.b_pid } else { g.a_pid }
+            }
+            _ => 0,
+        }
+    }
+
     /// Send bytes on a connected or addressed `AF_UNIX` socket.
     ///
     /// # Errors
     /// Returns `-ENOTCONN`, `-ENOENT`, `-EPIPE`, or `-EAGAIN`.
     pub fn send(&self, data: &[u8], dest_path: Option<&str>) -> Result<usize, i64> {
+        self.send_with_fds(data, dest_path, &[])
+    }
+
+    /// Send bytes plus optional `SCM_RIGHTS` file descriptions on an `AF_UNIX` socket.
+    ///
+    /// # Errors
+    /// Returns `-ENOTCONN`, `-ENOENT`, `-EPIPE`, or `-EAGAIN`.
+    pub fn send_with_fds(
+        &self,
+        data: &[u8],
+        dest_path: Option<&str>,
+        fds: &[Arc<OpenFile>],
+    ) -> Result<usize, i64> {
         match &self.role {
             UnixRole::Dgram {
                 bound_path,
@@ -317,20 +364,24 @@ impl UnixSocket {
                     }
                     let n = guard.a_to_b.write(data);
                     if n == 0 && !data.is_empty() {
-                        Err(-errno::EAGAIN)
-                    } else {
-                        Ok(n)
+                        return Err(-errno::EAGAIN);
                     }
+                    for f in fds {
+                        guard.a_to_b_fds.push_back(f.clone());
+                    }
+                    Ok(n)
                 } else {
                     if guard.a_closed {
                         return Err(-errno::EPIPE);
                     }
                     let n = guard.b_to_a.write(data);
                     if n == 0 && !data.is_empty() {
-                        Err(-errno::EAGAIN)
-                    } else {
-                        Ok(n)
+                        return Err(-errno::EAGAIN);
                     }
+                    for f in fds {
+                        guard.b_to_a_fds.push_back(f.clone());
+                    }
+                    Ok(n)
                 }
             }
             _ => Err(-errno::ENOTCONN),
@@ -342,26 +393,63 @@ impl UnixSocket {
     /// # Errors
     /// Returns `-EAGAIN` when no data is ready yet, or `-ENOTCONN`.
     pub fn try_recv(&self, dst: &mut [u8]) -> Result<(usize, Option<String>), i64> {
+        let res = self.try_recv_with_fds(dst, 0)?;
+        Ok((res.bytes, res.sender_path))
+    }
+
+    /// Nonblocking receive returning bytes read, optional sender path, and received `SCM_RIGHTS` FDs.
+    ///
+    /// # Errors
+    /// Returns `-EAGAIN` when no data is ready yet, or `-ENOTCONN`.
+    pub fn try_recv_with_fds(&self, dst: &mut [u8], max_fds: usize) -> Result<RecvMsgResult, i64> {
         match &self.role {
             UnixRole::Dgram { inbox, .. } => {
                 let pkt = inbox.lock().queue.pop_front().ok_or(-errno::EAGAIN)?;
                 let count = dst.len().min(pkt.data.len());
                 dst[..count].copy_from_slice(&pkt.data[..count]);
-                Ok((count, pkt.sender_path))
+                Ok(RecvMsgResult {
+                    bytes: count,
+                    sender_path: pkt.sender_path,
+                    fds: Vec::new(),
+                })
             }
             UnixRole::StreamConn { conn, side_a } => {
                 let mut guard = conn.lock();
-                let (peer_closed, buf) = if *side_a {
-                    let closed = guard.b_closed;
-                    (closed, &mut guard.b_to_a)
+                let conn_ref = &mut *guard;
+                let (peer_closed, buf, fd_queue) = if *side_a {
+                    (
+                        conn_ref.b_closed,
+                        &mut conn_ref.b_to_a,
+                        &mut conn_ref.b_to_a_fds,
+                    )
                 } else {
-                    let closed = guard.a_closed;
-                    (closed, &mut guard.a_to_b)
+                    (
+                        conn_ref.a_closed,
+                        &mut conn_ref.a_to_b,
+                        &mut conn_ref.a_to_b_fds,
+                    )
                 };
-                if !buf.is_empty() {
-                    Ok((buf.read(dst), None))
+                if !buf.is_empty() || (max_fds > 0 && !fd_queue.is_empty()) {
+                    let n = buf.read(dst);
+                    let mut out_fds = Vec::new();
+                    while out_fds.len() < max_fds {
+                        if let Some(f) = fd_queue.pop_front() {
+                            out_fds.push(f);
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(RecvMsgResult {
+                        bytes: n,
+                        sender_path: None,
+                        fds: out_fds,
+                    })
                 } else if peer_closed {
-                    Ok((0, None))
+                    Ok(RecvMsgResult {
+                        bytes: 0,
+                        sender_path: None,
+                        fds: Vec::new(),
+                    })
                 } else {
                     Err(-errno::EAGAIN)
                 }
@@ -379,9 +467,9 @@ impl UnixSocket {
             UnixRole::StreamConn { conn, side_a } => {
                 let g = conn.lock();
                 if *side_a {
-                    !g.b_to_a.is_empty() || g.b_closed
+                    !g.b_to_a.is_empty() || !g.b_to_a_fds.is_empty() || g.b_closed
                 } else {
-                    !g.a_to_b.is_empty() || g.a_closed
+                    !g.a_to_b.is_empty() || !g.a_to_b_fds.is_empty() || g.a_closed
                 }
             }
             UnixRole::Unbound => false,

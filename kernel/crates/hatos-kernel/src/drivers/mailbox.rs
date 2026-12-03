@@ -25,6 +25,24 @@ const VC_BUS_UNCACHED_BASE: u32 = 0xc000_0000;
 const TAG_GET_BOARD_MAC: u32 = 0x0001_0003;
 const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
+const TAG_FB_ALLOCATE: u32 = 0x0004_0001;
+const TAG_FB_GET_PITCH: u32 = 0x0004_0008;
+const TAG_FB_SET_PHYS_WH: u32 = 0x0004_8003;
+const TAG_FB_SET_VIRT_WH: u32 = 0x0004_8004;
+const TAG_FB_SET_DEPTH: u32 = 0x0004_8005;
+const TAG_FB_SET_PIXEL_ORDER: u32 = 0x0004_8006;
+const TAG_FB_SET_VIRT_OFFSET: u32 = 0x0004_8009;
+
+/// Allocated `VideoCore` HDMI/QEMU framebuffer descriptor.
+#[derive(Debug, Clone, Copy)]
+pub struct FramebufferInfo {
+    pub phys_addr: u64,
+    pub size: usize,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+}
 
 /// `VideoCore` power domain ID for the Synopsys DWC2 USB Host Controller.
 pub const POWER_DEVICE_USB_HCD: u32 = 3;
@@ -173,4 +191,67 @@ pub fn get_temperature_millicelsius() -> Option<u32> {
     }
     let temp = msg[6];
     (temp > 0 && temp < 150_000).then_some(temp)
+}
+
+/// Request a linear RGB framebuffer (`width x height x depth` bpp) from `VideoCore`.
+#[must_use]
+pub fn alloc_framebuffer(width: u32, height: u32, depth: u32) -> Option<FramebufferInfo> {
+    let mut msg = [
+        35 * 4,
+        0,
+        TAG_FB_SET_PHYS_WH,
+        8,
+        8,
+        width,
+        height,
+        TAG_FB_SET_VIRT_WH,
+        8,
+        8,
+        width,
+        height,
+        TAG_FB_SET_VIRT_OFFSET,
+        8,
+        8,
+        0,
+        0,
+        TAG_FB_SET_DEPTH,
+        4,
+        4,
+        depth,
+        TAG_FB_SET_PIXEL_ORDER,
+        4,
+        4,
+        1, // RGB
+        TAG_FB_ALLOCATE,
+        8,
+        4,
+        4096, // alignment
+        0,
+        TAG_FB_GET_PITCH,
+        4,
+        0,
+        0,
+        0, // end tag
+    ];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    let bus_addr = msg[28];
+    let size = msg[29] as usize;
+    let phys_addr = u64::from(bus_addr & 0x3fff_ffff);
+    let actual_w = msg[5];
+    let actual_h = msg[6];
+    let actual_bpp = msg[20];
+    let pitch = msg[33];
+    if phys_addr == 0 || size == 0 || actual_w == 0 || actual_h == 0 || pitch == 0 {
+        return None;
+    }
+    Some(FramebufferInfo {
+        phys_addr,
+        size,
+        width: actual_w,
+        height: actual_h,
+        pitch,
+        bpp: actual_bpp,
+    })
 }
