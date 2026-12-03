@@ -221,20 +221,20 @@ impl Dispatch<wl_shm::WlShm, ()> for State {
         init: &mut DataInit<'_, Self>,
     ) {
         if let wl_shm::Request::CreatePool { id, fd, size } = req {
-            if !(1..=16 * 1024 * 1024).contains(&size) {
-                init.post_error(id, 1u32, "invalid pool size");
-                return;
-            }
             let pool = Pool {
                 file: Arc::new(File::from(fd)),
                 size: usize::try_from(size).unwrap_or_default(),
             };
+            if !(1..=16 * 1024 * 1024).contains(&size) {
+                init.init(id, pool).post_error(1u32, "invalid pool size");
+                return;
+            }
             if pool
                 .file
                 .metadata()
                 .map_or(true, |m| m.len() < pool.size as u64)
             {
-                init.post_error(id, 1u32, "pool file too short");
+                init.init(id, pool).post_error(1u32, "pool file too short");
                 return;
             }
             let _ = obj;
@@ -267,14 +267,29 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                         wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888,
                     ) => 4,
                     _ => {
-                        init.post_error(id, 0u32, "unsupported pixel format");
+                        init.init(
+                            id,
+                            Buffer {
+                                pool: pool.clone(),
+                                offset: 0,
+                                stride: 0,
+                            },
+                        )
+                        .post_error(0u32, "unsupported pixel format");
                         return;
                     }
                 };
                 if offset < 0 || width != 1024 || height != 768 || stride != 1024 * bytes_per_pixel
                 {
-                    init.post_error(
+                    init.init(
                         id,
+                        Buffer {
+                            pool: pool.clone(),
+                            offset: 0,
+                            stride: 0,
+                        },
+                    )
+                    .post_error(
                         0u32,
                         "only fullscreen 1024x768 buffers with packed stride supported",
                     );
@@ -286,7 +301,15 @@ impl Dispatch<wl_shm_pool::WlShmPool, Pool> for State {
                     .checked_add(stride * 768)
                     .is_none_or(|end| end > pool.size)
                 {
-                    init.post_error(id, 1u32, "buffer exceeds pool");
+                    init.init(
+                        id,
+                        Buffer {
+                            pool: pool.clone(),
+                            offset: 0,
+                            stride: 0,
+                        },
+                    )
+                    .post_error(1u32, "buffer exceeds pool");
                     return;
                 }
                 init.init(

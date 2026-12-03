@@ -557,4 +557,166 @@ mod tests {
             assert_eq!(b.events.pointer, [] as [&str; 0]);
         }
     }
+    mod negative {
+        use super::*;
+        use wayland_client::{DispatchError, Proxy, backend::WaylandError};
+
+        fn error_and_peer(
+            mut s: TestSession,
+            mut peer: Peer,
+            object: u32,
+            interface: &str,
+            code: u32,
+            message: &str,
+        ) {
+            let error = s.pump().unwrap_err();
+            let DispatchError::Backend(WaylandError::Protocol(error)) = error else {
+                panic!("expected protocol error, got {error:?}");
+            };
+            assert_eq!(error.object_id, object);
+            assert_eq!(error.object_interface, interface);
+            assert_eq!(error.code, code);
+            assert!(error.message.contains(message), "{}", error.message);
+            let (surface, xdg) = peer.surface();
+            s.connection = peer.connection;
+            s.queue = peer.queue;
+            s.events = peer.events;
+            s.id = peer.id;
+            s.pump().unwrap();
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            assert_eq!(s.events.frames, 1);
+        }
+
+        fn invalid_pool(size: i32, file_size: usize, message: &str) {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let file = TestSession::memfd_pool(file_size);
+            let pool = s.events.shm.as_ref().unwrap().create_pool(
+                file.as_fd(),
+                size,
+                &s.queue.handle(),
+                (),
+            );
+            error_and_peer(s, peer, pool.id().protocol_id(), "wl_shm_pool", 1, message);
+        }
+
+        #[test]
+        fn invalid_pool_sizes() {
+            invalid_pool(0, 1, "invalid pool size");
+            invalid_pool(-1, 1, "invalid pool size");
+            invalid_pool(16 * 1024 * 1024 + 1, 1, "invalid pool size");
+            invalid_pool(2, 1, "pool file too short");
+        }
+
+        fn invalid_buffer(
+            offset: i32,
+            width: i32,
+            height: i32,
+            stride: i32,
+            format: cs::Format,
+            code: u32,
+            message: &str,
+        ) {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let file = TestSession::memfd_pool(2048 * 768);
+            let q = s.queue.handle();
+            let pool = s
+                .events
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), 2048 * 768, &q, ());
+            let buffer = pool.create_buffer(offset, width, height, stride, format, &q, ());
+            error_and_peer(
+                s,
+                peer,
+                buffer.id().protocol_id(),
+                "wl_buffer",
+                code,
+                message,
+            );
+        }
+
+        #[test]
+        fn invalid_buffers() {
+            invalid_buffer(
+                0,
+                1023,
+                768,
+                2048,
+                cs::Format::Rgb565,
+                0,
+                "only fullscreen 1024x768 buffers with packed stride supported",
+            );
+            invalid_buffer(
+                0,
+                1024,
+                767,
+                2048,
+                cs::Format::Rgb565,
+                0,
+                "only fullscreen 1024x768 buffers with packed stride supported",
+            );
+            invalid_buffer(
+                0,
+                1024,
+                768,
+                2049,
+                cs::Format::Rgb565,
+                0,
+                "only fullscreen 1024x768 buffers with packed stride supported",
+            );
+            invalid_buffer(
+                -1,
+                1024,
+                768,
+                2048,
+                cs::Format::Rgb565,
+                0,
+                "only fullscreen 1024x768 buffers with packed stride supported",
+            );
+            invalid_buffer(
+                1,
+                1024,
+                768,
+                2048,
+                cs::Format::Rgb565,
+                1,
+                "buffer exceeds pool",
+            );
+            invalid_buffer(
+                0,
+                1024,
+                768,
+                2048,
+                cs::Format::Abgr8888,
+                0,
+                "unsupported pixel format",
+            );
+        }
+
+        #[test]
+        fn pool_resize_is_refused() {
+            let mut s = TestSession::new("bad");
+            let peer = s.peer("healthy");
+            let file = TestSession::memfd_pool(1);
+            let pool =
+                s.events
+                    .shm
+                    .as_ref()
+                    .unwrap()
+                    .create_pool(file.as_fd(), 1, &s.queue.handle(), ());
+            pool.resize(2);
+            error_and_peer(
+                s,
+                peer,
+                pool.id().protocol_id(),
+                "wl_shm_pool",
+                1,
+                "pool resizing unsupported in this proof of concept",
+            );
+        }
+    }
 }
