@@ -52,6 +52,22 @@ fn kill_group(group: i32, force: bool) -> io::Result<()> {
 
 #[expect(unsafe_code, reason = "Seed a QEMU guest without a real-time clock")]
 pub fn seed_clock(seconds: i64) -> io::Result<()> {
+    // SAFETY: time points to an initialized timespec for the realtime clock.
+    unsafe {
+        seed_clock_with(seconds, |time| {
+            if libc::clock_settime(libc::CLOCK_REALTIME, &raw const *time) == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        })
+    }
+}
+
+fn seed_clock_with(
+    seconds: i64,
+    set: impl FnOnce(&libc::timespec) -> io::Result<()>,
+) -> io::Result<()> {
     if seconds < 1_577_836_800 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -62,22 +78,26 @@ pub fn seed_clock(seconds: i64) -> io::Result<()> {
         tv_sec: seconds,
         tv_nsec: 0,
     };
-    // SAFETY: time points to an initialized timespec for the realtime clock.
-    if unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &raw const time) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    set(&time)
 }
 
 #[expect(unsafe_code, reason = "PID 1 invokes the kernel poweroff operation")]
 pub fn poweroff() -> io::Result<()> {
     // SAFETY: sync takes no arguments; reboot takes a valid Linux command.
     unsafe {
-        libc::sync();
-        libc::reboot(libc::RB_POWER_OFF);
+        poweroff_with(
+            || libc::sync(),
+            || {
+                libc::reboot(libc::RB_POWER_OFF);
+                io::Error::last_os_error()
+            },
+        )
     }
-    Err(io::Error::last_os_error())
+}
+
+fn poweroff_with(sync: impl FnOnce(), reboot: impl FnOnce() -> io::Error) -> io::Result<()> {
+    sync();
+    Err(reboot())
 }
 
 #[cfg(test)]

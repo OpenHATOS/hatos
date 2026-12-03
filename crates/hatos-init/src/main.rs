@@ -88,29 +88,32 @@ fn boot_target(cmdline: &str) -> &str {
         }
     })
 }
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    platform::mount_virtual_filesystems()?;
-    let directory = std::path::Path::new(hatos_service::RUNTIME);
-    let socket = control::bind(directory)?;
-    let definitions = hatos_service::load(std::path::Path::new("/etc/hatos/units"))?;
-    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
-    if let Some(epoch) = boot_option(&cmdline, "hatos.clock_unix=")
-        && let Err(error) = epoch
+fn seed_clock_from(
+    cmdline: &str,
+    seed: impl FnOnce(i64) -> std::io::Result<()>,
+) -> Option<std::io::Error> {
+    boot_option(cmdline, "hatos.clock_unix=").and_then(|epoch| {
+        epoch
             .parse::<i64>()
             .map_err(std::io::Error::other)
-            .and_then(process::seed_clock)
-    {
-        eprintln!("HATOS clock: {error}");
-    }
-    let target = boot_target(&cmdline);
-    let mut manager = services::Manager::new(definitions, directory);
-    manager.activate(target, true)?;
-    manager.system_event(&format!("System boot started (target={target})"));
-    let forwarding = boot_option(&cmdline, "hatos.journal_forward=").and_then(|address| {
+            .and_then(seed)
+            .err()
+    })
+}
+
+fn start_forwarding(
+    cmdline: &str,
+    manager: &services::Manager,
+    start: impl FnOnce(
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<journal::Journal>>,
+    ) -> std::io::Result<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+    boot_option(cmdline, "hatos.journal_forward=").and_then(|address| {
         let result = address
             .parse()
             .map_err(std::io::Error::other)
-            .and_then(|endpoint| forward::start(endpoint, std::sync::Arc::clone(&manager.journal)));
+            .and_then(|endpoint| start(endpoint, std::sync::Arc::clone(&manager.journal)));
         match result {
             Ok(progress) => Some(progress),
             Err(error) => {
@@ -120,7 +123,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         }
-    });
+    })
+}
+
+fn finish_shutdown(
+    manager: &services::Manager,
+    progress: Option<&std::sync::atomic::AtomicU64>,
+    wait: impl FnOnce(&std::sync::atomic::AtomicU64, u64),
+    poweroff: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let sequence = manager.system_event("System shutdown complete");
+    if let Some(progress) = progress {
+        wait(progress, sequence);
+    }
+    eprintln!("HATOS system shutdown complete");
+    poweroff()
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    platform::mount_virtual_filesystems()?;
+    let directory = std::path::Path::new(hatos_service::RUNTIME);
+    let socket = control::bind(directory)?;
+    let definitions = hatos_service::load(std::path::Path::new("/etc/hatos/units"))?;
+    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+    if let Some(error) = seed_clock_from(&cmdline, process::seed_clock) {
+        eprintln!("HATOS clock: {error}");
+    }
+    let target = boot_target(&cmdline);
+    let mut manager = services::Manager::new(definitions, directory);
+    manager.activate(target, true)?;
+    manager.system_event(&format!("System boot started (target={target})"));
+    let forwarding = start_forwarding(&cmdline, &manager, forward::start);
     eprintln!("HATOS system manager PID 1 target={target}");
     loop {
         while let Some((pid, status)) = process::reap()? {
@@ -129,12 +162,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control::poll(&socket, &mut manager);
         manager.tick();
         if manager.shutdown_complete() {
-            let sequence = manager.system_event("System shutdown complete");
-            if let Some(progress) = forwarding.as_deref() {
-                forward::flush(progress, sequence);
-            }
-            eprintln!("HATOS system shutdown complete");
-            return process::poweroff().map_err(Into::into);
+            return finish_shutdown(
+                &manager,
+                forwarding.as_deref(),
+                forward::flush,
+                process::poweroff,
+            )
+            .map_err(Into::into);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
