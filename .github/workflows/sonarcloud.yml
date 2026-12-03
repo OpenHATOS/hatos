@@ -20,11 +20,16 @@ jobs:
           fetch-depth: 0 # Sonar needs full history for blame and new-code detection.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Generate Clippy report
         run: |
           mkdir -p build/sonar
           cargo clippy --workspace --all-targets --message-format=json > build/sonar/clippy-report.json || true
+      - name: Generate coverage report
+        run: |
+          mkdir -p build/sonar
+          cargo llvm-cov --workspace --locked --lcov --output-path build/sonar/lcov.info
       - uses: SonarSource/sonarqube-scan-action@v5
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

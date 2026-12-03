@@ -31,6 +31,11 @@ check:
     cargo test --workspace --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
+# Generate LCOV coverage for SonarCloud (needs cargo-llvm-cov and llvm-tools-preview).
+coverage:
+    mkdir -p build/sonar
+    cargo llvm-cov --workspace --locked --lcov --output-path build/sonar/lcov.info
+
 # Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip.
 smoke-wayland: build
     python3 scripts/smoke-wayland.py

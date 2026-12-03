@@ -244,12 +244,13 @@ described in [SECURITY.md](SECURITY.md).
 
 Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
 `.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
-(`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan needs
-the repository secret `SONAR_TOKEN`, a SonarCloud project under the
-`kerryhatcher` organization, and the CodeRabbit
-GitHub app must be installed on the repository. Neither service has been run
-against this repository yet; the SonarCloud Rust analysis and Clippy import
-property are untested.
+(`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
+uploads Clippy findings and `cargo llvm-cov` LCOV coverage (`just coverage`
+reproduces the coverage report locally). It needs the repository secret
+`SONAR_TOKEN`, the SonarCloud project `kerryhatcher_hatos` with automatic analysis
+turned off, and the CodeRabbit GitHub app on the repository. The scan runs in CI;
+whether SonarCloud applies the Clippy and LCOV reports to Rust files is not yet
+confirmed, and the default quality gate requires 80% coverage of new code.
 
 Questions and bug reports go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
