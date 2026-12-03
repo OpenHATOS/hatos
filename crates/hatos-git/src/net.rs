@@ -36,21 +36,32 @@ fn validate_raw_url(raw: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_config_url(repo: &gix::Repository, name: &str) -> Result<()> {
+// gitoxide parses URLs before exposing them, losing an empty userinfo marker.
+// Recover the selected raw spelling using its trust filter and reset rules, then
+// reproduce its rewrite on the parsed spelling and verify against its result.
+fn validate_config_url(repo: &gix::Repository, name: &str, effective: &gix::Url) -> Result<()> {
     let config = repo.config_snapshot();
-    let raw = config
+    let values = config
         .plumbing()
-        .values::<gix::bstr::BString>(&format!("remote.{name}.url"))
-        .ok()
-        .and_then(|v| v.into_iter().next())
+        .strings_filter(
+            &format!("remote.{name}.url"),
+            gix::config::section::is_trusted,
+        )
+        .ok_or_else(|| Error::msg("remote has no URL"))?;
+    let raw = values
+        .iter()
+        .rev()
+        .take_while(|v| !v.is_empty())
+        .last()
         .ok_or_else(|| Error::msg("remote has no URL"))?;
     let raw = raw.to_str().map_err(|_| Error::msg("unsupported URL"))?;
-    validate_raw_url(raw)?;
-    let normalized = gix::url::parse(raw)
-        .map_err(|_| Error::msg("unsupported URL"))?
-        .to_bstring();
-    let mut selected: Option<(usize, String)> = None;
-    if let Some(sections) = config.plumbing().sections_by_name("url") {
+    let parsed = gix::url::parse(raw).map_err(|_| Error::msg("unsupported URL"))?;
+    let normalized = parsed.to_bstring();
+    let mut selected: Option<(usize, gix::bstr::BString)> = None;
+    if let Some(sections) = config
+        .plumbing()
+        .sections_by_name_and_filter("url", gix::config::section::is_trusted)
+    {
         for section in sections {
             let Some(base) = section.header().subsection_name() else {
                 continue;
@@ -61,22 +72,26 @@ fn validate_config_url(repo: &gix::Repository, name: &str) -> Result<()> {
                 {
                     let mut rewritten = base.to_vec();
                     rewritten.extend_from_slice(&normalized[prefix.len()..]);
-                    selected = Some((
-                        prefix.len(),
-                        String::from_utf8(rewritten).map_err(|_| Error::msg("unsupported URL"))?,
-                    ));
+                    selected = Some((prefix.len(), rewritten.into()));
                 }
             }
         }
     }
-    if let Some((_, rewritten)) = selected {
-        validate_raw_url(&rewritten)?;
+    let spelling = selected
+        .as_ref()
+        .map_or(raw.as_bytes(), |(_, url)| url.as_slice());
+    let spelling = std::str::from_utf8(spelling).map_err(|_| Error::msg("unsupported URL"))?;
+    validate_raw_url(spelling)?;
+    let reconstructed = gix::url::parse(spelling).map_err(|_| Error::msg("unsupported URL"))?;
+    if &reconstructed != effective {
+        return Err(Error::msg(
+            "unsupported URL: effective remote URL could not be verified",
+        ));
     }
-    Ok(())
+    validate_url(effective)
 }
 
 fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remote::fetch::Outcome> {
-    validate_config_url(repo, name)?;
     let config = repo.config_snapshot();
     if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
         || config.boolean("http.sslVerify") == Some(false)
@@ -91,22 +106,13 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
             "custom CA files are not supported; hgit trusts only the built-in Mozilla roots",
         ));
     }
-    let raw = repo
-        .try_find_remote_without_url_rewrite(name)
-        .ok_or_else(|| Error::msg("unknown remote"))?
-        .map_err(|_| Error::msg("invalid remote configuration"))?;
-    validate_url(
-        raw.url(gix::remote::Direction::Fetch)
-            .ok_or_else(|| Error::msg("remote has no URL"))?,
-    )?;
     let remote = repo
         .find_remote(name)
         .map_err(|_| Error::msg(format!("unknown remote '{name}'")))?;
-    validate_url(
-        remote
-            .url(gix::remote::Direction::Fetch)
-            .ok_or_else(|| Error::msg("remote has no URL"))?,
-    )?;
+    let effective = remote
+        .url(gix::remote::Direction::Fetch)
+        .ok_or_else(|| Error::msg("remote has no URL"))?;
+    validate_config_url(repo, name, effective)?;
     let remote = if clone {
         remote.with_fetch_tags(gix::remote::fetch::Tags::All)
     } else {
@@ -473,12 +479,12 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
     for name in repo.remote_names() {
         let name = name.to_string();
         let remote = repo
-            .try_find_remote_without_url_rewrite(name.as_str())
+            .try_find_remote(name.as_str())
             .ok_or_else(|| Error::msg("unknown remote"))?
             .map_err(|_| Error::msg("invalid remote configuration"))?;
         let url = remote
             .url(gix::remote::Direction::Fetch)
-            .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name).is_ok())
+            .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name, u).is_ok())
             .map(|u| u.to_bstring().to_string());
         result.push(Remote { name, url });
     }

@@ -136,13 +136,72 @@ fn empty_userinfo_is_rejected_before_normalization() {
             String::from_utf8_lossy(&run(&["remote", "-v"]).stdout)
                 .contains("<unsupported URL hidden>")
         );
-        assert!(!run(&["fetch", "origin"]).status.success());
+        let out = run(&["fetch", "origin"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported URL:"));
         let config = format!(
             "[remote \"origin\"]\n url = https://alias/r\n fetch = +refs/heads/*:refs/remotes/origin/*\n[url \"{url}\"]\n insteadOf = https://alias/\n"
         );
         std::fs::write(temp.path().join(".git/config"), config).unwrap();
-        assert!(!run(&["fetch", "origin"]).status.success());
+        let out = run(&["fetch", "origin"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported URL:"));
     }
+}
+
+#[test]
+fn effective_fetch_url_obeys_resets_precedence_and_rewrites() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    let global = temp.path().join(".gitconfig");
+    let local = temp.path().join(".git/config");
+    std::fs::write(
+        &global,
+        "[remote \"origin\"]\n url = http://safe.invalid/global\n",
+    )
+    .unwrap();
+    for bad in [
+        "https://@example.invalid/r",
+        "https://user@example.invalid/r",
+        "https://example.invalid/r?q",
+        "https://example.invalid/r#f",
+    ] {
+        std::fs::write(&local, format!("[remote \"origin\"]\n url =\n url = \"{bad}\"\n url = http://safe.invalid/second\n fetch = +refs/heads/*:refs/remotes/origin/*\n")).unwrap();
+        let out = run(&["fetch", "origin"]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("unsupported URL:"),
+            "{bad}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run(&["remote", "-v"]).stdout)
+                .contains("<unsupported URL hidden>")
+        );
+    }
+    std::fs::write(
+        &global,
+        "[remote \"origin\"]\n url = https://user@example.invalid/r\n",
+    )
+    .unwrap();
+    std::fs::write(&local, "[remote \"origin\"]\n url =\n url = http://safe.invalid/first\n url = https://user@example.invalid/second\n").unwrap();
+    let out = run(&["remote", "-v"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("http://safe.invalid/first"));
+    std::fs::write(&local, "[remote \"origin\"]\n url =\n url = https://alias/r\n[url \"https://example.invalid/new/\"]\n insteadOf = https://alias/\n").unwrap();
+    let out = run(&["remote", "-v"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("https://example.invalid/new/r"));
 }
 
 #[test]
