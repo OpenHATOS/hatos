@@ -96,7 +96,7 @@ impl Session {
         }
     }
 
-    fn read_screen(&mut self, app: &App) -> io::Result<bool> {
+    fn pump(&mut self, app: &App) -> io::Result<bool> {
         let mut buffer = [0; BUFFER_SIZE];
         let mut changed = false;
         let mut closed = false;
@@ -119,12 +119,7 @@ impl Session {
             }
         }
         if changed {
-            let view = screen_view(self.screen.screen());
-            let rows: Vec<slint::SharedString> = view.rows.into_iter().map(Into::into).collect();
-            app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
-            app.set_cursor_row(i32::from(view.cursor_row));
-            app.set_cursor_column(i32::from(view.cursor_column));
-            app.set_cursor_visible(view.cursor_visible);
+            read_screen(self.screen.screen(), app);
         }
         if !closed && !self.input.is_empty() {
             self.flush_input()?;
@@ -252,6 +247,15 @@ fn screen_view(screen: &vt100::Screen) -> ScreenView {
     }
 }
 
+fn read_screen(screen: &vt100::Screen, app: &App) {
+    let view = screen_view(screen);
+    let rows: Vec<slint::SharedString> = view.rows.into_iter().map(Into::into).collect();
+    app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
+    app.set_cursor_row(i32::from(view.cursor_row));
+    app.set_cursor_column(i32::from(view.cursor_column));
+    app.set_cursor_visible(view.cursor_visible);
+}
+
 pub fn install(app: &App) {
     CONSOLE.with_borrow_mut(|slot| {
         let mut console = Console {
@@ -281,7 +285,7 @@ pub fn update() {
         let (Some(app), Some(session)) = (console.window.upgrade(), &mut console.session) else {
             return;
         };
-        let message = match session.read_screen(&app) {
+        let message = match session.pump(&app) {
             Ok(false) => return,
             Ok(true) => "Session ended. Press Enter to start a new shell.".to_owned(),
             Err(error) => format!("Terminal I/O: {error}. Press Enter to start a new shell."),
