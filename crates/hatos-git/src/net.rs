@@ -430,6 +430,41 @@ mod tests {
         );
         run(
             root,
+            &["--git-dir=r.git", "update-ref", "-d", "refs/heads/HEAD"],
+        );
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "refs/heads/HEAD/nested",
+                object.trim(),
+            ],
+        );
+        let nested = clone(&server.url, Some(std::path::Path::new("nested")), root).unwrap();
+        assert!(
+            nested
+                .repo
+                .find_reference("refs/remotes/origin/HEAD/nested")
+                .is_ok()
+        );
+        assert!(
+            nested
+                .repo
+                .find_reference("refs/remotes/origin/HEAD")
+                .is_err()
+        );
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "-d",
+                "refs/heads/HEAD/nested",
+            ],
+        );
+        run(
+            root,
             &[
                 "--git-dir=r.git",
                 "symbolic-ref",
@@ -783,7 +818,13 @@ pub fn clone(
             let remote_head: gix::refs::FullName = format!("refs/remotes/origin/{branch}")
                 .try_into()
                 .map_err(|_| Error::msg("invalid default branch"))?;
-            if repo.find_reference("refs/remotes/origin/HEAD").is_err() {
+            let head_namespace_taken = outcome.ref_map.mappings.iter().any(|mapping| {
+                mapping
+                    .remote
+                    .as_name()
+                    .is_some_and(|name| name.starts_with(b"refs/heads/HEAD/"))
+            });
+            if !head_namespace_taken && repo.find_reference("refs/remotes/origin/HEAD").is_err() {
                 repo.edit_reference(RefEdit {
                     name: "refs/remotes/origin/HEAD"
                         .try_into()

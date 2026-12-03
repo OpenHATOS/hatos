@@ -99,6 +99,8 @@ session inside the QEMU guest.
 - Clone checks staging and existing destination directory identities before
   publication or recursive cleanup. Operations are not fully handle-relative;
   concurrent replacement between a check and a path operation remains possible.
+- Clone omits its synthetic remote HEAD alias when a remote branch occupies
+  that name or its namespace.
 - Protocol version 0 and 1 discovery headers follow the current gitoxide
   transport behavior. Linked-worktree and included remote configuration and
   distinct push URLs are not fully supported. A stalled response body has no
