@@ -6,22 +6,8 @@ out="$root/build/linux-qemu"
 cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 guest_tools="$root/build/guest-tools"
-cargo install --config "$root/.cargo/config.toml" --locked --version '=0.5.0' --target aarch64-unknown-linux-musl \
-    --root "$guest_tools" --target-dir "$root/target/guest-tools" brush-shell
-# Select applets that build with the guest toolchain without a C sysroot.
-coreutils_applets=(
-    arch base32 base64 basename basenc cat chmod comm
-    cp csplit cut date dd dir dircolors dirname du echo env expand expr
-    factor false fmt fold head hostid join link ln ls mkdir mktemp mv
-    nl numfmt od paste pathchk pr printenv printf ptx pwd readlink realpath
-    rm rmdir seq shred shuf
-    sleep sort split stat sum tac tail tee test touch tr true truncate tsort
-    tty uname unexpand uniq unlink vdir wc whoami yes
-)
-coreutils_features=$(IFS=,; printf '%s' "${coreutils_applets[*]}")
-cargo install --config "$root/.cargo/config.toml" --locked --version '=0.13.0' \
-    --target aarch64-unknown-linux-musl --root "$guest_tools" --target-dir "$root/target/guest-tools" \
-    --no-default-features --features "$coreutils_features" coreutils
+source "$root/scripts/guest-tools.sh"
+install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST

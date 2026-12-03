@@ -31,9 +31,9 @@ check:
     cargo test --workspace --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Verify guest packages that have been made C-free still compile no C code.
+# Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-graphics hatos-init hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-telemetry hatos-ui hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-graphics hatos-init hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-telemetry hatos-ui hatosctl
 
 # Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip.
 smoke-wayland: build
