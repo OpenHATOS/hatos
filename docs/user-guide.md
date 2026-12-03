@@ -106,4 +106,4 @@ Run `/bin/hatosctl status` in the Console or SSH shell to inspect PID 1 units.
 Graphics and SSH are independent services. Restarting graphics closes its apps;
 use Super to switch apps without losing state. See [services and targets](services.md).
 
-The clock displays `--:--:--` when guest uptime is unavailable or cannot be parsed.
+The clock displays `--:--:--` when guest uptime is unavailable or its first token is malformed. Valid fractional seconds are truncated; zero displays `00:00:00`.

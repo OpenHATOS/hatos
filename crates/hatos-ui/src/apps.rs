@@ -31,12 +31,16 @@ fn launcher_status(running: &str, catalog: &[hatos_apps::AppSpec]) -> String {
     format!("{catalog_len} applications / {count} running. Click to launch or resume.")
 }
 fn parse_uptime(text: &str) -> Option<u64> {
-    text.split_whitespace()
-        .next()?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+    let token = text.split_whitespace().next()?;
+    let (seconds, fraction) = token.split_once('.').unwrap_or((token, "0"));
+    if seconds.is_empty()
+        || fraction.is_empty()
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    seconds.parse().ok()
 }
 fn format_uptime(seconds: u64) -> String {
     format!(
@@ -258,6 +262,8 @@ mod tests {
         #[test]
         fn uptime_unreadable_is_not_displayed_as_zero() {
             assert_eq!(uptime_display(None), "--:--:--");
+            assert_eq!(uptime_display(Some("0.bad 0.00")), "--:--:--");
+            assert_eq!(uptime_display(Some("0.00 0.00")), "00:00:00");
         }
         #[test]
         fn launcher_status_uses_catalog_length() {
