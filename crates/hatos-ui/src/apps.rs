@@ -132,7 +132,8 @@ pub fn update(app: &App, role: &str) {
             app.set_entries(entries());
             app.set_running_snapshot(snapshot.clone().into());
         }
-        app.set_launch_status(launcher_status(&snapshot).into());
+        let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
+        app.set_launch_status(launcher_status(&running).into());
     }
     if role == "clock" {
         let uptime = fs::read_to_string("/proc/uptime").ok();
@@ -163,11 +164,11 @@ mod tests {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_secs(1)))
                 .unwrap();
-            for id in ["notes", "launcher"] {
+            for (id, expected) in [("notes", &b"notes"[..]), ("launcher", &b"launcher"[..])] {
                 request_to(&path, id).unwrap();
                 let mut buf = [0; 64];
                 let n = socket.recv(&mut buf).unwrap();
-                assert_eq!(&buf[..n], id.as_bytes());
+                assert_eq!(&buf[..n], expected);
             }
         }
         #[test]
@@ -193,7 +194,7 @@ mod tests {
         fn format_uptime_examples() {
             assert_eq!(format_uptime(0), "00:00:00");
             assert_eq!(format_uptime(3661), "01:01:01");
-            assert_eq!(format_uptime(360000), "100:00:00");
+            assert_eq!(format_uptime(360_000), "100:00:00");
         }
         #[test]
         fn directory_listing_is_sorted_and_capped_at_16_entries() {
@@ -229,7 +230,7 @@ mod tests {
             assert!(request_to(&dir.path().join("missing"), "notes").is_err());
         }
         #[test]
-        fn parse_running_ignores_malformed_lines() {
+        fn parse_running_characterizes_malformed_lines_and_duplicates() {
             let parsed = parse_running("\nmissing\nnotes 10\nnotes 20\n clock 30\nclock  40\n");
             assert_eq!(parsed.get("missing"), None);
             assert_eq!(parsed.get("notes"), Some(&"10"));

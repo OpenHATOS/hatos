@@ -140,14 +140,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             state: wayland_client::WEnum::Value(pressed),
             ..
         } = event
-        {
-            if let Some(event) = key_event(
+            && let Some(event) = key_event(
                 key,
                 pressed == wl_keyboard::KeyState::Pressed,
                 &mut state.shift,
-            ) {
-                state.window.dispatch_event(event);
-            }
+            )
+        {
+            state.window.dispatch_event(event);
         }
     }
 }
