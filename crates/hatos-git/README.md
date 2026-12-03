@@ -71,9 +71,10 @@ session inside the QEMU guest.
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
   roots. Custom CA files and disabling certificate verification are refused.
-  URLs with userinfo, queries or fragments are rejected before normalization,
-  including the effective configured and rewritten fetch URL, which is also used
-  for `remote -v` and hidden if unsupported. Percent-encoded
+  The selected configured fetch URL and its rewritten URL are both rejected if
+  they contain userinfo (including empty userinfo), queries or fragments. The
+  effective URL is used for `remote -v`; unsupported or invalid URLs are hidden
+  without preventing other remotes from being listed. Percent-encoded
   path characters are accepted as path data.
 - **Missing commands:** merge, rebase, reset, restore, stash, tag, rm, mv,
   amend, cherry-pick, blame, and `diff` between two commits.

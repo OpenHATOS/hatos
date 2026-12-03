@@ -150,6 +150,57 @@ fn empty_userinfo_is_rejected_before_normalization() {
 }
 
 #[test]
+fn clean_rewrite_does_not_hide_original_empty_userinfo_from_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    std::fs::write(temp.path().join(".git/config"), "[remote \"origin\"]\n url = https://@alias/r\n fetch = +refs/heads/*:refs/remotes/origin/*\n[url \"https://example.invalid/\"]\n insteadOf = https://alias/\n").unwrap();
+    let listing = run(&["remote", "-v"]);
+    assert!(listing.status.success());
+    assert!(String::from_utf8_lossy(&listing.stdout).contains("<unsupported URL hidden>"));
+    let fetch = run(&["fetch", "origin"]);
+    assert!(!fetch.status.success());
+    assert!(String::from_utf8_lossy(&fetch.stderr).contains("unsupported URL:"));
+}
+
+#[test]
+fn invalid_rewrite_does_not_abort_other_remote_listing() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    std::fs::write(temp.path().join(".git/config"), "[remote \"bad\"]\n url = https://alias/r\n[remote \"good\"]\n url = https://example.invalid/good\n[url \"https://secret@[invalid/\"]\n insteadOf = https://alias/\n").unwrap();
+    let listing = run(&["remote", "-v"]);
+    assert!(listing.status.success());
+    let text = String::from_utf8_lossy(&listing.stdout);
+    assert!(text.contains("bad\t<unsupported URL hidden>"));
+    assert!(text.contains("good\thttps://example.invalid/good"));
+    assert!(!text.contains("secret"));
+    assert!(!run(&["fetch", "bad"]).status.success());
+}
+
+#[test]
 fn effective_fetch_url_obeys_resets_precedence_and_rewrites() {
     let temp = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {

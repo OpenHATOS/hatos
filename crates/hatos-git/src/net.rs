@@ -55,6 +55,7 @@ fn validate_config_url(repo: &gix::Repository, name: &str, effective: &gix::Url)
         .last()
         .ok_or_else(|| Error::msg("remote has no URL"))?;
     let raw = raw.to_str().map_err(|_| Error::msg("unsupported URL"))?;
+    validate_raw_url(raw)?;
     let parsed = gix::url::parse(raw).map_err(|_| Error::msg("unsupported URL"))?;
     let normalized = parsed.to_bstring();
     let mut selected: Option<(usize, gix::bstr::BString)> = None;
@@ -515,12 +516,38 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
         let name = name.to_string();
         let remote = repo
             .try_find_remote(name.as_str())
-            .ok_or_else(|| Error::msg("unknown remote"))?
-            .map_err(|_| Error::msg("invalid remote configuration"))?;
-        let url = remote
-            .url(gix::remote::Direction::Fetch)
-            .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name, u).is_ok())
-            .map(|u| u.to_bstring().to_string());
+            .ok_or_else(|| Error::msg("unknown remote"))?;
+        let url = match remote {
+            Ok(remote) => remote
+                .url(gix::remote::Direction::Fetch)
+                .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name, u).is_ok())
+                .map(|u| u.to_bstring().to_string()),
+            Err(_)
+                if repo
+                    .try_find_remote_without_url_rewrite(name.as_str())
+                    .is_some_and(|r| r.is_ok())
+                    || {
+                        let config = repo.config_snapshot();
+                        config
+                            .plumbing()
+                            .strings_filter(
+                                &format!("remote.{name}.url"),
+                                gix::config::section::is_trusted,
+                            )
+                            .and_then(|values| {
+                                values
+                                    .into_iter()
+                                    .rev()
+                                    .take_while(|v| !v.is_empty())
+                                    .last()
+                            })
+                            .is_some_and(|raw| gix::url::parse(raw.as_bstr()).is_err())
+                    } =>
+            {
+                None
+            }
+            Err(_) => return Err(Error::msg("invalid remote configuration")),
+        };
         result.push(Remote { name, url });
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
