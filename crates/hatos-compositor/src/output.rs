@@ -198,6 +198,22 @@ mod tests {
         use super::*;
         use proptest::prelude::*;
         #[test]
+        fn cursor_edge_contact_preserves_cursor_but_one_pixel_overlap_redraws() {
+            let cache = vec![0x55; FRAME_BYTES];
+            for (damage, redraw) in [
+                (Rect::clip(109, 100, 1, 1).unwrap(), true),
+                (Rect::clip(110, 100, 1, 1).unwrap(), false),
+            ] {
+                let mut fb = vec![0x22; FRAME_BYTES];
+                present(&mut fb, &cache, &[damage], (100.0, 100.0)).unwrap();
+                let at = 100 * STRIDE + 100 * 2;
+                assert_eq!(
+                    &fb[at..at + 2],
+                    if redraw { &[0, 0] } else { &[0x22, 0x22] }
+                );
+            }
+        }
+        #[test]
         fn cursor_rect_handles_nan_negative_and_infinite_positions() {
             let fallback = Rect {
                 x: 0,
@@ -255,7 +271,10 @@ mod tests {
                     }
                 }
                 let cursor = cursor_rect((f64::from(x), f64::from(y)));
-                if damage.iter().any(|r| r.intersects(cursor)) {
+                if damage.iter().any(|r| {
+                    (r.x..r.x + r.width).any(|px| (cursor.x..cursor.x + cursor.width).contains(&px))
+                        && (r.y..r.y + r.height).any(|py| (cursor.y..cursor.y + cursor.height).contains(&py))
+                }) {
                     for cy in 0..cursor.height {
                         for cx in 0..cursor.width {
                             let at = (cursor.y + cy) * STRIDE + (cursor.x + cx) * 2;

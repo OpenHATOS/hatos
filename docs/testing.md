@@ -170,6 +170,8 @@ crates. The added positive test covers the 128-unit and 96-character validation
 boundaries that initially survived. The remaining survivors are listed below;
 survival indicates a gap in these runs, not necessarily a production defect.
 
+The compositor pixel oracle now computes overlap independently from occupied pixels and includes edge-contact and one-pixel-overlap cases. The mutation results below predate those cases.
+
 **hatos-graphics:** 15 missed, 46 caught, 2 unviable.
 
 - `crates/hatos-graphics/src/lib.rs:9:33: replace * with +`
