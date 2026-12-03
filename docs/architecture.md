@@ -67,6 +67,11 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-shell` | Binary | Built-in commands and external command execution |
 | `hatos-telemetry` | Library | Reading and interpreting guest kernel measurements |
 
+The SSH server starts `/bin/brush` for interactive and remote commands.
+The guest image packages Brush and the uutils multicall binary alongside the
+workspace binaries. See [networking and SSH](networking-ssh.md) for their versions
+and behavior.
+
 Build scripts, kernel configuration, and launch recipes remain outside Cargo.
 The [crate tutorial](creating-crates.md) explains when to add a library, binary,
 or startup integration.

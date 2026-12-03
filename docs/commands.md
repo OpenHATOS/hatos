@@ -30,9 +30,11 @@ The GUI recipes require a graphical host session. Headless tests use QEMU's
 to `build/qemu-gui.pid`. See [troubleshooting](troubleshooting.md) before acting
 on a PID file, since stale PIDs can be reused.
 
-## Guest shell commands
+## Serial and graphical diagnostic commands
 
-The implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
+For the SSH terminal and uutils commands, see [networking and SSH](networking-ssh.md).
+
+The diagnostic interpreter implementation is [hatos-shell](../crates/hatos-shell/src/main.rs).
 
 | Command | Behavior |
 | --- | --- |
@@ -76,11 +78,8 @@ cargo run --locked -p hatos-shell -- --command 'echo hello'
 This is a host process: `uname`, memory, and filesystem reads refer to the host
 when run this way. It is not evidence about the VM.
 
-One-command mode reports an execution error on stderr but currently returns
-normally afterward. A successful process exit status alone is not a reliable
-way to detect command-level failure; inspect its output or improve that API
-before using it for automation. `exit` is only specially handled by the
-interactive loop, not by one-command mode.
+One-command mode reports execution errors on stderr and returns a failure
+status. The diagnostic interpreter handles `exit` only in its interactive loop.
 
 Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
 

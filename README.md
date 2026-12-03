@@ -158,7 +158,9 @@ rendering and sampling pause while hidden.
 
 QEMU forwards localhost port 2222 to guest port 22. With a VM running,
 run `just ssh` from another terminal. The Rust SSH server supports
-public-key login, remote commands, and an interactive PTY shell. See
+public-key login and runs Brush for remote commands and interactive terminals.
+Brush supports line editing, tab completion, and pipelines. The guest ships
+uutils coreutils, including `ls -la`, `sort`, and `uname -a`. See
 [networking and SSH](docs/networking-ssh.md) for keys and limits.
 
 </details>

@@ -10,15 +10,22 @@ use tokio::{
     task::JoinSet,
 };
 
-fn shell_command(command: Option<String>) -> tokio::process::Command {
-    let mut child_command = tokio::process::Command::new("/bin/hatos-shell");
+fn shell_command(command: Option<String>, has_pty: bool) -> tokio::process::Command {
+    let mut child_command = tokio::process::Command::new("/bin/brush");
     child_command
         .kill_on_drop(true)
+        .args(["--noprofile", "--norc", "--no-config"])
+        .env("PATH", "/bin")
+        .env("SHELL", "/bin/brush")
+        .env("PS1", "hatos> ")
+        .env("HISTFILE", "")
         .env("HOME", "/")
         .env("USER", "hatos")
         .current_dir("/");
     if let Some(command) = command {
-        child_command.arg("--command").arg(command);
+        child_command.arg("-c").arg(command);
+    } else if has_pty {
+        child_command.arg("--input-backend=vt");
     }
     child_command
 }
@@ -30,8 +37,10 @@ pub async fn run(
     terminal: Option<(pty::Master, std::fs::File, String)>,
 ) -> io::Result<()> {
     let id = channel.id();
-    let mut child_command = shell_command(command);
-    let (mut ssh_read, mut ssh_write) = tokio::io::split(channel.into_stream());
+    let mut child_command = shell_command(command, terminal.is_some());
+    // Keep the channel open until finish sends the exit status after output drains.
+    let (mut ssh_input, ssh_output) = channel.split();
+    let mut ssh_write = ssh_output.make_writer();
     let mut tasks = JoinSet::new();
     let mut child;
     let outputs;
@@ -46,7 +55,7 @@ pub async fn run(
         drop(child_command);
         let mut input = master.clone();
         tasks.spawn(async move {
-            let result = tokio::io::copy(&mut ssh_read, &mut input).await;
+            let result = tokio::io::copy(&mut ssh_input.make_reader(), &mut input).await;
             let _ = input.write_all(&[4]).await;
             (false, result.map(|_| ()))
         });
@@ -82,7 +91,9 @@ pub async fn run(
         tasks.spawn(async move {
             (
                 false,
-                tokio::io::copy(&mut ssh_read, &mut input).await.map(|_| ()),
+                tokio::io::copy(&mut ssh_input.make_reader(), &mut input)
+                    .await
+                    .map(|_| ()),
             )
         });
         tasks.spawn(async move {

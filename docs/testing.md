@@ -143,7 +143,8 @@ For failures, use [troubleshooting](troubleshooting.md).
 `just smoke-ssh` boots an isolated VM on an ephemeral host port and uses the host
 OpenSSH client against the guest Rust server. It checks pinned host identity,
 authorized and rejected keys/users, remote command failure status, PTY allocation,
-interactive directory state, concurrent connections, and outbound TCP/UDP echo
+interactive directory state, exact exit status, quoting, redirects, pipelines
+with uutils applets, concurrent connections, and outbound TCP/UDP echo
 round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 `build/ssh-smoke-session.txt`, then stops only its own VM. See
 [networking and SSH](networking-ssh.md).

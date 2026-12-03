@@ -49,8 +49,8 @@ try:
         if vm.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Guest network/SSH readiness timeout')
         time.sleep(0.1)
-    version = success(ssh('uname'))
-    if 'Linux version 7.3.7-hatos-qemu' not in version:
+    version = success(ssh('uname -sr'))
+    if 'Linux 7.3.7-hatos-qemu' not in version:
         raise RuntimeError('SSH did not execute inside the expected guest: ' + version)
     network = success(ssh('cat /run/network.ready'))
     if 'address=10.0.2.15/24' not in network or 'gateway=10.0.2.2' not in network:
@@ -63,8 +63,17 @@ try:
         return int(stat.rsplit(')', 1)[1].split()[4])
     if tty_number(plain_stat) != 0 or tty_number(pty_stat) == 0:
         raise RuntimeError('PTY and non-PTY execution did not establish independent sessions')
-    interactive = success(ssh(terminal=True, stdin='echo ssh-interactive-ok\npwd\ncd /proc\npwd\nexit\n'))
-    if interactive.count('ssh-interactive-ok') < 2 or not re.search(r'hatos> /proc\r?\n', interactive):
+    pipeline = success(ssh(
+        """printf '%s\\n' 'two words' alpha | sort | tee '/tmp/ssh smoke' && cat < '/tmp/ssh smoke'"""
+    ))
+    if pipeline.splitlines() != ['alpha', 'two words'] * 2:
+        raise RuntimeError('Quoting, pipeline, or coreutils failed: ' + pipeline)
+    if ssh('exit 42').returncode != 42:
+        raise RuntimeError('SSH did not preserve the shell exit status')
+    interactive = success(ssh(
+        terminal=True, stdin="cd /proc\nprintf 'directory=%s\\n' \"$PWD\"\nexit\n"
+    ))
+    if not re.search(r'directory=/proc\r?\n', interactive):
         raise RuntimeError('Interactive SSH shell or persistent cd failed: ' + interactive)
     with ThreadPoolExecutor(max_workers=3) as pool:
         results = list(pool.map(lambda index: success(ssh(f'echo connection-{index}')).strip(), range(3)))
@@ -111,7 +120,7 @@ try:
         if errors or expected not in response:
             raise RuntimeError(f'Outbound probe failed: {response} {errors}')
     (build / 'ssh-smoke-session.txt').write_text(version + '\n' + network + '\n' + interactive)
-    print('PASS: pinned host key, key-only SSH, exec exit status, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
+    print('PASS: pinned host key, key-only SSH, exec exit status, uutils pipeline, PTY login/cd, concurrent sessions, rejected identities, outbound TCP/UDP')
     print(f'Connected using OpenSSH on 127.0.0.1:{port} and executed uname in the ARM64 guest.')
 finally:
     vm.terminate()
