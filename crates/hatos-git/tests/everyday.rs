@@ -180,7 +180,11 @@ fn revision_diff_matches_git_for_tree_and_worktree() {
             "{}",
             String::from_utf8_lossy(&actual.stderr)
         );
-        assert_eq!(actual.stdout, run("git", args).stdout, "{args:?}");
+        assert_eq!(
+            actual.stdout,
+            support::ok(dir.path(), "git", args).stdout,
+            "{args:?}"
+        );
     }
 }
 
@@ -204,7 +208,11 @@ fn show_matches_git_for_commit_tag_tree_and_blob() {
             "{rev}: {}",
             String::from_utf8_lossy(&actual.stderr)
         );
-        assert_eq!(actual.stdout, run("git", &["show", rev]).stdout, "{rev}");
+        assert_eq!(
+            actual.stdout,
+            support::ok(dir.path(), "git", &["show", rev]).stdout,
+            "{rev}"
+        );
     }
 }
 
@@ -412,7 +420,7 @@ fn review_path_and_index_regressions() {
     fs::create_dir(&sibling).unwrap();
     fs::write(invalid.join("a"), "invalid").unwrap();
     fs::write(sibling.join("a"), "sibling").unwrap();
-    support::ok(p, "git", &["add", "."]);
+    support::ok(p, "git", &["add", "x�/a"]);
     let before = fs::read(p.join(".git/index")).unwrap();
     assert!(
         !support::run(&invalid, env!("CARGO_BIN_EXE_hgit"), &["rm", "a"])
@@ -437,6 +445,7 @@ fn review_restore_rm_and_mv_regressions() {
     fs::write(p.join("d"), "replacement").unwrap();
     support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["rm", "d/a"]);
     assert_eq!(fs::read(p.join("d")).unwrap(), b"replacement");
+    assert_eq!(support::ok(p, "git", &["ls-files"]).stdout, b"");
     support::ok(p, "git", &["add", "-A"]);
     support::ok(p, "git", &["commit", "-m", "new"]);
     fs::remove_file(p.join("d")).unwrap();
@@ -527,10 +536,10 @@ fn review_tags_and_diff_regressions() {
             &format!("160000,{},sub", id.trim()),
         ],
     );
-    assert!(
-        support::run(p, env!("CARGO_BIN_EXE_hgit"), &["diff", "HEAD", "HEAD"])
-            .status
-            .success()
+    let args = &["diff", "HEAD", "HEAD"];
+    assert_eq!(
+        support::ok(p, env!("CARGO_BIN_EXE_hgit"), args).stdout,
+        support::ok(p, "git", args).stdout
     );
 }
 
