@@ -36,7 +36,10 @@ fn signal_group_with(
     if group <= 1 {
         return Err(io::Error::other("refusing to signal init process group"));
     }
-    kill(group, force)
+    match kill(group, force) {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
 }
 #[expect(unsafe_code, reason = "Signal a dedicated service process group")]
 fn kill_group(group: i32, force: bool) -> io::Result<()> {
@@ -44,12 +47,7 @@ fn kill_group(group: i32, force: bool) -> io::Result<()> {
     if unsafe { libc::kill(-group, if force { libc::SIGKILL } else { libc::SIGTERM }) } == 0 {
         return Ok(());
     }
-    let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(error)
-    }
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(test)]
@@ -59,10 +57,14 @@ mod tests {
         use super::*;
         #[test]
         fn signal_group_of_a_dead_group_is_ok() {
-            let child = std::process::Command::new("/bin/true").spawn().unwrap();
-            let pid = child.id();
-            child.wait_with_output().unwrap();
-            assert!(signal_group(pid, false).is_ok());
+            assert!(
+                signal_group_with(42, false, |group, force| {
+                    assert_eq!(group, 42);
+                    assert!(!force);
+                    Err(io::Error::from_raw_os_error(libc::ESRCH))
+                })
+                .is_ok()
+            );
         }
         #[test]
         fn reap_returns_none_when_there_are_no_children() {

@@ -773,11 +773,7 @@ mod tests {
             advance(r);
             let limit = Instant::now() + Duration::from_secs(3);
             loop {
-                while let Some((p, status)) = process::reap().unwrap() {
-                    m.exited(p, status);
-                }
-                if pids.iter().all(|&p| !alive(p)) && m.units["a.service"].state == State::Inactive
-                {
+                if pids.iter().all(|&p| !alive(p)) {
                     break;
                 }
                 assert!(
@@ -787,6 +783,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             fixture.pid = None;
+            while let Some((p, status)) = process::reap().unwrap() {
+                m.exited(p, status);
+            }
             assert_eq!(m.units["a.service"].state, State::Inactive);
         }
         proptest! {
