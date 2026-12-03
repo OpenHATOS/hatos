@@ -5,7 +5,8 @@ use crate::{
     KERNEL_VERSION, arch, drivers,
     ipc::{self, Pipe, UnixSocket},
     mm,
-    sync::IrqSpinLock,
+    net::{self, InetSocket},
+    sync::{IrqSpinLock, SpinLock},
 };
 use alloc::{
     collections::BTreeMap,
@@ -212,6 +213,7 @@ pub enum FileObject {
     PipeRead(Arc<IrqSpinLock<Pipe>>),
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
     UnixSocket(Arc<IrqSpinLock<UnixSocket>>),
+    InetSocket(Arc<SpinLock<InetSocket>>),
 }
 
 impl Drop for FileObject {
@@ -241,7 +243,8 @@ impl Drop for FileObject {
             | Self::Null
             | Self::Tty1
             | Self::SyntheticFile { .. }
-            | Self::Dir { .. } => {}
+            | Self::Dir { .. }
+            | Self::InetSocket(_) => {}
         }
     }
 }
@@ -493,6 +496,7 @@ fn generate_proc_bytes(vfs: &VfsState, sub: &str) -> Option<Vec<u8>> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
     if sub == "/" {
         let entries = Vec::from([
@@ -536,6 +540,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "uptime".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 8,
+                name: "net".into(),
+                kind: d_type::DT_DIR,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -543,6 +552,46 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+            },
+            flags,
+        ));
+    }
+    if sub == "/net" {
+        let entries = Vec::from([
+            DirEntry {
+                ino: 8,
+                name: ".".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 1,
+                name: "..".into(),
+                kind: d_type::DT_DIR,
+            },
+            DirEntry {
+                ino: 9,
+                name: "ip".into(),
+                kind: d_type::DT_REG,
+            },
+        ]);
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
+                abs_path: abs_path.to_string(),
+            },
+            flags,
+        ));
+    }
+    if sub == "/net/ip" {
+        let data = net::status_text().into_bytes();
+        let stat = synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
             },
             flags,
         ));
@@ -560,9 +609,17 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
 }
 
 fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    let net_entries: &[(&str, u8)] = if net::has_eth0() {
+        &[("lo", d_type::DT_DIR), ("eth0", d_type::DT_DIR)]
+    } else {
+        &[("lo", d_type::DT_DIR)]
+    };
     let dir_entries: Option<&[(&str, u8)]> = match sub {
         "/" => Some(&[("class", d_type::DT_DIR)]),
-        "/class" => Some(&[("thermal", d_type::DT_DIR)]),
+        "/class" => Some(&[("thermal", d_type::DT_DIR), ("net", d_type::DT_DIR)]),
+        "/class/net" => Some(net_entries),
+        "/class/net/lo" => Some(&[]),
+        "/class/net/eth0" if net::has_eth0() => Some(&[]),
         "/class/thermal" => Some(&[("thermal_zone0", d_type::DT_DIR)]),
         "/class/thermal/thermal_zone0" => {
             Some(&[("type", d_type::DT_REG), ("temp", d_type::DT_REG)])
@@ -711,10 +768,13 @@ pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
             fs.stat(ino)
         }
         MountPoint::Proc => {
-            if sub == "/" {
+            if sub == "/" || sub == "/net" {
                 Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
             } else if sub == "/self/exe" {
                 Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
+            } else if sub == "/net/ip" {
+                let data = net::status_text();
+                Ok(synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len()))
             } else {
                 let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
                 Ok(synthetic_stat(
@@ -726,8 +786,16 @@ pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
             }
         }
         MountPoint::Sys => match sub {
-            "/" | "/class" | "/class/thermal" | "/class/thermal/thermal_zone0" => {
+            "/"
+            | "/class"
+            | "/class/net"
+            | "/class/net/lo"
+            | "/class/thermal"
+            | "/class/thermal/thermal_zone0" => {
                 Ok(synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0))
+            }
+            "/class/net/eth0" if net::has_eth0() => {
+                Ok(synthetic_stat(2, 4, file_mode::S_IFDIR | 0o555, 0))
             }
             "/class/thermal/thermal_zone0/type" => {
                 Ok(synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, 12))
@@ -957,13 +1025,27 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
         FileObject::PipeRead(_) | FileObject::PipeWrite(_) => {
             Ok(synthetic_stat(100, 6, file_mode::S_IFIFO | 0o600, 0))
         }
-        FileObject::UnixSocket(_) => Ok(synthetic_stat(200, 7, file_mode::S_IFSOCK | 0o700, 0)),
+        FileObject::UnixSocket(_) | FileObject::InetSocket(_) => {
+            Ok(synthetic_stat(200, 7, file_mode::S_IFSOCK | 0o700, 0))
+        }
     }
 }
 
 /// Check nonblocking poll readiness bits for an open descriptor (`ppoll`).
 #[must_use]
 pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
+    let inet = {
+        let guard = file.object.lock();
+        if let FileObject::InetSocket(s) = &*guard {
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(sock) = inet {
+        return sock.lock().poll_events(events);
+    }
+
     let mut revents = 0i16;
     match &*file.object.lock() {
         FileObject::Console => {
@@ -1007,6 +1089,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
                 revents |= poll::POLLOUT;
             }
         }
+        FileObject::InetSocket(_) => unreachable!(),
     }
     revents
 }
@@ -1016,6 +1099,18 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
 /// # Errors
 /// Returns `-EAGAIN`, `-EISDIR`, or `-EBADF`.
 pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
+    let inet = {
+        let guard = file.object.lock();
+        if let FileObject::InetSocket(s) = &*guard {
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(sock) = inet {
+        return sock.lock().try_recv(dst).map(|(n, _)| n);
+    }
+
     let mut obj = file.object.lock();
     match &mut *obj {
         FileObject::Console => {
@@ -1053,6 +1148,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         }
         FileObject::PipeWrite(_) => Err(-errno::EBADF),
         FileObject::UnixSocket(sock) => sock.lock().try_recv(dst).map(|(n, _)| n),
+        FileObject::InetSocket(_) => unreachable!(),
     }
 }
 
@@ -1061,16 +1157,27 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
 /// # Errors
 /// Returns `-EAGAIN`, `-EPIPE`, `-ENOSPC`, or `-EBADF`.
 pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
-    if matches!(&*file.object.lock(), FileObject::Console) {
-        // Write to PL011 without holding any IRQ-disabling lock so RX IRQ 57
-        // stays active across slow 115200-baud TX FIFO waits.
-        drivers::pl011::write_bytes(src);
-        return Ok(src.len());
+    let fast_path = {
+        let guard = file.object.lock();
+        match &*guard {
+            FileObject::Console => Some(None),
+            FileObject::InetSocket(s) => Some(Some(s.clone())),
+            _ => None,
+        }
+    };
+    if let Some(target) = fast_path {
+        return match target {
+            None => {
+                drivers::pl011::write_bytes(src);
+                Ok(src.len())
+            }
+            Some(sock) => sock.lock().try_send(src, None),
+        };
     }
 
     let mut obj = file.object.lock();
     match &mut *obj {
-        FileObject::Console => unreachable!(),
+        FileObject::Console | FileObject::InetSocket(_) => unreachable!(),
         FileObject::Null | FileObject::Tty1 => Ok(src.len()),
         FileObject::MemFile { mount, ino, offset } => {
             let mut guard = VFS.lock();

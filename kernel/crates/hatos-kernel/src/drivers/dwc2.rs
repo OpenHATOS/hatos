@@ -9,7 +9,7 @@
     reason = "DWC2 USB host controller uses volatile MMIO registers and cache-flushed DMA buffers"
 )]
 
-use crate::{arch, kprintln, mm, sync::IrqSpinLock};
+use crate::{arch, kprintln, mm, sync::SpinLock};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_core::dtb::DEFAULT_DWC2_BASE;
@@ -156,11 +156,11 @@ struct DmaWorkspace {
 }
 
 static DWC2_VA: AtomicUsize = AtomicUsize::new(0);
-static USB_LOCK: IrqSpinLock<DmaWorkspace> = IrqSpinLock::new(DmaWorkspace {
+static USB_LOCK: SpinLock<DmaWorkspace> = SpinLock::new(DmaWorkspace {
     setup: [0; 64],
     data: [0; DMA_BUF_LEN],
 });
-static DEVICES: IrqSpinLock<Vec<UsbDeviceInfo>> = IrqSpinLock::new(Vec::new());
+static DEVICES: SpinLock<Vec<UsbDeviceInfo>> = SpinLock::new(Vec::new());
 
 fn dwc2_base() -> usize {
     DWC2_VA.load(Ordering::Acquire)

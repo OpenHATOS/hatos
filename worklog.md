@@ -472,3 +472,36 @@ frame framing over DWC2 Bulk OUT EP 2 / Bulk IN EP 1).
     1.5–2.5 s after PHY reset; next step integrates `smoltcp` with continuous
     background polling + DHCPv4 so the Pi acquires a LAN IP as soon as link
     completes auto-negotiation.
+
+---
+
+## 2026-12-03 01:49 EST — Bare-Metal Pi 3 B Ethernet, DHCPv4, Ping, UDP, and TCP Live!
+
+Integrated `smoltcp 0.13.1` (`no_std`, `alloc`, `medium-ethernet`, `proto-ipv4`,
+`proto-dhcpv4`, `socket-tcp`, `socket-udp`, `socket-dhcpv4`, `auto-icmp-echo-reply`)
+in `kernel/crates/hatos-kernel/src/net/mod.rs`, wired `AF_INET` sockets + `SIOC*`
+ioctls (`SIOCGIFFLAGS`, `SIOCSIFFLAGS`, `SIOCSIFADDR`, `SIOCSIFNETMASK`,
+`SIOCADDRT`, `SIOCGIFINDEX`), exposed `/sys/class/net/{lo,eth0}` and
+`/proc/net/ip`, and moved DWC2/SMSC9514/net locks to a non-IRQ-disabling
+`SpinLock` so USB polling never delays PL011 RX or 100 Hz timer IRQs.
+
+Deployed the **246 KiB** `Image-slim` over the XIAO UART bridge in **2.74 s**
+(`921600` baud, `crc32=0x9148b58d`) and verified real copper Ethernet on the
+physical **Raspberry Pi 3 Model B Rev 1.2** on the **very first boot**:
+
+- **DHCPv4 lease acquired from LAN router:**
+  `eth0 ip=192.168.1.91/24 gw=192.168.1.1 dns=192.168.1.1 mac=b8:27:eb:0f:5f:2e link=up`
+- **Service manager:** Unmodified `hatos-net` (`network.service`) transitioned
+  to **`active` (`completed successfully`)** while preserving the real LAN DHCP
+  lease (ignoring QEMU's hardcoded `10.0.2.15` override).
+- **ICMP Ping from host (`192.168.1.199` → `192.168.1.91`):**
+  `4 packets transmitted, 4 received, 0% packet loss, rtt min/avg/max = 5.5/9.5/18.4 ms`.
+- **UDP round-trip (`/bin/hatos-net --udp-probe 192.168.1.199:19999`):**
+  `HOST-UDP-ECHO:HATOS UDP probe` received cleanly on the Pi (`49161 → 19999`).
+- **TCP round-trip (`/bin/hatos-net --probe 192.168.1.199:19999`):**
+  `HOST-TCP-ECHO:HATOS network probe` received cleanly on the Pi (`49162 → 19999`).
+- **Next observation:** Once `network.service` became `active`, PID 1 immediately
+  attempted to start `sshd.service` (`/bin/hatos-sshd`), which hit unimplemented
+  `nr=20` (`epoll_create1`) — giving us a clear roadmap whenever we bring up
+  native SSH on the Rust kernel, plus we can now forward kernel/service logs over
+  UDP or build TFTP/HTTP netboot right on top of this stack!

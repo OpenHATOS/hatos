@@ -1,11 +1,12 @@
-//! IPC system calls (`pipe2`, `AF_UNIX` sockets, `ppoll`).
+//! IPC and networking system calls (`pipe2`, `AF_UNIX`, `AF_INET`, `ppoll`).
 
 use crate::{
     arch::uaccess,
     drivers,
     ipc::{Pipe, UnixSocket},
+    net::InetSocket,
     sched,
-    sync::IrqSpinLock,
+    sync::{IrqSpinLock, SpinLock},
     vfs::{self, FileObject, OpenFile},
 };
 use alloc::{string::String, sync::Arc, vec};
@@ -13,6 +14,11 @@ use kernel_core::{
     abi::{errno, open_flags, poll, sock},
     vfs::normalize_path,
 };
+
+enum AnySocket {
+    Unix(Arc<IrqSpinLock<UnixSocket>>),
+    Inet(Arc<SpinLock<InetSocket>>),
+}
 
 fn current_cwd() -> String {
     sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
@@ -59,12 +65,41 @@ fn write_sockaddr_un(addr_va: u64, addrlen_va: u64, path: Option<&str>) -> Resul
     uaccess::copy_to_user(addrlen_va, &actual_len.to_le_bytes())
 }
 
-fn get_unix_socket(fd: u64) -> Result<(Arc<OpenFile>, Arc<IrqSpinLock<UnixSocket>>), i64> {
+fn read_sockaddr_in(addr_va: u64, addrlen: u64) -> Result<([u8; 4], u16), i64> {
+    if addrlen < 16 {
+        return Err(-errno::EINVAL);
+    }
+    let raw = uaccess::read_user_bytes::<16>(addr_va)?;
+    let family = u16::from_le_bytes([raw[0], raw[1]]);
+    if u64::from(family) != sock::AF_INET {
+        return Err(-errno::EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    let ip = [raw[4], raw[5], raw[6], raw[7]];
+    Ok((ip, port))
+}
+
+fn write_sockaddr_in(addr_va: u64, addrlen_va: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
+    if addr_va == 0 || addrlen_va == 0 {
+        return Ok(());
+    }
+    let cap = u32::from_le_bytes(uaccess::read_user_bytes::<4>(addrlen_va)?) as usize;
+    let mut out = [0u8; 16];
+    out[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    out[2..4].copy_from_slice(&port.to_be_bytes());
+    out[4..8].copy_from_slice(&ip);
+    let copy_len = out.len().min(cap);
+    uaccess::copy_to_user(addr_va, &out[..copy_len])?;
+    uaccess::copy_to_user(addrlen_va, &16u32.to_le_bytes())
+}
+
+fn get_socket(fd: u64) -> Result<(Arc<OpenFile>, AnySocket), i64> {
     let fd_i32 = i32::try_from(fd).map_err(|_| -errno::EBADF)?;
     let fds = sched::current_fds().ok_or(-errno::EBADF)?;
     let entry = fds.lock().get(fd_i32).ok_or(-errno::EBADF)?;
     let sock = match &*entry.file.object.lock() {
-        FileObject::UnixSocket(s) => s.clone(),
+        FileObject::UnixSocket(s) => AnySocket::Unix(s.clone()),
+        FileObject::InetSocket(s) => AnySocket::Inet(s.clone()),
         _ => return Err(-errno::ENOTSOCK),
     };
     Ok((entry.file, sock))
@@ -102,9 +137,6 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
 }
 
 pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
-    if domain != sock::AF_UNIX {
-        return -errno::EAFNOSUPPORT;
-    }
     let kind = raw_type & 0xff;
     if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM {
         return -errno::EINVAL;
@@ -115,10 +147,15 @@ pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     } else {
         0
     };
-    let file = OpenFile::new(
-        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(UnixSocket::new(kind)))),
-        status,
-    );
+    let obj = match domain {
+        sock::AF_UNIX => FileObject::UnixSocket(Arc::new(IrqSpinLock::new(UnixSocket::new(kind)))),
+        sock::AF_INET => match InetSocket::new(kind) {
+            Ok(inet) => FileObject::InetSocket(Arc::new(SpinLock::new(inet))),
+            Err(err) => return err,
+        },
+        _ => return -errno::EAFNOSUPPORT,
+    };
+    let file = OpenFile::new(obj, status);
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
@@ -162,90 +199,203 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
 }
 
 pub fn sys_bind(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
-    let Ok((_, sock)) = get_unix_socket(fd) else {
-        return -errno::ENOTSOCK;
-    };
-    let path = match read_sockaddr_un(addr_va, addrlen) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if let Err(err) = vfs::create_socket_node(&path) {
-        return err;
-    }
-    if let Err(err) = sock.lock().bind(&path) {
-        let _ = vfs::unlink_path(&path, false);
-        return err;
-    }
-    0
-}
-
-pub fn sys_connect(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
-    let Ok((_, sock)) = get_unix_socket(fd) else {
-        return -errno::ENOTSOCK;
-    };
-    let path = match read_sockaddr_un(addr_va, addrlen) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    sock.lock().connect(&path).map_or_else(|e| e, |()| 0)
-}
-
-pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
-    let (file, sock) = match get_unix_socket(fd) {
+    let (_, sock) = match get_socket(fd) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let peer = loop {
-        sched::check_pending_signals();
-        match sock.lock().try_accept() {
-            Ok(s) => break s,
-            Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => sched::sleep_ns(2_000_000),
-            Err(e) => return e,
+    match sock {
+        AnySocket::Unix(u) => {
+            let path = match read_sockaddr_un(addr_va, addrlen) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            if let Err(err) = vfs::create_socket_node(&path) {
+                return err;
+            }
+            if let Err(err) = u.lock().bind(&path) {
+                let _ = vfs::unlink_path(&path, false);
+                return err;
+            }
+            0
         }
-    };
-    if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, None) {
-        return err;
+        AnySocket::Inet(inet) => {
+            let (ip, port) = match read_sockaddr_in(addr_va, addrlen) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            inet.lock().bind(ip, port).map_or_else(|e| e, |()| 0)
+        }
     }
+}
+
+pub fn sys_listen(fd: u64) -> i64 {
+    let (_, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match sock {
+        AnySocket::Unix(_) => 0,
+        AnySocket::Inet(inet) => inet.lock().listen().map_or_else(|e| e, |()| 0),
+    }
+}
+
+pub fn sys_connect(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
+    let (file, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match sock {
+        AnySocket::Unix(u) => {
+            let path = match read_sockaddr_un(addr_va, addrlen) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            u.lock().connect(&path).map_or_else(|e| e, |()| 0)
+        }
+        AnySocket::Inet(inet) => {
+            let (ip, port) = match read_sockaddr_in(addr_va, addrlen) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let connected = match inet.lock().connect_start(ip, port) {
+                Ok(done) => done,
+                Err(e) => return e,
+            };
+            if connected {
+                return 0;
+            }
+            if file.is_nonblocking() {
+                return -errno::EINPROGRESS;
+            }
+            let deadline = drivers::timer::uptime_ns().saturating_add(10_000_000_000);
+            loop {
+                sched::check_pending_signals();
+                match inet.lock().check_connected() {
+                    Ok(true) => return 0,
+                    Ok(false) => {
+                        if drivers::timer::uptime_ns() >= deadline {
+                            return -errno::ETIMEDOUT;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+    }
+}
+
+pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
+    let (file, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let cloexec = (flags & sock::SOCK_CLOEXEC) != 0;
     let status = if (flags & sock::SOCK_NONBLOCK) != 0 {
         open_flags::O_NONBLOCK
     } else {
         0
     };
-    let peer_file = OpenFile::new(
-        FileObject::UnixSocket(Arc::new(IrqSpinLock::new(peer))),
-        status,
-    );
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+
+    match sock {
+        AnySocket::Unix(u) => {
+            let peer = loop {
+                sched::check_pending_signals();
+                match u.lock().try_accept() {
+                    Ok(s) => break s,
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => {
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            };
+            if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, None) {
+                return err;
+            }
+            let peer_file = OpenFile::new(
+                FileObject::UnixSocket(Arc::new(IrqSpinLock::new(peer))),
+                status,
+            );
+            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+        }
+        AnySocket::Inet(inet) => {
+            let (peer, peer_ip, peer_port) = loop {
+                sched::check_pending_signals();
+                match inet.lock().try_accept() {
+                    Ok(v) => break v,
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => {
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            };
+            if let Err(err) = write_sockaddr_in(addr_va, addrlen_va, peer_ip, peer_port) {
+                return err;
+            }
+            let peer_file = OpenFile::new(
+                FileObject::InetSocket(Arc::new(SpinLock::new(peer))),
+                status,
+            );
+            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+        }
+    }
 }
 
-pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, _flags: u64, addr_va: u64, addrlen: u64) -> i64 {
-    let (file, sock) = match get_unix_socket(fd) {
+pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addrlen: u64) -> i64 {
+    let (file, sock) = match get_socket(fd) {
         Ok(v) => v,
         Err(e) => return e,
-    };
-    let dest = if addr_va != 0 && addrlen > 0 {
-        match read_sockaddr_un(addr_va, addrlen) {
-            Ok(p) => Some(p),
-            Err(e) => return e,
-        }
-    } else {
-        None
     };
     let count = usize::try_from(len).unwrap_or(0).min(64 * 1024);
     let mut kbuf = vec![0u8; count];
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
     }
-    loop {
-        sched::check_pending_signals();
-        match sock.lock().send(&kbuf, dest.as_deref()) {
-            Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
-            Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() => sched::sleep_ns(2_000_000),
-            Err(e) => return e,
+    let dontwait = (flags & 0x40) != 0;
+
+    match sock {
+        AnySocket::Unix(u) => {
+            let dest = if addr_va != 0 && addrlen > 0 {
+                match read_sockaddr_un(addr_va, addrlen) {
+                    Ok(p) => Some(p),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            loop {
+                sched::check_pending_signals();
+                match u.lock().send(&kbuf, dest.as_deref()) {
+                    Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
+        }
+        AnySocket::Inet(inet) => {
+            let dest = if addr_va != 0 && addrlen >= 16 {
+                match read_sockaddr_in(addr_va, addrlen) {
+                    Ok(v) => Some(v),
+                    Err(e) => return e,
+                }
+            } else {
+                None
+            };
+            loop {
+                sched::check_pending_signals();
+                match inet.lock().try_send(&kbuf, dest) {
+                    Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
+                    Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
+                }
+            }
         }
     }
 }
@@ -258,49 +408,123 @@ pub fn sys_recvfrom(
     addr_va: u64,
     addrlen_va: u64,
 ) -> i64 {
-    let (file, sock) = match get_unix_socket(fd) {
+    let (file, sock) = match get_socket(fd) {
         Ok(v) => v,
         Err(e) => return e,
     };
     let count = usize::try_from(len).unwrap_or(0).min(64 * 1024);
     let mut kbuf = vec![0u8; count];
     let dontwait = (flags & 0x40) != 0; // MSG_DONTWAIT
-    let deadline = sock
-        .lock()
-        .rcv_timeout_ns
-        .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
 
-    loop {
-        sched::check_pending_signals();
-        match sock.lock().try_recv(&mut kbuf) {
-            Ok((n, sender)) => {
-                if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
-                    return err;
+    match sock {
+        AnySocket::Unix(u) => {
+            let deadline = u
+                .lock()
+                .rcv_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+            loop {
+                sched::check_pending_signals();
+                match u.lock().try_recv(&mut kbuf) {
+                    Ok((n, sender)) => {
+                        if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
+                            return err;
+                        }
+                        if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, sender.as_deref())
+                        {
+                            return err;
+                        }
+                        return i64::try_from(n).unwrap_or(i64::MAX);
+                    }
+                    Err(e) if e == -errno::EAGAIN => {
+                        if file.is_nonblocking() || dontwait {
+                            return -errno::EAGAIN;
+                        }
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
                 }
-                if let Err(err) = write_sockaddr_un(addr_va, addrlen_va, sender.as_deref()) {
-                    return err;
-                }
-                return i64::try_from(n).unwrap_or(i64::MAX);
             }
-            Err(e) if e == -errno::EAGAIN => {
-                if file.is_nonblocking() || dontwait {
-                    return -errno::EAGAIN;
+        }
+        AnySocket::Inet(inet) => {
+            let deadline = inet
+                .lock()
+                .rcv_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
+            loop {
+                sched::check_pending_signals();
+                match inet.lock().try_recv(&mut kbuf) {
+                    Ok((n, peer)) => {
+                        if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
+                            return err;
+                        }
+                        if let Some((ip, port)) = peer
+                            && let Err(err) = write_sockaddr_in(addr_va, addrlen_va, ip, port)
+                        {
+                            return err;
+                        }
+                        return i64::try_from(n).unwrap_or(i64::MAX);
+                    }
+                    Err(e) if e == -errno::EAGAIN => {
+                        if file.is_nonblocking() || dontwait {
+                            return -errno::EAGAIN;
+                        }
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
+                        sched::sleep_ns(2_000_000);
+                    }
+                    Err(e) => return e,
                 }
-                if let Some(end) = deadline
-                    && drivers::timer::uptime_ns() >= end
-                {
-                    return -errno::EAGAIN;
-                }
-                sched::sleep_ns(2_000_000);
             }
-            Err(e) => return e,
+        }
+    }
+}
+
+pub fn sys_getsockname(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {
+    let (_, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match sock {
+        AnySocket::Unix(_) => {
+            write_sockaddr_un(addr_va, addrlen_va, None).map_or_else(|e| e, |()| 0)
+        }
+        AnySocket::Inet(inet) => {
+            let (ip, port) = inet.lock().local_addr();
+            write_sockaddr_in(addr_va, addrlen_va, ip, port).map_or_else(|e| e, |()| 0)
+        }
+    }
+}
+
+pub fn sys_getpeername(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {
+    let (_, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match sock {
+        AnySocket::Unix(_) => {
+            write_sockaddr_un(addr_va, addrlen_va, None).map_or_else(|e| e, |()| 0)
+        }
+        AnySocket::Inet(inet) => {
+            let Some((ip, port)) = inet.lock().remote else {
+                return -errno::ENOTCONN;
+            };
+            write_sockaddr_in(addr_va, addrlen_va, ip, port).map_or_else(|e| e, |()| 0)
         }
     }
 }
 
 pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen: u64) -> i64 {
-    let Ok((_, sock)) = get_unix_socket(fd) else {
-        return -errno::ENOTSOCK;
+    let (_, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     // SOL_SOCKET = 1, SO_RCVTIMEO = 20 (timeval: { tv_sec: i64, tv_usec: i64 }).
     if level == 1
@@ -311,25 +535,44 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen:
     {
         let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
         let usec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
-        if sec > 0 || usec > 0 {
-            let ns = sec
-                .max(0)
-                .cast_unsigned()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(usec.max(0).cast_unsigned().saturating_mul(1_000));
-            sock.lock().rcv_timeout_ns = Some(ns);
+        let timeout = if sec > 0 || usec > 0 {
+            Some(
+                sec.max(0)
+                    .cast_unsigned()
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(usec.max(0).cast_unsigned().saturating_mul(1_000)),
+            )
         } else {
-            sock.lock().rcv_timeout_ns = None;
+            None
+        };
+        match sock {
+            AnySocket::Unix(u) => u.lock().rcv_timeout_ns = timeout,
+            AnySocket::Inet(inet) => inet.lock().rcv_timeout_ns = timeout,
         }
     }
     0
 }
 
-pub fn sys_shutdown(fd: u64) -> i64 {
-    let Ok((_, sock)) = get_unix_socket(fd) else {
+pub fn sys_getsockopt(fd: u64, _level: u64, _optname: u64, optval_va: u64, optlen_va: u64) -> i64 {
+    if get_socket(fd).is_err() {
         return -errno::ENOTSOCK;
+    }
+    if optval_va != 0 && optlen_va != 0 {
+        let _ = uaccess::copy_to_user(optval_va, &0i32.to_le_bytes());
+        let _ = uaccess::copy_to_user(optlen_va, &4u32.to_le_bytes());
+    }
+    0
+}
+
+pub fn sys_shutdown(fd: u64) -> i64 {
+    let (_, sock) = match get_socket(fd) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
-    sock.lock().close_endpoint();
+    match sock {
+        AnySocket::Unix(u) => u.lock().close_endpoint(),
+        AnySocket::Inet(inet) => inet.lock().shutdown(),
+    }
     0
 }
 

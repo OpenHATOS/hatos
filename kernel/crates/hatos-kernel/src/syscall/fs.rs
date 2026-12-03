@@ -522,9 +522,100 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         let _ = fds.lock().set_cloexec(fd_i32, req == 0x5451);
         return 0;
     }
+    let is_inet = matches!(&*entry.file.object.lock(), FileObject::InetSocket(_));
+    if is_inet {
+        return handle_net_ioctl(req, arg);
+    }
     match &*entry.file.object.lock() {
         // KDSETMODE (0x4b3a) and KDSKBMODE (0x4b45) used by hatos-console / hatos-compositor on /dev/tty1.
         FileObject::Tty1 if req == 0x4b3a || req == 0x4b45 => 0,
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn read_ifname(arg: u64) -> Result<String, i64> {
+    let raw = uaccess::read_user_bytes::<16>(arg)?;
+    let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    core::str::from_utf8(&raw[..nul])
+        .map(String::from)
+        .map_err(|_| -errno::EINVAL)
+}
+
+fn handle_net_ioctl(req: u64, arg: u64) -> i64 {
+    const SIOCADDRT: u64 = 0x890b;
+    const SIOCGIFFLAGS: u64 = 0x8913;
+    const SIOCSIFFLAGS: u64 = 0x8914;
+    const SIOCSIFADDR: u64 = 0x8916;
+    const SIOCSIFNETMASK: u64 = 0x891c;
+    const SIOCGIFINDEX: u64 = 0x8933;
+
+    match req {
+        SIOCGIFFLAGS => {
+            let Ok(name) = read_ifname(arg) else {
+                return -errno::EFAULT;
+            };
+            let flags: i16 = if name == "lo" {
+                0x0049 // IFF_UP | IFF_LOOPBACK | IFF_RUNNING
+            } else if name == "eth0" && crate::net::has_eth0() {
+                0x0043 // IFF_UP | IFF_BROADCAST | IFF_RUNNING
+            } else {
+                return -errno::ENOENT;
+            };
+            uaccess::copy_to_user(arg + 16, &flags.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        SIOCSIFFLAGS => {
+            let Ok(name) = read_ifname(arg) else {
+                return -errno::EFAULT;
+            };
+            if name == "lo" || (name == "eth0" && crate::net::has_eth0()) {
+                0
+            } else {
+                -errno::ENOENT
+            }
+        }
+        SIOCGIFINDEX => {
+            let Ok(name) = read_ifname(arg) else {
+                return -errno::EFAULT;
+            };
+            let idx: i32 = if name == "lo" {
+                1
+            } else if name == "eth0" && crate::net::has_eth0() {
+                2
+            } else {
+                return -errno::ENOENT;
+            };
+            uaccess::copy_to_user(arg + 16, &idx.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        SIOCSIFADDR => {
+            let Ok(name) = read_ifname(arg) else {
+                return -errno::EFAULT;
+            };
+            let Ok(ip) = uaccess::read_user_bytes::<4>(arg + 20) else {
+                return -errno::EFAULT;
+            };
+            crate::net::ioctl_set_ipv4(&name, ip)
+        }
+        SIOCSIFNETMASK => {
+            let Ok(name) = read_ifname(arg) else {
+                return -errno::EFAULT;
+            };
+            let Ok(mask) = uaccess::read_user_bytes::<4>(arg + 20) else {
+                return -errno::EFAULT;
+            };
+            crate::net::ioctl_set_netmask(&name, mask)
+        }
+        SIOCADDRT => {
+            let Ok(gw) = uaccess::read_user_bytes::<4>(arg + 28) else {
+                return -errno::EFAULT;
+            };
+            let dev_ptr = uaccess::read_user_bytes::<8>(arg + 96).map_or(0, u64::from_le_bytes);
+            let ifname = if dev_ptr != 0 {
+                read_ifname(dev_ptr).unwrap_or_else(|_| String::from("eth0"))
+            } else {
+                String::from("eth0")
+            };
+            crate::net::ioctl_set_gateway(&ifname, gw)
+        }
         _ => -errno::ENOTTY,
     }
 }

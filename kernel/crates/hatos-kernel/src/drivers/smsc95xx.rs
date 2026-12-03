@@ -7,7 +7,7 @@ use crate::{
     arch,
     drivers::dwc2::{self, PID_DATA0, SetupPacket, UsbDeviceInfo, UsbError},
     kprintln,
-    sync::IrqSpinLock,
+    sync::SpinLock,
 };
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -72,7 +72,7 @@ struct Smsc95xxState {
     rx_buf: [u8; 2048],
 }
 
-static NIC: IrqSpinLock<Option<Smsc95xxState>> = IrqSpinLock::new(None);
+static NIC: SpinLock<Option<Smsc95xxState>> = SpinLock::new(None);
 
 fn delay_ms(ms: u64) {
     let freq = arch::cntfrq_el0().max(1);
@@ -252,20 +252,27 @@ pub fn init(mac: Option<[u8; 6]>) {
 
 /// Return whether the SMSC9514 Ethernet NIC is present and initialized.
 #[must_use]
-#[allow(dead_code)]
 pub fn is_present() -> bool {
     NIC.lock().is_some()
 }
 
 /// Return the active 6-byte hardware MAC address, if initialized.
 #[must_use]
-#[allow(dead_code)]
 pub fn mac_address() -> Option<[u8; 6]> {
     NIC.lock().as_ref().map(|nic| nic.mac)
 }
 
+/// Query current MII PHY link status (`BMSR` bit 2).
+#[must_use]
+pub fn link_up() -> bool {
+    let Some(dev) = NIC.lock().as_ref().map(|nic| nic.dev) else {
+        return false;
+    };
+    let _ = mii_read(dev, MII_BMSR);
+    mii_read(dev, MII_BMSR).is_ok_and(|bmsr| (bmsr & 0x0004) != 0)
+}
+
 /// Transmit one raw Ethernet frame (14..=1518 bytes, without FCS).
-#[allow(dead_code)]
 pub fn send_frame(frame: &[u8]) -> bool {
     if frame.len() < 14 || frame.len() > 1518 {
         return false;
@@ -302,7 +309,6 @@ pub fn send_frame(frame: &[u8]) -> bool {
 
 /// Poll SMSC9514 Bulk IN and return the next valid Ethernet frame (FCS stripped), if any.
 #[must_use]
-#[allow(dead_code)]
 pub fn recv_frame() -> Option<Vec<u8>> {
     let mut guard = NIC.lock();
     let nic = guard.as_mut()?;

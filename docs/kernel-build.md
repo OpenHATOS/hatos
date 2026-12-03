@@ -118,29 +118,40 @@ an upstream tag alone does not update that parent gitlink.
 ## Experimental Rust kernel build (Milestone 1)
 
 An experimental AArch64 Linux-ABI Rust kernel lives in a separate Cargo
-workspace under `kernel/` (`kernel-core` + `hatos-kernel`), leaving `linux/`
-untouched. Its current tested capability is **Milestone 1 (headless HATOS)**:
-ARM64 Linux `Image` boot on QEMU `-M raspi3b`, `EL3`/`EL2` → `EL1` transition,
-higher-half `TTBR1_EL1` MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB
-bitmap frame allocator + 16 MiB kernel heap, `VBAR_EL1` exception vectors,
-100 Hz ARM Generic Timer IRQs, BCM2835 HW RNG, 4-core SMP spin-table bring-up,
-PL011 TX/RX UART interrupts, `FDT_NOP`-safe DTB discovery, static ELF64 loading
-with I-cache sync, `.ex_table`-protected `uaccess`, preemptive SMP scheduling
-with eager `fork()`/`execve()`/NEON preservation, VFS (`/` CPIO rootfs,
-64 MiB `/run` tmpfs, `/proc`, `/sys`, `/dev`, `/dev/pts` stub), pipes, and
-`AF_UNIX` sockets. This boots unmodified `/init` (`hatos-init` PID 1) into
-`console.target`, `hatos-console`, interactive `hatos-shell`, and `hatosctl`.
+workspace under `kernel/` (`kernel-core`, `hatos-kernel`, `hatos-uartboot`),
+leaving `linux/` untouched. Its current tested capabilities include:
+- **Headless HATOS (Milestone 1 — QEMU & physical Raspberry Pi 3 B):** ARM64
+  Linux `Image` boot, `EL3`/`EL2` → `EL1` transition, higher-half `TTBR1_EL1`
+  MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB bitmap frame allocator +
+  16 MiB kernel heap, `VBAR_EL1` exception vectors, 100 Hz ARM Generic Timer
+  IRQs, BCM2835 HW RNG, BCM2835 PM Watchdog reboot, 4-core SMP spin-table
+  bring-up, PL011 TX/RX UART interrupts, `FDT_NOP`-safe DTB discovery (including
+  external `/chosen/linux,initrd-*`), static ELF64 loading with Cortex-A53
+  VIPT-safe I-cache sync (`dc cvau` + `ic ialluis`), `.ex_table`-protected
+  `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
+  preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
+  `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
+- **Bare-metal Pi 3 B VideoCore Mailbox & Copper Ethernet:** VideoCore Property
+  Mailbox (`0x3f00_b880`: factory MAC, live SoC die temperature in
+  `/sys/class/thermal/thermal_zone0/temp`, USB HCD power), Synopsys DWC2 USB 2.0
+  Internal-DMA host + LAN9514 hub enumerator (`0x3f98_0000`), SMSC9514
+  (`0424:ec00`) USB Ethernet driver, and in-kernel `smoltcp` IPv4/DHCPv4/ICMP/
+  TCP/UDP stack backing Linux `AF_INET` sockets, `SIOC*` ioctls, `/proc/net/ip`,
+  and `/sys/class/net/{lo,eth0}` (verified on physical Pi 3 B with DHCP lease,
+  ICMP ping, UDP/TCP probes, and `network.service` active).
 
 Material limits of the current Rust kernel compared to Linux:
 - Headless only: no `/dev/fb0` framebuffer, Wayland `SCM_RIGHTS` FD passing, or
-  DWC2 USB HID input yet (planned for Milestone 2).
-- No USB CDC-Ethernet, TCP/IP (`smoltcp`), or full Unix98 PTYs yet (`hatos-net`
-  and `hatos-sshd` remain Linux-only; planned for Milestone 3).
+  USB HID input yet (planned for Milestone 2).
+- No `epoll_*` or full Unix98 PTYs yet (`hatos-sshd` remains Linux-only until
+  those land), and QEMU USB CDC-Ethernet is not yet wired (SMSC9514 Ethernet is
+  tested on physical Pi 3 B hardware).
 - Uses eager `fork()` page copying (instead of CoW) and single-user root-only
   permissions (`UID = 0`).
-- Milestone 1 headless boot (4 CPUs, PID 1, `hatos-console`, interactive shell,
-  and `/bin/hatosctl status`) is verified on both QEMU `-M raspi3b` and a
-  physical Raspberry Pi 3 Model B Rev 1.2 via PL011 serial console.
+- Milestone 1 headless boot + copper Ethernet (4 CPUs, PID 1, `hatos-console`,
+  interactive shell, `/bin/hatosctl status`, `network.service`, DHCPv4, ping,
+  UDP/TCP) are verified on a physical Raspberry Pi 3 Model B Rev 1.2; headless
+  Milestone 1 + `hatos-uartboot` are also verified on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs

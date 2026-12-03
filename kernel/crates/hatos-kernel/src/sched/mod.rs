@@ -652,9 +652,12 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 SCHEDULER.unlock_raw(returned_daif);
             }
         } else {
-            // SAFETY: No runnable task; release lock before idling in `wfi`.
+            // SAFETY: No runnable task; release lock before polling net / idling in `wfi`.
             unsafe {
                 SCHEDULER.unlock_raw(saved_daif);
+            }
+            if slot == 0 {
+                crate::net::poll_periodic();
             }
             arch::wfi();
         }

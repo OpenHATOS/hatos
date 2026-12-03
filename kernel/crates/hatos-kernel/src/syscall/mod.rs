@@ -68,12 +68,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SOCKET => ipc::sys_socket(args[0], args[1]),
         nr::SOCKETPAIR => ipc::sys_socketpair(args[0], args[1], args[3]),
         nr::BIND => ipc::sys_bind(args[0], args[1], args[2]),
+        nr::LISTEN => ipc::sys_listen(args[0]),
         nr::ACCEPT => ipc::sys_accept4(args[0], args[1], args[2], 0),
         nr::ACCEPT4 => ipc::sys_accept4(args[0], args[1], args[2], args[3]),
         nr::CONNECT => ipc::sys_connect(args[0], args[1], args[2]),
+        nr::GETSOCKNAME => ipc::sys_getsockname(args[0], args[1], args[2]),
+        nr::GETPEERNAME => ipc::sys_getpeername(args[0], args[1], args[2]),
         nr::SENDTO => ipc::sys_sendto(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::RECVFROM => ipc::sys_recvfrom(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::SETSOCKOPT => ipc::sys_setsockopt(args[0], args[1], args[2], args[3], args[4]),
+        nr::GETSOCKOPT => ipc::sys_getsockopt(args[0], args[1], args[2], args[3], args[4]),
         nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
         nr::BRK => sys_brk(args[0]),
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3]),
@@ -102,8 +106,6 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
         nr::FCHMOD
-        | nr::LISTEN
-        | nr::GETSOCKOPT
         | nr::MADVISE
         | nr::SET_ROBUST_LIST
         | nr::RT_SIGACTION

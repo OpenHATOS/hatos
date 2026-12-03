@@ -29,10 +29,13 @@ pub mod errno {
     pub const ENOTSOCK: i64 = 88;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
+    pub const ENETUNREACH: i64 = 101;
     pub const ECONNRESET: i64 = 104;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
+    pub const ETIMEDOUT: i64 = 110;
     pub const ECONNREFUSED: i64 = 111;
+    pub const EINPROGRESS: i64 = 115;
 }
 
 /// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
@@ -209,6 +212,7 @@ pub mod seek {
 /// Socket domain/type constants.
 pub mod sock {
     pub const AF_UNIX: u64 = 1;
+    pub const AF_INET: u64 = 2;
     pub const SOCK_STREAM: u64 = 1;
     pub const SOCK_DGRAM: u64 = 2;
     pub const SOCK_NONBLOCK: u64 = 0o4000;

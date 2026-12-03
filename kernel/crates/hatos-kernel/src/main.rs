@@ -8,6 +8,7 @@ mod arch;
 mod drivers;
 mod ipc;
 mod mm;
+mod net;
 mod sched;
 mod sync;
 mod syscall;
@@ -160,6 +161,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     }
     drivers::dwc2::init(board.dwc2_base);
     drivers::smsc95xx::init(mac);
+    net::init();
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",

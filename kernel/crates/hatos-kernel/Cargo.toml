@@ -12,6 +12,7 @@ publish = false
 bitflags.workspace = true
 kernel-core = { path = "../kernel-core" }
 linked_list_allocator.workspace = true
+smoltcp.workspace = true
 
 [lints]
 workspace = true

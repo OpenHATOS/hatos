@@ -97,3 +97,78 @@ impl<T> Drop for IrqSpinGuard<'_, T> {
         arch::irq_restore(self.saved_daif);
     }
 }
+
+/// Non-IRQ-disabling ticket spinlock for subsystems never accessed from IRQ handlers
+/// (such as DWC2 USB transfers and `smoltcp` network polling).
+pub struct SpinLock<T> {
+    next_ticket: AtomicU32,
+    now_serving: AtomicU32,
+    value: UnsafeCell<T>,
+}
+
+// SAFETY: Access to `T` is serialized by the ticket spinlock with Acquire/Release ordering.
+unsafe impl<T: Send> Sync for SpinLock<T> {}
+// SAFETY: Moving the lock transfers ownership of `T` safely when `T: Send`.
+unsafe impl<T: Send> Send for SpinLock<T> {}
+
+impl<T> SpinLock<T> {
+    /// Construct a new unlocked spinlock.
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self {
+            next_ticket: AtomicU32::new(0),
+            now_serving: AtomicU32::new(0),
+            value: UnsafeCell::new(value),
+        }
+    }
+
+    /// Acquire the spinlock without masking local CPU IRQs.
+    pub fn lock(&self) -> SpinGuard<'_, T> {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed);
+        while self.now_serving.load(Ordering::Acquire) != ticket {
+            core::hint::spin_loop();
+        }
+        SpinGuard { lock: self }
+    }
+
+    /// Try to acquire the spinlock without blocking.
+    pub fn try_lock(&self) -> Option<SpinGuard<'_, T>> {
+        let cur = self.now_serving.load(Ordering::Acquire);
+        self.next_ticket
+            .compare_exchange(
+                cur,
+                cur.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .ok()
+            .map(|_| SpinGuard { lock: self })
+    }
+}
+
+/// RAII guard holding a [`SpinLock`].
+pub struct SpinGuard<'a, T> {
+    lock: &'a SpinLock<T>,
+}
+
+impl<T> Deref for SpinGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: The guard holds exclusive ownership of the lock.
+        unsafe { &*self.lock.value.get() }
+    }
+}
+
+impl<T> DerefMut for SpinGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: The guard holds exclusive ownership of the lock.
+        unsafe { &mut *self.lock.value.get() }
+    }
+}
+
+impl<T> Drop for SpinGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.now_serving.fetch_add(1, Ordering::Release);
+    }
+}
