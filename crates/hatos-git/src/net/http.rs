@@ -315,9 +315,35 @@ mod tests {
             "-extfile",
             "ext",
         ]);
+        openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "server.csr",
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-out",
+            "expired.pem",
+            "-not_before",
+            "20000101000000Z",
+            "-not_after",
+            "20000102000000Z",
+            "-extfile",
+            "ext",
+        ]);
         let ca = CertificateDer::from_pem_file(dir.join("ca.pem")).unwrap();
         let cert = CertificateDer::from_pem_file(dir.join("server.pem")).unwrap();
         let key = PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
+        let expired = CertificateDer::from_pem_file(dir.join("expired.pem")).unwrap();
+        let expired_config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![expired], key.clone_key())
+                .unwrap();
         let config =
             rustls::ServerConfig::builder_with_provider(Arc::new(rustls_rustcrypto::provider()))
                 .with_safe_default_protocol_versions()
@@ -328,12 +354,17 @@ mod tests {
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
-            for _ in 0..3 {
+            for attempt in 0..4 {
                 let (socket, _) = listener.accept().unwrap();
                 socket
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
-                let connection = rustls::ServerConnection::new(Arc::new(config.clone())).unwrap();
+                let selected = if attempt == 3 {
+                    &expired_config
+                } else {
+                    &config
+                };
+                let connection = rustls::ServerConnection::new(Arc::new(selected.clone())).unwrap();
                 let mut stream = rustls::StreamOwned::new(connection, socket);
                 let mut request = [0; 1024];
                 if stream.read(&mut request).is_ok() {
@@ -363,6 +394,11 @@ mod tests {
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
         assert!(err.contains("not valid for name"), "{err}");
+        let mut response = Client::with_test_root(ca.as_ref())
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        let err = response.headers.fill_buf().unwrap_err().to_string();
+        assert!(err.contains("expired"), "{err}");
         worker.join().unwrap();
     }
 }
