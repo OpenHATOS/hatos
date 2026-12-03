@@ -33,3 +33,68 @@ fn diff_reads_a_dangling_symlinks_target() {
     assert!(text.contains("-old"), "{text}");
     assert!(text.contains("+new"), "{text}");
 }
+
+#[test]
+fn restore_both_removes_a_staged_addition() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run("git", &["init"]);
+    fs::write(dir.path().join("a"), "a").unwrap();
+    run("git", &["add", "a"]);
+    run("git", &["commit", "-m", "first"]);
+    fs::write(dir.path().join("new"), "new").unwrap();
+    run("git", &["add", "new"]);
+    run(env!("CARGO_BIN_EXE_hgit"), &["restore", "-W", "-S", "new"]);
+    assert!(!dir.path().join("new").exists());
+    assert_eq!(run("git", &["status", "--porcelain"]).stdout, []);
+}
+
+#[test]
+fn restore_refuses_file_to_directory_transition_without_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |program: &str, args: &[&str]| {
+        Command::new(program)
+            .args(args)
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap()
+    };
+    assert!(run("git", &["init"]).status.success());
+    fs::create_dir(dir.path().join("p")).unwrap();
+    fs::write(dir.path().join("p/a"), "a").unwrap();
+    assert!(run("git", &["add", "."]).status.success());
+    assert!(run("git", &["commit", "-m", "directory"]).status.success());
+    fs::remove_dir_all(dir.path().join("p")).unwrap();
+    fs::write(dir.path().join("p"), "file").unwrap();
+    assert!(run("git", &["add", "-A"]).status.success());
+    let before = fs::read(dir.path().join(".git/index")).unwrap();
+    let out = run(env!("CARGO_BIN_EXE_hgit"), &["restore", "-W", "-S", "p"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changes between file and directory"));
+    assert_eq!(fs::read(dir.path().join("p")).unwrap(), b"file");
+    assert_eq!(fs::read(dir.path().join(".git/index")).unwrap(), before);
+}

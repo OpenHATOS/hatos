@@ -76,3 +76,6 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
     index.write(gix::index::write::Options::default(), Default::default())?;
     Ok(())
 }
+
+mod restore;
+pub use restore::{RestoreOptions, restore};

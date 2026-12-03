@@ -1,0 +1,186 @@
+//! Restore tracked paths from the index or a tree.
+
+use crate::{Error, Result, commit, pathspec, workdir, worktree};
+use gix::bstr::{BStr, ByteSlice};
+use gix::index::entry::{Flags, Mode, Stat};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+/// Destinations and optional source for restore.
+#[derive(Default)]
+pub struct RestoreOptions {
+    pub staged: bool,
+    pub worktree: bool,
+    pub source: Option<String>,
+}
+
+/// Restore selected paths from the index or a revision tree.
+///
+/// # Errors
+/// Returns an error for invalid paths, conflicting entries, or I/O failures.
+#[allow(clippy::too_many_lines, clippy::collapsible_if)]
+pub fn restore(
+    repo: &gix::Repository,
+    cwd: &Path,
+    specs: &[PathBuf],
+    options: &RestoreOptions,
+) -> Result<()> {
+    let root = workdir(repo)?;
+    let cwd = std::fs::canonicalize(cwd)?;
+    let specs = pathspec::resolve_specs(&root, &cwd, specs)?;
+    let lock = worktree::IndexLock::acquire(repo)?;
+    let mut index = commit::load_index(repo)?;
+    let mut original = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for entry in index.entries() {
+        let bytes = entry.path(&index);
+        let path = bytes
+            .to_str()
+            .map_err(|_| Error::msg(format!("'{bytes}' is not valid UTF-8")))?
+            .to_owned();
+        if entry.mode == Mode::COMMIT {
+            return Err(Error::msg(format!(
+                "'{path}' is a submodule (not supported)"
+            )));
+        }
+        if entry.stage_raw() == 0 {
+            original.insert(path, (entry.id, entry.mode, entry.stat));
+        } else {
+            conflicts.insert(path.clone());
+            original
+                .entry(path)
+                .or_insert((entry.id, entry.mode, Stat::default()));
+        }
+    }
+    let tree_backed = options.source.is_some() || options.staged;
+    let source = if tree_backed {
+        let rev = options.source.as_deref().unwrap_or("HEAD");
+        let tree = repo
+            .rev_parse_single(rev)
+            .map_err(|_| Error::msg(format!("could not resolve {rev}")))?
+            .object()?
+            .peel_to_tree()?;
+        worktree::tree_files(&tree)?
+            .into_iter()
+            .map(|(p, (id, mode))| (p, (id, Mode::from(mode))))
+            .collect::<BTreeMap<_, _>>()
+    } else {
+        BTreeMap::new()
+    };
+    let mut candidates: BTreeSet<String> = original.keys().cloned().collect();
+    candidates.extend(source.keys().cloned());
+    let selected = pathspec::select(&specs, &candidates, true)?;
+    let work = options.worktree || !options.staged;
+    for path in &selected {
+        if work {
+            let mut parent = Path::new(path).parent();
+            while let Some(part) = parent.filter(|part| !part.as_os_str().is_empty()) {
+                if let Some(rel) = part.to_str()
+                    && selected.contains(rel)
+                    && !source.contains_key(rel)
+                    && matches!(std::fs::symlink_metadata(root.join(part)), Ok(metadata) if metadata.is_file())
+                {
+                    return Err(Error::msg(format!(
+                        "restore: path {rel} changes between file and directory; not supported"
+                    )));
+                }
+                parent = part.parent();
+            }
+        }
+        worktree::check_parents(&root, path)?;
+        if work && !tree_backed && conflicts.contains(path) {
+            return Err(Error::msg(format!("path '{path}' is unmerged")));
+        }
+        if work
+            && matches!(worktree::classify(&root, path)?, worktree::Entry::Dir)
+            && (if tree_backed {
+                source.contains_key(path)
+            } else {
+                original.contains_key(path)
+            })
+        {
+            if selected
+                .iter()
+                .any(|other| other.starts_with(&format!("{path}/")))
+            {
+                return Err(Error::msg(format!(
+                    "restore: path {path} changes between file and directory; not supported"
+                )));
+            }
+            if std::fs::read_dir(root.join(path))?.next().is_some() {
+                return Err(Error::msg(format!("'{path}' is in the way")));
+            }
+        }
+    }
+    if work {
+        for path in &selected {
+            let id = if tree_backed {
+                source.get(path).map(|(id, _)| *id)
+            } else {
+                original.get(path).map(|(id, _, _)| *id)
+            };
+            if let Some(id) = id {
+                repo.find_blob(id)?;
+            }
+        }
+    }
+    if options.staged {
+        index.remove_entries(|_, path, _| selected.contains(path.to_str_lossy().as_ref()));
+        for path in &selected {
+            if let Some(&(id, mode)) = source.get(path) {
+                let stat = original
+                    .get(path)
+                    .filter(|(old, oldmode, _)| {
+                        *old == id && *oldmode == mode && !conflicts.contains(path)
+                    })
+                    .map_or_else(Stat::default, |(_, _, stat)| *stat);
+                index.dangerously_push_entry(
+                    stat,
+                    id,
+                    Flags::empty(),
+                    mode,
+                    BStr::new(path.as_bytes()),
+                );
+            }
+        }
+        index.sort_entries();
+    }
+    if work {
+        for path in &selected {
+            if tree_backed
+                && !source.contains_key(path)
+                && matches!(
+                    worktree::classify(&root, path)?,
+                    worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
+                )
+            {
+                worktree::remove_and_prune(&root, path)?;
+            }
+        }
+        for path in &selected {
+            let value = if tree_backed {
+                source.get(path).copied()
+            } else {
+                original.get(path).map(|(id, mode, _)| (*id, *mode))
+            };
+            if let Some((id, mode)) = value {
+                if matches!(worktree::classify(&root, path)?, worktree::Entry::Dir) {
+                    std::fs::remove_dir(root.join(path))?;
+                }
+                let stat = worktree::write_blob(repo, &root, path, id, mode)?;
+                if let Ok(position) = index.entry_index_by_path(path.as_str().into()) {
+                    let entry = &mut index.entries_mut()[position];
+                    if entry.id == id && entry.mode == mode {
+                        entry.stat = stat;
+                    }
+                }
+            }
+        }
+    }
+    if options.staged || work {
+        lock.publish(&index)?;
+    }
+    Ok(())
+}

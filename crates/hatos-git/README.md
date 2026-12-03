@@ -15,6 +15,7 @@ replacement for `git`: it covers the local workflow below and nothing else.
 | `hgit add PATH...` | Stage new, modified and deleted files; honors `.gitignore`; `.` means everything below the current directory |
 | `hgit commit -m MSG [--allow-empty]` | Commit the index |
 | `hgit log [-n N] [--oneline]` | History from HEAD, newest first |
+| `hgit restore [-W] [-S] [-s REV] PATH...` | Restore tracked files from the index or a revision |
 | `hgit diff [--cached] [PATH...]` | Unified diff of the working tree (or staged changes) |
 | `hgit branch [NAME [START]]` | List branches, or create one |
 | `hgit checkout [-b] TARGET` | Switch to a branch or commit, or create and switch to a branch |
@@ -36,7 +37,7 @@ dangling symbolic links.
 
 - **No network.** There is no clone, fetch, push or remote handling. Moving work
   on or off a device needs another route, for example SSH file copy.
-- **Missing commands:** merge, rebase, reset, restore, stash, tag, rm, mv,
+- **Missing commands:** merge, rebase, reset, stash, tag, rm, mv,
   amend, cherry-pick, blame, and `diff` between two commits.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
   not reported.
@@ -44,6 +45,8 @@ dangling symbolic links.
   attribute filters (LFS) and no submodule checkout.
 - **`checkout` is conservative.** It refuses when any tracked file has staged or
   unstaged changes, or when an untracked file would be overwritten.
+- **Restore file/directory transitions** are not supported and are refused before
+  changing files.
 - **Diff worktree paths** reject symbolic-link parent directories; leaf links are
   read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,

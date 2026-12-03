@@ -1,3 +1,5 @@
+mod cli_everyday;
+
 use clap::{Parser, Subcommand};
 use hatos_git::{Change, Result};
 use std::{path::PathBuf, process::ExitCode};
@@ -15,6 +17,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Everyday(cli_everyday::Everyday),
     /// Create a repository
     Init {
         #[arg(default_value = ".")]
@@ -77,6 +81,7 @@ fn run(args: Args) -> Result<()> {
     }
     let repo = hatos_git::open(&cwd)?;
     match args.command {
+        Command::Everyday(command) => cli_everyday::run(command, &repo, &cwd)?,
         Command::Init { .. } => unreachable!("handled above"),
         Command::Status => {
             match hatos_git::current_branch(&repo) {
