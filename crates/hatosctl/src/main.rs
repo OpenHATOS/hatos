@@ -51,6 +51,11 @@ fn run_with(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let request = parse(args)?;
     let path = runtime.join(format!("client-{}.sock", std::process::id()));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let socket = UnixDatagram::bind(&path)?;
     let _cleanup = SocketPath(path);
     socket.set_read_timeout(Some(timeout))?;

@@ -82,7 +82,8 @@ zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.
 
 The `hatosctl` tests exercise command parsing, status rendering, fake control-server
-replies, timeouts, and client socket cleanup in temporary directories.
+replies, timeouts, and client socket cleanup in temporary directories. The client
+removes a stale socket at its PID-derived path before binding.
 
 For a focused iteration:
 
