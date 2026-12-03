@@ -256,3 +256,5 @@ The compositor host suite uses the same global registration as the guest and pai
 
 The compositor host tests check that invalid shared-memory pools, buffers, and session requests return protocol errors without terminating a healthy client on the same display.
 They also exercise hostile damage, truncated pool files, server-observed disconnects with pending callbacks and fresh survivor frames, ignored frame requests without a window, and bidirectional keyboard and pointer isolation for clients sharing an app ID.
+
+The compositor rejects presentation damage rectangles outside the display bounds.

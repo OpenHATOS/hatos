@@ -61,7 +61,7 @@ pub fn cursor_rect(position: (f64, f64)) -> Rect {
 /// Restore damaged cache pixels, then redraw the small cursor if those pixels touch it.
 ///
 /// # Errors
-/// Returns an error when either framebuffer has an invalid length.
+/// Returns an error when either framebuffer has an invalid length or damage is out of range.
 pub fn present(
     fb: &mut [u8],
     cache: &[u8],
@@ -70,6 +70,16 @@ pub fn present(
 ) -> io::Result<()> {
     if fb.len() != FRAME_BYTES || cache.len() != FRAME_BYTES {
         return Err(io::Error::other("invalid framebuffer/cache length"));
+    }
+    for rect in damage {
+        if rect.x.checked_add(rect.width).is_none_or(|end| end > WIDTH)
+            || rect
+                .y
+                .checked_add(rect.height)
+                .is_none_or(|end| end > HEIGHT)
+        {
+            return Err(io::Error::other("damage rectangle out of range"));
+        }
     }
     for rect in damage {
         if rect.width == WIDTH {
