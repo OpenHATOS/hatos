@@ -147,7 +147,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("authorized");
             fs::write(&path, "").unwrap();
-            assert!(authorized(&path).unwrap().is_empty());
+            assert_eq!(authorized(&path).unwrap(), []);
             let error = crate::server::run_with_authorized_path(&path)
                 .await
                 .unwrap_err();

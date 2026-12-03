@@ -4,21 +4,18 @@ use russh::{
     Channel, ChannelId,
     server::{Handle, Msg},
 };
-use std::{io, process::Stdio, time::Duration};
+use std::{io, path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     task::JoinSet,
 };
 
-fn shell_command(
-    shell: &std::path::Path,
-    command: Option<String>,
-    has_pty: bool,
-) -> tokio::process::Command {
+fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio::process::Command {
     let mut child_command = tokio::process::Command::new(shell);
     child_command
         .kill_on_drop(true)
         .args(["--noprofile", "--norc", "--no-config"])
+        .env_remove("HATOS_NOTIFY_SOCKET")
         .env("PATH", "/bin")
         .env("SHELL", "/bin/brush")
         .env("PS1", "hatos> ")
@@ -41,11 +38,7 @@ pub async fn run(
     terminal: Option<(pty::Master, std::fs::File, String)>,
 ) -> io::Result<()> {
     let id = channel.id();
-    let mut child_command = shell_command(
-        std::path::Path::new("/bin/brush"),
-        command,
-        terminal.is_some(),
-    );
+    let mut child_command = shell_command(Path::new("/bin/brush"), command, terminal.is_some());
     // Keep the channel open until finish sends the exit status after output drains.
     let (mut ssh_input, ssh_output) = channel.split();
     let mut ssh_write = ssh_output.make_writer();

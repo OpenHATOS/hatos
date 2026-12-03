@@ -283,4 +283,4 @@ their licenses are in `crates/hatos-ui/assets/`.
 
 The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
 
-The SSH server host tests cover key generation, authorization, PTY EOF and sizing bounds, and shell command construction; run `cargo nextest run --locked -p hatos-sshd`.
+SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY EOF and sizing bounds, and shell command construction; run `cargo nextest run --locked -p hatos-sshd`.
