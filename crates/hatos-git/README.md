@@ -51,6 +51,9 @@ Loopback tests exercise clone, tags outside branch history and fetch of an alrea
 host `git http-backend`; configuration tests check TLS refusals. The
 transport tests check redirects, connection failures, certificate trust, hostname and expiration verification;
 a 401 test verifies that a configured credential helper is not invoked.
+Network fixtures clear inherited environment variables, use loopback listeners,
+disable inherited proxies, and bound child processes and socket waits. Host
+tests require GNU `timeout`, Git, and OpenSSL.
 The broader planned network test matrix is incomplete: protocol v0, forced and
 rejected updates, hostile tree variants, proxy errors, and reader-drop handling
 have not been covered by automated tests.

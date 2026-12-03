@@ -2,8 +2,14 @@
 fn remotes_are_configured_without_disclosing_unsupported_urls() {
     let temp = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .output()
             .unwrap()
@@ -41,8 +47,14 @@ fn remotes_are_configured_without_disclosing_unsupported_urls() {
 fn secret_urls_are_refused_or_hidden() {
     let temp = tempfile::tempdir().unwrap();
     let hgit = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .output()
             .unwrap()
@@ -59,8 +71,14 @@ fn secret_urls_are_refused_or_hidden() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("sentinel"));
     }
     assert!(
-        std::process::Command::new("git")
+        std::process::Command::new("timeout")
+            .args(["20s", "git"])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
                 "config",
                 "remote.origin.url",
@@ -86,8 +104,14 @@ fn secret_urls_are_refused_or_hidden() {
 fn empty_userinfo_is_rejected_before_normalization() {
     let temp = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", temp.path())
@@ -126,19 +150,41 @@ fn authentication_is_refused_without_running_helpers() {
     use std::io::{Read, Write};
     let temp = tempfile::tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed or timed out: {error}"),
+            }
+        };
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
             .unwrap();
         let mut buf = [0; 2048];
         let _ = stream.read(&mut buf);
         stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
     });
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        std::process::Command::new("timeout")
+            .args(["20s", "git"])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .status()
             .unwrap()
@@ -154,8 +200,14 @@ fn authentication_is_refused_without_running_helpers() {
         ])
         .success()
     );
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+    let out = std::process::Command::new("timeout")
+        .args(["20s", env!("CARGO_BIN_EXE_hgit")])
         .current_dir(temp.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["fetch"])
         .output()
         .unwrap();
@@ -173,8 +225,14 @@ fn authentication_is_refused_without_running_helpers() {
 fn unsupported_tls_configuration_is_refused_before_connecting() {
     let temp = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        std::process::Command::new("timeout")
+            .args(["20s", "git"])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .status()
             .unwrap()
@@ -183,8 +241,14 @@ fn unsupported_tls_configuration_is_refused_before_connecting() {
     assert!(git(&["remote", "add", "origin", "http://127.0.0.1:1/r.git"]).success());
     assert!(git(&["config", "http.sslVerify", "false"]).success());
     let run = || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        std::process::Command::new("timeout")
+            .args(["20s", env!("CARGO_BIN_EXE_hgit")])
             .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("fetch")
             .output()
             .unwrap()
@@ -212,7 +276,8 @@ fn clone_ignores_worktree_and_index_overrides() {
     .unwrap();
     let git = |dir: &std::path::Path, args: &[&str]| {
         assert!(
-            Command::new("git")
+            Command::new("timeout")
+                .args(["20s", "git"])
                 .current_dir(dir)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
@@ -242,7 +307,8 @@ fn clone_ignores_worktree_and_index_overrides() {
     let index = root.join("outside-index");
     std::fs::write(&index, "sentinel").unwrap();
     let server = http_server::Server::new(root.to_owned());
-    let output = Command::new(env!("CARGO_BIN_EXE_hgit"))
+    let output = Command::new("timeout")
+        .args(["20s", env!("CARGO_BIN_EXE_hgit")])
         .current_dir(root)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

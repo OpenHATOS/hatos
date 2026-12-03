@@ -157,6 +157,31 @@ mod http_server;
 mod tests {
     use super::*;
     use std::process::Command;
+    fn isolated_test(name: &str) -> bool {
+        if std::env::var_os("HGIT_TEST_ISOLATED").is_some() {
+            return false;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[user]\n name = Test\n email = test@example.org\n",
+        )
+        .unwrap();
+        let status = Command::new("timeout")
+            .args(["30s"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HGIT_TEST_ISOLATED", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        true
+    }
     #[test]
     fn replaced_directory_does_not_match_identity() {
         let tmp = tempfile::tempdir().unwrap();
@@ -171,10 +196,18 @@ mod tests {
     }
     #[test]
     fn empty_clone_and_failure_preserve_destination() {
+        if isolated_test("net::tests::empty_clone_and_failure_preserve_destination") {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         assert!(
-            Command::new("git")
+            Command::new("timeout")
+                .args(["20s", "git"])
                 .current_dir(tmp.path())
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(["init", "-q", "--bare", "r.git"])
                 .status()
                 .unwrap()
@@ -193,12 +226,24 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn fetches_from_smart_http() {
+        if isolated_test("net::tests::fetches_from_smart_http") {
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        std::fs::write(
+            root.join(".gitconfig"),
+            "[user]\n name = Test\n email = test@example.org\n",
+        )
+        .unwrap();
         let run = |dir: &std::path::Path, args: &[&str]| {
             assert!(
-                Command::new("git")
+                Command::new("timeout")
+                    .args(["20s", "git"])
                     .current_dir(dir)
+                    .env_clear()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", root)
                     .args(args)
                     .env("GIT_CONFIG_GLOBAL", "/dev/null")
                     .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -222,8 +267,13 @@ mod tests {
             root,
             &["--git-dir=r.git", "symbolic-ref", "HEAD", "refs/heads/main"],
         );
-        let object = Command::new("git")
+        let object = Command::new("timeout")
+            .args(["20s", "git"])
             .current_dir(root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["--git-dir=r.git", "rev-parse", "refs/heads/main"])
             .output()
             .unwrap();
@@ -247,8 +297,13 @@ mod tests {
             ],
         );
         std::fs::write(root.join("orphan"), "unrelated tag object").unwrap();
-        let blob = Command::new("git")
+        let blob = Command::new("timeout")
+            .args(["20s", "git"])
             .current_dir(root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(["--git-dir=r.git", "hash-object", "-w", "orphan"])
             .output()
             .unwrap();

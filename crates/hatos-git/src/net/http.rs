@@ -101,7 +101,11 @@ impl Client {
             .user_agent(concat!("hgit/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(30)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
-            .proxy(ureq::Proxy::try_from_env())
+            .proxy(if cfg!(test) {
+                None
+            } else {
+                ureq::Proxy::try_from_env()
+            })
             .build();
         Self {
             agent: config.into(),
@@ -226,12 +230,37 @@ mod tests {
     use super::*;
     use std::{io::BufRead, net::TcpListener, sync::mpsc};
 
+    fn accept_bounded(listener: &TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    return socket;
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept failed or timed out: {e}"),
+            }
+        }
+    }
+
     #[test]
     fn redirect_is_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let mut socket = accept_bounded(&listener);
             let mut request = [0; 1024];
             let _ = socket.read(&mut request);
             socket.write_all(b"HTTP/1.1 301 Moved Permanently\r\nLocation: http://secret.invalid/\r\nContent-Length: 0\r\n\r\n").unwrap();
@@ -268,7 +297,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let openssl = |args: &[&str]| {
-            let status = Command::new("openssl")
+            let status = Command::new("timeout")
+                .args(["20s", "openssl"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir)
                 .current_dir(dir)
                 .args(args)
                 .stdout(Stdio::null())
@@ -362,11 +395,11 @@ mod tests {
                 .with_no_client_auth()
                 .with_single_cert(vec![cert], key)
                 .unwrap();
-        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let worker = std::thread::spawn(move || {
             for attempt in 0..4 {
-                let (socket, _) = listener.accept().unwrap();
+                let socket = accept_bounded(&listener);
                 socket
                     .set_read_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
@@ -399,7 +432,7 @@ mod tests {
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
         assert!(err.contains("issuer is unknown"), "{err}");
-        let wrong = format!("https://127.0.0.2:{}/", addr.port());
+        let wrong = format!("https://localhost:{}/", addr.port());
         let mut response = Client::with_test_root(ca.as_ref())
             .get(&wrong, "", std::iter::empty::<&str>())
             .unwrap();

@@ -80,7 +80,8 @@ impl Server {
                                 Ok(n) => data.extend_from_slice(&buf[..n]),
                             }
                         }
-                        let mut child = Command::new("git")
+                        let mut child = Command::new("timeout")
+                            .args(["20s", "git"])
                             .arg("http-backend")
                             .env_clear()
                             .env("PATH", "/usr/bin:/bin")
