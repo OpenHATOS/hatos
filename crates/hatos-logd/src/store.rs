@@ -352,8 +352,253 @@ mod tests {
             .unwrap()
     }
 
+    fn limits() -> Retention {
+        Retention {
+            recent_seconds: i64::MAX / 2,
+            recent_rows: 1_000_000,
+            batch_rows: 2000,
+            passes: 8,
+            archive_age: Duration::from_hours(36_500 * 24),
+            archive_bytes: u64::MAX,
+        }
+    }
+
+    fn rows(store: &Store) -> Vec<i64> {
+        let mut query = store.db.prepare("SELECT id FROM logs ORDER BY id").unwrap();
+        query
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    fn lines(path: &Path) -> Vec<serde_json::Value> {
+        use std::io::{BufRead, BufReader};
+        BufReader::new(flate2::read::GzDecoder::new(File::open(path).unwrap()))
+            .lines()
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect()
+    }
+
+    fn members(path: &Path) -> Vec<i64> {
+        lines(path)
+            .iter()
+            .map(|line| line["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    fn insert_rows(store: &mut Store, n: u32, at: i64) {
+        for sequence in 1..=n {
+            store.insert_at(&[frame(HOST, sequence)], at).unwrap();
+        }
+    }
+
+    fn archive(store: &Store, first: i64, last: i64) -> PathBuf {
+        store
+            .archives
+            .join(format!("logs-{first:016}-{last:016}.jsonl.gz"))
+    }
+
+    fn file_at(path: &Path, size: u64, modified: SystemTime) {
+        let file = File::create(path).unwrap();
+        file.set_len(size).unwrap();
+        file.set_modified(modified).unwrap();
+    }
+
     mod positive {
         use super::*;
+
+        #[test]
+        fn default_retention_matches_documented_limits() {
+            let r = Retention::DEFAULT;
+            assert_eq!(
+                (
+                    r.recent_seconds,
+                    r.recent_rows,
+                    r.batch_rows,
+                    r.passes,
+                    r.archive_age.as_secs(),
+                    r.archive_bytes
+                ),
+                (604_800, 50_000, 2000, 8, 2_592_000, 268_435_456)
+            );
+        }
+
+        #[test]
+        fn rows_beyond_the_row_limit_are_archived_oldest_first() {
+            let clock = || UNIX_EPOCH + Duration::from_secs(10_000);
+            let retention = Retention {
+                recent_rows: 3,
+                ..limits()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 3, 10_000);
+            store.maintain_with(&retention, &clock).unwrap();
+            assert_eq!(rows(&store), vec![1, 2, 3]);
+            assert_eq!(fs::read_dir(&store.archives).unwrap().count(), 0);
+            store.insert_at(&[frame(HOST, 4)], 10_000).unwrap();
+            store.maintain_with(&retention, &clock).unwrap();
+            assert_eq!(members(&archive(&store, 1, 1)), vec![1]);
+            assert_eq!(fs::read_dir(&store.archives).unwrap().count(), 1);
+            assert_eq!(rows(&store), vec![2, 3, 4]);
+        }
+
+        #[test]
+        fn rows_older_than_the_age_limit_are_archived() {
+            let clock = || UNIX_EPOCH + Duration::from_secs(10_000);
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            store.insert_at(&[frame(HOST, 1)], 9_899).unwrap();
+            store.insert_at(&[frame(HOST, 2)], 9_900).unwrap();
+            store
+                .maintain_with(
+                    &Retention {
+                        recent_seconds: 100,
+                        ..limits()
+                    },
+                    &clock,
+                )
+                .unwrap();
+            assert_eq!(members(&archive(&store, 1, 1)), vec![1]);
+            assert_eq!(rows(&store), vec![2]);
+        }
+
+        #[test]
+        fn archive_lines_hold_every_column() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let wire = frame(HOST, 1);
+            store
+                .insert_at(std::slice::from_ref(&wire), 10_000)
+                .unwrap();
+            store
+                .maintain_with(
+                    &Retention {
+                        recent_rows: 0,
+                        ..limits()
+                    },
+                    &|| UNIX_EPOCH + Duration::from_secs(10_000),
+                )
+                .unwrap();
+            let values = lines(&archive(&store, 1, 1));
+            assert_eq!(values.len(), 1);
+            let object = values[0].as_object().unwrap();
+            let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec![
+                    "host",
+                    "id",
+                    "kind",
+                    "message",
+                    "pid",
+                    "received_at",
+                    "timestamp",
+                    "unit",
+                    "wire_hex"
+                ]
+            );
+            assert_eq!(values[0]["id"], 1);
+            assert_eq!(values[0]["received_at"], 10_000);
+            assert_eq!(values[0]["timestamp"], "2023-11-14T22:13:20.000Z");
+            assert_eq!(values[0]["host"], HOST);
+            assert_eq!(values[0]["unit"], "sshd.service");
+            assert_eq!(values[0]["pid"], "42");
+            assert_eq!(values[0]["kind"], "stdout");
+            assert_eq!(values[0]["message"], "hello");
+            let hex = values[0]["wire_hex"].as_str().unwrap();
+            let decoded: Vec<u8> = hex
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let digit = |c: u8| match c {
+                        b'0'..=b'9' => c - b'0',
+                        b'A'..=b'F' => c - b'A' + 10,
+                        _ => panic!("invalid hex"),
+                    };
+                    digit(pair[0]) * 16 + digit(pair[1])
+                })
+                .collect();
+            assert_eq!(hex.len(), wire.len() * 2);
+            assert_eq!(decoded, wire);
+        }
+
+        #[test]
+        fn archiving_removes_rows_from_full_text_search() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 1, 10_000);
+            store
+                .maintain_with(
+                    &Retention {
+                        recent_rows: 0,
+                        ..limits()
+                    },
+                    &|| UNIX_EPOCH + Duration::from_secs(10_000),
+                )
+                .unwrap();
+            let found: i64 = store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM logs_fts WHERE logs_fts MATCH 'hello'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 0);
+            assert_eq!(members(&archive(&store, 1, 1)), vec![1]);
+        }
+
+        #[test]
+        fn excess_archive_bytes_are_pruned_oldest_first() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(10_000_000);
+            let a = archive(&store, 1, 1);
+            let b = archive(&store, 2, 2);
+            let c = archive(&store, 3, 3);
+            file_at(&a, 100 * 1024 * 1024, time - Duration::from_hours(3));
+            file_at(&b, 100 * 1024 * 1024, time - Duration::from_hours(2));
+            file_at(&c, 100 * 1024 * 1024, time - Duration::from_secs(3600));
+            store
+                .prune_archives(
+                    &Retention {
+                        archive_bytes: 268_435_456,
+                        ..limits()
+                    },
+                    &|| time,
+                )
+                .unwrap();
+            assert!(!a.exists());
+            assert!(b.exists());
+            assert!(c.exists());
+        }
+
+        #[test]
+        fn archives_older_than_the_age_limit_are_pruned() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(10_000_000);
+            let a = archive(&store, 1, 1);
+            let b = archive(&store, 2, 2);
+            file_at(&a, 1, time - Duration::from_hours(31 * 24));
+            file_at(&b, 1, time - Duration::from_hours(29 * 24));
+            store
+                .prune_archives(
+                    &Retention {
+                        archive_age: Duration::from_hours(30 * 24),
+                        ..limits()
+                    },
+                    &|| time,
+                )
+                .unwrap();
+            assert!(!a.exists());
+            assert!(b.exists());
+        }
 
         #[test]
         fn sequence_endpoints_are_stored_as_given() {
@@ -508,6 +753,18 @@ mod tests {
         use super::*;
 
         #[test]
+        fn open_fails_when_the_state_path_is_a_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            File::create(&path).unwrap();
+            let error = Store::open(&path).err().unwrap();
+            assert!(matches!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory
+            ));
+        }
+
+        #[test]
         fn sequence_ids_outside_the_rfc_range_are_not_used() {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
@@ -627,6 +884,114 @@ mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn a_pending_queue_is_resumed_with_the_same_rows_and_name() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 5, 10_000);
+            store
+                .db
+                .execute_batch("INSERT INTO archive_queue(log_id) VALUES (1), (3)")
+                .unwrap();
+            store
+                .maintain_with(&limits(), &|| UNIX_EPOCH + Duration::from_secs(10_000))
+                .unwrap();
+            assert_eq!(members(&archive(&store, 1, 3)), vec![1, 3]);
+            assert_eq!(count(&store, "archive_queue"), 0);
+            assert_eq!(rows(&store), vec![2, 4, 5]);
+        }
+
+        #[test]
+        fn an_already_published_archive_is_not_rewritten() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 2, 10_000);
+            store
+                .db
+                .execute_batch("INSERT INTO archive_queue(log_id) VALUES (1), (2)")
+                .unwrap();
+            let path = archive(&store, 1, 2);
+            let mut output = GzEncoder::new(File::create(&path).unwrap(), Compression::default());
+            output
+                .write_all(
+                    b"{\"id\":1,\"message\":\"published\"}\n{\"id\":2,\"message\":\"published\"}\n",
+                )
+                .unwrap();
+            let file = output.finish().unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(10_000);
+            file.set_modified(time).unwrap();
+            let before = fs::read(&path).unwrap();
+            store.maintain_with(&limits(), &|| time).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(members(&path), vec![1, 2]);
+            assert_eq!(count(&store, "archive_queue"), 0);
+            assert_eq!(rows(&store), Vec::<i64>::new());
+        }
+
+        #[test]
+        fn a_stale_partial_file_is_overwritten_not_published() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 1, 10_000);
+            let partial = store.archives.join(".archive.partial");
+            fs::write(&partial, b"junk").unwrap();
+            store
+                .maintain_with(
+                    &Retention {
+                        recent_rows: 0,
+                        ..limits()
+                    },
+                    &|| UNIX_EPOCH + Duration::from_secs(10_000),
+                )
+                .unwrap();
+            assert_eq!(members(&archive(&store, 1, 1)), vec![1]);
+            assert_eq!(lines(&archive(&store, 1, 1))[0]["message"], "hello");
+            assert!(!partial.exists());
+        }
+
+        #[test]
+        fn each_maintenance_call_archives_at_most_passes_times_batch_rows() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            insert_rows(&mut store, 10, 10_000);
+            let retention = Retention {
+                batch_rows: 2,
+                passes: 3,
+                recent_rows: 0,
+                ..limits()
+            };
+            let clock = || UNIX_EPOCH + Duration::from_secs(10_000);
+            store.maintain_with(&retention, &clock).unwrap();
+            assert_eq!(rows(&store), vec![7, 8, 9, 10]);
+            store.maintain_with(&retention, &clock).unwrap();
+            assert_eq!(rows(&store), Vec::<i64>::new());
+        }
+
+        #[test]
+        fn prune_ignores_foreign_names_directories_and_future_mtimes() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path()).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(10_000_000);
+            let notes = store.archives.join("notes.txt");
+            let directory = store.archives.join("logs-x.jsonl.gz");
+            let future = archive(&store, 1, 1);
+            file_at(&notes, 1, time - Duration::from_secs(100));
+            fs::create_dir(&directory).unwrap();
+            file_at(&future, 1, time + Duration::from_hours(24));
+            store
+                .prune_archives(
+                    &Retention {
+                        archive_age: Duration::from_secs(1),
+                        ..limits()
+                    },
+                    &|| time,
+                )
+                .unwrap();
+            assert!(notes.is_file());
+            assert!(directory.is_dir());
+            assert!(future.is_file());
+        }
 
         #[test]
         fn a_leading_zero_in_pri_is_tolerated() {
