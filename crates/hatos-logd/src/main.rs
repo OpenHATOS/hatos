@@ -155,3 +155,223 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+
+    fn frame(sequence: u32) -> Vec<u8> {
+        let body = format!(
+            "<14>1 2023-11-14T22:13:20.000Z hatos-00112233445566778899aabbccddeeff sshd.service 42 stdout [meta sequenceId=\"{sequence}\"] hello"
+        );
+        format!("{} {body}", body.len()).into_bytes()
+    }
+
+    fn frames(count: u32) -> Vec<u8> {
+        (1..=count).flat_map(frame).collect()
+    }
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    struct Scripted {
+        bytes: std::io::Cursor<Vec<u8>>,
+        error: io::ErrorKind,
+        checkpoint: Option<Rc<Cell<bool>>>,
+    }
+    impl Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            if n == 0 {
+                if let Some(checkpoint) = &self.checkpoint {
+                    assert!(checkpoint.get());
+                }
+                return Err(io::Error::from(self.error));
+            }
+            Ok(n)
+        }
+    }
+    fn scripted(bytes: Vec<u8>, error: io::ErrorKind) -> Scripted {
+        Scripted {
+            bytes: std::io::Cursor::new(bytes),
+            error,
+            checkpoint: None,
+        }
+    }
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn parse_args_defaults_the_port_to_6514() {
+            assert_eq!(
+                parse_args(&args(&["t", "s"])).unwrap(),
+                ("t".into(), "s".into(), 6514)
+            );
+            assert_eq!(
+                parse_args(&args(&["t", "s", "0"])).unwrap(),
+                ("t".into(), "s".into(), 0)
+            );
+        }
+        #[test]
+        fn frames_until_clean_eof_are_committed_and_acknowledged() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let data = frames(3);
+            let received = receive_frames(&mut data.as_slice(), |batch| {
+                store.insert_at(batch, 1_700_000_000)
+            })
+            .unwrap();
+            assert!(received.read.is_ok());
+            assert!(acknowledges(&received));
+            assert_eq!(
+                store::tests::stored_sequences(&store),
+                vec![Some(1), Some(2), Some(3)]
+            );
+        }
+        #[test]
+        fn batches_commit_every_64_frames_before_the_terminal_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let checkpoint = Rc::new(Cell::new(false));
+            let mut input = scripted(frames(64), io::ErrorKind::ConnectionReset);
+            input.checkpoint = Some(checkpoint.clone());
+            let received = receive_frames(&mut input, |batch| {
+                store.insert_at(batch, 1_700_000_000)?;
+                assert_eq!(store::tests::stored_sequences(&store).len(), 64);
+                checkpoint.set(true);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                received.read.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            assert_eq!(
+                store::tests::stored_sequences(&store),
+                (1..=64).map(Some).collect::<Vec<_>>()
+            );
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn parse_args_rejects_usage_errors() {
+            for values in [&[][..], &["t"][..], &["t", "s", "1", "x"][..]] {
+                assert_eq!(
+                    parse_args(&args(values)).unwrap_err().to_string(),
+                    "usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]"
+                );
+            }
+            assert_eq!(
+                parse_args(&args(&["t", "s", "65536"]))
+                    .unwrap_err()
+                    .to_string(),
+                "number too large to fit in target type"
+            ); // characterize std
+            assert_eq!(
+                parse_args(&args(&["t", "s", "abc"]))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid digit found in string"
+            ); // characterize std
+        }
+        #[test]
+        fn a_framing_error_commits_earlier_frames_and_is_not_acknowledged() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let mut data = frame(1);
+            data.extend_from_slice(b"0 ");
+            let received = receive_frames(&mut data.as_slice(), |batch| {
+                store.insert_at(batch, 1_700_000_000)
+            })
+            .unwrap();
+            assert!(!acknowledges(&received));
+            assert_eq!(
+                received.read.unwrap_err().to_string(),
+                "invalid syslog frame length"
+            );
+            assert_eq!(store::tests::stored_sequences(&store), vec![Some(1)]);
+        }
+        #[test]
+        fn a_store_rejection_drops_the_connection_without_acknowledgement() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let error = receive_frames(&mut b"7 garbage".as_slice(), |batch| {
+                store.insert_at(batch, 1_700_000_000)
+            })
+            .err()
+            .unwrap();
+            let error = error.downcast_ref::<io::Error>().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.to_string(), "invalid RFC 5424 syslog header");
+            assert_eq!(
+                store::tests::stored_sequences(&store),
+                Vec::<Option<u32>>::new()
+            );
+        }
+        #[test]
+        fn invalid_header_after_a_full_batch_preserves_the_first_64_rows() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let mut data = frames(64);
+            data.extend_from_slice(b"7 garbage");
+            let error = receive_frames(&mut data.as_slice(), |batch| {
+                store.insert_at(batch, 1_700_000_000)
+            })
+            .err()
+            .unwrap();
+            assert_eq!(error.to_string(), "invalid RFC 5424 syslog header");
+            assert_eq!(
+                store::tests::stored_sequences(&store),
+                (1..=64).map(Some).collect::<Vec<_>>()
+            );
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn a_reset_after_complete_frames_commits_the_tail() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let received = receive_frames(
+                &mut scripted(frames(65), io::ErrorKind::ConnectionReset),
+                |batch| store.insert_at(batch, 1_700_000_000),
+            )
+            .unwrap();
+            assert!(!acknowledges(&received));
+            assert_eq!(
+                received.read.unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+            assert_eq!(
+                store::tests::stored_sequences(&store),
+                (1..=65).map(Some).collect::<Vec<_>>()
+            );
+        }
+        #[test]
+        fn a_timeout_between_frames_is_acknowledged() {
+            for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut store = Store::open(dir.path()).unwrap();
+                let received = receive_frames(&mut scripted(frame(1), kind), |batch| {
+                    store.insert_at(batch, 1_700_000_000)
+                })
+                .unwrap();
+                assert_eq!(received.read.as_ref().unwrap_err().kind(), kind);
+                assert!(!received.partial);
+                assert!(acknowledges(&received));
+                assert_eq!(store::tests::stored_sequences(&store), vec![Some(1)]);
+            }
+        }
+        #[test]
+        fn other_read_errors_are_not_acknowledged() {
+            for kind in [io::ErrorKind::ConnectionReset, io::ErrorKind::UnexpectedEof] {
+                let received = receive_frames(&mut scripted(Vec::new(), kind), |_| Ok(())).unwrap();
+                assert_eq!(received.read.as_ref().unwrap_err().kind(), kind);
+                assert!(!acknowledges(&received));
+            }
+        }
+    }
+}

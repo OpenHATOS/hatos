@@ -394,3 +394,5 @@ Client admission uses peer credentials and disconnects clients that do not belon
 Unknown client connections are shut down immediately before backend cleanup.
 
 Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
+
+The collector host tests cover argument parsing, batch and tail ingestion, and acknowledgement decisions using in-memory framed input and a temporary database. TLS construction and the accept and maintenance loops remain guest-test glue.

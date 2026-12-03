@@ -321,7 +321,7 @@ fn split_data(rest: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -331,7 +331,7 @@ mod tests {
         format!("<14>1 2023-11-14T22:13:20.000Z {host} sshd.service 42 stdout [meta sequenceId=\"{sequence}\"] \u{feff}hello").into_bytes()
     }
 
-    fn stored_sequences(store: &Store) -> Vec<Option<u32>> {
+    pub(crate) fn stored_sequences(store: &Store) -> Vec<Option<u32>> {
         let mut query = store
             .db
             .prepare("SELECT sequence FROM logs ORDER BY id")
