@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     num::NonZeroU16,
     os::{fd::AsFd, unix::process::CommandExt},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     rc::Rc,
     time::Duration,
 };
@@ -26,9 +26,24 @@ struct Console {
     session: Option<Session>,
 }
 
-struct Session {
-    master: File,
-    child: Child,
+trait ShellProcess {
+    fn kill(&mut self) -> io::Result<()>;
+    fn wait(&mut self) -> io::Result<ExitStatus>;
+}
+
+impl ShellProcess for Child {
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> io::Result<ExitStatus> {
+        Child::wait(self)
+    }
+}
+
+struct Session<M: Read + Write = File, C: ShellProcess = Child> {
+    master: M,
+    child: C,
     screen: vt100::Parser,
     input: Vec<u8>,
 }
@@ -84,7 +99,9 @@ impl Session {
             input: Vec::new(),
         })
     }
+}
 
+impl<M: Read + Write, C: ShellProcess> Session<M, C> {
     fn flush_input(&mut self) -> io::Result<()> {
         match self.master.write(&self.input) {
             Ok(count) => {
@@ -96,7 +113,7 @@ impl Session {
         }
     }
 
-    fn pump(&mut self, app: &App) -> io::Result<bool> {
+    fn pump(&mut self, mut publish: impl FnMut(&ScreenView)) -> io::Result<bool> {
         let mut buffer = [0; BUFFER_SIZE];
         let mut changed = false;
         let mut closed = false;
@@ -119,7 +136,7 @@ impl Session {
             }
         }
         if changed {
-            read_screen(self.screen.screen(), app);
+            publish(&screen_view(self.screen.screen()));
         }
         if !closed && !self.input.is_empty() {
             self.flush_input()?;
@@ -128,7 +145,7 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl<M: Read + Write, C: ShellProcess> Drop for Session<M, C> {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -247,13 +264,15 @@ fn screen_view(screen: &vt100::Screen) -> ScreenView {
     }
 }
 
-fn read_screen(screen: &vt100::Screen, app: &App) {
-    let view = screen_view(screen);
-    let rows: Vec<slint::SharedString> = view.rows.into_iter().map(Into::into).collect();
-    app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
-    app.set_cursor_row(i32::from(view.cursor_row));
-    app.set_cursor_column(i32::from(view.cursor_column));
-    app.set_cursor_visible(view.cursor_visible);
+fn read_screen(session: &mut Session, app: &App) -> io::Result<bool> {
+    session.pump(|view| {
+        let rows: Vec<slint::SharedString> =
+            view.rows.iter().map(|row| row.as_str().into()).collect();
+        app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
+        app.set_cursor_row(i32::from(view.cursor_row));
+        app.set_cursor_column(i32::from(view.cursor_column));
+        app.set_cursor_visible(view.cursor_visible);
+    })
 }
 
 pub fn install(app: &App) {
@@ -285,7 +304,7 @@ pub fn update() {
         let (Some(app), Some(session)) = (console.window.upgrade(), &mut console.session) else {
             return;
         };
-        let message = match session.pump(&app) {
+        let message = match read_screen(session, &app) {
             Ok(false) => return,
             Ok(true) => "Session ended. Press Enter to start a new shell.".to_owned(),
             Err(error) => format!("Terminal I/O: {error}. Press Enter to start a new shell."),
