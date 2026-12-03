@@ -2,6 +2,8 @@ mod keys;
 mod process;
 mod pty;
 mod server;
+#[cfg(test)]
+mod testing;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--keygen") {
         let path = std::env::args()

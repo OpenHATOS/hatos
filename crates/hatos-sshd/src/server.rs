@@ -307,4 +307,341 @@ mod tests {
         assert!(!connection.authenticated);
         Ok(())
     }
+    use crate::testing::{self, Error, TestServer};
+    use std::time::Duration;
+    mod positive {
+        use super::*;
+        #[tokio::test]
+        async fn authorized_key_runs_exec_and_returns_output_and_status() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "echo hi").await?;
+                let (out, err, status) = testing::output(channel).await;
+                assert_eq!(out, b"hi\n");
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(0));
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "exit 7").await?;
+                let (out, err, status) = testing::output(channel).await;
+                assert_eq!(out, b"");
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(7));
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "echo err 1>&2").await?;
+                let (out, err, status) = testing::output(channel).await;
+                assert_eq!(out, b"");
+                assert_eq!(err, b"err\n");
+                assert_eq!(status, Some(0));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn pty_shell_session() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                assert!(server.shell_script.is_file());
+                let client = server.authenticated(&key).await?;
+                let mut channel = client.channel_open_session().await?;
+                channel
+                    .request_pty(true, "xterm", 80, 24, 0, 0, &[])
+                    .await?;
+                assert!(matches!(
+                    channel.wait().await,
+                    Some(russh::ChannelMsg::Success)
+                ));
+                channel.request_shell(true).await?;
+                assert!(matches!(
+                    channel.wait().await,
+                    Some(russh::ChannelMsg::Success)
+                ));
+                channel.window_change(100, 30, 0, 0).await?;
+                channel.data(&b"echo pty-ok\nexit\n"[..]).await?;
+                let (out, _, status) = testing::output(channel).await;
+                let out = String::from_utf8(out)?;
+                assert!(
+                    out.lines().any(
+                        |line| line.trim().ends_with("pty-ok") && !line.contains("echo pty-ok")
+                    ),
+                    "PTY output: {out:?}"
+                );
+                assert_eq!(status, Some(0));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[tokio::test]
+        async fn signal_death_reports_status_255() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "kill -9 $$").await?;
+                let (out, err, status) = testing::output(channel).await;
+                assert_eq!(out, b"");
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(255));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn ten_megabytes_of_output_complete_without_deadlock() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "head -c 10000000 /dev/zero").await?;
+                let (out, err, status) = testing::output(channel).await;
+                assert_eq!(out.len(), 10_000_000);
+                assert!(out.iter().all(|byte| *byte == 0));
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(0));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn unauthenticated_peer_cannot_open_channels() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let server = TestServer::start(&[]).await?;
+                let client = server.connect().await?;
+                assert!(matches!(
+                    client.channel_open_session().await,
+                    Err(russh::Error::Disconnect
+                        | russh::Error::SendError
+                        | russh::Error::ChannelOpenFailure(
+                            russh::ChannelOpenFailure::AdministrativelyProhibited
+                        ))
+                ));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn client_disconnect_kills_the_child() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let channel = client.channel_open_session().await?;
+                let pidfile = server.dir.path().join("pid");
+                channel
+                    .exec(
+                        true,
+                        format!("sh -c 'echo $$ > {}; sleep 30'", pidfile.display()),
+                    )
+                    .await?;
+                let pid = loop {
+                    match std::fs::read_to_string(&pidfile) {
+                        Ok(s) if !s.trim().is_empty() => break s.trim().parse::<u32>()?,
+                        Ok(_) | Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                };
+                assert!(pid > 1);
+                drop(channel);
+                drop(client);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                            Ok(stat)
+                                if stat
+                                    .rsplit_once(") ")
+                                    .and_then(|(_, rest)| rest.chars().next())
+                                    == Some('Z') =>
+                            {
+                                break;
+                            }
+                            Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok::<(), std::io::Error>(())
+                })
+                .await??;
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+    }
+    mod negative {
+        use super::*;
+        use russh::{ChannelMsg, client::AuthResult, keys::PrivateKeyWithHashAlg};
+        use std::sync::Arc;
+        async fn rejected(
+            server: &TestServer,
+            user: &str,
+            key: &russh::keys::PrivateKey,
+        ) -> Result<(), Error> {
+            let mut client = server.connect().await?;
+            assert!(matches!(
+                client
+                    .authenticate_publickey(
+                        user,
+                        PrivateKeyWithHashAlg::new(Arc::new(key.clone()), None)
+                    )
+                    .await?,
+                AuthResult::Failure {
+                    partial_success: false,
+                    ..
+                }
+            ));
+            Ok(())
+        }
+        #[tokio::test]
+        async fn authentication_rejections() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let other = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                rejected(&server, "hatos", &other).await?;
+                rejected(&server, "root", &key).await?;
+                rejected(&server, "HATOS", &key).await?;
+                rejected(&server, "hatos ", &key).await?;
+                rejected(&server, "", &key).await?;
+                let mut client = server.connect().await?;
+                assert!(matches!(
+                    client.authenticate_password("hatos", "password").await?,
+                    AuthResult::Failure {
+                        partial_success: false,
+                        ..
+                    }
+                ));
+                let mut client = server.connect().await?;
+                assert!(matches!(
+                    client.authenticate_none("hatos").await?,
+                    AuthResult::Failure {
+                        partial_success: false,
+                        ..
+                    }
+                ));
+                let mut client = server.connect().await?;
+                assert!(matches!(
+                    client.authenticate_none("hatos").await?,
+                    AuthResult::Failure { .. }
+                ));
+                assert!(matches!(
+                    client.authenticate_none("hatos").await?,
+                    AuthResult::Failure { .. }
+                ));
+                assert!(matches!(
+                    client.authenticate_none("hatos").await?,
+                    AuthResult::Failure { .. }
+                ));
+                assert!(matches!(
+                    client.authenticate_none("hatos").await?,
+                    AuthResult::Failure { .. }
+                ));
+                let fifth = client.authenticate_none("hatos").await;
+                let sixth = client.authenticate_none("hatos").await;
+                assert!(matches!(
+                    fifth,
+                    Ok(AuthResult::Failure {
+                        partial_success: false,
+                        ..
+                    })
+                ));
+                assert_eq!(
+                    sixth?,
+                    AuthResult::Failure {
+                        remaining_methods: russh::MethodSet::empty(),
+                        partial_success: false
+                    }
+                );
+                assert!(client.is_closed());
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn channel_and_request_limits() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let c1 = client.channel_open_session().await?;
+                let c2 = client.channel_open_session().await?;
+                let c3 = client.channel_open_session().await?;
+                let c4 = client.channel_open_session().await?;
+                let c5 = client.channel_open_session().await?;
+                let c6 = client.channel_open_session().await?;
+                let c7 = client.channel_open_session().await?;
+                let c8 = client.channel_open_session().await?;
+                assert!(matches!(
+                    client.channel_open_session().await,
+                    Err(russh::Error::ChannelOpenFailure(
+                        russh::ChannelOpenFailure::AdministrativelyProhibited
+                    ))
+                ));
+                c1.exec(true, vec![b'x'; 4097]).await?;
+                let mut c1 = c1;
+                assert!(matches!(c1.wait().await, Some(ChannelMsg::Failure)));
+                c2.exec(true, vec![0xff]).await?;
+                let mut c2 = c2;
+                assert!(matches!(c2.wait().await, Some(ChannelMsg::Failure)));
+                c3.exec(true, "sleep 2").await?;
+                let mut c3 = c3;
+                assert!(matches!(c3.wait().await, Some(ChannelMsg::Success)));
+                c3.exec(true, "echo second").await?;
+                assert!(matches!(c3.wait().await, Some(ChannelMsg::Failure)));
+                c4.request_pty(true, "bad\0term", 80, 24, 0, 0, &[]).await?;
+                let mut c4 = c4;
+                assert!(matches!(c4.wait().await, Some(ChannelMsg::Failure)));
+                c5.request_pty(true, &"x".repeat(129), 80, 24, 0, 0, &[])
+                    .await?;
+                let mut c5 = c5;
+                assert!(matches!(c5.wait().await, Some(ChannelMsg::Failure)));
+                drop((c6, c7, c8));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn forwarding_and_subsystems_stay_disabled() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                assert!(matches!(
+                    client
+                        .channel_open_direct_tcpip("127.0.0.1", 0, "127.0.0.1", 0)
+                        .await,
+                    Err(russh::Error::ChannelOpenFailure(
+                        russh::ChannelOpenFailure::AdministrativelyProhibited
+                    ))
+                ));
+                assert!(matches!(
+                    client.tcpip_forward("127.0.0.1", 0).await,
+                    Err(russh::Error::RequestDenied)
+                ));
+                let mut channel = client.channel_open_session().await?;
+                channel.request_subsystem(true, "sftp").await?;
+                assert!(matches!(
+                    tokio::time::timeout(Duration::from_secs(1), channel.wait()).await?,
+                    Some(ChannelMsg::Failure)
+                ));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+    }
 }
