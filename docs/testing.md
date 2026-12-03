@@ -118,6 +118,101 @@ the summary.
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.
 
+## Coverage by crate, measured 2026-12-03
+
+The table shows the per-file line counts from `just coverage` followed by
+`cargo llvm-cov report --summary-only` on the host. It includes instrumented
+host test-support files, excludes doctests, and does not measure QEMU smoke
+checks. Overall line coverage is 82.91%; this is not SonarCloud's new-code
+coverage figure.
+
+| File | Lines | Missed | Covered |
+| --- | ---: | ---: | ---: |
+| `hatos-apps/src/lib.rs` | 45 | 0 | 100.00% |
+| `hatos-compositor/src/console.rs` | 14 | 14 | 0.00% |
+| `hatos-compositor/src/framebuffer.rs` | 10 | 10 | 0.00% |
+| `hatos-compositor/src/input.rs` | 146 | 26 | 82.19% |
+| `hatos-compositor/src/lib.rs` | 478 | 37 | 92.26% |
+| `hatos-compositor/src/main.rs` | 114 | 114 | 0.00% |
+| `hatos-compositor/src/output.rs` | 180 | 3 | 98.33% |
+| `hatos-compositor/src/testing.rs` | 1242 | 36 | 97.10% |
+| `hatos-console/src/main.rs` | 22 | 22 | 0.00% |
+| `hatos-graphics/src/lib.rs` | 128 | 6 | 95.31% |
+| `hatos-init/src/control.rs` | 224 | 5 | 97.77% |
+| `hatos-init/src/main.rs` | 106 | 64 | 39.62% |
+| `hatos-init/src/process.rs` | 58 | 7 | 87.93% |
+| `hatos-init/src/services.rs` | 783 | 18 | 97.70% |
+| `hatos-net/src/interface.rs` | 111 | 24 | 78.38% |
+| `hatos-net/src/main.rs` | 58 | 32 | 44.83% |
+| `hatos-service/src/lib.rs` | 66 | 3 | 95.45% |
+| `hatos-service/src/unit.rs` | 297 | 4 | 98.65% |
+| `hatos-shell/src/main.rs` | 92 | 27 | 70.65% |
+| `hatos-sshd/src/keys.rs` | 123 | 1 | 99.19% |
+| `hatos-sshd/src/main.rs` | 13 | 13 | 0.00% |
+| `hatos-sshd/src/process.rs` | 198 | 15 | 92.42% |
+| `hatos-sshd/src/pty.rs` | 145 | 21 | 85.52% |
+| `hatos-sshd/src/server.rs` | 563 | 44 | 92.18% |
+| `hatos-sshd/src/testing.rs` | 69 | 1 | 98.55% |
+| `hatos-telemetry/src/lib.rs` | 297 | 8 | 97.31% |
+| `hatos-ui/src/apps.rs` | 211 | 75 | 64.45% |
+| `hatos-ui/src/display.rs` | 60 | 9 | 85.00% |
+| `hatos-ui/src/main.rs` | 155 | 155 | 0.00% |
+| `hatos-ui/src/wayland.rs` | 362 | 316 | 12.71% |
+| `hatosctl/src/main.rs` | 197 | 12 | 93.91% |
+| `TOTAL` | 6567 | 1122 | 82.91% |
+
+## Mutation testing: known gaps, 2026-12-03
+
+`cargo-mutants` 27.1.0 was run separately for each crate using nextest,
+a 30-second per-mutant timeout and a 180-second build timeout. These are
+non-gating results; package-scoped runs do not exercise tests in dependent
+crates. The added positive test covers the 128-unit and 96-character validation
+boundaries that initially survived. The remaining survivors are listed below;
+survival indicates a gap in these runs, not necessarily a production defect.
+
+**hatos-graphics:** 15 missed, 46 caught, 2 unviable.
+
+- `crates/hatos-graphics/src/lib.rs:9:33: replace * with +`
+- `crates/hatos-graphics/src/lib.rs:9:33: replace * with /`
+- `crates/hatos-graphics/src/lib.rs:10:39: replace * with +`
+- `crates/hatos-graphics/src/lib.rs:10:39: replace * with /`
+- `crates/hatos-graphics/src/lib.rs:29:23: replace || with && in Rect::clip`
+- `crates/hatos-graphics/src/lib.rs:59:9: replace Rect::intersects -> bool with true`
+- `crates/hatos-graphics/src/lib.rs:59:9: replace Rect::intersects -> bool with false`
+- `crates/hatos-graphics/src/lib.rs:61:13: replace && with || in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:59:16: replace < with == in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:59:16: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:60:24: replace < with == in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:60:24: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:61:23: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:62:24: replace < with <= in Rect::intersects`
+- `crates/hatos-graphics/src/lib.rs:90:25: replace != with == in wait_for_input`
+
+**hatos-telemetry:** 16 missed, 58 caught, 5 unviable.
+
+- `crates/hatos-telemetry/src/lib.rs:68:27: replace > with >= in cpu_usage`
+- `crates/hatos-telemetry/src/lib.rs:139:30: replace / with % in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:139:30: replace / with * in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:154:26: replace / with % in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:154:26: replace / with * in Sampler::sample`
+- `crates/hatos-telemetry/src/lib.rs:180:29: replace / with * in Sampler::temperature`
+- `crates/hatos-telemetry/src/lib.rs:206:51: replace || with && in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:206:28: replace || with && in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:206:68: replace > with == in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:206:68: replace > with >= in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:209:39: replace * with + in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:209:39: replace * with / in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:210:56: replace * with + in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:210:56: replace * with / in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:210:32: replace - with + in filesystem`
+- `crates/hatos-telemetry/src/lib.rs:210:32: replace - with / in filesystem`
+
+**hatos-apps:** no survivors (2 caught, 1 unviable).
+
+**hatos-service:** 1 missed, 33 caught, 2 unviable.
+
+- `crates/hatos-service/src/lib.rs:13:5: replace ready -> io::Result<()> with Ok(())`
+
 ## Headless guest smoke test
 
 ```sh

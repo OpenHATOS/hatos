@@ -117,7 +117,10 @@ just ssh            # Connect to a running VM over SSH
 just check          # Format, lint, test, and document the workspace
 ```
 
-`just check` requires `cargo-nextest`; it runs workspace tests with nextest and
+`just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
+Host line coverage measured 82.91% on 2026-12-03, including test support;
+[testing](docs/testing.md#coverage-by-crate-measured-2026-12-03) lists the files
+and measurement limits. The recipe runs workspace tests with nextest and
 doctests separately with Cargo. Service tests cover unit validation, readiness
 notifications, generated service inputs, and consistency of the shipped unit graph.
 PID 1 tests cover service commands, control-socket boundaries, boot-target parsing,

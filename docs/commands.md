@@ -16,7 +16,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just boot` | No | Starts serial shell using existing artifacts |
 | `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
 | `just bench-ui` | Yes | Runs the multi-app workload and writes emulator CPU/focus measurements |
-| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc (needs `cargo-nextest`) |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc (needs `cargo-nextest`; CI selects profile `ci`) |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
 | `just smoke-wayland` | Yes | Verifies Wayland, USB input, command output, four gauges, screenshot |

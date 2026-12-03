@@ -167,6 +167,17 @@ mod tests {
     mod positive {
         use super::*;
         #[test]
+        fn validation_accepts_maximum_unit_count_and_name_length() {
+            let mut units = BTreeMap::new();
+            for index in 0..127 {
+                units.insert(format!("{index}.target"), target());
+            }
+            units.insert(format!("{}.target", "a".repeat(89)), target());
+            assert_eq!(units.len(), 128);
+            assert_eq!(units.keys().map(String::len).max(), Some(96));
+            assert!(validate(&units).is_ok());
+        }
+        #[test]
         fn defaults_match_documented_values() {
             let s = service().service.unwrap();
             assert_eq!(
