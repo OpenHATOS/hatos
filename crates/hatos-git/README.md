@@ -34,7 +34,8 @@ global Git configuration, or from `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
 Clone and fetch use anonymous smart HTTP(S); redirects, credentials and custom
 CA files are not supported. The compiled-in Mozilla roots are the sole trust
 store. Proxies come from the environment and `protocol.version` is honored.
-After fetch, use `hgit checkout -b X origin/X` to create a local branch. TLS uses
+Fetch accepts a configured remote name. After fetch, use
+`hgit checkout -b X origin/X` to create a local branch. TLS uses
 ureq and rustls (MIT OR Apache-2.0; rustls also ISC), the pre-release and
 unaudited rustls-rustcrypto 0.1.0-pre.0 provider (MIT OR Apache-2.0), and
 webpki-roots (CDLA-Permissive-2.0). Guest HTTPS needs a correct clock and DNS

@@ -74,6 +74,9 @@ fn secret_urls_are_refused_or_hidden() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("<unsupported URL hidden>"));
     assert!(!text.contains("sentinel"));
+    let named = hgit(&["fetch", "https://sentinel@example.org/repo"]);
+    assert!(!named.status.success());
+    assert!(!String::from_utf8_lossy(&named.stderr).contains("sentinel"));
     let out = hgit(&["fetch"]);
     assert!(!out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("sentinel"));

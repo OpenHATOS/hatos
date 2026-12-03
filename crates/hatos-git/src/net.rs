@@ -322,6 +322,7 @@ pub fn fetch(repo: &gix::Repository, name: Option<&str>) -> Result<(String, Vec<
         || branch_remote.unwrap_or_else(|| "origin".to_owned()),
         str::to_owned,
     );
+    gix::remote::name::validated(name.as_str()).map_err(|_| Error::msg("invalid remote name"))?;
     let outcome = receive(repo, &name, false)?;
     let updates = match &outcome.status {
         gix::remote::fetch::Status::Change { update_refs, .. }
