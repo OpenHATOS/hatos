@@ -147,6 +147,40 @@ before delivery. Kudzu commits received frames before completing the TLS close.
 Other syslog receivers may use different storage semantics. An abrupt VM exit
 can lose entries still in the guest.
 
+### Verify ingestion on the host
+
+On Kudzu, start an installed collector with
+`systemctl --user start hatos-logd.service`. Check the service and query SQLite
+to confirm that it has received guest records.
+
+```sh
+systemctl --user is-active hatos-logd.service
+state="${XDG_STATE_HOME:-$HOME/.local/state}/hatos-logd"
+sqlite3 -readonly -header -column "$state/recent.sqlite3" <<'SQL'
+SELECT count(*) AS entries,
+       count(DISTINCT host) AS boots,
+       datetime(max(received_at), 'unixepoch', 'localtime') AS last_received_local
+FROM logs;
+
+SELECT host AS boot_id, timestamp AS guest_utc, message
+FROM logs
+WHERE unit = 'hatos-init'
+ORDER BY id DESC
+LIMIT 20;
+SQL
+```
+
+The row count covers records still in SQLite. The last receipt time uses the
+host clock, and the lifecycle rows show the guest clock. Match startup and
+shutdown records by boot ID. An active service status only confirms that the
+collector is running.
+
+On December 2, 2026, Kudzu's ingestion check found 38 SQLite entries across two
+boots. The console boot included a graceful shutdown, and the graphical boot
+included 21 compositor entries. No gzip archives had been created at that check.
+
+For agent-assisted operation, see the [HATOS collector skill](../.agents/skills/hatos-collector/SKILL.md).
+
 ### Search and retention on the host
 
 ```sh

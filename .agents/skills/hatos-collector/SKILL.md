@@ -1,0 +1,47 @@
+---
+name: hatos-collector
+description: Operate or troubleshoot the HATOS syslog collector on Kudzu. Use for systemd user service control, ingestion checks, SQLite full-text searches, archive searches, and tracing forwarded VM boots or shutdowns.
+---
+
+# HATOS collector
+
+Kudzu runs the collector as the current user's `hatos-logd.service`, listening on
+`127.0.0.1:6514`. Forwarding-enabled guests use `10.0.2.2:6514`. Run host commands
+on Kudzu, outside the guest. See the [collector guide](../../../docs/services.md#forward-the-journal-to-kudzu)
+for forwarding setup and retention.
+
+## Operate the service
+
+- Inspect with `systemctl --user is-active hatos-logd.service` and
+  `journalctl --user -u hatos-logd.service -n 50 --no-pager`. The systemd journal
+  contains collector diagnostics. Forwarded records live in SQLite and gzip archives.
+- Start an installed service with `systemctl --user start hatos-logd.service`.
+  Use `restart` or `stop` when requested. Verify the resulting service state.
+  Use `just journal-install` for initial installation or a requested update.
+  It provisions credentials as needed, enables the service, and restarts it.
+- For an ingestion check, query the database even if systemd reports the unit
+  active. A read-only check needs no restart, credential changes, or VM boot.
+  If ingestion is missing, check the listener with `ss -ltn 'sport = :6514'`,
+  then inspect collector diagnostics and confirm that the guest opted into forwarding.
+
+## Search forwarded records
+
+Use `sqlite3 -readonly` on
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos-logd/recent.sqlite3`.
+The [ingestion queries](../../../docs/services.md#verify-ingestion-on-the-host)
+count entries and boot IDs, show the latest receipt time, and list lifecycle
+events. Count distinct `host` values for boots. Each guest boot has a different
+`host` value, shared by its startup and shutdown messages.
+
+For free text, join `logs` and `logs_fts` on `logs.id = logs_fts.rowid` and use
+`logs_fts MATCH`. Qualify `logs.host`, `logs.unit`, and `logs.message` in the
+projection. For an exact unit or boot ID, filter on the corresponding `logs`
+column. Use bound parameters for user-supplied search terms. Filter by
+`received_at` for host receipt time. The `timestamp` column is guest-reported UTC
+when present.
+
+If the requested history predates recent SQLite retention, search the
+`archives/*.jsonl.gz` files under the same state directory. Read them as JSON
+Lines using `gzip -dc`. A missing shutdown record can reflect a still-running
+VM, an abrupt QEMU exit, or a forwarding gap. Confirm which evidence is
+available before reporting a cause.
