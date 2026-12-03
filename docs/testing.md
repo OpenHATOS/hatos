@@ -355,6 +355,8 @@ checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
 Host syslog tests check the production boot hostname formatter with fixed identifiers.
+The collector deduplication regression uses that production formatter and inserts
+the same frame twice; it also checks that the UUID-form hostname is not deduplicated.
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first

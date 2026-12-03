@@ -20,6 +20,17 @@ pub fn boot_hostname(id: [u8; 16]) -> String {
     format!("hatos-{:032x}", u128::from_be_bytes(id))
 }
 
+/// Recognize the hostname format generated for a HATOS boot.
+#[must_use]
+pub fn is_boot_hostname(host: &str) -> bool {
+    host.strip_prefix("hatos-").is_some_and(|id| {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
 fn identity(directory: &Path, role: &str) -> io::Result<Identity> {
@@ -158,6 +169,11 @@ mod tests {
         use super::*;
 
         #[test]
+        fn is_boot_hostname_accepts_the_generated_form() {
+            assert!(is_boot_hostname("hatos-00112233445566778899aabbccddeeff"));
+        }
+
+        #[test]
         fn boot_hostname_is_hatos_and_32_lowercase_hex_digits() {
             assert_eq!(
                 boot_hostname([
@@ -204,6 +220,18 @@ mod tests {
 
     mod negative {
         use super::*;
+
+        #[test]
+        fn is_boot_hostname_rejects_other_forms() {
+            assert!(!is_boot_hostname("hatos-00112233445566778899aabbccddeef"));
+            assert!(!is_boot_hostname("hatos-00112233445566778899aabbccddeeff0"));
+            assert!(!is_boot_hostname("hatos-00112233445566778899aabbccddeefF"));
+            assert!(!is_boot_hostname(
+                "hatos-00112233-4455-6677-8899-aabbccddeeff"
+            ));
+            assert!(!is_boot_hostname("00112233445566778899aabbccddeeff"));
+            assert!(!is_boot_hostname("hatos-"));
+        }
 
         #[test]
         fn write_frame_rejects_empty_and_oversize_messages() {

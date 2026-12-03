@@ -215,14 +215,8 @@ fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
     let (structured, message) =
         split_data(fields.next().ok_or_else(invalid)?).ok_or_else(invalid)?;
     // The HATOS sender uses a per-boot random hostname and RFC 5424 meta sequenceId.
-    let sequence = host
-        .strip_prefix("hatos-")
-        .filter(|id| {
-            id.len() == 36
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-        })
+    let sequence = Some(host)
+        .filter(|host| hatos_syslog::is_boot_hostname(host))
         .and_then(|_| structured.strip_prefix("[meta sequenceId=\""))
         .and_then(|data| data.strip_suffix("\"]"))
         .and_then(|sequence| sequence.parse().ok());
@@ -291,7 +285,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const HOST: &str = "hatos-00112233-4455-6677-8899-aabbccddeeff";
+    const HOST: &str = "hatos-00112233445566778899aabbccddeeff";
 
     fn frame(host: &str, sequence: u32) -> Vec<u8> {
         format!("<14>1 2023-11-14T22:13:20.000Z {host} sshd.service 42 stdout [meta sequenceId=\"{sequence}\"] \u{feff}hello").into_bytes()
@@ -308,6 +302,29 @@ mod tests {
 
     mod positive {
         use super::*;
+
+        #[test]
+        fn a_retried_frame_from_a_boot_hostname_is_stored_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let host = hatos_syslog::boot_hostname([
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+                0xee, 0xff,
+            ]);
+            let wire = frame(&host, 7);
+            store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
+            store.insert_at(&[wire], 0).unwrap();
+            let mut query = store
+                .db
+                .prepare("SELECT sequence FROM logs ORDER BY id")
+                .unwrap();
+            let sequences: Vec<Option<u32>> = query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            assert_eq!(sequences, vec![Some(7)]);
+        }
 
         #[test]
         fn open_creates_schema_and_archive_directory() {
@@ -434,6 +451,25 @@ mod tests {
 
     mod negative {
         use super::*;
+
+        #[test]
+        fn the_uuid_form_is_no_longer_deduplicated() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path()).unwrap();
+            let wire = frame("hatos-00112233-4455-6677-8899-aabbccddeeff", 7);
+            store.insert_at(std::slice::from_ref(&wire), 0).unwrap();
+            store.insert_at(&[wire], 0).unwrap();
+            assert_eq!(count(&store, "logs"), 2);
+            let nulls: i64 = store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM logs WHERE sequence IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(nulls, 2);
+        }
 
         #[test]
         fn malformed_headers_are_rejected() {
