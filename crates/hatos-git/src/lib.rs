@@ -94,3 +94,6 @@ pub use revdiff::revision_diff;
 
 mod show;
 pub use show::show;
+
+mod rename;
+pub use rename::rename;

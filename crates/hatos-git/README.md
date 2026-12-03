@@ -15,6 +15,7 @@ replacement for `git`: it covers the local workflow below and nothing else.
 | `hgit add PATH...` | Stage new, modified and deleted files; honors `.gitignore`; `.` means everything below the current directory |
 | `hgit commit -m MSG [--allow-empty]` | Commit the index |
 | `hgit log [-n N] [--oneline]` | History from HEAD, newest first |
+| `hgit mv [-f] SOURCE... DESTINATION` | Move tracked files or directories |
 | `hgit show [REV]` | Show a commit, tag, tree or blob |
 | `hgit tag [-l] [-d NAME...] [-f] [-a] [-m MSG] [NAME [REV]]` | List, create or delete tags |
 | `hgit rm [--cached] [-r] [-f] [-q] PATH...` | Remove tracked files |
@@ -40,7 +41,7 @@ dangling symbolic links.
 
 - **No network.** There is no clone, fetch, push or remote handling. Moving work
   on or off a device needs another route, for example SSH file copy.
-- **Missing commands:** merge, rebase, reset, stash, mv,
+- **Missing commands:** merge, rebase, reset, stash,
   cherry-pick, blame, and revert.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
   not reported.

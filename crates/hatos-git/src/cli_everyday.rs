@@ -3,6 +3,13 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum Everyday {
+    /// Move tracked files or directories
+    Mv {
+        #[arg(short, long)]
+        force: bool,
+        #[arg(required = true, num_args = 2..)]
+        paths: Vec<PathBuf>,
+    },
     /// Show an object
     Show { revision: Option<String> },
     /// List, create or delete tags
@@ -47,6 +54,10 @@ pub enum Everyday {
 
 pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::Result<()> {
     match command {
+        Everyday::Mv { force, mut paths } => {
+            let destination = paths.pop().expect("clap requires a destination");
+            hatos_git::rename(repo, cwd, &paths, &destination, force)
+        }
         Everyday::Show { revision } => {
             use std::io::Write;
             std::io::stdout().write_all(&hatos_git::show(repo, revision.as_deref())?)?;
