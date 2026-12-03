@@ -32,11 +32,15 @@ impl TestServer {
     pub async fn start(authorized: &[PublicKey]) -> Result<Self, Error> {
         let dir = tempfile::tempdir()?;
         let shell_script = dir.path().join("shell");
-        std::fs::write(
-            &shell_script,
-            "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec /bin/sh \"$@\"\n",
-        )?;
-        std::fs::set_permissions(&shell_script, std::fs::Permissions::from_mode(0o700))?;
+        let script = shell_script.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::write(
+                &script,
+                "#!/bin/sh\nwhile [ \"${1#--}\" != \"$1\" ]; do shift; done\nexec /bin/sh \"$@\"\n",
+            )?;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+        })
+        .await??;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let mut config = crate::server::server_config(key()?);
