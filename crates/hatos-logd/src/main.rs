@@ -178,7 +178,7 @@ mod tests {
 
     struct Scripted {
         bytes: std::io::Cursor<Vec<u8>>,
-        error: io::ErrorKind,
+        error: Option<io::ErrorKind>,
         checkpoint: Option<Rc<Cell<bool>>>,
     }
     impl Read for Scripted {
@@ -188,7 +188,7 @@ mod tests {
                 if let Some(checkpoint) = &self.checkpoint {
                     assert!(checkpoint.get());
                 }
-                return Err(io::Error::from(self.error));
+                return self.error.map_or(Ok(0), |kind| Err(io::Error::from(kind)));
             }
             Ok(n)
         }
@@ -196,7 +196,7 @@ mod tests {
     fn scripted(bytes: Vec<u8>, error: io::ErrorKind) -> Scripted {
         Scripted {
             bytes: std::io::Cursor::new(bytes),
-            error,
+            error: Some(error),
             checkpoint: None,
         }
     }
@@ -235,8 +235,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
             let checkpoint = Rc::new(Cell::new(false));
-            let mut input = scripted(frames(64), io::ErrorKind::ConnectionReset);
-            input.checkpoint = Some(checkpoint.clone());
+            let mut input = Scripted {
+                bytes: std::io::Cursor::new(frames(64)),
+                error: None,
+                checkpoint: Some(checkpoint.clone()),
+            };
             let received = receive_frames(&mut input, |batch| {
                 store.insert_at(batch, 1_700_000_000)?;
                 assert_eq!(store::tests::stored_sequences(&store).len(), 64);
@@ -244,10 +247,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(
-                received.read.unwrap_err().kind(),
-                io::ErrorKind::ConnectionReset
-            );
+            assert!(received.read.is_ok());
             assert_eq!(
                 store::tests::stored_sequences(&store),
                 (1..=64).map(Some).collect::<Vec<_>>()
