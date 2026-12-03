@@ -302,3 +302,128 @@ pub fn wait_for_input(wayland: std::os::fd::BorrowedFd<'_>, timeout: Duration) -
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod positive {
+        use super::*;
+
+        #[test]
+        fn special_keys_send_vt100_sequences() {
+            for (code, expected) in [
+                (1, &b"\x1b"[..]),
+                (14, b"\x7f"),
+                (15, b"\t"),
+                (28, b"\r"),
+                (102, b"\x1b[H"),
+                (107, b"\x1b[F"),
+                (111, b"\x1b[3~"),
+                (103, b"\x1b[A"),
+                (108, b"\x1b[B"),
+                (106, b"\x1b[C"),
+                (105, b"\x1b[D"),
+            ] {
+                assert_eq!(
+                    key_bytes(code, false, false, false).as_deref(),
+                    Some(expected),
+                    "key {code}"
+                );
+            }
+        }
+
+        #[test]
+        fn application_cursor_mode_changes_arrow_sequences() {
+            for (code, expected) in [
+                (103, &b"\x1bOA"[..]),
+                (108, b"\x1bOB"),
+                (106, b"\x1bOC"),
+                (105, b"\x1bOD"),
+            ] {
+                assert_eq!(
+                    key_bytes(code, false, false, true).as_deref(),
+                    Some(expected),
+                    "key {code}"
+                );
+            }
+        }
+
+        #[test]
+        fn control_letters_map_to_c0_codes() {
+            assert_eq!(key_bytes(46, false, true, false), Some(vec![0x03]));
+            assert_eq!(key_bytes(30, true, true, false), Some(vec![0x01]));
+        }
+
+        #[test]
+        fn printable_keys_follow_shift() {
+            assert_eq!(key_bytes(30, false, false, false), Some(b"a".to_vec()));
+            assert_eq!(key_bytes(30, true, false, false), Some(b"A".to_vec()));
+        }
+
+        #[test]
+        fn screen_view_tracks_text_and_cursor() {
+            let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+            parser.process(b"hello\r\n");
+            let view = screen_view(parser.screen());
+            assert_eq!(view.rows[0], "hello");
+            assert_eq!((view.cursor_row, view.cursor_column), (1, 0));
+            assert!(view.cursor_visible);
+            parser.process(b"\x1b[?25l");
+            assert!(!screen_view(parser.screen()).cursor_visible);
+        }
+    }
+
+    mod negative {
+        use super::*;
+
+        #[test]
+        fn unmapped_or_non_letter_control_keys_send_nothing() {
+            assert_eq!(key_bytes(0, false, false, false), None);
+            assert_eq!(key_bytes(255, false, false, false), None);
+            assert_eq!(key_bytes(2, false, true, false), None);
+        }
+
+        #[test]
+        fn input_over_4096_bytes_is_refused_whole() {
+            let pattern: Vec<u8> = (b'a'..=b'z').cycle().take(4096).collect();
+            let mut input = pattern.clone();
+            assert!(!queue(&mut input, b"x"));
+            assert_eq!(input, pattern);
+            let mut input = pattern[..4095].to_vec();
+            assert!(queue(&mut input, b"x"));
+            assert_eq!(input.len(), 4096);
+            assert_eq!(input.last(), Some(&b'x'));
+        }
+    }
+
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn poll_timeout_is_capped_while_input_is_pending() {
+            assert_eq!(
+                poll_timeout(false, Duration::from_secs(1)),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                poll_timeout(true, Duration::from_secs(1)),
+                Duration::from_millis(16)
+            );
+            assert_eq!(
+                poll_timeout(true, Duration::from_millis(5)),
+                Duration::from_millis(5)
+            );
+        }
+
+        #[test]
+        fn a_full_width_line_hides_the_cursor() {
+            let mut parser = vt100::Parser::new(ROWS, COLS, 0);
+            parser.process(&[b'x'; 96]);
+            let view = screen_view(parser.screen());
+            assert_eq!(view.cursor_row, 0);
+            assert_eq!(view.cursor_column, 96);
+            assert!(!view.cursor_visible);
+        }
+    }
+}
