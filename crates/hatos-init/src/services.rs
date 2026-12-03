@@ -534,13 +534,19 @@ mod tests {
                 ("c.target", unit(&["a.target", "b.target"], &[])),
             ]);
             m.activate("c.target", false).unwrap();
-            assert!(!m.required_active("c.target"));
-            assert!(!m.ordered("b.target"));
-            m.units.get_mut("a.target").unwrap().state = State::Active;
-            assert!(m.ordered("b.target"));
-            assert!(!m.required_active("c.target"));
-            m.units.get_mut("b.target").unwrap().state = State::Active;
+            m.units.get_mut("a.target").unwrap().next = Instant::now() + Duration::from_secs(30);
             m.tick();
+            assert_eq!(m.units["a.target"].state, State::Inactive);
+            assert_eq!(m.units["b.target"].state, State::Inactive);
+            assert_eq!(m.units["c.target"].state, State::Inactive);
+            m.units.get_mut("a.target").unwrap().state = State::Active;
+            m.units.get_mut("b.target").unwrap().next = Instant::now() + Duration::from_secs(30);
+            m.tick();
+            assert_eq!(m.units["b.target"].state, State::Inactive);
+            assert_eq!(m.units["c.target"].state, State::Inactive);
+            m.units.get_mut("b.target").unwrap().next = Instant::now();
+            m.tick();
+            assert_eq!(m.units["b.target"].state, State::Active);
             assert_eq!(m.units["c.target"].state, State::Active);
         }
     }
@@ -609,6 +615,21 @@ mod tests {
             assert!(m.units["a.service"].pid.is_none());
         }
         #[test]
+        fn notify_successful_exit_before_ready_is_not_active() {
+            let mut m = synthetic(&[(
+                "a.service",
+                service(Kind::Notify, Restart::No, &["/bin/true"]),
+            )]);
+            let r = m.units.get_mut("a.service").unwrap();
+            r.desired = true;
+            r.state = State::Starting;
+            r.pid = Some(u32::MAX);
+            m.exited(u32::MAX, ExitStatus::from_raw(0));
+            assert_eq!(m.units["a.service"].state, State::Inactive);
+            assert!(!m.units["a.service"].desired);
+            assert!(m.units["a.service"].pid.is_none());
+        }
+        #[test]
         fn oneshot_nonzero_exit_with_on_failure_schedules_restart() {
             let mut m = synthetic(&[(
                 "a.service",
@@ -658,43 +679,114 @@ mod tests {
                 serde_json::to_string(&request(&mut m, "status", None)).unwrap()
             );
         }
+        struct Fixture {
+            directory: std::path::PathBuf,
+            pid: Option<u32>,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Some(pid) = self.pid {
+                    let _ = process::signal_group(pid, true);
+                    let _ = process::reap();
+                }
+                let _ = std::fs::remove_dir_all(&self.directory);
+            }
+        }
+        fn alive(pid: u32) -> bool {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit_once(')')
+                        .expect("proc stat command")
+                        .1
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .expect("proc stat state");
+                    state != 'Z'
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => panic!("cannot inspect process {pid}: {error}"),
+            }
+        }
         #[test]
-        #[expect(
-            unsafe_code,
-            reason = "Check whether the dedicated service process group still exists"
-        )]
         fn sigterm_ignoring_service_is_killed_at_the_deadline_with_its_children() {
+            let directory =
+                std::env::temp_dir().join(format!("hatos-init-deadline-{}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let mut fixture = Fixture {
+                directory,
+                pid: None,
+            };
+            let handshake = fixture.directory.join("ready");
+            let path = handshake.to_str().unwrap();
             let mut m = synthetic(&[(
                 "a.service",
                 service(
                     Kind::Simple,
                     Restart::No,
-                    &["/bin/sh", "-c", "trap \"\" TERM; sleep 30 & wait"],
+                    &[
+                        "/bin/sh",
+                        "-c",
+                        "trap \"\" TERM; sleep 30 & printf '%s %s\\n' \"$$\" \"$!\" > \"$1\"; wait",
+                        "fixture",
+                        path,
+                    ],
                 ),
             )]);
             m.activate("a.service", false).unwrap();
             m.tick();
             let pid = m.units["a.service"].pid.unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            fixture.pid = Some(pid);
+            let limit = Instant::now() + Duration::from_secs(3);
+            let pids = loop {
+                if let Ok(contents) = std::fs::read_to_string(&handshake) {
+                    let pids: Vec<u32> = contents
+                        .split_whitespace()
+                        .filter_map(|p| p.parse().ok())
+                        .collect();
+                    if pids.len() == 2 {
+                        break pids;
+                    }
+                }
+                assert!(Instant::now() < limit, "fixture did not signal readiness");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(pids[0], pid);
+            assert!(
+                pids.iter().all(|&p| alive(p)),
+                "fixture processes must be alive before stop"
+            );
             m.request_stop("a.service");
             m.tick();
+            assert_eq!(m.units["a.service"].state, State::Stopping);
+            let term_check_until = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < term_check_until {
+                assert!(
+                    pids.iter().all(|&p| alive(p)),
+                    "processes must survive TERM"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let r = m.units.get_mut("a.service").unwrap();
-            assert_eq!(r.state, State::Stopping);
             r.deadline = Instant::now();
             advance(r);
-            let limit = Instant::now() + Duration::from_secs(2);
+            let limit = Instant::now() + Duration::from_secs(3);
             loop {
                 while let Some((p, status)) = process::reap().unwrap() {
                     m.exited(p, status);
                 }
-                // SAFETY: negative pid checks the dedicated group created by start, without sending a signal.
-                let result = unsafe { libc::kill(-i32::try_from(pid).unwrap(), 0) };
-                if result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                if pids.iter().all(|&p| !alive(p)) && m.units["a.service"].state == State::Inactive
+                {
                     break;
                 }
-                assert!(Instant::now() < limit, "process group still exists");
+                assert!(
+                    Instant::now() < limit,
+                    "fixture processes did not terminate"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
+            fixture.pid = None;
             assert_eq!(m.units["a.service"].state, State::Inactive);
         }
         proptest! {
@@ -702,14 +794,22 @@ mod tests {
             #[test]
             fn state_invariants_hold_for_random_operation_sequences(ops in prop::collection::vec((0u8..4, 0usize..6), 0..=20)) {
                 let names = ["a.target", "b.target", "c.target", "d.target", "e.target", "f.target"];
+                let expected: [&[&str]; 6] = [
+                    &["a.target"],
+                    &["a.target", "b.target"],
+                    &["a.target", "b.target", "c.target"],
+                    &["d.target"],
+                    &["d.target", "e.target"],
+                    &["f.target"],
+                ];
                 let mut m = synthetic(&[(names[0], unit(&[], &[])), (names[1], unit(&[names[0]], &[])), (names[2], unit(&[names[1]], &[])), (names[3], unit(&[], &[names[1]])), (names[4], unit(&[names[3]], &[])), (names[5], unit(&[], &[]))]);
                 for (op, index) in ops {
                     let name = names[index]; let cmd = ["start", "stop", "restart", "isolate"][usize::from(op)];
                     let result = request(&mut m, cmd, Some(name));
                     if cmd == "stop" {
-                        for other in names { let mut closure = BTreeSet::new(); m.closure(other, &mut closure).unwrap(); if closure.contains(name) { prop_assert!(!m.units[other].desired); } }
+                        for (other, dependencies) in names.iter().zip(expected) { if dependencies.contains(&name) { prop_assert!(!m.units[*other].desired); } }
                     }
-                    if cmd == "start" && result.ok { let mut closure = BTreeSet::new(); m.closure(name, &mut closure).unwrap(); for dep in closure { prop_assert!(m.units[&dep].desired); } }
+                    if cmd == "start" && result.ok { for dep in expected[index] { prop_assert!(m.units[*dep].desired); } }
                     if result.ok && cmd != "stop" { for r in m.units.values() { for conflict in &r.unit.conflicts { prop_assert!(!(r.desired && m.units[conflict].desired)); } } }
                 }
             }

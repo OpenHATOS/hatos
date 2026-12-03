@@ -74,7 +74,9 @@ launch IDs. These host tests do not establish that an app launches in QEMU.
 
 PID 1 host tests exercise command responses, dependency ordering, failure and
 restart handling, random service-graph operations, and process-group cleanup.
-They do not establish guest boot or service behavior in QEMU.
+The process-group test waits for a shell/child handshake and treats a Linux
+zombie as terminated while the host reaps it. These host tests do not establish
+guest boot or service behavior in QEMU.
 
 For a focused iteration:
 
