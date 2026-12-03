@@ -92,3 +92,48 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn event(kind: u16, code: u16, value: i32) -> [u8; 24] {
+        let mut event = [0; 24];
+        event[16..18].copy_from_slice(&kind.to_ne_bytes());
+        event[18..20].copy_from_slice(&code.to_ne_bytes());
+        event[20..24].copy_from_slice(&value.to_ne_bytes());
+        event
+    }
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn absolute_axes_map_to_display_corners() {
+            let mut state = State {
+                pointer: (500.0, 500.0),
+                ..State::default()
+            };
+            dispatch(&mut state, event(3, 0, 0), Duration::ZERO);
+            assert_eq!(state.pointer.0, 0.0);
+            dispatch(&mut state, event(3, 0, 32767), Duration::ZERO);
+            assert_eq!(state.pointer.0, 1023.0);
+            dispatch(&mut state, event(3, 1, 32767), Duration::ZERO);
+            assert_eq!(state.pointer.1, 767.0);
+        }
+    }
+    mod robustness {
+        use super::*;
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn any_24_byte_event_keeps_the_pointer_in_bounds_and_never_panics(bytes in prop_oneof![any::<[u8; 24]>(), (0u16..=1, prop_oneof![Just(-1i32), Just(0), Just(32767), Just(32768)]).prop_map(|(code, value)| event(3, code, value))]) {
+                let mut state = State { serial: u32::MAX, ..State::default() };
+                dispatch(&mut state, bytes, Duration::ZERO);
+                prop_assert!((0.0..=1023.0).contains(&state.pointer.0));
+                prop_assert!((0.0..=767.0).contains(&state.pointer.1));
+                prop_assert_eq!(state.serial, 0);
+            }
+        }
+    }
+}
