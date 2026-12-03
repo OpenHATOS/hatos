@@ -165,6 +165,16 @@ Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover graph validation, conflicts, readiness, restart policy, and
 rate limits. See [services and targets](services.md).
 
+## Forwarded service journal
+
+Run `just journal-install` to provision the development certificates and collector,
+then `just smoke-forwarding`. The smoke test uses its own collector port and
+temporary SQLite database. It starts the collector after the guest's first failed
+send, checks mutual TLS with an independent client, verifies boot and graceful
+shutdown records with a shared boot identity, waits for QEMU to power off, and
+checks SQLite FTS and gzip archive rotation. Diagnostic logs are
+`build/forwarding-qemu.log` and `build/forwarding-collector.log`.
+
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
 launcher action before input discovery has completed on a busy host.

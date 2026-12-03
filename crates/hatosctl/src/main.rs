@@ -11,7 +11,7 @@ impl Drop for SocketPath {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow]";
+const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow] | poweroff";
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -29,6 +29,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     match command.as_str() {
         "status" | "logs" => {}
+        "poweroff" if unit.is_none() => {}
         "start" | "stop" | "restart" | "isolate" if unit.is_some() => {}
         _ => return Err(USAGE.into()),
     }

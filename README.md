@@ -30,7 +30,7 @@ Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
 
 - **🦀 Rust from PID 1** — system service manager, compositor, UI, network, SSH, and shell
 - **⚙️ Service units and targets** — dependencies, readiness, restart policies, and `hatosctl`
-- **Service journal** — per-boot service output and lifecycle events with filtering and live follow
+- **Service journal** — service output, boot and shutdown records, and optional TLS syslog forwarding to a host collector
 - **🪟 Custom Wayland compositor** — fullscreen apps, damage-based drawing
 - **🚀 Multi-app launcher** — six apps, each its own process; Super returns
 - **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
@@ -87,7 +87,8 @@ Install Rust with rustup. `rust-toolchain.toml` pins Rust 1.100.0 and the
 ```sh
 sudo dnf install just make gcc clang openssh-clients \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-  flex bison bc dtc qemu-system-aarch64 python3
+  flex bison bc dtc qemu-system-aarch64 python3 \
+  sqlite sqlite-devel pkgconf-pkg-config openssl
 ```
 
 Then clone with the kernel submodule:
@@ -131,6 +132,7 @@ just smoke-wayland   # Wayland rendering and USB keyboard command entry
 just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
 just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
 just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
+just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive retention (after journal-install)
 just bench-ui        # Multi-app performance measurements
 ```
 
@@ -186,7 +188,9 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 | `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service control, target isolation, and journal queries |
+| `crates/hatosctl` | Service control, poweroff, and journal queries |
+| `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
+| `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
@@ -202,7 +206,10 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
-[system services](docs/services.md) for journal retention and administration.
+[system services](docs/services.md) for administration. Use `just journal-install`
+and `just run-forwarding` to retain logs on the host. See the
+[collector guide](docs/services.md#forward-the-journal-to-kudzu) for queries and
+graceful poweroff.
 
 The compositor owns display and input. It keeps one cached fullscreen
 surface per app and sends input only to the foreground app. See the

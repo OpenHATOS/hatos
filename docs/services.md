@@ -83,6 +83,7 @@ Run these commands in the guest, over SSH or from the text console.
 ```sh
 /bin/hatosctl logs
 /bin/hatosctl logs sshd.service
+/bin/hatosctl logs hatos-init
 /bin/hatosctl logs compositor.service --follow
 ```
 
@@ -90,7 +91,8 @@ Entries appear in collection order with a Unix timestamp in seconds and
 milliseconds, unit name, service leader PID, and stream (`stdout`, `stderr`,
 or `manager`). Output from a child that inherits a service's streams shares
 the unit and leader PID. Manager records include process starts, exits, and
-spawn failures. Follow mode (`-f`) prints retained history and then polls for
+spawn failures. The synthetic `hatos-init` unit records guest boot and shutdown
+events. Follow mode (`-f`) prints retained history and then polls for
 new entries. Press Ctrl+C to stop following from an interactive shell.
 
 The journal keeps the newest 4,096 entries across all services in RAM for the
@@ -105,6 +107,74 @@ events still appear in the journal. Kernel messages, early PID 1 boot errors,
 interactive terminal output, and diagnostics sent directly to a device remain
 on their existing paths. The compositor also mirrors its diagnostics to the
 serial port for the QEMU input tests.
+
+## Forward the journal to Kudzu
+
+Install the collector on the QEMU host, then start a guest with forwarding enabled.
+
+```sh
+just journal-install
+just run-forwarding
+# For the graphical guest
+just gui-forwarding
+```
+
+`hatos-logd.service` runs under the current user's systemd manager. It listens
+on `127.0.0.1:6514`. QEMU user networking exposes that host address to the guest
+as `10.0.2.2`. The guest sends RFC 5424 syslog messages over RFC 5425 TLS with
+octet-counted framing. Both peers authenticate with certificates issued by a
+dedicated development CA. The guest checks the collector certificate against the
+configured IP address. Each boot has its own hostname suffix and syslog sequence
+numbers, which the collector uses to suppress retries while those entries remain
+in SQLite. [RFC 5424](https://www.rfc-editor.org/rfc/rfc5424.html) ·
+[RFC 5425](https://www.rfc-editor.org/rfc/rfc5425.html)
+
+The installer creates development credentials under
+`${XDG_CONFIG_HOME:-$HOME/.config}/hatos-logd/tls`. Forwarding-enabled launch
+commands pass the CA and guest identity in a private supplementary initramfs and
+seed the guest clock from the host for TLS validation. The normal boot commands
+leave forwarding disabled. To opt in using an existing image, run
+`HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just boot` or use `boot-gui`.
+For another receiver, set `HATOS_JOURNAL_FORWARD` to its IP and port and
+`HATOS_JOURNAL_TLS_DIR` to the directory containing `ca.pem`, `client.pem`, and
+`client.key`. The guest kernel options are `hatos.journal_forward=IP:PORT` and
+`hatos.clock_unix=SECONDS`. A deployment with an accurate RTC can use its
+existing clock.
+
+The forwarder retries from the guest's retained journal when the receiver becomes
+unreachable. A long outage or burst can evict entries from the 4,096-entry ring
+before delivery. Kudzu commits received frames before completing the TLS close.
+Other syslog receivers may use different storage semantics. An abrupt VM exit
+can lose entries still in the guest.
+
+### Search and retention on the host
+
+```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}/hatos-logd"
+sqlite3 -readonly "$state/recent.sqlite3" "
+  SELECT logs.timestamp, logs.unit, logs.message
+  FROM logs JOIN logs_fts ON logs.id = logs_fts.rowid
+  WHERE logs_fts MATCH 'shutdown'
+  ORDER BY logs.id DESC;"
+journalctl --user -u hatos-logd.service
+```
+
+Recent entries are searchable in SQLite FTS5 for up to seven days from host
+receipt, with a target of 50,000 rows. The collector runs retention at startup
+and about once per minute, so a burst can temporarily exceed that count. It
+writes older rows to gzip-compressed JSON Lines under `$state/archives/` before
+removing them from SQLite and its search index. Archive files expire after 30
+days or when the archive directory exceeds 256 MiB. Each row includes the
+original syslog frame as `wire_hex`. Use `gzip -dc` to read an archive.
+SQLite and archives live outside the guest and survive VM restarts.
+
+### Shut down the guest
+
+Run `/bin/hatosctl poweroff` from the guest console or over SSH. PID 1 records the
+request, stops supervised services, records completion, and allows up to eight
+seconds for the enabled forwarder to send the remaining entries before invoking
+Linux poweroff. SSH disconnects during service shutdown. Closing QEMU directly
+or replacing a graphical VM from the host skips this guest shutdown path.
 
 ## Add a service
 
@@ -183,8 +253,8 @@ processes run as root; neither the control endpoint nor readiness notifications
 provide isolation between those processes.
 
 Not implemented: cgroups, privilege separation, socket/timer activation,
-configuration reload, install/enable symlinks, watchdogs, resource limits, mount
-units, or orderly whole-system shutdown. Core mounts remain bootstrap operations.
+configuration reload, install/enable symlinks, service health watchdogs,
+resource limits, or mount units. Core mounts remain bootstrap operations.
 These can be added when an actual service needs them.
 
 ## Verification
@@ -192,7 +262,8 @@ These can be added when an actual service needs them.
 `just smoke-services` uses an isolated graphical-capable QEMU and real SSH to
 check dependency readiness, graphics restart and old-launcher cleanup, target
 switches, SSH continuity across graphics changes, explicit SSH stop/start,
-unknown-unit rejection, and journal filtering and live follow across a restart. Logs are `build/services-smoke.log` and
+unknown-unit rejection, and journal filtering and live follow across a restart.
+Logs are `build/services-smoke.log` and
 `build/services-smoke-session.txt`. Rust tests cover dependency validation,
 target selection, conflicts, readiness, restart policy, and start limits.
 See [testing](testing.md) and [troubleshooting](troubleshooting.md).

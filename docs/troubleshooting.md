@@ -180,3 +180,13 @@ unit first. A start-limit failure needs an explicit `start` or `restart` after
 addressing its cause. Invalid unit files or failed core mounts produce a fatal
 PID 1 boot diagnostic and prevent partial startup. Rebuild/restart after editing
 `config/units/`; there is no live configuration reload. See [services](services.md).
+
+
+## Forwarded logs are missing
+
+Check `systemctl --user status hatos-logd.service` and
+`journalctl --user -u hatos-logd.service` on the host. The guest boot command
+must enable forwarding and supply its TLS identity. Use
+`/bin/hatosctl logs hatos-init` for setup and lifecycle messages in the guest.
+Runtime connection failures and shutdown forwarding timeouts appear on PID 1's
+console. Check host and guest time if certificate validity checks fail.

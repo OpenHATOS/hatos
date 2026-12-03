@@ -19,7 +19,10 @@ See [kernel and image build](kernel-build.md).
 Install these host packages:
 
 ```sh
-sudo dnf install just make gcc clang openssh-clients gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu flex bison bc dtc qemu-system-aarch64 python3
+sudo dnf install just make gcc clang openssh-clients \
+  gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+  flex bison bc dtc qemu-system-aarch64 python3 \
+  sqlite sqlite-devel pkgconf-pkg-config openssl
 ```
 
 Install Rust using rustup if it is not already available. Follow the

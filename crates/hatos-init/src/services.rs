@@ -1,6 +1,6 @@
 //! System service state machine; GUI policy lives in packaged unit definitions.
 use crate::{
-    journal::{Capture, Journal},
+    journal::{CONTROL_PAGE_SIZE, Capture, Journal},
     process,
 };
 use hatos_service::{Kind, Request, Response, Restart, Status, Unit};
@@ -10,6 +10,7 @@ use std::{
     os::unix::{net::UnixDatagram, process::CommandExt},
     path::Path,
     process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +50,8 @@ struct Runtime {
 pub struct Manager {
     units: BTreeMap<String, Runtime>,
     target: String,
-    journal: Journal,
+    pub journal: Arc<Mutex<Journal>>,
+    shutting_down: bool,
 }
 impl Manager {
     pub fn new(definitions: BTreeMap<String, Unit>, runtime: &Path) -> Self {
@@ -82,9 +84,20 @@ impl Manager {
                 })
                 .collect(),
             target: String::new(),
-            journal: Journal::default(),
+            journal: Arc::new(Mutex::new(Journal::default())),
+            shutting_down: false,
         }
     }
+    pub fn shutdown_complete(&self) -> bool {
+        self.shutting_down && self.units.values().all(|runtime| runtime.pid.is_none())
+    }
+
+    pub fn system_event(&self, message: &str) -> u64 {
+        let mut journal = self.journal.lock().expect("journal available");
+        journal.record("hatos-init", 1, "manager", message.as_bytes(), false);
+        journal.latest()
+    }
+
     fn closure(&self, name: &str, result: &mut BTreeSet<String>) -> io::Result<()> {
         let runtime = self
             .units
@@ -182,17 +195,37 @@ impl Manager {
         let result = match (request.command.as_str(), request.unit.as_deref()) {
             ("status", unit) => return self.status(unit),
             ("logs", unit) => {
-                if unit.is_some_and(|name| !self.units.contains_key(name)) {
+                if unit.is_some_and(|name| name != "hatos-init" && !self.units.contains_key(name)) {
                     Err(io::Error::other("unknown unit"))
                 } else {
                     return Response {
                         ok: true,
                         message: String::new(),
                         units: vec![],
-                        journal: Some(self.journal.page(request.cursor, unit)),
+                        journal: Some(self.journal.lock().expect("journal available").page(
+                            request.cursor,
+                            unit,
+                            CONTROL_PAGE_SIZE,
+                        )),
                     };
                 }
             }
+            ("poweroff", None) => {
+                if !self.shutting_down {
+                    self.system_event("System shutdown requested");
+                    self.shutting_down = true;
+                    for runtime in self.units.values_mut() {
+                        runtime.desired = false;
+                    }
+                }
+                return Response {
+                    ok: true,
+                    message: "System shutdown queued".into(),
+                    units: vec![],
+                    journal: None,
+                };
+            }
+            _ if self.shutting_down => Err(io::Error::other("system is shutting down")),
             ("start", Some(name)) => self.activate(name, false),
             ("isolate", Some(name)) => self.activate(name, true),
             ("stop", Some(name)) if self.units.contains_key(name) => {
@@ -267,9 +300,10 @@ impl Manager {
                 }
             }
             if let Some(pid) = runtime.pid {
+                let mut journal = self.journal.lock().expect("journal available");
                 runtime
                     .output
-                    .retain_mut(|output| output.drain(&mut self.journal, name, pid, false));
+                    .retain_mut(|output| output.drain(&mut journal, name, pid, false));
             }
             advance(runtime);
         }
@@ -296,14 +330,24 @@ impl Manager {
                 match start(&name, runtime) {
                     Ok(()) => {
                         if let Some(pid) = runtime.pid {
-                            self.journal
-                                .record(&name, pid, "manager", b"process started", false);
+                            self.journal.lock().expect("journal available").record(
+                                &name,
+                                pid,
+                                "manager",
+                                b"process started",
+                                false,
+                            );
                         }
                     }
                     Err(error) => {
                         failed(runtime, &error.to_string(), false);
-                        self.journal
-                            .record(&name, 1, "manager", runtime.detail.as_bytes(), false);
+                        self.journal.lock().expect("journal available").record(
+                            &name,
+                            1,
+                            "manager",
+                            runtime.detail.as_bytes(),
+                            false,
+                        );
                     }
                 }
             }
@@ -314,16 +358,18 @@ impl Manager {
             if runtime.pid != Some(pid) {
                 continue;
             }
+            let mut journal = self.journal.lock().expect("journal available");
             for mut output in runtime.output.drain(..) {
-                output.drain(&mut self.journal, name, pid, true);
+                output.drain(&mut journal, name, pid, true);
             }
-            self.journal.record(
+            journal.record(
                 name,
                 pid,
                 "manager",
                 format!("process exited: {status}").as_bytes(),
                 false,
             );
+            drop(journal);
             eprintln!("UNIT EXIT {name} pid={pid}: {status}");
             if let Err(error) = process::signal_group(pid, true) {
                 eprintln!("{name} cleanup: {error}");
@@ -640,7 +686,11 @@ mod process_tests {
         manager.activate("test.service", false)?;
         drive_until(manager, State::Failed)?;
         assert_eq!(manager.units["test.service"].starts, 5);
-        let page = manager.journal.page(0, Some("test.service"));
+        let page = manager.journal.lock().expect("journal available").page(
+            0,
+            Some("test.service"),
+            CONTROL_PAGE_SIZE,
+        );
         let pid = page.entries[0].pid;
         for (stream, message) in [("stdout", "output"), ("stderr", "error")] {
             assert!(page.entries.iter().any(|entry| {

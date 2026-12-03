@@ -11,7 +11,7 @@ use std::{
 const RETENTION: usize = 4096;
 const LINE_LIMIT: usize = 1024;
 // Eight maximally escaped records still fit the control client's 64 KiB buffer.
-const PAGE_SIZE: usize = 8;
+pub const CONTROL_PAGE_SIZE: usize = 8;
 
 #[derive(Default)]
 pub struct Journal {
@@ -42,17 +42,21 @@ impl Journal {
         });
     }
 
-    pub fn page(&self, after: u64, unit: Option<&str>) -> JournalPage {
+    pub fn latest(&self) -> u64 {
+        self.latest
+    }
+
+    pub fn page(&self, after: u64, unit: Option<&str>, limit: usize) -> JournalPage {
         let oldest = self.entries.front().map_or(1, |entry| entry.sequence);
         let entries: Vec<_> = self
             .entries
             .iter()
             .skip(usize::try_from(after.saturating_sub(oldest - 1)).unwrap_or(usize::MAX))
             .filter(|entry| unit.is_none_or(|unit| entry.unit == unit))
-            .take(PAGE_SIZE)
+            .take(limit)
             .cloned()
             .collect();
-        let cursor = if entries.len() == PAGE_SIZE {
+        let cursor = if entries.len() == limit {
             entries.last().expect("full page").sequence
         } else {
             self.latest
@@ -153,7 +157,7 @@ mod tests {
         writer.write_all(b"\nlast\xff")?;
         drop(writer);
         assert!(!capture.drain(&mut journal, "test.service", 42, false));
-        let page = journal.page(0, Some("test.service"));
+        let page = journal.page(0, Some("test.service"), CONTROL_PAGE_SIZE);
         assert_eq!(page.entries.len(), 3);
         assert_eq!(page.entries[0].message, "first line");
         assert_eq!(page.entries[0].pid, 42);
@@ -176,14 +180,14 @@ mod tests {
             journal.record(unit, 1, "manager", b"message", false);
         }
         assert_eq!(journal.entries.len(), RETENTION);
-        let first = journal.page(1, Some("even.service"));
+        let first = journal.page(1, Some("even.service"), CONTROL_PAGE_SIZE);
         assert!(first.skipped);
-        assert_eq!(first.entries.len(), PAGE_SIZE);
+        assert_eq!(first.entries.len(), CONTROL_PAGE_SIZE);
         assert_eq!(first.entries[0].sequence, 3);
-        let second = journal.page(first.cursor, Some("even.service"));
+        let second = journal.page(first.cursor, Some("even.service"), CONTROL_PAGE_SIZE);
         assert!(!second.skipped);
         assert_eq!(second.entries[0].sequence, first.cursor + 2);
-        let empty = journal.page(second.cursor, Some("other.service"));
+        let empty = journal.page(second.cursor, Some("other.service"), CONTROL_PAGE_SIZE);
         assert!(empty.entries.is_empty());
         assert_eq!(empty.cursor, empty.latest);
     }

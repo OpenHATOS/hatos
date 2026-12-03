@@ -25,7 +25,7 @@ cargo install --config "$root/.cargo/config.toml" --locked --version '=0.13.0' \
 # FFF's vendored C dependencies need target musl headers.
 fff_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
 HATOS_ZIG="$fff_zig" CC_aarch64_unknown_linux_musl="$root/scripts/guest-zig-cc" \
-    cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
+    cargo build --locked --release --target aarch64-unknown-linux-musl --workspace --exclude hatos-logd
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
