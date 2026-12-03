@@ -21,7 +21,7 @@ use wayland_protocols::xdg::shell::client::{
 #[derive(Default)]
 struct Events {
     globals: Vec<(String, u32)>,
-    formats: Vec<cs::Format>,
+    formats: Vec<WEnum<cs::Format>>,
     compositor: Option<cc::WlCompositor>,
     shm: Option<cs::WlShm>,
     wm: Option<wm::XdgWmBase>,
@@ -68,11 +68,8 @@ impl ClientDispatch<cs::WlShm, ()> for Events {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let cs::Event::Format {
-            format: WEnum::Value(f),
-        } = e
-        {
-            s.formats.push(f);
+        if let cs::Event::Format { format } = e {
+            s.formats.push(format);
         }
     }
 }
@@ -225,20 +222,24 @@ impl TestSession {
         s
     }
     fn pump(&mut self) -> Result<(), wayland_client::DispatchError> {
+        self.pump_clients(None)
+    }
+    fn pump_clients(
+        &mut self,
+        mut peer: Option<&mut Peer>,
+    ) -> Result<(), wayland_client::DispatchError> {
         for _ in 0..4 {
             assert!(Instant::now() < self.deadline, "fixture deadline exceeded");
             self.connection.flush()?;
+            if let Some(peer) = peer.as_mut() {
+                peer.connection.flush()?;
+            }
             self.display.dispatch_clients(&mut self.state).unwrap();
             self.display.flush_clients().unwrap();
-            if let Some(guard) = self.queue.prepare_read() {
-                match guard.read() {
-                    Ok(_) => (),
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e.into()),
-                }
+            drain(&mut self.queue, &mut self.events)?;
+            if let Some(peer) = peer.as_mut() {
+                drain(&mut peer.queue, &mut peer.events)?;
             }
-            self.queue.dispatch_pending(&mut self.events)?;
         }
         Ok(())
     }
@@ -247,23 +248,29 @@ impl TestSession {
         f.set_len(bytes as u64).unwrap();
         f
     }
-    fn shm_buffer(&mut self, format: cs::Format) -> (cb::WlBuffer, File) {
+    fn shm_buffer(&mut self, format: cs::Format) -> cb::WlBuffer {
         let stride = if format == cs::Format::Rgb565 {
             2048
         } else {
             4096
         };
         let file = Self::memfd_pool(stride * 768);
+        self.shm_buffer_from_file(format, &file)
+    }
+    fn shm_buffer_from_file(&mut self, format: cs::Format, file: &File) -> cb::WlBuffer {
+        let stride = if format == cs::Format::Rgb565 {
+            2048
+        } else {
+            4096
+        };
         let q = self.queue.handle();
-        let pool = self.events.shm.as_ref().unwrap().create_pool(
-            file.as_fd(),
-            i32::try_from(stride * 768).unwrap(),
-            &q,
-            (),
-        );
-        let buffer =
-            pool.create_buffer(0, 1024, 768, i32::try_from(stride).unwrap(), format, &q, ());
-        (buffer, file)
+        let pool =
+            self.events
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), stride * 768, &q, ());
+        pool.create_buffer(0, 1024, 768, stride, format, &q, ())
     }
     fn surface(&mut self) -> (c_surface::WlSurface, xs::XdgSurface) {
         let q = self.queue.handle();
@@ -289,15 +296,30 @@ impl TestSession {
         surface: &c_surface::WlSurface,
         xdg: &xs::XdgSurface,
         format: cs::Format,
-    ) -> File {
+    ) {
         xdg.ack_configure(*self.events.serials.last().unwrap());
-        let (buffer, file) = self.shm_buffer(format);
+        let buffer = self.shm_buffer(format);
         surface.attach(Some(&buffer), 0, 0);
         surface.frame(&self.queue.handle(), ());
         surface.commit();
         self.pump().unwrap();
-        file
     }
+}
+
+fn drain(
+    queue: &mut EventQueue<Events>,
+    events: &mut Events,
+) -> Result<(), wayland_client::DispatchError> {
+    if let Some(guard) = queue.prepare_read() {
+        match guard.read() {
+            Ok(_) => (),
+            Err(wayland_client::backend::WaylandError::Io(e))
+                if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    queue.dispatch_pending(events)?;
+    Ok(())
 }
 
 struct Peer {
@@ -332,35 +354,11 @@ impl TestSession {
             events: Events::default(),
             id,
         };
-        self.pump_peer(&mut peer);
+        self.pump_peer(&mut peer).unwrap();
         peer
     }
-    fn pump_peer(&mut self, peer: &mut Peer) {
-        for _ in 0..4 {
-            assert!(Instant::now() < self.deadline, "fixture deadline exceeded");
-            peer.connection.flush().unwrap();
-            self.connection.flush().unwrap();
-            self.display.dispatch_clients(&mut self.state).unwrap();
-            self.display.flush_clients().unwrap();
-            if let Some(g) = peer.queue.prepare_read() {
-                match g.read() {
-                    Ok(_) => (),
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => panic!("{e}"),
-                }
-            }
-            peer.queue.dispatch_pending(&mut peer.events).unwrap();
-            if let Some(g) = self.queue.prepare_read() {
-                match g.read() {
-                    Ok(_) => (),
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => panic!("{e}"),
-                }
-            }
-            self.queue.dispatch_pending(&mut self.events).unwrap();
-        }
+    fn pump_peer(&mut self, peer: &mut Peer) -> Result<(), wayland_client::DispatchError> {
+        self.pump_clients(Some(peer))
     }
 }
 impl Peer {
@@ -418,9 +416,9 @@ mod tests {
             assert_eq!(
                 s.events.formats,
                 vec![
-                    cs::Format::Rgb565,
-                    cs::Format::Argb8888,
-                    cs::Format::Xrgb8888
+                    WEnum::Value(cs::Format::Rgb565),
+                    WEnum::Value(cs::Format::Argb8888),
+                    WEnum::Value(cs::Format::Xrgb8888)
                 ]
             );
         }
@@ -429,7 +427,7 @@ mod tests {
             let mut s = TestSession::new("launcher");
             let (surface, xdg) = s.surface();
             assert_eq!(s.events.configs, vec![(1024, 768, vec![])]);
-            let _file = s.present(&surface, &xdg, cs::Format::Rgb565);
+            s.present(&surface, &xdg, cs::Format::Rgb565);
             assert_eq!(s.events.frames, 1);
             assert_eq!(s.events.releases, 1);
             assert_eq!(s.state.active.as_ref(), Some(&s.id));
@@ -444,9 +442,9 @@ mod tests {
         fn later_commits_report_only_the_damaged_rect() {
             let mut s = TestSession::new("launcher");
             let (surface, xdg) = s.surface();
-            let _file = s.present(&surface, &xdg, cs::Format::Rgb565);
+            s.present(&surface, &xdg, cs::Format::Rgb565);
             s.state.damage.clear();
-            let (buffer, _file) = s.shm_buffer(cs::Format::Rgb565);
+            let buffer = s.shm_buffer(cs::Format::Rgb565);
             surface.attach(Some(&buffer), 0, 0);
             surface.damage_buffer(10, 10, 5, 5);
             surface.commit();
@@ -466,7 +464,8 @@ mod tests {
             let mut s = TestSession::new("launcher");
             let (surface, xdg) = s.surface();
             xdg.ack_configure(*s.events.serials.last().unwrap());
-            let (buffer, file) = s.shm_buffer(cs::Format::Argb8888);
+            let file = TestSession::memfd_pool(4096 * 768);
+            let buffer = s.shm_buffer_from_file(cs::Format::Argb8888, &file);
             file.write_all_at(&0xffff_0000_u32.to_le_bytes(), 0)
                 .unwrap();
             surface.attach(Some(&buffer), 0, 0);
@@ -476,7 +475,8 @@ mod tests {
                 &s.state.windows[&s.id].pixels.as_ref().unwrap()[..2],
                 &[0x00, 0xf8]
             );
-            let (buffer, file) = s.shm_buffer(cs::Format::Rgb565);
+            let file = TestSession::memfd_pool(2048 * 768);
+            let buffer = s.shm_buffer_from_file(cs::Format::Rgb565, &file);
             file.write_all_at(&0x07e0_u16.to_le_bytes(), 0).unwrap();
             surface.attach(Some(&buffer), 0, 0);
             surface.commit();
@@ -493,23 +493,23 @@ mod tests {
             let seat = s.events.seat.as_ref().unwrap();
             let _ak = seat.get_keyboard(&s.queue.handle(), ());
             let _ap = seat.get_pointer(&s.queue.handle(), ());
-            let _file = s.present(&a, &ax, cs::Format::Rgb565);
+            s.present(&a, &ax, cs::Format::Rgb565);
             let mut b = s.peer("notes");
             let (bs, bx) = b.surface();
             let seat = b.events.seat.as_ref().unwrap();
             let _bk = seat.get_keyboard(&b.queue.handle(), ());
             let _bp = seat.get_pointer(&b.queue.handle(), ());
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             assert!(!s.state.focus_app("notes"));
             assert!(!s.state.focus_app("absent"));
             b.present(&bs, &bx);
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             s.events.keyboard.clear();
             s.events.pointer.clear();
             b.events.keyboard.clear();
             b.events.pointer.clear();
             assert!(s.state.focus_app("notes"));
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             assert_eq!(s.events.keyboard, vec!["leave"]);
             assert_eq!(s.events.pointer, vec!["leave"]);
             assert_eq!(s.events.configs.last().unwrap(), &(1024, 768, vec![]));
@@ -528,15 +528,15 @@ mod tests {
             let seat = s.events.seat.as_ref().unwrap();
             let _ak = seat.get_keyboard(&s.queue.handle(), ());
             let _ap = seat.get_pointer(&s.queue.handle(), ());
-            let _file = s.present(&a, &ax, cs::Format::Rgb565);
+            s.present(&a, &ax, cs::Format::Rgb565);
             let mut b = s.peer("notes");
             let (bs, bx) = b.surface();
             let seat = b.events.seat.as_ref().unwrap();
             let _bk = seat.get_keyboard(&b.queue.handle(), ());
             let _bp = seat.get_pointer(&b.queue.handle(), ());
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             b.present(&bs, &bx);
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             s.events.keyboard.clear();
             s.events.pointer.clear();
             b.events.keyboard.clear();
@@ -550,7 +550,7 @@ mod tests {
             motion[16..18].copy_from_slice(&3_u16.to_ne_bytes());
             motion[20..24].copy_from_slice(&1000_i32.to_ne_bytes());
             input::dispatch(&mut s.state, motion, Duration::ZERO);
-            s.pump_peer(&mut b);
+            s.pump_peer(&mut b).unwrap();
             assert_eq!(s.events.keyboard, vec!["key"]);
             assert_eq!(s.events.pointer, vec!["motion"]);
             assert_eq!(b.events.keyboard, [] as [&str; 0]);
