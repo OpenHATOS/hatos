@@ -1021,87 +1021,303 @@ mod tests {
             );
         }
     }
-}
 
-mod input {
-    use super::*;
-    fn key(code: u16, value: i32) -> [u8; 24] {
-        let mut event = [0; 24];
-        event[16..18].copy_from_slice(&1u16.to_ne_bytes());
-        event[18..20].copy_from_slice(&code.to_ne_bytes());
-        event[20..24].copy_from_slice(&value.to_ne_bytes());
-        event
-    }
-    pub(super) fn sessions() -> (TestSession, Peer) {
-        let mut s = TestSession::new("launcher");
-        let (surface, xdg) = s.surface();
-        let _keyboard = s
-            .events
-            .seat
-            .as_ref()
-            .unwrap()
-            .get_keyboard(&s.queue.handle(), ());
-        s.present(&surface, &xdg, cs::Format::Rgb565);
-        let mut peer = s.peer("notes");
-        let (surface, xdg) = peer.surface();
-        let _keyboard = peer
-            .events
-            .seat
-            .as_ref()
-            .unwrap()
-            .get_keyboard(&peer.queue.handle(), ());
-        s.pump_peer(&mut peer).unwrap();
-        peer.present(&surface, &xdg);
-        s.pump_peer(&mut peer).unwrap();
-        (s, peer)
-    }
-    mod positive {
+    mod input {
         use super::*;
-        #[test]
-        fn super_keys_request_the_launcher_and_are_never_forwarded() {
-            let (mut s, mut peer) = sessions();
-            assert!(s.state.focus_app("notes"));
-            s.pump_peer(&mut peer).unwrap();
-            s.events.keyboard.clear();
-            peer.events.keyboard.clear();
-            crate::input::dispatch(&mut s.state, key(125, 1), Duration::ZERO);
-            crate::input::dispatch(&mut s.state, key(125, 0), Duration::ZERO);
-            s.pump_peer(&mut peer).unwrap();
-            assert_eq!(s.state.active.as_ref(), Some(&s.id));
-            assert_eq!(s.state.pending_app, None);
-            assert_eq!(s.events.keyboard, vec!["enter"]);
-            assert_eq!(peer.events.keyboard, vec!["leave"]);
-            assert!(s.state.focus_app("notes"));
-            s.pump_peer(&mut peer).unwrap();
-            s.events.keyboard.clear();
-            peer.events.keyboard.clear();
-            crate::input::dispatch(&mut s.state, key(126, 1), Duration::ZERO);
-            crate::input::dispatch(&mut s.state, key(126, 0), Duration::ZERO);
-            s.pump_peer(&mut peer).unwrap();
-            assert_eq!(s.state.active.as_ref(), Some(&s.id));
-            assert_eq!(s.state.pending_app, None);
-            assert_eq!(s.events.keyboard, vec!["enter"]);
-            assert_eq!(peer.events.keyboard, vec!["leave"]);
+        fn key(code: u16, value: i32) -> [u8; 24] {
+            let mut event = [0; 24];
+            event[16..18].copy_from_slice(&1u16.to_ne_bytes());
+            event[18..20].copy_from_slice(&code.to_ne_bytes());
+            event[20..24].copy_from_slice(&value.to_ne_bytes());
+            event
         }
-        #[test]
-        fn held_keys_are_suppressed_across_a_focus_change() {
-            let (mut s, mut peer) = sessions();
-            s.events.keyboard.clear();
-            peer.events.keyboard.clear();
-            crate::input::dispatch(&mut s.state, key(30, 1), Duration::ZERO);
-            assert!(s.state.focus_app("notes"));
-            crate::input::dispatch(&mut s.state, key(30, 0), Duration::ZERO);
+        pub(super) fn sessions() -> (TestSession, Peer) {
+            let mut s = TestSession::new("launcher");
+            let (surface, xdg) = s.surface();
+            let _keyboard = s
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&s.queue.handle(), ());
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            let mut peer = s.peer("notes");
+            let (surface, xdg) = peer.surface();
+            let _keyboard = peer
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&peer.queue.handle(), ());
             s.pump_peer(&mut peer).unwrap();
-            assert_eq!(s.events.keyboard, vec!["key", "leave"]);
-            assert_eq!(peer.events.keyboard, vec!["enter"]);
-            assert!(!s.state.held.contains(&30));
-            assert!(!s.state.suppressed.contains(&30));
+            peer.present(&surface, &xdg);
+            s.pump_peer(&mut peer).unwrap();
+            (s, peer)
+        }
+        mod positive {
+            use super::*;
+            #[test]
+            fn super_keys_request_the_launcher_and_are_never_forwarded() {
+                let (mut s, mut peer) = sessions();
+                assert!(s.state.focus_app("notes"));
+                s.pump_peer(&mut peer).unwrap();
+                s.events.keyboard.clear();
+                peer.events.keyboard.clear();
+                crate::input::dispatch(&mut s.state, key(125, 1), Duration::ZERO);
+                crate::input::dispatch(&mut s.state, key(125, 0), Duration::ZERO);
+                s.pump_peer(&mut peer).unwrap();
+                assert_eq!(s.state.active.as_ref(), Some(&s.id));
+                assert_eq!(s.state.pending_app, None);
+                assert_eq!(s.events.keyboard, vec!["enter"]);
+                assert_eq!(peer.events.keyboard, vec!["leave"]);
+                assert!(s.state.focus_app("notes"));
+                s.pump_peer(&mut peer).unwrap();
+                s.events.keyboard.clear();
+                peer.events.keyboard.clear();
+                crate::input::dispatch(&mut s.state, key(126, 1), Duration::ZERO);
+                crate::input::dispatch(&mut s.state, key(126, 0), Duration::ZERO);
+                s.pump_peer(&mut peer).unwrap();
+                assert_eq!(s.state.active.as_ref(), Some(&s.id));
+                assert_eq!(s.state.pending_app, None);
+                assert_eq!(s.events.keyboard, vec!["enter"]);
+                assert_eq!(peer.events.keyboard, vec!["leave"]);
+            }
+            #[test]
+            fn held_keys_are_suppressed_across_a_focus_change() {
+                let (mut s, mut peer) = sessions();
+                s.events.keyboard.clear();
+                peer.events.keyboard.clear();
+                crate::input::dispatch(&mut s.state, key(30, 1), Duration::ZERO);
+                assert!(s.state.focus_app("notes"));
+                crate::input::dispatch(&mut s.state, key(30, 0), Duration::ZERO);
+                s.pump_peer(&mut peer).unwrap();
+                assert_eq!(s.events.keyboard, vec!["key", "leave"]);
+                assert_eq!(peer.events.keyboard, vec!["enter"]);
+                assert!(!s.state.held.contains(&30));
+                assert!(!s.state.suppressed.contains(&30));
+            }
         }
     }
-}
 
-mod reap {
-    use super::*;
+    mod reap {
+        use super::*;
+
+        mod positive {
+            use super::*;
+            #[test]
+            fn active_app_exit_returns_focus_to_launcher() {
+                let (mut s, mut peer) = super::super::input::sessions();
+                assert!(s.state.focus_app("notes"));
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("notes".into(), exited())]);
+                reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
+                    panic!("unexpected spawn")
+                })
+                .unwrap();
+                s.pump_peer(&mut peer).unwrap();
+                assert_eq!(s.state.active.as_ref(), Some(&s.id));
+                assert!(!s.state.windows.contains_key(&peer.id));
+                assert!(apps.is_empty());
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    ""
+                );
+            }
+            #[test]
+            fn launcher_exit_respawns_and_requests_focus() {
+                let (mut s, _peer) = super::super::input::sessions();
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("launcher".into(), exited())]);
+                let mut requested = Vec::new();
+                reap_apps(&mut apps, &mut s.state, dir.path(), &mut |id| {
+                    requested.push(id.to_string());
+                    Ok(Running {
+                        child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
+                    })
+                })
+                .unwrap();
+                assert_eq!(requested, ["launcher"]);
+                assert_eq!(s.state.pending_app.as_deref(), Some("launcher"));
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    format!("launcher {}\n", apps["launcher"].child.id())
+                );
+            }
+        }
+        mod negative {
+            use super::*;
+            #[test]
+            fn pending_app_that_dies_before_its_first_frame_falls_back_to_launcher() {
+                let mut s = TestSession::new("launcher");
+                let (surface, xdg) = s.surface();
+                s.present(&surface, &xdg, cs::Format::Rgb565);
+                s.state.pending_app = Some("notes".into());
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("notes".into(), exited())]);
+                reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
+                    panic!("unexpected spawn")
+                })
+                .unwrap();
+                assert_eq!(s.state.active.as_ref(), Some(&s.id));
+                assert_eq!(s.state.pending_app, None);
+                assert!(apps.is_empty());
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    ""
+                );
+            }
+        }
+        mod robustness {
+            use super::*;
+            #[test]
+            fn failed_launcher_respawn_is_reported_without_ending_the_session() {
+                let dir = tempfile::tempdir().unwrap();
+                let mut apps = HashMap::from([("launcher".to_string(), exited())]);
+                let mut state = State::default();
+                let mut messages = Vec::new();
+                let result = reap_apps_with_log(
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| Err(io::Error::other("fixture failure")),
+                    &mut |message| messages.push(message.to_owned()),
+                );
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(
+                    messages,
+                    [
+                        "APP EXIT: launcher exit status: 0",
+                        "APP REJECT: launcher: fixture failure"
+                    ]
+                );
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    ""
+                );
+            }
+        }
+    }
+
+    mod admission {
+        use super::*;
+        mod negative {
+            use super::*;
+            #[test]
+            #[ignore = "subprocess helper invoked by admission regression"]
+            fn supervised_peer_process() {
+                use std::io::Read as _;
+                let path = std::env::var_os("HATOS_TEST_SOCKET").unwrap();
+                let mut stream = UnixStream::connect(path).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut byte = [0];
+                let _ = stream.read(&mut byte);
+            }
+            #[test]
+            fn unexpected_client_is_logged_and_disconnected_without_ending_session() {
+                use std::io::Read as _;
+                let mut display = wayland_server::Display::<State>::new().unwrap();
+                let handle = display.handle();
+                let (server, mut peer) = UnixStream::pair().unwrap();
+                peer.set_nonblocking(true).unwrap();
+                let admission_stream = server.try_clone().unwrap();
+                let client = display
+                    .handle()
+                    .insert_client(server, Arc::new(()))
+                    .unwrap();
+                let mut state = State::default();
+                let mut messages = Vec::new();
+                let result = admit_client(
+                    &client,
+                    &admission_stream,
+                    &handle,
+                    &HashMap::new(),
+                    &mut state,
+                    &mut |message| messages.push(message.to_owned()),
+                );
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(messages, ["APP REJECT: unexpected Wayland client PID"]);
+                assert!(state.windows.is_empty());
+                drop(client);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut byte = [0];
+                loop {
+                    display.dispatch_clients(&mut state).unwrap();
+                    match peer.read(&mut byte) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "peer remained connected");
+                            std::thread::yield_now();
+                        }
+                        other => panic!("expected closed connection, got {other:?}"),
+                    }
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("wayland-test");
+                let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "testing::tests::admission::negative::supervised_peer_process",
+                        "--ignored",
+                    ])
+                    .env("HATOS_TEST_SOCKET", &path)
+                    .spawn()
+                    .unwrap();
+                let mut apps = HashMap::from([("notes".to_string(), Running { child })]);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let (server2, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "supervised peer did not connect");
+                            assert!(
+                                apps.get_mut("notes")
+                                    .unwrap()
+                                    .child
+                                    .try_wait()
+                                    .unwrap()
+                                    .is_none(),
+                                "supervised peer exited"
+                            );
+                            std::thread::yield_now();
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    }
+                };
+                let admission2 = server2.try_clone().unwrap();
+                let client2 = display
+                    .handle()
+                    .insert_client(server2, Arc::new(()))
+                    .unwrap();
+                let mut followup_messages = Vec::new();
+                admit_client(
+                    &client2,
+                    &admission2,
+                    &handle,
+                    &apps,
+                    &mut state,
+                    &mut |message| followup_messages.push(message.to_owned()),
+                )
+                .unwrap();
+                assert_eq!(followup_messages, [] as [String; 0]);
+                assert_eq!(state.windows.get(&client2.id()).unwrap().app, "notes");
+            }
+        }
+    }
+
+    fn sockets() -> (UnixDatagram, UnixDatagram) {
+        let (server, client) = UnixDatagram::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (server, client)
+    }
     fn exited() -> Running {
         let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1111,152 +1327,176 @@ mod reap {
         }
         Running { child }
     }
-    mod positive {
+    mod launch {
         use super::*;
-        #[test]
-        fn active_app_exit_returns_focus_to_launcher() {
-            let (mut s, mut peer) = super::super::input::sessions();
-            assert!(s.state.focus_app("notes"));
-            let dir = tempfile::tempdir().unwrap();
-            let mut apps = HashMap::from([("notes".into(), exited())]);
-            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
-                panic!("unexpected spawn")
-            })
-            .unwrap();
-            s.pump_peer(&mut peer).unwrap();
-            assert_eq!(s.state.active.as_ref(), Some(&s.id));
-            assert!(!s.state.windows.contains_key(&peer.id));
-            assert!(apps.is_empty());
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("running")).unwrap(),
-                ""
-            );
-        }
-        #[test]
-        fn launcher_exit_respawns_and_requests_focus() {
-            let (mut s, _peer) = super::super::input::sessions();
-            let dir = tempfile::tempdir().unwrap();
-            let mut apps = HashMap::from([("launcher".into(), exited())]);
-            let mut requested = Vec::new();
-            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |id| {
-                requested.push(id.to_string());
-                Ok(Running {
-                    child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
-                })
-            })
-            .unwrap();
-            assert_eq!(requested, ["launcher"]);
-            assert_eq!(s.state.pending_app.as_deref(), Some("launcher"));
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("running")).unwrap(),
-                format!("launcher {}\n", apps["launcher"].child.id())
-            );
-        }
-    }
-    mod negative {
-        use super::*;
-        #[test]
-        fn pending_app_that_dies_before_its_first_frame_falls_back_to_launcher() {
-            let mut s = TestSession::new("launcher");
-            let (surface, xdg) = s.surface();
-            s.present(&surface, &xdg, cs::Format::Rgb565);
-            s.state.pending_app = Some("notes".into());
-            let dir = tempfile::tempdir().unwrap();
-            let mut apps = HashMap::from([("notes".into(), exited())]);
-            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
-                panic!("unexpected spawn")
-            })
-            .unwrap();
-            assert_eq!(s.state.active.as_ref(), Some(&s.id));
-            assert_eq!(s.state.pending_app, None);
-            assert!(apps.is_empty());
-            assert_eq!(
-                std::fs::read_to_string(dir.path().join("running")).unwrap(),
-                ""
-            );
-        }
-    }
-}
-
-mod launch {
-    use super::*;
-    mod positive {
-        use super::*;
-        #[test]
-        fn repeat_request_resumes_a_live_window() {
-            let (mut s, peer) = super::super::input::sessions();
-            let dir = tempfile::tempdir().unwrap();
-            let (server, client) = UnixDatagram::pair().unwrap();
-            server.set_nonblocking(true).unwrap();
-            let child = std::process::Command::new("/bin/sleep")
-                .arg("30")
-                .spawn()
-                .unwrap();
-            let pid = child.id();
-            let mut apps = HashMap::from([("notes".into(), Running { child })]);
-            assert_eq!(s.state.active.as_ref(), Some(&s.id));
-            client.send(b"notes").unwrap();
-            launch_requests(&server, &mut apps, &mut s.state, dir.path(), &mut |_| {
-                panic!("resume spawned a new process")
-            })
-            .unwrap();
-            assert_eq!(s.state.active.as_ref(), Some(&peer.id));
-            assert_eq!(apps["notes"].child.id(), pid);
-            assert_eq!(s.state.pending_app, None);
-        }
-    }
-}
-
-mod admission {
-    use super::*;
-    mod negative {
-        use super::*;
-        #[test]
-        fn unexpected_client_is_logged_and_disconnected_without_ending_session() {
-            use std::io::Read as _;
-            let mut display = wayland_server::Display::<State>::new().unwrap();
-            let handle = display.handle();
-            let (server, mut peer) = UnixStream::pair().unwrap();
-            peer.set_nonblocking(true).unwrap();
-            let admission_stream = server.try_clone().unwrap();
-            let client = display
-                .handle()
-                .insert_client(server, Arc::new(()))
-                .unwrap();
-            let mut state = State::default();
-            let mut messages = Vec::new();
-            let result = admit_client(
-                &client,
-                &admission_stream,
-                &handle,
-                &HashMap::new(),
-                &mut state,
-                &mut |message| messages.push(message.to_owned()),
-            );
-            assert!(result.is_ok(), "{result:?}");
-            assert_eq!(messages, ["APP REJECT: unexpected Wayland client PID"]);
-            assert!(state.windows.is_empty());
-            drop(client);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut byte = [0];
-            loop {
-                display.dispatch_clients(&mut state).unwrap();
-                match peer.read(&mut byte) {
-                    Ok(0) => break,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "peer remained connected");
-                        std::thread::yield_now();
-                    }
-                    other => panic!("expected closed connection, got {other:?}"),
-                }
+        mod positive {
+            use super::*;
+            #[test]
+            fn request_spawns_once_and_writes_the_running_file() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                let mut calls = Vec::new();
+                let mut spawn = |id: &str| {
+                    calls.push(id.to_string());
+                    Ok(Running {
+                        child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
+                    })
+                };
+                client.send(b"notes").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                let pid = apps["notes"].child.id();
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    format!("notes {pid}\n")
+                );
+                client.send(b"notes").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                assert_eq!(apps["notes"].child.id(), pid);
+                client.send(b"launcher").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                drop(spawn);
+                assert_eq!(calls, ["notes", "launcher"]);
+                assert_eq!(state.pending_app.as_deref(), Some("launcher"));
             }
-            let (server2, _peer2) = UnixStream::pair().unwrap();
-            assert!(
-                display
-                    .handle()
-                    .insert_client(server2, Arc::new(()))
-                    .is_ok()
-            );
+
+            #[test]
+            fn repeat_request_resumes_a_live_window() {
+                let (mut s, peer) = super::super::input::sessions();
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = UnixDatagram::pair().unwrap();
+                server.set_nonblocking(true).unwrap();
+                let child = std::process::Command::new("/bin/sleep")
+                    .arg("30")
+                    .spawn()
+                    .unwrap();
+                let pid = child.id();
+                let mut apps = HashMap::from([("notes".into(), Running { child })]);
+                assert_eq!(s.state.active.as_ref(), Some(&s.id));
+                client.send(b"notes").unwrap();
+                launch_requests(&server, &mut apps, &mut s.state, dir.path(), &mut |_| {
+                    panic!("resume spawned a new process")
+                })
+                .unwrap();
+                assert_eq!(s.state.active.as_ref(), Some(&peer.id));
+                assert_eq!(apps["notes"].child.id(), pid);
+                assert_eq!(s.state.pending_app, None);
+            }
+        }
+        mod negative {
+            use super::*;
+            fn rejected_request(request: &[u8], expected: &[&str]) {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                let mut messages = Vec::new();
+                client.send(request).unwrap();
+                launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| panic!("invalid request spawned"),
+                    &mut |message| messages.push(message.to_owned()),
+                )
+                .unwrap();
+                assert_eq!(messages, expected);
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+                assert!(!dir.path().join("running").exists());
+            }
+            #[test]
+            fn unknown_request_is_rejected() {
+                rejected_request(b"bogus", &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn path_request_is_rejected() {
+                rejected_request(b"/bin/sh", &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn oversized_request_is_rejected() {
+                rejected_request(&[b'x'; 129], &["APP REJECT: unknown application"]);
+            }
+            #[test]
+            fn non_utf8_request_is_ignored() {
+                rejected_request(&[0xff], &[]);
+            }
+            #[test]
+            fn spawn_failure_rejects_the_request_and_keeps_the_session() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                client.send(b"notes").unwrap();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                let mut messages = Vec::new();
+                let result = launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| Err(io::Error::other("fixture failure")),
+                    &mut |message| messages.push(message.to_owned()),
+                );
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(messages, ["APP REJECT: notes: fixture failure"]);
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+            }
+        }
+        mod robustness {
+            use super::*;
+            #[test]
+            fn request_flood_is_bounded_per_tick() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                for _ in 0..100 {
+                    client.send(b"bogus").unwrap();
+                }
+                let mut state = State::default();
+                let mut apps = HashMap::new();
+                let mut messages = Vec::new();
+                launch_requests_with_log(
+                    &server,
+                    &mut apps,
+                    &mut state,
+                    dir.path(),
+                    &mut |_| panic!("unknown app spawned"),
+                    &mut |message| messages.push(message.to_owned()),
+                )
+                .unwrap();
+                assert_eq!(messages, vec!["APP REJECT: unknown application"; 32]);
+                let mut buf = [0; 128];
+                let mut remaining = 0;
+                while server.recv(&mut buf).is_ok() {
+                    remaining += 1;
+                }
+                assert_eq!(remaining, 68);
+                assert!(apps.is_empty());
+            }
+            #[test]
+            fn children_do_not_inherit_the_notify_socket() {
+                let mut seeded = std::process::Command::new("/bin/sh");
+                seeded
+                    .arg("-c")
+                    .arg("test -z \"${NOTIFY_SOCKET+x}\" && test \"$HATOS_APP_ID\" = notes");
+                seeded.env("NOTIFY_SOCKET", "/fixture/notify");
+                let mut child = configure_app_command(seeded, "notes").spawn().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("child deadline exceeded");
+                    }
+                    std::thread::yield_now();
+                };
+                assert!(status.success(), "status: {status}");
+            }
         }
     }
 }

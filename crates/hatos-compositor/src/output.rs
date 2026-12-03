@@ -231,7 +231,12 @@ mod tests {
             #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
             #[test]
             fn present_matches_a_naive_pixel_model(
-                rects in prop::collection::vec((-20i32..1045, -20i32..789, 1i32..40, 1i32..40), 0..5),
+                rects in prop::collection::vec(prop_oneof![
+                    3 => (-20i32..1045, -20i32..789, 1i32..40, 1i32..40),
+                    2 => (prop_oneof![Just(-20i32), Just(-1), Just(0), Just(1023), Just(1024)], -20i32..789, 1i32..40, 1i32..40),
+                    2 => (-20i32..1045, prop_oneof![Just(-20i32), Just(-1), Just(0), Just(767), Just(768)], 1i32..40, 1i32..40),
+                    3 => (Just(0i32), 0i32..768, Just(1024i32), 1i32..40),
+                ], 1..5),
                 x in prop_oneof![0i32..1024, 0i32..12, 1012i32..1024],
                 y in prop_oneof![0i32..768, 0i32..20, 748i32..768],
                 cursor_damage in any::<bool>(),
