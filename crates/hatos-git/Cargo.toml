@@ -17,7 +17,16 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
-gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "blob-diff", "excludes", "dirwalk", "index"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "status", "revision", "blob-diff", "excludes", "dirwalk", "index", "blocking-network-client"] }
+
+# HATOS: HTTP transport without a C-backed HTTP client.
+gix-transport = { version = "0.63", default-features = false, features = ["http-client"] }
+# HATOS: Rust TLS without the C-backed default crypto providers.
+ureq = { version = "~3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# HATOS: Use the pure Rust crypto provider instead of ring or aws-lc.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+# HATOS: Pure Rust provider, matching hatos-syslog.
+rustls-rustcrypto = "=0.1.0-pre.0"
 
 [dev-dependencies]
 tempfile = "3.8"

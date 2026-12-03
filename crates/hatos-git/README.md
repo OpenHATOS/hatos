@@ -4,6 +4,9 @@
 [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`, MIT OR Apache-2.0).
 gitoxide is pure Rust, so the guest build stays free of C. This is original HATOS
 code that uses the unmodified `gix` crates; it is not a copy of `git`.
+The dependency graph also includes ureq and rustls with the pure Rust
+`rustls-rustcrypto` provider for planned network support; network commands
+are not yet implemented.
 
 It exists so code can be checked in and reviewed on a HATOS device. It is not a
 replacement for `git`: it covers the local workflow below and nothing else.
