@@ -6,9 +6,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
   <img alt="Target: aarch64 musl" src="https://img.shields.io/badge/target-aarch64--unknown--linux--musl-informational.svg">
+  <a href="https://coderabbit.ai"><img alt="CodeRabbit pull request reviews" src="https://img.shields.io/coderabbit/prs/github/kerryhatcher/hatos"></a>
+  <a href="https://sonarcloud.io/project/overview?id=kerryhatcher_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=kerryhatcher_hatos&metric=alert_status"></a>
   <img alt="Status: proof of concept" src="https://img.shields.io/badge/status-proof%20of%20concept-yellow.svg">
 </p>
 

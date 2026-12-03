@@ -59,7 +59,7 @@ See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
 3. Run `cargo fmt` and `just check`.
 4. Run the cross-build and the VM check appropriate to the change.
 5. Inspect a rendered screenshot for GUI changes.
-6. Review the diff, confirm the Linux checkout is clean, and commit on the current branch.
+6. Review the diff, confirm the Linux checkout is clean, and commit on a topic branch, then open a pull request against `main` (direct pushes to `main` are blocked).
 
 For a guest-facing change:
 
