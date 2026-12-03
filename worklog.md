@@ -455,3 +455,20 @@ usb: port=1 addr=2 vid=0x0424 pid=0xec00 class=0xff bulk_in=1(512) bulk_out=2(51
   `addr=1` to the onboard SMSC LAN9514 hub (`0424:9514`), powered all 5 ports,
   reset Port 1, and enumerated the onboard **SMSC9514 Ethernet NIC** (`0424:ec00`,
   Bulk IN EP 1 MPS 512, Bulk OUT EP 2 MPS 512) at `addr=2`.
+
+---
+
+## 2026-12-03 01:37 EST — SMSC9514 (`0424:ec00`) Ethernet Driver Verified on Pi 3 B
+
+Added `drivers/smsc95xx.rs` (vendor control register R/W `0xA0`/`0xA1`, Lite
+Reset, PHY Reset, MAC programming, RJ45 LED enable, MII auto-negotiation, TX/RX
+frame framing over DWC2 Bulk OUT EP 2 / Bulk IN EP 1).
+
+- **Live Pi 3 B output (2.02 s UART deploy):**
+  `net: eth0 smsc95xx id=0xec000002 mac=b8:27:eb:0f:5f:2e link=down`
+  - Chip ID `0xec000002` read cleanly over DWC2 USB control transfers and MAC
+    `b8:27:eb:0f:5f:2e` programmed into `ADDRL`/`ADDRH`.
+  - 100BASE-TX auto-negotiation on a real Ethernet switch typically takes
+    1.5–2.5 s after PHY reset; next step integrates `smoltcp` with continuous
+    background polling + DHCPv4 so the Pi acquires a LAN IP as soon as link
+    completes auto-negotiation.

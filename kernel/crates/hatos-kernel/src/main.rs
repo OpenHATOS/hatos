@@ -159,6 +159,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         );
     }
     drivers::dwc2::init(board.dwc2_base);
+    drivers::smsc95xx::init(mac);
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",

@@ -70,7 +70,6 @@ const HPRT_W1C_MASK: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 5);
 const HCCHAR_EPDIR_IN: u32 = 1 << 15;
 const HCCHAR_LSPDDEV: u32 = 1 << 17;
 const HCCHAR_EPTYPE_CTRL: u32 = 0 << 18;
-#[allow(dead_code)]
 const HCCHAR_EPTYPE_BULK: u32 = 2 << 18;
 const HCCHAR_MC_1: u32 = 1 << 20;
 const HCCHAR_CHDIS: u32 = 1 << 30;
@@ -88,7 +87,6 @@ const HCINT_FRMOVRUN: u32 = 1 << 9;
 const HCINT_DATATGLERR: u32 = 1 << 10;
 
 /// USB PID encodings used in `HCTSIZ[30:29]`.
-#[allow(dead_code)]
 pub const PID_DATA0: u8 = 0;
 pub const PID_DATA1: u8 = 2;
 const PID_SETUP: u8 = 3;
@@ -142,7 +140,6 @@ pub struct UsbDeviceInfo {
 
 /// Errors returned by synchronous DWC2 USB transfers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum UsbError {
     NotReady,
     Timeout,
@@ -463,7 +460,6 @@ fn control_transfer_locked(
 ///
 /// # Errors
 /// Returns [`UsbError`] if DWC2 is uninitialized or the transfer fails/times out.
-#[allow(dead_code)]
 pub fn control_transfer(
     dev_addr: u8,
     mps: u16,
@@ -482,7 +478,6 @@ pub fn control_transfer(
 ///
 /// # Errors
 /// Returns [`UsbError`] if the transfer fails or times out.
-#[allow(dead_code)]
 pub fn bulk_out(
     dev_addr: u8,
     ep_num: u8,
@@ -519,7 +514,6 @@ pub fn bulk_out(
 ///
 /// # Errors
 /// Returns [`UsbError`] on STALL or bus errors (NAK/timeout return `Ok(0)`).
-#[allow(dead_code)]
 pub fn bulk_in_poll(
     dev_addr: u8,
     ep_num: u8,
@@ -1002,7 +996,6 @@ pub fn init(dwc2_pa: u64) {
 
 /// Find the first enumerated USB device matching `(vendor_id, product_id)`.
 #[must_use]
-#[allow(dead_code)]
 pub fn find_device(vendor_id: u16, product_id: u16) -> Option<UsbDeviceInfo> {
     DEVICES
         .lock()

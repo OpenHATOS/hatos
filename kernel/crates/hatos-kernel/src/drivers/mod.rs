@@ -5,5 +5,6 @@ pub mod irq;
 pub mod mailbox;
 pub mod pl011;
 pub mod rng;
+pub mod smsc95xx;
 pub mod timer;
 pub mod watchdog;
