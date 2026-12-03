@@ -1,6 +1,6 @@
 //! Fullscreen multi-application Wayland compositor and session supervisor.
 use hatos_compositor::{
-    Running, State, Window, diagnostic, input, launch_requests, output, reap_apps,
+    Running, State, admit_client, diagnostic, input, launch_requests, output, reap_apps,
     register_globals, spawn_app, status_file,
 };
 use std::{
@@ -90,18 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         while let Ok((stream, _)) = listener.accept() {
             let client = display.handle().insert_client(stream, Arc::new(()))?;
-            let pid = u32::try_from(client.get_credentials(&handle)?.pid)?;
-            if let Some((app, _)) = apps.iter().find(|(_, running)| running.child.id() == pid) {
-                let mut window = Window::default();
-                window.app.clone_from(app);
-                state.windows.insert(client.id(), window);
-            } else {
-                diagnostic("APP REJECT: unexpected Wayland client PID");
-                handle.backend_handle().kill_client(
-                    client.id(),
-                    wayland_server::backend::DisconnectReason::ConnectionClosed,
-                );
-            }
+            admit_client(&client, &handle, &apps, &mut state, &mut diagnostic)?;
         }
         launch_requests(
             &control,

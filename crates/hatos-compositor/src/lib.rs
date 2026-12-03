@@ -543,6 +543,37 @@ ignore!(xdg_positioner::XdgPositioner, ());
 ignore!(xdg_popup::XdgPopup, ());
 ignore!(wl_touch::WlTouch, ());
 pub mod input;
+/// Admit a client owned by a running application, or disconnect an unknown peer.
+///
+/// # Errors
+/// Returns an error if peer credentials cannot be read or converted.
+pub fn admit_client(
+    client: &Client,
+    handle: &DisplayHandle,
+    apps: &HashMap<String, Running>,
+    state: &mut State,
+    log: &mut dyn FnMut(&str),
+) -> io::Result<()> {
+    let pid = u32::try_from(
+        client
+            .get_credentials(handle)
+            .map_err(io::Error::other)?
+            .pid,
+    )
+    .map_err(io::Error::other)?;
+    if let Some((app, _)) = apps.iter().find(|(_, running)| running.child.id() == pid) {
+        let mut window = Window::default();
+        window.app.clone_from(app);
+        state.windows.insert(client.id(), window);
+    } else {
+        log("APP REJECT: unexpected Wayland client PID");
+        handle.backend_handle().kill_client(
+            client.id(),
+            wayland_server::backend::DisconnectReason::ConnectionClosed,
+        );
+    }
+    Ok(())
+}
 pub struct Running {
     pub child: std::process::Child,
 }
