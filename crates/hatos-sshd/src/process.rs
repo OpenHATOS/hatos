@@ -10,8 +10,12 @@ use tokio::{
     task::JoinSet,
 };
 
-fn shell_command(command: Option<String>, has_pty: bool) -> tokio::process::Command {
-    let mut child_command = tokio::process::Command::new("/bin/brush");
+fn shell_command(
+    shell: &std::path::Path,
+    command: Option<String>,
+    has_pty: bool,
+) -> tokio::process::Command {
+    let mut child_command = tokio::process::Command::new(shell);
     child_command
         .kill_on_drop(true)
         .args(["--noprofile", "--norc", "--no-config"])
@@ -37,7 +41,11 @@ pub async fn run(
     terminal: Option<(pty::Master, std::fs::File, String)>,
 ) -> io::Result<()> {
     let id = channel.id();
-    let mut child_command = shell_command(command, terminal.is_some());
+    let mut child_command = shell_command(
+        std::path::Path::new("/bin/brush"),
+        command,
+        terminal.is_some(),
+    );
     // Keep the channel open until finish sends the exit status after output drains.
     let (mut ssh_input, ssh_output) = channel.split();
     let mut ssh_write = ssh_output.make_writer();
@@ -158,4 +166,71 @@ pub async fn finish(handle: &Handle, id: ChannelId, status: u32) {
     let _ = handle.exit_status_request(id, status).await;
     let _ = handle.eof(id).await;
     let _ = handle.close(id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_command;
+    use std::path::Path;
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn exec_command_is_one_argument_to_dash_c() {
+            let cmd = shell_command(Path::new("/bin/brush"), Some("echo hello".into()), false);
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "-c", "echo hello"]
+            );
+        }
+        #[test]
+        fn pty_shell_adds_input_backend_vt() {
+            let cmd = shell_command(Path::new("/bin/brush"), None, true);
+            assert_eq!(
+                cmd.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config", "--input-backend=vt"]
+            );
+            let plain = shell_command(Path::new("/bin/brush"), None, false);
+            assert_eq!(
+                plain.as_std().get_args().collect::<Vec<_>>(),
+                ["--noprofile", "--norc", "--no-config"]
+            );
+            let env = plain.as_std().get_envs().collect::<Vec<_>>();
+            for (key, value) in [
+                ("PATH", "/bin"),
+                ("HOME", "/"),
+                ("USER", "hatos"),
+                ("HISTFILE", ""),
+            ] {
+                assert!(env.contains(&(key.as_ref(), Some(value.as_ref()))));
+            }
+            assert_eq!(plain.as_std().get_current_dir(), Some(Path::new("/")));
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn hostile_command_text_is_never_split_or_expanded() {
+            let long = "x".repeat(4096);
+            for command in ["$(reboot); rm -rf /", "-leading", long.as_str()] {
+                let cmd = shell_command(Path::new("/bin/brush"), Some(command.into()), false);
+                assert_eq!(
+                    cmd.as_std().get_args().collect::<Vec<_>>(),
+                    ["--noprofile", "--norc", "--no-config", "-c", command]
+                );
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn notify_socket_does_not_leak_into_shells() {
+            let cmd = shell_command(Path::new("/bin/brush"), None, false);
+            assert!(
+                cmd.as_std()
+                    .get_envs()
+                    .any(|(key, value)| key == "HATOS_NOTIFY_SOCKET" && value.is_none())
+            );
+        }
+    }
 }

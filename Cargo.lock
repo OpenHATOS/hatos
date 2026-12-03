@@ -1866,8 +1866,10 @@ version = "0.1.0"
 dependencies = [
  "hatos-service",
  "libc",
+ "proptest",
  "rand",
  "russh",
+ "tempfile",
  "tokio",
 ]
 

@@ -219,10 +219,13 @@ impl server::Handler for Connection {
     }
 }
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    run_with_authorized_path(std::path::Path::new("/etc/ssh/authorized_keys")).await
+}
+pub(crate) async fn run_with_authorized_path(
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
     use russh::server::Server as _;
-    let authorized = Arc::new(crate::keys::authorized(std::path::Path::new(
-        "/etc/ssh/authorized_keys",
-    ))?);
+    let authorized = Arc::new(crate::keys::authorized(path)?);
     if authorized.is_empty() {
         return Err("no authorized SSH keys".into());
     }
