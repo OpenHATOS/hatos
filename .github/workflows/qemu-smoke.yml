@@ -2,7 +2,7 @@ name: QEMU smoke
 
 on:
   push:
-    branches: [main, qemu-smoke] # Temporary while measuring this branch.
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -71,9 +71,11 @@ jobs:
       - name: Smoke Wayland
         run: time just smoke-wayland
       - name: Smoke launcher (advisory)
+        id: launcher
         continue-on-error: true
         run: time just smoke-launcher
       - name: Smoke forwarding (advisory)
+        id: forwarding
         continue-on-error: true
         run: |
           # The installer provisions TLS before invoking systemctl. No user
@@ -85,7 +87,7 @@ jobs:
           PATH="$RUNNER_TEMP/mock-bin:$PATH" bash scripts/install-journal.sh
           time just smoke-forwarding
       - name: Upload diagnostics
-        if: failure()
+        if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
         uses: actions/upload-artifact@v4
         with:
           name: qemu-smoke-diagnostics
