@@ -4,3 +4,4 @@ pub mod irq;
 pub mod pl011;
 pub mod rng;
 pub mod timer;
+pub mod watchdog;

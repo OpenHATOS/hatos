@@ -65,6 +65,21 @@ fn read_dtb_slice(dtb_phys: usize) -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(dtb_virt as *const u8, total_size) })
 }
 
+#[expect(
+    unsafe_code,
+    reason = "Reading firmware-loaded initrd from the higher-half direct PhysMap"
+)]
+fn read_initrd_slice(initrd: PhysRange) -> Option<&'static [u8]> {
+    if initrd.base == 0 || initrd.size == 0 || initrd.size > 128 * 1024 * 1024 {
+        return None;
+    }
+    let virt = mm::phys_to_virt(initrd.base);
+    let len = usize::try_from(initrd.size).ok()?;
+    // SAFETY: `initrd` range came from DTB `/chosen/linux,initrd-*`, was reserved in `mm::init`,
+    // and is mapped in PhysMap.
+    Some(unsafe { core::slice::from_raw_parts(virt as *const u8, len) })
+}
+
 /// Primary CPU kernel entry point invoked from `arch::boot` after enabling higher-half MMU.
 ///
 /// # Panics
@@ -119,6 +134,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     arch::irq_enable();
 
     drivers::rng::init(board.rng_base);
+    drivers::watchdog::init(board.pm_base);
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",
@@ -129,7 +145,19 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
 
-    let entries = vfs::init(INITRAMFS, board.bootargs.as_str());
+    let initramfs_bytes = if !INITRAMFS.is_empty() {
+        INITRAMFS
+    } else if let Some(ext) = read_initrd_slice(board.initrd) {
+        kprintln!(
+            "vfs: using external initrd at {:#x} ({} KiB)",
+            board.initrd.base,
+            board.initrd.size / 1024
+        );
+        ext
+    } else {
+        &[]
+    };
+    let entries = vfs::init(initramfs_bytes, board.bootargs.as_str());
     kprintln!("vfs: unpacked {} initramfs entries", entries);
 
     sched::init(empty_ttbr0);
@@ -156,7 +184,7 @@ fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
     let mut reserved = [PhysRange::default(); 24];
     let mut count = 0usize;
     for &r in board.reserved() {
-        if count < reserved.len() - 3 {
+        if count < reserved.len() - 4 {
             reserved[count] = r;
             count += 1;
         }
@@ -174,6 +202,10 @@ fn init_memory(board: &BoardInfo, dtb_pa: u64, dtb_size: u64) {
             base: dtb_pa,
             size: dtb_size,
         };
+        count += 1;
+    }
+    if board.initrd.size > 0 {
+        reserved[count] = board.initrd;
         count += 1;
     }
 

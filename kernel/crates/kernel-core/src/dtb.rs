@@ -18,6 +18,7 @@ pub const DEFAULT_PL011_BASE: u64 = 0x3f20_1000;
 pub const DEFAULT_LOCAL_INTC_BASE: u64 = 0x4000_0000;
 pub const DEFAULT_ARMCTRL_INTC_BASE: u64 = 0x3f00_b200;
 pub const DEFAULT_RNG_BASE: u64 = 0x3f10_4000;
+pub const DEFAULT_PM_BASE: u64 = 0x3f10_0000;
 pub const DEFAULT_CPU_RELEASE_ADDRS: [u64; MAX_CPUS] = [0xd8, 0xe0, 0xe8, 0xf0];
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -88,6 +89,8 @@ pub struct BoardInfo {
     pub local_intc_base: u64,
     pub armctrl_intc_base: u64,
     pub rng_base: u64,
+    pub pm_base: u64,
+    pub initrd: PhysRange,
 }
 
 impl Default for BoardInfo {
@@ -105,6 +108,8 @@ impl Default for BoardInfo {
             local_intc_base: DEFAULT_LOCAL_INTC_BASE,
             armctrl_intc_base: DEFAULT_ARMCTRL_INTC_BASE,
             rng_base: DEFAULT_RNG_BASE,
+            pm_base: DEFAULT_PM_BASE,
+            initrd: PhysRange::default(),
         }
     }
 }
@@ -160,6 +165,7 @@ enum DeviceKind {
     LocalIntc,
     ArmCtrlIntc,
     Rng,
+    PmWatchdog,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -170,6 +176,8 @@ struct NodeState<'a> {
     kind: DeviceKind,
     reg_raw: Option<&'a [u8]>,
     cpu_release_addr: Option<u64>,
+    initrd_start: Option<u64>,
+    initrd_end: Option<u64>,
 }
 
 const fn align4(value: usize) -> usize {
@@ -257,6 +265,20 @@ fn apply_property<'a>(
                 info.bootargs.set(args);
             }
         }
+        "linux,initrd-start" if depth == 2 && node.name == "chosen" => {
+            node.initrd_start = match value.len() {
+                4 => read_be_u32(value, 0).ok().map(u64::from),
+                8 => read_be_u64(value, 0).ok(),
+                _ => None,
+            };
+        }
+        "linux,initrd-end" if depth == 2 && node.name == "chosen" => {
+            node.initrd_end = match value.len() {
+                4 => read_be_u32(value, 0).ok().map(u64::from),
+                8 => read_be_u64(value, 0).ok(),
+                _ => None,
+            };
+        }
         "device_type" => match parse_cstr_prop(value) {
             Some("cpu") => node.kind = DeviceKind::Cpu,
             Some("memory") => node.kind = DeviceKind::Memory,
@@ -271,6 +293,10 @@ fn apply_property<'a>(
                 node.kind = DeviceKind::ArmCtrlIntc;
             } else if compat_contains(value, "brcm,bcm2835-rng") {
                 node.kind = DeviceKind::Rng;
+            } else if compat_contains(value, "brcm,bcm2835-pm-wdt")
+                || compat_contains(value, "brcm,bcm2835-pm")
+            {
+                node.kind = DeviceKind::PmWatchdog;
             }
         }
         "reg" => node.reg_raw = Some(value),
@@ -340,6 +366,18 @@ fn finish_node(
     let in_reserved = parent.is_some_and(|p| p.name == "reserved-memory");
     let in_cpus = parent.is_some_and(|p| p.name == "cpus");
 
+    if depth == 2 && node.name == "chosen" {
+        if let (Some(start), Some(end)) = (node.initrd_start, node.initrd_end)
+            && end > start
+        {
+            info.initrd = PhysRange {
+                base: start,
+                size: end - start,
+            };
+        }
+        return;
+    }
+
     let Some(reg) = node.reg_raw else {
         return;
     };
@@ -380,6 +418,7 @@ fn finish_node(
             DeviceKind::LocalIntc => info.local_intc_base = phys,
             DeviceKind::ArmCtrlIntc => info.armctrl_intc_base = phys,
             DeviceKind::Rng => info.rng_base = phys,
+            DeviceKind::PmWatchdog => info.pm_base = phys,
             DeviceKind::Other | DeviceKind::Memory | DeviceKind::Cpu => {}
         }
     }
@@ -561,5 +600,47 @@ mod tests {
         let info = parse_dtb(&patched).expect("valid dtb with FDT_NOP tokens");
         assert_eq!(info.cpu_count, 4);
         assert_eq!(info.pl011_base, 0x3f20_1000);
+    }
+
+    #[test]
+    fn parses_chosen_initrd_range() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let dts = r#"
+            /dts-v1/;
+            / {
+                #address-cells = <1>;
+                #size-cells = <1>;
+                chosen {
+                    bootargs = "console=ttyAMA0,115200";
+                    linux,initrd-start = <0x08000000>;
+                    linux,initrd-end = <0x087a0000>;
+                };
+            };
+        "#;
+        let mut child = Command::new("dtc")
+            .args(["-I", "dts", "-O", "dtb", "-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("dtc must be installed on host");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(dts.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+
+        let info = parse_dtb(&output.stdout).expect("valid synthetic dtb");
+        assert_eq!(
+            info.initrd,
+            PhysRange {
+                base: 0x0800_0000,
+                size: 0x007a_0000,
+            }
+        );
     }
 }
