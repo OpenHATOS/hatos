@@ -38,7 +38,11 @@ boot sequence. Linux unpacks the built-in initramfs and executes `/init` using
 and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
 Its manager handles targets, dependencies, readiness, service restart/stop,
 process-group cleanup, and adopted-child reaping. The compositor and text console
-are separate services; GUI app lifecycle remains owned by the compositor.
+are separate services. The compositor owns GUI app lifecycle. PID 1 drains
+service output through nonblocking sockets into a bounded in-memory journal
+and serves paginated log queries over the private control socket. An optional
+background worker reads the retained journal and sends syslog over TLS.
+`hatos-logd` runs on the host and owns SQLite indexing and gzip archives.
 
 `hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
 `graphical.target`; otherwise the default is `console.target`. SSH depends on
@@ -46,8 +50,7 @@ successful one-shot network configuration. Daemons explicitly notify readiness.
 Mount or configuration failure keeps PID 1 alive without partial service startup.
 See [services and targets](services.md) for state transitions and limits.
 
-There is no account database, privilege separation, cgroup containment, or graceful
-system-wide shutdown yet. Applications inherit root privileges, including SSH
+There is no account database, privilege separation, or cgroup containment yet. Applications inherit root privileges, including SSH
 sessions. See [networking and SSH](networking-ssh.md).
 
 ## Crate boundaries
@@ -58,7 +61,9 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-sshd` | Binary | Key generation, public-key SSH authentication, exec and PTY sessions |
 | `hatos-init` | Binary | Core mounts, unit/target lifecycle, orphan reaping |
 | `hatos-service` | Library | Unit definitions, readiness helper, local control protocol |
-| `hatosctl` | Binary | Administration client for PID 1 |
+| `hatosctl` | Binary | Service control, poweroff, and journal client for PID 1 |
+| `hatos-syslog` | Library | TLS identity loading and octet-counted framing |
+| `hatos-logd` | Host binary | Local TLS syslog listener, SQLite FTS, and compressed retention |
 | `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
@@ -102,6 +107,10 @@ Wayland keyboard events become terminal input. The Console polls the PTY
 alongside its Wayland socket and uses the `vt100` parser to turn output into
 screen rows and a cursor for Slint. Output is drained while the app is hidden,
 so foreground jobs can keep running without blocking the GUI.
+
+Files runs each fuzzy query on a worker thread through the search library
+shared with the `fff` CLI. The Slint event loop polls for results while the
+app is active.
 
 ## Filesystem ownership
 

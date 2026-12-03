@@ -16,6 +16,7 @@ use std::{
 slint::include_modules!();
 mod apps;
 mod display;
+mod files;
 mod terminal;
 mod wayland;
 struct FramebufferPlatform {
@@ -129,6 +130,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
     apps::install(&app, &role);
     apps::update(&app, &role);
+    if role == "files" {
+        files::install(&app);
+    }
     if role == "console" {
         terminal::install(&app);
     }

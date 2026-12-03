@@ -75,6 +75,14 @@ exit returns to the launcher; the next click starts that app afresh. Launcher
 exit causes it to restart. If the compositor exits, PID 1 restarts the graphical
 session; ordinary session cleanup stops its owned app processes.
 
+## Files search
+
+Open Files and enter a directory such as `/bin`. Leave Search empty and press
+Enter to browse that directory. Enter a fuzzy filename or path query such as
+`htosshll` in Search and press Enter to search recursively using the same FFF
+engine as the `fff` command. Search requires a directory below `/`. The app
+shows up to sixteen matches, relative to the selected directory.
+
 ## Files and persistence
 
 Everything inside the current VM is temporary. `/bin` and `/init` come from the

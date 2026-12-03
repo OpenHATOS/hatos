@@ -9,6 +9,7 @@ description = "Slint launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
+hatos-ff = { path = "../hatos-ff" }
 bytemuck = "1"
 nix = { version = "0.31.4", features = ["fs", "term"] }
 vt100 = "0.18.1"

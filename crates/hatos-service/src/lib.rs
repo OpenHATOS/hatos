@@ -21,6 +21,8 @@ pub fn ready() -> io::Result<()> {
 pub struct Request {
     pub command: String,
     pub unit: Option<String>,
+    #[serde(default)]
+    pub cursor: u64,
 }
 /// Snapshot returned by PID 1.
 #[derive(Debug, Serialize, Deserialize)]
@@ -39,4 +41,27 @@ pub struct Response {
     pub ok: bool,
     pub message: String,
     pub units: Vec<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal: Option<JournalPage>,
+}
+
+/// One entry in the current boot's service journal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub sequence: u64,
+    pub unix_ms: u64,
+    pub unit: String,
+    pub pid: u32,
+    pub stream: String,
+    pub message: String,
+    pub truncated: bool,
+}
+
+/// Bounded page of journal entries and its position in the boot's history.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JournalPage {
+    pub entries: Vec<JournalEntry>,
+    pub cursor: u64,
+    pub latest: u64,
+    pub skipped: bool,
 }

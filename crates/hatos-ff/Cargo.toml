@@ -8,6 +8,9 @@ repository.workspace = true
 description = "hff: fuzzy file path search, a HATOS CLI built on hatos-ff-search (a modified build of the FFF engine, https://github.com/dmtrKovalenko/fff)"
 publish = false
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "hff"
 path = "src/main.rs"

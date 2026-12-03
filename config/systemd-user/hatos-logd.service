@@ -1,0 +1,14 @@
+[Unit]
+Description=HATOS TLS syslog collector
+
+[Service]
+ExecStart=%h/.local/bin/hatos-logd %E/hatos-logd/tls %S/hatos-logd
+StateDirectory=hatos-logd
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

@@ -31,7 +31,10 @@ Static musl executables remove the need to package a guest dynamic loader and
 shared libraries. Dependencies with native build scripts can still require
 cross-compiled libraries and target-specific pkg-config configuration. Adding a
 crate to Cargo.lock does not solve those cross-compilation requirements.
-Prefer a small dependency set and confirm the ARM64 build early.
+Prefer a small dependency set and confirm the ARM64 build early. The host-only
+`hatos-logd` crate links against native SQLite with FTS5 and is excluded from
+the ARM64 guest build. Host workspace checks need SQLite development files and
+`pkg-config` (Fedora packages `sqlite-devel` and `pkgconf-pkg-config`).
 
 ## Work on the smallest relevant layer
 
