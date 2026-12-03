@@ -602,7 +602,15 @@ pub fn launch_requests(
             diagnostic(&format!("APP RESUME: {id}"));
         } else {
             if !apps.contains_key(id) {
-                apps.insert(id.to_string(), spawn(id)?);
+                match spawn(id) {
+                    Ok(running) => {
+                        apps.insert(id.to_string(), running);
+                    }
+                    Err(error) => {
+                        diagnostic(&format!("APP REJECT: {id}: {error}"));
+                        continue;
+                    }
+                }
                 status_file(apps, runtime)?;
             }
             state.pending_app = Some(id.to_string());
@@ -641,8 +649,13 @@ pub fn reap_apps(
             state.focus_app("launcher");
         }
         if id == "launcher" {
-            apps.insert(id, spawn("launcher")?);
-            state.pending_app = Some("launcher".into());
+            match spawn("launcher") {
+                Ok(running) => {
+                    apps.insert(id, running);
+                    state.pending_app = Some("launcher".into());
+                }
+                Err(error) => diagnostic(&format!("APP REJECT: launcher: {error}")),
+            }
         }
         status_file(apps, runtime)?;
     }

@@ -96,7 +96,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 window.app.clone_from(app);
                 state.windows.insert(client.id(), window);
             } else {
-                return Err(io::Error::other("unexpected Wayland client PID").into());
+                diagnostic("APP REJECT: unexpected Wayland client PID");
+                handle.backend_handle().kill_client(
+                    client.id(),
+                    wayland_server::backend::DisconnectReason::ConnectionClosed,
+                );
             }
         }
         launch_requests(
