@@ -434,6 +434,15 @@ mod tests {
             .await??;
             Ok(())
         }
+        #[test]
+        fn pre_auth_channel_open_reply_refuses_with_exact_reason() {
+            // just smoke-ssh covers the handler's forwarding path for accepted sessions;
+            // the rejection forwarding itself cannot be driven end to end here.
+            let reason = session_open_reply(false, 0).expect_err("unauthenticated open must fail");
+            assert_eq!(reason.code(), 1);
+            assert_eq!(reason.description(), "Administratively prohibited");
+            assert!(session_open_reply(true, 0).is_ok());
+        }
         #[tokio::test]
         async fn unauthenticated_peer_cannot_open_channels() -> Result<(), Error> {
             let mut connection = Connection {
