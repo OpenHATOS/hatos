@@ -352,14 +352,25 @@ mod tests {
             }
 
             #[test]
-            fn read_frame_on_arbitrary_bytes_returns_a_frame_none_or_a_named_error(
-                (prefixed, bytes) in (any::<bool>(), prop::collection::vec(any::<u8>(), 0..=8300)),
+            fn complete_and_truncated_bodies_follow_the_declared_length(
+                (body, truncated) in prop_oneof![Just(1usize), Just(2), Just(8191), Just(8192), 1usize..=8192]
+                    .prop_flat_map(|length| (prop::collection::vec(any::<u8>(), length), any::<bool>())),
             ) {
-                let input = if prefixed {
-                    let mut prefix = b"1 ".to_vec();
-                    prefix.extend_from_slice(&bytes[..bytes.len().min(8298)]);
-                    prefix
-                } else { bytes };
+                let mut wire = format!("{} ", body.len()).into_bytes();
+                let available = if truncated { body.len() - 1 } else { body.len() };
+                wire.extend_from_slice(&body[..available]);
+                let result = read_frame(&mut wire.as_slice());
+                if truncated {
+                    prop_assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+                } else {
+                    prop_assert_eq!(result.unwrap(), Some(body));
+                }
+            }
+
+            #[test]
+            fn read_frame_on_arbitrary_bytes_returns_a_frame_none_or_a_named_error(
+                input in prop::collection::vec(any::<u8>(), 0..=8300),
+            ) {
                 match read_frame(&mut input.as_slice()) {
                     Ok(Some(frame)) => prop_assert!(frame.len() <= 8192),
                     Ok(None) => prop_assert!(input.is_empty()),
