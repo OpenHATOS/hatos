@@ -142,3 +142,21 @@ bootsel-uart-bridge:
 flash-uart-bridge: build-uart-bridge
     @if lsusb -d 2e8a:000a >/dev/null 2>&1; then picotool reboot -f -u && sleep 1; fi
     picotool load -f build/xiao-uart-bridge.uf2 -x
+
+# ESP32-S3 USB HID injector firmware (needs the `esp` toolchain from espup and ~/export-esp.sh).
+# Format, test (host), and lint the ESP32-S3 HID injector.
+check-hid-injector:
+    cd tools/esp32s3-hid-injector && cargo fmt --check
+    cd tools/esp32s3-hid-injector && cargo test --lib
+    cd tools/esp32s3-hid-injector && cargo clippy --lib --tests -- -D warnings
+    . ~/export-esp.sh && cd tools/esp32s3-hid-injector && cargo +esp clippy --release --features firmware --target xtensa-esp32s3-none-elf -Zbuild-std=core -- -D warnings
+
+# Build the ESP32-S3 HID injector flash image under build/.
+build-hid-injector:
+    . ~/export-esp.sh && cd tools/esp32s3-hid-injector && cargo +esp build --release --features firmware --target xtensa-esp32s3-none-elf -Zbuild-std=core
+    mkdir -p build
+    espflash save-image --chip esp32s3 tools/esp32s3-hid-injector/target/xtensa-esp32s3-none-elf/release/esp32s3-hid-injector build/esp32s3-hid-injector.bin
+
+# Build and flash the ESP32-S3 HID injector over its UART bridge (the CH340 port).
+flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": build-hid-injector
+    espflash flash --chip esp32s3 --port "{{port}}" tools/esp32s3-hid-injector/target/xtensa-esp32s3-none-elf/release/esp32s3-hid-injector

@@ -1,0 +1,78 @@
+# HATOS ESP32-S3 USB HID injector
+
+Firmware that lets a script on Kudzu type on, and move the pointer of, a target
+machine (the physical Raspberry Pi 3 B). The ESP32-S3's native USB port enumerates
+as one composite device, a boot-protocol keyboard and a boot-protocol relative
+mouse. Commands arrive as text lines on UART0.
+
+## Wiring (bench)
+
+| Link | Purpose |
+| --- | --- |
+| ESP32-S3 UART port (CH340 `1a86:7522`, `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0`) to Kudzu | Commands, flashing |
+| ESP32-S3 native USB port (GPIO19 D-, GPIO20 D+) to a Pi USB port | HID device |
+
+UART0 uses GPIO43 (TX) and GPIO44 (RX) at 115200 8N1. Both were verified on the bench.
+
+## Protocol
+
+One command per line, terminated by `\n` (a trailing `\r` is fine). Commands are
+case-insensitive. Every command gets one reply line.
+
+| Command | Effect | Reply |
+| --- | --- | --- |
+| `PING` | Liveness check | `PONG` |
+| `STATUS` | USB state seen by the target | `STATUS usb=configured` or `STATUS usb=unconfigured` |
+| `KEY <name>` | Press and release one key (10 ms) | `OK` |
+| `DOWN <name>` / `UP <name>` | Hold or release a key | `OK` |
+| `TYPE <text>` | Type printable ASCII, rest of line verbatim | `OK` |
+| `MOUSE <dx> <dy>` | Relative motion, split into steps of at most 127 | `OK` |
+| `CLICK <left\|right\|middle>` | Press and release a button | `OK` |
+| `RELEASE` | Release all keys, modifiers, and buttons | `OK` |
+
+`<name>` is one printable ASCII character (`a`, `A`, `!`), or `enter`, `esc`, `tab`,
+`space`, `backspace`, `up`, `down`, `left`, `right`, `f1` to `f12`, and the modifiers
+`ctrl`, `shift`, `alt`, `gui`. Errors reply `ERR <reason>`: `unknown command`,
+`missing argument`, `bad number`, `bad button`, `unknown key`, `too many keys held`,
+`unmappable <index>` (nothing is typed), `line too long` (over 128 bytes),
+`not utf-8`, `usb not configured`, `usb write timeout`, `usb write failed`. Empty
+lines get no reply.
+
+The ROM bootloader prints about 400 bytes of boot text on UART0 after every reset.
+Read and discard it, or wait about 1.5 s after opening the port, before sending
+commands. Opening the port can reset the board.
+
+## Build and flash
+
+Needs the `esp` Rust toolchain (`espup`), `~/export-esp.sh`, and `espflash`.
+
+```sh
+just check-hid-injector     # fmt, host unit tests, clippy (host and ESP target)
+just build-hid-injector     # release ELF + build/esp32s3-hid-injector.bin
+just flash-hid-injector     # flashes over the CH340 UART port
+```
+
+Resolved versions: `esp-hal` 1.2.3, `esp-rtos` 0.4.0, `embassy-usb` 0.6.0,
+`embassy-executor` 0.10.0, `embassy-time` 0.5.1. A panic resets the chip. Panic text
+is not printed because UART0 carries the protocol.
+
+## Tested
+
+- 26 host unit tests (parser, key map, HID reports, motion splitting, descriptors).
+- Clippy with `-D warnings` for the host and the ESP32-S3 target.
+- Flashed on the bench board (ESP32-S3 QFN56 rev v0.2). `PING`, `STATUS`, and the
+  `ERR` replies (unknown command, missing argument, bad number, unmappable
+  character) behave as listed above over the real CH340 UART.
+
+## Not tested, and known limits
+
+- **The USB device side has not been tested against any host.** No capture of
+  enumeration, descriptors, or key and mouse reports exists yet.
+- **The current HATOS kernel cannot enumerate this device.** Its DWC2 host only
+  enumerates High-Speed devices behind the LAN9514 hub and logs
+  `usb: hub port=N non-HS device ... skipping for now` for everything else. The
+  ESP32-S3 USB is Full-Speed only, so `STATUS` will read `usb=unconfigured` on the
+  Pi until the kernel supports split transactions and HID (Milestone 2).
+- Boot protocol only: no absolute pointer, consumer keys, or LED output handling.
+- US key layout, printable ASCII only. Six keys at once at most.
+- Report timing is a fixed 10 ms press, not tuned against a real driver.
