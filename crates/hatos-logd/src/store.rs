@@ -561,9 +561,9 @@ pub(crate) mod tests {
             let a = archive(&store, 1, 1);
             let b = archive(&store, 2, 2);
             let c = archive(&store, 3, 3);
-            file_at(&a, 100 * 1024 * 1024, time - Duration::from_hours(3));
+            file_at(&a, 100 * 1024 * 1024, time - Duration::from_secs(3600));
             file_at(&b, 100 * 1024 * 1024, time - Duration::from_hours(2));
-            file_at(&c, 100 * 1024 * 1024, time - Duration::from_secs(3600));
+            file_at(&c, 100 * 1024 * 1024, time - Duration::from_hours(3));
             store
                 .prune_archives(
                     &Retention {
@@ -573,9 +573,9 @@ pub(crate) mod tests {
                     &|| time,
                 )
                 .unwrap();
-            assert!(!a.exists());
+            assert!(a.exists());
             assert!(b.exists());
-            assert!(c.exists());
+            assert!(!c.exists());
         }
 
         #[test]
