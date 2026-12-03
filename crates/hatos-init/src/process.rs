@@ -106,6 +106,20 @@ mod tests {
     mod positive {
         use super::*;
         #[test]
+        fn seed_clock_sets_whole_seconds() {
+            let called = std::cell::Cell::new(0);
+            assert!(
+                seed_clock_with(1_577_836_800, |time| {
+                    called.set(called.get() + 1);
+                    assert_eq!(time.tv_sec, 1_577_836_800);
+                    assert_eq!(time.tv_nsec, 0);
+                    Ok(())
+                })
+                .is_ok()
+            );
+            assert_eq!(called.get(), 1);
+        }
+        #[test]
         fn signal_group_of_a_dead_group_is_ok() {
             assert!(
                 signal_group_with(42, false, |group, force| {
@@ -124,6 +138,34 @@ mod tests {
     mod negative {
         use super::*;
         #[test]
+        fn seed_clock_refuses_times_before_2020() {
+            for seconds in [1_577_836_799, -1, 0, i64::MIN] {
+                let called = std::cell::Cell::new(false);
+                let error = seed_clock_with(seconds, |_| {
+                    called.set(true);
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(error.to_string(), "invalid Unix time");
+                assert!(!called.get());
+            }
+        }
+        #[test]
+        fn poweroff_syncs_before_reboot_and_returns_the_reboot_error() {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let error = poweroff_with(
+                || calls.borrow_mut().push("sync"),
+                || {
+                    calls.borrow_mut().push("reboot");
+                    io::Error::from_raw_os_error(libc::EPERM)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(*calls.borrow(), ["sync", "reboot"]);
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        }
+        #[test]
         fn signal_group_refuses_pid_0_1_and_values_above_i32_max() {
             for pid in [0, 1, 2_147_483_648, u32::MAX] {
                 let called = std::cell::Cell::new(false);
@@ -134,6 +176,17 @@ mod tests {
                 assert!(result.is_err());
                 assert!(!called.get());
             }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn a_failing_clock_syscall_is_returned() {
+            let error = seed_clock_with(1_577_836_800, |_| {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            })
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
         }
     }
 }

@@ -80,6 +80,7 @@ the real 16-request limit is exercised when the host accepts a 17-message backlo
 The process-group test waits for a shell/child handshake and treats a Linux
 zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.
+Clock seeding, poweroff, and forwarding options are tested through injected seams; no test sets the clock or powers off the host. Journal entries still record wall-clock time, but no assertion depends on it.
 
 The `hatosctl` tests exercise command parsing, status rendering, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
