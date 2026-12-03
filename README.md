@@ -242,6 +242,14 @@ setup, checks, and the pull request process. Please follow the
 [code of conduct](CODE_OF_CONDUCT.md). Report security problems as
 described in [SECURITY.md](SECURITY.md).
 
+Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
+`.coderabbit.yaml`, "chill" profile) and scanned by SonarQube
+(`sonar-project.properties` and `.github/workflows/sonarqube.yml`). The scan needs
+the repository secrets `SONAR_TOKEN` and `SONAR_HOST_URL`, and the CodeRabbit
+GitHub app must be installed on the repository. Neither service has been run
+against this repository yet; the SonarQube Rust analysis and Clippy import
+property are untested.
+
 Questions and bug reports go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
 and development rules live in [AGENTS.md](AGENTS.md).
