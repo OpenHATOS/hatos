@@ -42,7 +42,8 @@ from `hatos-net`; `hatos.clock_unix=` sets the clock for QEMU.
 
 ## Tested
 
-Loopback tests exercise clone and fetch against host `git http-backend`; the
+Loopback tests exercise clone, tags and fetch of an already-known object against
+host `git http-backend`; configuration tests check TLS refusals. The
 transport tests check redirects, connection failures, certificate trust and hostname verification;
 a 401 test verifies that a configured credential helper is not invoked.
 

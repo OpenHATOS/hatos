@@ -126,3 +126,33 @@ fn authentication_is_refused_without_running_helpers() {
     );
     assert!(!marker.exists());
 }
+
+#[test]
+fn unsupported_tls_configuration_is_refused_before_connecting() {
+    let temp = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(args)
+            .status()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).success());
+    assert!(git(&["remote", "add", "origin", "http://127.0.0.1:1/r.git"]).success());
+    assert!(git(&["config", "http.sslVerify", "false"]).success());
+    let run = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+            .current_dir(temp.path())
+            .arg("fetch")
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("disabling TLS verification"));
+    assert!(git(&["config", "--unset", "http.sslVerify"]).success());
+    assert!(git(&["config", "http.sslCAInfo", "/tmp/sentinel"]).success());
+    let out = run();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("custom CA files"));
+}

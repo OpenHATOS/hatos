@@ -135,6 +135,9 @@ mod tests {
                 Command::new("git")
                     .current_dir(dir)
                     .args(args)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_TERMINAL_PROMPT", "0")
                     .status()
                     .unwrap()
                     .success()
@@ -153,12 +156,28 @@ mod tests {
             root,
             &["--git-dir=r.git", "symbolic-ref", "HEAD", "refs/heads/main"],
         );
+        let object = Command::new("git")
+            .current_dir(root)
+            .args(["--git-dir=r.git", "rev-parse", "refs/heads/main"])
+            .output()
+            .unwrap();
+        let object = String::from_utf8(object.stdout).unwrap();
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "refs/tags/v1",
+                object.trim(),
+            ],
+        );
         let server = http_server::Server::new(root.to_owned());
         run(root, &["init", "-q", "dest"]);
         let dest = root.join("dest");
         run(&dest, &["remote", "add", "origin", &server.url]);
         let cloned = clone(&server.url, Some(std::path::Path::new("cloned")), root).unwrap();
         assert_eq!(cloned.branch.as_deref(), Some("main"));
+        assert!(cloned.repo.find_reference("refs/tags/v1").is_ok());
         assert_eq!(
             std::fs::read_to_string(root.join("cloned/file")).unwrap(),
             "hello"
@@ -166,10 +185,30 @@ mod tests {
         run(&root.join("cloned"), &["fsck", "--strict"]);
         let repo = gix::open(dest).unwrap();
         let (_, updates) = fetch(&repo, Some("origin")).unwrap();
-        assert_eq!(updates.len(), 1);
-        assert!(matches!(updates[0].kind, RefUpdateKind::NewBranch));
+        assert_eq!(updates.len(), 2);
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update.kind, RefUpdateKind::NewBranch))
+        );
         assert!(fetch(&repo, Some("origin")).unwrap().1.is_empty());
         assert!(repo.find_reference("refs/remotes/origin/main").is_ok());
+        run(
+            root,
+            &[
+                "--git-dir=r.git",
+                "update-ref",
+                "refs/heads/known",
+                object.trim(),
+            ],
+        );
+        let (_, updates) = fetch(&repo, Some("origin")).unwrap();
+        assert!(
+            updates
+                .iter()
+                .any(|update| update.local_ref == "refs/remotes/origin/known"
+                    && matches!(update.kind, RefUpdateKind::NewBranch))
+        );
     }
 }
 
