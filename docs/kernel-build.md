@@ -213,6 +213,20 @@ leaving `linux/` untouched. Its current tested capabilities include:
   webcam microphone (`just smoke-pi3-audio`: `+17 dB` RMS rise at exact
   `1000 Hz`, returning cleanly to baseline silence after stream end).
 
+- **Expanded Persistent MicroSD Storage (Phase 3 — QEMU & physical Raspberry Pi 3 B):**
+  BCM2835 SDHOST block driver (`drivers/sdhost.rs`, `0x3f20_2000`, explicitly
+  muxing GPIO48–53 to `Alt0` `SD0_*` so Arasan SDHCI `0x3f30_0000` remains free
+  for onboard Wi-Fi SDIO; SD 2.0+ SDHC/SDXC & SDSC init, 4-bit wide bus, 25 MHz
+  clock derived from `CLOCK_CORE`, ACT LED blink on I/O) paired with a pure-Rust
+  zero-`unsafe` MBR + FAT32 + VFAT Long File Name read/write engine
+  (`kernel-core/src/fat32.rs`, maintaining mirrored FAT1/FAT2 and FSInfo free
+  counts). Mounted at `/data` (with `/proc/storage` diagnostics): automatically
+  mounts a dedicated second FAT32 partition if present, or safely scopes inside
+  `part1:/DATA` when only the boot partition exists so Pi firmware/boot files
+  cannot be modified. Verified across two full QEMU boots + `fsck.vfat -n` clean
+  (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
+  across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -251,6 +265,7 @@ just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hat
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
+just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
@@ -258,6 +273,7 @@ just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite ag
 just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
 just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
 just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
+just smoke-pi3-storage      # verify persistent microSD /data storage across a real Pi 3 B reboot
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 

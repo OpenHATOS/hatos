@@ -829,3 +829,48 @@ webcam microphone:
     - Live 1000 Hz `/dev/audio` stream: **`rms=-5.4 dBFS` (+17.1 dB!),
       `peak=-0.3 dBFS`, `dominant=1000 Hz`, `tonality=22888x`**
     - Post-playback silence: `rms=-22.1 dBFS`, `dominant=360 Hz` (zero looping).
+
+
+---
+
+## 2026-12-03 10:05 EST — Phase 3 Persistent Storage: BCM2835 SDHOST (`0x3f20_2000`) + MBR/FAT32 + VFAT LFN `/data`
+
+Implemented native microSD card block storage and persistent read/write FAT32
+mounted at `/data`, keeping Arasan SDHCI (`0x3f30_0000`) completely free for
+Phase 4 onboard Wi-Fi:
+
+- **Pure-Rust host-tested MBR + FAT32 + VFAT LFN filesystem (`kernel-core/src/fat32.rs`):**
+  - Zero-`unsafe` `Fat32Fs<D: BlockDevice>` supporting MBR partition parsing,
+    VFAT Long File Name (UCS-2) reads & writes with unique `~N` short-name
+    generation, multi-cluster file reads/writes/truncation, subdirectories,
+    rename, unlink/rmdir, `statfs`, mirrored FAT1/FAT2 updates, and live FSInfo
+    free-cluster maintenance.
+  - **Boot-partition safety design:** automatically mounts a dedicated second
+    FAT32 partition if present; when only partition 1 (the Raspberry Pi boot
+    partition) exists, scopes the `/data` root strictly inside `part1:/DATA`
+    (auto-created on first mount) so userspace operations on `/data` can never
+    modify `bootcode.bin`, `start.elf`, `config.txt`, `cmdline.txt`, or
+    `kernel8.img`.
+  - Validated with unit tests in `kernel-core` (19/19 host tests) AND two-boot
+    QEMU persistence + host **`fsck.fat 4.2 -n` clean** (0 warnings, 0 errors).
+- **BCM2835 SDHOST driver & IRQ-safe VFS integration (`drivers/sdhost.rs`, `vfs/mod.rs`):**
+  - Explicitly muxes GPIO48–53 to `Alt0` (`SD0_CLK`, `SD0_CMD`, `SD0_DAT0..3`),
+    queries `CLOCK_CORE` (`clock_id = 4`) via VideoCore Mailbox, runs SD 2.0+
+    identification (`CMD0`/`CMD8`/`ACMD41`/`CMD2`/`CMD3`/`CMD9`/`CMD7`/`CMD16`),
+    switches to **4-bit wide bus at 25 MHz**, waits for `CMD13` `TRAN`
+    commit on every sector write, and blinks the Pi 3 B's green `ACT` LED
+    (`EXPGPIO_ACT_LED = 130`) on `/data` I/O.
+  - Wired `/data` (`FileObject::FatFile`) and `/proc/storage` in `vfs/mod.rs`,
+    releasing `IrqSpinLock` before all SD card sector transfers so timer ticks,
+    audio DMA, and network polling never stall during flash writes.
+- **Verification results (`just check-kernel`, `just smoke-rust-storage`, `just smoke-pi3-storage`):**
+  - **QEMU (`smoke-rust-storage.py --target qemu`):** `fsck.vfat clean: 4 files,
+    8/16092 clusters` + `PASS [qemu]` across two full VM boots (LFN file + 16 KiB
+    multi-cluster file + rename/delete).
+  - **Physical Raspberry Pi 3 B (`smoke-rust-storage.py --target pi3 --reboot`):**
+    mounted the real **3,781 MiB SDHC card** on the very first boot
+    (`sdhost: mounted /data (part1:/DATA (boot-safe) lba=2048 3781 MiB SDHC 4-bit
+    25 MHz cluster=4096B)`), wrote `/data/smoke/persist-check.txt` + a 32,768 B
+    binary blob, executed a **real BCM2835 watchdog reboot** (confirming
+    `bootcode.bin`/`start.elf`/`kernel8.img` booted cleanly untouched), and
+    verified both files persisted intact after reboot!

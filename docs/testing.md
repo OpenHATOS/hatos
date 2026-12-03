@@ -196,6 +196,16 @@ microphone baseline, streaming a real-time 48 kHz 1000 Hz stereo tone to
 `/dev/audio` (asserting `>= +8 dB` RMS rise, dominant `1000 Hz`, and real-time
 pacing), and verifying clean return to baseline silence once playback stops.
 
+`just smoke-rust-storage` runs [scripts/smoke-rust-storage.py](../scripts/smoke-rust-storage.py)
+against QEMU (`--target qemu`) with an attached 64 MiB MBR + FAT32 virtual SD
+card, writing nested directories, VFAT long filenames, and a 16 KiB multi-cluster
+file, performing rename/unlink, rebooting into a fresh QEMU instance to verify
+persistence, and checking filesystem integrity with `fsck.vfat -n`.
+`just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3 --reboot`), writing a timestamped token and 32 KiB binary blob to
+`/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
+and verifying both files survive intact.
+
 ## Before committing
 
 ```sh

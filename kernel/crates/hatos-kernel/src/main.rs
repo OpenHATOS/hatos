@@ -230,6 +230,7 @@ fn init_network_stack(board: &BoardInfo) {
     let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
     drivers::audio::init();
+    drivers::sdhost::init();
     let mac = drivers::mailbox::get_board_mac();
     let temp_mc = drivers::mailbox::get_temperature_millicelsius();
     let usb_pwr = drivers::mailbox::set_power_state(drivers::mailbox::POWER_DEVICE_USB_HCD, true);

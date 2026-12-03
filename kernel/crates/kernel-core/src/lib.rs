@@ -5,6 +5,7 @@ pub mod abi;
 pub mod cpio;
 pub mod dtb;
 pub mod elf;
+pub mod fat32;
 pub mod frame;
 pub mod hid;
 pub mod ring;

@@ -134,8 +134,20 @@ pub fn init(initramfs: &[u8], bootargs: &str) -> usize {
             .unpack_cpio(initramfs)
             .expect("embedded initramfs CPIO must be valid")
     };
+    let _ = state.root.mkdir("/data", 0o755);
     *VFS.lock() = Some(state);
     count
+}
+
+fn strip_data_path(abs_path: &str) -> Option<&str> {
+    if !drivers::sdhost::is_mounted() {
+        return None;
+    }
+    if abs_path == "/data" {
+        Some("/")
+    } else {
+        abs_path.strip_prefix("/data")
+    }
 }
 
 /// Read an entire file from root/run `MemFs` (used by `execve` to load ELF64 executables).
@@ -210,6 +222,10 @@ pub enum FileObject {
         ino: InodeId,
         offset: usize,
     },
+    FatFile {
+        rel_path: String,
+        offset: usize,
+    },
     SyntheticFile {
         data: Vec<u8>,
         offset: usize,
@@ -277,6 +293,7 @@ impl Drop for FileObject {
             | Self::Audio
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
+            | Self::FatFile { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
             | Self::EventFd(_)
@@ -428,6 +445,9 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
+    if let Some(rel) = strip_data_path(abs_path) {
+        return open_data(rel, abs_path, flags);
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -494,6 +514,65 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             ))
         }
     }
+}
+
+fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    let create = (flags & open_flags::O_CREAT) != 0;
+    let excl = (flags & open_flags::O_EXCL) != 0;
+    let trunc = (flags & open_flags::O_TRUNC) != 0;
+    let want_dir = (flags & open_flags::O_DIRECTORY) != 0;
+
+    let stat = match drivers::sdhost::stat(rel_path) {
+        Ok(st) => {
+            if create && excl {
+                return Err(-errno::EEXIST);
+            }
+            st
+        }
+        Err(e) if e == -errno::ENOENT && create => {
+            drivers::sdhost::create_file(rel_path, excl)?;
+            drivers::sdhost::stat(rel_path)?
+        }
+        Err(err) => return Err(err),
+    };
+    let is_dir = (stat.st_mode & file_mode::S_IFMT) == file_mode::S_IFDIR;
+    if want_dir && !is_dir {
+        return Err(-errno::ENOTDIR);
+    }
+    if is_dir {
+        let entries = drivers::sdhost::list_dir(rel_path)?
+            .into_iter()
+            .map(|e| DirEntry {
+                ino: e.ino,
+                name: e.name,
+                kind: e.kind,
+            })
+            .collect();
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat,
+                abs_path: abs_path.to_string(),
+            },
+            flags,
+        ));
+    }
+    if trunc {
+        drivers::sdhost::truncate_file(rel_path, 0)?;
+    }
+    let offset = if (flags & open_flags::O_APPEND) != 0 {
+        usize::try_from(drivers::sdhost::stat(rel_path)?.st_size.max(0)).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(OpenFile::new(
+        FileObject::FatFile {
+            rel_path: rel_path.to_string(),
+            offset,
+        },
+        flags,
+    ))
 }
 
 fn synthetic_stat(ino: u64, dev: u64, mode: u32, size: usize) -> Stat {
@@ -606,6 +685,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "audio".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 12,
+                name: "storage".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -660,6 +744,18 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/audio" {
         let data = drivers::audio::status_text().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/storage" {
+        let data = drivers::sdhost::status_text().into_bytes();
+        let stat = synthetic_stat(12, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -977,6 +1073,9 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
+    if let Some(rel) = strip_data_path(abs_path) {
+        return drivers::sdhost::stat(rel);
+    }
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -1002,6 +1101,14 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                 let data = drivers::audio::status_text();
                 Ok(synthetic_stat(
                     11,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/storage" {
+                let data = drivers::sdhost::status_text();
+                Ok(synthetic_stat(
+                    12,
                     3,
                     file_mode::S_IFREG | 0o444,
                     data.len(),
@@ -1127,6 +1234,12 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
 pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
+    if let (Some(old_rel), Some(new_rel)) = (strip_data_path(old_abs), strip_data_path(new_abs)) {
+        return drivers::sdhost::rename(old_rel, new_rel);
+    }
+    if strip_data_path(old_abs).is_some() || strip_data_path(new_abs).is_some() {
+        return Err(-errno::EINVAL);
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (old_m, old_sub) = vfs.classify(old_abs);
@@ -1143,6 +1256,9 @@ pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT` if the VFS is uninitialized.
 pub fn statfs_path(abs_path: &str) -> Result<StatFs, i64> {
+    if strip_data_path(abs_path).is_some() {
+        return Ok(drivers::sdhost::statfs());
+    }
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     let (mount, _) = vfs.classify(abs_path);
@@ -1171,6 +1287,9 @@ pub fn statfs_path(abs_path: &str) -> Result<StatFs, i64> {
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
 pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
+    if let Some(rel) = strip_data_path(abs_path) {
+        return drivers::sdhost::mkdir(rel);
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -1202,6 +1321,9 @@ pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, or `-ENOTEMPTY`.
 pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
+    if let Some(rel) = strip_data_path(abs_path) {
+        return drivers::sdhost::unlink(rel, rmdir);
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -1218,6 +1340,10 @@ pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
 pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
+    if let Some(rel) = strip_data_path(abs_path) {
+        let _ = drivers::sdhost::stat(rel)?;
+        return Ok(());
+    }
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
@@ -1233,6 +1359,17 @@ pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EBADF`.
 pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    let fat_path = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile { rel_path, .. } = &*guard {
+            Some(rel_path.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(rel) = fat_path {
+        return drivers::sdhost::read_file(&rel, offset, dst);
+    }
     match &*file.object.lock() {
         FileObject::MemFile { mount, ino, .. } => {
             let guard = VFS.lock();
@@ -1258,6 +1395,17 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
 /// # Errors
 /// Returns `-ESPIPE`, `-EBADF`, or `-ENOSPC`.
 pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, i64> {
+    let fat_path = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile { rel_path, .. } = &*guard {
+            Some(rel_path.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(rel) = fat_path {
+        return drivers::sdhost::write_file(&rel, offset, src);
+    }
     match &*file.object.lock() {
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
@@ -1275,6 +1423,17 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
 /// # Errors
 /// Returns `-EINVAL` or `-ENOSPC`.
 pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
+    let fat_path = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile { rel_path, .. } = &*guard {
+            Some(rel_path.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(rel) = fat_path {
+        return drivers::sdhost::truncate_file(&rel, len);
+    }
     match &*file.object.lock() {
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
@@ -1291,6 +1450,36 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EINVAL`.
 pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64> {
+    let fat_info = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile {
+            rel_path,
+            offset: off,
+        } = &*guard
+        {
+            Some((rel_path.clone(), *off))
+        } else {
+            None
+        }
+    };
+    if let Some((rel, cur)) = fat_info {
+        let size = usize::try_from(drivers::sdhost::stat(&rel)?.st_size.max(0)).unwrap_or(0);
+        let base: i64 = match whence {
+            seek::SEEK_SET => 0,
+            seek::SEEK_CUR => i64::try_from(cur).unwrap_or(0),
+            seek::SEEK_END => i64::try_from(size).unwrap_or(0),
+            _ => return Err(-errno::EINVAL),
+        };
+        let next = base.checked_add(offset).ok_or(-errno::EINVAL)?;
+        if next < 0 {
+            return Err(-errno::EINVAL);
+        }
+        let next_usize = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
+        if let FileObject::FatFile { offset: off, .. } = &mut *file.object.lock() {
+            *off = next_usize;
+        }
+        return Ok(next);
+    }
     let mut obj = file.object.lock();
     let (cur, size) = match &*obj {
         FileObject::MemFile {
@@ -1341,6 +1530,17 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
 /// # Errors
 /// Returns `-EBADF` on failure.
 pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
+    let fat_path = {
+        let guard = file.object.lock();
+        if let FileObject::FatFile { rel_path, .. } = &*guard {
+            Some(rel_path.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(rel) = fat_path {
+        return drivers::sdhost::stat(&rel);
+    }
     match &*file.object.lock() {
         FileObject::Console | FileObject::Null | FileObject::Tty1 => {
             Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
@@ -1388,6 +1588,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
             Ok(st)
         }
+        FileObject::FatFile { .. } => unreachable!(),
     }
 }
 
@@ -1434,6 +1635,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Framebuffer { .. }
         | FileObject::Audio
         | FileObject::MemFile { .. }
+        | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
             revents |= events & (poll::POLLIN | poll::POLLOUT);
@@ -1521,20 +1723,37 @@ pub fn file_snd_timeout_ns(file: &OpenFile) -> Option<u64> {
 /// # Errors
 /// Returns `-EAGAIN`, `-EISDIR`, or `-EBADF`.
 pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
-    let inet = {
+    enum FastRead {
+        Inet(Arc<SpinLock<InetSocket>>),
+        Fat(String, usize),
+    }
+    let fast = {
         let guard = file.object.lock();
-        if let FileObject::InetSocket(s) = &*guard {
-            Some(s.clone())
-        } else {
-            None
+        match &*guard {
+            FileObject::InetSocket(s) => Some(FastRead::Inet(s.clone())),
+            FileObject::FatFile { rel_path, offset } => {
+                Some(FastRead::Fat(rel_path.clone(), *offset))
+            }
+            _ => None,
         }
     };
-    if let Some(sock) = inet {
-        let res = sock.lock().try_recv(dst).map(|(n, _)| n);
-        if res == Err(-errno::EAGAIN) {
-            file.bump_io_seq();
-        }
-        return res;
+    if let Some(target) = fast {
+        return match target {
+            FastRead::Inet(sock) => {
+                let res = sock.lock().try_recv(dst).map(|(n, _)| n);
+                if res == Err(-errno::EAGAIN) {
+                    file.bump_io_seq();
+                }
+                res
+            }
+            FastRead::Fat(rel, off) => {
+                let n = drivers::sdhost::read_file(&rel, off, dst)?;
+                if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
+                    *offset += n;
+                }
+                Ok(n)
+            }
+        };
     }
 
     let res = {
@@ -1584,7 +1803,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::EventFd(efd) => efd.lock().try_read(dst),
             FileObject::PtyMaster(pty) => pty.lock().master_read(dst),
             FileObject::PtySlave(pty) => pty.lock().slave_read(dst),
-            FileObject::InetSocket(_) => unreachable!(),
+            FileObject::InetSocket(_) | FileObject::FatFile { .. } => unreachable!(),
         }
     };
     if res == Err(-errno::EAGAIN) {
@@ -1602,6 +1821,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         Console,
         Audio,
         Inet(Arc<SpinLock<InetSocket>>),
+        Fat(String, usize),
     }
     let fast_path = {
         let guard = file.object.lock();
@@ -1609,6 +1829,9 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::Console => Some(FastWrite::Console),
             FileObject::Audio => Some(FastWrite::Audio),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
+            FileObject::FatFile { rel_path, offset } => {
+                Some(FastWrite::Fat(rel_path.clone(), *offset))
+            }
             _ => None,
         }
     };
@@ -1620,6 +1843,13 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             }
             FastWrite::Audio => drivers::audio::try_write_pcm(src),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
+            FastWrite::Fat(rel, off) => {
+                let n = drivers::sdhost::write_file(&rel, off, src)?;
+                if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
+                    *offset += n;
+                }
+                Ok(n)
+            }
         };
         if res == Err(-errno::EAGAIN) {
             file.bump_io_seq();
@@ -1630,7 +1860,10 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
     let res = {
         let mut obj = file.object.lock();
         match &mut *obj {
-            FileObject::Console | FileObject::Audio | FileObject::InetSocket(_) => unreachable!(),
+            FileObject::Console
+            | FileObject::Audio
+            | FileObject::InetSocket(_)
+            | FileObject::FatFile { .. } => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::write_at(*offset, src);

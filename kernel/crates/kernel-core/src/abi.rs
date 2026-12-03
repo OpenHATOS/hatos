@@ -15,11 +15,13 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
+    pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
     pub const EINVAL: i64 = 22;
     pub const EMFILE: i64 = 24;
     pub const ENOTTY: i64 = 25;
+    pub const EFBIG: i64 = 27;
     pub const ENOSPC: i64 = 28;
     pub const ESPIPE: i64 = 29;
     pub const EPIPE: i64 = 32;
