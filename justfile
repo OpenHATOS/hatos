@@ -74,3 +74,18 @@ boot-rust-kernel:
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
     python3 scripts/smoke-rust-kernel.py
+
+# Format and lint the Seeed XIAO RP2040 USB-to-UART bridge firmware.
+check-uart-bridge:
+    cargo fmt --manifest-path tools/xiao-uart-bridge/Cargo.toml --check
+    cargo clippy --manifest-path tools/xiao-uart-bridge/Cargo.toml --target thumbv6m-none-eabi --locked -- -D warnings
+
+# Build the Seeed XIAO RP2040 USB-to-UART bridge UF2 image under build/.
+build-uart-bridge:
+    cargo build --manifest-path tools/xiao-uart-bridge/Cargo.toml --target thumbv6m-none-eabi --release --locked
+    mkdir -p build
+    picotool uf2 convert -t elf tools/xiao-uart-bridge/target/thumbv6m-none-eabi/release/xiao-uart-bridge build/xiao-uart-bridge.uf2 --family rp2040
+
+# Build and flash the XIAO RP2040 UART bridge (board must be in BOOTSEL mode).
+flash-uart-bridge: build-uart-bridge
+    picotool load -f build/xiao-uart-bridge.uf2 -x

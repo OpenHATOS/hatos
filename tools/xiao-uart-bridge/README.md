@@ -1,0 +1,43 @@
+# HATOS XIAO RP2040 USB-to-UART Bridge
+
+Minimal `#![no_std]` Embassy firmware turning a **Seeed Studio XIAO RP2040**
+into a 3.3V full-duplex USB CDC-ACM (`/dev/ttyACM*`) to `UART0` (`115200 8N1`)
+serial adapter for booting HATOS on a physical Raspberry Pi 3 B.
+
+## Wiring (3.3V Logic Only)
+
+| XIAO RP2040 Pin | RP2040 GPIO | Signal | Raspberry Pi 3 B Header Pin | Pi Signal |
+| --- | --- | --- | --- | --- |
+| `GND` | — | Ground | Pin 6 | `GND` |
+| `D6` | `GPIO0` | `UART0_TX` | Pin 10 | `GPIO15 / RXD0` |
+| `D7` | `GPIO1` | `UART0_RX` | Pin 8 | `GPIO14 / TXD0` |
+
+Do **not** connect 5V between the XIAO and Raspberry Pi; power each board
+separately over its own USB cable and share only `GND`, `TX`, and `RX`.
+
+### Status LED
+- **Green LED (`GPIO16`, active-low)**: Lit while a host serial terminal has
+  `/dev/ttyACM*` open; off when disconnected.
+
+## Build and Flash
+
+Requires Rust `thumbv6m-none-eabi` (`rust-toolchain.toml`) and `picotool`:
+
+```sh
+just check-uart-bridge   # fmt + clippy (-D warnings)
+just build-uart-bridge   # build release ELF and emit build/xiao-uart-bridge.uf2
+```
+
+To flash the XIAO RP2040:
+
+1. Hold **B (BOOT)** on the XIAO RP2040 while tapping **R (RESET)** (or while
+   plugging in USB) so it enters RP2040 BOOTSEL mode (`2e8a:0003`).
+2. Run:
+   ```sh
+   just flash-uart-bridge
+   ```
+   (or drag-and-drop `build/xiao-uart-bridge.uf2` onto the `RPI-RP2` USB drive).
+3. Connect to the Raspberry Pi serial console at `115200 8N1`:
+   ```sh
+   picocom -b 115200 /dev/serial/by-id/usb-HATOS_XIAO_RP2040_UART_Bridge_HATOS-UART0-if00
+   ```
