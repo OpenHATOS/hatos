@@ -354,6 +354,8 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
+Host syslog tests check the production boot hostname formatter with fixed identifiers.
+
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first
 launcher action before input discovery has completed on a busy host.

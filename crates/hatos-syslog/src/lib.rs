@@ -14,6 +14,12 @@ use rustls::{
 
 const MAX_FRAME: usize = 8192;
 
+/// Format the per-boot identifier used as the syslog hostname.
+#[must_use]
+pub fn boot_hostname(id: [u8; 16]) -> String {
+    format!("hatos-{:032x}", u128::from_be_bytes(id))
+}
+
 type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
 fn identity(directory: &Path, role: &str) -> io::Result<Identity> {
@@ -150,6 +156,21 @@ mod tests {
 
     mod positive {
         use super::*;
+
+        #[test]
+        fn boot_hostname_is_hatos_and_32_lowercase_hex_digits() {
+            assert_eq!(
+                boot_hostname([
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                    0xdd, 0xee, 0xff
+                ]),
+                "hatos-00112233445566778899aabbccddeeff"
+            );
+            assert_eq!(
+                boot_hostname([0; 16]),
+                "hatos-00000000000000000000000000000000"
+            );
+        }
 
         #[test]
         fn frames_round_trip_in_order() -> io::Result<()> {

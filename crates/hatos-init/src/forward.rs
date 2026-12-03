@@ -34,7 +34,7 @@ pub fn start(endpoint: SocketAddr, journal: Arc<Mutex<Journal>>) -> io::Result<A
                 eprintln!("HATOS syslog: could not generate a boot identifier");
                 return;
             }
-            let hostname = format!("hatos-{:032x}", u128::from_be_bytes(id));
+            let hostname = hatos_syslog::boot_hostname(id);
             let mut cursor = 0;
             let mut failed = false;
             loop {
