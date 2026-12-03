@@ -7,10 +7,28 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const RECENT_SECONDS: i64 = 7 * 86_400;
-const RECENT_ROWS: i64 = 50_000;
 const ARCHIVE_AGE: Duration = Duration::from_hours(30 * 24);
 const ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+struct Retention {
+    recent_seconds: i64,
+    recent_rows: i64,
+    batch_rows: i64,
+    passes: usize,
+    archive_age: Duration,
+    archive_bytes: u64,
+}
+
+impl Retention {
+    const DEFAULT: Self = Self {
+        recent_seconds: 7 * 86_400,
+        recent_rows: 50_000,
+        batch_rows: 2000,
+        passes: 8,
+        archive_age: ARCHIVE_AGE,
+        archive_bytes: ARCHIVE_BYTES,
+    };
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -20,9 +38,12 @@ pub struct Store {
 }
 
 pub fn now() -> i64 {
+    unix_seconds(SystemTime::now())
+}
+
+fn unix_seconds(time: SystemTime) -> i64 {
     i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+        time.duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
     )
@@ -69,18 +90,30 @@ impl Store {
     }
 
     pub fn maintain(&mut self) -> Result<()> {
+        self.maintain_with(&Retention::DEFAULT, &SystemTime::now)
+    }
+
+    fn maintain_with(
+        &mut self,
+        retention: &Retention,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<()> {
         // Limit each pass so an archive backlog leaves time for ingestion.
-        for _ in 0..8 {
-            let Some((first, last)) = self.archive_range()? else {
+        for _ in 0..retention.passes {
+            let Some((first, last)) = self.archive_range(retention, clock)? else {
                 break;
             };
             self.archive(first, last)?;
         }
         self.db.execute_batch("PRAGMA incremental_vacuum(256)")?;
-        self.prune_archives()
+        self.prune_archives(retention, clock)
     }
 
-    fn archive_range(&self) -> Result<Option<(i64, i64)>> {
+    fn archive_range(
+        &self,
+        retention: &Retention,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<Option<(i64, i64)>> {
         // Persist membership before publishing an archive. Retrying after a crash
         // uses the same rows and filename, even when eligible IDs are interleaved.
         let pending = || {
@@ -102,8 +135,12 @@ impl Store {
              SELECT id FROM logs
              WHERE received_at < ?1 OR id <= coalesce(
                  (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET ?2), 0)
-             ORDER BY id LIMIT 2000",
-            params![now().saturating_sub(RECENT_SECONDS), RECENT_ROWS],
+             ORDER BY id LIMIT ?3",
+            params![
+                unix_seconds(clock()).saturating_sub(retention.recent_seconds),
+                retention.recent_rows,
+                retention.batch_rows
+            ],
         )?;
         Ok(pending()?)
     }
@@ -156,7 +193,7 @@ impl Store {
         Ok(())
     }
 
-    fn prune_archives(&self) -> Result<()> {
+    fn prune_archives(&self, retention: &Retention, clock: &dyn Fn() -> SystemTime) -> Result<()> {
         let mut files = Vec::new();
         for entry in fs::read_dir(&self.archives)? {
             let entry = entry?;
@@ -172,10 +209,10 @@ impl Store {
         }
         files.sort_unstable();
         let mut bytes: u64 = files.iter().map(|(_, size, _)| size).sum();
-        let now = SystemTime::now();
+        let now = clock();
         for (modified, size, path) in files {
-            if now.duration_since(modified).unwrap_or_default() > ARCHIVE_AGE
-                || bytes > ARCHIVE_BYTES
+            if now.duration_since(modified).unwrap_or_default() > retention.archive_age
+                || bytes > retention.archive_bytes
             {
                 fs::remove_file(path)?;
                 bytes -= size;
