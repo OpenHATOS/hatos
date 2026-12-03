@@ -22,11 +22,10 @@ coreutils_features=$(IFS=,; printf '%s' "${coreutils_applets[*]}")
 cargo install --config "$root/.cargo/config.toml" --locked --version '=0.13.0' \
     --target aarch64-unknown-linux-musl --root "$guest_tools" --target-dir "$root/target/guest-tools" \
     --no-default-features --features "$coreutils_features" coreutils
-cargo build --locked --release --target aarch64-unknown-linux-musl --workspace --exclude hatos-fff
 # FFF's vendored C dependencies need target musl headers.
 fff_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
 HATOS_ZIG="$fff_zig" CC_aarch64_unknown_linux_musl="$root/scripts/guest-zig-cc" \
-    cargo build --locked --release --target aarch64-unknown-linux-musl -p hatos-fff
+    cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0

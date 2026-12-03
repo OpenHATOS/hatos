@@ -8,8 +8,8 @@ The build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
 invoked by `just build`. It performs these steps:
 
 1. Build the workspace, Brush, and uutils coreutils for ARM64 musl. The
-   workspace's FFF CLI is built with Zig supplying musl headers for its
-   vendored C libraries.
+   workspace build uses Zig for target C compilation, including the vendored
+   libraries used by the FFF CLI and graphical Files app.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
 3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
    `config/units/*` definitions under `/etc/hatos/units/`.

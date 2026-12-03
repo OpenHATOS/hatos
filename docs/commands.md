@@ -48,6 +48,8 @@ directory defaults to the current directory. From the initial guest prompt at
 `/`, supply a narrower directory explicitly. The CLI scans on each run and
 does not keep a background index or history.
 
+The graphical [Files app](user-guide.md#files-search) uses the same FFF engine.
+
 ## Serial diagnostic commands
 
 For the graphical Brush terminal, see the [user guide](user-guide.md). For SSH

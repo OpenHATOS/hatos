@@ -146,7 +146,7 @@ See [testing](docs/testing.md) for what each check proves.
 | System Monitor | Shows sensors and resource usage |
 | Notes | A RAM-only scratchpad that stays open |
 | Uptime Clock | Time since the VM booted |
-| Files | A read-only directory viewer |
+| Files | Read-only directory browsing and FFF fuzzy path search |
 | About | About HATOS |
 
 Hidden apps keep running and are resumed, not started again. Their

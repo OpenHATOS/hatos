@@ -103,6 +103,10 @@ alongside its Wayland socket and uses the `vt100` parser to turn output into
 screen rows and a cursor for Slint. Output is drained while the app is hidden,
 so foreground jobs can keep running without blocking the GUI.
 
+Files runs each fuzzy query on a worker thread through the search library
+shared with the `fff` CLI. The Slint event loop polls for results while the
+app is active.
+
 ## Filesystem ownership
 
 | Path | Source and lifetime |

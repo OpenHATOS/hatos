@@ -39,13 +39,14 @@ export component App inherits Window {
     in property <int> cursor-column;
     in-out property <string> note: "";
     in property <string> details;
+    in property <bool> files-searching;
     in property <string> big-value;
     in-out property <string> running-snapshot;
     in-out property <string> launch-status: "Choose an app. Scroll down for more.";
     in-out property <int> selected: 0;
     callback launch(string);
     callback home();
-    callback browse(string);
+    callback browse(string, string);
     callback note-edited(string);
     VerticalLayout {
         padding: root.mode == "console" ? 16px : 32px;
@@ -155,11 +156,41 @@ export component App inherits Window {
         }
         if root.mode == "clock": Text { text: "Guest uptime"; color: #a7bac8; font-size: 20px; }
         if root.mode == "clock": Text { text: root.big-value; color: #e1eaf0; font-size: 94px; vertical-stretch: 1; vertical-alignment: center; horizontal-alignment: center; }
-        if root.mode == "files": Rectangle {
-            height: 54px; background: #1c2b38; border-radius: 8px;
-            path-input := TextInput { init => { self.focus(); } x: 16px; y: 14px; width: parent.width - 32px; text: "/"; color: #e1eaf0; font-size: 20px; single-line: true; accepted => { root.browse(self.text); } }
+        if root.mode == "files": VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Directory"; color: #a7bac8; width: 92px; vertical-alignment: center; }
+                Rectangle {
+                    height: 40px; background: #1c2b38; border-radius: 6px;
+                    path-input := TextInput {
+                        init => { self.focus(); }
+                        x: 12px; width: parent.width - 24px; height: parent.height;
+                        text: "/"; color: #e1eaf0; font-size: 18px;
+                        single-line: true; vertical-alignment: center; read-only: root.files-searching;
+                        accepted => { root.browse(self.text, query-input.text); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Search"; color: #a7bac8; width: 92px; vertical-alignment: center; }
+                Rectangle {
+                    height: 40px; background: #1c2b38; border-radius: 6px;
+                    query-input := TextInput {
+                        x: 12px; width: parent.width - 24px; height: parent.height;
+                        color: #e1eaf0; font-size: 18px;
+                        single-line: true; vertical-alignment: center; read-only: root.files-searching;
+                        accepted => { root.browse(path-input.text, self.text); }
+                    }
+                }
+            }
         }
-        if root.mode == "files" || root.mode == "about" || root.mode == "monitor": Text {
+        if root.mode == "files": Text {
+            text: root.details; color: #e1eaf0; font-size: 18px; font-family: "Liberation Mono";
+            overflow: elide; vertical-stretch: 1;
+        }
+        if root.mode == "about" || root.mode == "monitor": Text {
             text: root.details; color: #e1eaf0; font-size: 20px; wrap: word-wrap; vertical-stretch: 1;
         }
         if root.mode != "console": Text { text: root.mode == "launcher" ? "Scroll to explore / arrows + Enter to launch" : "Super / Windows key returns to Applications"; color: #a7bac8; font-size: 14px; }

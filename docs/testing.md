@@ -101,15 +101,16 @@ just smoke-launcher
 waits for keyboard and tablet enumeration. It clicks Console and submits a
 command, starts Notes and types text, returns with Super, and starts Monitor.
 It confirms hidden Notes receives no Monitor keystrokes. Then it scrolls the
-launcher to Files, resumes Notes, and compares the editor pixels with the prior
-capture, tolerating the blinking caret. It also opens Clock and About and checks
+launcher to Files and performs a fuzzy search. It resumes Notes and compares
+the editor pixels with the prior capture, tolerating the blinking caret. It also opens Clock and About and checks
 the on-screen Apps control. Each catalog app must have exactly one start and a
 distinct PID.
 
 Logs are in `build/launcher-smoke.log`; the temporary QMP socket is
 `build/launcher-smoke.qmp`. Framebuffer captures are named `build/launcher-*.ppm`,
-including `initial`, `scrolled`, `notes-before`, `notes-resumed`, `clock`, `about`,
-and `final`. The test VM is cleaned up independently of the interactive GUI.
+including `initial`, `scrolled`, `files-listing`, `files-search`,
+`notes-before`, `notes-resumed`, `clock`, `about`, and `final`. The test VM
+is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
