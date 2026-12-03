@@ -548,11 +548,11 @@ mod tests {
             key[16..18].copy_from_slice(&1_u16.to_ne_bytes());
             key[18..20].copy_from_slice(&30_u16.to_ne_bytes());
             key[20..24].copy_from_slice(&1_i32.to_ne_bytes());
-            input::dispatch(&mut s.state, key, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, key, Duration::ZERO);
             let mut motion = [0; 24];
             motion[16..18].copy_from_slice(&3_u16.to_ne_bytes());
             motion[20..24].copy_from_slice(&1000_i32.to_ne_bytes());
-            input::dispatch(&mut s.state, motion, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, motion, Duration::ZERO);
             s.pump_peer(&mut b).unwrap();
             assert_eq!(s.events.keyboard, vec!["key"]);
             assert_eq!(s.events.pointer, vec!["motion"]);
@@ -967,11 +967,11 @@ mod tests {
             key[16..18].copy_from_slice(&1_u16.to_ne_bytes());
             key[18..20].copy_from_slice(&30_u16.to_ne_bytes());
             key[20..24].copy_from_slice(&1_i32.to_ne_bytes());
-            input::dispatch(&mut s.state, key, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, key, Duration::ZERO);
             let mut motion = [0; 24];
             motion[16..18].copy_from_slice(&3_u16.to_ne_bytes());
             motion[20..24].copy_from_slice(&1000_i32.to_ne_bytes());
-            input::dispatch(&mut s.state, motion, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, motion, Duration::ZERO);
             s.pump_peer(&mut peer).unwrap();
             assert_eq!(s.events.keyboard, vec!["key"]);
             assert_eq!(peer.events.keyboard, [] as [&str; 0]);
@@ -985,8 +985,8 @@ mod tests {
             s.events.pointer.clear();
             peer.events.pointer.clear();
             key[18..20].copy_from_slice(&31_u16.to_ne_bytes());
-            input::dispatch(&mut s.state, key, Duration::ZERO);
-            input::dispatch(&mut s.state, motion, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, key, Duration::ZERO);
+            crate::input::dispatch(&mut s.state, motion, Duration::ZERO);
             s.pump_peer(&mut peer).unwrap();
             assert_eq!(s.events.keyboard, [] as [&str; 0]);
             assert_eq!(peer.events.keyboard, vec!["key"]);
@@ -1019,6 +1019,190 @@ mod tests {
                     height: 1
                 }]
             );
+        }
+    }
+}
+
+mod input {
+    use super::*;
+    fn key(code: u16, value: i32) -> [u8; 24] {
+        let mut event = [0; 24];
+        event[16..18].copy_from_slice(&1u16.to_ne_bytes());
+        event[18..20].copy_from_slice(&code.to_ne_bytes());
+        event[20..24].copy_from_slice(&value.to_ne_bytes());
+        event
+    }
+    pub(super) fn sessions() -> (TestSession, Peer) {
+        let mut s = TestSession::new("launcher");
+        let (surface, xdg) = s.surface();
+        let _keyboard = s
+            .events
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_keyboard(&s.queue.handle(), ());
+        s.present(&surface, &xdg, cs::Format::Rgb565);
+        let mut peer = s.peer("notes");
+        let (surface, xdg) = peer.surface();
+        let _keyboard = peer
+            .events
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_keyboard(&peer.queue.handle(), ());
+        s.pump_peer(&mut peer).unwrap();
+        peer.present(&surface, &xdg);
+        s.pump_peer(&mut peer).unwrap();
+        (s, peer)
+    }
+    mod positive {
+        use super::*;
+        #[test]
+        fn super_keys_request_the_launcher_and_are_never_forwarded() {
+            let (mut s, mut peer) = sessions();
+            assert!(s.state.focus_app("notes"));
+            s.pump_peer(&mut peer).unwrap();
+            s.events.keyboard.clear();
+            peer.events.keyboard.clear();
+            crate::input::dispatch(&mut s.state, key(125, 1), Duration::ZERO);
+            crate::input::dispatch(&mut s.state, key(125, 0), Duration::ZERO);
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            assert_eq!(s.state.pending_app, None);
+            assert_eq!(s.events.keyboard, vec!["enter"]);
+            assert_eq!(peer.events.keyboard, vec!["leave"]);
+            assert!(s.state.focus_app("notes"));
+            s.pump_peer(&mut peer).unwrap();
+            s.events.keyboard.clear();
+            peer.events.keyboard.clear();
+            crate::input::dispatch(&mut s.state, key(126, 1), Duration::ZERO);
+            crate::input::dispatch(&mut s.state, key(126, 0), Duration::ZERO);
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            assert_eq!(s.state.pending_app, None);
+            assert_eq!(s.events.keyboard, vec!["enter"]);
+            assert_eq!(peer.events.keyboard, vec!["leave"]);
+        }
+        #[test]
+        fn held_keys_are_suppressed_across_a_focus_change() {
+            let (mut s, mut peer) = sessions();
+            s.events.keyboard.clear();
+            peer.events.keyboard.clear();
+            crate::input::dispatch(&mut s.state, key(30, 1), Duration::ZERO);
+            assert!(s.state.focus_app("notes"));
+            crate::input::dispatch(&mut s.state, key(30, 0), Duration::ZERO);
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.events.keyboard, vec!["key", "leave"]);
+            assert_eq!(peer.events.keyboard, vec!["enter"]);
+            assert!(!s.state.held.contains(&30));
+            assert!(!s.state.suppressed.contains(&30));
+        }
+    }
+}
+
+mod reap {
+    use super::*;
+    fn exited() -> Running {
+        let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        Running { child }
+    }
+    mod positive {
+        use super::*;
+        #[test]
+        fn active_app_exit_returns_focus_to_launcher() {
+            let (mut s, mut peer) = super::super::input::sessions();
+            assert!(s.state.focus_app("notes"));
+            let dir = tempfile::tempdir().unwrap();
+            let mut apps = HashMap::from([("notes".into(), exited())]);
+            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
+                panic!("unexpected spawn")
+            })
+            .unwrap();
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            assert!(!s.state.windows.contains_key(&peer.id));
+            assert!(apps.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                ""
+            );
+        }
+        #[test]
+        fn launcher_exit_respawns_and_requests_focus() {
+            let (mut s, _peer) = super::super::input::sessions();
+            let dir = tempfile::tempdir().unwrap();
+            let mut apps = HashMap::from([("launcher".into(), exited())]);
+            let mut requested = Vec::new();
+            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |id| {
+                requested.push(id.to_string());
+                Ok(Running {
+                    child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
+                })
+            })
+            .unwrap();
+            assert_eq!(requested, ["launcher"]);
+            assert_eq!(s.state.pending_app.as_deref(), Some("launcher"));
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                format!("launcher {}\n", apps["launcher"].child.id())
+            );
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn pending_app_that_dies_before_its_first_frame_falls_back_to_launcher() {
+            let mut s = TestSession::new("launcher");
+            let (surface, xdg) = s.surface();
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            s.state.pending_app = Some("notes".into());
+            let dir = tempfile::tempdir().unwrap();
+            let mut apps = HashMap::from([("notes".into(), exited())]);
+            reap_apps(&mut apps, &mut s.state, dir.path(), &mut |_| {
+                panic!("unexpected spawn")
+            })
+            .unwrap();
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            assert_eq!(s.state.pending_app, None);
+            assert!(apps.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                ""
+            );
+        }
+    }
+}
+
+mod launch {
+    use super::*;
+    mod positive {
+        use super::*;
+        #[test]
+        fn repeat_request_resumes_a_live_window() {
+            let (mut s, peer) = super::super::input::sessions();
+            let dir = tempfile::tempdir().unwrap();
+            let (server, client) = UnixDatagram::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let mut apps = HashMap::from([("notes".into(), Running { child })]);
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            client.send(b"notes").unwrap();
+            launch_requests(&server, &mut apps, &mut s.state, dir.path(), &mut |_| {
+                panic!("resume spawned a new process")
+            })
+            .unwrap();
+            assert_eq!(s.state.active.as_ref(), Some(&peer.id));
+            assert_eq!(apps["notes"].child.id(), pid);
+            assert_eq!(s.state.pending_app, None);
         }
     }
 }

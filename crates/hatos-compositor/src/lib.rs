@@ -560,7 +560,9 @@ pub fn spawn_app(app: &str) -> io::Result<Running> {
     Ok(Running { child })
 }
 fn app_command(program: &str, app: &str) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
+    configure_app_command(std::process::Command::new(program), app)
+}
+fn configure_app_command(mut command: std::process::Command, app: &str) -> std::process::Command {
     command
         .env("XDG_RUNTIME_DIR", "/run/hatos")
         .env("WAYLAND_DISPLAY", "wayland-0")
@@ -694,8 +696,58 @@ mod task15_session_tests {
     }
     mod launch {
         use super::*;
+        mod positive {
+            use super::*;
+            #[test]
+            fn request_spawns_once_and_writes_the_running_file() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                let mut calls = Vec::new();
+                let mut spawn = |id: &str| {
+                    calls.push(id.to_string());
+                    Ok(Running {
+                        child: std::process::Command::new("/bin/sleep").arg("30").spawn()?,
+                    })
+                };
+                client.send(b"notes").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                let pid = apps["notes"].child.id();
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("running")).unwrap(),
+                    format!("notes {pid}\n")
+                );
+                client.send(b"notes").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                assert_eq!(apps["notes"].child.id(), pid);
+                client.send(b"launcher").unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut spawn).unwrap();
+                drop(spawn);
+                assert_eq!(calls, ["notes", "launcher"]);
+                assert_eq!(state.pending_app.as_deref(), Some("launcher"));
+            }
+        }
         mod negative {
             use super::*;
+            #[test]
+            fn unknown_oversized_and_non_utf8_requests_do_not_spawn() {
+                let dir = tempfile::tempdir().unwrap();
+                let (server, client) = sockets();
+                let mut apps = HashMap::new();
+                let mut state = State::default();
+                client.send(b"bogus").unwrap();
+                client.send(b"/bin/sh").unwrap();
+                client.send(&[b'x'; 129]).unwrap();
+                client.send(&[0xff]).unwrap();
+                launch_requests(&server, &mut apps, &mut state, dir.path(), &mut |_| {
+                    panic!("invalid request spawned")
+                })
+                .unwrap();
+                assert!(apps.is_empty());
+                assert_eq!(state.pending_app, None);
+                assert!(!dir.path().join("running").exists());
+            }
             #[test]
             fn spawn_failure_rejects_the_request_and_keeps_the_session() {
                 let dir = tempfile::tempdir().unwrap();
@@ -737,14 +789,25 @@ mod task15_session_tests {
             }
             #[test]
             fn children_do_not_inherit_the_notify_socket() {
-                let command = app_command("/usr/bin/env", "notes");
-                assert_eq!(
-                    command
-                        .get_envs()
-                        .find(|(key, _)| *key == "NOTIFY_SOCKET")
-                        .map(|(_, value)| value),
-                    Some(None)
-                );
+                let mut seeded = std::process::Command::new("/bin/sh");
+                seeded
+                    .arg("-c")
+                    .arg("test -z \"${NOTIFY_SOCKET+x}\" && test \"$HATOS_APP_ID\" = notes");
+                seeded.env("NOTIFY_SOCKET", "/fixture/notify");
+                let mut child = configure_app_command(seeded, "notes").spawn().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let status = loop {
+                    if let Some(status) = child.try_wait().unwrap() {
+                        break status;
+                    }
+                    if Instant::now() >= deadline {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        panic!("child deadline exceeded");
+                    }
+                    std::thread::yield_now();
+                };
+                assert!(status.success(), "status: {status}");
             }
         }
     }

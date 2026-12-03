@@ -122,6 +122,65 @@ mod tests {
             assert_eq!(state.pointer.1, 767.0);
         }
     }
+    mod negative {
+        use super::*;
+        #[test]
+        fn out_of_range_and_unknown_events_are_ignored() {
+            let mut state = State::default();
+            dispatch(&mut state, event(3, 0, -1), Duration::ZERO);
+            assert_eq!(state.pointer.0, 0.0);
+            dispatch(&mut state, event(3, 1, 32768), Duration::ZERO);
+            assert_eq!(state.pointer.1, 767.0);
+            let snapshot = (
+                state.pointer,
+                state.held.clone(),
+                state.suppressed.clone(),
+                state.active.clone(),
+                state.pending_app.clone(),
+                state.cursor_dirty,
+            );
+            let serial = state.serial;
+            dispatch(&mut state, event(1, 256, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(1));
+            dispatch(&mut state, event(42, 0, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(2));
+            dispatch(&mut state, event(1, 0x111, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(3));
+        }
+    }
     mod robustness {
         use super::*;
         proptest! {

@@ -184,4 +184,77 @@ mod tests {
             );
         }
     }
+    mod robustness {
+        use super::*;
+        use proptest::prelude::*;
+        #[test]
+        fn cursor_rect_handles_nan_negative_and_infinite_positions() {
+            let fallback = Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                cursor_rect((f64::NAN, f64::NAN)),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 18
+                }
+            );
+            assert_eq!(
+                cursor_rect((-1.0, -1.0)),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 9,
+                    height: 17
+                }
+            );
+            assert_eq!(cursor_rect((-100.0, 0.0)), fallback);
+            assert_eq!(cursor_rect((f64::INFINITY, 0.0)), fallback);
+            assert_eq!(cursor_rect((f64::NEG_INFINITY, 0.0)), fallback);
+        }
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn present_matches_a_naive_pixel_model(
+                rects in prop::collection::vec((-20i32..1045, -20i32..789, 1i32..40, 1i32..40), 0..5),
+                x in prop_oneof![0i32..1024, 0i32..12, 1012i32..1024],
+                y in prop_oneof![0i32..768, 0i32..20, 748i32..768],
+                cursor_damage in any::<bool>(),
+            ) {
+                let mut damage: Vec<_> = rects.into_iter().filter_map(|(x,y,w,h)| Rect::clip(x,y,w,h)).collect();
+                if cursor_damage { damage.push(Rect::clip(x, y, 1, 1).unwrap()); }
+                let cache = vec![0x55; FRAME_BYTES];
+                let mut fb = vec![0x22; FRAME_BYTES];
+                let mut expected = fb.clone();
+                for rect in &damage {
+                    for y in rect.y..rect.y + rect.height {
+                        for x in rect.x..rect.x + rect.width {
+                            let at = y * STRIDE + x * 2;
+                            expected[at..at+2].copy_from_slice(&cache[at..at+2]);
+                        }
+                    }
+                }
+                let cursor = cursor_rect((f64::from(x), f64::from(y)));
+                if damage.iter().any(|r| r.intersects(cursor)) {
+                    for cy in 0..cursor.height {
+                        for cx in 0..cursor.width {
+                            let at = (cursor.y + cy) * STRIDE + (cursor.x + cx) * 2;
+                            expected[at..at+2].copy_from_slice(&cache[at..at+2]);
+                            if cx <= cy / 2 {
+                                let value = if cx == 0 || cx == cy / 2 || cy == 17 { 0u16 } else { 0xffffu16 };
+                                expected[at..at+2].copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                prop_assert!(present(&mut fb, &cache, &damage, (f64::from(x), f64::from(y))).is_ok());
+                prop_assert_eq!(fb, expected);
+            }
+        }
+    }
 }

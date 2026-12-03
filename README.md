@@ -294,3 +294,5 @@ Launched UI applications do not inherit the service readiness notification socke
 The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
 
 The compositor processes at most 32 launch requests per loop iteration.
+
+Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
