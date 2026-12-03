@@ -16,15 +16,67 @@ fn validate_url(url: &gix::Url) -> Result<()> {
             "unsupported URL: user names and passwords in URLs are not supported",
         ));
     }
-    if url.path.contains(&b'?') || url.path.contains(&b'#') {
+    Ok(())
+}
+
+fn validate_raw_url(raw: &str) -> Result<()> {
+    let (scheme, rest) = raw
+        .split_once("://")
+        .ok_or_else(|| Error::msg("unsupported URL"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains('@')
+        || rest.contains(['?', '#'])
+    {
         return Err(Error::msg(
-            "unsupported URL: query strings and fragments are not supported",
+            "unsupported URL: only anonymous HTTP(S) URLs without queries or fragments are supported",
         ));
     }
     Ok(())
 }
 
+fn validate_config_url(repo: &gix::Repository, name: &str) -> Result<()> {
+    let config = repo.config_snapshot();
+    let raw = config
+        .plumbing()
+        .values::<gix::bstr::BString>(&format!("remote.{name}.url"))
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .ok_or_else(|| Error::msg("remote has no URL"))?;
+    let raw = raw.to_str().map_err(|_| Error::msg("unsupported URL"))?;
+    validate_raw_url(raw)?;
+    let normalized = gix::url::parse(raw)
+        .map_err(|_| Error::msg("unsupported URL"))?
+        .to_bstring();
+    let mut selected: Option<(usize, String)> = None;
+    if let Some(sections) = config.plumbing().sections_by_name("url") {
+        for section in sections {
+            let Some(base) = section.header().subsection_name() else {
+                continue;
+            };
+            for prefix in section.values("insteadOf") {
+                if normalized.starts_with(prefix.as_slice())
+                    && selected.as_ref().is_none_or(|(len, _)| prefix.len() > *len)
+                {
+                    let mut rewritten = base.to_vec();
+                    rewritten.extend_from_slice(&normalized[prefix.len()..]);
+                    selected = Some((
+                        prefix.len(),
+                        String::from_utf8(rewritten).map_err(|_| Error::msg("unsupported URL"))?,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some((_, rewritten)) = selected {
+        validate_raw_url(&rewritten)?;
+    }
+    Ok(())
+}
+
 fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remote::fetch::Outcome> {
+    validate_config_url(repo, name)?;
     let config = repo.config_snapshot();
     if std::env::var_os("GIT_SSL_NO_VERIFY").is_some()
         || config.boolean("http.sslVerify") == Some(false)
@@ -250,7 +302,7 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
             .map_err(|_| Error::msg("invalid remote configuration"))?;
         let url = remote
             .url(gix::remote::Direction::Fetch)
-            .filter(|u| validate_url(u).is_ok())
+            .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name).is_ok())
             .map(|u| u.to_bstring().to_string());
         result.push(Remote { name, url });
     }
@@ -264,6 +316,7 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
 #[allow(clippy::default_trait_access)] // Permission type is not re-exported by gix.
 pub fn remote_add(repo: &gix::Repository, name: &str, url: &str) -> Result<()> {
     gix::remote::name::validated(name).map_err(|_| Error::msg("invalid remote name"))?;
+    validate_raw_url(url)?;
     let parsed = gix::url::parse(url).map_err(|_| {
         Error::msg("unsupported URL: hgit supports only http:// and https:// remotes")
     })?;
@@ -419,6 +472,7 @@ pub fn clone(
     cwd: &std::path::Path,
 ) -> Result<CloneOutcome> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    validate_raw_url(url)?;
     let parsed = gix::url::parse(url).map_err(|_| {
         Error::msg("unsupported URL: hgit supports only http:// and https:// remotes")
     })?;

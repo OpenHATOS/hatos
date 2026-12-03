@@ -83,6 +83,45 @@ fn secret_urls_are_refused_or_hidden() {
 }
 
 #[test]
+fn empty_userinfo_is_rejected_before_normalization() {
+    let temp = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    for url in [
+        "https://@example.invalid/r",
+        "https://:@example.invalid/r",
+        "https://user@example.invalid/r",
+    ] {
+        assert!(!run(&["remote", "add", "bad", url]).status.success());
+        assert!(!run(&["clone", url, "clone"]).status.success());
+        let config = format!(
+            "[remote \"origin\"]\n url = {url}\n fetch = +refs/heads/*:refs/remotes/origin/*\n"
+        );
+        std::fs::write(temp.path().join(".git/config"), config).unwrap();
+        assert!(
+            String::from_utf8_lossy(&run(&["remote", "-v"]).stdout)
+                .contains("<unsupported URL hidden>")
+        );
+        assert!(!run(&["fetch", "origin"]).status.success());
+        let config = format!(
+            "[remote \"origin\"]\n url = https://alias/r\n fetch = +refs/heads/*:refs/remotes/origin/*\n[url \"{url}\"]\n insteadOf = https://alias/\n"
+        );
+        std::fs::write(temp.path().join(".git/config"), config).unwrap();
+        assert!(!run(&["fetch", "origin"]).status.success());
+    }
+}
+
+#[test]
 fn authentication_is_refused_without_running_helpers() {
     use std::io::{Read, Write};
     let temp = tempfile::tempdir().unwrap();

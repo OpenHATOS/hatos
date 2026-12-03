@@ -67,7 +67,9 @@ session inside the QEMU guest.
   off a device needs another route, for example SSH file copy.
 - Fetch uses anonymous HTTP(S), refuses redirects and trusts only built-in Mozilla
   roots. Custom CA files and disabling certificate verification are refused.
-  URLs with userinfo, queries or fragments are rejected and hidden when listed.
+  URLs with userinfo, queries or fragments are rejected before normalization,
+  including configured and rewritten URLs, and hidden when listed. Percent-encoded
+  path characters are accepted as path data.
 - **Missing commands:** merge, rebase, reset, restore, stash, tag, rm, mv,
   amend, cherry-pick, blame, and `diff` between two commits.
 - **No rename detection** in `status` or `diff`. Ignored files and submodules are
