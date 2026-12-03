@@ -109,7 +109,7 @@ they are currently pinned together. Do not accidentally enable a desktop backend
 or native font-discovery dependency when changing GUI features.
 
 The CI workflow runs `just check` with `NEXTEST_PROFILE=ci` on pull requests
-and pushes to `main`. `just check` generates Rust API documentation under `target/doc/`. That API
+and pushes to `main`. The separate `qemu-smoke` job is advisory. `just check` generates Rust API documentation under `target/doc/`. That API
 reference complements this wiki; it does not replace setup, packaging, boot,
 and user-facing explanations.
 

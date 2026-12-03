@@ -316,6 +316,50 @@ The compositor pixel oracle now computes overlap independently from occupied pix
 
 - `crates/hatos-service/src/lib.rs:13:5: replace ready -> io::Result<()> with Ok(())`
 
+## QEMU smoke on GitHub Actions
+
+The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
+QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
+recipes separately; launcher and forwarding are non-blocking steps. It runs on
+pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
+not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
+exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
+ephemeral development certificates and starts its own collector without a user
+systemd service.
+
+On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
+and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)
+attempts of commit `e97a361` passed all six smokes. Times below are GitHub step
+wall times, including each recipe's build; forwarding includes certificate and
+collector setup. Total is the job wall time, including checkout, setup and cache
+handling. The warm attempt restored both Cargo and kernel caches, but still
+rebuilt coreutils and kernel objects. Results vary with runner and network load.
+
+| Step | Cold | Warm |
+| --- | ---: | ---: |
+| SSH | 8m 37s | 5m 07s |
+| Services | 17s | 17s |
+| hgit | 17s | 16s |
+| Wayland | 26s | 26s |
+| Launcher (advisory) | 25s | 24s |
+| Forwarding (advisory) | 31s | 19s |
+| **Total job** | **12m 53s** | **9m 23s** |
+
+A later [run](https://github.com/kerryhatcher/hatos/actions/runs/47210225717)
+of commit `6274a75` used a warm Cargo cache and a cold kernel-object cache. Its
+SSH, services, hgit, Wayland, launcher, and forwarding steps took 5m 14s, 17s,
+17s, 26s, 26s, and 21s respectively; the total job took 9m 29s. Inspection
+found the generated `usr/initramfs_data.cpio`, `usr/initramfs_data.o`,
+`vmlinux.o`, and linked kernel images under `build/linux-qemu`; these are
+excluded from the object-only cache. A second [run](https://github.com/kerryhatcher/hatos/actions/runs/47212151068)
+of commit `f62074c` restored both caches and passed all six smokes, with the
+summary table confirmed in the job log. The respective step times were 5m 02s,
+17s, 15s, 26s, 25s, and 20s; the total job took 8m 58s.
+
+`/dev/kvm` was absent on all four runners. QEMU uses software emulation regardless
+of device availability. The Linux submodule checkout was shallow and resolved
+the pinned v7.3.7 commit from kernel.org in both attempts.
+
 ## Headless guest smoke test
 
 ```sh
