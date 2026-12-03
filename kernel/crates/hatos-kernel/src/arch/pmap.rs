@@ -60,6 +60,54 @@ impl PageTable {
         Some(())
     }
 
+    /// Update the permissions of an already-mapped 4 KiB page.
+    pub fn update_flags(&mut self, va: u64, flags: MapFlags) -> Option<()> {
+        let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;
+        let l2_idx = usize::try_from((va >> 21) & 0x1ff).ok()?;
+        let l3_idx = usize::try_from((va >> 12) & 0x1ff).ok()?;
+
+        let l1_entry = table_ref(self.root_pa)[l1_idx];
+        if (l1_entry & 0b11) != 0b11 {
+            return None;
+        }
+        let l2_entry = table_ref(l1_entry & ADDR_MASK)[l2_idx];
+        if (l2_entry & 0b11) != 0b11 {
+            return None;
+        }
+        let l3 = table_mut(l2_entry & ADDR_MASK);
+        if (l3[l3_idx] & 0b11) != 0b11 {
+            return None;
+        }
+        let pa = l3[l3_idx] & ADDR_MASK;
+        l3[l3_idx] = pa | leaf_attrs(flags);
+        tlbi_all();
+        Some(())
+    }
+
+    /// Unmap one 4 KiB user virtual page `va` and return its physical address if mapped.
+    pub fn unmap_page(&mut self, va: u64) -> Option<u64> {
+        let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;
+        let l2_idx = usize::try_from((va >> 21) & 0x1ff).ok()?;
+        let l3_idx = usize::try_from((va >> 12) & 0x1ff).ok()?;
+
+        let l1_entry = table_ref(self.root_pa)[l1_idx];
+        if (l1_entry & 0b11) != 0b11 {
+            return None;
+        }
+        let l2_entry = table_ref(l1_entry & ADDR_MASK)[l2_idx];
+        if (l2_entry & 0b11) != 0b11 {
+            return None;
+        }
+        let l3 = table_mut(l2_entry & ADDR_MASK);
+        if (l3[l3_idx] & 0b11) != 0b11 {
+            return None;
+        }
+        let pa = l3[l3_idx] & ADDR_MASK;
+        l3[l3_idx] = 0;
+        tlbi_all();
+        Some(pa)
+    }
+
     /// Translate a mapped 4 KiB virtual address `va` to its physical frame address.
     #[must_use]
     pub fn translate(&self, va: u64) -> Option<u64> {

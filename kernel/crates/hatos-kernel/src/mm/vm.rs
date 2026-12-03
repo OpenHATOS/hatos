@@ -1,0 +1,368 @@
+//! Per-process user virtual address space (`VmSpace`), ELF64 mapping, and initial stack setup.
+#![expect(
+    unsafe_code,
+    reason = "Populating freshly allocated user RAM frames through PhysMap requires raw slice writes"
+)]
+
+use crate::{
+    arch::{
+        self,
+        pmap::{MapFlags, PageTable},
+    },
+    mm,
+};
+use alloc::{collections::BTreeMap, vec::Vec};
+use kernel_core::{
+    abi::{auxv, prot},
+    elf::{self, ElfError, ElfImage},
+    frame::PAGE_SIZE,
+};
+
+/// Top of initial EL0 user stack (256 KiB below this address).
+pub const USER_STACK_TOP: u64 = 0x0000_007f_fff0_0000;
+/// Initial EL0 user stack size (256 KiB).
+pub const USER_STACK_SIZE: u64 = 256 * 1024;
+/// Base virtual address for anonymous `mmap()` allocations.
+pub const MMAP_BASE: u64 = 0x0000_0010_0000_0000;
+
+/// Metadata produced when loading a static ELF64 image into a [`VmSpace`].
+#[derive(Debug, Clone, Copy)]
+pub struct LoadedElf {
+    pub entry: u64,
+    pub phdr_vaddr: u64,
+    pub phentsize: u16,
+    pub phnum: u16,
+}
+
+/// Owned EL0 virtual address space tracking mapped physical frames, `brk`, and `mmap` regions.
+pub struct VmSpace {
+    page_table: PageTable,
+    pages: BTreeMap<u64, (u64, MapFlags)>,
+    brk_start: u64,
+    brk_current: u64,
+    mmap_cursor: u64,
+}
+
+impl VmSpace {
+    /// Allocate an empty user address space.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            page_table: PageTable::new()?,
+            pages: BTreeMap::new(),
+            brk_start: 0,
+            brk_current: 0,
+            mmap_cursor: MMAP_BASE,
+        })
+    }
+
+    /// Activate this address space's `TTBR0_EL1` on the calling CPU core.
+    pub fn activate(&self) {
+        self.page_table.activate();
+    }
+
+    /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
+    pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
+        let aligned = align_down(va_page);
+        if let Some(&(pa, existing_flags)) = self.pages.get(&aligned) {
+            let merged = existing_flags | flags;
+            if merged != existing_flags {
+                self.page_table.update_flags(aligned, merged)?;
+                self.pages.insert(aligned, (pa, merged));
+            }
+            return Some(pa);
+        }
+        let pa = mm::alloc_zeroed_frame()?;
+        self.page_table.map_page(aligned, pa, flags)?;
+        self.pages.insert(aligned, (pa, flags));
+        Some(pa)
+    }
+
+    /// Map a zeroed anonymous range `[start_va, start_va + len)`.
+    pub fn map_zeroed_range(&mut self, start_va: u64, len: u64, flags: MapFlags) -> Option<()> {
+        if len == 0 {
+            return Some(());
+        }
+        let mut page = align_down(start_va);
+        let end = align_up(start_va.checked_add(len)?);
+        while page < end {
+            self.ensure_page(page, flags)?;
+            page += PAGE_SIZE as u64;
+        }
+        Some(())
+    }
+
+    /// Write kernel bytes into already-mapped user virtual addresses via the direct `PhysMap`.
+    pub fn write_user_bytes(&self, mut va: u64, mut data: &[u8]) -> Option<()> {
+        while !data.is_empty() {
+            let page_va = align_down(va);
+            let page_off = usize::try_from(va & (PAGE_SIZE as u64 - 1)).ok()?;
+            let &(pa, _) = self.pages.get(&page_va)?;
+            let chunk = data.len().min(PAGE_SIZE - page_off);
+            let dst = (mm::phys_to_virt(pa) + page_off) as *mut u8;
+            // SAFETY: `pa` is a kernel-owned RAM page mapped in `PhysMap` and `page_off + chunk <= PAGE_SIZE`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), dst, chunk);
+            }
+            va += chunk as u64;
+            data = &data[chunk..];
+        }
+        Some(())
+    }
+
+    /// Load a static `AArch64` ELF64 executable into this address space and sync I-cache.
+    ///
+    /// # Errors
+    /// Returns [`ElfError`] if ELF parsing fails or memory allocation is exhausted.
+    pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+        let image: ElfImage = elf::parse(elf_bytes)?;
+        for seg in image.segments() {
+            let mut flags = MapFlags::USER | MapFlags::READ;
+            if seg.write {
+                flags |= MapFlags::WRITE;
+            }
+            if seg.exec {
+                flags |= MapFlags::EXEC;
+            }
+            self.map_zeroed_range(seg.vaddr, seg.memsz as u64, flags)
+                .ok_or(ElfError::InvalidSegment)?;
+            let src = &elf_bytes[seg.offset..seg.offset + seg.filesz];
+            self.write_user_bytes(seg.vaddr, src)
+                .ok_or(ElfError::InvalidSegment)?;
+
+            // Bare-metal Cortex-A53 requirement: sync D-cache -> I-cache for executable pages.
+            if seg.exec {
+                let mut page = align_down(seg.vaddr);
+                let end = align_up(seg.vaddr + seg.memsz as u64);
+                while page < end {
+                    if let Some(&(pa, _)) = self.pages.get(&page) {
+                        arch::cache::sync_icache_range(mm::phys_to_virt(pa), PAGE_SIZE);
+                    }
+                    page += PAGE_SIZE as u64;
+                }
+            }
+        }
+
+        let brk = align_up(image.highest_vaddr);
+        self.brk_start = brk;
+        self.brk_current = brk;
+
+        Ok(LoadedElf {
+            entry: image.entry,
+            phdr_vaddr: image.phdr_vaddr,
+            phentsize: image.phentsize,
+            phnum: image.phnum,
+        })
+    }
+
+    /// Map the EL0 stack and populate `argc`, `argv`, `envp`, and `auxv` for `musl` `_start`.
+    pub fn setup_user_stack(
+        &mut self,
+        argv: &[&str],
+        envp: &[&str],
+        loaded: LoadedElf,
+        random16: [u8; 16],
+    ) -> Option<u64> {
+        let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
+        self.map_zeroed_range(
+            stack_bottom,
+            USER_STACK_SIZE,
+            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+        )?;
+
+        let mut sp = USER_STACK_TOP;
+
+        // 1. Push 16 random bytes for AT_RANDOM.
+        sp -= 16;
+        let random_va = sp;
+        self.write_user_bytes(random_va, &random16)?;
+
+        // 2. Push NUL-terminated envp and argv strings.
+        let mut env_ptrs = Vec::with_capacity(envp.len());
+        for &env in envp.iter().rev() {
+            let bytes = env.as_bytes();
+            sp -= (bytes.len() + 1) as u64;
+            self.write_user_bytes(sp, bytes)?;
+            self.write_user_bytes(sp + bytes.len() as u64, &[0])?;
+            env_ptrs.push(sp);
+        }
+        env_ptrs.reverse();
+
+        let mut arg_ptrs = Vec::with_capacity(argv.len());
+        for &arg in argv.iter().rev() {
+            let bytes = arg.as_bytes();
+            sp -= (bytes.len() + 1) as u64;
+            self.write_user_bytes(sp, bytes)?;
+            self.write_user_bytes(sp + bytes.len() as u64, &[0])?;
+            arg_ptrs.push(sp);
+        }
+        arg_ptrs.reverse();
+
+        // 3. Build auxiliary vector, envp pointers, argv pointers, and argc (16-byte aligned SP).
+        let aux_entries: [(u64, u64); 12] = [
+            (auxv::AT_PHDR, loaded.phdr_vaddr),
+            (auxv::AT_PHENT, u64::from(loaded.phentsize)),
+            (auxv::AT_PHNUM, u64::from(loaded.phnum)),
+            (auxv::AT_PAGESZ, PAGE_SIZE as u64),
+            (auxv::AT_ENTRY, loaded.entry),
+            (auxv::AT_UID, 0),
+            (auxv::AT_EUID, 0),
+            (auxv::AT_GID, 0),
+            (auxv::AT_EGID, 0),
+            (auxv::AT_SECURE, 0),
+            (auxv::AT_RANDOM, random_va),
+            (auxv::AT_NULL, 0),
+        ];
+
+        // Compute total u64 words so final `sp` is strictly 16-byte aligned.
+        let total_words = 1 + arg_ptrs.len() + 1 + env_ptrs.len() + 1 + aux_entries.len() * 2;
+        sp &= !0xf;
+        let frame_bytes = (total_words * 8) as u64;
+        sp -= frame_bytes;
+        if !sp.is_multiple_of(16) {
+            sp -= 8;
+        }
+
+        let mut cursor = sp;
+        let mut push_u64 = |val: u64| -> Option<()> {
+            self.write_user_bytes(cursor, &val.to_le_bytes())?;
+            cursor += 8;
+            Some(())
+        };
+
+        push_u64(argv.len() as u64)?;
+        for ptr in arg_ptrs {
+            push_u64(ptr)?;
+        }
+        push_u64(0)?;
+        for ptr in env_ptrs {
+            push_u64(ptr)?;
+        }
+        push_u64(0)?;
+        for (kind, val) in aux_entries {
+            push_u64(kind)?;
+            push_u64(val)?;
+        }
+
+        Some(sp)
+    }
+
+    /// Adjust the process heap break (`brk`), returning the current break address.
+    pub fn set_brk(&mut self, requested: u64) -> u64 {
+        if requested == 0 || requested < self.brk_start {
+            return self.brk_current;
+        }
+        let new_end = align_up(requested);
+        if new_end > self.brk_current {
+            let len = new_end - self.brk_current;
+            if self
+                .map_zeroed_range(
+                    self.brk_current,
+                    len,
+                    MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+                )
+                .is_none()
+            {
+                return self.brk_current;
+            }
+            self.brk_current = new_end;
+        } else if new_end < self.brk_current {
+            let mut page = new_end;
+            while page < self.brk_current {
+                self.unmap_single(page);
+                page += PAGE_SIZE as u64;
+            }
+            self.brk_current = new_end;
+        }
+        self.brk_current
+    }
+
+    /// Allocate and map an anonymous `mmap` region.
+    pub fn mmap_anon(
+        &mut self,
+        addr_hint: u64,
+        len: u64,
+        prot_bits: u64,
+        fixed: bool,
+    ) -> Option<u64> {
+        let aligned_len = align_up(len.max(1));
+        let flags = prot_to_flags(prot_bits);
+        let base = if fixed && addr_hint != 0 {
+            align_down(addr_hint)
+        } else {
+            let start = self.mmap_cursor;
+            self.mmap_cursor = self.mmap_cursor.checked_add(aligned_len)?;
+            start
+        };
+        self.map_zeroed_range(base, aligned_len, flags)?;
+        Some(base)
+    }
+
+    /// Unmap `[addr, addr + len)` and release backing physical frames.
+    pub fn munmap(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let mut page = align_down(addr);
+        let end = align_up(addr.saturating_add(len));
+        while page < end {
+            self.unmap_single(page);
+            page += PAGE_SIZE as u64;
+        }
+    }
+
+    /// Update page permissions over `[addr, addr + len)`.
+    pub fn mprotect(&mut self, addr: u64, len: u64, prot_bits: u64) {
+        if len == 0 {
+            return;
+        }
+        let flags = prot_to_flags(prot_bits);
+        let mut page = align_down(addr);
+        let end = align_up(addr.saturating_add(len));
+        while page < end {
+            if let Some(&(pa, _)) = self.pages.get(&page) {
+                let _ = self.page_table.update_flags(page, flags);
+                self.pages.insert(page, (pa, flags));
+            }
+            page += PAGE_SIZE as u64;
+        }
+    }
+
+    fn unmap_single(&mut self, page_va: u64) {
+        if let Some((pa, _)) = self.pages.remove(&page_va) {
+            let _ = self.page_table.unmap_page(page_va);
+            mm::free_frame(pa);
+        }
+    }
+}
+
+impl Drop for VmSpace {
+    fn drop(&mut self) {
+        for &(pa, _) in self.pages.values() {
+            mm::free_frame(pa);
+        }
+        self.pages.clear();
+    }
+}
+
+fn prot_to_flags(prot_bits: u64) -> MapFlags {
+    let mut flags = MapFlags::USER;
+    if (prot_bits & prot::READ) != 0 {
+        flags |= MapFlags::READ;
+    }
+    if (prot_bits & prot::WRITE) != 0 {
+        flags |= MapFlags::WRITE;
+    }
+    if (prot_bits & prot::EXEC) != 0 {
+        flags |= MapFlags::EXEC;
+    }
+    flags
+}
+
+const fn align_down(addr: u64) -> u64 {
+    addr & !(PAGE_SIZE as u64 - 1)
+}
+
+const fn align_up(addr: u64) -> u64 {
+    addr.saturating_add(PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1)
+}

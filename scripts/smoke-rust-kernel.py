@@ -43,7 +43,10 @@ required = [
     b"smp: online_cpus=4",
     b"initramfs:",
     b"cpio entries",
-    b"HATOS-kernel Phase 1A boot OK",
+    b"el0: launching /bin/hatos-shell",
+    b"PID 1",
+    b"el0: process exited with status 0",
+    b"HATOS-kernel Phase 1B EL0 boot OK",
 ]
 
 def verified(buf: bytes) -> bool:
@@ -60,13 +63,13 @@ try:
         for key, _ in s.select(0.5):
             chunk = os.read(key.fileobj.fileno(), 65536)
             if not chunk:
-                raise RuntimeError("QEMU exited before Phase 1A verification")
+                raise RuntimeError("QEMU exited before Phase 1B verification")
             log += chunk
             if verified(log):
                 Path("build/rust-kernel-smoke.log").write_bytes(log)
-                print("PASS: Rust kernel Phase 1A MMU, heap, RNG, timer IRQs, and 4-CPU SMP verified")
+                print("PASS: Rust kernel Phase 1B EL0 execution of unmodified musl /bin/hatos-shell verified")
                 raise SystemExit(0)
-    raise RuntimeError("Rust kernel Phase 1A boot timed out")
+    raise RuntimeError("Rust kernel Phase 1B boot timed out")
 finally:
     p.terminate()
     try:

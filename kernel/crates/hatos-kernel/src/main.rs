@@ -8,6 +8,7 @@ mod arch;
 mod drivers;
 mod mm;
 mod sync;
+mod syscall;
 
 use alloc::vec::Vec;
 use core::{panic::PanicInfo, sync::atomic::Ordering};
@@ -174,8 +175,38 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     );
 
     log_initramfs();
-    kprintln!("HATOS-kernel Phase 1A boot OK");
-    arch::halt_forever()
+    launch_phase1b_shell();
+}
+
+fn launch_phase1b_shell() -> ! {
+    let elf_bytes = cpio::iter(INITRAMFS)
+        .filter_map(Result::ok)
+        .find(|entry| entry.path == "bin/hatos-shell")
+        .map(|entry| entry.data)
+        .expect("embedded initramfs must contain bin/hatos-shell");
+
+    let mut vm = mm::vm::VmSpace::new().expect("user VmSpace");
+    let loaded = vm
+        .load_elf(elf_bytes)
+        .expect("load static ELF64 hatos-shell");
+    let mut random16 = [0u8; 16];
+    drivers::rng::fill_bytes(&mut random16);
+    let sp = vm
+        .setup_user_stack(
+            &["/bin/hatos-shell", "--command", "pid"],
+            &["PATH=/bin"],
+            loaded,
+            random16,
+        )
+        .expect("setup initial EL0 stack");
+
+    kprintln!(
+        "el0: launching /bin/hatos-shell entry={:#x} sp={:#x}",
+        loaded.entry,
+        sp
+    );
+    syscall::install_active_vm(vm);
+    arch::exceptions::enter_user_mode(loaded.entry, sp)
 }
 
 fn log_board(board: &BoardInfo) {

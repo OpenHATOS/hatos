@@ -4,8 +4,58 @@
     reason = "Exception vector table setup and VBAR_EL1 configuration require inline assembly"
 )]
 
-use crate::{arch, drivers, kprintln};
+use crate::{arch, drivers, kprintln, syscall};
 use core::arch::{asm, global_asm};
+
+/// Exception Class for `SVC` instruction executed in `AArch64` EL0.
+const EC_SVC64: u64 = 0x15;
+
+/// Enter EL0 user mode at `entry` with user stack `sp_el0` and interrupts enabled (`DAIF = 0`).
+pub fn enter_user_mode(entry: u64, sp_el0: u64) -> ! {
+    // SAFETY: Caller has activated a valid `TTBR0_EL1` page table mapping `entry` and `sp_el0`.
+    unsafe {
+        asm!(
+            "msr sp_el0, {sp}",
+            "msr elr_el1, {entry}",
+            "msr spsr_el1, xzr", // EL0t, DAIF all unmasked
+            "mov x0, xzr",
+            "mov x1, xzr",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "mov x4, xzr",
+            "mov x5, xzr",
+            "mov x6, xzr",
+            "mov x7, xzr",
+            "mov x8, xzr",
+            "mov x9, xzr",
+            "mov x10, xzr",
+            "mov x11, xzr",
+            "mov x12, xzr",
+            "mov x13, xzr",
+            "mov x14, xzr",
+            "mov x15, xzr",
+            "mov x16, xzr",
+            "mov x17, xzr",
+            "mov x18, xzr",
+            "mov x19, xzr",
+            "mov x20, xzr",
+            "mov x21, xzr",
+            "mov x22, xzr",
+            "mov x23, xzr",
+            "mov x24, xzr",
+            "mov x25, xzr",
+            "mov x26, xzr",
+            "mov x27, xzr",
+            "mov x28, xzr",
+            "mov x29, xzr",
+            "mov x30, xzr",
+            "eret",
+            sp = in(reg) sp_el0,
+            entry = in(reg) entry,
+            options(noreturn),
+        );
+    }
+}
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
 ///
@@ -89,14 +139,29 @@ extern "C" fn handle_el1_irq(_frame: &mut TrapFrame) {
 #[unsafe(no_mangle)]
 extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
     let ec = (frame.esr_el1 >> 26) & 0x3f;
+    if ec == EC_SVC64 {
+        let ret = syscall::dispatch(
+            frame.regs[8],
+            [
+                frame.regs[0],
+                frame.regs[1],
+                frame.regs[2],
+                frame.regs[3],
+                frame.regs[4],
+                frame.regs[5],
+            ],
+        );
+        frame.regs[0] = ret.cast_unsigned();
+        return;
+    }
     kprintln!(
-        "EL0 SYNC cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x} x8={}",
+        "EL0 FAULT cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x} sp_el0={:#x}",
         arch::cpu_id(),
         ec,
         frame.esr_el1,
         frame.far_el1,
         frame.elr_el1,
-        frame.regs[8]
+        frame.sp_el0
     );
     arch::halt_forever()
 }

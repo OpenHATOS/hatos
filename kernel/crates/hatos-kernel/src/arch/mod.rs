@@ -9,6 +9,7 @@ pub mod cache;
 pub mod exceptions;
 pub mod pmap;
 pub mod smp;
+pub mod uaccess;
 
 use core::arch::asm;
 

@@ -133,14 +133,14 @@ just smoke-rust-kernel
 
 `just check-kernel` formats, lints (`kernel-core` on the host and the full
 `kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
-host unit tests (CPIO, DTB, and physical frame allocator), and builds kernel
-rustdoc with warnings denied.
+host unit tests (CPIO, DTB, ELF64, and physical frame allocator), and builds
+kernel rustdoc with warnings denied.
 
 `just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
 HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
-verifying Phase 1A higher-half MMU, `TTBR0` page-table self-test, 16 MiB heap,
-BCM2835 RNG, 100 Hz timer IRQs across all 4 online CPUs, DTB discovery, and
-embedded CPIO initramfs validation on QEMU `raspi3b`. Logs are saved to
+verifying Phase 1B higher-half MMU, 16 MiB heap, BCM2835 RNG, 100 Hz timer IRQs
+across all 4 online CPUs, static ELF64 loading, and EL0 execution of unmodified
+`/bin/hatos-shell --command pid` on QEMU `raspi3b`. Logs are saved to
 `build/rust-kernel-smoke.log`.
 
 ## Before committing

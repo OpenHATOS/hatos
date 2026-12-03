@@ -4,6 +4,8 @@
     reason = "Direct physical-to-virtual mapping, zeroing raw frames, and GlobalAlloc require unsafe"
 )]
 
+pub mod vm;
+
 use crate::sync::IrqSpinLock;
 use core::{
     alloc::{GlobalAlloc, Layout},
