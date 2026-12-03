@@ -20,7 +20,19 @@ pub fn amend(
     let head = repo
         .head_commit()
         .map_err(|_| Error::msg("nothing to amend"))?;
-    let tree = commit::tree_from_index(repo, &commit::load_index(repo)?)?;
+    let index = commit::load_index(repo)?;
+    for entry in index.entries() {
+        let path = entry.path(&index);
+        let name = path
+            .to_str()
+            .map_err(|_| Error::msg(format!("'{path}' is not valid UTF-8")))?;
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            return Err(Error::msg(format!(
+                "'{name}' is a submodule (not supported)"
+            )));
+        }
+    }
+    let tree = commit::tree_from_index(repo, &index)?;
     let mut object = head.decode()?.to_owned()?;
     if !allow_empty && object.parents.len() <= 1 {
         let parent_tree = if let Some(parent) = object.parents.first() {

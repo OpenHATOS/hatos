@@ -60,7 +60,8 @@ was `fff` before the engine was vendored.
 
 Console and SSH include `hgit`, a small local Git client written for HATOS on pure
 Rust [gitoxide](https://github.com/GitoxideLabs/gitoxide). It is not `git`. It
-supports `init`, `status`, `add`, `commit`, `log`, `diff`, `branch` and `checkout`
+supports `init`, `status`, `add`, `commit`, `log`, `diff`, `show`, `restore`,
+`rm`, `mv`, `tag`, `branch` and `checkout`
 and has no network access. Set the commit identity with `user.name` and
 `user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
@@ -69,8 +70,11 @@ and has no network access. Set the commit identity with `user.name` and
 cd /tmp && hgit init demo && cd demo
 echo hello > a.txt
 hgit add . && hgit commit -m first
-echo more >> a.txt && hgit status && hgit diff
-hgit checkout -b work
+echo more >> a.txt && hgit add a.txt && hgit commit -m second
+hgit diff HEAD~1
+hgit tag v1
+hgit show v1
+hgit restore a.txt
 ```
 
 The [package README](../crates/hatos-git/README.md) lists the exact scope and limits.

@@ -89,7 +89,7 @@ pub fn revision_diff(
         }
         match repo.rev_parse(word) {
             Ok(spec) => {
-                if separator.is_none() && cwd.join(word).exists() {
+                if separator.is_none() && std::fs::symlink_metadata(cwd.join(word)).is_ok() {
                     return Err(Error::msg(format!(
                         "ambiguous argument '{word}': both revision and filename; use '--'"
                     )));
@@ -106,7 +106,7 @@ pub fn revision_diff(
                 return Err(Error::msg(format!("bad revision '{word}'")));
             }
             Err(_)
-                if cwd.join(word).exists()
+                if std::fs::symlink_metadata(cwd.join(word)).is_ok()
                     || repo.open_index().is_ok_and(|index| {
                         index.entries().iter().any(|e| {
                             commit::matches(

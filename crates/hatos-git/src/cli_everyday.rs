@@ -71,6 +71,11 @@ pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::
             message,
             names,
         } => {
+            if annotated && message.is_none() {
+                return Err(hatos_git::Error::from(std::io::Error::other(
+                    "annotated tags need -m",
+                )));
+            }
             if delete {
                 if names.is_empty() {
                     return Err(hatos_git::Error::from(std::io::Error::other(
@@ -81,15 +86,15 @@ pub fn run(command: Everyday, repo: &gix::Repository, cwd: &Path) -> hatos_git::
                     println!("{}", hatos_git::delete_tag(repo, &name)?);
                 }
             } else if list || names.is_empty() {
+                if !names.is_empty() || message.is_some() || annotated || force {
+                    return Err(hatos_git::Error::from(std::io::Error::other(
+                        "tag listing options or missing tag name are not supported",
+                    )));
+                }
                 for name in hatos_git::tags(repo)? {
                     println!("{name}");
                 }
             } else {
-                if annotated && message.is_none() {
-                    return Err(hatos_git::Error::from(std::io::Error::other(
-                        "annotated tags need -m",
-                    )));
-                }
                 if names.len() > 2 {
                     return Err(hatos_git::Error::from(std::io::Error::other(
                         "too many tag arguments",

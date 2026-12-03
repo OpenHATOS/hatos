@@ -32,6 +32,7 @@ pub fn restore(
     let specs = pathspec::resolve_specs(&root, &cwd, specs)?;
     let lock = worktree::IndexLock::acquire(repo)?;
     let mut index = commit::load_index(repo)?;
+    let before = index.clone();
     let mut original = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     for entry in index.entries() {
@@ -170,7 +171,9 @@ pub fn restore(
                     std::fs::remove_dir(root.join(path))?;
                 }
                 let stat = worktree::write_blob(repo, &root, path, id, mode)?;
-                if let Ok(position) = index.entry_index_by_path(path.as_str().into()) {
+                if (options.staged || options.source.is_none())
+                    && let Ok(position) = index.entry_index_by_path(path.as_str().into())
+                {
                     let entry = &mut index.entries_mut()[position];
                     if entry.id == id && entry.mode == mode {
                         entry.stat = stat;
@@ -179,7 +182,19 @@ pub fn restore(
             }
         }
     }
-    if options.staged || work {
+    let changed = before.entries().len() != index.entries().len()
+        || before
+            .entries()
+            .iter()
+            .zip(index.entries())
+            .any(|(old, new)| {
+                old.path(&before) != new.path(&index)
+                    || old.id != new.id
+                    || old.mode != new.mode
+                    || old.flags != new.flags
+                    || old.stat != new.stat
+            });
+    if changed {
         lock.publish(&index)?;
     }
     Ok(())

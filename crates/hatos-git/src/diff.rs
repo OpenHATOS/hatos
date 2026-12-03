@@ -171,6 +171,21 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
         limits.push(String::new());
     }
     let index = repo.open_index().ok();
+    if let Some(index) = &index {
+        for entry in index.entries() {
+            let path = entry.path(index);
+            let name = path
+                .to_str()
+                .map_err(|_| Error::msg(format!("'{path}' is not valid UTF-8")))?;
+            if entry.mode == gix::index::entry::Mode::COMMIT
+                && limits.iter().any(|limit| matches(limit, name))
+            {
+                return Err(Error::msg(format!(
+                    "'{name}' is a submodule (not supported)"
+                )));
+            }
+        }
+    }
     let head_tree = repo
         .head_commit()
         .ok()

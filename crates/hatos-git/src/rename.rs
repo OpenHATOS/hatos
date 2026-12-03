@@ -71,6 +71,7 @@ pub fn rename(
             )));
         }
         for path in &matched {
+            worktree::check_parents(&root, path)?;
             let (_, mode, _, stage) = entries[path];
             if mode == Mode::COMMIT {
                 return Err(Error::msg(format!(
