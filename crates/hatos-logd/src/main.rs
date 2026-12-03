@@ -6,9 +6,10 @@ use hatos_syslog::{
     rustls::{ServerConfig, ServerConnection, StreamOwned},
 };
 use std::{
-    io::{self, Write},
+    ffi::OsString,
+    io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -18,44 +19,81 @@ use store::{Result, Store};
 const CONNECTIONS: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> Result<()> {
-    socket.set_read_timeout(Some(TIMEOUT))?;
-    socket.set_write_timeout(Some(TIMEOUT))?;
-    let mut stream = StreamOwned::new(ServerConnection::new(tls)?, socket);
+struct Received {
+    read: io::Result<()>,
+    partial: bool,
+}
+
+struct CountingReader<'a, R> {
+    input: &'a mut R,
+    consumed: usize,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.input.read(buf)?;
+        self.consumed += count;
+        Ok(count)
+    }
+}
+
+/// An outer error indicates a store failure; the connection is dropped without `close_notify`.
+fn receive_frames(
+    input: &mut impl Read,
+    mut insert: impl FnMut(&[Vec<u8>]) -> Result<()>,
+) -> Result<Received> {
+    let mut input = CountingReader { input, consumed: 0 };
     let mut batch = Vec::with_capacity(64);
     loop {
-        match read_frame(&mut stream) {
+        match read_frame(&mut input) {
             Ok(Some(frame)) => {
+                input.consumed = 0;
                 batch.push(frame);
                 if batch.len() == batch.capacity() {
-                    store.lock().expect("store available").insert(&batch)?;
+                    insert(&batch)?;
                     batch.clear();
                 }
             }
             result => {
                 if !batch.is_empty() {
-                    store.lock().expect("store available").insert(&batch)?;
+                    insert(&batch)?;
                 }
-                if result.is_ok()
-                    || result.as_ref().is_err_and(|error| {
-                        matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        )
-                    })
-                {
-                    stream.conn.send_close_notify();
-                    stream.flush()?;
-                }
-                return result.map(|_| ()).map_err(Into::into);
+                return Ok(Received {
+                    read: result.map(|_| ()),
+                    partial: input.consumed != 0,
+                });
             }
         }
     }
 }
 
-fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [tls, state, ..] = args.as_slice() else {
+fn acknowledges(received: &Received) -> bool {
+    let _ = received.partial;
+    received.read.is_ok()
+        || received.read.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        })
+}
+
+fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> Result<()> {
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    let mut stream = StreamOwned::new(ServerConnection::new(tls)?, socket);
+    let received = receive_frames(&mut stream, |batch| {
+        store.lock().expect("store available").insert(batch)
+    })?;
+    if acknowledges(&received) {
+        stream.conn.send_close_notify();
+        stream.flush()?;
+    }
+    received.read.map_err(Into::into)
+}
+
+fn parse_args(args: &[OsString]) -> Result<(PathBuf, PathBuf, u16)> {
+    let [tls, state, ..] = args else {
         return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]".into());
     };
     if args.len() > 3 {
@@ -66,8 +104,14 @@ fn run() -> Result<()> {
         .map(|port| port.to_string_lossy().parse::<u16>())
         .transpose()?
         .unwrap_or(6514);
-    let tls = Arc::new(hatos_syslog::server_config(Path::new(tls))?);
-    let mut database = Store::open(Path::new(state))?;
+    Ok((tls.into(), state.into(), port))
+}
+
+fn run() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (tls, state, port) = parse_args(&args)?;
+    let tls = Arc::new(hatos_syslog::server_config(&tls)?);
+    let mut database = Store::open(&state)?;
     database.maintain()?;
     let store = Arc::new(Mutex::new(database));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
