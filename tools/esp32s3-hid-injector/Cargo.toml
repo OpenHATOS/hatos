@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "esp32s3-hid-injector"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/kerryhatcher/hatos"
+description = "UART-driven USB HID keyboard and mouse injector firmware for the ESP32-S3"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
