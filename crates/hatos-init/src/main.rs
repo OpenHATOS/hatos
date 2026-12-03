@@ -366,7 +366,10 @@ mod tests {
                 &manager,
                 None,
                 |_, _| panic!("unexpected wait"),
-                || Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                || {
+                    assert_eq!(last_message(&manager), "System shutdown complete");
+                    Err(std::io::Error::from_raw_os_error(libc::EPERM))
+                },
             )
             .unwrap_err();
             assert_eq!(last_message(&manager), "System shutdown complete");
