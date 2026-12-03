@@ -72,6 +72,15 @@ Remove stale instructions. Check that documented commands still work.
 4. Describe what changed, why, and how you tested it.
 5. Expect review comments. Small follow-up commits are fine.
 
+`main` is protected by a repository ruleset: changes arrive only through a pull
+request (no approving review is required), and it cannot merge until the CI `check`
+job, the SonarCloud `scan` job, the `SonarCloud Code Analysis` quality-gate check, and
+the `CodeRabbit` check have passed. The `scan` job is skipped on pull requests from
+forks, so a passing `scan` check there does not prove it ran. The SonarCloud gate looks at
+the lines your pull request adds, so include tests: at least 80% new-code coverage, at most
+3% duplication, A ratings for reliability, security and maintainability, and every security
+hotspot reviewed.
+
 ## Find something to work on
 
 Browse the [open issues](https://github.com/kerryhatcher/hatos/issues).
