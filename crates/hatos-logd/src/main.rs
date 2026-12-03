@@ -168,6 +168,13 @@ mod tests {
         format!("{} {body}", body.len()).into_bytes()
     }
 
+    fn invalid_priority_frame() -> Vec<u8> {
+        let valid = String::from_utf8(frame(65)).unwrap();
+        let (_, body) = valid.split_once(' ').unwrap();
+        let body = body.replacen("<14>1", "<192>1", 1);
+        format!("{} {body}", body.len()).into_bytes()
+    }
+
     fn frames(count: u32) -> Vec<u8> {
         (1..=count).flat_map(frame).collect()
     }
@@ -298,7 +305,7 @@ mod tests {
         fn a_store_rejection_drops_the_connection_without_acknowledgement() {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
-            let error = receive_frames(&mut b"7 garbage".as_slice(), |batch| {
+            let error = receive_frames(&mut invalid_priority_frame().as_slice(), |batch| {
                 store.insert_at(batch, 1_700_000_000)
             })
             .err()
@@ -316,7 +323,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
             let mut data = frames(64);
-            data.extend_from_slice(b"7 garbage");
+            data.extend_from_slice(&invalid_priority_frame());
             let error = receive_frames(&mut data.as_slice(), |batch| {
                 store.insert_at(batch, 1_700_000_000)
             })

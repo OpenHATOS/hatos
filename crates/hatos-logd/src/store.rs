@@ -863,7 +863,16 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
             let error = store
-                .insert_at(&[frame(HOST, 1), b"garbage".to_vec()], 0)
+                .insert_at(
+                    &[
+                        frame(HOST, 1),
+                        String::from_utf8(frame(HOST, 2))
+                            .unwrap()
+                            .replacen("<14>1", "<192>1", 1)
+                            .into_bytes(),
+                    ],
+                    0,
+                )
                 .unwrap_err();
             let error = error.downcast_ref::<io::Error>().unwrap();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
