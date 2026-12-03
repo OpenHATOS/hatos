@@ -18,7 +18,7 @@ compositor and a multi-app Slint launcher for the Raspberry Pi 3 B.
 
 <p align="center">
   <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps in QEMU" width="48%">
-  <img src="assets/screenshot-monitor.png" alt="The HATOS console with live temperature, CPU, RAM and filesystem gauges" width="48%">
+  <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
 <p align="center"><sub>
@@ -142,7 +142,7 @@ See [testing](docs/testing.md) for what each check proves.
 
 | App | What it does |
 | --- | --- |
-| Console | Interactive Brush terminal with uutils coreutils and live gauges |
+| Console | Interactive Brush terminal with uutils coreutils |
 | System Monitor | Shows sensors and resource usage |
 | Notes | A RAM-only scratchpad that stays open |
 | Uptime Clock | Time since the VM booted |
@@ -213,7 +213,7 @@ only; the physical Raspberry Pi 3 B has not been tried.
 - Basic US key map; no international layouts or key repeat
 - No general-purpose Wayland clients, GPU acceleration, or clipboard
 - No privilege isolation between apps
-- The Console displays a fixed 80×20 monochrome terminal with no scrollback
+- The Console displays a fixed 96×36 monochrome terminal with no scrollback
 - QEMU's temperature reading is a fixed emulated value near 25 °C
 
 The generated display device tree describes QEMU's framebuffer and needs

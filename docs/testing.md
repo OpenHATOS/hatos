@@ -68,8 +68,9 @@ just smoke-wayland
 4. Launches Console with Enter using a virtual key press.
 5. Checks a persistent working directory, Ctrl+C interruption, a uutils
    pipeline, and the PTY device through the virtual keyboard.
-6. Requires all four telemetry values to be available on a later update.
-7. Captures the framebuffer and rejects a blank screenshot.
+6. Captures Console and checks it did not sample telemetry.
+7. Opens System Monitor, verifies all four telemetry values on a later update,
+   and captures the monitor.
 8. Stops its QEMU process and removes its QMP socket.
 
 Artifacts:
@@ -77,7 +78,8 @@ Artifacts:
 | Path | Content |
 | --- | --- |
 | `build/wayland-smoke.log` | Kernel and guest diagnostics |
-| `build/wayland-smoke.ppm` | QEMU framebuffer capture |
+| `build/wayland-smoke.ppm` | Console framebuffer capture |
+| `build/wayland-monitor-smoke.ppm` | System Monitor framebuffer capture |
 | `build/wayland-smoke.qmp` | Temporary socket; normally removed on exit |
 
 The test leaves an independent interactive GUI VM alone. Do not run two copies

@@ -9,7 +9,7 @@ the calling process's environment. In the VM, these are guest readings. In a
 host test or native executable, the same absolute paths would describe the
 host. No host temperature or memory values are forwarded to HATOS.
 
-Console and System Monitor each own a mutable `Sampler`, takes an initial sample, and schedules repeated
+System Monitor owns a mutable `Sampler`, takes an initial sample, and schedules repeated
 sampling with a retained Slint timer. The configured interval is one second while the app is visible. Hidden app
 sampling pauses; activation resets CPU history, so a fresh pair of samples is
 needed. A model conversion maps

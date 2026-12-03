@@ -48,14 +48,15 @@ export component App inherits Window {
     callback browse(string);
     callback note-edited(string);
     VerticalLayout {
-        padding: 32px; spacing: 16px;
+        padding: root.mode == "console" ? 16px : 32px;
+        spacing: root.mode == "console" ? 8px : 16px;
         Rectangle {
-            height: 48px;
-            Text { x: 0px; y: 0px; height: parent.height; text: root.mode == "launcher" ? "Applications" : root.app-title; color: #76e4c0; font-size: 32px; vertical-alignment: center; }
+            height: root.mode == "console" ? 32px : 48px;
+            Text { x: 0px; y: 0px; height: parent.height; text: root.mode == "launcher" ? "Applications" : root.app-title; color: #76e4c0; font-size: root.mode == "console" ? 18px : 32px; vertical-alignment: center; }
             Rectangle {
                 visible: root.mode != "launcher";
-                x: parent.width - self.width; y: 4px;
-                width: 116px; height: 40px; border-radius: 8px; background: home-touch.has-hover ? #344554 : #1c2b38;
+                x: parent.width - self.width; y: (parent.height - self.height) / 2;
+                width: root.mode == "console" ? 80px : 116px; height: root.mode == "console" ? 32px : 40px; border-radius: 8px; background: home-touch.has-hover ? #344554 : #1c2b38;
                 Text { text: "< Apps"; color: #e1eaf0; horizontal-alignment: center; vertical-alignment: center; }
                 home-touch := TouchArea { clicked => { root.home(); } }
             }
@@ -109,11 +110,11 @@ export component App inherits Window {
                 Rectangle { x: 0px; y: -grid.content-y / grid.content-height * parent.height; width: 4px; height: min(parent.height, grid.height / grid.content-height * parent.height); background: #76e4c0; }
             }
         }
-        if root.mode == "console" || root.mode == "monitor": HorizontalLayout {
+        if root.mode == "monitor": HorizontalLayout {
             height: 152px; spacing: 12px;
             for reading in root.readings: Gauge { width: (root.width - 100px) / 4; reading: reading; }
         }
-        if root.mode != "launcher": Rectangle { height: 1px; background: #344554; }
+        if root.mode != "launcher" && root.mode != "console": Rectangle { height: 1px; background: #344554; }
         if root.mode == "console": Rectangle {
             background: #0d151d;
             border-radius: 8px;
@@ -161,7 +162,7 @@ export component App inherits Window {
         if root.mode == "files" || root.mode == "about" || root.mode == "monitor": Text {
             text: root.details; color: #e1eaf0; font-size: 20px; wrap: word-wrap; vertical-stretch: 1;
         }
-        Text { text: root.mode == "launcher" ? "Scroll to explore / arrows + Enter to launch" : "Super / Windows key returns to Applications"; color: #a7bac8; font-size: 14px; }
-        if root.mode != "launcher": Text { text: "App process / PID " + root.session-pid; color: #a7bac8; font-size: 12px; }
+        if root.mode != "console": Text { text: root.mode == "launcher" ? "Scroll to explore / arrows + Enter to launch" : "Super / Windows key returns to Applications"; color: #a7bac8; font-size: 14px; }
+        if root.mode != "launcher" && root.mode != "console": Text { text: "App process / PID " + root.session-pid; color: #a7bac8; font-size: 12px; }
     }
 }

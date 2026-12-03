@@ -146,8 +146,8 @@ implementing their behavior and appropriate tests.
 
 ## Verify a graphics change
 
-Run `just check`, `just smoke-wayland`, and `just smoke-launcher`. Inspect `build/wayland-smoke.ppm` for
-layout, units, gauge fill direction, and command output. The smoke test exercises
+Run `just check`, `just smoke-wayland`, and `just smoke-launcher`. Inspect `build/wayland-smoke.ppm` for terminal layout and output, and
+`build/wayland-monitor-smoke.ppm` for gauge labels, units, and fill direction. The smoke test exercises
 input through QMP into a virtual USB keyboard and checks the shell through its
 PTY. See [testing](testing.md).
 

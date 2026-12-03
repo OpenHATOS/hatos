@@ -18,7 +18,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just bench-ui` | Yes | Runs the multi-app workload and writes emulator CPU/focus measurements |
 | `just check` | No guest image | Rust format, Clippy, workspace tests, rustdoc |
 | `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
-| `just smoke-wayland` | Yes | Verifies Wayland, USB input, command output, four gauges, screenshot |
+| `just smoke-wayland` | Yes | Verifies Wayland, USB input, terminal output, and System Monitor gauges |
 
 `JOBS=8 just build` limits kernel make parallelism. It does not configure Cargo's
 job count. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix;

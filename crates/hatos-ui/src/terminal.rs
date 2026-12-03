@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 
-const ROWS: NonZeroU16 = NonZeroU16::new(20).unwrap();
-const COLS: NonZeroU16 = NonZeroU16::new(80).unwrap();
+const ROWS: NonZeroU16 = NonZeroU16::new(36).unwrap();
+const COLS: NonZeroU16 = NonZeroU16::new(96).unwrap();
 const BUFFER_SIZE: usize = 4096;
 
 thread_local! {

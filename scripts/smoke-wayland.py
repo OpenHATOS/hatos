@@ -85,6 +85,18 @@ try:
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Console shell has no PTY')
         time.sleep(0.1)
+    type_command('seq 40')
+    type_command('ls -l /bin/brush')
+    time.sleep(0.25)
+    command('screendump', {'filename': str(build / 'wayland-smoke.ppm')})
+    screenshot = (build / 'wayland-smoke.ppm').read_bytes()
+    if len(set(screenshot[-1024*768*3:])) < 10:
+        raise RuntimeError('Framebuffer screenshot is blank')
+    if b'TELEMETRY UPDATE ' in log_path.read_bytes():
+        raise RuntimeError('Console unexpectedly sampled System Monitor gauges')
+    key('meta_l')
+    key('right')
+    key('ret')
     while b'TELEMETRY UPDATE 3:' not in log_path.read_bytes():
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Live telemetry update timeout')
@@ -95,14 +107,8 @@ try:
         if '(true)' not in value or 'Unavailable' in value:
             raise RuntimeError('Missing guest reading: ' + name + ': ' + value)
     time.sleep(0.4)
-    type_command('seq 24')
-    type_command('ls -l /bin/brush')
-    time.sleep(0.25)
-    command('screendump', {'filename': str(build / 'wayland-smoke.ppm')})
-    screenshot = (build / 'wayland-smoke.ppm').read_bytes()
-    if len(set(screenshot[-1024*768*3:])) < 10:
-        raise RuntimeError('Framebuffer screenshot is blank')
-    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint command roundtrip, four live gauges')
+    command('screendump', {'filename': str(build / 'wayland-monitor-smoke.ppm')})
+    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint terminal command roundtrip, four live System Monitor gauges')
 finally:
     if qmp is not None:
         qmp.close()

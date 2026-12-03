@@ -25,7 +25,7 @@ keyboard and pointer events. The launcher retains its own scroll position.
 
 | App | Behavior |
 | --- | --- |
-| Console | Interactive Brush terminal and live gauges |
+| Console | Interactive Brush terminal |
 | System Monitor | Live temperature, CPU, RAM, and runtime-filesystem readings |
 | Notes | Editable multiline scratchpad; contents stay in the app process |
 | Uptime Clock | Hours, minutes, and seconds since the VM booted; not wall-clock time |

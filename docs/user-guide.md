@@ -12,7 +12,7 @@ the Apps button does the same. See [launcher and app lifecycle](launcher.md).
 
 Mouse and tablet input supports motion, left click, and wheel scrolling.
 Keyboard input uses a basic US layout. Open Console to start a local Brush
-session on a guest PTY. Type directly at the prompt below the gauges.
+session on a guest PTY. Type directly at the prompt. The Apps button returns to the launcher.
 
 ```sh
 cd /tmp
@@ -26,12 +26,12 @@ paths, Ctrl+C interrupts a foreground command, and Ctrl+D at an empty prompt
 exits the shell. Press Enter to start a new session after it exits. Returning
 to Applications keeps the current session, working directory, and history.
 
-The terminal displays 80×20 monochrome cells. Scrollback, clipboard access,
+The terminal displays 96×36 monochrome cells. Scrollback, clipboard access,
 and mouse reporting are unavailable. Some full-screen programs require more
 terminal features than Console provides. See [networking and SSH](networking-ssh.md)
 for the bundled Brush and uutils versions.
 
-## The four gauges
+## System Monitor gauges
 
 | Gauge | How to interpret it |
 | --- | --- |

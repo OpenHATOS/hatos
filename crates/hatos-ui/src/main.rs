@@ -133,14 +133,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         terminal::install(&app);
     }
     let mut sampler = hatos_telemetry::Sampler::default();
-    if role == "console" || role == "monitor" {
+    if role == "monitor" {
         app.set_readings(gauge_model(sampler.sample()));
     }
     let telemetry_window = app.as_weak();
     let telemetry_timer = slint::Timer::default();
     let mut update_count = 0;
     let mut activation = wayland::activation_epoch();
-    if matches!(role.as_str(), "console" | "monitor" | "clock" | "launcher") {
+    if matches!(role.as_str(), "monitor" | "clock" | "launcher") {
         telemetry_timer.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(1),
@@ -150,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         return;
                     }
                     apps::update(&window, &role);
-                    if role != "console" && role != "monitor" {
+                    if role != "monitor" {
                         return;
                     }
                     let current = wayland::activation_epoch();
