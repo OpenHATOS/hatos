@@ -330,8 +330,106 @@ pub fn wait_for_input(wayland: std::os::fd::BorrowedFd<'_>, timeout: Duration) -
 mod tests {
     use super::*;
 
+    use std::{cell::Cell, collections::VecDeque, os::unix::process::ExitStatusExt, time::Instant};
+
+    struct ScriptedMaster {
+        reads: VecDeque<io::Result<Vec<u8>>>,
+        writes: VecDeque<io::Result<usize>>,
+        written: Vec<u8>,
+        attempts: usize,
+        published: Rc<Cell<bool>>,
+        published_before_write: bool,
+    }
+
+    impl Read for ScriptedMaster {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let bytes = self.reads.pop_front().expect("unexpected read")?;
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    impl Write for ScriptedMaster {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.attempts += 1;
+            self.published_before_write = self.published.get();
+            let count = self.writes.pop_front().expect("unexpected write")?;
+            self.written.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct RecordingChild(Rc<RefCell<Vec<&'static str>>>);
+    impl ShellProcess for RecordingChild {
+        fn kill(&mut self) -> io::Result<()> {
+            self.0.borrow_mut().push("kill");
+            Ok(())
+        }
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            self.0.borrow_mut().push("wait");
+            Ok(ExitStatus::from_raw(0))
+        }
+    }
+
+    fn session(
+        reads: Vec<io::Result<Vec<u8>>>,
+        writes: Vec<io::Result<usize>>,
+        input: &[u8],
+    ) -> Session<ScriptedMaster, RecordingChild> {
+        Session {
+            master: ScriptedMaster {
+                reads: reads.into(),
+                writes: writes.into(),
+                written: Vec::new(),
+                attempts: 0,
+                published: Rc::new(Cell::new(false)),
+                published_before_write: false,
+            },
+            child: RecordingChild(Rc::default()),
+            screen: vt100::Parser::new(ROWS, COLS, 0),
+            input: input.to_vec(),
+        }
+    }
+
+    fn blocked() -> io::Error {
+        io::Error::from(io::ErrorKind::WouldBlock)
+    }
+
     mod positive {
         use super::*;
+
+        #[test]
+        fn output_updates_the_view_and_flushes_pending_input() {
+            let mut session = session(
+                vec![Ok(b"ready".to_vec()), Err(blocked())],
+                vec![Ok(4)],
+                b"abc\r",
+            );
+            let published = session.master.published.clone();
+            let mut rows = Vec::new();
+            let closed = session
+                .pump(|view| {
+                    rows = view.rows.clone();
+                    published.set(true);
+                })
+                .unwrap();
+            assert_eq!(rows[0], "ready");
+            assert!(!closed);
+            assert!(session.master.published_before_write);
+            assert_eq!(session.master.written, b"abc\r");
+            assert_eq!(session.input, [] as [u8; 0]);
+        }
+
+        #[test]
+        fn eof_closes_the_session() {
+            let mut session = session(vec![Ok(Vec::new())], vec![], b"pending");
+            assert!(session.pump(|_| panic!("unexpected view")).unwrap());
+            assert_eq!(session.master.attempts, 0);
+            assert_eq!(session.input, b"pending");
+        }
 
         #[test]
         fn special_keys_send_vt100_sequences() {
@@ -401,6 +499,13 @@ mod tests {
         use super::*;
 
         #[test]
+        fn a_read_error_is_returned() {
+            let mut session = session(vec![Err(io::Error::other("bad"))], vec![], b"");
+            let error = session.pump(|_| panic!("unexpected view")).unwrap_err();
+            assert_eq!(error.to_string(), "bad");
+        }
+
+        #[test]
         fn unmapped_or_non_letter_control_keys_send_nothing() {
             assert_eq!(key_bytes(0, false, false, false), None);
             assert_eq!(key_bytes(255, false, false, false), None);
@@ -422,6 +527,121 @@ mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn eio_closes_the_session() {
+            let mut session = session(
+                vec![Err(io::Error::from_raw_os_error(libc::EIO))],
+                vec![],
+                b"",
+            );
+            assert!(session.pump(|_| panic!("unexpected view")).unwrap());
+        }
+
+        #[test]
+        fn a_short_write_keeps_the_unwritten_suffix() {
+            let mut session = session(vec![Err(blocked())], vec![Ok(3)], b"0123456789");
+            assert!(!session.pump(|_| panic!("unexpected view")).unwrap());
+            assert_eq!(session.input, b"3456789");
+            assert_eq!(session.master.written, b"012");
+        }
+
+        #[test]
+        fn a_blocked_write_keeps_all_input() {
+            let mut session = session(vec![Err(blocked())], vec![Err(blocked())], b"0123456789");
+            assert!(!session.pump(|_| panic!("unexpected view")).unwrap());
+            assert_eq!(session.input, b"0123456789");
+            assert_eq!(session.master.written, [] as [u8; 0]);
+        }
+
+        #[test]
+        fn a_write_error_still_delivers_the_screen() {
+            let mut session = session(
+                vec![Ok(b"x".to_vec()), Err(blocked())],
+                vec![Err(io::Error::from_raw_os_error(libc::EIO))],
+                b"pending",
+            );
+            let published = session.master.published.clone();
+            let mut rows = Vec::new();
+            let error = session
+                .pump(|view| {
+                    rows = view.rows.clone();
+                    published.set(true);
+                })
+                .unwrap_err();
+            assert_eq!(rows[0], "x");
+            assert!(session.master.published_before_write);
+            assert_eq!(error.raw_os_error(), Some(libc::EIO));
+            assert_eq!(session.input, b"pending");
+        }
+
+        #[test]
+        fn dropping_a_session_kills_and_reaps_only_its_direct_child() {
+            let session = session(vec![], vec![], b"");
+            let calls = session.child.0.clone();
+            // Drop does not signal descendants; survival depends on job group and SIGHUP disposition.
+            drop(session);
+            assert_eq!(*calls.borrow(), ["kill", "wait"]);
+        }
+
+        struct OwnedChild {
+            child: Child,
+            deadline: Instant,
+            reaped: Rc<Cell<bool>>,
+        }
+        impl ShellProcess for OwnedChild {
+            fn kill(&mut self) -> io::Result<()> {
+                self.child.kill()
+            }
+            fn wait(&mut self) -> io::Result<ExitStatus> {
+                loop {
+                    if let Some(status) = self.child.try_wait()? {
+                        self.reaped.set(true);
+                        return Ok(status);
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "child deadline"));
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if !self.reaped.get() {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                }
+            }
+        }
+
+        #[test]
+        fn dropping_a_session_reaps_a_real_child() {
+            let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let reaped = Rc::new(Cell::new(false));
+            let session = Session {
+                master: ScriptedMaster {
+                    reads: VecDeque::new(),
+                    writes: VecDeque::new(),
+                    written: Vec::new(),
+                    attempts: 0,
+                    published: Rc::new(Cell::new(false)),
+                    published_before_write: false,
+                },
+                child: OwnedChild {
+                    child,
+                    deadline,
+                    reaped: reaped.clone(),
+                },
+                screen: vt100::Parser::new(ROWS, COLS, 0),
+                input: Vec::new(),
+            };
+            drop(session);
+            assert!(reaped.get(), "child was not reaped before the deadline");
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
 
         #[test]
         fn poll_timeout_is_capped_while_input_is_pending() {
