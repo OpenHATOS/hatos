@@ -78,3 +78,7 @@ pub(crate) fn write_index(index: &mut gix::index::File) -> Result<()> {
 #[allow(dead_code)]
 #[path = "net/http.rs"]
 mod net_http;
+
+#[allow(dead_code)]
+#[path = "net/safe_tree.rs"]
+mod net_safe_tree;
