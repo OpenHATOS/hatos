@@ -339,7 +339,7 @@ mod tests {
         ]);
         std::fs::write(
             dir.join("ext"),
-            "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+            "subjectAltName=IP:127.0.0.1,DNS:certificate-sentinel.invalid\nextendedKeyUsage=serverAuth\n",
         )
         .unwrap();
         openssl(&[
@@ -432,14 +432,18 @@ mod tests {
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
         assert!(err.contains("issuer is unknown"), "{err}");
-        let wrong = format!("https://localhost:{}/", addr.port());
+        let wrong = format!("https://localhost:{}/url-sentinel", addr.port());
         let mut response = Client::with_test_root(ca.as_ref())
             .get(&wrong, "", std::iter::empty::<&str>())
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
         assert!(err.contains("hostname mismatch"), "{err}");
         assert!(
-            !err.contains("127.0.0.2") && !err.contains("127.0.0.1") && !err.contains("localhost"),
+            !err.contains("127.0.0.2")
+                && !err.contains("127.0.0.1")
+                && !err.contains("localhost")
+                && !err.contains("certificate-sentinel")
+                && !err.contains("url-sentinel"),
             "{err}"
         );
         let mut response = Client::with_test_root(ca.as_ref())
