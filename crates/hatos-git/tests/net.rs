@@ -387,3 +387,36 @@ fn clone_ignores_worktree_and_index_overrides() {
     assert!(std::fs::read_dir(outside).unwrap().next().is_none());
     assert_eq!(std::fs::read(index).unwrap(), b"sentinel");
 }
+
+#[test]
+fn clone_refuses_shared_parent_without_sticky_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    for mode in [0o770, 0o707] {
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["clone", "http://127.0.0.1:1/repo", "dest"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains(
+            "clone parent directory is writable by group or others without the sticky bit"
+        ));
+        assert!(!tmp.path().join("dest").exists());
+    }
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_hgit"))
+        .current_dir(tmp.path())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["clone", "http://127.0.0.1:1/repo", "dest"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("clone parent directory is writable"));
+}

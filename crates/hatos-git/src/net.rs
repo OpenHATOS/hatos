@@ -697,6 +697,12 @@ pub fn clone(
     let parent = dest
         .parent()
         .ok_or_else(|| Error::msg("destination has no parent"))?;
+    let parent_mode = std::fs::metadata(parent)?.permissions().mode();
+    if parent_mode & 0o022 != 0 && parent_mode & 0o1000 == 0 {
+        return Err(Error::msg(
+            "clone parent directory is writable by group or others without the sticky bit",
+        ));
+    }
     let container = tempfile::Builder::new()
         .prefix(".hgit-clone-")
         .tempdir_in(parent)?

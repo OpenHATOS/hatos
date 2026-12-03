@@ -93,6 +93,9 @@ session inside the QEMU guest.
 - Clone refuses unsafe trees and submodules. Fetch warns on unsafe commit tips, including annotated tags;
   later checkout does not yet perform this preflight. SHA-1 only; pack indexing
   is single-threaded and memory grows with object count.
+- Clone refuses a parent directory writable by group or others unless it has
+  the sticky bit. This reduces exposure but does not prevent replacement by the
+  directory owner, the same user, or privileged processes.
 - Clone checks staging and existing destination directory identities before
   publication or recursive cleanup. Operations are not fully handle-relative;
   concurrent replacement between a check and a path operation remains possible.
