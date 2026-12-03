@@ -158,6 +158,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
             usb_pwr
         );
     }
+    drivers::dwc2::init(board.dwc2_base);
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",

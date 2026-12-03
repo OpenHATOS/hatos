@@ -434,3 +434,24 @@ buffer) and DTB discovery for `brcm,bcm2835-mbox` and `brcm,bcm2708-usb`
     USB domain power stabilization takes ~200+ ms, whereas QEMU replies
     instantly). Raised mailbox response timeout to 1000 ms (matching Linux
     `bcm2835-mailbox.c`).
+
+---
+
+## 2026-12-03 01:33 EST — Synopsys DWC2 USB 2.0 Host & LAN9514 Hub Enumeration Verified on Pi 3 B!
+
+Wrote a bare-metal Synopsys DWC2 Internal-DMA USB 2.0 host driver + USB Hub
+enumerator (`drivers/dwc2.rs`) from scratch and deployed it over our 1.89 s HIL
+rig. It enumerated the physical Raspberry Pi 3 B USB tree on the **first try**:
+
+```text
+mbox: mac=b8:27:eb:0f:5f:2e temp=34862mC usb_pwr=Some(true)
+usb: DWC2 id=0x4f54280a root_enabled=true speed=0
+usb: root addr=1 vid=0x0424 pid=0x9514 class=0x09
+usb: port=1 addr=2 vid=0x0424 pid=0xec00 class=0xff bulk_in=1(512) bulk_out=2(512)
+```
+
+- Raising the VideoCore Mailbox timeout to 1000 ms fixed `usb_pwr=Some(true)`.
+- DWC2 `0x4f54280a` brought up High Speed (`480 Mbps`) on root port, assigned
+  `addr=1` to the onboard SMSC LAN9514 hub (`0424:9514`), powered all 5 ports,
+  reset Port 1, and enumerated the onboard **SMSC9514 Ethernet NIC** (`0424:ec00`,
+  Bulk IN EP 1 MPS 512, Bulk OUT EP 2 MPS 512) at `addr=2`.
