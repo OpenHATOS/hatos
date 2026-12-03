@@ -243,11 +243,12 @@ setup, checks, and the pull request process. Please follow the
 described in [SECURITY.md](SECURITY.md).
 
 Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
-`.coderabbit.yaml`, "chill" profile) and scanned by SonarQube
-(`sonar-project.properties` and `.github/workflows/sonarqube.yml`). The scan needs
-the repository secrets `SONAR_TOKEN` and `SONAR_HOST_URL`, and the CodeRabbit
+`.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
+(`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan needs
+the repository secret `SONAR_TOKEN`, a SonarCloud project under the
+`kerryhatcher` organization, and the CodeRabbit
 GitHub app must be installed on the repository. Neither service has been run
-against this repository yet; the SonarQube Rust analysis and Clippy import
+against this repository yet; the SonarCloud Rust analysis and Clippy import
 property are untested.
 
 Questions and bug reports go to
