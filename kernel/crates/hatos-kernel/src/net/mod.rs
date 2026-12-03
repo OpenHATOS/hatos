@@ -346,6 +346,9 @@ pub struct InetSocket {
     pub remote: Option<([u8; 4], u16)>,
     pub listening_port: Option<u16>,
     pub rcv_timeout_ns: Option<u64>,
+    pub snd_timeout_ns: Option<u64>,
+    connecting: bool,
+    last_error: i32,
 }
 
 impl InetSocket {
@@ -371,6 +374,9 @@ impl InetSocket {
             remote: None,
             listening_port: None,
             rcv_timeout_ns: None,
+            snd_timeout_ns: None,
+            connecting: false,
+            last_error: 0,
         })
     }
 
@@ -467,6 +473,9 @@ impl InetSocket {
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
             rcv_timeout_ns: None,
+            snd_timeout_ns: None,
+            connecting: false,
+            last_error: 0,
         };
         Ok((accepted, peer_ip, peer_port))
     }
@@ -500,7 +509,31 @@ impl InetSocket {
             .connect(cx, remote, local_port)
             .map_err(|_| -errno::ENETUNREACH)?;
         stack.poll_once();
-        Ok(stack.sockets.get::<tcp::Socket>(handle).may_send())
+        let ready = stack.sockets.get::<tcp::Socket>(handle).may_send();
+        self.connecting = !ready;
+        self.last_error = 0;
+        Ok(ready)
+    }
+
+    /// Return and clear pending socket error (`SO_ERROR`) for non-blocking `connect`.
+    pub fn take_error(&mut self) -> i32 {
+        if self.connecting {
+            let mut guard = NET.lock();
+            if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
+                stack.poll_once();
+                let tcp_sock = stack.sockets.get::<tcp::Socket>(handle);
+                if tcp_sock.may_send() {
+                    self.connecting = false;
+                    self.last_error = 0;
+                } else if tcp_sock.state() == tcp::State::Closed {
+                    self.connecting = false;
+                    self.last_error = 111; // ECONNREFUSED
+                }
+            }
+        }
+        let err = self.last_error;
+        self.last_error = 0;
+        err
     }
 
     /// Check TCP handshake completion (`Ok(true)` connected, `Ok(false)` pending, `Err` failed).
@@ -610,7 +643,7 @@ impl InetSocket {
 
     /// Compute `poll`/`ppoll` readiness bits for this `AF_INET` socket.
     #[must_use]
-    pub fn poll_events(&self, events: i16) -> i16 {
+    pub fn poll_events(&mut self, events: i16) -> i16 {
         let mut guard = NET.lock();
         let Some(stack) = guard.as_mut() else {
             return 0;
@@ -630,9 +663,19 @@ impl InetSocket {
             }
         } else {
             let tcp_sock = stack.sockets.get::<tcp::Socket>(handle);
+            if self.connecting {
+                if tcp_sock.may_send() {
+                    self.connecting = false;
+                    self.last_error = 0;
+                } else if tcp_sock.state() == tcp::State::Closed {
+                    self.connecting = false;
+                    self.last_error = 111; // ECONNREFUSED
+                    return poll::POLLOUT | poll::POLLERR | poll::POLLHUP;
+                }
+            }
             if (events & poll::POLLIN) != 0
                 && (tcp_sock.can_recv()
-                    || !tcp_sock.may_recv()
+                    || (!self.connecting && !tcp_sock.may_recv())
                     || (self.listening_port.is_some()
                         && tcp_sock.is_active()
                         && tcp_sock.state() != tcp::State::Listen))

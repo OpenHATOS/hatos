@@ -83,19 +83,21 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
-        nr::CLONE => sys_clone(frame, args[0], args[1], args[3], args[4]),
+        nr::CLONE => sys_clone(frame, args[0], args[1], args[2], args[3], args[4]),
         nr::WAIT4 => sys_wait4(args[0], args[1], args[2]),
         nr::KILL => sys_kill(args[0], args[1]),
         nr::TKILL | nr::TGKILL => sys_tgkill(args[0], args[1]),
         nr::SETPGID => sys_setpgid(args[0], args[1]),
         nr::GETPGID => sys_getpgid(args[0]),
         nr::SETSID => sched::setsid().map_or_else(|e| e, i64::from),
-        nr::GETPID | nr::GETTID => i64::from(sched::current_pid()),
+        nr::GETPID => sched::with_current(|t| i64::from(t.tgid)).unwrap_or(0),
+        nr::GETTID => i64::from(sched::current_pid()),
         nr::GETPPID => sched::with_current(|t| i64::from(t.ppid)).unwrap_or(0),
         nr::SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         nr::NANOSLEEP => sys_nanosleep(args[0]),
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(args[1], args[2]),
-        nr::CLOCK_GETTIME => sys_clock_gettime(args[1]),
+        nr::CLOCK_SETTIME => sys_clock_settime(args[0], args[1]),
+        nr::CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
         nr::FUTEX => sys_futex(args[0], args[1], args[2], args[3]),
         nr::SCHED_YIELD => {
             sched::yield_now();
@@ -106,6 +108,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
         nr::FCHMOD
+        | nr::SYNC
+        | nr::PRCTL
         | nr::MADVISE
         | nr::SET_ROBUST_LIST
         | nr::RT_SIGACTION
@@ -183,8 +187,8 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     0
 }
 
-fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, tls: u64, ctid: u64) -> i64 {
-    sched::clone_current(frame, flags, stack, tls, ctid).map_or_else(|e| e, i64::from)
+fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64 {
+    sched::clone_current(frame, flags, stack, ptid, tls, ctid).map_or_else(|e| e, i64::from)
 }
 
 fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64, envp_va: u64) -> Result<(), i64> {
@@ -303,16 +307,16 @@ fn sys_clock_nanosleep(flags: u64, req_va: u64) -> i64 {
 fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
     let cmd = op & 0x7f;
     match cmd {
-        0 => {
-            // FUTEX_WAIT
+        0 | 9 => {
+            // FUTEX_WAIT / FUTEX_WAIT_BITSET
             let Ok(raw) = uaccess::read_user_bytes::<4>(uaddr) else {
                 return -errno::EFAULT;
             };
-            let current = u64::from(u32::from_le_bytes(raw));
-            if current != (val & 0xffff_ffff) {
+            let expected = val & 0xffff_ffff;
+            if u64::from(u32::from_le_bytes(raw)) != expected {
                 return -errno::EAGAIN;
             }
-            if timeout_va != 0
+            let deadline = if timeout_va != 0
                 && let Ok(t) = uaccess::read_user_bytes::<16>(timeout_va)
             {
                 let sec = i64::from_le_bytes(t[0..8].try_into().unwrap_or_default());
@@ -322,13 +326,31 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
                     .cast_unsigned()
                     .saturating_mul(1_000_000_000)
                     .saturating_add(nsec.max(0).cast_unsigned());
-                sched::sleep_ns(dur);
+                Some(if cmd == 9 {
+                    dur
+                } else {
+                    drivers::timer::uptime_ns().saturating_add(dur)
+                })
             } else {
-                sched::sleep_ns(5_000_000);
+                None
+            };
+            loop {
+                sched::check_pending_signals();
+                let Ok(now_raw) = uaccess::read_user_bytes::<4>(uaddr) else {
+                    return -errno::EFAULT;
+                };
+                if u64::from(u32::from_le_bytes(now_raw)) != expected {
+                    return 0;
+                }
+                if let Some(end) = deadline
+                    && drivers::timer::uptime_ns() >= end
+                {
+                    return -errno::ETIMEDOUT;
+                }
+                sched::sleep_ns(2_000_000);
             }
-            0
         }
-        1 => 1, // FUTEX_WAKE
+        1 | 10 => 1, // FUTEX_WAKE / FUTEX_WAKE_BITSET
         _ => -errno::ENOSYS,
     }
 }
@@ -363,8 +385,31 @@ fn sys_sched_getaffinity(cpusetsize: u64, mask_va: u64) -> i64 {
     uaccess::copy_to_user(mask_va, &mask.to_le_bytes()).map_or_else(|e| e, |()| 8)
 }
 
-fn sys_clock_gettime(tp_va: u64) -> i64 {
-    let ns = drivers::timer::uptime_ns();
+fn sys_clock_settime(clock_id: u64, tp_va: u64) -> i64 {
+    let Ok(raw) = uaccess::read_user_bytes::<16>(tp_va) else {
+        return -errno::EFAULT;
+    };
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return -errno::EINVAL;
+    }
+    if clock_id == 0 {
+        let unix_ns = sec
+            .cast_unsigned()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec.cast_unsigned());
+        drivers::timer::set_realtime_ns(unix_ns);
+    }
+    0
+}
+
+fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
+    let ns = if clock_id == 0 {
+        drivers::timer::realtime_ns()
+    } else {
+        drivers::timer::uptime_ns()
+    };
     let ts = Timespec {
         tv_sec: (ns / 1_000_000_000).cast_signed(),
         tv_nsec: (ns % 1_000_000_000).cast_signed(),

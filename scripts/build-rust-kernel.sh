@@ -7,7 +7,17 @@ mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
 cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
-cargo build --locked --release --target aarch64-unknown-linux-musl --workspace
+# Guest crates with vendored C dependencies (ring, fff-search) need target musl headers.
+guest_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
+guest_packages=(
+    -p hatos-init -p hatos-console -p hatosctl -p hatos-net
+    -p hatos-sshd -p hatos-shell
+)
+if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
+    guest_packages+=(-p hatos-compositor -p hatos-ui)
+fi
+HATOS_ZIG="$guest_zig" CC_aarch64_unknown_linux_musl="$root/scripts/guest-zig-cc" \
+    cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 
 cat > "$root/build/initramfs.list" <<LIST
@@ -20,13 +30,12 @@ file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
 file /etc/resolv.conf $root/config/resolv.conf 644 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
+dir /tmp 1777 0 0
 dir /bin 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
-file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
-file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
 file /bin/hatos-shell $root/target/aarch64-unknown-linux-musl/release/hatos-shell 755 0 0
 dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
@@ -34,9 +43,24 @@ dir /proc 755 0 0
 dir /sys 755 0 0
 file /init $root/build/rootfs/init 755 0 0
 LIST
+if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
+    cat >> "$root/build/initramfs.list" <<LIST
+file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
+file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
+LIST
+fi
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done
+if [[ -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
+    tls=$(realpath -e -- "$HATOS_JOURNAL_TLS_DIR")
+    cat >> "$root/build/initramfs.list" <<LIST
+dir /etc/hatos/syslog 700 0 0
+file /etc/hatos/syslog/ca.pem $tls/ca.pem 600 0 0
+file /etc/hatos/syslog/client.pem $tls/client.pem 600 0 0
+file /etc/hatos/syslog/client.key $tls/client.key 600 0 0
+LIST
+fi
 
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 

@@ -7,7 +7,7 @@
 use crate::{arch, drivers};
 use core::{
     arch::asm,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicI64, AtomicU64, Ordering},
 };
 
 /// Kernel scheduler tick rate in Hz.
@@ -15,6 +15,7 @@ pub const TICK_HZ: u64 = 100;
 
 static BOOT_CNT: AtomicU64 = AtomicU64::new(0);
 static TICKS_PER_IRQ: AtomicU64 = AtomicU64::new(625_000);
+static REALTIME_OFFSET_NS: AtomicI64 = AtomicI64::new(0);
 
 /// Record the boot-time counter baseline and compute tick interval from `CNTFRQ_EL0`.
 pub fn init_global() {
@@ -69,4 +70,19 @@ pub fn uptime_ns() -> u64 {
     let freq = u128::from(arch::cntfrq_el0().max(1));
     let ticks = u128::from(uptime_ticks());
     u64::try_from((ticks * 1_000_000_000) / freq).unwrap_or(u64::MAX)
+}
+
+/// Set the `CLOCK_REALTIME` wall clock to `unix_ns` nanoseconds since the Unix epoch.
+pub fn set_realtime_ns(unix_ns: u64) {
+    let mono = uptime_ns().cast_signed();
+    let offset = unix_ns.cast_signed().wrapping_sub(mono);
+    REALTIME_OFFSET_NS.store(offset, Ordering::Release);
+}
+
+/// Current `CLOCK_REALTIME` nanoseconds since the Unix epoch.
+#[must_use]
+pub fn realtime_ns() -> u64 {
+    let mono = uptime_ns().cast_signed();
+    let offset = REALTIME_OFFSET_NS.load(Ordering::Acquire);
+    mono.wrapping_add(offset).max(0).cast_unsigned()
 }

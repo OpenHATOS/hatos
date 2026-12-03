@@ -48,6 +48,7 @@ pub enum TaskState {
 /// A single schedulable process/thread owning a pinned kernel stack and `CpuContext`.
 pub struct Task {
     pub pid: u32,
+    pub tgid: u32,
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
@@ -241,6 +242,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     sched.next_pid += 1;
     let task = Box::new(Task {
         pid,
+        tgid: pid,
         ppid: 0,
         pgid: pid,
         sid: pid,
@@ -267,6 +269,7 @@ pub fn clone_current(
     parent_frame: &TrapFrame,
     flags: u64,
     child_stack: u64,
+    parent_tid_va: u64,
     tls: u64,
     child_tid_va: u64,
 ) -> Result<u32, i64> {
@@ -274,6 +277,7 @@ pub fn clone_current(
     let (
         parent_vm,
         parent_fds,
+        inherited_tgid,
         inherited_ppid,
         inherited_group,
         inherited_session,
@@ -286,6 +290,7 @@ pub fn clone_current(
         (
             parent.vm.clone(),
             parent.fds.clone(),
+            parent.tgid,
             parent.ppid,
             parent.pgid,
             parent.sid,
@@ -334,9 +339,15 @@ pub fn clone_current(
             .lock()
             .write_user_bytes(child_tid_va, &child_pid.to_le_bytes());
     }
+    if (flags & proc::CLONE_PARENT_SETTID) != 0 && parent_tid_va != 0 {
+        let _ = child_vm
+            .lock()
+            .write_user_bytes(parent_tid_va, &child_pid.to_le_bytes());
+    }
 
     let task = Box::new(Task {
         pid: child_pid,
+        tgid: if share_vm { inherited_tgid } else { child_pid },
         ppid: if share_vm { inherited_ppid } else { caller_id },
         pgid: inherited_group,
         sid: inherited_session,
@@ -401,16 +412,24 @@ pub fn exec_current(
     Ok(())
 }
 
-/// Terminate the calling process, reparent orphans to PID 1, close its FDs, and switch away.
+/// Terminate the calling process or thread, cleaning up FDs for process leaders only.
 pub fn exit_current(wait_status: i32) -> ! {
     let pid = current_pid();
+    let (is_subthread, clear_tid) =
+        with_current(|t| (t.pid != t.tgid, t.clear_child_tid)).unwrap_or((false, 0));
     if pid == 1 {
         kprintln!("HATOS-kernel: PID 1 attempted to exit (status={wait_status:#x}); halting");
         arch::halt_forever();
     }
 
-    // Release FDs immediately so pipes/sockets see EOF even before parent calls `wait4`.
-    if let Some(fds) = current_fds() {
+    if clear_tid != 0
+        && let Some(vm) = current_vm()
+    {
+        let _ = vm.lock().write_user_bytes(clear_tid, &0u32.to_le_bytes());
+    }
+
+    // Release FDs immediately for process leaders; subthreads share their leader's FdTable.
+    if !is_subthread && let Some(fds) = current_fds() {
         fds.lock().clear();
     }
 
@@ -419,19 +438,21 @@ pub fn exit_current(wait_status: i32) -> ! {
         pmap::clear_boot_identity_map(empty_ttbr0);
     }
 
-    // Reparent children to PID 1, mark Zombie, and switch permanently back to scheduler.
+    // Reparent children to PID 1 (for process leaders), mark Zombie, and switch away.
     let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
     let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
     // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
     let sched = unsafe { &mut *sched_ptr };
-    for child in sched.tasks.values_mut() {
-        if child.ppid == pid {
-            child.ppid = 1;
+    if !is_subthread {
+        for child in sched.tasks.values_mut() {
+            if child.ppid == pid {
+                child.ppid = 1;
+            }
         }
     }
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
         task.state = TaskState::Zombie(wait_status);
-        // Free user pages now that TTBR0_EL1 has been switched to `empty_ttbr0`.
+        // Drop our Arc reference to the user VmSpace now that TTBR0_EL1 is empty_ttbr0.
         if let Some(empty_vm) = VmSpace::new() {
             task.vm = Arc::new(IrqSpinLock::new(empty_vm));
         }
@@ -466,7 +487,7 @@ pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> 
             let mut has_child = false;
             let mut zombie: Option<(u32, i32)> = None;
             for task in sched.tasks.values() {
-                if task.ppid != parent_pid {
+                if task.ppid != parent_pid || task.pid != task.tgid {
                     continue;
                 }
                 let matches = match target_pid {

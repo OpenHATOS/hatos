@@ -1094,6 +1094,38 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
     revents
 }
 
+/// Optional receive timeout configured on a socket descriptor (`SO_RCVTIMEO`).
+#[must_use]
+pub fn file_rcv_timeout_ns(file: &OpenFile) -> Option<u64> {
+    let target = {
+        let guard = file.object.lock();
+        match &*guard {
+            FileObject::UnixSocket(u) => Some((Some(u.clone()), None)),
+            FileObject::InetSocket(s) => Some((None, Some(s.clone()))),
+            _ => None,
+        }
+    };
+    match target {
+        Some((Some(u), _)) => u.lock().rcv_timeout_ns,
+        Some((_, Some(s))) => s.lock().rcv_timeout_ns,
+        _ => None,
+    }
+}
+
+/// Optional send timeout configured on a socket descriptor (`SO_SNDTIMEO`).
+#[must_use]
+pub fn file_snd_timeout_ns(file: &OpenFile) -> Option<u64> {
+    let inet = {
+        let guard = file.object.lock();
+        if let FileObject::InetSocket(s) = &*guard {
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    inet.and_then(|s| s.lock().snd_timeout_ns)
+}
+
 /// Nonblocking read from an open file (`read` retries via scheduler yield if `-EAGAIN`).
 ///
 /// # Errors

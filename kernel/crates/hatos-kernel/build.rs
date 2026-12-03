@@ -19,4 +19,7 @@ fn main() {
         println!("cargo:rustc-cfg=has_initramfs");
     }
     println!("cargo:rerun-if-env-changed=HATOS_INITRAMFS_CPIO");
+    let extra_cmdline = env::var("HATOS_EXTRA_CMDLINE").unwrap_or_default();
+    println!("cargo:rustc-env=HATOS_EXTRA_CMDLINE={extra_cmdline}");
+    println!("cargo:rerun-if-env-changed=HATOS_EXTRA_CMDLINE");
 }

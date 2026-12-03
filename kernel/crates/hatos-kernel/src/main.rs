@@ -136,6 +136,48 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     drivers::rng::init(board.rng_base);
     drivers::watchdog::init(board.pm_base);
+    init_network_stack(&board);
+    arch::smp::boot_secondary_cpus(&board);
+    kprintln!(
+        "smp: online_cpus={} ticks=[{}, {}, {}, {}]",
+        arch::smp::online_count(),
+        arch::smp::cpu(0).timer_ticks.load(Ordering::Relaxed),
+        arch::smp::cpu(1).timer_ticks.load(Ordering::Relaxed),
+        arch::smp::cpu(2).timer_ticks.load(Ordering::Relaxed),
+        arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
+    );
+
+    let initramfs_bytes = if !INITRAMFS.is_empty() {
+        INITRAMFS
+    } else if let Some(ext) = read_initrd_slice(board.initrd) {
+        kprintln!(
+            "vfs: using external initrd at {:#x} ({} KiB)",
+            board.initrd.base,
+            board.initrd.size / 1024
+        );
+        ext
+    } else {
+        &[]
+    };
+    let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
+    let full_cmdline = if extra_cmdline.is_empty() {
+        alloc::string::String::from(board.bootargs.as_str())
+    } else if board.bootargs.as_str().is_empty() {
+        alloc::string::String::from(extra_cmdline)
+    } else {
+        alloc::format!("{} {extra_cmdline}", board.bootargs.as_str())
+    };
+    let entries = vfs::init(initramfs_bytes, &full_cmdline);
+    kprintln!("vfs: unpacked {} initramfs entries", entries);
+
+    sched::init(empty_ttbr0);
+    sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);
+    sched::mark_ready();
+    kprintln!("sched: starting PID 1 (/init)");
+    sched::run_scheduler_loop(0)
+}
+
+fn init_network_stack(board: &BoardInfo) {
     drivers::mailbox::init(board.mailbox_base);
     let mac = drivers::mailbox::get_board_mac();
     let temp_mc = drivers::mailbox::get_temperature_millicelsius();
@@ -162,36 +204,6 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     drivers::dwc2::init(board.dwc2_base);
     drivers::smsc95xx::init(mac);
     net::init();
-    arch::smp::boot_secondary_cpus(&board);
-    kprintln!(
-        "smp: online_cpus={} ticks=[{}, {}, {}, {}]",
-        arch::smp::online_count(),
-        arch::smp::cpu(0).timer_ticks.load(Ordering::Relaxed),
-        arch::smp::cpu(1).timer_ticks.load(Ordering::Relaxed),
-        arch::smp::cpu(2).timer_ticks.load(Ordering::Relaxed),
-        arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
-    );
-
-    let initramfs_bytes = if !INITRAMFS.is_empty() {
-        INITRAMFS
-    } else if let Some(ext) = read_initrd_slice(board.initrd) {
-        kprintln!(
-            "vfs: using external initrd at {:#x} ({} KiB)",
-            board.initrd.base,
-            board.initrd.size / 1024
-        );
-        ext
-    } else {
-        &[]
-    };
-    let entries = vfs::init(initramfs_bytes, board.bootargs.as_str());
-    kprintln!("vfs: unpacked {} initramfs entries", entries);
-
-    sched::init(empty_ttbr0);
-    sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);
-    sched::mark_ready();
-    kprintln!("sched: starting PID 1 (/init)");
-    sched::run_scheduler_loop(0)
 }
 
 fn log_board(board: &BoardInfo) {

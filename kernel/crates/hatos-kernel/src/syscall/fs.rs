@@ -70,6 +70,8 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
     };
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
     let mut kbuf = vec![0u8; len];
+    let deadline = vfs::file_rcv_timeout_ns(&entry.file)
+        .map(|ns| crate::drivers::timer::uptime_ns().saturating_add(ns));
     loop {
         sched::check_pending_signals();
         match vfs::try_read_file(&entry.file, &mut kbuf) {
@@ -80,6 +82,11 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
                 return i64::try_from(n).unwrap_or(i64::MAX);
             }
             Err(e) if e == -errno::EAGAIN && !entry.file.is_nonblocking() => {
+                if let Some(end) = deadline
+                    && crate::drivers::timer::uptime_ns() >= end
+                {
+                    return -errno::EAGAIN;
+                }
                 sched::sleep_ns(2_000_000);
             }
             Err(err) => return err,
@@ -102,11 +109,18 @@ pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
     }
+    let deadline = vfs::file_snd_timeout_ns(&entry.file)
+        .map(|ns| crate::drivers::timer::uptime_ns().saturating_add(ns));
     loop {
         sched::check_pending_signals();
         match vfs::try_write_file(&entry.file, &kbuf) {
             Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
             Err(e) if e == -errno::EAGAIN && !entry.file.is_nonblocking() => {
+                if let Some(end) = deadline
+                    && crate::drivers::timer::uptime_ns() >= end
+                {
+                    return -errno::EAGAIN;
+                }
                 sched::sleep_ns(2_000_000);
             }
             Err(err) => return err,

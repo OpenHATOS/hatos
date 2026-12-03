@@ -386,11 +386,20 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
             } else {
                 None
             };
+            let deadline = inet
+                .lock()
+                .snd_timeout_ns
+                .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
                 match inet.lock().try_send(&kbuf, dest) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
+                        if let Some(end) = deadline
+                            && drivers::timer::uptime_ns() >= end
+                        {
+                            return -errno::EAGAIN;
+                        }
                         sched::sleep_ns(2_000_000);
                     }
                     Err(e) => return e,
@@ -526,9 +535,9 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen:
         Ok(v) => v,
         Err(e) => return e,
     };
-    // SOL_SOCKET = 1, SO_RCVTIMEO = 20 (timeval: { tv_sec: i64, tv_usec: i64 }).
+    // SOL_SOCKET = 1, SO_RCVTIMEO = 20, SO_SNDTIMEO = 21.
     if level == 1
-        && optname == 20
+        && (optname == 20 || optname == 21)
         && optlen >= 16
         && optval_va != 0
         && let Ok(raw) = uaccess::read_user_bytes::<16>(optval_va)
@@ -546,19 +555,39 @@ pub fn sys_setsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen:
             None
         };
         match sock {
-            AnySocket::Unix(u) => u.lock().rcv_timeout_ns = timeout,
-            AnySocket::Inet(inet) => inet.lock().rcv_timeout_ns = timeout,
+            AnySocket::Unix(u) => {
+                if optname == 20 {
+                    u.lock().rcv_timeout_ns = timeout;
+                }
+            }
+            AnySocket::Inet(inet) => {
+                let mut guard = inet.lock();
+                if optname == 20 {
+                    guard.rcv_timeout_ns = timeout;
+                } else {
+                    guard.snd_timeout_ns = timeout;
+                }
+            }
         }
     }
     0
 }
 
-pub fn sys_getsockopt(fd: u64, _level: u64, _optname: u64, optval_va: u64, optlen_va: u64) -> i64 {
-    if get_socket(fd).is_err() {
+pub fn sys_getsockopt(fd: u64, level: u64, optname: u64, optval_va: u64, optlen_va: u64) -> i64 {
+    let Ok((_, sock)) = get_socket(fd) else {
         return -errno::ENOTSOCK;
-    }
+    };
+    let val = if level == 1 && optname == 4 {
+        // SOL_SOCKET / SO_ERROR
+        match sock {
+            AnySocket::Unix(_) => 0,
+            AnySocket::Inet(inet) => inet.lock().take_error(),
+        }
+    } else {
+        0
+    };
     if optval_va != 0 && optlen_va != 0 {
-        let _ = uaccess::copy_to_user(optval_va, &0i32.to_le_bytes());
+        let _ = uaccess::copy_to_user(optval_va, &val.to_le_bytes());
         let _ = uaccess::copy_to_user(optlen_va, &4u32.to_le_bytes());
     }
     0
