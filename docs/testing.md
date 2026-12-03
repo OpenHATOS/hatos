@@ -83,7 +83,7 @@ guest boot or service behavior in QEMU.
 
 The `hatosctl` tests exercise command parsing, status rendering, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
-removes a stale socket at its PID-derived path before binding.
+removes a stale socket at its PID-derived path before binding; other entry types are preserved and reported.
 
 Network host tests cover interface-name validation, ioctl argument encoding,
 missing-interface failures, and TCP/UDP probes using loopback fixtures with a

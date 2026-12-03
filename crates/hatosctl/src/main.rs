@@ -1,7 +1,7 @@
 use hatos_service::{RUNTIME, Request, Response};
 use std::{
     io,
-    os::unix::net::UnixDatagram,
+    os::unix::{fs::FileTypeExt, net::UnixDatagram},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -51,8 +51,19 @@ fn run_with(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let request = parse(args)?;
     let path = runtime.join(format!("client-{}.sock", std::process::id()));
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_socket() => match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        },
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("unexpected entry at {}", path.display()),
+            )
+            .into());
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
@@ -235,6 +246,14 @@ mod tests {
     }
     mod robustness {
         use super::*;
+        #[test]
+        fn regular_file_at_client_path_is_preserved() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = client_path(dir.path());
+            std::fs::write(&path, "keep").unwrap();
+            assert!(run_with(dir.path(), &[], Duration::from_secs(1)).is_err());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
+        }
         #[test]
         fn stale_client_socket_does_not_block_the_next_run() {
             let dir = tempfile::tempdir().unwrap();
