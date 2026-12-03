@@ -792,6 +792,32 @@ mod tests {
         }
 
         #[test]
+        fn frame_without_window_is_ignored_and_peer_remains_healthy() {
+            let mut s = TestSession::new("missing");
+            let peer = s.peer("healthy");
+            s.state.windows.remove(&s.id);
+            let q = s.queue.handle();
+            let surface = s.events.compositor.as_ref().unwrap().create_surface(&q, ());
+            let _callback = surface.frame(&q, ());
+            surface.commit();
+            s.pump().unwrap();
+            assert_eq!(s.events.frames, 0);
+            assert_eq!(s.state.frame_count, 0);
+            assert_eq!(s.state.damage, [] as [Rect; 0]);
+            assert!(!s.state.windows.contains_key(&s.id));
+            let mut peer = peer;
+            let (surface, xdg) = peer.surface();
+            s.connection = peer.connection;
+            s.queue = peer.queue;
+            s.events = peer.events;
+            s.id = peer.id;
+            s.pump().unwrap();
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            assert_eq!(s.events.frames, 1);
+            assert_eq!(s.state.frame_count, 1);
+        }
+
+        #[test]
         fn client_with_no_window_entry_gets_unknown_session() {
             let mut s = TestSession::new("bad");
             let peer = s.peer("healthy");
