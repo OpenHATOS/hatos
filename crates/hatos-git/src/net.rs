@@ -781,8 +781,10 @@ pub fn clone(
             if same_directory(&container, &container_identity) {
                 let _ = std::fs::remove_dir(&container);
             }
+            let repo = gix::open_opts(&dest, clone_options())?;
+            check_clone_paths(&repo, &dest)?;
             Ok(CloneOutcome {
-                repo: gix::open_opts(&dest, clone_options())?,
+                repo,
                 directory: dest,
                 branch,
             })
