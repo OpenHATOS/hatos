@@ -340,6 +340,9 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
     ) {
         let id = client.id();
         let Some(window) = state.windows.get_mut(&id) else {
+            if let wl_surface::Request::Frame { callback } = req {
+                init.init(callback, ());
+            }
             return;
         };
         match req {
