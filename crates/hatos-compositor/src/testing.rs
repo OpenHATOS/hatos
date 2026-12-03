@@ -904,18 +904,24 @@ mod tests {
             other.frame(&peer.queue.handle(), ());
             s.pump_peer(&mut peer).unwrap();
             assert_eq!(s.state.windows[&peer.id].callbacks.len(), 1);
+            let server_surface = s.state.windows[&peer.id].surface.clone().unwrap();
+            assert!(server_surface.is_alive());
             drop(other);
             drop(peer);
+            while server_surface.is_alive() {
+                assert!(Instant::now() < s.deadline, "disconnect deadline exceeded");
+                s.pump().unwrap();
+            }
+            assert!(!server_surface.is_alive());
+            let frames_before = s.state.frame_count;
+            let callbacks_before = s.events.frames;
+            let buffer = s.shm_buffer(cs::Format::Rgb565);
+            surface.attach(Some(&buffer), 0, 0);
+            surface.frame(&s.queue.handle(), ());
+            surface.commit();
             s.pump().unwrap();
-            let mut framebuffer = vec![0; hatos_graphics::FRAME_BYTES];
-            output::present(
-                &mut framebuffer,
-                s.state.windows[&s.id].pixels.as_ref().unwrap(),
-                &s.state.damage,
-                s.state.pointer,
-            )
-            .unwrap();
-            assert_eq!(framebuffer.len(), hatos_graphics::FRAME_BYTES);
+            assert_eq!(s.events.frames, callbacks_before + 1);
+            assert_eq!(s.state.frame_count, frames_before + 1);
             assert_eq!(s.state.active.as_ref(), Some(&s.id));
         }
 
@@ -929,6 +935,12 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .get_keyboard(&s.queue.handle(), ());
+            let _pointer = s
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_pointer(&s.queue.handle(), ());
             s.present(&surface, &xdg, cs::Format::Rgb565);
             let mut peer = s.peer("same");
             let (other, other_xdg) = peer.surface();
@@ -938,20 +950,49 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .get_keyboard(&peer.queue.handle(), ());
+            let _other_pointer = peer
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_pointer(&peer.queue.handle(), ());
             s.pump_peer(&mut peer).unwrap();
             peer.present(&other, &other_xdg);
             s.pump_peer(&mut peer).unwrap();
             s.events.keyboard.clear();
             peer.events.keyboard.clear();
+            s.events.pointer.clear();
+            peer.events.pointer.clear();
             let mut key = [0; 24];
             key[16..18].copy_from_slice(&1_u16.to_ne_bytes());
             key[18..20].copy_from_slice(&30_u16.to_ne_bytes());
             key[20..24].copy_from_slice(&1_i32.to_ne_bytes());
             input::dispatch(&mut s.state, key, Duration::ZERO);
+            let mut motion = [0; 24];
+            motion[16..18].copy_from_slice(&3_u16.to_ne_bytes());
+            motion[20..24].copy_from_slice(&1000_i32.to_ne_bytes());
+            input::dispatch(&mut s.state, motion, Duration::ZERO);
             s.pump_peer(&mut peer).unwrap();
             assert_eq!(s.events.keyboard, vec!["key"]);
             assert_eq!(peer.events.keyboard, [] as [&str; 0]);
+            assert_eq!(s.events.pointer, vec!["motion"]);
+            assert_eq!(peer.events.pointer, [] as [&str; 0]);
             assert_eq!(s.state.active.as_ref(), Some(&s.id));
+            s.state.focus(peer.id.clone());
+            s.pump_peer(&mut peer).unwrap();
+            s.events.keyboard.clear();
+            peer.events.keyboard.clear();
+            s.events.pointer.clear();
+            peer.events.pointer.clear();
+            key[18..20].copy_from_slice(&31_u16.to_ne_bytes());
+            input::dispatch(&mut s.state, key, Duration::ZERO);
+            input::dispatch(&mut s.state, motion, Duration::ZERO);
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.events.keyboard, [] as [&str; 0]);
+            assert_eq!(peer.events.keyboard, vec!["key"]);
+            assert_eq!(s.events.pointer, [] as [&str; 0]);
+            assert_eq!(peer.events.pointer, vec!["motion"]);
+            assert_eq!(s.state.active.as_ref(), Some(&peer.id));
         }
 
         #[test]
