@@ -2153,6 +2153,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "fff-search",
+ "tempfile",
 ]
 
 [[package]]

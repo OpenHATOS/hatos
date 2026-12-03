@@ -22,20 +22,57 @@ fn print_matches(args: &Args, output: &mut impl Write) -> Result<(), Box<dyn std
     Ok(())
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    match print_matches(&args, &mut io::stdout().lock()) {
-        Ok(()) => ExitCode::SUCCESS,
+fn report(result: Result<(), Box<dyn std::error::Error>>) -> Option<String> {
+    match result {
+        Ok(()) => None,
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
         {
-            ExitCode::SUCCESS
+            None
         }
-        Err(error) => {
-            eprintln!("fff: {error}");
+        Err(error) => Some(format!("fff: {error}")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    match report(print_matches(&args, &mut io::stdout().lock())) {
+        None => ExitCode::SUCCESS,
+        Some(message) => {
+            eprintln!("{message}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    mod positive {
+        #[test]
+        fn report_treats_success_as_success() {
+            assert_eq!(super::super::report(Ok(())), None);
+        }
+    }
+    mod robustness {
+        #[test]
+        fn report_treats_a_broken_pipe_as_success() {
+            assert_eq!(
+                super::super::report(Err(
+                    std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
+                )),
+                None
+            );
+        }
+    }
+    mod negative {
+        #[test]
+        fn report_prefixes_other_errors() {
+            assert_eq!(
+                super::super::report(Err(std::io::Error::other("x").into())),
+                Some("fff: x".into())
+            );
         }
     }
 }

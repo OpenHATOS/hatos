@@ -107,6 +107,8 @@ the entire batch and its full-text index entries.
 For a focused iteration:
 
 ```sh
+cargo nextest run --locked -p hatos-fff
+cargo nextest run --locked -p hatos-ui
 cargo nextest run --locked -p hatos-compositor
 cargo nextest run --locked -p hatos-apps
 cargo nextest run --locked -p hatos-init
@@ -404,3 +406,5 @@ The collector host tests cover argument parsing, batch and tail ingestion, and a
 The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
 
 Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
+
+The `hatos-fff` host tests cover wrapper directory rejections, exit reporting, and CLI usage and error exits. The FFF search engine itself has guest evidence only from `just smoke-ssh` and `just smoke-launcher`.
