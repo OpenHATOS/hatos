@@ -212,8 +212,8 @@ Linux → hatos-init (PID 1): units, dependencies, targets
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
-`/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
-[system services](docs/services.md) for administration. Use `just journal-install`
+`/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
+[system services](docs/services.md#read-the-service-journal) for administration. Use `just journal-install`
 and `just run-forwarding` to retain logs on the host. See the
 [collector guide](docs/services.md#forward-the-journal-to-kudzu) for queries and
 graceful poweroff.

@@ -84,7 +84,11 @@ Run these commands in the guest, over SSH or from the text console.
 /bin/hatosctl logs
 /bin/hatosctl logs sshd.service
 /bin/hatosctl logs hatos-init
-/bin/hatosctl logs compositor.service --follow
+/bin/hatosctl logs -n 20
+/bin/hatosctl logs sshd.service --grep 'READY' -n 5
+/bin/hatosctl logs --stream stderr --since 10m
+/bin/hatosctl logs compositor.service -i --grep 'error|panic' --follow
+/bin/hatosctl logs --since 1733212345 --until 1733212400.500
 ```
 
 Entries appear in collection order with a Unix timestamp in seconds and
@@ -94,6 +98,30 @@ the unit and leader PID. Manager records include process starts, exits, and
 spawn failures. The synthetic `hatos-init` unit records guest boot and shutdown
 events. Follow mode (`-f`) prints retained history and then polls for
 new entries. Press Ctrl+C to stop following from an interactive shell.
+
+Options combine with a unit and with `--follow` (`-f`):
+
+- `-n N` or `--lines N` shows the newest N matching retained entries. With
+  follow, `-n 0` skips history and prints only new entries.
+- `--grep PATTERN` matches the raw message only, before display escaping or the
+  truncation suffix. Matching is unanchored and uses [Rust regex syntax](https://docs.rs/regex/),
+  which does not support backreferences or look-around. `-i` or `--ignore-case`
+  enables Unicode-aware case-insensitive matching and requires `--grep`.
+- `--stream LIST` selects comma-separated `stdout`, `stderr`, or `manager`.
+- `--since TIME` and `--until TIME` select inclusive millisecond bounds. TIME
+  is `now`, absolute Unix seconds with up to three fractional digits, or one
+  relative duration such as `5m`, `-5m`, `2h`, or `1d`. An integer alone is
+  absolute; compound durations are unsupported. Relative times resolve once at
+  startup and do not slide while following.
+
+With `--until --follow`, the client stops after the deadline has passed and a
+subsequent request catches up. A guest clock step can make that happen early or
+late. Times use the guest wall clock, which normally starts near the epoch unless
+forwarding seeds it. Copying absolute timestamps from this journal is useful even
+without a seeded clock; clock steps can change timestamp order, but each entry is
+still checked. Filters other than unit are client-side. Every history scan,
+including `-n`, reads the retained journal in pages of eight and can take about
+25 seconds for 4,096 entries. Entries that expire during a scan cause a warning.
 
 The journal keeps the newest 4,096 entries across all services in RAM for the
 current boot and retains up to 1,024 input bytes per message. It marks longer
