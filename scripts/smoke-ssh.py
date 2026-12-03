@@ -6,8 +6,12 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import sys
 import threading
 import time
+
+sys.dont_write_bytecode = True
+from smoke_common import qemu_args, ssh_base, wait_ready
 
 os.chdir(Path(__file__).resolve().parent.parent)
 build = Path('build').resolve()
@@ -17,18 +21,8 @@ with socket.socket() as reserve:
     port = reserve.getsockname()[1]
 log_path = build / 'ssh-smoke.log'
 log = log_path.open('wb')
-args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
-        '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
-        '-dtb', 'build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb',
-        '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
-        '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22',
-        '-append', 'console=ttyAMA0,115200 rdinit=/init',
-        '-display', 'none', '-serial', 'stdio', '-monitor', 'none']
-vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
-base = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(keys / 'id_ed25519'),
-        '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=5', '-o', 'HostKeyAlias=hatos',
-        '-o', f'UserKnownHostsFile={keys / "known_hosts"}', '-o', 'StrictHostKeyChecking=yes']
+vm = subprocess.Popen(qemu_args(port), stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+base = ssh_base(port, keys)
 def ssh(command=None, *, user='hatos', identity=None, terminal=False, stdin=None, options=()):
     argv = list(base) + list(options)
     if identity:
@@ -44,14 +38,7 @@ def success(result):
         raise RuntimeError(f'SSH failed ({result.returncode}): {result.stderr}\n{result.stdout}')
     return result.stdout
 try:
-    deadline = time.monotonic() + 90
-    while True:
-        journal = ssh('/bin/hatosctl logs')
-        if journal.returncode == 0 and 'NETWORK READY:' in journal.stdout and 'SSH READY:' in journal.stdout:
-            break
-        if vm.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('Guest network/SSH readiness timeout')
-        time.sleep(0.1)
+    wait_ready(vm, ssh)
     version = success(ssh('uname -sr'))
     if 'Linux 7.3.7-hatos-qemu' not in version:
         raise RuntimeError('SSH did not execute inside the expected guest: ' + version)

@@ -54,14 +54,12 @@ customize it (for example to remove C dependencies), follow this pattern:
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 
-- Do not create or switch branches or worktrees without the user's direction. Commit verified changes on the current branch; if you start in a worktree or branch, stay there.
+- `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
 
 ## Pull request workflow
 
-`main` is protected by a repository ruleset. Nothing is pushed to `main` directly.
+`main` is protected by a repository ruleset (see the bullet above).
 
-- Work lands through a pull request from a branch. Push the branch and open the
-  pull request only when the user asks; never merge one unless the user asks.
 - The ruleset requires a pull request (no approving review is required) and these
   status checks to pass before it merges: the CI `check` job (`just check`), the
   SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, and the

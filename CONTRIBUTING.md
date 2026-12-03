@@ -42,7 +42,7 @@ so changes stay small, tested, and documented. Please read the
 | `just smoke-ssh` | SSH login, exec, PTY, and TCP/UDP |
 | `just gui` | Build and open the graphical VM |
 
-Run `just check` before every pull request. Also run the smoke test that
+CI runs `just check` on every pull request, so run it locally first. Also run the smoke test that
 matches your change. See [docs/testing.md](docs/testing.md).
 
 ## Code rules
@@ -76,9 +76,10 @@ Remove stale instructions. Check that documented commands still work.
 request (no approving review is required), and it cannot merge until the CI `check`
 job, the SonarCloud `scan` job, the `SonarCloud Code Analysis` quality-gate check, and
 the `CodeRabbit` check have passed. The `scan` job is skipped on pull requests from
-forks, so a passing `scan` check there does not prove it ran. The SonarCloud gate looks at the lines your pull request
-adds, so include tests: at least 80% new-code coverage, at most 3% duplication, A ratings for
-reliability, security and maintainability, and every security hotspot reviewed.
+forks, so a passing `scan` check there does not prove it ran. The SonarCloud gate looks at
+the lines your pull request adds, so include tests: at least 80% new-code coverage, at most
+3% duplication, A ratings for reliability, security and maintainability, and every security
+hotspot reviewed.
 
 ## Find something to work on
 

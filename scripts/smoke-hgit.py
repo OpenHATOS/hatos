@@ -10,9 +10,12 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
-import time
+
+sys.dont_write_bytecode = True
+from smoke_common import qemu_args, ssh_base, wait_ready
 
 os.chdir(Path(__file__).resolve().parent.parent)
 build = Path('build').resolve()
@@ -84,18 +87,8 @@ with socket.socket() as reserve:
     reserve.bind(('127.0.0.1', 0))
     port = reserve.getsockname()[1]
 log = (build / 'hgit-smoke.log').open('wb')
-args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
-        '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
-        '-dtb', 'build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb',
-        '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
-        '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22',
-        '-append', 'console=ttyAMA0,115200 rdinit=/init',
-        '-display', 'none', '-serial', 'stdio', '-monitor', 'none']
-vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
-base = ['ssh', '-F', '/dev/null', '-p', str(port), '-i', str(keys / 'id_ed25519'),
-        '-o', 'IdentitiesOnly=yes', '-o', 'IdentityAgent=none', '-o', 'BatchMode=yes',
-        '-o', 'ConnectTimeout=5', '-o', 'HostKeyAlias=hatos',
-        '-o', f'UserKnownHostsFile={keys / "known_hosts"}', '-o', 'StrictHostKeyChecking=yes']
+vm = subprocess.Popen(qemu_args(port), stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT)
+base = ssh_base(port, keys)
 def ssh(command):
     return subprocess.run([*base, 'hatos@127.0.0.1', command], text=True, capture_output=True, timeout=120)
 def run(command):
@@ -108,14 +101,7 @@ def expect(output, *needles):
         if needle not in output:
             raise RuntimeError(f'missing {needle!r} in:\n{output}')
 try:
-    deadline = time.monotonic() + 90
-    while True:
-        journal = ssh('/bin/hatosctl logs')
-        if journal.returncode == 0 and 'NETWORK READY:' in journal.stdout and 'SSH READY:' in journal.stdout:
-            break
-        if vm.poll() is not None or time.monotonic() > deadline:
-            raise RuntimeError('Guest network/SSH readiness timeout')
-        time.sleep(0.1)
+    wait_ready(vm, ssh)
     ident = 'export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t; '
     # Everyday commands.
     run(ident + 'rm -rf /tmp/e && mkdir /tmp/e && cd /tmp/e && hgit init >/dev/null'
