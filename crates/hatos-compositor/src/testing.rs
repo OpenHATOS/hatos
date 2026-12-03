@@ -869,6 +869,66 @@ mod tests {
         }
 
         #[test]
+        fn client_disconnects_mid_frame_with_pending_callbacks() {
+            let mut s = TestSession::new("healthy");
+            let (surface, xdg) = s.surface();
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            let mut peer = s.peer("bad");
+            let (other, _) = peer.surface();
+            other.frame(&peer.queue.handle(), ());
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.state.windows[&peer.id].callbacks.len(), 1);
+            drop(other);
+            drop(peer);
+            s.pump().unwrap();
+            let mut framebuffer = vec![0; hatos_graphics::FRAME_BYTES];
+            output::present(
+                &mut framebuffer,
+                s.state.windows[&s.id].pixels.as_ref().unwrap(),
+                &s.state.damage,
+                s.state.pointer,
+            )
+            .unwrap();
+            assert_eq!(framebuffer.len(), hatos_graphics::FRAME_BYTES);
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+        }
+
+        #[test]
+        fn two_sessions_for_the_same_app_id_do_not_cross_deliver_input() {
+            let mut s = TestSession::new("same");
+            let (surface, xdg) = s.surface();
+            let _keyboard = s
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&s.queue.handle(), ());
+            s.present(&surface, &xdg, cs::Format::Rgb565);
+            let mut peer = s.peer("same");
+            let (other, other_xdg) = peer.surface();
+            let _other_keyboard = peer
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&peer.queue.handle(), ());
+            s.pump_peer(&mut peer).unwrap();
+            peer.present(&other, &other_xdg);
+            s.pump_peer(&mut peer).unwrap();
+            s.events.keyboard.clear();
+            peer.events.keyboard.clear();
+            let mut key = [0; 24];
+            key[16..18].copy_from_slice(&1_u16.to_ne_bytes());
+            key[18..20].copy_from_slice(&30_u16.to_ne_bytes());
+            key[20..24].copy_from_slice(&1_i32.to_ne_bytes());
+            input::dispatch(&mut s.state, key, Duration::ZERO);
+            s.pump_peer(&mut peer).unwrap();
+            assert_eq!(s.events.keyboard, vec!["key"]);
+            assert_eq!(peer.events.keyboard, [] as [&str; 0]);
+            assert_eq!(s.state.active.as_ref(), Some(&s.id));
+        }
+
+        #[test]
         fn hostile_damage_values_are_clipped() {
             let mut s = TestSession::new("app");
             let (surface, xdg) = s.surface();
