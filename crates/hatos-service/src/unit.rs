@@ -333,19 +333,44 @@ mod tests {
             }
         }
         #[test]
-        fn load_rejects_bad_toml_unknown_field_and_unreadable_directory() {
+        fn load_rejects_bad_toml_unknown_field_and_missing_directory() {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("bad.service");
-            for input in ["[", "description='x'\nunknown=true"] {
-                fs::write(&path, input).unwrap();
-                assert!(
-                    load(d.path())
-                        .unwrap_err()
-                        .to_string()
-                        .contains("bad.service")
-                );
+            fs::write(&path, "[").unwrap();
+            assert!(
+                load(d.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("bad.service")
+            );
+            fs::write(
+                &path,
+                "description='x'\nunknown=true\n[service]\nexec=['/bin/test']",
+            )
+            .unwrap();
+            let error = load(d.path()).unwrap_err().to_string();
+            assert!(
+                error.contains("bad.service") && error.contains("unknown"),
+                "{error}"
+            );
+            assert_eq!(
+                load(&d.path().join("missing")).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        #[test]
+        fn load_unreadable_directory_returns_permission_denied() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+            // Root and processes with DAC override can still read this directory.
+            if fs::read_dir(dir.path()).is_ok() {
+                fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+                return;
             }
-            assert!(load(&d.path().join("missing")).is_err());
+            let result = load(dir.path());
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
     }
     mod robustness {
@@ -372,12 +397,59 @@ mod tests {
                 prop_assert!(result.is_ok() || result.is_err());
             }
             #[test]
+            fn generated_service_fields_round_trip(
+                description in "[a-zA-Z0-9 ]{0,40}",
+                suffix in "[a-z0-9]{1,20}",
+                requires in proptest::collection::vec("[a-z]{1,8}\\.target", 0..4),
+                after in proptest::collection::vec("[a-z]{1,8}\\.target", 0..4),
+                conflicts in proptest::collection::vec("[a-z]{1,8}\\.service", 0..4),
+                kind_index in 0usize..3,
+                restart_index in 0usize..3,
+                restart_ms in prop_oneof![1u64..=1_000_000, Just(1), Just(1000)],
+                timeout_ms in prop_oneof![1u64..=1_000_000, Just(1), Just(30_000)],
+                console in any::<bool>(),
+            ) {
+                let kinds = [("simple", Kind::Simple), ("oneshot", Kind::Oneshot), ("notify", Kind::Notify)];
+                let restarts = [("no", Restart::No), ("on-failure", Restart::OnFailure), ("always", Restart::Always)];
+                let restart_index = if kind_index == 1 && restart_index == 2 { 1 } else { restart_index };
+                let exec = vec![format!("/bin/{suffix}"), suffix];
+                let input = format!("description={description:?}\nrequires={requires:?}\nafter={after:?}\nconflicts={conflicts:?}\n[service]\nexec={exec:?}\nkind={:?}\nrestart={:?}\nrestart_ms={restart_ms}\ntimeout_start_ms={timeout_ms}\nconsole={console}\n", kinds[kind_index].0, restarts[restart_index].0);
+                let unit: Unit = toml::from_str(&input).unwrap();
+                prop_assert_eq!(unit.description, description);
+                prop_assert_eq!(unit.requires, requires);
+                prop_assert_eq!(unit.after, after);
+                prop_assert_eq!(unit.conflicts, conflicts);
+                let service = unit.service.unwrap();
+                prop_assert_eq!(service.exec, exec);
+                prop_assert_eq!(service.kind, kinds[kind_index].1);
+                prop_assert_eq!(service.restart, restarts[restart_index].1);
+                prop_assert_eq!(service.restart_ms, restart_ms);
+                prop_assert_eq!(service.timeout_start_ms, timeout_ms);
+                prop_assert_eq!(service.console, console);
+            }
+            #[test]
+            fn unknown_top_level_field_is_rejected(description in "[a-zA-Z0-9 ]{0,40}") {
+                let valid = format!("description={description:?}\n[service]\nexec=['/bin/test']\n");
+                prop_assert!(toml::from_str::<Unit>(&valid).is_ok());
+                let invalid = format!("unexpected_field=true\n{valid}");
+                let error = toml::from_str::<Unit>(&invalid).unwrap_err().to_string();
+                prop_assert!(error.contains("unexpected_field"), "{}", error);
+            }
+            #[test]
             fn random_graphs_validate_without_panic_and_cycles_are_always_rejected(n in prop_oneof![0usize..=8, Just(1), Just(8)], edges in proptest::collection::vec((0usize..8, 0usize..8, any::<bool>()), 0..=80)) {
                 let n = n.max(1);
                 let mut units: BTreeMap<String, Unit> = (0..n).map(|i| (format!("u{i}.target"), target())).collect();
                 let mut graph = vec![vec![]; n];
-                for (a,b,after) in edges { let (a,b) = (a%n,b%n); graph[a].push(b); let u = units.get_mut(&format!("u{a}.target")).unwrap(); if after { &mut u.after } else { &mut u.requires }.push(format!("u{b}.target")); }
-                let mut state = vec![0; n]; let cyclic = (0..n).any(|i| cycle(i, &graph, &mut state));
+                for (source, destination, after) in edges {
+                    let source = source % n;
+                    let destination = destination % n;
+                    graph[source].push(destination);
+                    let unit = units.get_mut(&format!("u{source}.target")).unwrap();
+                    let dependencies = if after { &mut unit.after } else { &mut unit.requires };
+                    dependencies.push(format!("u{destination}.target"));
+                }
+                let mut state = vec![0; n];
+                let cyclic = (0..n).any(|i| cycle(i, &graph, &mut state));
                 prop_assert_eq!(validate(&units).is_err(), cyclic);
             }
         }

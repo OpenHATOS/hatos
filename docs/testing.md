@@ -201,7 +201,9 @@ changes, persistent stop and explicit start of SSH, and invalid-unit rejection.
 Artifacts: `build/services-smoke.log` and `build/services-smoke-session.txt`.
 Rust tests also cover unit parsing and validation, shipped service graph and executable
 consistency, readiness datagrams, control JSON, restart policy, and rate limits.
-Property tests exercise arbitrary TOML and dependency graphs without persistent seeds. See [services and targets](services.md).
+Property tests exercise arbitrary TOML, generated service field round trips, unknown
+field rejection, and dependency graphs without persistent seeds. Directory permission
+coverage is skipped when the test process can bypass file permissions. See [services and targets](services.md).
 
 Input tests wait for the compositor to report opening the keyboard event device,
 not merely the kernel USB enumeration message. This avoids injecting the first

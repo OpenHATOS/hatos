@@ -89,10 +89,18 @@ mod tests {
             };
             let parsed: Response =
                 serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
-            assert_eq!(
-                serde_json::to_value(parsed).unwrap(),
-                serde_json::to_value(response).unwrap()
-            );
+            assert_eq!(parsed.ok, response.ok);
+            assert_eq!(parsed.message, response.message);
+            assert_eq!(parsed.units.len(), response.units.len());
+            for (actual, expected) in parsed.units.iter().zip(&response.units) {
+                assert_eq!(actual.name, expected.name);
+                assert_eq!(actual.description, expected.description);
+                assert_eq!(actual.state, expected.state);
+                assert_eq!(actual.desired, expected.desired);
+                assert_eq!(actual.pid, expected.pid);
+                assert_eq!(actual.starts, expected.starts);
+                assert_eq!(actual.detail, expected.detail);
+            }
         }
     }
     mod negative {
