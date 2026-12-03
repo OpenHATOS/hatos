@@ -483,6 +483,15 @@ mod tests {
             assert_eq!(error.to_string(), "invalid RFC 5424 syslog header");
             assert_eq!(count(&store, "logs"), 0);
             assert_eq!(count(&store, "logs_fts"), 0);
+            let matches: i64 = store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM logs_fts WHERE logs_fts MATCH 'hello'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(matches, 0);
         }
     }
 
