@@ -193,3 +193,210 @@ fn linux_platform_ensures_a_layout() {
     assert_eq!(report.created.len(), 8);
     assert!(data.join("var/log").is_dir());
 }
+
+// ---- the production mount(2) boundary (findings 1 and 2) ----
+
+use crate::platform::{MountCall, MountSys, mount_entry, mount_plan};
+
+/// Records the kernel calls and can fail one of them.
+#[derive(Default)]
+struct RecSys {
+    calls: Vec<(String, libc::c_ulong, Option<String>)>,
+    fail_on: Option<usize>,
+    fail_umount: bool,
+}
+
+impl MountSys for RecSys {
+    fn mount(&mut self, _: &Path, target: &Path, call: &MountCall) -> io::Result<()> {
+        self.calls.push((
+            format!("mount {}", target.display()),
+            call.flags,
+            call.data.clone(),
+        ));
+        if self.fail_on == Some(self.calls.len() - 1) {
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
+        Ok(())
+    }
+    fn umount(&mut self, target: &Path) -> io::Result<()> {
+        self.calls
+            .push((format!("umount {}", target.display()), 0, None));
+        if self.fail_umount {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        Ok(())
+    }
+}
+
+fn entry(line: &str) -> Entry {
+    parse(line).unwrap().remove(0)
+}
+
+#[test]
+fn ordinary_mount_passes_every_per_mount_flag() {
+    let e = entry("LABEL=hatos-data /data ext4 noatime,nosuid,nodev,noexec,ro,nofail 0 0\n");
+    let mut sys = RecSys::default();
+    mount_entry(&mut sys, Path::new("/dev/mmcblk0p4"), &e).unwrap();
+    let want =
+        libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+    assert_eq!(sys.calls, vec![("mount /data".to_owned(), want, None)]);
+    // The shipped /data entry keeps `noatime` (a second run must match it).
+    let shipped = parse(super::SHIPPED_FSTAB).unwrap();
+    let data = shipped
+        .iter()
+        .find(|e| e.target == Path::new("/data"))
+        .unwrap();
+    assert_eq!(mount_plan(data)[0].flags, libc::MS_NOATIME);
+}
+
+#[test]
+fn bind_mount_sets_exactly_the_requested_flags() {
+    // A plain bind of a noatime mount must clear the inherited `noatime`.
+    let plain = entry("/data/home /home none bind 0 0\n");
+    let mut sys = RecSys::default();
+    mount_entry(&mut sys, Path::new("/data/home"), &plain).unwrap();
+    assert_eq!(
+        sys.calls,
+        vec![
+            ("mount /home".to_owned(), libc::MS_BIND, None),
+            (
+                "mount /home".to_owned(),
+                libc::MS_BIND | libc::MS_REMOUNT,
+                None
+            ),
+        ]
+    );
+    let flagged = entry("/data/home /home none bind,ro,nosuid 0 0\n");
+    let mut sys = RecSys::default();
+    mount_entry(&mut sys, Path::new("/data/home"), &flagged).unwrap();
+    assert_eq!(
+        sys.calls[1].1,
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID
+    );
+}
+
+#[test]
+fn failed_flag_remount_undoes_the_new_bind() {
+    let e = entry("/data/home /home none bind 0 0\n");
+    let mut sys = RecSys {
+        fail_on: Some(1),
+        ..RecSys::default()
+    };
+    let err = mount_entry(&mut sys, Path::new("/data/home"), &e).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    assert_eq!(sys.calls.last().unwrap().0, "umount /home");
+    // A failed first call installs nothing, so nothing is undone.
+    let mut sys = RecSys {
+        fail_on: Some(0),
+        ..RecSys::default()
+    };
+    mount_entry(&mut sys, Path::new("/data/home"), &e).unwrap_err();
+    assert_eq!(sys.calls.len(), 1);
+    // A failed undo is reported with the original error.
+    let mut sys = RecSys {
+        fail_on: Some(1),
+        fail_umount: true,
+        ..RecSys::default()
+    };
+    let err = mount_entry(&mut sys, Path::new("/data/home"), &e).unwrap_err();
+    assert!(
+        err.to_string().contains("removing the new mount failed"),
+        "{err}"
+    );
+}
+
+/// A model of the kernel's flag bookkeeping: a new bind inherits the flags of
+/// the mount it was made from, and a bind remount replaces them.
+#[derive(Default)]
+struct KernelModel {
+    flags: std::collections::BTreeMap<std::path::PathBuf, libc::c_ulong>,
+}
+
+impl MountSys for KernelModel {
+    fn mount(&mut self, source: &Path, target: &Path, call: &MountCall) -> io::Result<()> {
+        let per_mount =
+            libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        let have = if call.flags & libc::MS_REMOUNT != 0 {
+            call.flags & per_mount
+        } else if call.flags & libc::MS_BIND != 0 {
+            self.flags
+                .iter()
+                .filter(|(m, _)| source.starts_with(m))
+                .max_by_key(|(m, _)| m.components().count())
+                .map_or(0, |(_, f)| *f)
+        } else {
+            call.flags & per_mount
+        };
+        self.flags.insert(target.to_owned(), have);
+        Ok(())
+    }
+    fn umount(&mut self, target: &Path) -> io::Result<()> {
+        self.flags.remove(target);
+        Ok(())
+    }
+}
+
+#[test]
+fn shipped_fstab_mounts_match_on_the_second_run() {
+    use super::fake::{DATA_DEV, Fake, state};
+    let entries = parse(super::SHIPPED_FSTAB).unwrap();
+    let mut model = KernelModel::default();
+    let mut fake = Fake::booted();
+    for e in entries
+        .iter()
+        .filter(|e| e.target == Path::new("/data") || e.flags & libc::MS_BIND != 0)
+    {
+        let source = if e.flags & libc::MS_BIND != 0 {
+            std::path::PathBuf::from(&e.spec)
+        } else {
+            "/dev/mmcblk0p4".into()
+        };
+        mount_entry(&mut model, &source, e).unwrap();
+        // Render what mountinfo would show for the model's flags.
+        let have = model.flags[&e.target];
+        let mut opts = vec![if have & libc::MS_RDONLY != 0 {
+            "ro"
+        } else {
+            "rw"
+        }];
+        for (bit, name) in [
+            (libc::MS_NOSUID, "nosuid"),
+            (libc::MS_NODEV, "nodev"),
+            (libc::MS_NOEXEC, "noexec"),
+            (libc::MS_NOATIME, "noatime"),
+        ] {
+            if have & bit != 0 {
+                opts.push(name);
+            }
+        }
+        let root = if e.flags & libc::MS_BIND != 0 {
+            fake.path_backing(&source).unwrap().root
+        } else {
+            "/".into()
+        };
+        fake.mounts.insert(
+            e.target.clone(),
+            state(DATA_DEV, root.to_str().unwrap(), "ext4", &opts, &["rw"]),
+        );
+        let st = fake.mounts[&e.target].clone();
+        assert_eq!(
+            crate::matches(e, &st, &fake).unwrap(),
+            crate::Match::Same,
+            "{}",
+            e.target.display()
+        );
+    }
+}
+
+#[test]
+fn check_ext4_finds_the_size_through_a_device_alias() {
+    let mut t = tree("", "");
+    let img = ext4_image(&t.root, "hatos-data");
+    fs::create_dir_all(t.root.join("sys/mmcblk0p9")).unwrap();
+    fs::write(t.root.join("sys/mmcblk0p9/size"), "32768\n").unwrap();
+    let node = t.root.join("dev/mmcblk0p9");
+    fs::copy(&img, &node).unwrap();
+    let alias = t.root.join("dev/by-label-hatos-data");
+    std::os::unix::fs::symlink(&node, &alias).unwrap();
+    t.p.check_ext4(&alias, Some("hatos-data"), false).unwrap();
+}

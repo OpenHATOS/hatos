@@ -129,10 +129,11 @@ cargo nextest run --locked -p hatos-mount
 cargo fmt --check
 ```
 
-`hatos-fsprobe`, `hatos-image` and `hatos-mount` need the host tools `e2fsprogs` 1.47.x
+`hatos-fsprobe` and `hatos-image` need the host tools `e2fsprogs` 1.47.x
 (`mke2fs`, `debugfs`, `e2fsck`, `tune2fs`), `dosfstools` (`mkfs.fat`,
-`fsck.fat`) and `mkswap`. Their fixtures live under `build/fixtures/` (never
-`/tmp`, never a block device). `hatos-image`'s repair tests inject the checker
+`fsck.fat`) and `mkswap`; `hatos-mount` needs `mke2fs` and `debugfs`. Their
+fixtures live under `build/fixtures/` (`hatos-mount` uses
+`build/fixtures/hatos-mount-tests/`), never `/tmp` and never a block device. `hatos-image`'s repair tests inject the checker
 and the publication operations to record their order and to fail or "crash" at
 each step; `fsck_default_repairs_a_torn_primary_with_an_outstanding_journal`
 runs the real `e2fsck -f -y` over a journaled directory edit (a rename in

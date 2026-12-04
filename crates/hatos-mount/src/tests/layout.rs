@@ -159,3 +159,62 @@ fn layout_version_only_grows() {
     };
     assert!(ensure_layout(&root, &layout, &mut fs).is_err());
 }
+
+// ---- the persistent marker (finding 4) ----
+
+#[test]
+fn layout_errors_are_parse_errors_naming_the_file() {
+    let err: crate::ParseError = parse_layout("version 1\ndir a 755\n").unwrap_err();
+    assert_eq!((err.file, err.line), ("data layout", 2));
+    assert!(err.to_string().starts_with("data layout line 2:"), "{err}");
+    let err = parse_layout("# nothing\n").unwrap_err();
+    assert_eq!(err.line, 0);
+    assert!(err.to_string().starts_with("data layout: "), "{err}");
+}
+
+#[test]
+fn a_linked_marker_is_refused_and_its_target_untouched() {
+    let tmp = scratch();
+    let root = tmp.path();
+    let victim = root.join("victim");
+    fs::write(&victim, "precious").unwrap();
+    std::os::unix::fs::symlink(&victim, root.join(".hatos-layout")).unwrap();
+    let layout = parse_layout("version 2\n").unwrap();
+    let err = ensure_layout(root, &layout, &mut RealLayoutFs).unwrap_err();
+    assert!(err.to_string().contains(".hatos-layout"), "{err}");
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+    assert!(
+        fs::symlink_metadata(root.join(".hatos-layout"))
+            .unwrap()
+            .is_symlink()
+    );
+    // A directory in the marker's place is refused too.
+    let other = scratch();
+    fs::create_dir(other.path().join(".hatos-layout")).unwrap();
+    assert!(ensure_layout(other.path(), &layout, &mut RealLayoutFs).is_err());
+}
+
+#[test]
+fn a_failed_publication_keeps_the_recorded_version() {
+    let tmp = scratch();
+    let root = tmp.path();
+    fs::write(root.join(".hatos-layout"), "version 1\n").unwrap();
+    // The temporary name is taken by a directory: the write cannot start.
+    fs::create_dir(root.join(".hatos-layout.tmp")).unwrap();
+    let layout = parse_layout("version 2\n").unwrap();
+    assert!(ensure_layout(root, &layout, &mut RealLayoutFs).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join(".hatos-layout")).unwrap(),
+        "version 1\n"
+    );
+    // Once the obstacle is gone the marker is replaced in one step, and a
+    // stale temporary file from an interrupted run is cleared.
+    fs::remove_dir(root.join(".hatos-layout.tmp")).unwrap();
+    fs::write(root.join(".hatos-layout.tmp"), "stale").unwrap();
+    ensure_layout(root, &layout, &mut RealLayoutFs).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(".hatos-layout")).unwrap(),
+        "version 2\n"
+    );
+    assert!(!root.join(".hatos-layout.tmp").exists());
+}

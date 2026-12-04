@@ -16,9 +16,9 @@ use std::{
 
 use tempfile::TempDir;
 
-/// A scratch directory under `target/`, never `/tmp`.
+/// A scratch directory under `build/fixtures/`, never `/tmp`.
 pub fn scratch() -> TempDir {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/hatos-mount-tests");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/fixtures/hatos-mount-tests");
     fs::create_dir_all(&base).unwrap();
     tempfile::tempdir_in(base).unwrap()
 }

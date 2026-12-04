@@ -117,3 +117,19 @@ fn rw_check_allows_needs_recovery() {
     let ok = check_ext4_rw(&mut f, PART, Some("hatos-data")).unwrap();
     assert!(ok.needs_recovery);
 }
+
+#[test]
+fn rw_check_refuses_a_volume_without_a_journal() {
+    let (_t, img) = image("hatos-data");
+    let mut bytes = fs::read(&img).unwrap();
+    let mut sb = [0_u8; 1024];
+    sb.copy_from_slice(&bytes[1024..2048]);
+    // Clear `has_journal` (compat 0x4) and re-seal the checksum.
+    let compat = u32::from_le_bytes(sb[0x5c..0x60].try_into().unwrap()) & !0x4;
+    sb[0x5c..0x60].copy_from_slice(&compat.to_le_bytes());
+    hatos_fsprobe::seal_superblock(&mut sb);
+    bytes[1024..2048].copy_from_slice(&sb);
+    let m = msg(check_ext4_rw(&mut bytes, PART, Some("hatos-data")));
+    assert!(m.contains("unsupported features"), "{m}");
+    assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
+}

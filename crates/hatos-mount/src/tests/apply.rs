@@ -18,7 +18,7 @@ fn shipped() -> Vec<Entry> {
 
 fn go(f: &mut Fake, e: &[Entry]) -> (ApplyReport, String) {
     let mut log = Vec::new();
-    let r = apply(e, None, f, &mut log).unwrap();
+    let r = apply(e, None, f, &mut log);
     (r, String::from_utf8(log).unwrap())
 }
 
@@ -223,7 +223,11 @@ fn inspection_error_propagates() {
     let mut f = Fake::booted();
     f.inspect_error = true;
     let mut log = Vec::new();
-    assert!(apply(&shipped(), None, &mut f, &mut log).is_err());
+    assert!(
+        apply(&shipped(), None, &mut f, &mut log)
+            .inspection_error
+            .is_some()
+    );
     assert_eq!(f.count("mount "), 0);
 }
 
@@ -328,7 +332,7 @@ fn layout_runs_before_binds() {
     let mut f = Fake::booted();
     let layout = parse_layout(SHIPPED_LAYOUT).unwrap();
     let mut log = Vec::new();
-    apply(&shipped(), Some(&layout), &mut f, &mut log).unwrap();
+    apply(&shipped(), Some(&layout), &mut f, &mut log);
     let log = String::from_utf8(log).unwrap();
     assert_eq!(f.count("layout /data"), 1);
     assert!(f.index("mount /dev/mmcblk0p4 /data") < f.index("layout /data"));
@@ -340,7 +344,7 @@ fn layout_runs_before_binds() {
     // An already mounted /data still gets its layout upkeep.
     f.calls.clear();
     let mut log = Vec::new();
-    apply(&shipped(), Some(&layout), &mut f, &mut log).unwrap();
+    apply(&shipped(), Some(&layout), &mut f, &mut log);
     assert_eq!(f.count("layout /data"), 1);
     // No layout, no upkeep.
     let mut g = Fake::booted();
@@ -354,7 +358,7 @@ fn layout_failure_is_reported_and_binds_still_run() {
     f.layout_error = true;
     let layout = parse_layout(SHIPPED_LAYOUT).unwrap();
     let mut log = Vec::new();
-    let r = apply(&shipped(), Some(&layout), &mut f, &mut log).unwrap();
+    let r = apply(&shipped(), Some(&layout), &mut f, &mut log);
     assert_eq!(r.failures.len(), 1);
     assert!(
         String::from_utf8(log)
@@ -466,4 +470,83 @@ fn run_applies_the_fstab_and_the_layout_file() {
         ),
         1
     );
+}
+
+// ---- nofail covers entry-specific failures (finding 3) ----
+
+#[test]
+fn nofail_conflict_is_skipped_and_the_existing_mount_stays() {
+    let mut f = Fake::booted();
+    // A foreign filesystem sits at the optional /boot.
+    f.mounts.insert(
+        "/boot".into(),
+        state((0, 45), "/", "tmpfs", &["rw"], &["rw"]),
+    );
+    let (r, log) = go(&mut f, &shipped());
+    assert!(r.is_success(), "{r:?}\n{log}");
+    assert_eq!(r.skipped, vec![PathBuf::from("/boot")]);
+    assert!(
+        log.contains("HATOS mount: /boot skipped: has tmpfs from 0:45"),
+        "{log}"
+    );
+    assert_eq!(f.count("mount /dev/mmcblk0p1 /boot"), 0);
+    assert_eq!(f.mounts[Path::new("/boot")].fstype, "tmpfs");
+    // The independent entries were still processed.
+    assert_eq!(f.count("mount /dev/mmcblk0p4 /data"), 1);
+    assert_eq!(f.count("mount tmpfs /tmp"), 1);
+    assert_eq!(f.count("swapon"), 1);
+}
+
+#[test]
+fn missing_label_for_a_mounted_target_is_that_entrys_failure() {
+    // Optional entry: its label is gone, the target is mounted; the run goes on.
+    let mut f = Fake::booted();
+    f.mounts.insert(
+        "/boot".into(),
+        state(BOOT_DEV, "/", "vfat", &["rw"], &["rw"]),
+    );
+    f.labels.remove("LABEL=HATOS-BOOT");
+    let (r, log) = go(&mut f, &shipped());
+    assert!(r.is_success(), "{r:?}\n{log}");
+    assert_eq!(r.skipped, vec![PathBuf::from("/boot")]);
+    assert!(r.inspection_error.is_none());
+    assert_eq!(f.count("mount /dev/mmcblk0p4 /data"), 1);
+    assert_eq!(f.count("swapon"), 1);
+    // Required entry: a failure, not an aborted run; independent entries still run.
+    let mut f = Fake::booted();
+    f.mounts.insert(
+        "/data".into(),
+        state(DATA_DEV, "/", "ext4", &["rw", "noatime"], &["rw"]),
+    );
+    f.labels.remove("LABEL=hatos-data");
+    let (r, _) = go(&mut f, &shipped());
+    assert!(r.inspection_error.is_none());
+    assert_eq!(r.failures.len(), 1);
+    assert_eq!(r.failures[0].0, Path::new("/data"));
+    assert_eq!(f.count("mount tmpfs /tmp"), 1);
+}
+
+#[test]
+fn octal_modes_compare_by_value() {
+    let f = Fake::booted();
+    let e = &entries("tmpfs /tmp tmpfs mode=1777,size=256m 0 0\n")[0];
+    let leading_zero = state(
+        (0, 45),
+        "/",
+        "tmpfs",
+        &["rw"],
+        &["rw", "size=262144k", "mode=01777"],
+    );
+    assert_eq!(matches(e, &leading_zero, &f).unwrap(), Match::Same);
+    let other_mode = state(
+        (0, 45),
+        "/",
+        "tmpfs",
+        &["rw"],
+        &["rw", "size=262144k", "mode=0755"],
+    );
+    assert!(matches!(
+        matches(e, &other_mode, &f).unwrap(),
+        Match::Conflict(_)
+    ));
 }

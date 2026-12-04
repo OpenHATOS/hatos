@@ -2,9 +2,12 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
+
+use crate::ParseError;
 
 /// The file under the data root that records the applied layout version.
 const VERSION_FILE: &str = ".hatos-layout";
@@ -36,8 +39,12 @@ pub struct LayoutReport {
     pub version: u32,
 }
 
-fn bad(line: usize, why: impl std::fmt::Display) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("line {line}: {why}"))
+fn bad(line: usize, why: impl std::fmt::Display) -> ParseError {
+    ParseError {
+        file: "data layout",
+        line,
+        message: why.to_string(),
+    }
 }
 
 /// Parse `version N` followed by `dir PATH MODE` lines (parents first).
@@ -45,7 +52,7 @@ fn bad(line: usize, why: impl std::fmt::Display) -> io::Error {
 /// # Errors
 /// A missing or repeated version, or a malformed, relative, escaping,
 /// duplicate or orphaned directory line.
-pub fn parse_layout(text: &str) -> io::Result<DataLayout> {
+pub fn parse_layout(text: &str) -> Result<DataLayout, ParseError> {
     let mut version = None;
     let mut dirs: Vec<LayoutDir> = Vec::new();
     for (n, raw) in text.lines().enumerate() {
@@ -101,12 +108,7 @@ pub fn parse_layout(text: &str) -> io::Result<DataLayout> {
             _ => return Err(bad(line, "expected `version N` or `dir PATH MODE`")),
         }
     }
-    let version = version.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "data layout has no `version N` line",
-        )
-    })?;
+    let version = version.ok_or_else(|| bad(0, "no `version N` line"))?;
     Ok(DataLayout { version, dirs })
 }
 
@@ -154,16 +156,65 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn read(&self, p: &Path) -> io::Result<Option<String>> {
-        match fs::read_to_string(p) {
-            Ok(t) => Ok(Some(t)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        // HATOS: the marker must be a regular file; a link could point anywhere.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(p)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(not_regular(p, &e)),
+        };
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                p.display()
+            )));
         }
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text)?;
+        Ok(Some(text))
     }
 
     fn write(&mut self, p: &Path, text: &str) -> io::Result<()> {
-        fs::write(p, text)
+        // HATOS: publish atomically (temporary file in the same directory,
+        // synced, then renamed) so an interrupted write keeps the old marker.
+        let mut tmp = p.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        match fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        let published = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp, p));
+        if published.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        published?;
+        if let Some(dir) = p.parent() {
+            // Best effort: make the rename itself durable.
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
     }
+}
+
+fn not_regular(p: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("{} is not a readable regular file: {e}", p.display()),
+    )
 }
 
 /// The version recorded in a version file: its last token, when numeric.

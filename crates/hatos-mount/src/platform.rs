@@ -184,6 +184,110 @@ fn sys_mount(
     }
 }
 
+/// One `mount(2)` call of a [`mount_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MountCall {
+    pub fstype: String,
+    pub flags: libc::c_ulong,
+    pub data: Option<String>,
+}
+
+/// The `mount(2)` sequence for an entry.
+///
+/// An ordinary mount passes every per-mount flag (`MS_RDONLY`, `MS_NOATIME`,
+/// `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`) in its one call. A bind ignores those
+/// at creation and inherits the source mount's flags, so a second
+/// `MS_BIND | MS_REMOUNT` call always sets exactly the requested flags (and so
+/// also clears an inherited one such as `noatime` from `/data`).
+pub(crate) fn mount_plan(entry: &Entry) -> Vec<MountCall> {
+    // HATOS: per-mount flags are applied to every mount, not just to remounted binds.
+    let per_mount = entry.flags & !libc::MS_BIND;
+    let data = (!entry.data.is_empty()).then(|| entry.data.clone());
+    if entry.flags & libc::MS_BIND == 0 {
+        return vec![MountCall {
+            fstype: entry.fstype.clone(),
+            flags: per_mount,
+            data,
+        }];
+    }
+    vec![
+        MountCall {
+            fstype: entry.fstype.clone(),
+            flags: libc::MS_BIND,
+            data,
+        },
+        MountCall {
+            fstype: entry.fstype.clone(),
+            flags: libc::MS_BIND | libc::MS_REMOUNT | per_mount,
+            data: None,
+        },
+    ]
+}
+
+/// The kernel calls [`mount_entry`] makes; [`KernelSys`] is the real one.
+pub(crate) trait MountSys {
+    fn mount(&mut self, source: &Path, target: &Path, call: &MountCall) -> io::Result<()>;
+    fn umount(&mut self, target: &Path) -> io::Result<()>;
+}
+
+pub(crate) struct KernelSys;
+
+impl MountSys for KernelSys {
+    fn mount(&mut self, source: &Path, target: &Path, call: &MountCall) -> io::Result<()> {
+        let data = call
+            .data
+            .as_deref()
+            .map(|d| cstring(d.as_bytes()))
+            .transpose()?;
+        sys_mount(
+            &cstring(source.as_os_str().as_bytes())?,
+            &cstring(target.as_os_str().as_bytes())?,
+            &cstring(call.fstype.as_bytes())?,
+            call.flags,
+            data.as_ref(),
+        )
+    }
+
+    fn umount(&mut self, target: &Path) -> io::Result<()> {
+        sys_umount(&cstring(target.as_os_str().as_bytes())?)
+    }
+}
+
+/// Run the plan. When a later call (the bind's flag remount) fails, the mount
+/// the first call installed is removed again, so the next run does not find a
+/// half-configured bind and report a conflict.
+pub(crate) fn mount_entry(sys: &mut impl MountSys, source: &Path, entry: &Entry) -> io::Result<()> {
+    let mut plan = mount_plan(entry).into_iter();
+    if let Some(first) = plan.next() {
+        sys.mount(source, &entry.target, &first)?;
+    }
+    for call in plan {
+        if let Err(e) = sys.mount(source, &entry.target, &call) {
+            // HATOS: undo the new bind; a failed flag change must not leave it behind.
+            return Err(match sys.umount(&entry.target) {
+                Ok(()) => e,
+                Err(u) => io::Error::new(
+                    e.kind(),
+                    format!("{e}; and removing the new mount failed: {u}"),
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// `umount2(2)` without flags.
+#[expect(unsafe_code, reason = "umount2(2) has no safe std wrapper")]
+fn sys_umount(target: &CString) -> io::Result<()> {
+    // SAFETY: `target` is a live NUL-terminated string for the duration of the call.
+    let rc = unsafe { libc::umount2(target.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// `swapon(2)` without flags.
 #[expect(unsafe_code, reason = "swapon(2) has no safe std wrapper")]
 fn sys_swapon(dev: &CString) -> io::Result<()> {
@@ -242,28 +346,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn mount(&mut self, source: &Path, entry: &Entry) -> io::Result<()> {
-        let src = cstring(source.as_os_str().as_bytes())?;
-        let target = cstring(entry.target.as_os_str().as_bytes())?;
-        let fstype = cstring(entry.fstype.as_bytes())?;
-        let data = if entry.data.is_empty() {
-            None
-        } else {
-            Some(cstring(entry.data.as_bytes())?)
-        };
-        // A bind mount ignores every flag but MS_BIND; the rest take a remount.
-        let per_mount = entry.flags & !libc::MS_BIND;
-        let first = entry.flags & (libc::MS_BIND | libc::MS_RDONLY);
-        sys_mount(&src, &target, &fstype, first, data.as_ref())?;
-        if entry.flags & libc::MS_BIND != 0 && per_mount != 0 {
-            sys_mount(
-                &src,
-                &target,
-                &fstype,
-                libc::MS_BIND | libc::MS_REMOUNT | per_mount,
-                None,
-            )?;
-        }
-        Ok(())
+        mount_entry(&mut KernelSys, source, entry)
     }
 
     fn swap_active(&self, dev: &Path) -> io::Result<bool> {
@@ -288,7 +371,11 @@ impl Platform for LinuxPlatform {
         expected_label: Option<&str>,
         readonly: bool,
     ) -> io::Result<()> {
-        let name = dev
+        // HATOS: an alias such as /dev/disk/by-label/x names the kernel block
+        // device through its link target, so look the size up by that name.
+        let real = fs::canonicalize(dev)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dev.display())))?;
+        let name = real
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device has no name"))?;
         let size_file = self.sys_block.join(name).join("size");

@@ -92,7 +92,9 @@ impl Entry {
 /// A malformed fstab line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
-    /// 1-based line number.
+    /// The file kind, `fstab` or `data layout`.
+    pub file: &'static str,
+    /// 1-based line number; 0 when the error is about the whole file.
     pub line: usize,
     /// What is wrong.
     pub message: String,
@@ -100,7 +102,11 @@ pub struct ParseError {
 
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "fstab line {}: {}", self.line, self.message)
+        if self.line == 0 {
+            write!(f, "{}: {}", self.file, self.message)
+        } else {
+            write!(f, "{} line {}: {}", self.file, self.line, self.message)
+        }
     }
 }
 
@@ -122,6 +128,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
         let fields: Vec<&str> = trimmed.split_whitespace().collect();
         if !(4..=6).contains(&fields.len()) {
             return Err(ParseError {
+                file: "fstab",
                 line,
                 message: format!("expected 4 to 6 fields, found {}", fields.len()),
             });
@@ -129,6 +136,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
         let target = fields[1];
         if target != "none" && !target.starts_with('/') {
             return Err(ParseError {
+                file: "fstab",
                 line,
                 message: format!("mount point {target:?} must be absolute or `none`"),
             });
@@ -183,6 +191,9 @@ pub enum Match {
     Same,
     /// Something else is mounted; the text finishes `HATOS mount: {target} `.
     Conflict(String),
+    /// The entry's own device cannot be resolved, so nothing can be compared.
+    /// This is entry-specific (the mount table itself was read fine).
+    Unavailable(String),
 }
 
 /// What [`apply`] needs from the system. [`LinuxPlatform`] is the real one.
@@ -256,6 +267,11 @@ fn size_bytes(value: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+/// Parse an octal `mode=` value.
+fn mode_bits(value: &str) -> Option<u32> {
+    u32::from_str_radix(value, 8).ok()
+}
+
 /// Whether the mount's super options carry `option`, comparing sizes by value.
 fn has_super_option(state: &MountState, option: &str) -> bool {
     let (key, value) = option.split_once('=').unwrap_or((option, ""));
@@ -265,7 +281,11 @@ fn has_super_option(state: &MountState, option: &str) -> bool {
             && (hvalue == value
                 || (key == "size"
                     && size_bytes(hvalue).is_some()
-                    && size_bytes(hvalue) == size_bytes(value)))
+                    && size_bytes(hvalue) == size_bytes(value))
+                // HATOS: `01777` and `1777` are the same octal mode.
+                || (key == "mode"
+                    && mode_bits(hvalue).is_some()
+                    && mode_bits(hvalue) == mode_bits(value)))
     })
 }
 
@@ -322,7 +342,12 @@ pub fn matches(entry: &Entry, state: &MountState, p: &impl Platform) -> io::Resu
             }
         }
         Kind::Block => {
-            let wanted = p.rdev(&p.resolve(&entry.spec)?)?;
+            // HATOS: a missing label or node is this entry's problem (so `nofail`
+            // applies), not a failure to read the shared mount table.
+            let wanted = match p.resolve(&entry.spec).and_then(|dev| p.rdev(&dev)) {
+                Ok(wanted) => wanted,
+                Err(e) => return Ok(Match::Unavailable(e.to_string())),
+            };
             if state.fstype != entry.fstype || state.source_dev != wanted {
                 return conflict(format!("{} from {}", entry.fstype, dev_text(wanted)));
             }
@@ -352,13 +377,16 @@ pub struct ApplyReport {
     pub skipped_dependents: Vec<PathBuf>,
     /// Required entries that failed, with the reason.
     pub failures: Vec<(PathBuf, String)>,
+    /// The mount table or a device node could not be inspected, which stopped
+    /// the run (nothing can be decided safely).
+    pub inspection_error: Option<String>,
 }
 
 impl ApplyReport {
     /// No required entry failed.
     #[must_use]
     pub fn is_success(&self) -> bool {
-        self.failures.is_empty()
+        self.failures.is_empty() && self.inspection_error.is_none()
     }
 }
 
@@ -366,7 +394,8 @@ impl ApplyReport {
 enum Outcome {
     Already,
     Applied,
-    /// `conflict` entries are failures even when `nofail`.
+    /// A failed or conflicting entry; `nofail` entries are skipped instead.
+    /// A conflict never replaces what is mounted.
     Failed {
         conflict: bool,
         message: String,
@@ -405,6 +434,10 @@ fn apply_mount(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
             Match::Same => Outcome::Already,
             Match::Conflict(message) => Outcome::Failed {
                 conflict: true,
+                message,
+            },
+            Match::Unavailable(message) => Outcome::Failed {
+                conflict: false,
                 message,
             },
         });
@@ -446,15 +479,16 @@ fn apply_mount(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
 /// ones still run. After the `/data` entry is mounted or matched and a `layout`
 /// is given, missing layout directories are created before the binds run.
 ///
-/// # Errors
-/// An inspection error (the mount table, a device node): nothing can be
-/// decided safely, so the run stops.
+/// An inspection error (the mount table, a device node) cannot be decided
+/// safely, so the run stops and the report carries it in `inspection_error`.
+/// A missing device for one entry is that entry's failure, not an inspection
+/// error.
 pub fn apply(
     entries: &[Entry],
     layout: Option<&DataLayout>,
     p: &mut impl Platform,
     log: &mut impl Write,
-) -> io::Result<ApplyReport> {
+) -> ApplyReport {
     let mut report = ApplyReport::default();
     let mut unavailable: BTreeSet<PathBuf> = BTreeSet::new();
     for entry in entries {
@@ -476,9 +510,17 @@ pub fn apply(
             continue;
         }
         let outcome = if entry.kind() == Kind::Swap {
-            apply_swap(entry, p)?
+            apply_swap(entry, p)
         } else {
-            apply_mount(entry, p)?
+            apply_mount(entry, p)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                note(log, format_args!("cannot inspect mounts: {e}"));
+                report.inspection_error = Some(e.to_string());
+                return report;
+            }
         };
         match outcome {
             Outcome::Already => {
@@ -497,7 +539,8 @@ pub fn apply(
                 report.applied.push(target.clone());
             }
             Outcome::Failed { conflict, message } => {
-                if entry.nofail && !conflict {
+                if entry.nofail {
+                    // HATOS: `nofail` also covers a conflict; the existing mount stays.
                     note(log, format_args!("{} skipped: {message}", target.display()));
                     report.skipped.push(target.clone());
                 } else {
@@ -536,7 +579,7 @@ pub fn apply(
     if !entries.is_empty() && report.already == entries.len() {
         note(log, format_args!("nothing to do"));
     }
-    Ok(report)
+    report
 }
 
 /// The whole program: read the fstab (`fstab` if given, else `default_fstab`)
@@ -596,13 +639,10 @@ pub fn run(
             None
         }
     };
-    match apply(&entries, layout.as_ref(), p, log) {
-        Ok(report) if report.is_success() => status,
-        Ok(_) => 1,
-        Err(e) => {
-            note(log, format_args!("cannot inspect mounts: {e}"));
-            1
-        }
+    if apply(&entries, layout.as_ref(), p, log).is_success() {
+        status
+    } else {
+        1
     }
 }
 

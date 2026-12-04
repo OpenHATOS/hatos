@@ -9,6 +9,8 @@ const STATE_ERROR: u16 = 2;
 /// The shared HATOS ext4 format plus `recover`; mirrors `hatos-image`'s
 /// `probe.rs` and `config/ext4-features.conf`.
 const COMPAT_ALLOWED: u32 = 0x4 | 0x8;
+/// `has_journal`: the shared format is journaled.
+const COMPAT_REQUIRED: u32 = 0x4;
 const INCOMPAT_ALLOWED: u32 = 0x2 | 0x4 | 0x40 | 0x200;
 const INCOMPAT_REQUIRED: u32 = 0x2 | 0x40;
 const INCOMPAT_RECOVER: u32 = 0x4;
@@ -103,6 +105,7 @@ pub fn check_ext4(
     let foreign = sb.compat & !COMPAT_ALLOWED != 0
         || sb.incompat & !INCOMPAT_ALLOWED != 0
         || sb.ro_compat & !RO_COMPAT_ALLOWED != 0
+        || sb.compat & COMPAT_REQUIRED != COMPAT_REQUIRED
         || sb.incompat & INCOMPAT_REQUIRED != INCOMPAT_REQUIRED
         || sb.ro_compat & RO_COMPAT_REQUIRED != RO_COMPAT_REQUIRED;
     if foreign {

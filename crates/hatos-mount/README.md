@@ -49,7 +49,13 @@ target:
 For block, tmpfs and bind mounts the per-mount flags `ro`, `nosuid`, `nodev`,
 `noexec` and `noatime` must also equal the mount's. A difference is reported as
 `HATOS mount: {target} has ... expected ...` (or `... differing mount flags
-(...)`), is a failure, and is **never** fixed by an automatic remount.
+(...)`), is a failure, and is **never** fixed by an automatic remount. A
+`nofail` entry that conflicts (a foreign mount at the optional `/boot`) is
+logged as `HATOS mount: {target} skipped: ...` instead; what is mounted there
+stays. An entry whose own device is gone (its label is missing) is that
+entry's failure too (`nofail` applies); only an unreadable shared mount table
+stops the run (`ApplyReport::inspection_error`, exit 1). `tmpfs` `mode=` values
+compare as octal numbers (`01777` equals `1777`).
 
 ## Superblock check
 
@@ -61,9 +67,11 @@ block node (read-only; allowed on both kernels) and refuses, with a
 - the `metadata_csum` checksum does not match (`run just sd-fsck`);
 - the label differs from the `LABEL=` spec;
 - `s_blocks_count × block size` is larger than the partition (size from
-  `/sys/class/block/{name}/size`);
+  `/sys/class/block/{name}/size`, where `{name}` is the kernel name of the
+  opened device: a `/dev/...` alias is followed to it);
 - the features are outside the shared HATOS format plus `recover`, or
-  `metadata_csum`/`extents`/`journal` are missing;
+  `metadata_csum`/`extents`/`filetype`/`has_journal` are missing (a volume
+  without a journal is refused);
 - `ERROR_FS` is set in `s_state` (`errors recorded; run just sd-fsck`). A
   read-only mount skips this refusal only.
 
@@ -87,7 +95,11 @@ correct the run logs `HATOS mount: nothing to do`.
 parsed again here because `hatos-image` is host-only). Right after the entry
 for `/data` is mounted or matched, and before the binds run, `ensure_layout`
 creates every missing directory with its mode, never changes an existing one,
-and writes `/data/.hatos-layout` (`version N`) only when the version grows. It
+and writes `/data/.hatos-layout` (`version N`) only when the version grows. The
+marker must be a regular file (a link is refused, never followed) and is
+replaced atomically (temporary file in `/data`, synced, renamed), so an
+interrupted write keeps the old version. The layout parser returns
+`ParseError` like the fstab parser. It
 logs `HATOS mount: data layout v{N} ({k} directories created)`. A layout change
 bumps the version and only adds directories.
 
@@ -111,12 +123,20 @@ cargo nextest run --locked -p hatos-mount
 kernel's mountinfo bookkeeping, so a second run of the shipped fstab is checked
 to make no mount, swapon or mkdir calls. The superblock tests use real
 `mke2fs` volumes (shared HATOS format) and `debugfs -w`; they need
-`e2fsprogs` 1.47.x on the host and write fixtures under `target/`.
+`e2fsprogs` 1.47.x on the host and write fixtures under
+`build/fixtures/hatos-mount-tests/`. The syscall boundary is tested through
+`mount_plan`/`mount_entry` with a recording and a flag-modelling `MountSys`.
 
 ## Limits
 
 - Only a read-only/read-write ext4 check exists; vfat and swap are not
   validated beyond their labels.
-- A bind mount with per-mount flags other than `ro` is remounted once after the
-  bind; the shipped fstab has none.
+- Every ordinary mount passes `ro`, `nosuid`, `nodev`, `noexec` and `noatime`
+  to `mount(2)`. A bind inherits the source mount's flags, so each new bind is
+  followed by one `MS_BIND|MS_REMOUNT` call that sets exactly the requested
+  flags (clearing `noatime` inherited from `/data`); when that call fails the
+  new bind is unmounted again. This remount applies to a mount this run just
+  made, never to one found during inspection. The Rust kernel has no bind or
+  remount support yet; these paths are verified on a model of the flag
+  bookkeeping, not on a booted kernel.
 - `UUID=` specs are not supported.

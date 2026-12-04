@@ -1170,3 +1170,15 @@ Added the guest crate `crates/hatos-mount` and `config/fstab` (the 8 shipped ent
 - **Layout.** `ensure_layout` runs right after `/data` is mounted or matched, creates only missing directories and records the version in `/data/.hatos-layout` only when it grows. The layout parser is repeated in the guest because `hatos-image` is host-only.
 - **Measurements.** 48 crate tests (real `mke2fs`/`debugfs` volumes plus an in-memory platform); `just coverage` gives 710 of 763 lines (93%) for the crate's non-test sources (`main.rs` is 0 of 11).
 - **Smokes.** `just smoke-rust-kernel` passes. `just smoke-linux` could not run: `git submodule update --init linux` fails (`reference repository '/mnt/storage/projects/hatos/linux' is shallow`), also with `--depth 1`.
+
+### 2026-12-04 — `hatos-mount`: review round 1 fixes
+
+The review of `ccdc9fc` found real problems in the production mount path; all fixed (the earlier entry is unchanged, this corrects it).
+
+- **Flags were dropped on ordinary mounts.** `LinuxPlatform::mount` passed only `MS_BIND|MS_RDONLY` first, so the shipped `/data` lost `noatime`; a second run then saw a flag conflict and skipped the four dependent binds. The call sequence is now a pure `mount_plan` (ordinary mount: every per-mount flag in the one call) run through a `MountSys` seam, tested with a recording and a flag-modelling fake.
+- **Binds inherit flags.** Linux copies the source mount's flags to a new bind, so a plain `bind` of a `noatime` `/data` would mismatch its own entry. Every new bind is now followed by `MS_BIND|MS_REMOUNT` with exactly the requested flags; if that call fails the new bind is unmounted so the next run is not stuck on a conflict. Conflicts found during inspection are still never remounted.
+- **`nofail` and conflicts.** A foreign mount at the optional `/boot`, or a missing label for an already mounted target, used to fail the run or abort the loop. They are now that entry's skip (nofail) or failure (required); only an unreadable mount table stops the run, reported in `ApplyReport::inspection_error` (`apply` now returns the report, as in the brief).
+- **Layout marker.** `.hatos-layout` was read and truncated through links; it must now be a regular file (opened with `O_NOFOLLOW`) and is replaced by write-temp, `fsync`, `rename`.
+- **Journal.** The superblock check now requires `has_journal`; the crate README promised it. `hatos-image`'s probe does not require it (it fails later reading the journal); left as is.
+- Smaller: the geometry lookup follows a device alias to the kernel name; tmpfs `mode=` compares as octal; `parse_layout` returns `ParseError`; test fixtures moved to `build/fixtures/hatos-mount-tests/`.
+- The Rust kernel has no `MS_BIND`/`MS_REMOUNT` support (no match in `kernel/`), so the bind paths are only exercised on a model until the kernel plan lands.
