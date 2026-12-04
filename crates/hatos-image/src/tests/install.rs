@@ -674,63 +674,47 @@ mod negative {
     }
 
     #[test]
-    fn a_builder_that_loses_the_creation_race_leaves_the_winners_image_alone() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = TestDir::new("create-race");
+    fn a_new_image_is_built_privately_and_never_strands_an_empty_file() {
+        let dir = TestDir::new("create-private");
         let path = dir.path("hatos-sd.img");
-        let mut winner = None;
-        // Between our create_new and our lock another builder opens and locks the new inode.
-        let e = open_locked_with(&path, || {
-            let other = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .unwrap();
-            ofd_lock(&other, libc::F_WRLCK, 0, 0);
-            winner = Some(other);
+        let mut seen = None;
+        let (lock, publish_to) = open_locked_with(&path, || {
+            // Another builder looking now finds no image at all, so it cannot
+            // lock an empty file and refuse it.
+            seen = Some(path.exists());
         })
-        .unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::WouldBlock);
-        assert!(e.to_string().contains("in use"), "{e}");
-        let winner = winner.unwrap();
-        assert!(path.exists(), "the loser never unlinks the winner's image");
-        assert_eq!(
-            fs::metadata(&path).unwrap().ino(),
-            winner.metadata().unwrap().ino()
-        );
-        // The winner proceeds to write; its image is complete and intact.
-        std::io::Write::write_all(&mut &winner, b"winner").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"winner");
+        .unwrap();
+        assert_eq!(seen, Some(false));
+        assert_eq!(publish_to.as_deref(), Some(path.as_path()));
+        assert_ne!(lock.path(), path, "the lock holds a private name");
+        assert!(lock.path().exists());
+        drop(lock);
     }
 
     #[test]
-    fn a_creator_does_not_follow_or_remove_a_replacement_inode() {
-        let dir = TestDir::new("create-replaced");
-        let path = dir.path("hatos-sd.img");
-        let e = open_locked_with(&path, || {
-            let other = dir.path("other");
-            fs::write(&other, "replacement").unwrap();
-            fs::rename(other, &path).unwrap();
-        })
+    fn a_creator_never_replaces_an_image_published_meanwhile() {
+        let env = env("create-race");
+        let inputs = fake_inputs(&env);
+        let image = env.image().to_path_buf();
+        let mut warnings = Vec::new();
+        let e = crate::install::install_with_hook(
+            &env.parts,
+            &image,
+            env.size,
+            false,
+            &inputs,
+            fake_data(&env),
+            &mut |w| warnings.push(w.to_owned()),
+            || fs::write(&image, b"winner").unwrap(),
+        )
         .unwrap_err();
-        assert!(e.to_string().contains("changed while locking"), "{e}");
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            "replacement",
-            "the replacement is not ours to remove or write"
+        assert!(e.to_string().contains("created meanwhile"), "{e}");
+        assert_eq!(fs::read(&image).unwrap(), b"winner", "theirs is untouched");
+        assert!(
+            !names_in(&env.dir).iter().any(|n| n.contains(".new-")),
+            "the private image is removed: {:?}",
+            names_in(&env.dir)
         );
-        // Undoing a create only unlinks the inode that was locked.
-        let lock = lock_image(&path).unwrap();
-        let swapped = dir.path("swapped");
-        fs::write(&swapped, "newer").unwrap();
-        fs::rename(&swapped, &path).unwrap();
-        assert!(!lock.unlink_if_still_named().unwrap());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
-        drop(lock);
-        let lock = lock_image(&path).unwrap();
-        assert!(lock.unlink_if_still_named().unwrap());
-        assert!(!path.exists());
-        assert!(!lock.unlink_if_still_named().unwrap(), "already gone");
     }
 
     #[test]
@@ -739,7 +723,11 @@ mod negative {
         let mut inputs = fake_inputs(&env);
         inputs.root = env.dir.path("no-such-root.img");
         assert!(run_install(&env, false, &inputs).is_err());
-        assert!(!env.image().exists(), "the created empty image is removed");
+        assert!(!env.image().exists(), "nothing was published");
+        assert!(
+            !names_in(&env.dir).iter().any(|n| n.contains(".new-")),
+            "the private image is removed"
+        );
         // An image that already existed (empty) is refused and kept.
         fs::write(env.image(), b"").unwrap();
         let inputs = fake_inputs(&env);
@@ -780,15 +768,13 @@ mod negative {
         args.rootfs_list = env.dir.path("rootfs-good.list");
         fs::write(&args.rootfs_list, "dir /etc 755 0 0\n").unwrap();
         edit_superblock(&env, |sb| sb[0x78..0x7e].copy_from_slice(b"other\0"));
+        let builds = crate::install::slot_builds();
         let e = run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
         assert!(e.to_string().contains("refused"), "{e}");
-        assert!(
-            !fs::read_dir(&env.dir.0).unwrap().any(|e| e
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".hatos-image-")),
-            "a refusal builds nothing"
+        assert_eq!(
+            crate::install::slot_builds(),
+            builds,
+            "a p4 refusal comes before any slot image is prepared"
         );
     }
 
@@ -978,4 +964,95 @@ mod robustness {
         assert_eq!(whole, env.hash());
         assert_eq!(whole.len(), 64);
     }
+}
+
+fn names_in(dir: &TestDir) -> Vec<String> {
+    fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn a_prepared_input_that_shrinks_is_an_error_not_success() {
+    let dir = TestDir::new("slot-shrink");
+    let image = dir.path("image");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&image)
+        .unwrap();
+    file.set_len(8 * MIB).unwrap();
+    let part = Partition {
+        start_lba: 2048,
+        sectors: 4096,
+        kind: PartKind::Linux,
+    };
+    let input = dir.path("input");
+    fs::write(&input, vec![0x55_u8; 1 << 20]).unwrap();
+    let slot = Slot {
+        file: File::open(&input).unwrap(),
+        len: 1 << 20,
+    };
+    // The producer truncates the file after it was validated.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&input)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&file, &[0x77; 4096], part.offset()).unwrap();
+    let e = write_slots(&file, &[(part, &slot)], true).unwrap_err();
+    assert!(e.to_string().contains("shrank"), "{e}");
+    assert_eq!(
+        peek(&image, part.offset(), 4),
+        [0x77; 4],
+        "the slot is not punched for an input that cannot fill it"
+    );
+}
+
+#[test]
+fn a_data_label_that_ext4_would_truncate_is_refused_before_writing() {
+    let env = env("long-label");
+    let mut args = env.args.clone();
+    args.data_label = "a-label-of-17-chr".to_owned();
+    assert_eq!(args.data_label.len(), 17);
+    let e = run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+    assert!(e.to_string().contains("16 bytes"), "{e}");
+    assert!(!env.image().exists());
+    args.data_label = "a-label-of-16-ch".to_owned();
+    assert_eq!(
+        run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap(),
+        Outcome::Created
+    );
+    let p4 = env.parts[3];
+    let id = probe_data(&File::open(env.image()).unwrap(), &p4).unwrap();
+    assert_eq!(id.label, "a-label-of-16-ch");
+}
+
+#[test]
+fn an_unreadable_primary_superblock_points_to_sd_fsck_before_sd_reset() {
+    let env = env("bad-magic");
+    env.build().unwrap();
+    let p4 = env.parts[3];
+    poke(env.image(), p4.offset() + 1024 + 0x38, &[0, 0]);
+    let e = probe_data(&File::open(env.image()).unwrap(), &p4)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("primary superblock"), "{e}");
+    let fsck = e.find("just sd-fsck").expect("names sd-fsck");
+    let reset = e.find("just sd-reset").expect("names sd-reset");
+    assert!(
+        fsck < reset,
+        "repair is offered before the erasing reset: {e}"
+    );
+}
+
+#[test]
+fn test_dirs_are_always_fresh() {
+    let a = TestDir::new("fresh");
+    let b = TestDir::new("fresh");
+    assert_ne!(a.0, b.0);
+    assert_eq!(fs::read_dir(&a.0).unwrap().count(), 0);
 }

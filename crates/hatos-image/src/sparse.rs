@@ -44,21 +44,49 @@ fn lseek(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64
 
 /// The `[start, end)` data extents of `file` that intersect `[from, to)`.
 ///
-/// Filesystems without hole reporting return the whole range as one extent.
+/// Filesystems without hole reporting return the whole range as one extent,
+/// and so does a filesystem that rejects `SEEK_DATA`/`SEEK_HOLE` (`EINVAL`,
+/// `EOPNOTSUPP`): the range is then scanned as dense.
 ///
 /// # Errors
-/// An I/O error other than "no more data".
+/// An I/O error other than "no more data" or unsupported extent seeking.
 pub fn data_extents(file: &File, from: u64, to: u64) -> io::Result<Vec<(u64, u64)>> {
+    data_extents_with(file, from, to, lseek)
+}
+
+/// [`data_extents`] with an injected `lseek` (tests make it fail).
+///
+/// # Errors
+/// As [`data_extents`].
+pub fn data_extents_with(
+    file: &File,
+    from: u64,
+    to: u64,
+    seek: impl Fn(&File, u64, libc::c_int) -> io::Result<Option<u64>>,
+) -> io::Result<Vec<(u64, u64)>> {
+    let unsupported =
+        |e: &io::Error| matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP));
     let mut extents = Vec::new();
     let mut pos = from;
     while pos < to {
-        let Some(start) = lseek(file, pos, libc::SEEK_DATA)? else {
-            break;
+        let start = match seek(file, pos, libc::SEEK_DATA) {
+            Ok(Some(start)) => start,
+            Ok(None) => break,
+            // HATOS: no extent seeking here; treat the rest of the range as data.
+            Err(e) if unsupported(&e) => {
+                extents.push((pos, to));
+                break;
+            }
+            Err(e) => return Err(e),
         };
         if start >= to {
             break;
         }
-        let end = lseek(file, start, libc::SEEK_HOLE)?.unwrap_or(to).min(to);
+        let end = match seek(file, start, libc::SEEK_HOLE) {
+            Ok(end) => end.unwrap_or(to).min(to),
+            Err(e) if unsupported(&e) => to,
+            Err(e) => return Err(e),
+        };
         extents.push((start.max(from), end));
         pos = end;
     }

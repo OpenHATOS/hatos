@@ -1,6 +1,5 @@
 use std::{
     fs::{self, File},
-    io::Read,
     path::PathBuf,
 };
 
@@ -394,12 +393,25 @@ mod positive {
         assert_eq!(m.compat & 0x30, 0, "no resize_inode or dir_index");
     }
 
+    /// Set in the child that [`a_competing_host_profile_in_the_environment_changes_nothing`]
+    /// starts; the child builds the volume with the competing profile in its
+    /// environment from the start, so no test thread ever calls `set_var`.
+    const COMPETING_CHILD: &str = "HATOS_IMAGE_TEST_COMPETING_PROFILE";
+
     #[test]
-    #[expect(
-        unsafe_code,
-        reason = "set_var is unsafe; nextest runs each test in its own process"
-    )]
     fn a_competing_host_profile_in_the_environment_changes_nothing() {
+        if let Some(dir) = std::env::var_os(COMPETING_CHILD) {
+            let image = PathBuf::from(dir).join("v.img");
+            ext4::make_ext4(&[], &image, 16 * MIB, "l", 4).unwrap();
+            let m = ext4::read_masks(&image).unwrap();
+            assert_eq!(
+                (m.compat, m.incompat, m.ro_compat),
+                EXPECTED_MASKS,
+                "the pinned profile won over the environment's"
+            );
+            assert_eq!(m.compat & 0x30, 0, "no resize_inode or dir_index");
+            return;
+        }
         // A profile that would add resize_inode and dir_index to every volume.
         let dir = TestDir::new("competing");
         let competing = dir.path("competing.conf");
@@ -408,17 +420,25 @@ mod positive {
             "[defaults]\n\tbase_features = sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr\n\tblocksize = 1024\n\tinode_size = 128\n[fs_types]\n\thatos = {\n\t\tfeatures = has_journal\n\t}\n",
         )
         .unwrap();
-        // SAFETY: this test is the only thread of its nextest process when it sets the variable.
-        unsafe { std::env::set_var("MKE2FS_CONFIG", &competing) };
-        let image = dir.path("v.img");
-        ext4::make_ext4(&[], &image, 16 * MIB, "l", 4).unwrap();
-        let m = ext4::read_masks(&image).unwrap();
-        assert_eq!(
-            (m.compat, m.incompat, m.ro_compat),
-            EXPECTED_MASKS,
-            "the pinned profile won over the environment's"
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::basic::positive::a_competing_host_profile_in_the_environment_changes_nothing",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("MKE2FS_CONFIG", &competing)
+            .env(COMPETING_CHILD, &dir.0)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(m.compat & 0x30, 0, "no resize_inode or dir_index");
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "the child ran the check: {text}");
+        assert!(dir.path("v.img").exists());
     }
 
     #[test]
@@ -824,14 +844,62 @@ mod robustness {
         clone_file(&file, &cloned).unwrap();
         assert!(ranges_equal(&file, &cloned, 0, 4 * MIB).unwrap());
         assert_eq!(cloned.metadata().unwrap().len(), 4 * MIB);
-        // A range that runs past the end of the source reads as zeros there (a hole), not an error.
-        copy_range(&file, 0, &dst, 0, 8 * MIB, ZeroMode::Skip).unwrap();
-        let mut text = String::new();
-        File::open(dir.path("a"))
-            .unwrap()
-            .take(0)
-            .read_to_string(&mut text)
+        // A range that runs past the end of the source reads as zeros there
+        // (a hole), not an error: Skip leaves the destination's bytes there,
+        // Punch clears them.
+        let past = dir.path("past");
+        let past_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&past)
             .unwrap();
+        past_file.set_len(8 * MIB).unwrap();
+        poke(&past, 6 * MIB, &[0xab; 4096]);
+        copy_range(&file, 0, &past_file, 0, 8 * MIB, ZeroMode::Skip).unwrap();
+        assert_eq!(peek(&past, 6 * MIB, 4096), [0xab; 4096]);
+        assert!(ranges_equal(&file, &past_file, 0, 4 * MIB).unwrap());
+        copy_range(&file, 0, &past_file, 0, 8 * MIB, ZeroMode::Punch).unwrap();
+        assert_eq!(peek(&past, 6 * MIB, 4096), [0; 4096]);
+        assert!(ranges_equal(&file, &past_file, 0, 4 * MIB).unwrap());
+    }
+
+    #[test]
+    fn extent_seeking_that_is_unsupported_falls_back_to_a_dense_range() {
+        use crate::sparse::data_extents_with;
+        let dir = TestDir::new("seek-einval");
+        let a = dir.path("a");
+        fs::write(&a, [1_u8; 100]).unwrap();
+        let file = File::open(&a).unwrap();
+        let einval = |_: &File, _: u64, _: libc::c_int| -> std::io::Result<Option<u64>> {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        };
+        assert_eq!(
+            data_extents_with(&file, 0, 100, einval).unwrap(),
+            [(0, 100)]
+        );
+        let eio = |_: &File, _: u64, _: libc::c_int| -> std::io::Result<Option<u64>> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        };
+        assert!(data_extents_with(&file, 0, 100, eio).is_err());
+    }
+
+    #[test]
+    fn partition_reads_never_overflow_the_absolute_offset() {
+        use crate::probe::PartReader;
+        use hatos_fsprobe::ReadAt;
+        let dir = TestDir::new("part-overflow");
+        let a = dir.path("a");
+        fs::write(&a, [0_u8; 4096]).unwrap();
+        let file = File::open(&a).unwrap();
+        let mut r = PartReader {
+            file: &file,
+            offset: u64::MAX - 100,
+            len: 4096,
+        };
+        let mut buf = [0_u8; 1024];
+        assert!(r.read_exact_at_offset(&mut buf, 1024).is_err());
+        assert!(ext4::read_masks_at(&file, u64::MAX, 2048).is_err());
     }
 
     #[test]
@@ -846,5 +914,69 @@ mod robustness {
             (10 * SECTOR, 4 * SECTOR, 14 * SECTOR)
         );
         assert_eq!(PartKind::Linux.type_byte(), 0x83);
+    }
+}
+
+mod debugfs_runs {
+    use super::*;
+    use crate::{Entry, ext4::ownership_script};
+
+    fn dir_entry(path: &str) -> Entry {
+        Entry {
+            path: PathBuf::from(path),
+            kind: EntryKind::Dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    #[test]
+    fn a_path_longer_than_a_debugfs_word_is_an_input_error() {
+        let base = vec!["x".repeat(200); 5].join("/");
+        // `/` + 1004 + `/` + 18 = 1024 bytes, the longest word a script may hold.
+        let at_limit = format!("{base}/{}", "y".repeat(18));
+        assert_eq!(at_limit.len() + 1, 1024);
+        ownership_script(&[dir_entry(&at_limit)]).unwrap();
+        let over = format!("{base}/{}", "y".repeat(19));
+        let e = ownership_script(&[dir_entry(&over)]).unwrap_err();
+        assert!(e.to_string().contains("1024"), "{e}");
+        assert!(ext4::verify_script(&[dir_entry(&over)]).is_err());
+    }
+
+    #[test]
+    fn scripts_reach_debugfs_without_a_shared_file() {
+        let dir = TestDir::new("private-scripts");
+        let image = dir.path("v.img");
+        // Names a concurrent call in this process would have shared: if either
+        // is used, the directory in the way fails the build.
+        let pid = std::process::id();
+        fs::create_dir(dir.path(&format!(".hatos-debugfs-{pid}.script"))).unwrap();
+        fs::create_dir(image.with_extension(format!("verify-{pid}.script"))).unwrap();
+        ext4::make_ext4(&[dir_entry("etc")], &image, 16 * MIB, "l", 4).unwrap();
+    }
+
+    #[test]
+    fn a_short_symlink_target_with_a_quote_verifies() {
+        let dir = TestDir::new("quote-link");
+        let image = dir.path("v.img");
+        let link = Entry {
+            path: PathBuf::from("q"),
+            kind: EntryKind::Symlink("tar\"get\"x".to_owned()),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        };
+        ext4::make_ext4(&[link], &image, 16 * MIB, "l", 4).unwrap();
+        // A wrong target is still caught.
+        let wrong = Entry {
+            path: PathBuf::from("q"),
+            kind: EntryKind::Symlink("tar\"get".to_owned()),
+            mode: 0o777,
+            uid: 0,
+            gid: 0,
+        };
+        let e = ext4::verify_ext4(&[wrong], &image).unwrap_err();
+        assert!(e.to_string().contains("link target"), "{e}");
     }
 }

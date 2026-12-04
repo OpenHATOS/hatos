@@ -11,7 +11,10 @@
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -153,6 +156,18 @@ fn is_crash(err: &io::Error) -> bool {
         .is_some()
 }
 
+/// HATOS: a directory sync that fails after a rename has already changed what
+/// is in place; say what, and that it may not be durable yet.
+fn after_publish(e: io::Error, done: &str, next: &str) -> io::Error {
+    if is_crash(&e) {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!("{done}, but syncing the directory failed ({e}), so durability is uncertain{next}"),
+    )
+}
+
 /// The argument list for a checker mode.
 #[must_use]
 pub fn checker_args(mode: CheckerMode) -> [&'static str; 2] {
@@ -213,16 +228,23 @@ fn parent_of(path: &Path) -> &Path {
 }
 
 /// `{image}.<prefix><pid>[rest]` files in the image's directory: (path, pid, rest).
+///
+/// Names are matched as bytes: two distinct Unix names never share a prefix
+/// through lossy conversion. A `rest` that is not UTF-8 is not ours.
 fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>> {
-    let Some(name) = image.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+    let Some(name) = image.file_name() else {
         return Ok(Vec::new());
     };
-    let full = format!("{name}{prefix}");
+    let mut full = name.as_bytes().to_vec();
+    full.extend_from_slice(prefix.as_bytes());
     let mut found = Vec::new();
     for item in fs::read_dir(parent_of(image))? {
         let item = item?;
-        let file_name = item.file_name().to_string_lossy().into_owned();
-        let Some(rest) = file_name.strip_prefix(&full) else {
+        let file_name = item.file_name();
+        let Some(rest) = file_name.as_bytes().strip_prefix(full.as_slice()) else {
+            continue;
+        };
+        let Ok(rest) = std::str::from_utf8(rest) else {
             continue;
         };
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -235,12 +257,17 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
     Ok(found)
 }
 
-/// Remove `{image}.fsck-<pid>*` staging files of processes that are gone.
+/// Remove `{image}.fsck-<pid>` clones and their `{image}.fsck-<pid>.p4`
+/// copies left by processes that are gone; no other name is touched.
 ///
 /// Each file is locked first and stays locked until it is unlinked, so a file
 /// that another process still holds is never removed from under it.
 fn remove_stale_staging(image: &Path) -> io::Result<()> {
-    for (path, pid, _rest) in staged(image, ".fsck-")? {
+    for (path, pid, rest) in staged(image, ".fsck-")? {
+        // HATOS: exactly the names this tool creates.
+        if !(rest.is_empty() || rest == ".p4") {
+            continue;
+        }
         if pid == std::process::id() || pid_alive(pid) {
             continue;
         }
@@ -381,6 +408,22 @@ fn extract_to(image: &File, p: &Partition, out: &Path, exclusive: bool) -> io::R
     }
     // No `truncate`: the alias check below comes before any byte is destroyed.
     let target = options.open(out)?;
+    let result = fill_extract(image, p, out, &target, &source);
+    if exclusive && result.is_err() {
+        // HATOS: this call created the name exclusively, so the partial copy
+        // is ours to remove; a retry must not find it.
+        let _ = fs::remove_file(out);
+    }
+    result
+}
+
+fn fill_extract(
+    image: &File,
+    p: &Partition,
+    out: &Path,
+    target: &File,
+    source: &fs::Metadata,
+) -> io::Result<()> {
     let meta = target.metadata()?;
     if !meta.is_file() {
         return Err(invalid(format!(
@@ -396,7 +439,7 @@ fn extract_to(image: &File, p: &Partition, out: &Path, exclusive: bool) -> io::R
     }
     target.set_len(0)?;
     target.set_len(p.len())?;
-    copy_range(image, p.offset(), &target, 0, p.len(), ZeroMode::Skip)
+    copy_range(image, p.offset(), target, 0, p.len(), ZeroMode::Skip)
 }
 
 /// [`extract_range`] over a staging name this run owns: an earlier copy is removed first.
@@ -451,6 +494,14 @@ pub fn fsck(
     mut run_e2fsck: impl FnMut(&Path, CheckerMode) -> io::Result<i32>,
     fs: &mut impl PublishFs,
 ) -> io::Result<RepairOutcome> {
+    // HATOS: link(2) would link a symlink itself and rename(2) would replace
+    // it, so the rollback could name the wrong file; take the real path.
+    if fs::symlink_metadata(image).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(invalid(format!(
+            "{} is a symbolic link; run sd-fsck on the image file itself",
+            image.display()
+        )));
+    }
     let pre_fsck = with_suffix(image, ".pre-fsck");
     let pid = std::process::id();
     let lock = lock_image(image)?;
@@ -565,6 +616,19 @@ fn fsck_locked(
     }
     fs.step_done(5)?;
 
+    publish(image, pre_fsck, clone, staging, fs)?;
+    // Step 7: the locks drop with the handles; the caller removes the `.p4` copy.
+    Ok(RepairOutcome::Repaired { checker_exit: exit })
+}
+
+/// Step 6 of [`fsck_locked`]: publish the verified clone.
+fn publish(
+    image: &Path,
+    pre_fsck: &Path,
+    clone: &File,
+    staging: &mut Staging,
+    fs: &mut impl PublishFs,
+) -> io::Result<()> {
     // Step 6: publish. An existing `.pre-fsck` is never removed or replaced
     // before the new image is in place, and each commit point is made durable
     // before the next step: the staged rollback link (so a power loss after the
@@ -583,7 +647,18 @@ fn fsck_locked(
         return Err(e);
     }
     staging.published = true;
-    fs.fsync_dir(parent_of(image))?;
+    // HATOS: after the rename an error must say what is already in place.
+    fs.fsync_dir(parent_of(image)).map_err(|e| {
+        after_publish(
+            e,
+            &format!(
+                "the repaired image is published at {} and the original is at {} (rollback pending)",
+                image.display(),
+                staging.link.display()
+            ),
+            "; the next just sd-fsck or just sd-fsck-rollback finishes it",
+        )
+    })?;
     fs.rename(&staging.link, pre_fsck).map_err(|e| {
         if is_crash(&e) {
             return e;
@@ -594,9 +669,17 @@ fn fsck_locked(
         )
     })?;
     staging.linked = false;
-    fs.fsync_dir(parent_of(image))?;
-    // Step 7: the locks drop with the handles; the caller removes the `.p4` copy.
-    Ok(RepairOutcome::Repaired { checker_exit: exit })
+    fs.fsync_dir(parent_of(image)).map_err(|e| {
+        after_publish(
+            e,
+            &format!(
+                "the repaired image and its rollback are in place ({})",
+                pre_fsck.display()
+            ),
+            "",
+        )
+    })?;
+    Ok(())
 }
 
 fn rollback(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Result<RepairOutcome> {
@@ -608,7 +691,13 @@ fn rollback(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Resul
     }
     let _kept = lock_image(pre_fsck)?;
     fs.rename(pre_fsck, image)?;
-    fs.fsync_dir(parent_of(image))?;
+    fs.fsync_dir(parent_of(image)).map_err(|e| {
+        after_publish(
+            e,
+            &format!("the image was restored from {}", pre_fsck.display()),
+            "",
+        )
+    })?;
     Ok(RepairOutcome::RolledBack)
 }
 

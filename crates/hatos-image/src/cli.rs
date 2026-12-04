@@ -1,9 +1,10 @@
 //! The `hatos-image` command line, as a library so it is tested in process.
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::OpenOptions,
     io::{self, Write},
-    os::unix::fs::FileExt,
+    os::unix::{ffi::OsStrExt, fs::FileExt},
     path::PathBuf,
     time::Duration,
 };
@@ -27,65 +28,116 @@ pub const USAGE: &str = "usage:
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
-/// Command-line arguments, consumed flag by flag.
+/// The options that take a value; every other `--` word is a switch.
+const VALUE_OPTIONS: [&str; 9] = [
+    "--image",
+    "--rootfs-list",
+    "--data-layout",
+    "--boot",
+    "--data-label",
+    "--part",
+    "--out",
+    "--hold-seconds",
+    "--debugfs-script",
+];
+
+/// Command-line arguments, read in one pass: each option is paired with its
+/// value as it is met, so a value that looks like an option (`--out --part`)
+/// is never read as one. Operands stay OS strings (paths need not be UTF-8).
 pub struct Args {
-    rest: Vec<String>,
+    /// `(option, value)` in command-line order; switches and stray words have no value.
+    items: Vec<(OsString, Option<OsString>)>,
+    /// The first option that ended without its value.
+    missing: Option<String>,
 }
 
 impl Args {
-    /// Wrap the arguments after the command name.
+    /// Read the arguments after the command name.
     #[must_use]
-    pub fn new(rest: Vec<String>) -> Self {
-        Self { rest }
+    pub fn new<I, S>(rest: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let mut items = Vec::new();
+        let mut missing = None;
+        let mut words = rest.into_iter().map(Into::into);
+        while let Some(word) = words.next() {
+            if VALUE_OPTIONS.iter().any(|o| word == *o) {
+                match words.next() {
+                    Some(value) => items.push((word, Some(value))),
+                    None => missing = missing.or(Some(word.to_string_lossy().into_owned())),
+                }
+            } else {
+                items.push((word, None));
+            }
+        }
+        Self { items, missing }
     }
 
-    fn value(&mut self, flag: &str) -> io::Result<Option<String>> {
-        let Some(at) = self.rest.iter().position(|a| a == flag) else {
-            return Ok(None);
-        };
-        if at + 1 >= self.rest.len() {
+    pub(crate) fn value_os(&mut self, flag: &str) -> io::Result<Option<OsString>> {
+        if self.missing.as_deref() == Some(flag) {
             return Err(usage(&format!("{flag} needs a value")));
         }
-        let value = self.rest.remove(at + 1);
-        self.rest.remove(at);
-        Ok(Some(value))
+        let Some(at) = self
+            .items
+            .iter()
+            .position(|(f, v)| v.is_some() && f == flag)
+        else {
+            return Ok(None);
+        };
+        Ok(self.items.remove(at).1)
     }
 
-    fn values(&mut self, flag: &str) -> io::Result<Vec<String>> {
+    pub(crate) fn value(&mut self, flag: &str) -> io::Result<Option<String>> {
+        self.value_os(flag)?
+            .map(|v| {
+                v.into_string()
+                    .map_err(|v| usage(&format!("{flag} {} is not valid UTF-8", v.display())))
+            })
+            .transpose()
+    }
+
+    fn values_os(&mut self, flag: &str) -> io::Result<Vec<OsString>> {
         let mut all = Vec::new();
-        while let Some(v) = self.value(flag)? {
+        while let Some(v) = self.value_os(flag)? {
             all.push(v);
         }
         Ok(all)
     }
 
-    fn flag(&mut self, flag: &str) -> bool {
-        let before = self.rest.len();
-        self.rest.retain(|a| a != flag);
-        self.rest.len() != before
+    pub(crate) fn flag(&mut self, flag: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|(f, v)| v.is_some() || f != flag);
+        self.items.len() != before
     }
 
-    fn required(&mut self, flag: &str) -> io::Result<PathBuf> {
-        self.value(flag)?
+    pub(crate) fn required(&mut self, flag: &str) -> io::Result<PathBuf> {
+        self.value_os(flag)?
             .map(PathBuf::from)
             .ok_or_else(|| usage(&format!("{flag} is required")))
     }
 
-    fn number<T: std::str::FromStr>(&mut self, flag: &str) -> io::Result<T> {
+    pub(crate) fn number<T: std::str::FromStr>(&mut self, flag: &str) -> io::Result<T> {
         self.value(flag)?
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| usage(&format!("{flag} N is required")))
     }
 
-    fn finish(self) -> io::Result<()> {
-        if self.rest.is_empty() {
-            Ok(())
-        } else {
-            Err(usage(&format!(
-                "unexpected arguments: {}",
-                self.rest.join(" ")
-            )))
+    pub(crate) fn finish(self) -> io::Result<()> {
+        if let Some(flag) = self.missing {
+            return Err(usage(&format!("{flag} needs a value")));
         }
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let rest: Vec<String> = self
+            .items
+            .iter()
+            .flat_map(|(f, v)| std::iter::once(f).chain(v))
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect();
+        Err(usage(&format!("unexpected arguments: {}", rest.join(" "))))
     }
 }
 
@@ -115,13 +167,23 @@ fn cmd_build(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Re
         args.required("--rootfs-list")?,
         args.required("--data-layout")?,
     );
-    for item in args.values("--boot")? {
-        let (name, path) = item
-            .split_once('=')
-            .ok_or_else(|| usage(&format!("--boot wants NAME=PATH, got {item:?}")))?;
-        build
-            .boot_files
-            .push((name.to_owned(), PathBuf::from(path)));
+    for item in args.values_os("--boot")? {
+        // HATOS: split NAME=PATH as bytes, so PATH may be any OS string.
+        let bytes = item.as_bytes();
+        let at = bytes
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or_else(|| usage(&format!("--boot wants NAME=PATH, got {}", item.display())))?;
+        let name = std::str::from_utf8(&bytes[..at]).map_err(|_| {
+            usage(&format!(
+                "--boot name in {} is not valid UTF-8",
+                item.display()
+            ))
+        })?;
+        build.boot_files.push((
+            name.to_owned(),
+            PathBuf::from(OsStr::from_bytes(&bytes[at + 1..])),
+        ));
     }
     build.reset = args.flag("--reset");
     if let Some(label) = args.value("--data-label")? {
@@ -248,7 +310,7 @@ fn cmd_corrupt(mut args: Args) -> io::Result<()> {
         CorruptOp::TearSuperblock
     } else if args.flag("--grow-blocks") {
         CorruptOp::GrowBlocks
-    } else if let Some(script) = args.value("--debugfs-script")? {
+    } else if let Some(script) = args.value_os("--debugfs-script")? {
         CorruptOp::DebugfsScript(PathBuf::from(script))
     } else {
         return Err(usage("one corruption option is required"));

@@ -442,6 +442,16 @@ mod positive {
             .unwrap();
         ofd_lock(&holder_p4, libc::F_WRLCK, 0, 0);
         fs::write(with(&image, ".fsck-notapid"), "other").unwrap();
+        // HATOS: only the exact clone name and its `.p4` are staging; a dead
+        // pid followed by anything else is someone else's file.
+        let foreign = [
+            format!("{dead}-backup"),
+            format!("{dead}.p4.old"),
+            format!("{dead}x"),
+        ];
+        for f in &foreign {
+            fs::write(with(&image, &format!(".fsck-{f}")), "keep").unwrap();
+        }
         let tag = Cell::new(0);
         let modes = std::cell::RefCell::new(Vec::new());
         fsck(
@@ -461,6 +471,70 @@ mod positive {
         assert!(locked_p4.exists(), "a held lock protects a .p4 copy");
         assert_eq!(fs::read(&locked_p4).unwrap(), b"locked p4");
         assert!(with(&image, ".fsck-notapid").exists());
+        for f in &foreign {
+            assert_eq!(
+                fs::read(with(&image, &format!(".fsck-{f}"))).unwrap(),
+                b"keep",
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn staging_of_another_image_sharing_a_lossy_name_is_kept() {
+        use std::os::unix::ffi::OsStrExt;
+        let env = fixture("fsck-lossy");
+        // Two distinct byte names that print the same with lossy conversion.
+        let image = env.dir.path("disk\u{fffd}.img");
+        fs::rename(env.image(), &image).unwrap();
+        let other = env.dir.0.join(std::ffi::OsStr::from_bytes(b"disk\xff.img"));
+        let dead = dead_pid();
+        let theirs = with(&other, &format!(".fsck-{dead}"));
+        fs::write(&theirs, "theirs").unwrap();
+        fsck(&image, RepairMode::Check, |_, _| Ok(0), &mut RealFs).unwrap();
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_symlinked_image_is_refused() {
+        let env = fixture("fsck-symlink");
+        let link = env.dir.path("link.img");
+        std::os::unix::fs::symlink(env.image(), &link).unwrap();
+        let before = hash_of(env.image());
+        for mode in [RepairMode::Repair, RepairMode::Check, RepairMode::Rollback] {
+            let e = fsck(&link, mode, |_, _| Ok(0), &mut RealFs).unwrap_err();
+            assert!(e.to_string().contains("symbolic link"), "{mode:?}: {e}");
+        }
+        assert_eq!(hash_of(env.image()), before);
+        assert!(!with(&link, ".pre-fsck").exists());
+    }
+
+    #[test]
+    fn a_failed_sync_after_publication_says_what_is_in_place() {
+        let env = fixture("fsck-sync-after");
+        let tag = Cell::new(0);
+        // fsync_dir #2 follows the image rename; the rollback link is still pending.
+        let mut fs2 = Faulty::failing("fsync_dir", 2, Kind::Error);
+        let e = repair_with(&env, &mut fs2, &tag).unwrap_err().to_string();
+        assert!(e.contains("is published"), "{e}");
+        assert!(e.contains("pre-fsck.new-"), "{e}");
+        assert!(e.contains("durab"), "{e}");
+        // The next run finishes the rollback publication.
+        fsck(env.image(), RepairMode::Check, |_, _| Ok(0), &mut RealFs).unwrap();
+        let env = fixture("fsck-sync-last");
+        // fsync_dir #3 follows the rollback rename: both are in place.
+        let mut fs3 = Faulty::failing("fsync_dir", 3, Kind::Error);
+        let e = repair_with(&env, &mut fs3, &tag).unwrap_err().to_string();
+        assert!(e.contains("rollback are in place"), "{e}");
+        assert!(e.contains("durab"), "{e}");
+        assert!(with(env.image(), ".pre-fsck").exists());
+        // A rollback whose directory sync fails says the restore happened.
+        let mut fs4 = Faulty::failing("fsync_dir", 1, Kind::Error);
+        let e = fsck(env.image(), RepairMode::Rollback, |_, _| Ok(0), &mut fs4)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("restored"), "{e}");
+        assert!(e.contains("durab"), "{e}");
     }
 
     #[test]
@@ -585,6 +659,54 @@ mod positive {
         corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
         assert_ne!(hash_of(env.image()), before);
         assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  1234"));
+    }
+
+    #[test]
+    fn sif_through_two_names_of_one_inode_keeps_the_last_write() {
+        let env = env("corrupt-alias-sif");
+        env.build().unwrap();
+        let script = env.dir.path("alias.script");
+        // `/` and `<2>` are the same inode; the last write wins for both names.
+        fs::write(&script, "sif / uid 1234\nsif <2> uid 4321\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  4321"));
+    }
+
+    #[test]
+    fn a_journal_script_needs_a_clean_volume() {
+        let env = env("corrupt-jo-errors");
+        env.build().unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::ErrorState).unwrap();
+        let before = hash_of(env.image());
+        let block = env.dir.path("block");
+        fs::write(&block, [0_u8; 4096]).unwrap();
+        let script = env.dir.path("jo.script");
+        fs::write(
+            &script,
+            format!("jo -c\njw -b 100 {}\njc\n", block.display()),
+        )
+        .unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+        assert!(e.to_string().contains("errors recorded"), "{e}");
+        assert_eq!(hash_of(env.image()), before);
+    }
+
+    #[test]
+    fn an_exclusive_extract_that_fails_removes_its_own_file() {
+        let env = fixture("extract-fail");
+        let out = env.dir.path("work.p4");
+        // A write-only descriptor passes the bounds check but cannot be read.
+        let write_only = fs::OpenOptions::new()
+            .write(true)
+            .open(env.image())
+            .unwrap();
+        assert!(extract_range(&write_only, &env.parts[3], &out).is_err());
+        assert!(!out.exists(), "the partial copy is gone");
+        // A name that already existed is never removed.
+        fs::write(&out, "theirs").unwrap();
+        let e = extract_range(&File::open(env.image()).unwrap(), &env.parts[3], &out).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&out).unwrap(), b"theirs");
     }
 
     fn no_corrupt_leftovers(env: &Env) {
@@ -1433,9 +1555,28 @@ mod negative {
                 )
             })
         };
-        started_rx.recv().unwrap();
-        for mode in [RepairMode::Repair, RepairMode::Check, RepairMode::Rollback] {
-            let e = fsck(&image, mode, |_, _| Ok(0), &mut RealFs).unwrap_err();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the first repair reached its checker");
+        // HATOS: the competing calls run in a worker, so a lock regression that
+        // makes them wait fails the test instead of stalling it.
+        let (done_tx, done_rx) = mpsc::channel();
+        {
+            let image = image.clone();
+            std::thread::spawn(move || {
+                let results: Vec<_> = [RepairMode::Repair, RepairMode::Check, RepairMode::Rollback]
+                    .into_iter()
+                    .map(|mode| (mode, fsck(&image, mode, |_, _| Ok(0), &mut RealFs)))
+                    .collect();
+                let _ = done_tx.send(results);
+            });
+        }
+        let results = done_rx.recv_timeout(std::time::Duration::from_secs(30));
+        release_tx.send(()).unwrap();
+        let first = first.join().unwrap();
+        let results = results.expect("a competing fsck waited instead of returning WouldBlock");
+        for (mode, result) in results {
+            let e = result.unwrap_err();
             assert_eq!(e.kind(), ErrorKind::WouldBlock, "{mode:?}");
             assert!(
                 e.to_string()
@@ -1443,11 +1584,7 @@ mod negative {
                 "{e}"
             );
         }
-        release_tx.send(()).unwrap();
-        assert!(matches!(
-            first.join().unwrap().unwrap(),
-            RepairOutcome::Repaired { .. }
-        ));
+        assert!(matches!(first.unwrap(), RepairOutcome::Repaired { .. }));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Entry, EntryKind,
-    debugfs_script::{DebugfsScript, check_debugfs_script, usage_line},
+    debugfs_script::{DebugfsScript, MAX_WORD_BYTES, check_debugfs_script, usage_line},
     invalid,
     probe::{Masks, PartReader},
 };
@@ -236,6 +236,18 @@ fn debugfs_path(entry: &Entry) -> io::Result<String> {
             "path {text:?} contains characters debugfs cannot take"
         )));
     }
+    // HATOS: the script allowlist takes words of at most MAX_WORD_BYTES.
+    if text.len() > MAX_WORD_BYTES {
+        return Err(invalid(format!(
+            "path /{}... is {} bytes; debugfs scripts take paths of at most {MAX_WORD_BYTES} bytes",
+            entry
+                .path
+                .iter()
+                .next()
+                .map_or_else(String::new, |c| c.to_string_lossy().into_owned()),
+            text.len()
+        )));
+    }
     Ok(text)
 }
 
@@ -292,12 +304,9 @@ pub fn make_ext4_gated(
         )));
     }
     let script = ownership_script(entries)?;
-    let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
-    fs::write(&script_path, script)?;
-    let result = run_debugfs(&["-w", "-f"], &script_path, out)
-        .map_err(|e| io::Error::other(format!("debugfs ownership pass failed: {e}")));
-    let _ = fs::remove_file(&script_path);
-    result?;
+    // HATOS: the script goes to this child's stdin, never through a shared file.
+    run_debugfs_text(&["-w"], &script, out)
+        .map_err(|e| io::Error::other(format!("debugfs ownership pass failed: {e}")))?;
     verify_ext4(entries, out)
 }
 
@@ -452,11 +461,7 @@ fn is_debugfs_banner(line: &str) -> bool {
 /// The first mismatch, naming the path.
 pub fn verify_ext4(entries: &[Entry], image: &Path) -> io::Result<()> {
     let (script, paths) = verify_script(entries)?;
-    let script_path = image.with_extension(format!("verify-{}.script", std::process::id()));
-    fs::write(&script_path, script)?;
-    let text = run_debugfs(&["-f"], &script_path, image);
-    let _ = fs::remove_file(&script_path);
-    let text = text?;
+    let text = run_debugfs_text(&[], &script, image)?;
     for (entry, path) in entries.iter().zip(&paths) {
         let marker = format!("debugfs: stat {path}\n");
         let start = text
@@ -510,8 +515,11 @@ fn verify_block(entry: &Entry, path: &str, block: &str) -> io::Result<()> {
     if let EntryKind::Symlink(to) = &entry.kind
         && let Some(at) = block.find("Fast link dest: \"")
     {
+        // HATOS: debugfs prints the target verbatim between its own quotes;
+        // the target itself may hold a quote, so take the whole line.
         let rest = &block[at + "Fast link dest: \"".len()..];
-        let dest = rest.split('"').next().unwrap_or_default();
+        let line = rest.lines().next().unwrap_or_default();
+        let dest = line.strip_suffix('"').unwrap_or(line);
         if dest != to {
             return Err(fail(&format!("link target {dest:?}, expected {to:?}")));
         }

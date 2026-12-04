@@ -16,7 +16,7 @@ use std::{
 use hatos_fsprobe::{Ext4Super, ext4_journal_super, seal_superblock};
 
 use crate::{
-    debugfs_script::{DebugfsScript, check_stat},
+    debugfs_script::{Command, DebugfsScript, InodeField, check_stat},
     ext4::{debugfs_request, run_debugfs_text},
     invalid,
     lock::{ImageLock, lock_image},
@@ -201,10 +201,16 @@ fn check_journal_is_empty(file: &File, p4: &Partition) -> io::Result<()> {
             "corrupt-for-test refuses a script with `jo`: {why}; rebuild the fixture first"
         ))
     };
-    if probe_data(file, p4)?.state == VolumeState::NeedsRecovery {
-        return Err(refuse(
-            "partition 4 needs recovery (a journal is outstanding or it was not unmounted)",
-        ));
+    // HATOS: only a clean volume; `probe_data` reports errors ahead of the
+    // recovery bit, and debugfs still sees RECOVER on a volume with both.
+    match probe_data(file, p4)?.state {
+        VolumeState::Clean => {}
+        VolumeState::NeedsRecovery => {
+            return Err(refuse(
+                "partition 4 needs recovery (a journal is outstanding or it was not unmounted)",
+            ));
+        }
+        VolumeState::Errors => return Err(refuse("partition 4 has errors recorded")),
     }
     if journal_of(file, p4.offset(), p4.len())?.start != 0 {
         return Err(refuse("partition 4's journal is not empty"));
@@ -257,9 +263,28 @@ fn apply_and_verify(parsed: &DebugfsScript, work: &Path) -> io::Result<()> {
             }
         }
         let text = run_debugfs_text(&[], &script, work)?;
-        for (path, field, value) in &expectations {
+        // HATOS: two names of one inode (`/` and `<2>`) share their fields, so
+        // the final value of each (inode, field) is the script's last write.
+        let inode = |path: &str| stat_inode(stat_block(&text, path));
+        let mut finals: Vec<(Option<u64>, &str, InodeField, u64)> = Vec::new();
+        for command in &parsed.commands {
+            if let Command::SetInodeField {
+                path, field, value, ..
+            } = command
+            {
+                let ino = inode(path);
+                match finals
+                    .iter_mut()
+                    .find(|(i, p, f, _)| f == field && (*p == path || (i.is_some() && *i == ino)))
+                {
+                    Some(slot) => slot.3 = *value,
+                    None => finals.push((ino, path, *field, *value)),
+                }
+            }
+        }
+        for (_, path, field, value) in finals {
             let block = stat_block(&text, path);
-            check_stat(block, *field, *value).map_err(|why| fail(format!("{path}: {why}")))?;
+            check_stat(block, field, value).map_err(|why| fail(format!("{path}: {why}")))?;
         }
     }
     if parsed.opens_journal() {
@@ -271,6 +296,12 @@ fn apply_and_verify(parsed: &DebugfsScript, work: &Path) -> io::Result<()> {
             .map_err(fail)?;
     }
     Ok(())
+}
+
+/// The inode number `debugfs stat` shows (`Inode: 12   Type: ...`).
+fn stat_inode(block: &str) -> Option<u64> {
+    let at = block.find("Inode: ")? + "Inode: ".len();
+    block[at..].split_whitespace().next()?.parse().ok()
 }
 
 /// The output of `stat <path>` in `text`, the stdout of a `stat` script.

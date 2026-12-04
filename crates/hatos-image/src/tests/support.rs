@@ -21,14 +21,20 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 pub struct TestDir(pub PathBuf);
 
 impl TestDir {
+    /// A directory that did not exist before (a leftover of an earlier run
+    /// with the same pid and counter is never reused).
     pub fn new(name: &str) -> Self {
         let root = crate::testing::fixtures_dir().join("hatos-image-tests");
-        let dir = root.join(format!(
-            "{}-{}-{name}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix(&format!(
+                "{}-{}-{name}-",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+            .tempdir_in(&root)
+            .unwrap()
+            .keep();
         Self(dir)
     }
 

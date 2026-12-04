@@ -7,7 +7,7 @@ use crate::cli::{Args, run};
 
 fn go(command: &str, args: &[&str]) -> (std::io::Result<()>, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let args = Args::new(args.iter().map(|a| (*a).to_owned()).collect());
+    let args = Args::new(args.iter().copied());
     let result = run(command, args, &mut out, &mut err);
     (
         result,
@@ -80,13 +80,16 @@ fn probe_extract_and_corrupt_commands_work_on_a_fixture() {
     let (r, out, _) = go("probe", &["--image", timage, "--p1-only"]);
     r.unwrap();
     assert_eq!(out, "generation=gen-0001\n");
-    let script = torn.dir.path("s");
+    // A journal script needs a clean volume (the first fixture has errors).
+    let clean = crate::tests::support::env("cli-jo");
+    clean.build().unwrap();
+    let script = clean.dir.path("s");
     fs::write(&script, "jo -c\njc\n").unwrap();
     go(
         "corrupt-for-test",
         &[
             "--image",
-            image,
+            p(clean.image()),
             "--part",
             "4",
             "--debugfs-script",
@@ -116,92 +119,86 @@ fn fsck_command_checks_repairs_and_rolls_back() {
     assert!(out.contains("restored"), "{out}");
     let (r, ..) = go("fsck", &["--image", image, "--check", "--rollback"]);
     assert!(r.unwrap_err().to_string().contains("exclude each other"));
-    // A check that finds errors exits non-zero with the repair hint.
+    // A check that finds errors exits non-zero with the repair hint. A volume
+    // larger than its partition always fails `e2fsck -fn`.
     go(
         "corrupt-for-test",
-        &["--image", image, "--part", "4", "--error-state"],
+        &["--image", image, "--part", "4", "--grow-blocks"],
     )
     .0
     .unwrap();
     let (r, out, _) = go("fsck", &["--image", image, "--check"]);
-    assert!(out.contains("check finished"), "{out}");
-    assert!(r.is_ok() || r.unwrap_err().to_string().contains("just sd-fsck"));
+    assert!(out.contains("check finished (e2fsck exit "), "{out}");
+    assert!(!out.contains("(e2fsck exit 0)"), "{out}");
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("run just sd-fsck to repair it"), "{e}");
 }
 
 #[test]
-fn lock_command_holds_the_lock_for_the_given_time() {
-    let env = env("cli-lock");
-    env.build().unwrap();
-    let image = p(env.image()).to_owned();
-    let (r, out, _) = go("lock", &["--image", &image, "--hold-seconds", "0"]);
-    r.unwrap();
-    assert_eq!(out, "HATOS image locked\n");
+fn an_option_operand_is_never_read_as_an_option() {
+    // `--part` after `--out` is the output file name, not the partition option.
+    let mut args = Args::new(["--out", "--part", "--image", "card.img", "--part", "4"]);
+    assert_eq!(args.number::<usize>("--part").unwrap(), 4);
+    assert_eq!(
+        args.required("--out").unwrap(),
+        std::path::PathBuf::from("--part")
+    );
+    assert_eq!(
+        args.required("--image").unwrap(),
+        std::path::PathBuf::from("card.img")
+    );
+    args.finish().unwrap();
+    // A trailing option without its value is a usage error.
+    let mut args = Args::new(["--image"]);
+    assert!(
+        args.required("--image")
+            .unwrap_err()
+            .to_string()
+            .contains("needs a value")
+    );
 }
 
 #[test]
-fn build_command_reports_argument_errors() {
-    let dir = TestDir::new("cli-args");
-    let image = dir.path("x.img");
-    let image = p(&image);
-    for (command, args) in [
-        ("build", vec!["--image", image]),
-        (
-            "build",
-            vec![
-                "--image",
-                image,
-                "--rootfs-list",
-                "a",
-                "--data-layout",
-                "b",
-                "--boot",
-                "nogeneration",
-            ],
-        ),
-        ("build", vec!["--image"]),
-        (
-            "build",
-            vec![
-                "--image",
-                image,
-                "--rootfs-list",
-                "a",
-                "--data-layout",
-                "b",
-                "--bogus",
-            ],
-        ),
-        ("fsck", vec![]),
-        ("extract", vec!["--image", image, "--out", "o"]),
-        ("lock", vec!["--image", image, "--hold-seconds", "x"]),
-        (
-            "corrupt-for-test",
-            vec!["--image", image, "--part", "3", "--error-state"],
-        ),
-        ("corrupt-for-test", vec!["--image", image, "--part", "4"]),
-        ("nonsense", vec![]),
-    ] {
-        let (r, ..) = go(command, &args);
-        let e = r.unwrap_err();
-        assert!(
-            e.to_string().contains("usage:") || e.to_string().contains("No such file"),
-            "{command} {args:?}: {e}"
-        );
-    }
+fn path_operands_need_not_be_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TestDir::new("cli-bytes");
+    let odd = dir.0.join(std::ffi::OsStr::from_bytes(b"\xff.img"));
+    let args = Args::new(vec![
+        std::ffi::OsString::from("--image"),
+        odd.into_os_string(),
+    ]);
+    let e = run("probe", args, &mut Vec::new(), &mut Vec::new()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
 }
 
 #[test]
-fn extract_command_refuses_to_overwrite_the_image() {
-    let env = env("cli-extract-alias");
-    env.build().unwrap();
-    let image = p(env.image());
-    let before = env.hash();
-    let hard = env.dir.path("hard.img");
-    fs::hard_link(env.image(), &hard).unwrap();
-    for out in [image, p(&hard)] {
-        let (r, ..) = go("extract", &["--image", image, "--part", "4", "--out", out]);
-        let e = r.unwrap_err();
-        assert!(e.to_string().contains("the image itself"), "{e}");
-        assert_eq!(env.hash(), before, "{out}");
-    }
+fn build_boot_operands_are_split_as_bytes() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let build = |boot: OsString, extra: &[&str]| {
+        let mut words: Vec<OsString> = [
+            "--image",
+            "x.img",
+            "--rootfs-list",
+            "l",
+            "--data-layout",
+            "d",
+            "--data-label",
+            "a-label-of-17-chr",
+            "--boot",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        words.push(boot);
+        words.extend(extra.iter().map(OsString::from));
+        run("build", Args::new(words), &mut Vec::new(), &mut Vec::new())
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(build("noeq".into(), &[]).contains("NAME=PATH"));
+    assert!(build(OsString::from_vec(b"\xff=p".to_vec()), &[]).contains("not valid UTF-8"));
+    // A path that is not UTF-8 is accepted; the run stops at the label check.
+    let e = build(OsString::from_vec(b"generation=\xff".to_vec()), &[]);
+    assert!(e.contains("16 bytes"), "{e}");
+    assert!(build("generation=g".into(), &["stray"]).contains("unexpected arguments: stray"));
 }

@@ -1387,3 +1387,40 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+
+---
+
+## 2026-12-04 — SD-card root PR #36: bot review fix round 1 (`hatos-mount`, `hatos-image`, `hatos-fsprobe`)
+
+- **Correction to the "Layout" note above (p4 sizes).** That entry says p4's
+  41,416,704 sectors are 31,138,512,896 bytes. They are **21,205,352,448
+  bytes** (41,416,704 × 512). 31,138,512,896 is p4's *end offset* (LBA
+  60,817,408 × 512 = 29 GiB); p4 starts at byte 9,933,160,448 (LBA
+  19,400,704). The "full-size p4 slot" in the next bullet was therefore the
+  21,205,352,448-byte volume, which the expression given there
+  (31,138,512,896 − 19,400,704×512) correctly computes.
+- **Linux hides tmpfs defaults in mountinfo.** `shmem_show_options`
+  (`mm/shmem.c`) prints `mode=` only when it is not `01777` and `size=` only
+  when it is not half of RAM, so the shipped `/tmp` line never matched its own
+  mount. `hatos-mount` now treats a missing tmpfs `mode` as `1777`; a `size=`
+  equal to half of RAM is still a documented limit.
+- **Overmounts and subtree binds.** mountinfo lists a covered mount too, so the
+  mounter now drops any mount whose `(parent id, mount point)` is covered by a
+  later one, resolves symlinked targets before matching, parses mountinfo as
+  bytes (one non-UTF-8 mount point stopped the whole inspection), and needs a
+  block mount's root to be `/` (a bind of a subtree of the right device is a
+  conflict, not a match).
+- **Label candidates can block.** A FIFO named like a block device stalled the
+  label scan at `open`; candidates now open `O_NONBLOCK` and anything that is
+  not a block device is skipped.
+- **Image creation.** A new image is now built under a private
+  `.<image>.new-XXXXXX` name and published with `link(2)`, so a second builder
+  can no longer lock a zero-length file at the public path and refuse it as
+  truncated, and a failed build never unlinks a public path.
+- **ext4 superblock checksum seed.** A review claimed the superblock checksum
+  needs the UUID seed. It does not: `ext4_superblock_csum` is
+  `ext4_chksum(~0, es, offsetof(s_checksum))` (`fs/ext4/super.c`), and an
+  untouched `mke2fs` volume verifies under our probe.
+- Sonar S2612 (`.mode(0o644)` on the layout marker temp file): the marker is
+  only read by root, so it is now created `0600`; no suppression.

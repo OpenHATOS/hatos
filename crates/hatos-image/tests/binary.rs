@@ -39,7 +39,29 @@ fn an_unknown_command_exits_1_with_the_usage() {
 
 #[test]
 fn a_command_error_names_the_problem() {
-    let (code, _, err) = run(&["probe", "--image", "build/does-not-exist.img"]);
+    // A fresh directory, so the image is certainly absent.
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/fixtures");
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(base).unwrap();
+    let absent = dir.path().join("absent.img");
+    let (code, _, err) = run(&["probe", "--image", absent.to_str().unwrap()]);
     assert_eq!(code, Some(1));
     assert!(err.starts_with("hatos-image: "), "{err}");
+    assert!(err.contains("No such file or directory"), "{err}");
+}
+
+#[test]
+fn a_non_utf8_operand_is_an_error_not_a_panic() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = Command::new(env!("CARGO_BIN_EXE_hatos-image"))
+        .arg("probe")
+        .arg("--image")
+        .arg(std::ffi::OsStr::from_bytes(b"/nonexistent/\xff.img"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("No such file or directory"),
+        "{out:?}"
+    );
 }

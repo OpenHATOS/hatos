@@ -106,7 +106,18 @@ impl ReadAt for PartReader<'_> {
         {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
         }
-        self.file.read_exact_at(buf, self.offset + offset)
+        // HATOS: the absolute range must be representable too.
+        let at = self
+            .offset
+            .checked_add(offset)
+            .filter(|at| at.checked_add(buf.len() as u64).is_some())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "partition range lies beyond the largest file offset",
+                )
+            })?;
+        self.file.read_exact_at(buf, at)
     }
 }
 
@@ -130,8 +141,10 @@ pub fn probe_data(image: &File, p4: &Partition) -> io::Result<DataIdentity> {
     dev.read_exact_at_offset(&mut raw, 1024)?;
     let sb = Ext4Super::parse(&raw).map_err(|e| match e {
         ProbeError::Io(e) => e,
+        // HATOS: a damaged primary superblock looks like a foreign volume; a
+        // backup superblock may still be intact, so repair comes first.
         other => data_error(format!(
-            "HATOS data partition is not a HATOS ext4 volume ({other}); `just sd-reset` rebuilds it and erases /home, /var, /usr/local and /etc/local"
+            "HATOS data partition's primary superblock is unreadable or it is not a HATOS ext4 volume ({other}); `just sd-fsck` can try the backup superblocks; if it was never a HATOS volume, `just sd-reset` rebuilds it and erases /home, /var, /usr/local and /etc/local"
         )),
     })?;
     if !sb.checksum_ok {

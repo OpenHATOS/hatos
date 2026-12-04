@@ -1,7 +1,7 @@
 //! Creating, updating and resetting the SD image under the image lock.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -178,37 +178,93 @@ fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<Slots>
     Ok(slots)
 }
 
-/// Open and lock `image`, creating it empty when it does not exist.
-/// Returns the lock and whether this call created the file.
+/// Open and lock `image`. When it does not exist, create and lock a private
+/// file beside it instead; the second value is then the path to publish it at.
 ///
-/// A creator locks the descriptor it created, never a reopened path, and a
-/// failed lock never unlinks anything: when another builder locked the new
-/// inode first, the file is theirs.
-fn open_locked(image: &Path) -> io::Result<(ImageLock, bool)> {
+/// HATOS: a new image is built under a private exclusive name and published
+/// with `link(2)` only when it is complete, so no other builder can ever lock
+/// an empty file at the public path, and a failed build removes only its own
+/// private file.
+fn open_locked(image: &Path) -> io::Result<(ImageLock, Option<PathBuf>)> {
     open_locked_with(image, || {})
 }
 
-/// [`open_locked`] with a hook between the exclusive create and the lock
-/// (tests start the second builder there).
+/// [`open_locked`] with a hook after the private file is created (tests look
+/// at the public path there).
 pub(crate) fn open_locked_with(
     image: &Path,
     after_create: impl FnOnce(),
-) -> io::Result<(ImageLock, bool)> {
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(image)
-    {
-        Ok(file) => {
-            after_create();
-            lock_open_file(file, image).map(|lock| (lock, true))
-        }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            lock_image(image).map(|lock| (lock, false))
-        }
-        Err(e) => Err(e),
+) -> io::Result<(ImageLock, Option<PathBuf>)> {
+    match lock_image(image) {
+        Ok(lock) => return Ok((lock, None)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
+    let parent = image
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(image.file_name().unwrap_or_default());
+    prefix.push(".new-");
+    let (file, private) = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)?
+        .keep()
+        .map_err(|e| e.error)?;
+    after_create();
+    match lock_open_file(file, &private) {
+        Ok(lock) => Ok((lock, Some(image.to_path_buf()))),
+        Err(e) => {
+            let _ = fs::remove_file(&private);
+            Err(e)
+        }
+    }
+}
+
+/// Publish a completed private image at `image`; never replaces a file that
+/// appeared there meanwhile.
+fn publish_new(lock: &ImageLock, image: &Path) -> io::Result<()> {
+    match fs::hard_link(lock.path(), image) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
+                    image.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+    fs::remove_file(lock.path())?;
+    let parent = image
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+/// Run `body` on the locked image, then publish a new image or remove the
+/// private file of a failed create.
+fn with_image(
+    image: &Path,
+    before_publish: impl FnOnce(),
+    body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
+) -> io::Result<Outcome> {
+    let (lock, publish_to) = open_locked(image)?;
+    let result = body(&lock, publish_to.is_some()).and_then(|outcome| {
+        if let Some(target) = &publish_to {
+            before_publish();
+            publish_new(&lock, target)?;
+        }
+        Ok(outcome)
+    });
+    if result.is_err() && publish_to.is_some() {
+        let _ = lock.unlink_if_still_named();
+    }
+    result
 }
 
 /// Write `slots` (partition, source handle, validated length) into `file`; for
@@ -219,6 +275,9 @@ pub(crate) fn write_slots(
     punch_first: bool,
 ) -> io::Result<()> {
     for (part, source) in slots {
+        // HATOS: `copy_range` reads past the end of a file as a hole, so an
+        // input that shrank after validation would write a short slot as success.
+        check_not_shrunk(source)?;
         if punch_first {
             punch(file, part.offset(), part.len())?;
         }
@@ -230,6 +289,18 @@ pub(crate) fn write_slots(
             source.len,
             ZeroMode::Skip,
         )?;
+        check_not_shrunk(source)?;
+    }
+    Ok(())
+}
+
+fn check_not_shrunk(source: &Slot) -> io::Result<()> {
+    let now = source.file.metadata()?.len();
+    if now < source.len {
+        return Err(invalid(format!(
+            "a prepared input shrank from {} to {now} bytes while it was written",
+            source.len
+        )));
     }
     Ok(())
 }
@@ -290,11 +361,17 @@ fn probe_for_update(
     Ok(())
 }
 
-/// Validate the inputs, probe p4 for an update, build p4 when the plan needs it, and write.
+/// Validate the inputs, probe p4 for an update (unless the caller did, with
+/// `probe` false), build p4 when the plan needs it, and write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lock, plan, inputs and warning sink all come from the caller"
+)]
 fn write_locked(
     parts: &[Partition; 4],
     lock: &ImageLock,
     plan: &Plan,
+    probe: bool,
     size: u64,
     inputs: &Inputs,
     make_data: impl FnOnce() -> io::Result<PathBuf>,
@@ -302,7 +379,9 @@ fn write_locked(
 ) -> io::Result<Outcome> {
     let file = lock.file();
     let slots = validate_inputs(parts, inputs)?;
-    probe_for_update(parts, lock, plan, &inputs.data_label, warn)?;
+    if probe {
+        probe_for_update(parts, lock, plan, &inputs.data_label, warn)?;
+    }
     match plan {
         Plan::Update => {
             // p4 is not in the list the write loop receives.
@@ -345,21 +424,14 @@ fn write_locked(
     }
 }
 
-/// Remove an image this call created when the run failed, but only while the
-/// path still names the inode this call locked.
-fn undo_create(lock: &ImageLock, created: bool) {
-    if created {
-        let _ = lock.unlink_if_still_named();
-    }
-}
-
 /// Install the prepared inputs into `image` as described in the module docs,
 /// against an explicit partition table, reporting warnings through `warn`.
 ///
 /// Fixed order: lock → read the existing MBR and length → [`decide_with`] →
 /// validate every input and list → for an update, probe and check p4 → for a
-/// create or reset, build the data partition → write. An update writes
-/// p1–p3 only: the write loop never receives p4.
+/// create or reset, build the data partition → write → for a new image,
+/// publish it at `image`. An update writes p1–p3 only: the write loop never
+/// receives p4.
 ///
 /// # Errors
 /// A held lock, a refusal, an invalid input, or an I/O error.
@@ -372,13 +444,45 @@ pub fn install_with(
     make_data: impl FnOnce() -> io::Result<PathBuf>,
     warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
-    let (lock, created) = open_locked(image)?;
-    let result = plan_locked(parts, &lock, size, reset, created)
-        .and_then(|plan| write_locked(parts, &lock, &plan, size, inputs, make_data, warn));
-    if result.is_err() {
-        undo_create(&lock, created);
+    install_with_hook(parts, image, size, reset, inputs, make_data, warn, || {})
+}
+
+/// [`install_with`] with a hook just before a new image is published (tests
+/// create the public name there).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install_with's arguments plus the test hook"
+)]
+pub(crate) fn install_with_hook(
+    parts: &[Partition; 4],
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+    before_publish: impl FnOnce(),
+) -> io::Result<Outcome> {
+    check_label(&inputs.data_label)?;
+    with_image(image, before_publish, |lock, created| {
+        let plan = plan_locked(parts, lock, size, reset, created)?;
+        write_locked(parts, lock, &plan, true, size, inputs, make_data, warn)
+    })
+}
+
+/// The longest label ext4 stores (`s_volume_name`).
+const MAX_LABEL_BYTES: usize = 16;
+
+/// HATOS: mke2fs truncates a longer label, and the truncated volume would
+/// then fail the identity check on every update.
+fn check_label(label: &str) -> io::Result<()> {
+    if label.len() > MAX_LABEL_BYTES {
+        return Err(invalid(format!(
+            "data label {label:?} is {} bytes; an ext4 label holds at most {MAX_LABEL_BYTES} bytes",
+            label.len()
+        )));
     }
-    result
+    Ok(())
 }
 
 /// [`install_with`] for the real 32 GiB layout, printing warnings to stderr.
@@ -433,9 +537,10 @@ impl BuildArgs {
 /// Build every slot image next to the image and install them.
 ///
 /// The image lock is taken first and held to the end, so a refusal (a held
-/// lock or a foreign partition table) costs no build; the lists and boot
-/// inputs are validated before p4 is probed. The slot
-/// images are temporary files beside the image, never in `/tmp`.
+/// lock, a foreign partition table or, for an update, a refused p4) costs no
+/// build; the lists and boot inputs are validated before p4 is probed. The slot
+/// images are temporary files beside the image, never in `/tmp`. A new image
+/// is built under a private name and published only when complete.
 ///
 /// # Errors
 /// Missing `e2fsprogs`, an invalid input, a held lock, a refusal, or an I/O error.
@@ -452,16 +557,16 @@ pub fn run_build(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    check_label(&args.data_label)?;
     fs::create_dir_all(work_dir)?;
-    let (lock, created) = open_locked(&args.image)?;
-    let result = (|| {
-        let plan = plan_locked(parts, &lock, size, args.reset, created)?;
-        build_and_write(args, parts, size, journal_mib, work_dir, &lock, &plan, warn)
-    })();
-    if result.is_err() {
-        undo_create(&lock, created);
-    }
-    result
+    with_image(
+        &args.image,
+        || {},
+        |lock, created| {
+            let plan = plan_locked(parts, lock, size, args.reset, created)?;
+            build_and_write(args, parts, size, journal_mib, work_dir, lock, &plan, warn)
+        },
+    )
 }
 
 #[expect(
@@ -486,6 +591,9 @@ fn build_and_write(
             "boot inputs must include generation=PATH (the selected kernel's generation file)",
         ));
     }
+    // HATOS: an update's p4 refusal comes before any slot image is built.
+    probe_for_update(parts, lock, plan, &args.data_label, warn)?;
+    note_slot_build();
     let work = tempfile::Builder::new()
         .prefix(".hatos-image-")
         .tempdir_in(work_dir)?;
@@ -527,5 +635,22 @@ fn build_and_write(
         ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
         Ok(data_path)
     };
-    write_locked(parts, lock, plan, size, &inputs, make_data, warn)
+    write_locked(parts, lock, plan, false, size, &inputs, make_data, warn)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SLOT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count slot-image builds on this thread (tests check refusals cost none).
+fn note_slot_build() {
+    #[cfg(test)]
+    SLOT_BUILDS.with(|n| n.set(n.get() + 1));
+}
+
+/// How many times this thread started building slot images.
+#[cfg(test)]
+pub(crate) fn slot_builds() -> u64 {
+    SLOT_BUILDS.with(std::cell::Cell::get)
 }

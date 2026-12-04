@@ -5,12 +5,18 @@ use std::{env, io, process::ExitCode};
 use hatos_image::cli::{Args, USAGE, run};
 
 fn main() -> ExitCode {
-    let mut all: Vec<String> = env::args().skip(1).collect();
-    if all.is_empty() || all[0] == "--help" || all[0] == "-h" {
+    // HATOS: OS strings, so a path operand that is not UTF-8 is an ordinary
+    // input error instead of a panic in `env::args`.
+    let mut all = env::args_os().skip(1);
+    let command = match all.next() {
+        None => None,
+        Some(c) if c == "--help" || c == "-h" => None,
+        Some(c) => Some(c.to_string_lossy().into_owned()),
+    };
+    let Some(command) = command else {
         println!("{USAGE}");
         return ExitCode::from(2);
-    }
-    let command = all.remove(0);
+    };
     match run(
         &command,
         Args::new(all),
