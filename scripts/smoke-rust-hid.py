@@ -109,7 +109,8 @@ def run_qemu(timeout_s: float) -> None:
         def wait_for(needles: list[str], wait_s: float) -> None:
             remaining = set(needles)
             deadline = time.monotonic() + wait_s
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise RuntimeError("QEMU stdout pipe unavailable")
             for line in proc.stdout:
                 log_lines.append(line.rstrip())
                 for n in list(remaining):
