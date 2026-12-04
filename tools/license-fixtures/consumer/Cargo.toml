@@ -1,0 +1,10 @@
+[package]
+name = "license-fixture-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpl3-only-dep = { path = "../gpl3-only-dep" }
+
+[workspace]

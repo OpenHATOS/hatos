@@ -35,6 +35,9 @@ rustfmt, Clippy, `aarch64-unknown-linux-musl`, and
 `aarch64-unknown-none-softfloat`. Running Cargo from the checkout lets rustup
 obtain those components.
 
+Install `cargo-nextest` and `cargo-deny` for `just check` (see
+[testing](testing.md)).
+
 Check your host tools:
 
 ```sh
@@ -115,7 +118,7 @@ application.
 Run automated checks separately:
 
 ```sh
-just check          # userspace + Rust kernel fmt, clippy, unit tests, rustdoc
+just check          # userspace + Rust kernel checks and dependency licences
 just smoke          # Rust kernel headless boot (PID 1, 4 CPUs, shell)
 just smoke-gui      # Rust kernel graphical.target + Slint screendump
 just smoke-hid      # Rust kernel DWC2 USB HID keyboard -> compositor

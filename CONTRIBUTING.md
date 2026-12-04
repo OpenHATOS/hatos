@@ -16,10 +16,11 @@ so changes stay small, tested, and documented. Please read the
      flex bison bc dtc qemu-system-aarch64 python3
    ```
 
-3. Install nextest for `just check`:
+3. Install nextest and cargo-deny for `just check`:
 
    ```sh
    cargo install cargo-nextest --locked
+   cargo install cargo-deny --locked
    ```
 
 4. Clone with the kernel submodule:
@@ -34,7 +35,8 @@ so changes stay small, tested, and documented. Please read the
 | Command | Purpose |
 | --- | --- |
 | `just build` | Build apps, initramfs, kernel, and device trees |
-| `just check` | `cargo fmt --check`, clippy, nextest, doctests, and rustdoc |
+| `just check` | Formatting, clippy, tests, rustdoc, and dependency licence checks |
+| `just check-licenses` | Check dependency licences and GPL fixtures |
 | `just smoke` | Headless boot, CPUs, and memory |
 | `just smoke-wayland` | Wayland rendering and keyboard input |
 | `just smoke-launcher` | Launcher clicks, Super key, retained app state |
@@ -57,7 +59,12 @@ See [docs/testing.md](docs/testing.md).
   under `build/`.
 - Keep the `linux/` submodule unchanged. Use config fragments and
   generated device trees instead.
-- Open-source crates and static native libraries are fine.
+- New HATOS crates must set `publish = false`; cargo-deny exempts these private
+  crates from dependency licence checks. The allow-list in [deny.toml](deny.toml)
+  permits GPLv2, MIT, Apache, BSD and other listed licences, and excludes the
+  GPLv3 family by owner policy. Existing Slint crates have temporary exceptions
+  pending their removal. Open-source crates and static native libraries are fine
+  when they satisfy this policy.
 
 ## Documentation goes with code
 
