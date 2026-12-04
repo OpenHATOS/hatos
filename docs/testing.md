@@ -67,7 +67,7 @@ Each nextest test runs in its own process, isolating process reaping and other
 process-global state. The `hatos-ui` test harness relies on this isolation: each
 Slint harness test uses a thread-local software platform, reused when a scenario opens multiple roles. Run its self-tests
 with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
-frame and exercise role snapshots using temporary fixture files. This is a host
+frame and exercise generic launcher, app, input, and rendering scenarios using temporary fixture files. The idle Console fixture has fewer than 500 pixels brighter than #a0a0a0 (177 observed); its parity threshold is 100, while other modes require 500. This is a host
 test, not a substitute for the QEMU GUI smoke test. Tests taking more than two minutes are terminated. Both
 workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.

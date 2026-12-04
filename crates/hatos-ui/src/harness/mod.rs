@@ -176,3 +176,6 @@ fn inactive_timer_pumping_resumes_on_activation() {
     h.advance(Duration::from_secs(1));
     assert!(String::from_utf8_lossy(&serial.borrow()).starts_with("TELEMETRY UPDATE 2: "));
 }
+
+#[cfg(test)]
+mod scenarios;

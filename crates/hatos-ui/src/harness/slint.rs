@@ -16,12 +16,12 @@ use std::{
 };
 
 struct TestPlatform {
-    window: Rc<MinimalSoftwareWindow>,
+    window: Rc<RefCell<Rc<MinimalSoftwareWindow>>>,
     clock: Rc<Cell<Duration>>,
 }
 impl Platform for TestPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
+        Ok(self.window.borrow().clone())
     }
     fn duration_since_start(&self) -> Duration {
         self.clock.get()
@@ -43,9 +43,10 @@ pub struct SlintHarness {
 impl UiHarness for SlintHarness {
     fn start(role: &str, env: Env) -> Self {
         thread_local! {
-            static PLATFORM: (Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>) = {
+            static PLATFORM: (Rc<RefCell<Rc<MinimalSoftwareWindow>>>, Rc<Cell<Duration>>) = {
                 let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
                 window.set_size(slint::PhysicalSize::new(1024, 768));
+                let window = Rc::new(RefCell::new(window));
                 let clock = Rc::new(Cell::new(Duration::ZERO));
                 slint::platform::set_platform(Box::new(TestPlatform {
                     window: window.clone(), clock: clock.clone(),
@@ -53,7 +54,12 @@ impl UiHarness for SlintHarness {
                 (window, clock)
             };
         }
-        let (window, clock) = PLATFORM.with(|(window, clock)| (window.clone(), clock.clone()));
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        window.set_size(slint::PhysicalSize::new(1024, 768));
+        let clock = PLATFORM.with(|(slot, clock)| {
+            *slot.borrow_mut() = window.clone();
+            clock.clone()
+        });
         let app = App::new().unwrap();
         apps::install(&app, role, &env);
         apps::update(&app, role, &env);
