@@ -24,3 +24,7 @@ rustc-ice-*.txt
 #.idea/
 
 /build/
+
+# Python bytecode
+__pycache__/
+*.profraw

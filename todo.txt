@@ -1,0 +1,55 @@
+HATOS Rust Kernel — Remaining Work
+==================================
+
+1. Known Bugs & Syscall Gaps Observed During Testing
+- Non-PTY SSH stdin pipe stall: Piping large binary stdin into non-PTY SSH
+  (`ssh hatos@192.168.1.91 'cat > /tmp/file' < bigfile`) stalls at 0 bytes
+  (likely `epoll` / `PipeWrite` / `hatos-sshd` channel-EOF wakeup ordering).
+  Fixing this makes `ssh` file transfers and pipelines work natively.
+- `mremap` (syscall `nr=216`): Logged during `hatosctl play` when musl's
+  `mallocng` grew a large buffer (`nr=216 args=[0x10002bf000, 0x21000, 0x41000, 0x1]`).
+  Musl falls back to `mmap` + `memcpy`, so nothing breaks, but implementing
+  `mremap` (`MREMAP_MAYMOVE`) eliminates the overhead and UART noise.
+- QEMU USB CDC-Ethernet: QEMU currently falls back to `127.0.0.1/8` loopback
+  instead of talking to QEMU's `-device usb-net`, so full SSH/network smoke
+  tests only exercise TCP/UDP on physical Pi 3 B hardware today.
+- Standalone SD-card boot (no UART chainloader): Right now the Pi boots via
+  `hatos-uartboot` + HTTP netboot. Adding a `just install-pi3-sd` / direct
+  `kernel8.img` + `initramfs.cpio` boot path (plus a clean `sync`/shutdown
+  flush for `/data`) makes the Pi self-booting without Kudzu attached.
+
+2. Remaining Raspberry Pi 3 B Hardware Not Yet Implemented
+- HDMI Digital Audio (VCHIQ `AUDS`): Today audio goes out the 3.5 mm analog
+  jack (`PWM0/1` + DMA). Adding the VCHIQ `"AUDS"` service would send clean
+  digital audio over HDMI (which the Flint capture card can also record directly).
+- Bluetooth (CYW43438 HCI over UART): The same CYW43438 combo chip provides
+  Bluetooth 4.1 / BLE via UART (`GPIO30-33`), currently disabled by
+  `dtoverlay=disable-bt` so PL011 serves the serial console. Enabling it means
+  moving the console to mini-UART (`AUX` UART1) or routing BT over mini-UART
+  and adding an HCI driver.
+- 40-pin GPIO Header Peripherals (Userspace GPIO / I2C / SPI): Kernel GPIO
+  already exists (`drivers/gpio.rs`), but there is no userspace `/dev/gpiochip0`,
+  BSC I2C (`0x3f20_5000` / `0x3f80_4000`), or SPI0 (`0x3f20_4000`) driver yet.
+- USB Mass Storage, USB Audio & Non-Boot HID: `drivers/hid.rs` supports Boot
+  Protocol keyboards and mice (`SubClass=1, Protocol=1/2`). USB flash drives
+  (BBB mass storage + FAT32), USB audio, and HID report-descriptor parsing
+  (gamepads, media keys, touchscreens) are not implemented.
+- VideoCore IV 3D / QPU (`V3D` at `0x3fc0_0000`): Slint currently renders via
+  its software renderer onto `/dev/fb0`. Hardware 2D/3D acceleration
+  (DispmanX/V3D) is unimplemented.
+- CSI Camera (`ril.camera` over MMAL): VCHIQ + MMAL are already working, so
+  camera capture would reuse the same transport if a CSI camera module is attached.
+- Thermal Throttling / Dynamic Frequency Scaling: ARM is boosted to 1.2 GHz at
+  boot and SoC temperature is read via mailbox, without dynamic frequency
+  step-down under sustained thermal load.
+
+3. OS & Security Hardening (Longer-Term)
+- Users, Permissions & Isolation: Everything runs as root (`UID=0`) with no
+  DAC/capability enforcement.
+- Filesystem Persistence Beyond FAT32: `/data` is MBR+FAT32 (ideal for SD
+  boot-card compatibility), without POSIX permissions/symlinks/journaling
+  (`ext4` or `littlefs` on a second partition would add those).
+- Swap / OOM Killer / Page Cache: Physical frames are tracked cleanly with CoW
+  refcounts, but there is no OOM reaper if userspace exhausts RAM.
+- PR #16 Review & Merge: https://github.com/kerryhatcher/hatos/pull/16 is open
+  against `main` for review, `code-review`, or merge before starting the next item.

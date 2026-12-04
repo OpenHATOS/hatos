@@ -737,3 +737,65 @@ fn revision_diff_resolves_revisions_before_paths() {
         support::ok(&invalid, "git", args).stdout
     );
 }
+
+#[test]
+fn tag_and_revision_errors_preserve_repository_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    support::ok(path, "git", &["init"]);
+    fs::write(path.join("a"), "original\n").unwrap();
+    support::ok(path, "git", &["add", "a"]);
+    support::ok(path, "git", &["commit", "-m", "initial"]);
+    let index = fs::read(path.join(".git/index")).unwrap();
+    for (args, expected) in [
+        (vec!["tag", "-a", "annotated"], "annotated tags need -m"),
+        (vec!["tag", "-d"], "tag -d needs a name"),
+        (vec!["tag", "one", "two", "three"], "too many tag arguments"),
+        (vec!["tag", "bad..name"], "not a valid tag name"),
+        (vec!["tag", "-d", "missing"], "not found"),
+        (vec!["branch", "bad..name"], "not a valid branch name"),
+        (vec!["diff", "missing", "--"], "bad revision"),
+        (vec!["restore", "-s", "missing", "a"], "could not resolve"),
+    ] {
+        let out = support::run(path, env!("CARGO_BIN_EXE_hgit"), &args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(fs::read(path.join("a")).unwrap(), b"original\n");
+    assert_eq!(fs::read(path.join(".git/index")).unwrap(), index);
+    assert_eq!(support::ok(path, "git", &["tag", "-l"]).stdout, []);
+}
+
+#[test]
+fn revision_diff_path_limits_and_forced_tag_update_match_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::write(p.join("a"), "first\n").unwrap();
+    fs::write(p.join("b"), "first\n").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    support::ok(p, "git", &["commit", "-m", "first"]);
+    support::ok(p, "git", &["tag", "version"]);
+    fs::write(p.join("a"), "second\n").unwrap();
+    fs::write(p.join("b"), "second\n").unwrap();
+    support::ok(p, "git", &["commit", "-am", "second"]);
+    for args in [
+        &["diff", "HEAD~1", "HEAD", "--", "a"][..],
+        &["diff", "HEAD~1", "--", "b"][..],
+    ] {
+        assert_eq!(
+            support::ok(p, env!("CARGO_BIN_EXE_hgit"), args).stdout,
+            support::ok(p, "git", args).stdout
+        );
+    }
+    let updated = support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["tag", "-f", "version"]);
+    assert!(String::from_utf8_lossy(&updated.stdout).contains("Updated tag 'version'"));
+    assert_eq!(
+        support::ok(p, "git", &["rev-parse", "version"]).stdout,
+        support::ok(p, "git", &["rev-parse", "HEAD"]).stdout
+    );
+}

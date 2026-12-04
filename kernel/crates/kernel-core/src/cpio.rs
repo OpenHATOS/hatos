@@ -1,0 +1,237 @@
+//! Minimal `newc` (SVR4 portable ASCII) CPIO archive reader for embedded initramfs images.
+
+const MAGIC_NEWC: &[u8; 6] = b"070701";
+const HEADER_LEN: usize = 110;
+const TRAILER_NAME: &str = "TRAILER!!!";
+
+/// A single decoded entry from a `newc` CPIO archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpioEntry<'a> {
+    pub path: &'a str,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rdev_major: u32,
+    pub rdev_minor: u32,
+    pub data: &'a [u8],
+}
+
+/// Errors encountered while decoding a CPIO archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpioError {
+    Truncated,
+    BadMagic,
+    BadHex,
+    InvalidUtf8,
+}
+
+/// Iterator over entries in a `newc` CPIO byte slice.
+pub struct CpioIter<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    done: bool,
+}
+
+/// Create an iterator over entries in a `newc` CPIO archive.
+#[must_use]
+pub const fn iter(bytes: &[u8]) -> CpioIter<'_> {
+    CpioIter {
+        bytes,
+        offset: 0,
+        done: false,
+    }
+}
+
+const fn align4(value: usize) -> usize {
+    (value + 3) & !3
+}
+
+fn parse_hex_u32(slice: &[u8]) -> Result<u32, CpioError> {
+    if slice.len() != 8 {
+        return Err(CpioError::BadHex);
+    }
+    let mut value = 0u32;
+    for &byte in slice {
+        let digit = match byte {
+            b'0'..=b'9' => u32::from(byte - b'0'),
+            b'a'..=b'f' => u32::from(byte - b'a') + 10,
+            b'A'..=b'F' => u32::from(byte - b'A') + 10,
+            _ => return Err(CpioError::BadHex),
+        };
+        value = (value << 4) | digit;
+    }
+    Ok(value)
+}
+
+impl<'a> Iterator for CpioIter<'a> {
+    type Item = Result<CpioEntry<'a>, CpioError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.offset >= self.bytes.len() {
+            return None;
+        }
+        let Some(header) = self.bytes.get(self.offset..self.offset + HEADER_LEN) else {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        };
+        if &header[0..6] != MAGIC_NEWC {
+            self.done = true;
+            return Some(Err(CpioError::BadMagic));
+        }
+
+        let mode = match parse_hex_u32(&header[14..22]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let uid = match parse_hex_u32(&header[22..30]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let gid = match parse_hex_u32(&header[30..38]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let filesize = match parse_hex_u32(&header[54..62]) {
+            Ok(v) => v as usize,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let rdev_major = match parse_hex_u32(&header[78..86]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let rdev_minor = match parse_hex_u32(&header[86..94]) {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let namesize = match parse_hex_u32(&header[94..102]) {
+            Ok(v) => v as usize,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+
+        let name_start = self.offset + HEADER_LEN;
+        let Some(name_end) = name_start.checked_add(namesize) else {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        };
+        let Some(raw_name) = self.bytes.get(name_start..name_end) else {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        };
+        let trimmed_name = raw_name.strip_suffix(&[0]).unwrap_or(raw_name);
+        let Ok(path) = core::str::from_utf8(trimmed_name) else {
+            self.done = true;
+            return Some(Err(CpioError::InvalidUtf8));
+        };
+
+        let data_start = align4(name_end);
+        let Some(data_end) = data_start.checked_add(filesize) else {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        };
+        let Some(data) = self.bytes.get(data_start..data_end) else {
+            self.done = true;
+            return Some(Err(CpioError::Truncated));
+        };
+
+        self.offset = align4(data_end);
+        if path == TRAILER_NAME {
+            self.done = true;
+            return None;
+        }
+
+        Some(Ok(CpioEntry {
+            path,
+            mode,
+            uid,
+            gid,
+            rdev_major,
+            rdev_minor,
+            data,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_entry(out: &mut Vec<u8>, name: &str, mode: u32, data: &[u8]) {
+        let name_bytes = name.as_bytes();
+        let namesize = name_bytes.len() + 1;
+        let header = format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            1u32,
+            mode,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            data.len(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            namesize,
+            0u32
+        );
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(name_bytes);
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+
+    #[test]
+    fn decodes_entries_until_trailer() {
+        let mut archive = Vec::new();
+        push_entry(&mut archive, "bin", 0o040_755, &[]);
+        push_entry(
+            &mut archive,
+            "etc/hosts",
+            0o100_644,
+            b"127.0.0.1 localhost\n",
+        );
+        push_entry(&mut archive, TRAILER_NAME, 0, &[]);
+
+        let entries: Vec<_> = iter(&archive)
+            .collect::<Result<_, _>>()
+            .expect("valid cpio");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "bin");
+        assert_eq!(entries[0].mode, 0o040_755);
+        assert_eq!(entries[1].path, "etc/hosts");
+        assert_eq!(entries[1].data, b"127.0.0.1 localhost\n");
+    }
+
+    #[test]
+    fn rejects_invalid_magic() {
+        let bad = [0u8; HEADER_LEN];
+        assert_eq!(iter(&bad).next(), Some(Err(CpioError::BadMagic)));
+    }
+}

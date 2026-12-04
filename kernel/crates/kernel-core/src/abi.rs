@@ -1,0 +1,533 @@
+//! Linux `AArch64` userspace ABI constants, syscall numbers, and `#[repr(C)]` structures.
+
+/// `AArch64` Linux error numbers (returned negated in `x0`).
+pub mod errno {
+    pub const EPERM: i64 = 1;
+    pub const ENOENT: i64 = 2;
+    pub const ESRCH: i64 = 3;
+    pub const EINTR: i64 = 4;
+    pub const EIO: i64 = 5;
+    pub const EBADF: i64 = 9;
+    pub const ECHILD: i64 = 10;
+    pub const EAGAIN: i64 = 11;
+    pub const ENOMEM: i64 = 12;
+    pub const EACCES: i64 = 13;
+    pub const EFAULT: i64 = 14;
+    pub const EBUSY: i64 = 16;
+    pub const EEXIST: i64 = 17;
+    pub const ENODEV: i64 = 19;
+    pub const ENOTDIR: i64 = 20;
+    pub const EISDIR: i64 = 21;
+    pub const EINVAL: i64 = 22;
+    pub const EMFILE: i64 = 24;
+    pub const ENOTTY: i64 = 25;
+    pub const EFBIG: i64 = 27;
+    pub const ENOSPC: i64 = 28;
+    pub const ESPIPE: i64 = 29;
+    pub const EPIPE: i64 = 32;
+    pub const ERANGE: i64 = 34;
+    pub const ENOSYS: i64 = 38;
+    pub const ENOTEMPTY: i64 = 39;
+    pub const ELOOP: i64 = 40;
+    pub const ENOTSOCK: i64 = 88;
+    pub const EAFNOSUPPORT: i64 = 97;
+    pub const EADDRINUSE: i64 = 98;
+    pub const ENETUNREACH: i64 = 101;
+    pub const ECONNRESET: i64 = 104;
+    pub const EISCONN: i64 = 106;
+    pub const ENOTCONN: i64 = 107;
+    pub const ETIMEDOUT: i64 = 110;
+    pub const ECONNREFUSED: i64 = 111;
+    pub const EINPROGRESS: i64 = 115;
+}
+
+/// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
+pub mod nr {
+    pub const GETCWD: u64 = 17;
+    pub const EVENTFD2: u64 = 19;
+    pub const EPOLL_CREATE1: u64 = 20;
+    pub const EPOLL_CTL: u64 = 21;
+    pub const EPOLL_PWAIT: u64 = 22;
+    pub const DUP: u64 = 23;
+    pub const DUP3: u64 = 24;
+    pub const FCNTL: u64 = 25;
+    pub const IOCTL: u64 = 29;
+    pub const MKDIRAT: u64 = 34;
+    pub const UNLINKAT: u64 = 35;
+    pub const SYMLINKAT: u64 = 36;
+    pub const RENAMEAT: u64 = 38;
+    pub const MOUNT: u64 = 40;
+    pub const STATFS: u64 = 43;
+    pub const FTRUNCATE: u64 = 46;
+    pub const FACCESSAT: u64 = 48;
+    pub const CHDIR: u64 = 49;
+    pub const FCHMOD: u64 = 52;
+    pub const FCHMODAT: u64 = 53;
+    pub const FCHOWNAT: u64 = 54;
+    pub const FCHOWN: u64 = 55;
+    pub const OPENAT: u64 = 56;
+    pub const CLOSE: u64 = 57;
+    pub const PIPE2: u64 = 59;
+    pub const GETDENTS64: u64 = 61;
+    pub const LSEEK: u64 = 62;
+    pub const READ: u64 = 63;
+    pub const WRITE: u64 = 64;
+    pub const READV: u64 = 65;
+    pub const WRITEV: u64 = 66;
+    pub const PREAD64: u64 = 67;
+    pub const PWRITE64: u64 = 68;
+    pub const PSELECT6: u64 = 72;
+    pub const PPOLL: u64 = 73;
+    pub const SPLICE: u64 = 76;
+    pub const READLINKAT: u64 = 78;
+    pub const NEWFSTATAT: u64 = 79;
+    pub const FSTAT: u64 = 80;
+    pub const SYNC: u64 = 81;
+    pub const EXIT: u64 = 93;
+    pub const EXIT_GROUP: u64 = 94;
+    pub const WAITID: u64 = 95;
+    pub const SET_TID_ADDRESS: u64 = 96;
+    pub const FUTEX: u64 = 98;
+    pub const SET_ROBUST_LIST: u64 = 99;
+    pub const NANOSLEEP: u64 = 101;
+    pub const CLOCK_SETTIME: u64 = 112;
+    pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_GETAFFINITY: u64 = 123;
+    pub const SCHED_YIELD: u64 = 124;
+    pub const KILL: u64 = 129;
+    pub const TKILL: u64 = 130;
+    pub const TGKILL: u64 = 131;
+    pub const SIGALTSTACK: u64 = 132;
+    pub const RT_SIGACTION: u64 = 134;
+    pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGRETURN: u64 = 139;
+    pub const REBOOT: u64 = 142;
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
+    pub const SETSID: u64 = 157;
+    pub const UNAME: u64 = 160;
+    pub const GETRUSAGE: u64 = 165;
+    pub const UMASK: u64 = 166;
+    pub const PRCTL: u64 = 167;
+    pub const GETPID: u64 = 172;
+    pub const GETPPID: u64 = 173;
+    pub const GETUID: u64 = 174;
+    pub const GETEUID: u64 = 175;
+    pub const GETGID: u64 = 176;
+    pub const GETEGID: u64 = 177;
+    pub const GETTID: u64 = 178;
+    pub const SYSINFO: u64 = 179;
+    pub const SOCKET: u64 = 198;
+    pub const SOCKETPAIR: u64 = 199;
+    pub const BIND: u64 = 200;
+    pub const LISTEN: u64 = 201;
+    pub const ACCEPT: u64 = 202;
+    pub const CONNECT: u64 = 203;
+    pub const GETSOCKNAME: u64 = 204;
+    pub const GETPEERNAME: u64 = 205;
+    pub const SENDTO: u64 = 206;
+    pub const RECVFROM: u64 = 207;
+    pub const SETSOCKOPT: u64 = 208;
+    pub const GETSOCKOPT: u64 = 209;
+    pub const SHUTDOWN: u64 = 210;
+    pub const SENDMSG: u64 = 211;
+    pub const RECVMSG: u64 = 212;
+    pub const BRK: u64 = 214;
+    pub const MUNMAP: u64 = 215;
+    pub const CLONE: u64 = 220;
+    pub const EXECVE: u64 = 221;
+    pub const MMAP: u64 = 222;
+    pub const FADVISE64: u64 = 223;
+    pub const MPROTECT: u64 = 226;
+    pub const MLOCK: u64 = 228;
+    pub const MUNLOCK: u64 = 229;
+    pub const MADVISE: u64 = 233;
+    pub const ACCEPT4: u64 = 242;
+    pub const WAIT4: u64 = 260;
+    pub const PRLIMIT64: u64 = 261;
+    pub const RENAMEAT2: u64 = 276;
+    pub const GETRANDOM: u64 = 278;
+    pub const COPY_FILE_RANGE: u64 = 285;
+    pub const STATX: u64 = 291;
+    pub const PIDFD_OPEN: u64 = 434;
+    pub const FACCESSAT2: u64 = 439;
+}
+
+/// ELF auxiliary vector (`auxv`) entry types.
+pub mod auxv {
+    pub const AT_NULL: u64 = 0;
+    pub const AT_PHDR: u64 = 3;
+    pub const AT_PHENT: u64 = 4;
+    pub const AT_PHNUM: u64 = 5;
+    pub const AT_PAGESZ: u64 = 6;
+    pub const AT_ENTRY: u64 = 9;
+    pub const AT_UID: u64 = 11;
+    pub const AT_EUID: u64 = 12;
+    pub const AT_GID: u64 = 13;
+    pub const AT_EGID: u64 = 14;
+    pub const AT_SECURE: u64 = 23;
+    pub const AT_RANDOM: u64 = 25;
+}
+
+/// `mmap` / `mprotect` memory protection bits.
+pub mod prot {
+    pub const READ: u64 = 0x1;
+    pub const WRITE: u64 = 0x2;
+    pub const EXEC: u64 = 0x4;
+}
+
+/// `mmap` flags.
+pub mod map_flags {
+    pub const SHARED: u64 = 0x01;
+    pub const PRIVATE: u64 = 0x02;
+    pub const FIXED: u64 = 0x10;
+    pub const ANONYMOUS: u64 = 0x20;
+}
+
+/// `AArch64` `openat` flags (matching `musl/b64/aarch64`).
+pub mod open_flags {
+    pub const AT_FDCWD: i32 = -100;
+    pub const AT_REMOVEDIR: u32 = 0x200;
+    pub const O_ACCMODE: u32 = 0x3;
+    pub const O_RDONLY: u32 = 0;
+    pub const O_WRONLY: u32 = 1;
+    pub const O_RDWR: u32 = 2;
+    pub const O_CREAT: u32 = 64;
+    pub const O_EXCL: u32 = 128;
+    pub const O_TRUNC: u32 = 512;
+    pub const O_APPEND: u32 = 1024;
+    pub const O_NONBLOCK: u32 = 2048;
+    pub const O_DIRECTORY: u32 = 0x4000;
+    pub const O_CLOEXEC: u32 = 0x80000;
+}
+
+/// POSIX file type mode bits (`S_IFMT` and friends).
+pub mod file_mode {
+    pub const S_IFMT: u32 = 0o170_000;
+    pub const S_IFSOCK: u32 = 0o140_000;
+    pub const S_IFLNK: u32 = 0o120_000;
+    pub const S_IFREG: u32 = 0o100_000;
+    pub const S_IFDIR: u32 = 0o040_000;
+    pub const S_IFCHR: u32 = 0o020_000;
+    pub const S_IFIFO: u32 = 0o010_000;
+}
+
+/// `getdents64` `d_type` constants.
+pub mod d_type {
+    pub const DT_FIFO: u8 = 1;
+    pub const DT_CHR: u8 = 2;
+    pub const DT_DIR: u8 = 4;
+    pub const DT_REG: u8 = 8;
+    pub const DT_LNK: u8 = 10;
+    pub const DT_SOCK: u8 = 12;
+}
+
+/// `fcntl` commands and descriptor flags.
+pub mod fcntl {
+    pub const F_DUPFD: u64 = 0;
+    pub const F_GETFD: u64 = 1;
+    pub const F_SETFD: u64 = 2;
+    pub const F_GETFL: u64 = 3;
+    pub const F_SETFL: u64 = 4;
+    pub const F_DUPFD_CLOEXEC: u64 = 1030;
+    pub const FD_CLOEXEC: u32 = 1;
+}
+
+/// `lseek` whence values.
+pub mod seek {
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+}
+
+/// Socket domain/type constants.
+pub mod sock {
+    pub const AF_UNIX: u64 = 1;
+    pub const AF_INET: u64 = 2;
+    pub const SOCK_STREAM: u64 = 1;
+    pub const SOCK_DGRAM: u64 = 2;
+    pub const SOCK_NONBLOCK: u64 = 0o4000;
+    pub const SOCK_CLOEXEC: u64 = 0o200_0000;
+    pub const SOL_SOCKET: u64 = 1;
+    pub const SO_ERROR: u64 = 4;
+    pub const SO_PEERCRED: u64 = 17;
+    pub const SO_RCVTIMEO: u64 = 20;
+    pub const SO_SNDTIMEO: u64 = 21;
+    pub const SCM_RIGHTS: i32 = 1;
+    pub const MSG_DONTWAIT: u64 = 0x40;
+    pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+}
+
+/// Process creation, signal, and `wait4` constants.
+pub mod proc {
+    pub const CLONE_VM: u64 = 0x0000_0100;
+    pub const CLONE_VFORK: u64 = 0x0000_4000;
+    pub const CLONE_THREAD: u64 = 0x0001_0000;
+    pub const CLONE_SETTLS: u64 = 0x0008_0000;
+    pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    pub const WNOHANG: u64 = 1;
+    pub const SIGKILL: u32 = 9;
+    pub const SIGTERM: u32 = 15;
+    pub const SIGCHLD: u32 = 17;
+}
+
+/// `poll` event mask bits.
+pub mod poll {
+    pub const POLLIN: i16 = 0x0001;
+    pub const POLLOUT: i16 = 0x0004;
+    pub const POLLERR: i16 = 0x0008;
+    pub const POLLHUP: i16 = 0x0010;
+    pub const POLLNVAL: i16 = 0x0020;
+    pub const POLLRDHUP: i16 = 0x2000;
+}
+
+/// `epoll` control operations and event flags (`AArch64` Linux).
+pub mod epoll {
+    pub const EPOLL_CTL_ADD: u64 = 1;
+    pub const EPOLL_CTL_DEL: u64 = 2;
+    pub const EPOLL_CTL_MOD: u64 = 3;
+    pub const EPOLL_CLOEXEC: u64 = 0o200_0000;
+    pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLOUT: u32 = 0x0000_0004;
+    pub const EPOLLERR: u32 = 0x0000_0008;
+    pub const EPOLLHUP: u32 = 0x0000_0010;
+    pub const EPOLLRDHUP: u32 = 0x0000_2000;
+    pub const EPOLLONESHOT: u32 = 1 << 30;
+    pub const EPOLLET: u32 = 1 << 31;
+}
+
+/// `eventfd2` creation flags.
+pub mod eventfd {
+    pub const EFD_SEMAPHORE: u64 = 1;
+    pub const EFD_NONBLOCK: u64 = 0o4000;
+    pub const EFD_CLOEXEC: u64 = 0o200_0000;
+}
+
+/// Signal action flags and `sigprocmask` operations.
+pub mod signal {
+    pub const SIG_BLOCK: u64 = 0;
+    pub const SIG_UNBLOCK: u64 = 1;
+    pub const SIG_SETMASK: u64 = 2;
+    pub const SA_RESTORER: u64 = 0x0400_0000;
+    pub const SA_NODEFER: u64 = 0x4000_0000;
+    pub const SA_RESETHAND: u64 = 0x8000_0000;
+    pub const SIGINT: u32 = 2;
+    pub const SIGPIPE: u32 = 13;
+    pub const SIGCHLD: u32 = 17;
+    pub const SIGURG: u32 = 23;
+    pub const SIGWINCH: u32 = 28;
+}
+
+/// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpollEvent {
+    pub events: u32,
+    pub pad: u32,
+    pub data: u64,
+}
+
+/// Linux `AArch64` kernel `struct sigaction` passed to `rt_sigaction` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelSigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// Linux `AArch64` `struct winsize` for `TIOCGWINSZ` / `TIOCSWINSZ` (8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WinSize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+/// Linux `AArch64` kernel `struct termios` for `TCGETS` / `TCSETS*` (`NCCS = 19`, 36 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Termios {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_line: u8,
+    pub c_cc: [u8; 19],
+}
+
+impl Default for Termios {
+    fn default() -> Self {
+        let mut cc = [0u8; 19];
+        cc[0] = 3; // VINTR = ^C
+        cc[1] = 28; // VQUIT = ^\
+        cc[2] = 127; // VERASE = DEL
+        cc[3] = 21; // VKILL = ^U
+        cc[4] = 4; // VEOF = ^D
+        cc[6] = 1; // VMIN = 1
+        Self {
+            c_iflag: 0x0500, // ICRNL | IXON
+            c_oflag: 0x0005, // OPOST | ONLCR
+            c_cflag: 0x00bf, // B38400 | CS8 | CREAD
+            c_lflag: 0x8a3b, // ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN
+            c_line: 0,
+            c_cc: cc,
+        }
+    }
+}
+
+/// Linux `struct new_utsname` for `uname` (390 bytes = 6 × 65-byte NUL-terminated fields).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct UtsName {
+    pub sysname: [u8; 65],
+    pub nodename: [u8; 65],
+    pub release: [u8; 65],
+    pub version: [u8; 65],
+    pub machine: [u8; 65],
+    pub domainname: [u8; 65],
+}
+
+impl Default for UtsName {
+    fn default() -> Self {
+        Self {
+            sysname: [0; 65],
+            nodename: [0; 65],
+            release: [0; 65],
+            version: [0; 65],
+            machine: [0; 65],
+            domainname: [0; 65],
+        }
+    }
+}
+
+/// `struct iovec` for `readv` / `writev`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IoVec {
+    pub base: u64,
+    pub len: u64,
+}
+
+/// Linux `AArch64` `struct msghdr` for `sendmsg` / `recvmsg` (56 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MsgHdr {
+    pub msg_name: u64,
+    pub msg_namelen: u32,
+    pub pad0: u32,
+    pub msg_iov: u64,
+    pub msg_iovlen: u64,
+    pub msg_control: u64,
+    pub msg_controllen: u64,
+    pub msg_flags: i32,
+    pub pad1: u32,
+}
+
+/// Linux `AArch64` `struct cmsghdr` for ancillary control messages such as `SCM_RIGHTS` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CMsgHdr {
+    pub cmsg_len: u64,
+    pub cmsg_level: i32,
+    pub cmsg_type: i32,
+}
+
+/// Linux `struct ucred` returned by `getsockopt(SOL_SOCKET, SO_PEERCRED)` (12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UCred {
+    pub pid: i32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// `struct timespec` for `clock_gettime` / `nanosleep`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+/// `struct rlimit64` for `prlimit64`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RLimit64 {
+    pub rlim_cur: u64,
+    pub rlim_max: u64,
+}
+
+/// Linux `AArch64` `struct stat` (128 bytes, matching `musl/b64/aarch64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stat {
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: u64,
+    pub pad0: u64,
+    pub st_size: i64,
+    pub st_blksize: i32,
+    pub pad1: i32,
+    pub st_blocks: i64,
+    pub st_atime: i64,
+    pub st_atime_nsec: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: i64,
+    pub unused: [u32; 2],
+}
+
+/// Linux `AArch64` `struct statfs` (120 bytes, matching `musl/mod.rs`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatFs {
+    pub f_type: u64,
+    pub f_bsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: u64,
+    pub f_frsize: u64,
+    pub f_flags: u64,
+    pub f_spare: [u64; 4],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aarch64_musl_struct_sizes_match_linux_abi() {
+        assert_eq!(core::mem::size_of::<Stat>(), 128);
+        assert_eq!(core::mem::size_of::<StatFs>(), 120);
+        assert_eq!(core::mem::size_of::<IoVec>(), 16);
+        assert_eq!(core::mem::size_of::<Timespec>(), 16);
+        assert_eq!(core::mem::size_of::<RLimit64>(), 16);
+        assert_eq!(core::mem::size_of::<EpollEvent>(), 16);
+        assert_eq!(core::mem::offset_of!(EpollEvent, data), 8);
+        assert_eq!(core::mem::size_of::<KernelSigAction>(), 32);
+        assert_eq!(core::mem::size_of::<WinSize>(), 8);
+        assert_eq!(core::mem::size_of::<Termios>(), 36);
+        assert_eq!(core::mem::size_of::<UtsName>(), 390);
+        assert_eq!(core::mem::size_of::<MsgHdr>(), 56);
+        assert_eq!(core::mem::offset_of!(MsgHdr, msg_iov), 16);
+        assert_eq!(core::mem::offset_of!(MsgHdr, msg_control), 32);
+        assert_eq!(core::mem::size_of::<CMsgHdr>(), 16);
+        assert_eq!(core::mem::size_of::<UCred>(), 12);
+    }
+}

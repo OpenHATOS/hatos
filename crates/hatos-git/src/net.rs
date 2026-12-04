@@ -197,6 +197,7 @@ fn cause_category(error: &(dyn std::error::Error + 'static)) -> &'static str {
 mod http_server;
 #[cfg(test)]
 mod tests {
+    use super::http_server::test_env::IsolatedCommand;
     use super::*;
     use std::process::Command;
     fn isolated_test(name: &str) -> bool {
@@ -213,7 +214,7 @@ mod tests {
             .args(["30s"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", name])
-            .env_clear()
+            .isolated_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())

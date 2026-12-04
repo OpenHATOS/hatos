@@ -2,16 +2,18 @@
 
 ## Intent
 
-HATOS is a Linux-based system whose userspace applications and services are
-written in Rust, starting at PID 1. Open-source crates and statically linked
-native libraries (including musl) are acceptable. Linux remains the kernel;
-keep its upstream submodule unchanged unless a kernel source change is necessary.
+HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
+AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
+Wayland compositor, and a multi-app Slint GUI. Open-source crates and statically
+linked native libraries (including musl) are acceptable. The bare-metal Rust
+kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
+(`linux/`) remains clean and ready to swap back in at any time via
+`HATOS_KERNEL=linux` or the `just *-linux` recipes.
 
-The current goal is a custom Rust Wayland compositor running a multi-app Slint launcher and GUI
-on the QEMU Raspberry Pi 3 B framebuffer. The first direct-framebuffer Slint
-proof of concept is the baseline. Keep UI, application logic, Wayland protocol
-handling, and Linux display/input access separate. This is a small compositor,
-not a full desktop environment. Physical Raspberry Pi deployment follows QEMU.
+The core runtime targets both QEMU `raspi3b` and physical Raspberry Pi 3 Model B
+Rev 1.2 hardware. Keep UI, application logic, Wayland protocol handling, and
+display/input access separate. This is a small purpose-built OS and compositor,
+not a full desktop environment.
 
 Keep PID 1 focused on core mounts and system service/target management. Put
 ordinary startup policy in `config/units/`, GUI/session policy in the compositor
@@ -25,6 +27,18 @@ Make documentation changes in the same task and commit as the code changes.
 Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
+
+## Worklog (append-only engineering journal)
+
+Keep [worklog.md](worklog.md) updated as we go with discoveries, hardware/QEMU
+bugs, root causes, actions taken, measurements, and ideas (it serves as raw
+material for a future blog series).
+
+- **Strictly append-only:** Never rewrite, edit, or delete prior entries in
+  `worklog.md`. If new evidence contradicts or refines an earlier note, append a
+  new dated entry explaining the correction and referencing the earlier entry.
+- Append new entries alongside code/hardware milestones and include `worklog.md`
+  in the corresponding commit.
 
 ## Vendored and modified upstream code
 
@@ -46,12 +60,38 @@ customize it (for example to remove C dependencies), follow this pattern:
 
 ## Development
 
-- Use a Cargo workspace with Rust Edition 2024 and shared package/lint settings.
-- Build the guest for aarch64-unknown-linux-musl; keep kernel outputs under build/.
-- Expose reproducible build and verification commands through just.
-- Run Rust checks and the appropriate QEMU boot/input checks after relevant changes.
-- Keep Linux's source checkout clean; use config fragments and generated device trees.
+- Use Cargo workspaces with Rust Edition 2024 and shared package/lint settings
+  (`Cargo.toml` for userspace, `kernel/Cargo.toml` for the bare-metal kernel).
+- Build guest userspace for `aarch64-unknown-linux-musl` and the default kernel
+  for `aarch64-unknown-none-softfloat`; keep build outputs under `build/`.
+- Expose reproducible build and verification commands through `just` (defaulting
+  to the Rust kernel, with `HATOS_KERNEL=linux` / `just *-linux` for the Linux
+  fallback).
+- Run `just check` (userspace + kernel checks) and the appropriate QEMU or
+  physical Pi 3 B verification checks after relevant changes.
+- Keep the `linux/` submodule checkout clean; use config fragments and generated
+  device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 
+- The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
+
+## Pull request workflow
+
+`main` is protected by a repository ruleset (see the bullet above).
+
+- The ruleset requires a pull request (no approving review is required) and these
+  status checks to pass before it merges: the CI `check` job (`just check`), the
+  SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, and the
+  `CodeRabbit` check. It also blocks force pushes and deletion of `main`, and has no
+  bypass actors. The `scan` job is skipped on fork pull requests, so a passing
+  check there does not prove it ran. Run `just check` and the relevant smoke
+  recipes locally first; see [docs/testing.md](docs/testing.md).
+- The SonarCloud gate judges each pull request's own new lines: at least 80%
+  coverage, at most 3% duplication, A ratings for reliability, security and
+  maintainability, and every security hotspot reviewed. Add tests with the code.
+  Suppress a finding only by rule and file in `sonar-project.properties`, with a
+  comment saying why.
+- Record known limits and deferred work as GitHub issues (labels `limitation`,
+  `testing`, `hgit`, `hatosctl`), and keep the README "Limits" text in step.

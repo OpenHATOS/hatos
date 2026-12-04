@@ -52,6 +52,7 @@ pub struct Manager {
     target: String,
     pub journal: Arc<Mutex<Journal>>,
     shutting_down: bool,
+    reboot_requested: bool,
 }
 impl Manager {
     pub fn new(definitions: BTreeMap<String, Unit>, runtime: &Path) -> Self {
@@ -86,10 +87,14 @@ impl Manager {
             target: String::new(),
             journal: Arc::new(Mutex::new(Journal::default())),
             shutting_down: false,
+            reboot_requested: false,
         }
     }
     pub fn shutdown_complete(&self) -> bool {
         self.shutting_down && self.units.values().all(|runtime| runtime.pid.is_none())
+    }
+    pub fn reboot_requested(&self) -> bool {
+        self.reboot_requested
     }
 
     pub fn system_event(&self, message: &str) -> u64 {
@@ -210,17 +215,27 @@ impl Manager {
                     };
                 }
             }
-            ("poweroff", None) => {
+            ("poweroff" | "reboot", None) => {
+                let is_reboot = request.command == "reboot";
                 if !self.shutting_down {
-                    self.system_event("System shutdown requested");
+                    self.system_event(if is_reboot {
+                        "System reboot requested"
+                    } else {
+                        "System shutdown requested"
+                    });
                     self.shutting_down = true;
+                    self.reboot_requested = is_reboot;
                     for runtime in self.units.values_mut() {
                         runtime.desired = false;
                     }
                 }
                 return Response {
                     ok: true,
-                    message: "System shutdown queued".into(),
+                    message: if is_reboot {
+                        "System reboot queued".into()
+                    } else {
+                        "System shutdown queued".into()
+                    },
                     units: vec![],
                     journal: None,
                 };

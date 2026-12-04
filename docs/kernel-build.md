@@ -2,10 +2,19 @@
 
 [Wiki home](README.md) · [Architecture](architecture.md) · [Testing](testing.md)
 
-## Inputs and generated outputs
+## Selecting the kernel backend (Rust default, Linux fallback)
 
-The build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
-invoked by `just build`. It performs these steps:
+HATOS defaults to its bare-metal AArch64 Linux-ABI Rust kernel
+(`HATOS_KERNEL=rust`), built by [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh).
+The pinned upstream Linux v7.3.7 submodule (`linux/`) stays clean and untouched;
+set `HATOS_KERNEL=linux` (or invoke `just build-linux`, `just gui-linux`,
+`just run-linux`, `just smoke-linux`) to build and boot the Linux fallback at
+any time.
+
+## Linux fallback inputs and generated outputs
+
+The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
+invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs these steps:
 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
    The host collector (`hatos-logd`) builds separately. No C compiler or sysroot is needed for the guest.
@@ -119,12 +128,252 @@ select a reviewed upstream revision, rebuild and test both guest paths, update
 the documentation, and commit the new gitlink in the parent repository. Fetching
 an upstream tag alone does not update that parent gitlink.
 
-## Physical Pi deployment
+## Default Rust kernel build (`kernel/`)
 
-Hardware deployment still needs a separate procedure for Pi firmware, boot
-partition files, matching device trees, storage/root filesystem, and hardware
-validation. The VM's generated framebuffer node and fixed temperature model do
-not prove physical-board operation. Do not copy this QEMU command into a physical
-installation guide without doing that work.
+The default AArch64 Linux-ABI Rust kernel lives in a separate Cargo workspace
+under `kernel/` (`kernel-core`, `hatos-kernel`, `hatos-uartboot`), leaving
+`linux/` untouched as an optional fallback. Its current tested capabilities
+include:
+- **Headless HATOS (Milestone 1 — QEMU & physical Raspberry Pi 3 B):** ARM64
+  Linux `Image` boot, `EL3`/`EL2` → `EL1` transition, higher-half `TTBR1_EL1`
+  MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB bitmap frame allocator +
+  16 MiB kernel heap, `VBAR_EL1` exception vectors, 100 Hz ARM Generic Timer
+  IRQs, BCM2835 HW RNG, BCM2835 PM Watchdog reboot, 4-core SMP spin-table
+  bring-up, PL011 TX/RX UART interrupts, `FDT_NOP`-safe DTB discovery (including
+  external `/chosen/linux,initrd-*`), static ELF64 loading with Cortex-A53
+  VIPT-safe I-cache sync (`dc cvau` + `ic ialluis`), `.ex_table`-protected
+  `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
+  preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
+  `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
+- **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
+  VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
+  temperature in `/sys/class/thermal/thermal_zone0/temp`, USB HCD power),
+  Synopsys DWC2 USB 2.0 Internal-DMA host + LAN9514 hub enumerator
+  (`0x3f98_0000`), SMSC9514 (`0424:ec00`) USB Ethernet driver, in-kernel
+  `smoltcp` IPv4/DHCPv4/ICMP/TCP/UDP stack (4-socket listen backlog + loopback
+  fallback) backing Linux `AF_INET` sockets, `SO_ERROR`/`SO_RCVTIMEO`/
+  `SO_SNDTIMEO`, `SIOC*` ioctls, `/proc/net/ip`, `/sys/class/net/{lo,eth0}`,
+  and HTTP/1.0 initramfs netboot (`hatos.net_initrd=IP:PORT/PATH`, ~11 MiB/s),
+  plus `CLONE_THREAD` pthreads, `futex`, `CLOCK_SETTIME`/`CLOCK_REALTIME`,
+  `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
+  `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
+  `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
+  `rt_sigprocmask`/`rt_sigreturn` trampoline). Verified on physical Pi 3 B with
+  DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
+  forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
+  `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
+  PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
+
+- **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
+  Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
+  Property Mailbox (`0x48003..0x48009`, `0x40001`, `0x40008`), exposed via
+  `mmap(MAP_SHARED)` with `MapFlags::NOCACHE` (`MAIR` Attr2 Normal
+  Non-Cacheable) and `FBIOGET_VSCREENINFO`/`FBIOGET_FSCREENINFO`, plus
+  `AF_UNIX` `sendmsg`/`recvmsg` `SCM_RIGHTS` FD passing (`MSG_CMSG_CLOEXEC`,
+  `MSG_DONTWAIT`), `SO_PEERCRED` peer PID credentials, `EpollInstance::has_ready`
+  for `ppoll()` over `epoll` FDs, `HATOS_EXTRA_CMDLINE` key override merging,
+  and a 192 MiB kernel heap. Verified rendering the unmodified Slint 6-app
+  `hatos-compositor` + `hatos-ui` launcher on both QEMU `-M raspi3b` (1.06 s
+  from kernel entry to `APP FOCUS: launcher`) and physical Raspberry Pi 3 B HDMI
+  (captured through the Flint capture card and C920 webcam alongside active
+  OpenSSH).
+
+- **USB HID Keyboard/Mouse, DWC2 Split Transactions & Hub Hotplug (Milestone 2B — QEMU & physical Pi 3 B):**
+  Synopsys DWC2 Start-Split/Complete-Split (`HCSPLT` `SPLTENA | COMPSPLT`,
+  `HFNUM` microframe 0–3 periodic split scheduling, `NYET` retry loop,
+  64-byte-aligned split packet DMA buffer), periodic 250 ms LAN9514 downstream
+  hub hotplug re-enumeration (ports 2–5, leaving port 1 SMSC9514 Ethernet
+  untouched), HID Boot Protocol configuration (`SET_PROTOCOL(0)`, `SET_IDLE(0)`),
+  10 ms Interrupt IN polling, and zero-allocation `kernel-core::hid` decoding of
+  8-byte Boot Keyboard + 3/4-byte Boot Mouse reports into Linux 24-byte `evdev`
+  `input_event` queues at `/dev/input/event0` (`"HATOS USB Keyboard"`) and
+  `/dev/input/event1` (`"HATOS USB Pointer"`) plus `/sys/class/input/event*/device/name`.
+  Verified in QEMU (`-device usb-kbd`, `just smoke-rust-hid`) and on physical
+  Raspberry Pi 3 B using the ESP32-S3 virtual HID injector (`1209:0001` on
+  LAN9514 hub port 4, surviving repeated CH340 resets via hotplug) + Flint HDMI
+  captures (`just smoke-pi3-hid`): mouse homing/clicks on Console and System
+  Monitor, `TYPE uname -sr` output in Console, and `KEY gui` (Super) returning
+  to the launcher.
+
+- **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
+  Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
+  `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
+  full `exit_group` sibling-thread teardown and `TaskState::Dead` subthread
+  reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
+  holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
+  `compositor.service` restart), VideoCore Mailbox ARM clock boost
+  (`600 → 1200 MHz`) + virtual GPIO expander (`EXPGPIO_ACT_LED` lighting the Pi's
+  green ACT LED), and `hatosctl reboot` (`RB_AUTOBOOT` → BCM2835 watchdog) +
+  `deploy-pi3.py --ssh-reboot` with automatic active-chainloader detection. All
+  6 Slint launcher apps (Console, System Monitor, Notes, Uptime Clock, Files,
+  About HATOS) verified on physical Pi 3 B HDMI.
+
+- **3.5 mm Analog Audio, GPIO & DMA Engine (Phase 2 — QEMU & physical Raspberry Pi 3 B):**
+  BCM2835 GPIO pin-mux/pull/level driver (`drivers/gpio.rs`, `0x3f20_0000`),
+  BCM2835 scatter-gather DMA controller (`drivers/dma.rs`, `0x3f00_7000`,
+  `TAG_GET_DMA_CHANNELS` channel selection), and 48 kHz 16-bit signed LE stereo
+  PWM0/PWM1 analog audio driver (`drivers/audio.rs`, `0x3f20_c000` + `CM_PWM`
+  `PLLD 500 MHz / 5 = 100 MHz`, `PWM_RNG = 2083` → `48,007.7 Hz`, GPIO40/41
+  `Alt0`, 8-buffer circular DMA ring paced by `DREQ 5` with automatic post-play
+  silence reclamation). Exposed to userspace as `/dev/audio` (blocking real-time
+  paced writes on Pi 3 B; nonblocking software sink in QEMU) and `/proc/audio`
+  live register diagnostics. Verified in QEMU (`just smoke-rust-audio`) and on
+  physical Raspberry Pi 3 B 3.5 mm powered speakers through the Logitech C920
+  webcam microphone (`just smoke-pi3-audio`: `+17 dB` RMS rise at exact
+  `1000 Hz`, returning cleanly to baseline silence after stream end).
+
+- **Expanded Persistent MicroSD Storage (Phase 3 — QEMU & physical Raspberry Pi 3 B):**
+  BCM2835 SDHOST block driver (`drivers/sdhost.rs`, `0x3f20_2000`, explicitly
+  muxing GPIO48–53 to `Alt0` `SD0_*` so Arasan SDHCI `0x3f30_0000` remains free
+  for onboard Wi-Fi SDIO; SD 2.0+ SDHC/SDXC & SDSC init, 4-bit wide bus, 25 MHz
+  clock derived from `CLOCK_CORE`, ACT LED blink on I/O) paired with a pure-Rust
+  zero-`unsafe` MBR + FAT32 + VFAT Long File Name read/write engine
+  (`kernel-core/src/fat32.rs`, maintaining mirrored FAT1/FAT2 and FSInfo free
+  counts). Mounted at `/data` (with `/proc/storage` diagnostics): automatically
+  mounts a dedicated second FAT32 partition if present, or safely scopes inside
+  `part1:/DATA` when only the boot partition exists so Pi firmware/boot files
+  cannot be modified. Verified across two full QEMU boots + `fsck.vfat -n` clean
+  (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
+  across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
+
+- **Onboard Wi-Fi (Phase 4 — physical Raspberry Pi 3 B CYW43438 SDIO + `wlan0`):**
+  Arasan SDHCI SDIO host controller (`drivers/sdio.rs`, `0x3f30_0000`,
+  `EXPGPIO_WL_ON = 129` power-on, GPIO34–39 `Alt3` `SD1_*`, 4-bit 25 MHz,
+  `CMD5`/`CMD3`/`CMD7`/`CMD52`/`CMD53`) and CYW43438 `FullMAC` driver
+  (`drivers/cyw43.rs`, backplane windowing, 512 KiB SOCSRAM Bank 3 wake,
+  firmware + NVRAM footer + `clmload` CLM blob download from
+  `/lib/firmware/brcm/`, `I_HMB_FRAME_IND`-gated SDPCM/CDC/BDC framing, active
+  2.4 GHz `escan`, `bsscfg:sup_wpa` internal WPA2-PSK supplicant via `/dev/wifi`,
+  and `/proc/wifi` status) wired into a dual-interface `smoltcp` IPv4 + DHCPv4
+  stack (`net/mod.rs`: `wlan0` alongside `eth0`, mirroring `0.0.0.0` TCP listen
+  backlogs onto both interfaces so `hatos-sshd` accepts connections on both
+  Ethernet and Wi-Fi; exposed at `/sys/class/net/wlan0` and `/proc/net/ip`).
+  Verified on physical Pi 3 B silicon (`just smoke-pi3-wifi`): chip `0xa9a6`,
+  factory MAC `b8:27:eb:5a:0a:7b`, firmware `7.45.98.118`, 6 live 2.4 GHz APs
+  discovered via `escan`, WPA2-PSK 4-way handshake (`psk_keyed=true`), DHCPv4
+  lease (`wlan0=192.168.1.141/24`), 5/5 ICMP ping (`1.9–2.9 ms` min RTT), and
+  full OpenSSH session directly over `wlan0` concurrently with `eth0`, `/data`,
+  `/dev/audio`, USB HID, and Wayland GUI.
+
+- **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
+  Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
+  doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
+  `Normal-NC` hardware-coherent block allocated via `mm::alloc_coherent_2m()`,
+  65-slot TX/RX ring with immediate slot recycling, and contiguous
+  `PAGELIST_WRITE` `BULK_TX` transfers) paired with an `MMAL` client
+  (`drivers/mmal.rs`, `"mmal"` VCHIQ service v16.1, `ril.video_decode` +
+  `ril.video_render` connected via zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`)
+  tunnel and fullscreen letterboxed `MMAL_PARAMETER_DISPLAYREGION` HDMI layer
+  above `/dev/fb0`). Exposed to userspace as `/dev/video0`, `/proc/vchiq`, and
+  `/proc/video`, with automatic HDMI overlay teardown on `close()` restoring the
+  Slint Wayland launcher. Userspace `hatosctl play --video <src> [--audio <src>]
+  [--fps N] [--seconds N]` (`crates/hatosctl/src/play.rs`) streams local files or
+  HTTP sources with Annex-B H.264 access-unit pacing synchronized to `/dev/audio`
+  (expanded to a 16-buffer / ~160 ms DMA ring). Verified on QEMU `-M raspi3b`
+  clean degradation (`just smoke-rust-video`) and on the physical Pi 3 B with
+  1080p @ 30 fps H.264 High Profile Crab Rave + 48 kHz stereo audio (`just
+  smoke-pi3-video`: Flint HDMI captures confirmed animated 1920×1080 decoding
+  and pixel-identical launcher restoration `diff=0.0000`, C920 microphone
+  confirmed `+23.1 dB` musical audio at `127 Hz` dominant / `zcr=0.0269`,
+  `errors=0`). Note: BCM2837 VideoCore IV's H.264 hardware decoder ceiling is
+  1080p High Profile Level 4.1 (`1920×1080`); feeding 4K Level 5.1 (`3840×2160`)
+  is skipped by firmware without rendering frames (audio continues and the
+  session closes cleanly without errors).
+
+For agent-assisted checks of the physical bench (photographing the Pi and
+XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
+jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
+The bench scripts have been tested on Kudzu only.
+
+The [HID injector skill](../.agents/skills/hatos-hid-injector/SKILL.md) and
+[firmware README](../tools/esp32s3-hid-injector/README.md) cover the ESP32-S3 that types
+and moves the mouse on the Pi. The Rust kernel enumerates it behind the LAN9514
+hub using DWC2 split transactions and re-enumerates it automatically after each
+CH340 reset (`just smoke-pi3-hid`).
+
+Material limits of the current Rust kernel compared to Linux:
+- USB HID supports Boot Protocol keyboards and mice (`bInterfaceClass=0x03`,
+  `SubClass=0x01`, `Protocol=1/2`); non-boot HID report-descriptor parsing,
+  USB audio, and USB mass storage are not implemented yet.
+- QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
+  loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
+  hardware).
+- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` is active.
+- Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
+  launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
+  keyboard/mouse `evdev`) + copper Ethernet + HTTP netboot + mutual-TLS syslog +
+  full OpenSSH (`graphical.target`, `compositor.service`, `multi-user.target`,
+  `sshd.service`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2
+  (HDMI verified via Flint capture card, HID verified via ESP32-S3 injector) and
+  on QEMU `-M raspi3b`.
+
+```sh
+just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
+just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
+just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
+just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
+just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
+just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
+just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
+just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
+just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
+just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
+just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
+just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
+just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
+just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
+just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
+just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
+just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
+just smoke-pi3-storage      # verify persistent microSD /data storage across a real Pi 3 B reboot
+just smoke-pi3-wifi         # verify CYW43438 Wi-Fi scan, WPA2-PSK, DHCPv4, ping, and SSH over wlan0
+just smoke-pi3-video        # verify 1080p MMAL hardware H.264 decode + 48 kHz audio on Pi 3 B (Flint + C920)
+just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
+```
+
+[scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the guest
+userspace binaries into `build/rust-kernel/initramfs.cpio` via
+[scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
+`kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
+writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
+`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` into `initramfs.cpio`,
+`HATOS_RUST_KERNEL_HEADLESS=1` to omit the GUI binaries (`hatos-compositor`,
+`hatos-ui`) for faster UART initrd uploads (~4.8 MiB vs ~13 MiB), and
+`HATOS_EXTRA_CMDLINE="..."` when building `Image-slim` to append kernel
+arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
+to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
+(`kernel/rust-toolchain.toml`).
+
+## Physical Pi deployment (UART chainloader workflow)
+
+For rapid bare-metal iteration on a physical Raspberry Pi 3 B without swapping
+the SD card:
+
+1. Copy the official Pi 3 B boot firmware (`bootcode.bin`, `start.elf`,
+   `fixup.dat`, `bcm2710-rpi-3-b.dtb`, `overlays/disable-bt.dtbo`),
+   `build/rust-kernel/uartboot.img` as `kernel8.img`, and
+   `build/rust-kernel/initramfs.cpio` onto a FAT32 SD card once.
+2. Set `config.txt` to enable 64-bit boot, PL011 on GPIO14/15, and external
+   initrd loading:
+   ```ini
+   arm_64bit=1
+   kernel=kernel8.img
+   initramfs initramfs.cpio 0x08000000
+   enable_uart=1
+   dtoverlay=disable-bt
+   uart_2ndstage=1
+   ```
+3. Run `just deploy-pi3` or `just smoke-pi3` over the
+   [XIAO RP2040 UART bridge](../tools/xiao-uart-bridge/README.md) to stream a
+   fresh `Image-slim` (~160 KiB) at `921600` baud with CRC32 verification and
+   boot straight into HATOS (pass `--initrd build/rust-kernel/initramfs.cpio`
+   to `scripts/deploy-pi3.py` whenever userspace also changes).
+
+Physical HDMI framebuffer rendering (`just smoke-pi3-gui`), full OpenSSH
+(`just smoke-pi3-ssh`), and USB HID keyboard/mouse input via DWC2 split
+transactions and LAN9514 hotplug (`just smoke-pi3-hid`) are all verified on the
+physical Raspberry Pi 3 B bench.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

@@ -150,9 +150,22 @@ just run-forwarding
 just gui-forwarding
 ```
 
-`hatos-logd.service` runs under the current user's systemd manager. It listens
-on `127.0.0.1:6514`. QEMU user networking exposes that host address to the guest
-as `10.0.2.2`. The guest sends RFC 5424 syslog messages over RFC 5425 TLS (rustls with the pure Rust `rustls-rustcrypto` provider, so the guest compiles no C; tested with the P-256 development certificates) with
+`hatos-logd.service` runs under the current user's systemd manager. By default
+it listens on `127.0.0.1:6514`. QEMU user networking exposes that host address
+to the guest as `10.0.2.2`. To also accept authenticated mutual-TLS logs from a
+physical board on the LAN (such as a Raspberry Pi 3 B), set `HATOS_LOGD_BIND`
+and `HATOS_LOGD_EXTRA_IPS` when installing:
+
+```sh
+HATOS_LOGD_BIND=0.0.0.0:6514 HATOS_LOGD_EXTRA_IPS=192.168.1.199 just journal-install
+```
+
+That writes a `hatos-logd.service.d/listen.conf` systemd drop-in and adds the
+extra IP(s) to `server.pem`'s Subject Alternative Name list while keeping
+`127.0.0.1`, `10.0.2.2`, and strict mutual-TLS client certificate verification.
+The guest sends RFC 5424 syslog messages over RFC 5425 TLS (`rustls` with the
+pure-Rust `rustls-rustcrypto` provider, so the guest compiles no C; tested with
+the P-256 development certificates) with
 octet-counted framing. Both peers authenticate with certificates issued by a
 dedicated development CA. The guest checks the collector certificate against the
 configured IP address. Each boot uses a hostname of `hatos-` followed by 32
@@ -218,8 +231,11 @@ shutdown records by boot ID. An active service status only confirms that the
 collector is running.
 
 On December 2, 2026, Kudzu's ingestion check found 38 SQLite entries across two
-boots. The console boot included a graceful shutdown, and the graphical boot
-included 21 compositor entries. No gzip archives had been created at that check.
+QEMU boots. The console boot included a graceful shutdown, and the graphical
+boot included 21 compositor entries. No gzip archives had been created at that
+check. On December 3, 2026, a physical Raspberry Pi 3 B booting the experimental
+Rust kernel over copper Ethernet forwarded 20 boot and service records over
+mutual TLS to `192.168.1.199:6514`, verified in `recent.sqlite3` and `logs_fts`.
 
 For agent-assisted operation, see the [HATOS collector skill](../.agents/skills/hatos-collector/SKILL.md).
 

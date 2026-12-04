@@ -56,15 +56,17 @@ reaping can interfere between tests. Nextest isolates each test in a process.
 just check
 ```
 
-The recipe checks formatting, runs Clippy on all workspace targets with warnings
-denied, runs workspace tests with cargo-nextest, runs doctests separately with
-`cargo test --doc`
-(excluding the vendored `hatos-russh`, whose upstream doc examples need fixtures and
-dev-dependencies that are not vendored), and builds rustdoc with warnings denied. Install
-`cargo-nextest` before running `just check`. Each nextest test runs in its own
-process, isolating process reaping and other process-global state. Tests taking
-more than two minutes are terminated. The committed lockfile is used, and
-generated API pages are under `target/doc/`.
+`just check` runs both `just check-userspace` and `just check-kernel`:
+formatting, Clippy on all workspace targets with warnings denied (host userspace,
+host `kernel-core`, and bare-metal `aarch64-unknown-none-softfloat`), workspace
+tests with `cargo-nextest`, doctests separately with `cargo test --doc`
+(excluding the vendored `hatos-russh`, whose upstream doc examples need fixtures
+and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
+rustdoc with warnings denied. Install `cargo-nextest` before running `just check`.
+Each nextest test runs in its own process, isolating process reaping and other
+process-global state. Tests taking more than two minutes are terminated. Both
+workspaces use their committed lockfiles, and generated API pages are under
+`target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
 
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
@@ -82,10 +84,10 @@ the real 16-request limit is exercised when the host accepts a 17-message backlo
 The process-group test waits for a shell/child handshake and treats a Linux
 zombie as terminated while the host reaps it. These host tests do not establish
 guest boot or service behavior in QEMU.
-Clock seeding, poweroff, and forwarding options are tested through injected seams; no test sets the clock or powers off the host. Journal entries still record wall-clock time, but no assertion depends on it.
-Manager tests cover shutdown request idempotence, request refusal, status and journal access during shutdown, and completion after both synthetic service exits; out-of-range process IDs prevent group signalling in the exit fixture.
+Clock seeding, poweroff, reboot, and forwarding options are tested through injected seams; no test sets the clock or powers off the host. Journal entries still record wall-clock time, but no assertion depends on it.
+Manager tests cover shutdown and reboot request idempotence, request refusal, status and journal access during shutdown, and completion after both synthetic service exits; out-of-range process IDs prevent group signalling in the exit fixture.
 
-The `hatosctl` tests exercise command parsing, status rendering, fake control-server
+The `hatosctl` tests exercise command parsing, status rendering, `play` source/Annex-B/HTTP streaming, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
 removes a stale socket at its PID-derived path before binding; other entry types are preserved and reported.
 
@@ -127,8 +129,21 @@ cargo fmt --check
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
-doctests. Use `cargo llvm-cov report --summary-only` after the recipe to inspect
+doctests. Network integration tests retain `LLVM_PROFILE_FILE` when clearing
+subprocess environments so instrumented `hgit` executions are counted. Focused
+regression tests also cover rejected revisions and tags, unsafe remote trees,
+HTTP error responses, and `hatosctl` command-line diagnostics. SonarCloud
+keeps Python scripts in its analysis but excludes them from coverage: the QEMU
+smoke scripts exercise a guest and do not produce Python unit-test coverage.
+Use `cargo llvm-cov report --summary-only` after the recipe to inspect
 the summary.
+
+On `coverage-tests`, the 2026-12-03 LCOV source-line measurement after
+forwarding profiles and adding regression tests was 2,742/3,093 (88.65%) for
+`hatos-git` and 1,068/1,091 (97.89%) for `hatosctl`. Before the profile fix,
+the existing LCOV report measured 1,907/3,046 (62.61%) and 1,054/1,091
+(96.61%), respectively. These counts include instrumented test code inside
+source files and are not SonarCloud new-code gate results.
 
 Use `cargo fmt` to apply formatting. Do not weaken workspace lints to make a
 new crate pass; isolate and justify the specific low-level exceptions it needs.
@@ -303,17 +318,63 @@ The compositor pixel oracle now computes overlap independently from occupied pix
 
 - `crates/hatos-service/src/lib.rs:13:5: replace ready -> io::Result<()> with Ok(())`
 
+## QEMU smoke on GitHub Actions
+
+The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
+QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
+recipes separately; launcher and forwarding are non-blocking steps. It runs on
+pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
+not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
+exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
+ephemeral development certificates and starts its own collector without a user
+systemd service.
+
+On 2026-12-03, [cold](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/1)
+and [warm](https://github.com/kerryhatcher/hatos/actions/runs/47205247827/attempts/2)
+attempts of commit `e97a361` passed all six smokes. Times below are GitHub step
+wall times, including each recipe's build; forwarding includes certificate and
+collector setup. Total is the job wall time, including checkout, setup and cache
+handling. The warm attempt restored both Cargo and kernel caches, but still
+rebuilt coreutils and kernel objects. Results vary with runner and network load.
+
+| Step | Cold | Warm |
+| --- | ---: | ---: |
+| SSH | 8m 37s | 5m 07s |
+| Services | 17s | 17s |
+| hgit | 17s | 16s |
+| Wayland | 26s | 26s |
+| Launcher (advisory) | 25s | 24s |
+| Forwarding (advisory) | 31s | 19s |
+| **Total job** | **12m 53s** | **9m 23s** |
+
+A later [run](https://github.com/kerryhatcher/hatos/actions/runs/47210225717)
+of commit `6274a75` used a warm Cargo cache and a cold kernel-object cache. Its
+SSH, services, hgit, Wayland, launcher, and forwarding steps took 5m 14s, 17s,
+17s, 26s, 26s, and 21s respectively; the total job took 9m 29s. Inspection
+found the generated `usr/initramfs_data.cpio`, `usr/initramfs_data.o`,
+`vmlinux.o`, and linked kernel images under `build/linux-qemu`; these are
+excluded from the object-only cache. A second [run](https://github.com/kerryhatcher/hatos/actions/runs/47212151068)
+of commit `f62074c` restored both caches and passed all six smokes, with the
+summary table confirmed in the job log. The respective step times were 5m 02s,
+17s, 15s, 26s, 25s, and 20s; the total job took 8m 58s.
+
+`/dev/kvm` was absent on all four runners. QEMU uses software emulation regardless
+of device availability. The Linux submodule checkout was shallow and resolved
+the pinned v7.3.7 commit from kernel.org in both attempts.
+
 ## Headless guest smoke test
 
 ```sh
-just smoke
+just smoke          # default Rust kernel (scripts/smoke-rust-kernel.py)
+just smoke-linux    # upstream Linux fallback (scripts/smoke-qemu.py)
 ```
 
-[scripts/smoke-qemu.py](../scripts/smoke-qemu.py) starts its own headless QEMU
-instance, waits for the guest shell prompt, and submits `pid`, `uname`,
-`cpuinfo`, and `meminfo`. It checks startup evidence, kernel output, four CPU
-entries, and memory information. It writes `build/qemu-smoke.log` and terminates
-its own emulator in cleanup.
+With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`
+and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in
+headless QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to
+run [scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux
+submodule instead. Both check startup evidence, kernel output, four CPU entries,
+and memory information, and terminate their own emulator in cleanup.
 
 The shell is a child of PID 1. The `PID 1` startup evidence in the log belongs
 to init; do not interpret the shell's own PID command as proof it is init.
@@ -393,6 +454,108 @@ command output, text clipping, input focus, and footer placement. A screenshot
 with many colors proves only that pixels exist, not that the layout is correct.
 For a new interactive behavior, exercise it in `just gui` as well.
 
+## Rust kernel checks (default)
+
+```sh
+just check-kernel
+just smoke               # or: just smoke-rust-kernel
+just smoke-gui           # or: just smoke-rust-gui
+just smoke-hid           # or: just smoke-rust-hid
+just smoke-ssh           # or: just smoke-rust-ssh
+just smoke-audio         # or: just smoke-rust-audio
+just smoke-storage       # or: just smoke-rust-storage
+just smoke-video         # or: just smoke-rust-video
+just smoke-uartboot
+```
+
+`just check-kernel` formats, lints (`kernel-core` on the host and the full
+`kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
+host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
+ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
+rustdoc with warnings denied.
+
+`just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
+HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
+verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init` (`hatos-init` PID 1)
+activating `console.target`, spawning `hatos-console` → `hatos-shell`,
+interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`), four online
+CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating with PID 1
+over `/run/hatos-init/control.sock`. Logs are saved to
+`build/rust-kernel-smoke.log`.
+
+`just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
+chainloader, CRC32 upload of `build/rust-kernel/Image-slim`, external DTB
+initrd loading, and an 80-byte serial burst check inside QEMU. On a physical
+Raspberry Pi 3 B with `uartboot.img` staged on SD and connected through the
+XIAO RP2040 bridge, `just smoke-pi3` runs the same verification on real silicon.
+
+`just smoke-rust-ssh` runs [scripts/smoke-rust-ssh.py](../scripts/smoke-rust-ssh.py)
+against QEMU (`--target qemu`), verifying `brush` + `coreutils` symlinked
+applets, `waitid`/`SIGCHLD` reaping, `uname`, `/proc/self/stat`, pipelines, and
+`hatos-sshd` startup on `epoll` + `eventfd2`. `just smoke-pi3-ssh` runs the
+same script against a live Raspberry Pi 3 B (`--target pi3`) to validate green
+`multi-user.target`/`console.target`, pinned Ed25519 key-only OpenSSH, exit
+codes, PTY vs non-PTY `/proc/self/stat` `tty_nr`, interactive PTY `cd`,
+pipelines, 3 concurrent SSH sessions, rejected user/key auth, and outbound
+TCP/UDP round trips.
+
+`just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
+against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
+and Wayland compositor/launcher readiness markers, and verifying a QEMU
+`screendump` PPM contains the rendered HATOS Slint launcher palette.
+`just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3 --boards`), verifying active `graphical.target`,
+`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
+capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
+and bench webcam (`bench.sh boards`).
+
+`just smoke-rust-hid` runs [scripts/smoke-rust-hid.py](../scripts/smoke-rust-hid.py)
+against QEMU (`--target qemu`) with `-device usb-kbd`, verifying DWC2 USB
+keyboard enumeration, `/dev/input/event0` `evdev` delivery, `Enter` launching
+Console, `Super` returning to the launcher, and framebuffer pixel diff.
+`just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug
+re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
+Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
+state over SSH, and Flint HDMI frame diffs.
+
+`just smoke-rust-audio` runs [scripts/smoke-rust-audio.py](../scripts/smoke-rust-audio.py)
+against QEMU (`--target qemu`), verifying `/proc/audio` readiness and PCM writes
+to `/dev/audio`. `just smoke-pi3-audio` runs the same script against a live
+Raspberry Pi 3 B (`--target pi3`), verifying `/proc/audio` hardware PWM/DMA
+state (`gpio40=4`, `gpio41=4`, `hw_ready=true`), recording a Logitech C920
+microphone baseline, streaming a real-time 48 kHz 1000 Hz stereo tone to
+`/dev/audio` (asserting `>= +8 dB` RMS rise, dominant `1000 Hz`, and real-time
+pacing), and verifying clean return to baseline silence once playback stops.
+
+`just smoke-rust-storage` runs [scripts/smoke-rust-storage.py](../scripts/smoke-rust-storage.py)
+against QEMU (`--target qemu`) with an attached 64 MiB MBR + FAT32 virtual SD
+card, writing nested directories, VFAT long filenames, and a 16 KiB multi-cluster
+file, performing rename/unlink, rebooting into a fresh QEMU instance to verify
+persistence, and checking filesystem integrity with `fsck.vfat -n`.
+`just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3 --reboot`), writing a timestamped token and 32 KiB binary blob to
+`/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
+and verifying both files survive intact.
+
+`just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
+under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
+verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,
+WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
+credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
+OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
+
+`just smoke-rust-video` runs [scripts/smoke-rust-video.py](../scripts/smoke-rust-video.py)
+against QEMU (`--target qemu`), confirming `VCHIQ`/`MMAL` cleanly degrade on
+QEMU's stub mailbox (`/proc/vchiq` `ready=false`, `/proc/video` `ready=false`,
+no `/dev/video0`). `just smoke-pi3-video` runs the same script against a live
+Raspberry Pi 3 B (`--target pi3`), demuxing a 1080p H.264 MP4 clip to Annex-B
+H.264 + 48 kHz s16le stereo PCM, streaming both over HTTP to `hatosctl play`,
+and verifying animated 1080p hardware decode + pixel-exact HDMI overlay teardown
+via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
+microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
+errors in `/proc/video`.
+
 ## Before committing
 
 ```sh
@@ -434,7 +597,9 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 ## System-manager lifecycle
 
-`just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
+The SSH and hgit smoke checks share QEMU, SSH and readiness setup in
+`scripts/smoke_common.py`. These entry points disable Python bytecode writes for
+their shared import. `just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,

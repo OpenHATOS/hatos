@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
     ffi::OsString,
     io::{self, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::PathBuf,
     sync::{Arc, Mutex},
     thread,
@@ -139,29 +139,52 @@ fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> R
     received.read.map_err(Into::into)
 }
 
-fn parse_args(args: &[OsString]) -> Result<(PathBuf, PathBuf, u16)> {
+const USAGE: &str = "usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT|ADDR:PORT]";
+
+fn parse_listen_addr(spec: &str) -> Result<SocketAddr> {
+    if let Ok(port) = spec.parse::<u16>() {
+        return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    spec.parse::<SocketAddr>()
+        .map_err(|error| format!("invalid listen address or port {spec:?}: {error}").into())
+}
+
+fn parse_args_with_env(
+    args: &[OsString],
+    bind_env: Option<&str>,
+) -> Result<(PathBuf, PathBuf, SocketAddr)> {
     let [tls, state, ..] = args else {
-        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]".into());
+        return Err(USAGE.into());
     };
     if args.len() > 3 {
-        return Err("usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]".into());
+        return Err(USAGE.into());
     }
-    let port = args
-        .get(2)
-        .map(|port| port.to_string_lossy().parse::<u16>())
-        .transpose()?
-        .unwrap_or(6514);
-    Ok((tls.into(), state.into(), port))
+    let listen = if let Some(spec) = args.get(2) {
+        parse_listen_addr(&spec.to_string_lossy())?
+    } else if let Some(spec) = bind_env
+        && !spec.is_empty()
+    {
+        parse_listen_addr(spec)?
+    } else {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 6514))
+    };
+    Ok((tls.into(), state.into(), listen))
+}
+
+#[cfg(test)]
+fn parse_args(args: &[OsString]) -> Result<(PathBuf, PathBuf, SocketAddr)> {
+    parse_args_with_env(args, None)
 }
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let (tls, state, port) = parse_args(&args)?;
+    let bind_env = std::env::var("HATOS_LOGD_BIND").ok();
+    let (tls, state, listen) = parse_args_with_env(&args, bind_env.as_deref())?;
     let tls = Arc::new(hatos_syslog::server_config(&tls)?);
     let mut database = Store::open(&state)?;
     database.maintain()?;
     let store = Arc::new(Mutex::new(database));
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
     eprintln!("Listening for syslog TLS on {}", listener.local_addr()?);
     let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
@@ -261,11 +284,43 @@ mod tests {
         fn parse_args_defaults_the_port_to_6514() {
             assert_eq!(
                 parse_args(&args(&["t", "s"])).unwrap(),
-                ("t".into(), "s".into(), 6514)
+                (
+                    "t".into(),
+                    "s".into(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 6514)),
+                )
             );
             assert_eq!(
                 parse_args(&args(&["t", "s", "0"])).unwrap(),
-                ("t".into(), "s".into(), 0)
+                (
+                    "t".into(),
+                    "s".into(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                )
+            );
+            assert_eq!(
+                parse_args(&args(&["t", "s", "0.0.0.0:6514"])).unwrap(),
+                (
+                    "t".into(),
+                    "s".into(),
+                    SocketAddr::from(([0, 0, 0, 0], 6514)),
+                )
+            );
+            assert_eq!(
+                parse_args_with_env(&args(&["t", "s"]), Some("0.0.0.0:7514")).unwrap(),
+                (
+                    "t".into(),
+                    "s".into(),
+                    SocketAddr::from(([0, 0, 0, 0], 7514)),
+                )
+            );
+            assert_eq!(
+                parse_args_with_env(&args(&["t", "s"]), Some("")).unwrap(),
+                (
+                    "t".into(),
+                    "s".into(),
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 6514)),
+                )
             );
         }
         #[test]
@@ -313,23 +368,16 @@ mod tests {
         #[test]
         fn parse_args_rejects_usage_errors() {
             for values in [&[][..], &["t"][..], &["t", "s", "1", "x"][..]] {
-                assert_eq!(
-                    parse_args(&args(values)).unwrap_err().to_string(),
-                    "usage: hatos-logd TLS_DIRECTORY STATE_DIRECTORY [PORT]"
+                assert_eq!(parse_args(&args(values)).unwrap_err().to_string(), USAGE);
+            }
+            for bad in ["65536", "abc", "not-an-addr"] {
+                let error = parse_args(&args(&["t", "s", bad])).unwrap_err().to_string();
+                assert!(
+                    error.starts_with("invalid listen address or port"),
+                    "{bad}: {error}"
                 );
             }
-            assert_eq!(
-                parse_args(&args(&["t", "s", "65536"]))
-                    .unwrap_err()
-                    .to_string(),
-                "number too large to fit in target type"
-            ); // characterize std
-            assert_eq!(
-                parse_args(&args(&["t", "s", "abc"]))
-                    .unwrap_err()
-                    .to_string(),
-                "invalid digit found in string"
-            ); // characterize std
+            assert!(parse_args_with_env(&args(&["t", "s"]), Some("bad-bind")).is_err());
         }
         #[test]
         fn a_framing_error_commits_earlier_frames_and_is_not_acknowledged() {

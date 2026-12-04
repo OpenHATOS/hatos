@@ -132,7 +132,11 @@ fn finish_shutdown(
     wait: impl FnOnce(&std::sync::atomic::AtomicU64, u64),
     poweroff: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let sequence = manager.system_event("System shutdown complete");
+    let sequence = manager.system_event(if manager.reboot_requested() {
+        "System reboot complete"
+    } else {
+        "System shutdown complete"
+    });
     if let Some(progress) = progress {
         wait(progress, sequence);
     }
@@ -162,13 +166,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control::poll(&socket, &mut manager);
         manager.tick();
         if manager.shutdown_complete() {
-            return finish_shutdown(
-                &manager,
-                forwarding.as_deref(),
-                forward::flush,
-                process::poweroff,
-            )
-            .map_err(Into::into);
+            let action = if manager.reboot_requested() {
+                process::reboot
+            } else {
+                process::poweroff
+            };
+            return finish_shutdown(&manager, forwarding.as_deref(), forward::flush, action)
+                .map_err(Into::into);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -281,6 +285,33 @@ mod tests {
             )
             .unwrap();
             assert_eq!(*calls.borrow(), ["wait", "poweroff"]);
+        }
+        #[test]
+        fn reboot_records_reboot_completion_and_invokes_action() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut manager = manager(dir.path());
+            let reply = manager.request(&hatos_service::Request {
+                command: "reboot".into(),
+                unit: None,
+                cursor: 0,
+            });
+            assert!(reply.ok);
+            assert_eq!(reply.message, "System reboot queued");
+            assert!(manager.reboot_requested());
+            assert!(manager.shutdown_complete());
+            let called = std::cell::Cell::new(false);
+            finish_shutdown(
+                &manager,
+                None,
+                |_, _| panic!("unexpected wait"),
+                || {
+                    called.set(true);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(called.get());
+            assert_eq!(last_message(&manager), "System reboot complete");
         }
         #[test]
         fn boot_target_cases() {

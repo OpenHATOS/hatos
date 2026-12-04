@@ -1,0 +1,156 @@
+name: QEMU smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qemu-smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: gcc
+      # The build script supplies its cross prefix for an empty value.
+      CROSS_COMPILE: /usr/bin/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Inspect runner and Linux revision
+        id: kernel
+        run: |
+          echo "sha=$(git -C linux rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          git submodule status
+          uname -a
+          if [ -e /dev/kvm ]; then
+            echo 'kvm=available' >> "$GITHUB_OUTPUT"
+            ls -l /dev/kvm
+          else
+            echo 'kvm=absent' >> "$GITHUB_OUTPUT"
+            echo '/dev/kvm is absent'
+          fi
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison clang cpio device-tree-compiler flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl, aarch64-unknown-none-softfloat
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+      - name: Cache Cargo
+        id: cargo-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            build/guest-tools
+          key: qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-${{ hashFiles('crates/**', 'Cargo.toml') }}
+          restore-keys: |
+            qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-
+      - name: Cache kernel build objects
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          # The initramfs and linked kernel contain the disposable SSH host key.
+          path: |
+            build/linux-qemu/**/*.o
+            !build/linux-qemu/usr/**
+            !build/linux-qemu/vmlinux.o
+          key: qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'config/units/**', 'scripts/build-qemu.sh') }}
+          restore-keys: |
+            qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-
+      - name: Smoke Rust kernel
+        id: rust_kernel
+        run: time just smoke
+      - name: Smoke SSH (Linux fallback)
+        id: ssh
+        run: time just smoke-ssh-linux
+      - name: Smoke services
+        id: services
+        run: time just smoke-services
+      - name: Smoke hgit
+        id: hgit
+        run: time just smoke-hgit
+      - name: Smoke Wayland
+        id: wayland
+        run: time just smoke-wayland
+      - name: Smoke launcher (advisory)
+        id: launcher
+        continue-on-error: true
+        run: time just smoke-launcher
+      - name: Smoke forwarding (advisory)
+        id: forwarding
+        continue-on-error: true
+        run: |
+          # The installer provisions TLS before invoking systemctl. No user
+          # service is needed: the smoke test starts its own collector.
+          cargo build --locked --release -p hatos-logd
+          mkdir -p "$RUNNER_TEMP/mock-bin"
+          printf '#!/bin/sh\nexit 0\n' > "$RUNNER_TEMP/mock-bin/systemctl"
+          chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
+          PATH="$RUNNER_TEMP/mock-bin:$PATH" bash scripts/install-journal.sh
+          time just smoke-forwarding
+      - name: Upload diagnostics
+        if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-smoke-diagnostics
+          path: |
+            build/*.log
+            build/*-session.txt
+            build/*.ppm
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Summarize smoke results
+        if: always()
+        env:
+          RUST_KERNEL: ${{ steps.rust_kernel.outcome || 'skipped' }}
+          SSH: ${{ steps.ssh.outcome || 'skipped' }}
+          SERVICES: ${{ steps.services.outcome || 'skipped' }}
+          HGIT: ${{ steps.hgit.outcome || 'skipped' }}
+          WAYLAND: ${{ steps.wayland.outcome || 'skipped' }}
+          LAUNCHER: ${{ steps.launcher.outcome || 'skipped' }}
+          FORWARDING: ${{ steps.forwarding.outcome || 'skipped' }}
+          CARGO_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
+          KERNEL_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
+          CARGO_CACHE_STEP: ${{ steps.cargo-cache.outcome || 'skipped' }}
+          KERNEL_CACHE_STEP: ${{ steps.kernel-cache.outcome || 'skipped' }}
+          KVM: ${{ steps.kernel.outputs.kvm || 'unknown' }}
+        run: |
+          cache_hint() {
+            if [ "$2" != success ]; then echo 'unknown (cache step did not succeed)'
+            elif [ "$1" = true ]; then echo 'warm (exact hit)'
+            elif [ "$1" = false ]; then echo 'partial restore'
+            else echo 'cold (miss)'
+            fi
+          }
+          {
+            echo '## QEMU smoke results'
+            echo '| Smoke | Outcome |'
+            echo '| --- | --- |'
+            echo "| Rust kernel (default) | $RUST_KERNEL |"
+            echo "| SSH (Linux fallback) | $SSH |"
+            echo "| Services | $SERVICES |"
+            echo "| hgit | $HGIT |"
+            echo "| Wayland | $WAYLAND |"
+            echo "| Launcher (advisory) | $LAUNCHER |"
+            echo "| Forwarding (advisory) | $FORWARDING |"
+            echo
+            echo "Cache hint: Cargo: $(cache_hint "$CARGO_HIT" "$CARGO_CACHE_STEP"); kernel objects: $(cache_hint "$KERNEL_HIT" "$KERNEL_CACHE_STEP")."
+            echo "KVM device: $KVM (QEMU uses software emulation)."
+          } | tee -a "$GITHUB_STEP_SUMMARY"

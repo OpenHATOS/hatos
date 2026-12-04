@@ -1,0 +1,11 @@
+[package]
+name = "hatos-uartboot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Minimal self-relocating AArch64 UART chainloader for Raspberry Pi 3 B and QEMU raspi3b"
+
+[lints]
+workspace = true

@@ -1,5 +1,6 @@
 mod cli;
 mod logs;
+mod play;
 mod timespec;
 mod transport;
 use hatos_service::{RUNTIME, Request, Response};
@@ -65,6 +66,7 @@ fn run_with(
                 err,
             )
         }
+        cli::Command::Play(play_args) => play::run_play_to(play_args.into_iter(), out),
         cli::Command::Other { command, unit } => {
             let control = transport::Control::connect_with(runtime, timeout)?;
             let response = control.query(&Request {

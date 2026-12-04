@@ -1,10 +1,14 @@
 # HATOS documentation
 
-HATOS runs Rust userspace on a Linux kernel, starting with a Rust PID 1. Its
-current development target is QEMU's Raspberry Pi 3 B machine. A custom Rust
-Wayland compositor presents a scrollable Slint app launcher, graphical terminal, and System Monitor with live guest gauges.
+HATOS runs a bare-metal AArch64 Linux-ABI Rust kernel (`kernel/`, the default
+via `HATOS_KERNEL=rust`) and Rust userspace starting at PID 1, with the pinned
+upstream Linux v7.3.7 submodule (`linux/`) kept untouched as a one-command
+fallback (`HATOS_KERNEL=linux` or `just *-linux`). It targets both QEMU's
+Raspberry Pi 3 B machine and physical Raspberry Pi 3 Model B Rev 1.2 hardware
+(HDMI Wayland/Slint GUI, USB HID, Ethernet, CYW43438 Wi-Fi, 3.5 mm PWM+DMA
+audio, FAT32 microSD `/data`, and VideoCore IV MMAL 1080p H.264 video decode).
 This wiki describes the implementation in this repository, including its
-current limits. Physical-board deployment is a future step.
+current limits.
 
 ## Start here
 

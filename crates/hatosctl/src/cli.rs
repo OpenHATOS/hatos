@@ -1,8 +1,9 @@
 use crate::{logs::LogOptions, timespec::parse_time_arg};
-pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | poweroff";
+pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | poweroff | reboot";
 #[derive(Debug)]
 pub enum Command {
     Logs(LogOptions),
+    Play(Vec<String>),
     Other {
         command: String,
         unit: Option<String>,
@@ -10,6 +11,9 @@ pub enum Command {
 }
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let command = args.next().unwrap_or_else(|| "status".into());
+    if command == "play" {
+        return Ok(Command::Play(args.collect()));
+    }
     let mut opts = LogOptions::default();
     let mut end = false;
     while let Some(arg) = args.next() {
@@ -81,7 +85,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
         }
         Ok(Command::Logs(opts))
     } else if command == "status"
-        || (command == "poweroff" && opts.unit.is_none())
+        || ((command == "poweroff" || command == "reboot") && opts.unit.is_none())
         || (["start", "stop", "restart", "isolate"].contains(&command.as_str())
             && opts.unit.is_some())
     {
@@ -118,6 +122,7 @@ mod tests {
                 Some("graphical.target"),
             ),
             (&["poweroff"][..], "poweroff", None),
+            (&["reboot"][..], "reboot", None),
             (&["logs"][..], "logs", None),
             (&["logs", "sshd.service"][..], "logs", Some("sshd.service")),
         ] {
@@ -134,8 +139,13 @@ mod tests {
                     assert_eq!(options.unit.as_deref(), expected_unit, "{input:?}");
                     assert!(!options.follow, "{input:?}");
                 }
+                Command::Play(_) => panic!("unexpected play variant for {input:?}"),
             }
         }
+        let Command::Play(play_args) = p(&["play", "--video", "/data/clip.h264"]).unwrap() else {
+            panic!("expected play command");
+        };
+        assert_eq!(play_args, vec!["--video", "/data/clip.h264"]);
     }
     #[test]
     fn parse_accepts_follow_only_for_logs_in_either_position() {
@@ -228,6 +238,7 @@ mod tests {
             &["unknown"][..],
             &[""][..],
             &["poweroff", "a"][..],
+            &["reboot", "a"][..],
             &["status", "--follow"][..],
             &["logs", "a", "b"][..],
             &["logs", "-f", "-f"][..],

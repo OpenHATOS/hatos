@@ -276,6 +276,25 @@ mod tests {
         worker.join().unwrap();
     }
     #[test]
+    fn server_errors_are_reported_on_headers() {
+        for (code, expected) in [(401, "authentication required"), (500, "HTTP 500")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let mut socket = accept_bounded(&listener);
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).unwrap() > 0);
+                write!(socket, "HTTP/1.1 {code} Error\r\nContent-Length: 0\r\n\r\n").unwrap();
+            });
+            let mut response = Client::new()
+                .get(&format!("http://{addr}/"), "", std::iter::empty::<&str>())
+                .unwrap();
+            let error = response.headers.fill_buf().unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            worker.join().unwrap();
+        }
+    }
+    #[test]
     fn connection_error_arrives_on_headers() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
