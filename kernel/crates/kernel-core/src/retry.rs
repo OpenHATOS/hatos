@@ -38,6 +38,26 @@ pub const fn signal_interrupts(
     pending && !masked && handler != 1 && (handler != 0 || !default_ignored)
 }
 
+/// Wait until the deadline, preserving it across early, non-interrupting wakes.
+/// Returns true if a signal interrupts the wait.
+pub fn wait_until(
+    deadline_ns: u64,
+    mut now: impl FnMut() -> u64,
+    mut interrupted: impl FnMut() -> bool,
+    mut sleep: impl FnMut(u64),
+) -> bool {
+    loop {
+        if interrupted() {
+            return true;
+        }
+        let current = now();
+        if current >= deadline_ns {
+            return false;
+        }
+        sleep(deadline_ns - current);
+    }
+}
+
 /// Retry a fill without publishing partial data. The caller publishes only on success.
 ///
 /// # Errors
@@ -178,6 +198,62 @@ mod tests {
         assert_eq!(result, Err(RandomFillError::Interrupted));
         assert_eq!(attempts, 1);
         assert_eq!(output, [9]);
+    }
+    #[test]
+    fn direct_wakes_preserve_deadline_and_allow_interruption() {
+        use core::cell::Cell;
+
+        let clock = Cell::new(0);
+        let attempts = Cell::new(0);
+        let sleeps = Cell::new(0);
+        let mut buffer = [0];
+        let result = fill_with_retry(
+            &mut buffer,
+            0,
+            |_| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(())
+                } else {
+                    assert_eq!(clock.get(), 4);
+                    Ok(())
+                }
+            },
+            || {
+                wait_until(
+                    4,
+                    || clock.get(),
+                    || false,
+                    |remaining| {
+                        assert_eq!(remaining, 4 - clock.get());
+                        sleeps.set(sleeps.get() + 1);
+                        clock.set(clock.get() + 1);
+                    },
+                )
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(sleeps.get(), 4);
+
+        clock.set(0);
+        assert!(wait_until(
+            4,
+            || clock.get(),
+            || clock.get() == 1,
+            |_| {
+                clock.set(clock.get() + 1);
+            }
+        ));
+        assert_eq!(clock.get(), 1);
+        assert!(!wait_until(
+            1,
+            || clock.get(),
+            || false,
+            |_| {
+                panic!("expired deadline must not sleep");
+            }
+        ));
     }
     #[test]
     fn retry_publishes_only_success() {

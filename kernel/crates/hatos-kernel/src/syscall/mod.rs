@@ -685,20 +685,23 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
 }
 
 fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
-    use kernel_core::retry::{RandomFillError, fill_with_retry, valid_random_flags};
+    use kernel_core::retry::{RandomFillError, fill_with_retry, valid_random_flags, wait_until};
     if !valid_random_flags(flags) {
         return -errno::EINVAL;
     }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
     let result = fill_with_retry(&mut tmp, flags, drivers::rng::fill_bytes, || {
-        sched::check_pending_signals();
-        if sched::has_interrupting_signal() {
-            true
-        } else {
-            sched::sleep_ns(2_000_000);
-            sched::has_interrupting_signal()
-        }
+        let deadline = drivers::timer::uptime_ns().saturating_add(2_000_000);
+        wait_until(
+            deadline,
+            drivers::timer::uptime_ns,
+            || {
+                sched::check_pending_signals();
+                sched::has_interrupting_signal()
+            },
+            sched::sleep_ns,
+        )
     });
     match result {
         Err(RandomFillError::Again(e)) => return e,
