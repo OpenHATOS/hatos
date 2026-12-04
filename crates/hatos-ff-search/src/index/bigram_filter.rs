@@ -3,7 +3,7 @@ use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rayon::slice::ParallelSlice;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::index::ColumnSlab;
@@ -14,6 +14,8 @@ use crate::{FileItem, constants};
 /// We cap at 5000 to cover all printable bigrams with margin.
 /// 5000 columns × 62.5KB (500k files) = 305MB. For 50k files: 30MB.
 const MAX_BIGRAM_COLUMNS: usize = 5000;
+// HATOS: Bound both dense builders to 256 MiB combined.
+const MAX_BUILDER_BYTES: usize = 128 * 1024 * 1024;
 
 /// Sentinel value: bigram has no allocated column.
 const NO_COLUMN: u16 = u16::MAX;
@@ -68,9 +70,9 @@ pub struct BigramIndexBuilder {
     populated: AtomicUsize,
 }
 
-// SAFETY: `col_data`'s interior mutability is coordinated via disjoint
-// `word_idx` ranges (word-aligned file partitioning in the driver), so
-// concurrent access is safe despite the `UnsafeCell`. See builder doc.
+// HATOS: Concurrent writers may overlap; all slab word updates are atomic.
+// SAFETY: The slab is initialized once and stays allocated until exclusive
+// consumption in compress; concurrent writes use AtomicU64 exclusively.
 unsafe impl Sync for BigramIndexBuilder {}
 
 impl BigramIndexBuilder {
@@ -95,6 +97,10 @@ impl BigramIndexBuilder {
         self.col_data
             .get_or_init(|| {
                 let words = MAX_BIGRAM_COLUMNS.checked_mul(self.words)?;
+                // HATOS: Refuse oversized dense indexes before requesting a mapping.
+                if words.checked_mul(8)? > MAX_BUILDER_BYTES {
+                    return None;
+                }
                 let slab = ColumnSlab::new(words);
                 if slab.is_none() {
                     tracing::warn!(
@@ -111,7 +117,9 @@ impl BigramIndexBuilder {
     /// `|=` writes under the partitioning invariant.
     #[inline(always)]
     fn col_data_ptr(&self) -> Option<*mut u64> {
-        Some(unsafe { (*self.col_data_cell()?.get()).as_mut_ptr() })
+        // HATOS: Read the stable allocation pointer without creating a mutable reference.
+        // SAFETY: The slab is initialized once and cannot be removed while borrowed.
+        Some(unsafe { (&*self.col_data_cell()?.get()).as_ptr() })
     }
 
     #[inline]
@@ -150,7 +158,8 @@ impl BigramIndexBuilder {
             return;
         }
 
-        debug_assert!(file_idx < self.file_count);
+        // HATOS: Both builders must contain the requested word, even in release builds.
+        assert!(file_idx < self.file_count && file_idx < skip_builder.file_count);
         let word_idx = file_idx / 64;
         let bit_mask = 1u64 << (file_idx % 64);
 
@@ -312,9 +321,12 @@ impl BigramIndexBuilder {
             }
             let col = self.get_or_alloc_column(key);
             if col != NO_COLUMN {
+                // SAFETY: The checked file index and allocated column are within the slab;
+                // all concurrent accesses to its words are atomic.
                 unsafe {
                     let p = col_base.add(col as usize * words + word_idx);
-                    *p |= bit_mask;
+                    // HATOS: Overlapping inserts update the same word atomically.
+                    (&*p.cast::<AtomicU64>()).fetch_or(bit_mask, Ordering::Relaxed);
                 }
             }
         }
@@ -346,9 +358,12 @@ impl BigramIndexBuilder {
                     bits &= bits - 1;
                     let col = self.get_or_alloc_column(key);
                     if col != NO_COLUMN {
+                        // SAFETY: The checked file index and allocated column are within the slab;
+                        // all concurrent accesses to its words are atomic.
                         unsafe {
                             let p = col_base.add(col as usize * words + word_idx);
-                            *p |= bit_mask;
+                            // HATOS: Overlapping inserts update the same word atomically.
+                            (&*p.cast::<AtomicU64>()).fetch_or(bit_mask, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1618,6 +1633,33 @@ mod tests {
         run_and_compare(&mixed[..LONG_CONTENT_MIN_LEN - 1]);
         run_and_compare(&mixed[..LONG_CONTENT_MIN_LEN]);
         run_and_compare(&mixed);
+    }
+
+    // HATOS: Exercise overlapping safe inserts and the combined slab budget.
+    #[test]
+    fn overlapping_inserts_are_atomic_and_large_indexes_are_disabled() {
+        let consec = BigramIndexBuilder::new(64);
+        let skip = BigramIndexBuilder::new(64);
+        std::thread::scope(|scope| {
+            for i in 0..64 {
+                let (consec, skip) = (&consec, &skip);
+                scope.spawn(move || consec.add_file_content(skip, i, b"abc"));
+            }
+        });
+        let col = consec.lookup[key_slot(key(b'a', b'b'))].load(Ordering::Relaxed);
+        assert_eq!(consec.column_bitset(col)[0], u64::MAX);
+        let huge = BigramIndexBuilder::new(1_000_000);
+        let huge_skip = BigramIndexBuilder::new(1_000_000);
+        huge.add_file_content(&huge_skip, 0, b"abc");
+        assert!(!huge.is_ready());
+    }
+
+    // HATOS: Reject out-of-range inserts in every build profile.
+    #[test]
+    #[should_panic]
+    fn add_file_rejects_out_of_range_index() {
+        let builder = BigramIndexBuilder::new(1);
+        builder.add_file_content(&builder, 1, b"abc");
     }
 
     #[test]

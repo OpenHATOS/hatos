@@ -50,3 +50,7 @@ update the versions in this README, `Cargo.toml` and
 `config/licenses/fff.txt`. The `git`, `git_recency` and `dbs` modules are
 replaced wholesale, so a merge there means porting upstream's behavior changes by
 hand.
+
+The content prefilter limits each dense bigram builder to 128 MiB; when either
+allocation would exceed that budget, indexing falls back to searching without
+the dense prefilter.

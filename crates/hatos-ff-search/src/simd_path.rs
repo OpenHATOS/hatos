@@ -252,7 +252,13 @@ impl ChunkedString {
             }
         }
 
-        unsafe { core::str::from_utf8_unchecked(&buf[..total]) }
+        // HATOS: A short buffer can split a multibyte character; return only
+        // the validated prefix instead of constructing an invalid str.
+        match core::str::from_utf8(&buf[..total]) {
+            Ok(path) => path,
+            Err(error) => core::str::from_utf8(&buf[..error.valid_up_to()])
+                .expect("UTF-8 validator returned a valid prefix"),
+        }
     }
 
     #[inline]
@@ -444,6 +450,16 @@ pub(crate) fn build_chunked_path_store_from_strings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // HATOS: Truncating a buffer must never split UTF-8 into an invalid str.
+    #[test]
+    fn short_buffer_truncates_at_utf8_boundary() {
+        let mut builder = ChunkedPathStoreBuilder::new(1);
+        let path = builder.add_file_immediate("aé", 0);
+        let store = builder.finish();
+        let mut buf = [0; 2];
+        assert_eq!(path.read_to_buf(store.as_arena_ptr(), &mut buf), "a");
+    }
 
     #[test]
     fn chunked_suffix_matches_contiguous_bytes() {

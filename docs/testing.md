@@ -544,6 +544,10 @@ WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
 credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
 OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
 
+The physical Pi video smoke test serves the two selected media files over HTTP
+on the specified peer address using a per-run random URL capability. Use only a
+trusted isolated network: HTTP does not encrypt the capability or media.
+
 `just smoke-rust-video` runs [scripts/smoke-rust-video.py](../scripts/smoke-rust-video.py)
 against QEMU (`--target qemu`), confirming `VCHIQ`/`MMAL` cleanly degrade on
 QEMU's stub mailbox (`/proc/vchiq` `ready=false`, `/proc/video` `ready=false`,

@@ -420,7 +420,10 @@ impl FileItem {
         // separator so the result matches git-cache keys, the frecency DB, and
         // Win32 file APIs. No-op off Windows.
         crate::path_utils::nativize_slashes_in_place(&mut buf[base_end_idx..total]);
-        Path::new(unsafe { std::str::from_utf8_unchecked(&buf[..total]) })
+        // HATOS: Preserve arbitrary OS path bytes rather than assuming UTF-8.
+        // SAFETY: The prefix is a complete OsStr encoding and the appended
+        // separator and relative path are valid UTF-8, joined at boundaries.
+        Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&buf[..total]) })
     }
 
     /// Write the relative path into `buf` and NUL-terminate, returning
@@ -1130,6 +1133,25 @@ impl Default for ContentCacheBudget {
 #[cfg(test)]
 mod content_cache_budget_tests {
     use super::*;
+
+    // HATOS: Non-UTF-8 root names remain valid OS paths.
+    #[cfg(unix)]
+    #[test]
+    fn absolute_buffer_preserves_non_utf8_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        let mut file = FileItem::new_raw(0, 0, 0, None, false);
+        let (store, strings) = crate::simd_path::build_chunked_path_store_from_strings(
+            &["name".to_string()],
+            std::slice::from_ref(&file),
+        );
+        file.set_path(strings.into_iter().next().unwrap());
+        let mut buf = [0; PATH_BUF_SIZE];
+        assert_eq!(
+            file.write_absolute_path(store.as_arena_ptr(), root, &mut buf),
+            root.join("name")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
