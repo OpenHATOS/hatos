@@ -2023,3 +2023,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - Data commands check the card response before transfer and carry one 500 ms deadline through card readiness. Acknowledged writes require a ready card in Transfer state. The cache records only successful writes, and SD sync errors propagate to `fsync` and are logged during reboot.
 - `just smoke-rust-storage` passed. The HATOS fixture exposed the whole disk and all four partitions, returned the ext4 label through p2, stopped at the partition boundary, refused raw writes, and skipped the legacy mount. The mixed FAT32 and ext4 fixture persisted its files through two boots without changing ext4. A separate plain ext2 fixture wrote to the selected partition and passed host `e2fsck -fn`.
 - `just check` passed. These tests covered QEMU and host fixtures. Direct physical SDHOST timing and Rust ext4 mounts remain unverified.
+
+### 2026-12-04 — Rust mount topology and vnode lookup
+
+- Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
+- `just check` passed with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests. The mount tests use MemFs and verify that retained directory references survive rename, move, and detach. `just smoke-rust-kernel` passed in QEMU. Live VFS integration and guest mount syscalls are still pending.
