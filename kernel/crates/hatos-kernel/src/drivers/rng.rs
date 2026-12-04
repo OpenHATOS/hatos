@@ -14,11 +14,6 @@ const RNG_CTRL_ENABLE: u32 = 1 << 0;
 /// Recommended initial entropy warmup discard count on bare-metal BCM2835/2837 silicon.
 const RNG_WARMUP_COUNT: u32 = 0x4_0000;
 
-/// Trait for board entropy sources backing `getrandom()` and `AT_RANDOM`.
-pub trait EntropySource {
-    fn fill_bytes(&mut self, dest: &mut [u8]);
-}
-
 struct BcmRng {
     base: usize,
     initialized: bool,
@@ -48,21 +43,12 @@ impl BcmRng {
         self.initialized = true;
     }
 
-    fn next_u32(&self) -> u32 {
-        // Bounded spin in case hardware is unavailable; fall back to counter mix if exhausted.
-        for _ in 0..100_000 {
-            if (self.read_reg(RNG_STATUS) >> 24) != 0 {
-                return self.read_reg(RNG_DATA);
-            }
-            core::hint::spin_loop();
+    fn next_u32(&self) -> Option<u32> {
+        if self.initialized && (self.read_reg(RNG_STATUS) >> 24) != 0 {
+            Some(self.read_reg(RNG_DATA))
+        } else {
+            None
         }
-        let cnt = arch::cntpct_el0();
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "Fallback mixes lower and upper 32 bits of the 64-bit hardware counter"
-        )]
-        let mixed = (cnt as u32) ^ ((cnt >> 32) as u32) ^ 0x9e37_79b9;
-        mixed
     }
 
     #[inline]
@@ -78,22 +64,6 @@ impl BcmRng {
     }
 }
 
-impl EntropySource for BcmRng {
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        if !self.initialized {
-            self.init(DEFAULT_RNG_BASE);
-        }
-        let (chunks, rem) = dest.as_chunks_mut::<4>();
-        for chunk in chunks {
-            *chunk = self.next_u32().to_ne_bytes();
-        }
-        if !rem.is_empty() {
-            let word = self.next_u32().to_ne_bytes();
-            rem.copy_from_slice(&word[..rem.len()]);
-        }
-    }
-}
-
 static RNG: IrqSpinLock<BcmRng> = IrqSpinLock::new(BcmRng::new());
 
 /// Initialize the BCM2835 hardware RNG at physical address `phys_base`.
@@ -102,6 +72,10 @@ pub fn init(phys_base: u64) {
 }
 
 /// Fill `dest` with hardware random bytes.
-pub fn fill_bytes(dest: &mut [u8]) {
-    RNG.lock().fill_bytes(dest);
+pub fn fill_bytes(dest: &mut [u8]) -> Result<(), i64> {
+    if kernel_core::entropy::fill_with(|| RNG.lock().next_u32(), dest, 100_000) {
+        Ok(())
+    } else {
+        Err(-kernel_core::abi::errno::EAGAIN)
+    }
 }

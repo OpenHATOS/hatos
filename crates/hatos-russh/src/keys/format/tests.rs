@@ -6,6 +6,7 @@ use super::decode_secret_key;
 
 #[test]
 fn test_ec_private_key() {
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     let key = r#"-----BEGIN EC PRIVATE KEY-----
 MIGkAgEBBDBNK0jwKqqf8zkM+Z2l++9r8bzdTS/XCoB4N1J07dPxpByyJyGbhvIy
 1kLvY2gIvlmgBwYFK4EEACKhZANiAAQvPxAK2RhvH/k5inDa9oMxUZPvvb9fq8G3
@@ -30,6 +31,7 @@ fn test_ec_private_key_with_full_domain_params() {
     // This key uses full EC domain parameters instead of a named curve OID.
     // Generated with: openssl ecparam -name prime256v1 -genkey -param_enc explicit -noout
     // The sec1 crate cannot parse this format; our fallback parser handles it.
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     let key = "-----BEGIN EC PRIVATE KEY-----\n\
 MIIBaAIBAQQguoBiuFhw88aF2jBBK9zZAxFL3fTXmSnjUt2usONDS+SggfowgfcC\n\
 AQEwLAYHKoZIzj0BAQIhAP////8AAAABAAAAAAAAAAAAAAAA////////////////\n\
@@ -52,6 +54,7 @@ b6KBhA+L9No0qBbsdpwaMewJChyf5AIft0Un3A==\n\
 fn test_ec_p521_private_key_with_full_domain_params() {
     // P-521 key with full EC domain parameters (not named curve OID).
     // Generated with: openssl ecparam -name secp521r1 -genkey -param_enc explicit -noout
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     let key = "-----BEGIN EC PRIVATE KEY-----\n\
 MIICngIBAQRCAH2esSsV6PlGdsc5TekzHNtyj0vhHfok5t0UCXu08hL3ZYqe7JKP\n\
 EjUiuV0NWoo++Zy3juTEB+nssQhOBd4DOBpmoIIBxzCCAcMCAQEwTQYHKoZIzj0B\n\
@@ -80,10 +83,12 @@ Aak=\n\
 #[test]
 fn test_ec_malformed_der_returns_error() {
     // Completely invalid data — not valid SEC1 or PKCS#8
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----", None);
     assert!(result.is_err(), "Should fail on malformed DER");
 
     // Truncated SEC1 key
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     let result = decode_secret_key("-----BEGIN EC PRIVATE KEY-----\nMIIBaAIBAQQg\n-----END EC PRIVATE KEY-----", None);
     assert!(result.is_err(), "Should fail on truncated key");
 }

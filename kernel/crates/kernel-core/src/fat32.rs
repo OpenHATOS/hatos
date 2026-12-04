@@ -11,6 +11,7 @@ extern crate alloc;
 
 use crate::abi::{Stat, StatFs, d_type, errno, file_mode};
 use alloc::{
+    collections::BTreeSet,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -190,19 +191,26 @@ impl<D: BlockDevice> Fat32Fs<D> {
         dev.read_sector(0, &mut sec0)?;
 
         let parts = parse_mbr(&sec0);
-        let (part_index, part_lba, scope_boot_subdir) = if let Some(p) = parts
+        let (part_index, part_lba, part_sectors, scope_boot_subdir) = if let Some(p) = parts
             .iter()
             .find(|p| p.index >= 2 && is_fat32_type(p.part_type))
         {
-            (p.index, p.start_lba, false)
+            (p.index, p.start_lba, u64::from(p.sector_count), false)
         } else if let Some(p) = parts.iter().find(|p| is_fat32_type(p.part_type)) {
-            (p.index, p.start_lba, true)
+            (p.index, p.start_lba, u64::from(p.sector_count), true)
         } else if looks_like_fat32_bpb(&sec0) {
-            (0u8, 0u32, false)
+            (0u8, 0u32, dev.sector_count(), false)
         } else {
             return Err(-errno::ENODEV);
         };
 
+        let part_end = u64::from(part_lba)
+            .checked_add(part_sectors)
+            .ok_or(-errno::EINVAL)?;
+        if part_sectors == 0 || part_end > dev.sector_count() || part_end > u64::from(u32::MAX) + 1
+        {
+            return Err(-errno::EINVAL);
+        }
         let bpb = if part_lba == 0 {
             sec0
         } else {
@@ -234,11 +242,16 @@ impl<D: BlockDevice> Fat32Fs<D> {
                     .ok_or(-errno::EINVAL)?,
             )
             .ok_or(-errno::EINVAL)?;
-        if total_sectors <= data_offset {
+        if total_sectors <= data_offset || u64::from(total_sectors) > part_sectors {
             return Err(-errno::EINVAL);
         }
         let total_clusters = (total_sectors - data_offset) / sectors_per_cluster;
-        if total_clusters < 2 {
+        if !(2..=0x0fff_ffee).contains(&total_clusters)
+            || u64::from(total_clusters + 2) * 4
+                > u64::from(fat_size_sectors) * u64::from(SECTOR_SIZE_U32)
+            || root_cluster < 2
+            || root_cluster >= total_clusters + 2
+        {
             return Err(-errno::EINVAL);
         }
 
@@ -264,6 +277,14 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 Some(_) => return Err(-errno::ENOTDIR),
                 None => fs.create_dir_in(root_cluster, "DATA")?,
             };
+            if data_cluster < 2 || data_cluster >= fs.total_clusters + 2 {
+                return Err(-errno::EIO);
+            }
+            let boot_chain = fs.cluster_chain(root_cluster)?;
+            let data_chain = fs.cluster_chain(data_cluster)?;
+            if data_chain.last() == boot_chain.last() {
+                return Err(-errno::EIO);
+            }
             fs.mount_root_cluster = data_cluster;
             fs.scoped_to_data_subdir = true;
         }
@@ -378,16 +399,32 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
         let mut chain = Vec::new();
         let mut cur = start_cluster;
-        let max_steps = self.total_clusters.min(1_048_576);
-        for _ in 0..max_steps {
+        // Brent cycle detection adds constant space and detects short cycles promptly.
+        let mut checkpoint = cur;
+        let mut power = 1u32;
+        let mut distance = 0u32;
+        for _ in 0..self.total_clusters {
+            chain.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
             chain.push(cur);
             let next = self.read_fat_entry(cur)?;
-            if !(2..FAT32_EOC).contains(&next) {
-                break;
+            if next >= FAT32_EOC {
+                return Ok(chain);
+            }
+            if next < 2 {
+                return Err(-errno::EIO);
+            }
+            distance += 1;
+            if next == checkpoint {
+                return Err(-errno::EIO);
+            }
+            if distance == power {
+                checkpoint = next;
+                power = power.saturating_mul(2);
+                distance = 0;
             }
             cur = next;
         }
-        Ok(chain)
+        Err(-errno::EIO)
     }
 
     fn update_fs_info_delta(&mut self, delta: i32) {
@@ -454,6 +491,10 @@ impl<D: BlockDevice> Fat32Fs<D> {
 
     fn free_chain(&mut self, start_cluster: u32) -> Result<(), i64> {
         let chain = self.cluster_chain(start_cluster)?;
+        self.free_validated_chain(chain)
+    }
+
+    fn free_validated_chain(&mut self, chain: Vec<u32>) -> Result<(), i64> {
         let freed = i32::try_from(chain.len()).unwrap_or(0);
         for c in chain {
             self.write_fat_entry(c, FAT32_FREE)?;
@@ -543,20 +584,39 @@ impl<D: BlockDevice> Fat32Fs<D> {
             .find(|r| r.name.eq_ignore_ascii_case(target)))
     }
 
-    fn resolve_dir(&mut self, components: &[&str]) -> Result<u32, i64> {
+    fn resolve_dir_with_ancestors(
+        &mut self,
+        components: &[&str],
+    ) -> Result<(u32, BTreeSet<u32>), i64> {
         let mut cur = self.mount_root_cluster;
+        let mut ancestors: BTreeSet<u32> = self.cluster_chain(cur)?.into_iter().collect();
+        if self.scoped_to_data_subdir {
+            ancestors.extend(self.cluster_chain(self.root_cluster)?);
+        }
         for &comp in components {
+            if comp == ".." {
+                return Err(-errno::EINVAL);
+            }
             let rec = self.find_in_dir(cur, comp)?.ok_or(-errno::ENOENT)?;
             if (rec.attr & ATTR_DIRECTORY) == 0 {
                 return Err(-errno::ENOTDIR);
             }
-            cur = if rec.first_cluster < 2 {
-                self.root_cluster
-            } else {
-                rec.first_cluster
-            };
+            if rec.first_cluster < 2 {
+                return Err(-errno::EIO);
+            }
+            let chain = self.cluster_chain(rec.first_cluster)?;
+            if chain.iter().any(|c| ancestors.contains(c)) {
+                return Err(-errno::EIO);
+            }
+            ancestors.extend(chain);
+            cur = rec.first_cluster;
         }
-        Ok(cur)
+        Ok((cur, ancestors))
+    }
+
+    fn resolve_dir(&mut self, components: &[&str]) -> Result<u32, i64> {
+        self.resolve_dir_with_ancestors(components)
+            .map(|(dir, _)| dir)
     }
 
     fn resolve_parent<'a>(&mut self, rel_path: &'a str) -> Result<(u32, &'a str), i64> {
@@ -575,10 +635,19 @@ impl<D: BlockDevice> Fat32Fs<D> {
             return Ok(None);
         }
         let (&leaf, parent) = comps.split_last().ok_or(-errno::EINVAL)?;
-        let parent_cluster = self.resolve_dir(parent)?;
+        let (parent_cluster, ancestors) = self.resolve_dir_with_ancestors(parent)?;
         let rec = self
             .find_in_dir(parent_cluster, leaf)?
             .ok_or(-errno::ENOENT)?;
+        if rec.attr & ATTR_DIRECTORY != 0
+            && (rec.first_cluster < 2
+                || self
+                    .cluster_chain(rec.first_cluster)?
+                    .iter()
+                    .any(|c| ancestors.contains(c)))
+        {
+            return Err(-errno::EIO);
+        }
         Ok(Some((parent_cluster, rec)))
     }
 
@@ -968,10 +1037,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 return Err(-errno::ENOTEMPTY);
             }
         }
+        let chain = self.cluster_chain(rec.first_cluster)?;
         self.mark_record_deleted(&rec)?;
-        if rec.first_cluster >= 2 {
-            self.free_chain(rec.first_cluster)?;
-        }
+        self.free_validated_chain(chain)?;
         Ok(())
     }
 
@@ -989,10 +1057,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
             if (existing.attr & ATTR_DIRECTORY) != 0 {
                 return Err(-errno::EISDIR);
             }
+            let chain = self.cluster_chain(existing.first_cluster)?;
             self.mark_record_deleted(&existing)?;
-            if existing.first_cluster >= 2 {
-                self.free_chain(existing.first_cluster)?;
-            }
+            self.free_validated_chain(chain)?;
         }
         self.insert_dir_entry(
             dst_parent,
@@ -1475,5 +1542,203 @@ mod tests {
         assert!(fs.statfs().f_bfree > before_free);
         fs.unlink("/notes", true).expect("rmdir");
         assert_eq!(fs.stat("/notes").unwrap_err(), -errno::ENOENT);
+    }
+    #[test]
+    fn long_sparse_chain_supports_file_operations() {
+        use alloc::collections::BTreeMap;
+        const LAST: u32 = 1_048_580;
+        const FAT_SECTORS: u32 = (LAST + 128) / 128;
+        struct Sparse {
+            changed: BTreeMap<u32, [u8; SECTOR_SIZE]>,
+            cached_lba: u32,
+            cached: [u8; SECTOR_SIZE],
+        }
+        impl BlockDevice for Sparse {
+            fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                if lba != self.cached_lba {
+                    self.cached = [0; SECTOR_SIZE];
+                    if let Some(data) = self.changed.get(&lba) {
+                        self.cached = *data;
+                    } else if lba < FAT_SECTORS {
+                        for (i, entry) in self.cached.as_chunks_mut::<4>().0.iter_mut().enumerate()
+                        {
+                            let c = lba * 128 + u32::try_from(i).unwrap();
+                            let value = if c == 2 || c == LAST {
+                                FAT32_EOC_WRITE
+                            } else if (3..LAST).contains(&c) {
+                                c + 1
+                            } else {
+                                0
+                            };
+                            entry.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    self.cached_lba = lba;
+                }
+                *buf = self.cached;
+                Ok(())
+            }
+            fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.cached_lba = lba;
+                self.cached = *buf;
+                self.changed.insert(lba, *buf);
+                Ok(())
+            }
+            fn sector_count(&self) -> u64 {
+                u64::from(FAT_SECTORS + LAST + 1)
+            }
+        }
+        let mut fs = Fat32Fs {
+            dev: Sparse {
+                changed: BTreeMap::new(),
+                cached_lba: u32::MAX,
+                cached: [0; SECTOR_SIZE],
+            },
+            part_index: 1,
+            part_lba: 0,
+            sectors_per_cluster: 1,
+            reserved_sectors: 0,
+            num_fats: 1,
+            fat_size_sectors: FAT_SECTORS,
+            root_cluster: 2,
+            fs_info_sector: 0,
+            mount_root_cluster: 2,
+            scoped_to_data_subdir: false,
+            total_clusters: LAST,
+            next_alloc_hint: 3,
+        };
+        let length = (LAST - 2) as usize * SECTOR_SIZE;
+        fs.insert_dir_entry(
+            2,
+            "long.bin",
+            ATTR_ARCHIVE,
+            3,
+            u32::try_from(length).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs.read_file("/long.bin", length - 1, &mut [0]).unwrap(), 1);
+        fs.truncate_file("/long.bin", length - SECTOR_SIZE).unwrap();
+        assert_eq!(
+            usize::try_from(fs.stat("/long.bin").unwrap().st_size).unwrap(),
+            length - SECTOR_SIZE
+        );
+        fs.unlink("/long.bin", false).unwrap();
+        assert_eq!(fs.stat("/long.bin").unwrap_err(), -errno::ENOENT);
+    }
+
+    #[test]
+    fn short_cycle_on_large_volume_is_detected_without_scanning_volume() {
+        struct Counted {
+            disk: RamDisk,
+            reads: usize,
+        }
+        impl BlockDevice for Counted {
+            fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.reads += 1;
+                self.disk.read_sector(lba, buf)
+            }
+            fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.disk.write_sector(lba, buf)
+            }
+            fn sector_count(&self) -> u64 {
+                self.disk.sector_count()
+            }
+        }
+        let disk = Counted {
+            disk: RamDisk::formatted_mbr_fat32(2),
+            reads: 0,
+        };
+        let mut fs = Fat32Fs::mount(disk).unwrap();
+        fs.write_fat_entry(2, 3).unwrap();
+        fs.write_fat_entry(3, 2).unwrap();
+        fs.total_clusters = 10_000_000;
+        fs.dev.reads = 0;
+        assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        assert!(fs.dev.reads <= 4);
+    }
+
+    #[test]
+    fn rejects_invalid_geometry_and_fat_chains() {
+        let mut disk = RamDisk::formatted_mbr_fat32(2);
+        disk.sectors[0][474..478].copy_from_slice(&9000u32.to_le_bytes());
+        assert!(Fat32Fs::mount(disk).is_err());
+        let mut disk = RamDisk::formatted_mbr_fat32(2);
+        disk.sectors[2112][32..36].copy_from_slice(&4097u32.to_le_bytes());
+        assert!(Fat32Fs::mount(disk).is_err());
+        let mut disk = RamDisk::formatted_mbr_fat32(2);
+        disk.sectors[2112][36..40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(Fat32Fs::mount(disk).is_err());
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(2)).unwrap();
+        fs.write_fat_entry(2, 3).unwrap();
+        fs.write_fat_entry(3, 2).unwrap();
+        assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        fs.write_fat_entry(3, 0).unwrap();
+        assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        for marker in [0x0fff_fff0, 0x0fff_fff7] {
+            fs.write_fat_entry(3, marker).unwrap();
+            assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        }
+    }
+
+    #[test]
+    fn malformed_directory_cannot_escape_data_root() {
+        for bad in [0, 1] {
+            let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(1)).unwrap();
+            let root = fs.mount_root_cluster;
+            fs.insert_dir_entry(root, "alias", ATTR_DIRECTORY, bad, 0)
+                .unwrap();
+            assert_eq!(
+                fs.read_file("/alias/boot", 0, &mut [0; 4]).unwrap_err(),
+                -errno::EIO
+            );
+            assert_eq!(
+                fs.write_file("/alias/boot", 0, b"x").unwrap_err(),
+                -errno::EIO
+            );
+            assert_eq!(fs.rename("/alias/boot", "/x").unwrap_err(), -errno::EIO);
+            assert_eq!(fs.unlink("/alias/boot", false).unwrap_err(), -errno::EIO);
+            assert_eq!(fs.stat("/alias/boot").unwrap_err(), -errno::EIO);
+            assert_eq!(fs.stat("/../boot").unwrap_err(), -errno::EINVAL);
+        }
+    }
+    #[test]
+    fn rejects_crosslinked_data_and_nested_directories() {
+        for bad in [0, 1, 2, 9999] {
+            let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(1)).unwrap();
+            let rec = fs.find_in_dir(fs.root_cluster, "DATA").unwrap().unwrap();
+            let (cluster, off) = *rec.slots.last().unwrap();
+            let mut buf = vec![0; fs.cluster_bytes()];
+            fs.read_cluster(cluster, &mut buf).unwrap();
+            set_entry_cluster(&mut buf[off..off + 32], bad);
+            fs.write_cluster(cluster, &buf).unwrap();
+            assert!(Fat32Fs::mount(fs.dev).is_err());
+        }
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(1)).unwrap();
+        fs.mkdir("/child").unwrap();
+        let child = fs.resolve_dir(&["child"]).unwrap();
+        fs.insert_dir_entry(child, "alias", ATTR_DIRECTORY, fs.root_cluster, 0)
+            .unwrap();
+        assert_eq!(fs.stat("/child/alias").unwrap_err(), -errno::EIO);
+        let extra = fs.alloc_cluster().unwrap();
+        fs.write_fat_entry(extra, fs.root_cluster).unwrap();
+        fs.insert_dir_entry(child, "chain", ATTR_DIRECTORY, extra, 0)
+            .unwrap();
+        assert_eq!(fs.stat("/child/chain/file").unwrap_err(), -errno::EIO);
+    }
+
+    #[test]
+    fn invalid_chains_leave_unlink_and_rename_records_intact() {
+        let mut fs = Fat32Fs::mount(RamDisk::formatted_mbr_fat32(2)).unwrap();
+        for path in ["/src", "/dst"] {
+            fs.create_file(path, false).unwrap();
+            fs.write_file(path, 0, b"x").unwrap();
+        }
+        let rec = fs.resolve_record("/dst").unwrap().unwrap().1;
+        fs.write_fat_entry(rec.first_cluster, rec.first_cluster)
+            .unwrap();
+        assert_eq!(fs.unlink("/dst", false), Err(-errno::EIO));
+        assert_eq!(fs.rename("/src", "/dst"), Err(-errno::EIO));
+        assert!(fs.stat("/src").is_ok());
+        assert!(fs.stat("/dst").is_ok());
     }
 }

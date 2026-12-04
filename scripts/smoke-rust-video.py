@@ -12,10 +12,11 @@ Targets:
 from __future__ import annotations
 
 import argparse
-import functools
 import http.server
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socketserver
 import struct
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import wave
+from urllib.parse import quote
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -247,6 +249,32 @@ def run_qemu() -> int:
             proc.kill()
 
 
+def media_handler(directory: Path, token: str, names: set[str]):
+    """Serve only the named files to holders of the per-run capability."""
+    allowed = {quote(name) for name in names}
+
+    class MediaHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(directory), **kwargs)
+
+        def do_GET(self):
+            prefix = f"/{token}/"
+            if not self.path.startswith(prefix) or self.path[len(prefix):] not in allowed:
+                self.send_error(404)
+                return
+            self.path = "/" + self.path[len(prefix):]
+            super().do_GET()
+
+        def do_HEAD(self):
+            self.send_error(405)
+
+        def log_message(self, format, *args):
+            # Do not print the capability in request logs.
+            pass
+
+    return MediaHandler
+
+
 def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: Path) -> int:
     h264, pcm = ensure_demuxed(clip, ROOT / "build/crab-media")
     print(f"[smoke-video][pi3] media ready: {h264} ({h264.stat().st_size // 1024} KiB), {pcm} ({pcm.stat().st_size // 1024} KiB)")
@@ -285,19 +313,20 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
     img_before = capture_hdmi("01_before")
     base_rms, _ = capture_audio("01_baseline", 2)
 
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(h264.parent))
+    token = secrets.token_urlsafe(32)
+    handler = media_handler(h264.parent, token, {h264.name, pcm.name})
 
     class MediaServer(socketserver.ThreadingTCPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    httpd = MediaServer(("0.0.0.0", port), handler)
+    httpd = MediaServer((peer, port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     try:
         play_cmd = (
-            f"hatosctl play --video http://{peer}:{port}/{h264.name} "
-            f"--audio http://{peer}:{port}/{pcm.name} --fps 30 --seconds {seconds}"
+            f"hatosctl play --video {shlex.quote(f'http://{peer}:{port}/{token}/{quote(h264.name)}')} "
+            f"--audio {shlex.quote(f'http://{peer}:{port}/{token}/{quote(pcm.name)}')} --fps 30 --seconds {seconds}"
         )
         proc = subprocess.Popen(
             ssh_base(host) + [play_cmd],
@@ -316,6 +345,7 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
             raise RuntimeError(f"hatosctl play failed ({proc.returncode}): {stderr}\n{stdout}")
         print(f"[smoke-video][pi3] player: {stdout.strip()}")
     finally:
+        httpd.shutdown()
         httpd.server_close()
 
     img_after = capture_hdmi("04_after")

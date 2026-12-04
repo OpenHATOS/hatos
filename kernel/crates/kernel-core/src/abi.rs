@@ -35,6 +35,7 @@ pub mod errno {
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
     pub const ECONNRESET: i64 = 104;
+    pub const ENOBUFS: i64 = 105;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
     pub const ETIMEDOUT: i64 = 110;
@@ -217,6 +218,7 @@ pub mod open_flags {
     pub const O_NONBLOCK: u32 = 2048;
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
+    pub const O_PATH: u32 = 0x0020_0000;
 }
 
 /// POSIX file type mode bits (`S_IFMT` and friends).

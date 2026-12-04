@@ -158,11 +158,35 @@ include:
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
   `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
   `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
-  `rt_sigprocmask`/`rt_sigreturn` trampoline). Verified on physical Pi 3 B with
+  `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
+  existing authorization at the same address; distinct addresses remain recorded
+  regardless of stack order. At the 64-record limit, delivery of a distinct
+  frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust
+  this limit. Verified on physical Pi 3 B with
   DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
   forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
+
+  Signal returns accept only outstanding kernel-created frame addresses; a new
+  frame at an already-outstanding address replaces that one-shot authorization,
+  and exec invalidates old frames. Restored
+  state is limited to EL0t and user addresses. MemFs rename validates directory
+  types, empty replacement directories, and descendant moves before mutation.
+  These checks have host unit coverage; guest-level regression testing is pending.
+  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
+  growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
+  retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
+  and canonical input lines to 4096 bytes (excess input is discarded). `openat`
+  observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
+  initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
+  succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
+  and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
+  once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
+  initialization. Downloaded netboot archives
+  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Download extraction rejects entry errors; local initramfs extraction retains its tolerant handling of optional entries. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
+  have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
   Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
@@ -198,8 +222,11 @@ include:
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
   `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
-  full `exit_group` sibling-thread teardown and `TaskState::Dead` subthread
-  reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
+  full `exit_group` sibling-thread teardown (threads killed by a group exit end
+  as single threads, checked under the scheduler lock, so a group-killed
+  sibling cannot replace the published status; races with a still-running
+  leader, `clone` and `exec` remain, see #39) and
+  `TaskState::Dead` subthread reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
   holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
   `compositor.service` restart), VideoCore Mailbox ARM clock boost
   (`600 → 1200 MHz`) + virtual GPIO expander (`EXPGPIO_ACT_LED` lighting the Pi's
@@ -231,8 +258,10 @@ include:
   (`kernel-core/src/fat32.rs`, maintaining mirrored FAT1/FAT2 and FSInfo free
   counts). Mounted at `/data` (with `/proc/storage` diagnostics): automatically
   mounts a dedicated second FAT32 partition if present, or safely scopes inside
-  `part1:/DATA` when only the boot partition exists so Pi firmware/boot files
-  cannot be modified. Verified across two full QEMU boots + `fsck.vfat -n` clean
+  `part1:/DATA` when only the boot partition exists. The mount rejects a DATA
+  chain overlapping the boot root, and directory walks reject chains overlapping
+  the boot root or an ancestor. Other cross-linked files and directories on a
+  corrupt volume are not a general filesystem integrity check. Verified across two full QEMU boots + `fsck.vfat -n` clean
   (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
   across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
 
@@ -296,7 +325,10 @@ include:
   doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
   `Normal-NC` hardware-coherent block allocated via `mm::alloc_coherent_2m()`,
   65-slot TX/RX ring with immediate slot recycling, and contiguous
-  `PAGELIST_WRITE` `BULK_TX` transfers) paired with an `MMAL` client
+  `PAGELIST_WRITE` `BULK_TX` transfers). Invalid RX slot, length, or producer
+  metadata stops processing at the offending message until the metadata is
+  corrected; no malformed slot is recycled. Service opens are serialized and
+  the camera probe closes its temporary service. Paired with an `MMAL` client
   (`drivers/mmal.rs`, `"mmal"` VCHIQ service v16.1, `ril.video_decode` +
   `ril.video_render` connected via zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`)
   tunnel and fullscreen letterboxed `MMAL_PARAMETER_DISPLAYREGION` HDMI layer
@@ -339,6 +371,14 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
+- During a moving `mremap`, growth frames and the page tables for every
+  destination leaf are allocated first; a frame or table allocation failure
+  returns `ENOMEM` before any new destination leaf is staged or any existing
+  destination leaf (at an occupied fixed destination) is replaced, freeing those frames
+  and any table the preflight left empty. Destination leaves are then staged
+  before the move commits: sibling threads can observe them, writes through
+  copied leaves modify the same source frames, and fixed destinations can
+  replace existing mappings during this staging interval.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM
@@ -351,7 +391,8 @@ Material limits of the current Rust kernel compared to Linux:
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd;
+                            # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
@@ -388,6 +429,22 @@ arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
 to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 (`kernel/rust-toolchain.toml`).
 
+## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
+
+The `hatos.net_initrd=IP:PORT/PATH` HTTP/1.0 initramfs download has no authentication or
+integrity check, and the downloaded archive becomes PID 1's filesystem. The kernel therefore
+ignores `hatos.net_initrd` (logging `netboot: ignored ...`) unless it was built with
+`HATOS_ALLOW_INSECURE_NETBOOT=1`:
+
+```sh
+HATOS_ALLOW_INSECURE_NETBOOT=1 just build-rust-kernel-slim   # trusted provisioning LAN only
+```
+
+Default builds never netboot. There is no signature or pinned-hash verification yet (no SHA-256
+dependency is vendored); use the flag only on a trusted provisioning network. HTTP headers
+are limited to 16 KiB and the body to 128 MiB. An invalid CPIO archive falls back to
+the local initramfs; these limits do not authenticate its contents.
+
 ## Physical Pi deployment (UART chainloader workflow)
 
 For rapid bare-metal iteration on a physical Raspberry Pi 3 B without swapping
@@ -422,3 +479,23 @@ UART chainloader attached, run `just install-pi3-sd` (or pass
 `config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)
+
+Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
+space and limits the sum of page-aligned segment sizes to 128 MiB per image.
+Overlapping segment pages count toward this limit more than once.
+ELF loading builds a separate address space and publishes it only after the
+entire image has loaded; the destination must initially have no mapped pages.
+Write-only user mapping requests are normalized to read-write; mappings without
+read or write permission deny EL0 data access. Shared owned frames remain
+hardware read-only until copy-on-write resolves a writable fault, and replacement
+uses break-before-make. Anonymous range allocation and remap staging roll back
+on allocation failure. TID bookkeeping writes require a logically writable mapping.
+Empty intermediate user page tables are reclaimed after TLB invalidation.
+
+The UART chainloader is a development loader for physically trusted setups. It
+accepts commands from anyone with access to UART0 and provides no authentication
+or signature verification; CRC32 detects accidental upload corruption only. Do
+not install it on deployed or untrusted devices. Uploads are limited to the
+validated RAM ranges below 0x3c000000 and cannot overwrite the relocated loader.
+
+The camera probe retires its local VCHIQ service registration on close. Peer CLOSE is best-effort; a failed send is logged and firmware may retain the service.

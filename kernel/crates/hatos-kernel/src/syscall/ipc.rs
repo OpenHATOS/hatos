@@ -559,7 +559,7 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             return -errno::EBADF;
         };
         let mut off = 0usize;
-        while off + 16 <= ctrl.len() {
+        while ctrl.len().saturating_sub(off) >= 16 {
             let cmsg_len = usize::try_from(u64::from_le_bytes(
                 ctrl[off..off + 8].try_into().unwrap_or_default(),
             ))
@@ -568,7 +568,7 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 i32::from_le_bytes(ctrl[off + 8..off + 12].try_into().unwrap_or_default());
             let cmsg_type =
                 i32::from_le_bytes(ctrl[off + 12..off + 16].try_into().unwrap_or_default());
-            if cmsg_len < 16 || off + cmsg_len > ctrl.len() {
+            if cmsg_len < 16 || cmsg_len > ctrl.len() - off {
                 break;
             }
             if cmsg_level == 1 && cmsg_type == sock::SCM_RIGHTS {
@@ -581,7 +581,10 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                     passed_fds.push(entry.file);
                 }
             }
-            off += cmsg_len.next_multiple_of(8);
+            let Some(step) = cmsg_len.checked_next_multiple_of(8) else {
+                break;
+            };
+            off = off.saturating_add(step);
         }
     }
 

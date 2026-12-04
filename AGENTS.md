@@ -79,6 +79,9 @@ customize it (for example to remove C dependencies), follow this pattern:
   before pushing. Reassess plans or work in progress affected by the new commits.
 
 - The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
+- Before committing, run `git fetch origin` and check `git log HEAD..origin/main`
+  for upstream changes. If `main` has moved, merge or rebase it into your branch,
+  resolve conflicts, and rerun the relevant checks before you commit and push.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
 
 ## Pull request workflow

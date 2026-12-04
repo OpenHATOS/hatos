@@ -114,6 +114,7 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
 - **Amend** retains the author and parents but drops signatures and other extra headers.
 - **Restore file/directory transitions** between the original index and source
   are not supported and are refused before changing the index or files.
+- **Diff output** escapes control characters in repository paths and content as `\u{....}`; line breaks in hunks remain line breaks.
 - **Diff worktree paths** reject symbolic-link parent directories; leaf links are
   read as link targets without following them.
 - **Diffs differ from `git diff`** in the function name after the `@@` line,
@@ -125,7 +126,7 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
 - HTTP(S) only; no SSH, file URLs, dumb HTTP, credentials, redirects, custom
   CAs, shallow clones, pruning, progress display, or total body timeout.
 - Clone refuses unsafe trees and submodules. Fetch warns on unsafe commit tips, including annotated tags;
-  later checkout does not yet perform this preflight. SHA-1 only; pack indexing
+  checkout also validates tree paths before writing. SHA-1 only; pack indexing
   is single-threaded and memory grows with object count.
 - Clone refuses a parent directory writable by group or others unless it has
   the sticky bit. This reduces exposure but does not prevent replacement by the

@@ -1547,6 +1547,262 @@ changes host CI policy only; no guest runtime or QEMU smoke test was needed.
   an ancestor sibling of `/data`, hiding the reachable mount. Excluded the root
   from both comparisons and added a regression fixture for this mount tree.
 
+## 2026-12-04 — Aikido kernel security findings (critical + high)
+
+Fixed ten Aikido pentest findings in `kernel/`:
+
+- `rt_sigreturn` forgery (critical): the kernel now records each signal frame it pushes
+  (`kernel_core::sigframe::SigFrameStack`, per task) and `sigreturn` only accepts an SP matching an
+  outstanding frame, consuming it once. The restored `SPSR` must be EL0t with only NZCV set and
+  `ELR`/`SP` must be below `USER_VA_LIMIT`; otherwise the task gets SIGSEGV. ESR/FAR stay
+  kernel-owned. Limit: a forked child starts with no outstanding frames, so returning from a
+  handler it inherited mid-signal is rejected.
+- Netboot: unauthenticated HTTP initramfs is now compiled in only with
+  `HATOS_ALLOW_INSECURE_NETBOOT=1` (default off). No hash/signature check yet (no SHA-256 crate).
+- ELF parser: all program-header offset arithmetic is checked (`phoff = u64::MAX` returns
+  `Truncated`); regression tests added.
+- `munmap`/`mprotect`: unaligned, overflowing or out-of-user-space ranges return `-EINVAL`; work
+  is proportional to mapped pages (BTreeMap range), not range size.
+- `mprotect` to writable on a fork-shared frame now marks the page copy-on-write instead of
+  granting a writable mapping of the shared frame.
+- `mount` requires `CAP_SYS_ADMIN`; tmpfs `size=` uses checked arithmetic and is clamped to the
+  `/run` cap (`kernel_core::vfs::parse_tmpfs_size`).
+- `kill(i32::MIN)` and `wait4(i32::MIN)` no longer negate (`-EINVAL` / no match).
+- `copy_to_user`: the exception-table entry pointed at the `ldrb`, not the faulting `sttrb`, so a
+  fault on the user store was unhandled; the label now sits on `sttrb`.
+- `sendmsg` SCM_RIGHTS parsing: `cmsg_len` bounds check no longer adds, and the aligned step is
+  checked.
+
+## 2026-12-04 — Aikido userspace findings: untrusted tree paths, argv hardening
+
+Triage of the Aikido critical/high userspace findings. Real bugs:
+`hgit checkout` flattened tree entries without validation and wrote
+`root.join(path)`, so a remote commit could carry `..`, absolute paths,
+`.git/hooks/*` or a symlink-then-file pair and write outside the worktree or
+plant a hook. Fix: `validate_tree_path` (also case-insensitive `.git`,
+trailing dot/space aliases, backslash, NUL, empty), applied to every flattened
+entry before any filesystem change, plus `check_parents` (no symlink
+ancestors) before each write and delete. `write_blob` (restore path) got the
+same guard. Tests: `crates/hatos-git/tests/checkout_safety.rs` builds hostile
+trees with `git hash-object --literally`.
+
+Reviewed, not changed in behaviour: `hatos-shell ls`, `hatos-sshd` key
+directory and `hgit clone DIR` take operator-typed paths (no privilege
+boundary), so they are intended behaviour and are commented in code. The
+`hatos-rg` preprocessor and compositor `Command` uses were already argv-style
+with no shell; hardened anyway (`./` prefix for dash-led relative paths,
+application id allowlist in `spawn_app`).
+
+## 2026-12-04 — Aikido findings: pinned Actions, russh fixture keys, rusqlite 0.42
+
+- Pinned every GitHub Actions `uses:` in `ci.yml`, `qemu-smoke.yml` and
+  `sonarcloud.yml` to a full commit SHA with a version comment (checkout
+  v4.4.0, cache v4.3.0, upload-artifact v4.6.2, install-action v2.90.13,
+  sonarqube-scan-action v5.3.2, rust-toolchain `stable` branch head). The
+  floating major tags were resolved to the commits they pointed to today.
+- Aikido "leaked secret" findings in `crates/hatos-russh/src/keys/` are test
+  fixtures (inside `#[cfg(test)]`, RFC 8410 samples, upstream russh vectors and
+  public keys). Nothing else in the repo references them and none is a deployed
+  host key. Added `// test fixture key, not a secret` comments; the SonarCloud
+  secrets rules S6706/S6693 were already path-scoped to `crates/hatos-russh/**`
+  in `sonar-project.properties`.
+- Bumped `rusqlite` 0.40 to 0.42 in `hatos-logd` (AIKIDO-2026-78633); no source
+  changes were needed. Also moved `libsqlite3-sys` 0.40.0.
+
+## 2026-12-04 — Aikido medium findings: integrated kernel, SSH, hgit, ff-search and dependency fixes
+
+Seven parallel parts (deps, kmm, kdrv, ksys, ssh, git, ffs) were reviewed by separate
+agents and merged into `sheepdog/aikido-med`. The only textual conflict was
+`docs/kernel-build.md` (kmm/kdrv/ksys each appended a section); all sections were kept.
+Deferred work is tracked as GitHub issues #20-#35.
+
+**Important discovery: the default Rust kernel ignores `O_NOFOLLOW` and resolves
+dirfd-relative opens by reconstructing a path string** (`kernel/crates/kernel-core/src/abi.rs`,
+`kernel/crates/hatos-kernel/src/syscall/fs.rs`; it also has no `O_PATH`). The new
+descriptor-relative protections in `hgit` (checkout, restore, mv) and `hatos-ff-search`
+(content, cache, sniff and watcher-overlay opens) are therefore only race-safe on the Linux
+fallback kernel. On the Rust kernel they still reject hostile trees and symlinks in the
+non-racing case, but a concurrent writer can win the check/use window. Tracked in #20.
+
+- **deps:** pinned the SonarQube scan action to v6.0.0 by tag SHA (two command-injection
+  advisories). Upgrades for moxcms, weezl, quick-xml and string_cache are blocked by upstream
+  image/gif/wayland-scanner/lalrpop constraints; the paths are build-time here. Accepted
+  advisories are recorded (#34).
+- **kmm:** ELF loading bounds PT_LOAD to the 39-bit user range and 128 MiB per image and loads
+  into a separate address space. Write-only mappings are normalized to read-write; shared owned
+  frames stay COW across permission upgrades; leaf replacement is break-before-make with
+  broadcast invalidation; empty page tables are reclaimed after shootdown; remap and anonymous
+  range allocation roll back and reserve bookkeeping fallibly. Translation faults during BBM
+  synchronize on the VM lock and retry; UXN is checked independently of AP so execute-only
+  leaves work. Host-tested only. Not verified: SMP fault paths, allocation-failure injection.
+  Deferred: OOM lock inversion and fork/clone rollback (#21, #22), IRQ-off latency (#23).
+- **kdrv:** FAT32 validates geometry, DATA root and chain intersections with the boot root,
+  and checks chains before unlink/rename deletes records. Reserved-memory nodes are no longer
+  allocatable RAM. VCHIQ receive queue, slot/length, TX recycle window and misaligned
+  producers are bounded or rejected; open reservations are token-owned; busy opens leave the
+  port cursor unchanged. The UART chainloader is documented as an unauthenticated development
+  loader. Deferred: port rollover and best-effort peer CLOSE (#28), physical VideoCore
+  verification (#29).
+- **ksys:** signal-return frames reject duplicates and reset on exec; sigreturn keeps
+  kernel-owned ESR/FAR. MemFs rename validates before unlinking and checks ancestry via parent
+  links. Entropy is request-bounded hardware polling; PID 1 retries the RNG for 2 s with a
+  monotonic deadline and halts with a message on failure (fail-closed `getrandom`/exec stay
+  EAGAIN). NET retries after the entropy wait; WLAN gets exactly one attachment attempt from
+  PID 1 after it (a periodic retry spun on the WLAN lock). openat reserves its descriptor slot
+  first; HTTP netboot is capped and CPIO plus an executable `/init` are validated before
+  selecting it; `renameat2` NOREPLACE; fallible tmpfs growth. Deferred: PTY/RLIMIT_NOFILE
+  (#24), SCM_RIGHTS (#25), netboot staging/auth (#26), FAT32/ext2 rename (#27).
+- **ssh:** channel request queue, receive window, no-reply request slots, undersized packets
+  and padding, and cipher-specific block alignment are enforced. Agent connections are capped
+  at 32 with 30 s frame and response deadlines. Agent-forwarding opens need a correlated
+  request; server-initiated channels, and pre-auth connections (64) are bounded, with 10 s
+  identification and 30 s authentication deadlines. Local close drops the channel reference
+  immediately while deferred output keeps its quota slot. KEX callbacks now expose the combined
+  hybrid secret, with a test against an independent digest. Deferred: DATA stall and quota
+  held until peer window or CLOSE (#33).
+- **git:** `hgit` checkout and restore walk no-follow directory handles, validate symlink
+  blobs, duplicate leaves and tree paths before deleting anything, and stage replacements in
+  the parent directory under random exclusive names; mv renames via `renameat`; diff output
+  escapes control characters. Checkout is still not transactional and concurrent worktree
+  writers are outside the trust boundary (#30).
+- **ffs:** the search index uses atomic OR for bigram writes and a 256 MiB cap; `StableVec`
+  and ownerless `ArenaPtr` are no longer public (picker-owned checked resolver); content
+  opens are root-pinned, `openat`+`O_NOFOLLOW` component walks (see the discovery above);
+  watcher admission rejects links and outside-root paths. Log archives use random exclusive
+  temp files. A `/proc` ancestry sweep for service stop was withdrawn because stale parent
+  IDs could signal unrelated processes; stop stays process-group based (#31). logd does not
+  enforce state directory ownership (#32). Windows watcher confinement and lossy non-UTF-8
+  names remain (#35).
+- **Smoke tests:** the physical video smoke server uses a per-run capability and file allowlist.
+- **Testing gaps:** guest tests for SMP abort retry, usercopy fixups, allocation-failure
+  injection, signal return, RNG timeout and FD reservation are missing (#29).
+- **Checks:** `just check` and `just check-no-c` pass on the merged tree.
+
+## 2026-12-04 — smoke-rust-ssh flakiness: exit_group status race fixed, output stall filed (#38)
+
+The merged Aikido tree passed `smoke-rust-ssh` 1 time in 3, failing with `rc=255` after the
+command's output had arrived. This looked like an SSH channel-close regression from the
+hatos-russh changes (see the entry above), but it is not one.
+
+- **Two independent failure modes.** A probe that boots QEMU once and runs 75 concurrent
+  3-way `echo` sessions separated them: (1) `exit-status 255` sent by sshd with correct
+  output, and (2) the 128 KiB download stalling at a multiple of 16 KiB.
+- **Mode 1 bisect.** It reproduced at the same rate with the baseline kernel, with the
+  baseline `hatos-russh`, and with the whole `aikido` baseline tree (1 to 4 failures per 75
+  concurrent sessions), so it existed before these changes. A temporary `eprintln!` in
+  hatos-sshd showed `ExitStatus(unix_wait_status(9))`: the shell was reported killed by
+  SIGKILL after a clean exit.
+- **Root cause.** `exit_impl` gives running sibling threads a pending SIGKILL on
+  `exit_group`. A sibling that took that SIGKILL called `exit_group(9)` itself, and its
+  sibling loop overwrote the leader's unreaped `Zombie(0)` with `Zombie(9)` and sent SIGCHLD
+  again. brush has a tokio runtime, so the race appears whenever the parent reaps later than a
+  sibling thread dies, which happens most under concurrent sessions. Fix: threads killed by a
+  group exit are marked `group_exit` and end as single threads, so the first group status
+  stays fixed (as with Linux `group_exit_code`). After the fix: 1 failure in 225 concurrent
+  sessions, and that one was the stall mode.
+- **Mode 2 (not fixed).** The download stall happened 8 times in 30 on the baseline and 5 in
+  30 on the fixed tree, so it is also pre-existing. The client window is 2 MiB, and
+  `epoll_pwait` re-polls every 1 ms. Suspects are the pipe/`EPOLLET` re-arm or the russh
+  writer wakeup. Filed as #38; `smoke-rust-ssh` stays flaky until it is fixed.
+- **Tooling note.** The smoke script only shows the last SSH result. Wrapping it to add
+  `ssh -vv`, to read the serial console after the ready line, and to fetch
+  `hatosctl logs` after a failure is what separated the two modes.
+
+## 2026-12-04 — correction: exit_group fix scope (follows the smoke-rust-ssh entry above)
+
+The entry above says that "the first group status stays fixed". That claim was broader than
+the first version of the fix. A Codex Sol review found that two threads could both read the
+unlocked `group_exit` flag before either took the scheduler lock, so a second group exit could
+still overwrite the status. The fix now rechecks the flag under the scheduler lock that
+serializes teardown. It also marks a leader whose status a sibling already published, so the
+leader's own exit keeps that status. With this version: 0 failures in 225 concurrent and 240
+sequential SSH sessions, and the rust-kernel, storage, video, gui and hid smokes pass. The
+smoke-hgit and smoke-services smokes (Linux kernel) pass too.
+
+The same review found older lifecycle races that this fix does not cover. A leader still
+executing on another CPU is published as `Zombie` (it can be reaped or stranded). `clone` and
+`exec` can race a group exit. Plain leader `exit` tears down the whole group, unlike Linux.
+Canceled syscall stacks are not unwound. All are filed as #39.
+
+Correction to the Aikido merge entry: the `docs/kernel-build.md` conflict in merge `50a1250`
+was between the kmm and kdrv additions at the end of the file. The ksys documentation arrived
+later in `18c0560`, and no content was lost.
+
+## 2026-12-04 — PR #18 CodeRabbit round: cross-model fix loop (CR3–CR10)
+
+CodeRabbit's PR #18 review raised ten findings. Codex Terra wrote each fix and Codex Sol
+reviewed it, read-only and in a private build directory, until every part passed. Each part
+took 2–6 rounds. The review rounds found real defects, not only style issues:
+
+- **Signal frames (CR3).** A new frame at an address that is already outstanding now
+  replaces that one-shot authorization, so repeated `siglongjmp` recovery to the same
+  target keeps working. Abandoned frames at distinct addresses still fill the 64-record
+  bound (#46): address order cannot show which frames are live.
+- **hgit / chmod (CR4, CR5).** hgit reuses its no-follow root descriptor. The Rust kernel
+  now implements `fchmod` on the open inode. The review then found three follow-on bugs:
+  chmod had no owner/`CAP_FOWNER` check, `F_SETFL` replaced the whole flag word (so
+  `O_PATH` could be cleared), and runtime memfs files always belonged to root (so an
+  unprivileged creator could not chmod its own file after the check was added). Open flags
+  now live in a kernel-core `OpenFlags` type whose only setter is masked. The hgit smoke
+  used `test -x`, but Brush implements that through `access()`, which HATOS stubs, so the
+  assertion could never fail. It now compares `stat -c %a` with 755, and the check also runs
+  in `smoke-rust-ssh` because `smoke-hgit` boots the Linux fallback.
+- **SSH EOF/CLOSE (CR6).** Awaiting queue capacity inside the packet handler stopped the
+  session loop, so a consumer that depended on that loop could deadlock. EOF and CLOSE now
+  go through per-channel deferred sends that keep their order. Duplicate EOF is ignored,
+  and session teardown aborts all pending sends.
+- **Netboot / getrandom / FAT (CR7–CR10).** The early netboot retry had called the Wi-Fi
+  path before its driver existed. It now retries only Ethernet, paced and bounded by the
+  DHCP deadline. Strict extraction first leaked into local boot, where an archive that
+  booted before would now panic; it now applies only to downloads. The temporary 64 MiB
+  cap is removed after validation. Blocking `getrandom` honours `GRND_INSECURE` and
+  returns `EINTR` only for signals that will be delivered. Two review rounds found that
+  ignored signals (first through the scheduler scan, then through the direct wake in
+  `sched::kill`) could cut its 2 ms retry delay short. The final fix keeps one deadline
+  across early wakes and leaves the `wait4` child-exit wake unchanged. FAT chains use Brent
+  cycle detection and a sparse 1,048,578-cluster fixture covers read, truncate and unlink.
+  Infallible metadata allocation during netboot validation stays open under #26.
+
+Lesson: when a reviewer could only check a decision helper, the useful fix was to move the
+state itself into kernel-core (`OpenFlags`, `wait_until`) so the syscall calls the tested
+code directly. A second wrapper around raw words did not close the gap.
+
+## 2026-12-04 — correction: no Rust-kernel hgit smoke (follows the CR3–CR10 entry above)
+
+The entry above says the executable-mode check "also runs in `smoke-rust-ssh`". It does not.
+In QEMU that check failed with `An IO error occurred while opening the index`. gix-index
+maps `.git/index` with `mmap(PROT_READ, MAP_PRIVATE, fd)`, and the Rust kernel returns
+`ENOSYS` for every file-backed mapping. So `hgit status`, `commit` and `restore` have never
+worked on the Rust kernel; `init` and `add` do.
+
+A copy-in snapshot for private file mappings made the smoke pass, but the Codex Sol review
+found four high-severity problems: incomplete writable pages are visible to sibling threads
+while the mapping is populated, non-fixed placement can reuse occupied pages (`mmap_anon`
+has the same bug), frame allocation under the VM spinlock can enter the OOM path in the
+wrong lock order, and `PROT_EXEC` lacks I-cache maintenance. That is a feature of its own,
+so it stays out of PR #18 and is tracked in #47 with the review findings as requirements.
+The Rust smoke check was removed. Executable restore is covered by `smoke-hgit` on the
+Linux fallback and by kernel-core host tests for `fchmod`.
+
+## 2026-12-04 — PR #18 round 2: kernel, userspace, and SSH backpressure fixes
+
+Round 2 of PR #18 review (Aikido + CodeRabbit) produced three focused sets of fixes across the Rust kernel, userspace (`hatos-ff-search` / `hgit`), and `hatos-russh`:
+
+- **Kernel (`r2k`, `b4bd54a` & `364f1e7`).** Validated the complete rounded extent against `USER_VA_LIMIT` for anonymous and device mappings (allowing extents ending exactly at the limit, and letting moving `mremap` grow fall through to relocation when `MAYMOVE` is set). Shared a bounded vacant-range placement helper starting at the cursor in the B-tree (`pages.range(start..)`) for non-fixed `mmap` and `mremap`. Preflighted permissions and COW faults across all pages before multi-page user writes so later faults cannot leave a partially cleared `clear_child_tid`, and made `SigFrameStack` growth for distinct addresses fallible (`try_reserve`). Directory descriptor `fchmod` initially re-resolved the stored pathname, which risked hitting a replacement entry or the hidden `/data` mountpoint; MemFs directory opens now retain and release their original mount and inode identity so `fchmod` and `fstat` operate on the retained inode (FAT and synthetic directories continue returning `EINVAL`). Updated `docs/commands.md` to limit retained-inode rename semantics to the Linux fallback and document the Rust kernel's pathname-based directory lookups. Signal allocation failure, moving-grow at the limit, and multi-page writes still lack direct guest failure-injection tests (`just check-kernel` passed 93 host tests). VM page-map metadata allocation and OOM reclaim under the VM lock remain deferred to #50.
+- **Userspace (`r2u`, `98e9a5c`).** Rejected outside-root paths in `hatos-ff-search` `add_new_file` even when `follow_symlinks` is enabled so admitted items never silently fail content reads. Opened unpinned no-follow roots with `O_DIRECTORY` so a FIFO root does not block waiting for a writer, and retried `EACCES` on Linux/Android intermediate directory opens with `O_PATH | O_DIRECTORY | O_NOFOLLOW` to support search-only parents. In the non-Unix no-follow fallback, checked every component below the root with `symlink_metadata` before canonical containment (explicitly retaining its non-atomic pathname caveat; Windows cross-compilation was unavailable). Restored `Worktree::classify` for the empty root path using its retained descriptor so `hgit mv dir/file .` works while `parents` still rejects empty mutation paths.
+- **SSH backpressure (`r2ssh`, `7239372` & `f86a5ff`).** Added packet-path validation rejecting `DATA` and `EXTENDED_DATA` larger than the channel's advertised maximum before debiting the window. Fixed a round-1/2 regression where routing `DATA` through per-message deferred tasks charged valid traffic against the control-message flood cap and broke flow control: restored awaited `DATA`/`EXTENDED_DATA` delivery after any deferred control tail so the bounded application queue applies backpressure to packet reading (the full-queue stall remains tracked in #33). Reserved two of the 18 per-channel pending task slots for `EOF` and `CLOSE` alongside 16 pending requests, while keeping the 256 session-wide task cap (including closed channels), finished-handle pruning, and teardown abort.
+
+## 2026-12-04 — PR #18 round 3: `/data` directory `fchmod` and local SSH channel close cleanup
+
+Aikido's check on `05b7fcd` flagged two remaining gaps:
+
+- **`/data` directory `fchmod` (`kernel/crates/hatos-kernel/src/vfs/mod.rs`).** `FileObject::Dir` previously stored `memfs: Option<(MountPoint, InodeId)>`, causing `open_data` directories on `/data` (FAT32) to fall into the `-EINVAL` branch of `chmod_file` while `FatFile` and `chmod_path` on `/data` succeeded as no-ops. Replaced `memfs` with `DirBacking::{MemFs(MountPoint, InodeId), Data, Synthetic}` so `/data` directories also return `Ok(())` in `chmod_file`, MemFs directories continue acting on their retained inode, and synthetic directories (`/proc`, `/sys`, `/dev`) still return `-EINVAL`.
+- **Local SSH channel close cleanup (`crates/hatos-russh/src/server/{session,encrypted}.rs`).** `Session::close` previously closed only the protocol-level channel entry, leaving deferred request/terminal delivery tasks, `ChannelRef`, and `terminal_eof` state intact until session drop and ignoring subsequent peer `CHANNEL_CLOSE` frames. Added `Session::cleanup_local_channel` to abort and remove deferred tasks, `ChannelRef`, and EOF tracking idempotently on `Session::close` and on peer `CHANNEL_CLOSE` after protocol removal, covered by `local_close_cancels_deferred_tasks_and_releases_session_quota`.
+- **Watcher overlay relative-path helper (`crates/hatos-ff-search/src/file_picker.rs`).** Extracted `relative_path_for_event` so both `find_file_index_with` and `handle_file_modify` share base-prefix stripping and the Windows canonical-relative fallback when updating the bigram overlay.
+- **Round 3 follow-up (`encrypted.rs`, `vfs/mod.rs`).** Preserved `ChannelRef` on premature peer `CHANNEL_CLOSE` for unconfirmed server-initiated opens (`!is_pending_channel_open` guard), and returned `-EINVAL` for `DirBacking::Data` in `chmod_file` so `/data` directories do not falsely report permission changes.
+- **`/run` tmpfs remount guard (`kernel/crates/hatos-kernel/src/vfs/mod.rs`).** `mount("tmpfs", "/run", ...)` now returns `-EBUSY` if `MountedFs::RUN` is already set so `vfs.run` cannot be replaced underneath open `MemFile`/`Dir` handles.
+
+
 
 ### 2026-12-04 — UI I/O seams
 
@@ -1749,3 +2005,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - CodeRabbit traced a text-loss path from Iced Cut to the null clipboard. Notes and Files now retain clipboard data inside their shell process. Notes also applies each pending editor action before handling the next event, so a batched Select All and Cut sees the actual selection. Tests cover cut followed by paste in both roles.
 - The host harness now defers drawing hidden apps after their initial frame. A controlled Files search test verifies hidden completion and visible redraw after activation. Invalid panel and clipped-border bounds return probe failures before sampling, and the full-gauge and NaN cases are checked independently. The previously deferred multi-row gauge and gauge-fixture assertions remain recorded in the migration ledger.
 - `just check` passed with 1,437 userspace tests. The Rust QEMU launcher and three-boot Linux QEMU parity comparison passed. A Linux QEMU keyboard exercise cut a 13-byte note to zero bytes and pasted it back through the guest's USB and Wayland input path.
+
+### 2026-12-04 — Verification after merging the security updates from main
+
+- Integrated PR #18 from `origin/main` while keeping main's worklog as an exact prefix. `just check` passed all 1,510 userspace tests with four nextest workers and four Rayon threads after a concurrent run received SIGTERM. `just check-no-c` also passed.
+- Rust QEMU rendered the launcher and passed the video smoke. Linux QEMU passed the Console and telemetry smoke and repeated the three-boot launcher comparison across all seven roles.

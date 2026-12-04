@@ -189,6 +189,8 @@ impl Debug for CipherPair {
 }
 
 pub(crate) trait OpeningKey {
+    // HATOS: The cleartext length field participates in classic SSH alignment.
+    fn packet_alignment(&self) -> (usize, usize) { (8, PACKET_LENGTH_LEN) }
     fn packet_length_to_read_for_block_length(&self) -> usize {
         4
     }
@@ -309,7 +311,14 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
             let len = cipher.decrypt_packet_length(seqn, &len);
             let len = BigEndian::read_u32(&len) as usize;
 
-            if len > MAXIMUM_PACKET_LEN {
+            // HATOS: A packet needs a padding-length byte, payload, and four padding bytes.
+            if !(6..=MAXIMUM_PACKET_LEN).contains(&len) {
+                return Err(Error::PacketSize(len));
+            }
+
+            // HATOS: Validate alignment before reading or decrypting the body.
+            let (block, offset) = cipher.packet_alignment();
+            if !(len + offset).is_multiple_of(block) {
                 return Err(Error::PacketSize(len));
             }
 
@@ -344,11 +353,18 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
 
     let padding_length = *plaintext.first().to_owned().unwrap_or(&0) as usize;
     trace!("reading, padding_length {padding_length:?}");
+    // HATOS: Invalid padding must not advance sequence or byte counters.
+    if padding_length < 4 {
+        return Err(Error::Inconsistent);
+    }
     let plaintext_end = plaintext
         .len()
         .checked_sub(padding_length)
         .ok_or(Error::IndexOutOfBounds)?;
-    let payload_len = plaintext_end.saturating_sub(PADDING_LENGTH_LEN);
+    if plaintext_end <= PADDING_LENGTH_LEN {
+        return Err(Error::Inconsistent);
+    }
+    let payload_len = plaintext_end - PADDING_LENGTH_LEN;
 
     // Sequence numbers are on 32 bits and wrap.
     // https://tools.ietf.org/html/rfc4253#section-6.4
@@ -379,6 +395,51 @@ const MAXIMUM_PACKET_LEN: usize = MAXIMUM_PACKET_LEN_BASELINE + MAXIMUM_PACKET_L
 // Keep post-decompression growth within the same packet-acceptance model as
 // the transport read path.
 pub(crate) const MAXIMUM_DECOMPRESSED_PACKET_LEN: usize = MAXIMUM_PACKET_LEN;
+
+// HATOS: Exercise both SSH alignment conventions before body decryption.
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    struct Probe(usize, usize);
+    impl OpeningKey for Probe {
+        fn packet_alignment(&self) -> (usize, usize) { (self.0, self.1) }
+        fn decrypt_packet_length(&self, _: u32, bytes: &[u8]) -> [u8; 4] { bytes.try_into().unwrap() }
+        fn tag_len(&self) -> usize { 0 }
+        fn open<'a>(&mut self, _: u32, bytes: &'a mut [u8]) -> Result<&'a [u8], Error> { Ok(&bytes[4..]) }
+    }
+    // HATOS: Verify actual cipher implementations expose the right convention.
+    #[test]
+    fn cipher_alignment_matches_wire_formats() {
+        for (name, mac, expected) in [
+            (&AES_128_CTR, &crate::mac::_HMAC_SHA256 as &dyn MacAlgorithm, (16, 4)),
+            (&AES_128_CBC, &crate::mac::_HMAC_SHA256_ETM as &dyn MacAlgorithm, (16, 0)),
+            (&AES_128_GCM, &crate::mac::_NONE as &dyn MacAlgorithm, (16, 0)),
+            (&CHACHA20_POLY1305, &crate::mac::_NONE as &dyn MacAlgorithm, (8, 0)),
+        ] {
+            let cipher = CIPHERS[name];
+            let key = vec![0; cipher.key_len()];
+            let iv = vec![0; cipher.nonce_len()];
+            let mac_key = vec![0; mac.key_len()];
+            assert_eq!(cipher.make_opening_key(&key, &iv, &mac_key, mac).packet_alignment(), expected);
+        }
+        assert_eq!(clear::Key.packet_alignment(), (8, 4));
+    }
+
+    #[tokio::test]
+    async fn aligned_lengths_are_accepted_and_misaligned_lengths_rejected() {
+        for (block, offset, valid) in [(8, 4, 12), (16, 4, 12), (8, 0, 16), (16, 0, 16)] {
+            for len in [valid, valid + 1] {
+                let mut packet = (len as u32).to_be_bytes().to_vec();
+                packet.resize(4 + len, 0);
+                packet[4] = 4;
+                let mut buffer = SSHBuffer::new();
+                let result = read(&mut &packet[..], &mut buffer, &mut Probe(block, offset)).await;
+                assert_eq!(result.is_ok(), len == valid, "block={block} offset={offset} len={len}");
+                if len != valid { assert_eq!(buffer.seqn.0, 0); }
+            }
+        }
+    }
+}
 
 #[cfg(feature = "_bench")]
 pub mod benchmark;

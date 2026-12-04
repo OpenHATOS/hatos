@@ -29,7 +29,10 @@ pub fn init() {
     }
     // `ril.camera` is only instantiated when VCHIQ `"mmal"` is reachable and a CSI sensor responds.
     let fourcc = kernel_core::vchiq_mmal::vchiq_fourcc(b'm', b'm', b'a', b'l');
-    if vchiq::open_service(fourcc, 15, 10).is_ok() {
+    if let Ok(service) = vchiq::open_service(fourcc, 15, 10) {
+        if let Err(error) = vchiq::close_service(service) {
+            crate::kprintln!("camera: peer close failed: {}", error);
+        }
         // Without a physical IMX219/OV5647 sensor attached, firmware keeps camera closed until capture;
         // expose ready=false cleanly until a sensor probe acknowledges COMPONENT_CREATE.
         *LAST_STATUS.lock() = "no_csi_sensor";

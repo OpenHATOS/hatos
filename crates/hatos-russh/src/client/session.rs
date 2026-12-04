@@ -56,7 +56,10 @@ impl Session {
     }
 
     pub fn channel_open_session(&mut self) -> Result<ChannelId, crate::Error> {
-        self.channel_open_generic(b"session", |_| Ok(()))
+        // HATOS: Only explicitly opened session channels can authorize forwarding.
+        let id = self.channel_open_generic(b"session", |_| Ok(()))?;
+        self.session_channels.insert(id);
+        Ok(id)
     }
 
     pub fn channel_open_x11(
@@ -114,6 +117,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 map_err!(msg::CHANNEL_REQUEST.encode(&mut enc.write))?;
 
@@ -162,6 +169,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
 
@@ -187,6 +198,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
 
@@ -208,6 +223,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
 
@@ -228,6 +247,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
 
@@ -266,6 +289,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(false);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
 
@@ -441,9 +468,12 @@ impl Session {
     }
 
     pub fn send_keepalive(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::Keepalive);
         if let Some(ref mut enc) = self.common.encrypted {
+            // HATOS: Only requests expecting replies occupy the response FIFO.
+            if want_reply {
+                self.open_global_requests
+                    .push_back(crate::session::GlobalRequestResponse::Keepalive);
+            }
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "keepalive@openssh.com".encode(&mut enc.write)?;
@@ -467,9 +497,12 @@ impl Session {
     }
 
     pub fn no_more_sessions(&mut self, want_reply: bool) -> Result<(), crate::Error> {
-        self.open_global_requests
-            .push_back(crate::session::GlobalRequestResponse::NoMoreSessions);
         if let Some(ref mut enc) = self.common.encrypted {
+            // HATOS: Only requests expecting replies occupy the response FIFO.
+            if want_reply {
+                self.open_global_requests
+                    .push_back(crate::session::GlobalRequestResponse::NoMoreSessions);
+            }
             push_packet!(enc.write, {
                 msg::GLOBAL_REQUEST.encode(&mut enc.write)?;
                 "no-more-sessions@openssh.com".encode(&mut enc.write)?;
@@ -538,8 +571,21 @@ impl Session {
     }
 
     pub fn close(&mut self, channel: ChannelId) -> Result<(), crate::Error> {
+        // HATOS: Closing a session immediately revokes its forwarding authority.
+        self.agent_forwarding.remove(&channel);
+        self.session_channels.remove(&channel);
+        self.channel_replies.remove(&channel);
+        // HATOS: Drop inbound delivery state immediately, even if CLOSE is deferred.
+        if self.server_channels.contains(&channel) {
+            self.channels.remove(&channel);
+        }
         if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
+            enc.close(channel)?;
+            // HATOS: Pending output retains its quota until the transport closes it.
+            if !enc.channels.contains_key(&channel) {
+                self.server_channels.remove(&channel);
+            }
+            Ok(())
         } else {
             unreachable!()
         }
@@ -574,6 +620,10 @@ impl Session {
         if let Some(ref mut enc) = self.common.encrypted
             && let Some(channel) = enc.channels.get(&channel)
         {
+            // HATOS: Correlate replies in channel request order.
+            if want_reply {
+                self.channel_replies.entry(channel.sender_channel).or_default().push_back(true);
+            }
             push_packet!(enc.write, {
                 msg::CHANNEL_REQUEST.encode(&mut enc.write)?;
                 channel.recipient_channel.encode(&mut enc.write)?;

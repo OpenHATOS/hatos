@@ -61,6 +61,115 @@ pub const fn vchiq_calc_stride(payload_len: usize) -> usize {
     (total + VCHIQ_HEADER_SIZE - 1) & !(VCHIQ_HEADER_SIZE - 1)
 }
 
+/// Validate a VideoCore-provided TX slot in the configured ARM-owned range.
+#[must_use]
+pub fn vchiq_tx_slot(slot: i32) -> Option<usize> {
+    let slot = usize::try_from(slot).ok()?;
+    (34..=64).contains(&slot).then_some(slot)
+}
+
+/// Number of newly recycled slots, bounded by completed submitted slots.
+#[must_use]
+pub fn vchiq_tx_recycled(available: u32, submitted: u32, recycle: u32) -> Option<u32> {
+    let outstanding = submitted.wrapping_add(31).wrapping_sub(available);
+    let count = recycle.wrapping_sub(available);
+    (outstanding <= 31 && count <= outstanding).then_some(count)
+}
+
+/// A single open reservation remains owned until its caller consumes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VchiqOpen {
+    next: u64,
+    pending: Option<PendingOpen>,
+}
+type PendingOpen = (u64, u16, Option<(u16, i16)>, bool);
+
+impl VchiqOpen {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next: 0,
+            pending: None,
+        }
+    }
+    pub fn reserve(&mut self, port: u16) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some((self.next, port, None, false));
+        Some(self.next)
+    }
+    /// Reserve the current local port and advance the cursor only on success.
+    pub fn reserve_next(&mut self, cursor: &mut u16) -> Option<(u16, u64)> {
+        let port = *cursor;
+        let token = self.reserve(port)?;
+        *cursor = cursor.wrapping_add(1).max(1);
+        Some((port, token))
+    }
+    pub fn ack(&mut self, port: u16, remote: u16, version: i16) -> bool {
+        if let Some((_, p, ack, closed)) = &mut self.pending
+            && *p == port
+            && ack.is_none()
+            && !*closed
+        {
+            *ack = Some((remote, version));
+            return true;
+        }
+        false
+    }
+    pub fn close(&mut self, port: u16) {
+        if let Some((_, p, _, closed)) = &mut self.pending
+            && *p == port
+        {
+            *closed = true;
+        }
+    }
+    pub fn result(&self, token: u64) -> Option<Result<(u16, i16), ()>> {
+        let (owner, _, ack, closed) = self.pending?;
+        if owner != token {
+            return None;
+        }
+        if closed { Some(Err(())) } else { ack.map(Ok) }
+    }
+    pub fn release(&mut self, token: u64) -> bool {
+        if self.pending.is_some_and(|p| p.0 == token) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Validate the RX slot and available header before dereferencing shared memory.
+#[must_use]
+pub fn vchiq_rx_header(slot: i32, pos: u32, producer: u32) -> Option<usize> {
+    let slot = usize::try_from(slot).ok()?;
+    let pending = producer.wrapping_sub(pos) as usize;
+    let offset = pos as usize & VCHIQ_SLOT_MASK;
+    if !(2..=32).contains(&slot)
+        || !(VCHIQ_HEADER_SIZE..=31 * VCHIQ_SLOT_SIZE).contains(&pending)
+        || !producer.is_multiple_of(8)
+        || !offset.is_multiple_of(VCHIQ_HEADER_SIZE)
+        || offset + VCHIQ_HEADER_SIZE > VCHIQ_SLOT_SIZE
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+/// Validate a message length against its slot and published producer position.
+#[must_use]
+pub fn vchiq_rx_stride(pos: u32, producer: u32, payload: usize) -> Option<usize> {
+    let stride = payload.checked_add(VCHIQ_HEADER_SIZE)?.checked_add(7)? & !7;
+    let offset = pos as usize & VCHIQ_SLOT_MASK;
+    if stride > VCHIQ_SLOT_SIZE - offset || stride > producer.wrapping_sub(pos) as usize {
+        return None;
+    }
+    Some(stride)
+}
+
 /// Encode a contiguous `VCHIQ` pagelist address entry (`bus_page_addr | (num_pages - 1)`).
 ///
 /// Returns `None` if `byte_len == 0`, `bus_addr` is not 4 KiB-aligned, or the span exceeds
@@ -224,6 +333,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rx_bounds_reject_malformed_metadata() {
+        assert_eq!(vchiq_rx_header(2, 0, 16), Some(2));
+        for slot in [-1, 0, 1, 33, i32::MAX] {
+            assert_eq!(vchiq_rx_header(slot, 0, 16), None);
+        }
+        assert_eq!(vchiq_rx_header(2, 0, 7), None);
+        assert_eq!(vchiq_rx_header(2, 0, 17), None);
+        assert_eq!(vchiq_rx_header(2, 1, 16), None);
+        assert_eq!(vchiq_rx_header(2, 8, 0), None);
+        assert_eq!(vchiq_rx_header(2, 0, 32 * 4096), None);
+        assert_eq!(vchiq_rx_stride(0, 16, 8), Some(16));
+        assert_eq!(vchiq_rx_stride(0, 8, 1), None);
+        assert_eq!(vchiq_rx_stride(4088, 4104, 1), None);
+        assert_eq!(vchiq_rx_stride(0, 4096, usize::MAX), None);
+        assert_eq!(vchiq_rx_header(32, u32::MAX - 7, 8), Some(32));
+        assert_eq!(vchiq_rx_stride(u32::MAX - 7, 0, 0), Some(8));
+    }
+
+    #[test]
+    fn tx_metadata_and_open_ownership() {
+        assert_eq!(vchiq_tx_slot(34), Some(34));
+        assert_eq!(vchiq_tx_slot(64), Some(64));
+        for slot in [-1, 33, 65] {
+            assert_eq!(vchiq_tx_slot(slot), None);
+        }
+        assert_eq!(vchiq_tx_recycled(31, 2, 33), Some(2));
+        assert_eq!(vchiq_tx_recycled(31, 2, 34), None);
+        assert_eq!(vchiq_tx_recycled(31, 2, 30), None);
+        let mut open = VchiqOpen::new();
+        let mut cursor = 1;
+        let (port, a) = open.reserve_next(&mut cursor).unwrap();
+        assert_eq!((port, cursor), (1, 2));
+        assert_eq!(open.reserve_next(&mut cursor), None);
+        assert_eq!(cursor, 2);
+        assert!(open.ack(1, 2, 3));
+        assert!(!open.ack(1, 4, 5));
+        open.close(1);
+        assert!(open.reserve(2).is_none());
+        assert_eq!(open.result(a), Some(Err(())));
+        assert!(!open.release(a.wrapping_add(1)));
+        assert!(open.release(a));
+        let b = open.reserve(2).unwrap();
+        assert!(!open.release(a));
+        assert!(open.ack(2, 9, 1));
+        assert_eq!(open.result(b), Some(Ok((9, 1))));
+    }
+
+    #[test]
     fn fourcc_endianness_matches_vchiq_vs_mmal_abi() {
         // VCHIQ_MAKE_FOURCC('m','m','a','l') is big-endian; MMAL_FOURCC is little-endian.
         assert_eq!(vchiq_fourcc(b'V', b'C', b'H', b'I'), 0x5643_4849);
@@ -354,5 +511,28 @@ mod tests {
             encoding: MMAL_ENCODING_JPEG,
         };
         assert_eq!(jpeg.frame_byte_size(), 1920 * 1080);
+    }
+}
+
+/// Decide whether an incoming message fits the bounded receive queue.
+#[must_use]
+pub fn vchiq_rx_admit(registered: bool, entries: usize, bytes: usize, payload: usize) -> bool {
+    const MAX_ENTRIES: usize = 128;
+    const MAX_BYTES: usize = 256 * 1024;
+    registered
+        && entries < MAX_ENTRIES
+        && bytes.checked_add(payload).is_some_and(|n| n <= MAX_BYTES)
+}
+
+#[cfg(test)]
+mod rx_budget_tests {
+    use super::vchiq_rx_admit;
+    #[test]
+    fn enforces_port_entry_and_byte_limits() {
+        assert!(vchiq_rx_admit(true, 127, 256 * 1024 - 4, 4));
+        assert!(!vchiq_rx_admit(false, 0, 0, 1));
+        assert!(!vchiq_rx_admit(true, 128, 0, 0));
+        assert!(!vchiq_rx_admit(true, 0, 256 * 1024, 1));
+        assert!(!vchiq_rx_admit(true, 0, usize::MAX, 1));
     }
 }

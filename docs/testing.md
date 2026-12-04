@@ -615,6 +615,10 @@ WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
 credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
 OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
 
+The physical Pi video smoke test serves the two selected media files over HTTP
+on the specified peer address using a per-run random URL capability. Use only a
+trusted isolated network: HTTP does not encrypt the capability or media.
+
 `just smoke-rust-video` runs [scripts/smoke-rust-video.py](../scripts/smoke-rust-video.py)
 against QEMU (`--target qemu`), confirming `VCHIQ`/`MMAL` cleanly degrade on
 QEMU's stub mailbox (`/proc/vchiq` `ready=false`, `/proc/video` `ready=false`,
@@ -669,7 +673,7 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 The SSH and hgit smoke checks share QEMU, SSH and readiness setup in
 `scripts/smoke_common.py`. These entry points disable Python bytecode writes for
-their shared import. `just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
+their shared import. `just smoke-hgit` boots the Linux fallback guest and runs hgit restore (including executable mode on the guest memory filesystem), rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested). The executable-mode check compares `stat -c %a` with 755, because Brush's `test -x` uses `access()`, which the Rust kernel does not check. hgit index commands cannot run on the Rust kernel yet because it lacks file-backed `mmap` ([#47](https://github.com/kerryhatcher/hatos/issues/47)); its `fchmod` is covered by kernel-core host tests.
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,

@@ -6,6 +6,8 @@ use crate::abi::errno;
 pub const CAP_CHOWN: u64 = 1 << 0;
 /// Capability bit: bypass file read/write/execute DAC checks (`CAP_DAC_OVERRIDE`).
 pub const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+/// Capability bit: bypass file owner checks.
+pub const CAP_FOWNER: u64 = 1 << 3;
 /// Capability bit: bypass signal sender permission checks (`CAP_KILL`).
 pub const CAP_KILL: u64 = 1 << 5;
 /// Capability bit: `setgid` / supplementary GID manipulation (`CAP_SETGID`).
@@ -60,6 +62,12 @@ impl Credentials {
     #[must_use]
     pub const fn is_privileged(&self, cap: u64) -> bool {
         (self.caps_effective & cap) == cap
+    }
+
+    /// Check whether this process may change an inode mode.
+    #[must_use]
+    pub const fn may_chmod(&self, owner: u32) -> bool {
+        self.euid == owner || self.is_privileged(CAP_FOWNER)
     }
 
     /// Apply POSIX `setuid(uid)` rules, dropping capabilities when leaving `UID 0`.
@@ -256,5 +264,23 @@ mod tests {
         assert!(!a.can_signal(&b));
         assert!(!a.can_signal(&root));
         assert_eq!(a.setresuid(0, -1, -1), Err(-errno::EPERM));
+    }
+}
+
+#[cfg(test)]
+mod chmod_tests {
+    use super::*;
+
+    #[test]
+    fn owner_or_effective_capability_can_chmod() {
+        let mut cred = Credentials::root();
+        cred.euid = 1000;
+        cred.caps_effective = 0;
+        assert!(cred.may_chmod(1000));
+        assert!(!cred.may_chmod(1001));
+        cred.caps_permitted = CAP_FOWNER;
+        assert!(!cred.may_chmod(1001));
+        cred.caps_effective = CAP_FOWNER;
+        assert!(cred.may_chmod(1001));
     }
 }
