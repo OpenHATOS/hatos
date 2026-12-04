@@ -1441,3 +1441,34 @@ silicon drivers:
   fails where a file of the same (case-folded) name exists. The pre-probe
   check now mirrors those rules and opens every source, so a p4 refusal no
   longer hides an input the writer would reject.
+
+## 2026-12-04 — PR #36 review round 4: durability order, modes and journal compat
+
+- **Rollback replaced before the image rename was durable.** After a failed
+  directory sync at commit point B, the next `sd-fsck` renamed the pending
+  link over `.pre-fsck` and synced only afterwards. A crash then could keep
+  the rollback rename and lose the image rename, which loses the older
+  rollback. The directory is now synced before any pending link is promoted.
+- **Mode of a repaired image.** The clone was created with the image's mode
+  through `open(2)`, so the umask narrowed it (`0664` became `0600` under
+  umask `077`). The clone is now `0600` while staged and gets the image's
+  bits by `fchmod` just before publication.
+- **Cleanup after the lock.** The clone's lock (or the restored rollback's)
+  was dropped before `.p4` cleanup, so a second call in the same process
+  could reuse the pid-derived names in between. The lock is now held until
+  cleanup is done.
+- **Dense fallback past EOF.** When `SEEK_DATA` returns `EINVAL`, the dense
+  extent reached past the end of the source and `read_exact_at` failed. The
+  fallback now stops at the file size; the rest is a hole.
+- **JBD2 compat `checksum`.** The mount check and the `hatos-image` identity
+  check read only the journal incompat mask. The storage plan refuses journal
+  compat `checksum` (`0x1`, v1 commit checksums), so `Jbd2Super` now carries
+  `s_feature_compat` (offset `0x24`) and both acceptors refuse that bit.
+- **`corrupt-for-test` verification.** `sif /home/root ...` followed by
+  `sif /home mode 0100644` was applied but then refused, because the check
+  looked the path up again after `/home` stopped being a directory. A `stat`
+  now runs before each `sif` in the same run, and the final values are read
+  by inode number.
+- **`hatos-mount`.** A `bind` entry with a relative source is now a parse
+  error (it would have been created below the cwd), and `/proc/swaps` is read
+  as bytes like mountinfo, so one non-UTF-8 swap path no longer stops the run.

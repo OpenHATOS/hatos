@@ -178,3 +178,16 @@ fn a_journal_outside_the_replay_policy_is_refused() {
     assert!(m.contains("journal features 0x4"), "{m}");
     assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
 }
+
+#[test]
+fn a_journal_with_the_v1_checksum_compat_feature_is_refused() {
+    let (_t, img) = image("hatos-data");
+    let at = journal_offset(&img);
+    let mut bytes = fs::read(&img).unwrap();
+    // Journal compat `checksum` (0x1): v1 crc32 commit checksums, which the
+    // HATOS replay does not implement.
+    bytes[at + 0x24..at + 0x28].copy_from_slice(&1_u32.to_be_bytes());
+    let m = msg(check_ext4_rw(&mut bytes.clone(), PART, Some("hatos-data")));
+    assert!(m.contains("journal compat features 0x1"), "{m}");
+    assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
+}

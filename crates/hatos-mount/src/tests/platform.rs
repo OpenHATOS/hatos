@@ -120,6 +120,23 @@ fn linux_platform_inspects_mountinfo() {
 }
 
 #[test]
+fn a_non_utf8_swap_path_does_not_stop_the_swap_check() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = tree("", "");
+    let mut swaps =
+        b"Filename\tType\n/swap\xff\tfile\t1\t0\t-3\n/dev/mmcblk0p3\tpartition\t1\t0\t-2\n"
+            .to_vec();
+    fs::write(t.root.join("swaps"), &swaps).unwrap();
+    assert!(t.p.swap_active(Path::new("/dev/mmcblk0p3")).unwrap());
+    assert!(!t.p.swap_active(Path::new("/dev/mmcblk0p2")).unwrap());
+    swaps.truncate(swaps.len() - "/dev/mmcblk0p3\tpartition\t1\t0\t-2\n".len());
+    assert_eq!(
+        crate::parse_swaps_bytes(&swaps),
+        [Path::new(std::ffi::OsStr::from_bytes(b"/swap\xff"))]
+    );
+}
+
+#[test]
 fn a_non_utf8_mount_point_does_not_stop_inspection() {
     let t = tree("", "");
     let mut bytes = b"22 1 179:2 / / ro - ext4 /dev/root ro\n".to_vec();

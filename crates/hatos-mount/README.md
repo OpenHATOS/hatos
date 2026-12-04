@@ -36,7 +36,9 @@ ignored. Options: `defaults`/`rw` (nothing), `ro`, `noatime`, `nosuid`, `nodev`,
 passed to `mount(2)` as filesystem data (`mode=1777,size=256m`). `LABEL=x` and
 `/dev/...` are block specs; `tmpfs` and directory sources are used literally;
 swap entries have target `none`, and every other entry needs an absolute
-mount point. See `config/fstab` for the shipped file.
+mount point. A `bind` entry also needs an absolute source (a relative one
+would be created below the working directory). See `config/fstab` for the
+shipped file.
 
 Each entry is classified, then compared with what is already mounted at its
 target:
@@ -66,8 +68,8 @@ requested size matches only if, rounded up to whole pages, it equals half of
 `MemTotal` from `/proc/meminfo` in pages (`sysconf(_SC_PAGESIZE)`); if
 `MemTotal` cannot be read, it is a conflict.
 
-The mount table is read as bytes, so a mount point that is not UTF-8 does not
-stop the run. Fields of mountinfo and `/proc/swaps` are split only on space and
+The mount table and `/proc/swaps` are read as bytes, so a mount point or swap
+path that is not UTF-8 does not stop the run. Fields of mountinfo and `/proc/swaps` are split only on space and
 tab, the separators Linux escapes in paths, so a raw `\r` or other control byte
 stays part of its path. A target or bind source is looked up by its resolved path (the
 kernel mounts on the directory a symlink names); a path that does not exist
@@ -99,7 +101,9 @@ hanging the run) and refuses, with a
   without a journal is refused);
 - the block size is not 4096, or the journal superblock (inode 8) cannot be
   read or has incompat features outside the replay policy (any subset of
-  `revoke` `0x1` and `csum_v3` `0x10`, the same policy `hatos-image` applies);
+  `revoke` `0x1` and `csum_v3` `0x10`, the same policy `hatos-image` applies),
+  or sets the journal compat feature `checksum` `0x1` (v1 commit checksums,
+  which the replay does not implement);
 - `ERROR_FS` is set in `s_state` (`errors recorded; run just sd-fsck`). A
   read-only mount skips this refusal only.
 

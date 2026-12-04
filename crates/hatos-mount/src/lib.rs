@@ -22,6 +22,7 @@ pub use layout::{
 };
 pub use platform::{
     LinuxPlatform, MountRecord, parse_mountinfo, parse_mountinfo_bytes, parse_swaps,
+    parse_swaps_bytes,
 };
 
 use std::{
@@ -118,7 +119,8 @@ impl std::error::Error for ParseError {}
 /// separated by blanks or tabs, four to six per line.
 ///
 /// # Errors
-/// A line with the wrong field count or a relative mount point.
+/// A line with the wrong field count, a relative mount point or a relative
+/// bind source.
 pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
     let mut entries = Vec::new();
     for (n, raw) in text.lines().enumerate() {
@@ -161,6 +163,15 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
                 "nofail" => nofail = true,
                 other => data.push(other),
             }
+        }
+        // HATOS: a bind source is a path too: a relative one would be made
+        // below the cwd, and a failed mount above it would not skip it.
+        if flags & libc::MS_BIND != 0 && !fields[0].starts_with('/') {
+            return Err(ParseError {
+                file: "fstab",
+                line,
+                message: format!("bind source {:?} must be an absolute path", fields[0]),
+            });
         }
         entries.push(Entry {
             spec: fields[0].to_owned(),

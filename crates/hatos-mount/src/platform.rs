@@ -31,10 +31,6 @@ pub struct MountRecord {
 }
 
 /// Decode the `\040`-style octal escapes of mountinfo and swaps paths.
-fn unescape(field: &str) -> PathBuf {
-    unescape_bytes(field.as_bytes())
-}
-
 fn unescape_bytes(b: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -183,10 +179,19 @@ fn resolved(path: &Path) -> PathBuf {
 /// Parse `/proc/swaps` into the active swap paths (the header is skipped).
 #[must_use]
 pub fn parse_swaps(text: &str) -> Vec<PathBuf> {
-    text.lines()
+    parse_swaps_bytes(text.as_bytes())
+}
+
+/// [`parse_swaps`] over bytes, as the kernel writes them.
+///
+/// HATOS: a swap path need not be UTF-8; one such path must not stop the
+/// check of every other entry.
+#[must_use]
+pub fn parse_swaps_bytes(text: &[u8]) -> Vec<PathBuf> {
+    text.split(|b| *b == b'\n')
         .skip(1)
-        .filter_map(|l| l.split(FIELD_SEPARATORS).find(|t| !t.is_empty()))
-        .map(unescape)
+        .filter_map(|l| l.split(|b| is_field_separator(*b)).find(|t| !t.is_empty()))
+        .map(unescape_bytes)
         .collect()
 }
 
@@ -500,7 +505,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn swap_active(&self, dev: &Path) -> io::Result<bool> {
-        let active = parse_swaps(&fs::read_to_string(&self.swaps)?);
+        let active = parse_swaps_bytes(&fs::read(&self.swaps)?);
         let real = fs::canonicalize(dev).unwrap_or_else(|_| dev.to_owned());
         Ok(active
             .iter()

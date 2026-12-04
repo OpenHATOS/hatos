@@ -75,6 +75,22 @@ fn none_is_a_target_only_for_swap() {
 }
 
 #[test]
+fn a_bind_source_must_be_absolute() {
+    // A relative source would be created below the cwd and never matches a
+    // failed mount's prefix.
+    for spec in ["LABEL=hatos-data", "data/home", "./home"] {
+        let err = parse(&format!("{spec} /home none bind 0 0\n")).unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("bind source"), "{err}");
+        assert!(err.message.contains("absolute"), "{err}");
+    }
+    let e = parse("# x\n/data/home /home none bind,nofail 0 0\n").unwrap();
+    assert_eq!(e[0].spec, "/data/home");
+    // Other entries keep their non-path sources.
+    assert!(parse("tmpfs /tmp tmpfs defaults 0 0\n").is_ok());
+}
+
+#[test]
 fn the_command_line_takes_at_most_one_fstab() {
     use crate::fstab_arg;
     use std::ffi::OsString;

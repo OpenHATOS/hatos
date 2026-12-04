@@ -22,6 +22,9 @@ const BLOCK_SIZE: u32 = 4096;
 /// The journal replay policy (shared with `hatos-image`): any subset of
 /// `revoke` (0x1) and `csum_v3` (0x10).
 const JOURNAL_INCOMPAT_ALLOWED: u32 = 0x1 | 0x10;
+/// Journal compat `checksum`: v1 crc32 commit checksums, which the HATOS
+/// replay policy refuses (Linux's recovery path for it is not implemented).
+const JOURNAL_COMPAT_CHECKSUM: u32 = 0x1;
 
 /// A volume the mounter refuses; the text is the message to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +145,15 @@ pub fn check_ext4(
             &format!(
                 "journal features {:#x} are outside the HATOS replay policy (revoke, csum_v3); not a HATOS volume",
                 journal.incompat
+            ),
+        ));
+    }
+    if journal.compat & JOURNAL_COMPAT_CHECKSUM != 0 {
+        return Err(refuse(
+            label,
+            &format!(
+                "journal compat features {:#x} include the v1 checksum, which is outside the HATOS replay policy; not a HATOS volume",
+                journal.compat
             ),
         ));
     }
