@@ -220,7 +220,7 @@ impl ScanJob {
             shared_picker.read().ok().and_then(|guard| {
                 guard
                     .as_ref()
-                    .and_then(|picker| unsafe { picker.post_scan_snapshot() })
+                    .and_then(|picker| picker.post_scan_snapshot())
             })
         } else {
             None
@@ -324,7 +324,7 @@ impl ScanJob {
         shared_picker: &SharedFilePicker,
         signals: &ScanSignals,
         config: &ScanConfig,
-        unsafe_snapshot: &crate::file_picker::PostScanUnsafeSnapshot,
+        unsafe_snapshot: &crate::file_picker::PostScanSnapshot,
         known_text: &[u64],
     ) {
         let Some(arena) = unsafe_snapshot
@@ -379,6 +379,16 @@ impl ScanJob {
                 arena,
                 &signals.cancelled,
             );
+        }
+
+        // HATOS: Copy classifications back under the picker lock, only while
+        // this scan still owns the same base allocation.
+        if let Ok(guard) = shared_picker.read()
+            && let Some(picker) = guard.as_ref()
+            && !signals.cancelled.load(Ordering::Acquire)
+            && picker.base_path() == unsafe_snapshot.base_path
+        {
+            picker.apply_snapshot_binary_flags(unsafe_snapshot);
         }
 
         // TODO Skipped as potentially unsafe - figure this out later
@@ -445,6 +455,32 @@ mod tests {
         picker
     }
 
+    // HATOS: Snapshot mutations do not alias live entries, and classification
+    // is published only if the file metadata still matches.
+    #[test]
+    fn snapshot_binary_flags_require_unchanged_live_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("entry.txt");
+        std::fs::write(&path, b"plain").unwrap();
+        let mut picker = collected(root.path());
+        let snapshot = picker.post_scan_snapshot().unwrap();
+        assert!(!picker.get_file_by_path(&path).unwrap().is_binary());
+        snapshot.files[0].set_binary(true);
+        assert!(!picker.get_file_by_path(&path).unwrap().is_binary());
+        {
+            let (_, live) = picker.get_mut_file_by_path(&path).unwrap();
+            live.size += 1;
+        }
+        picker.apply_snapshot_binary_flags(&snapshot);
+        assert!(!picker.get_file_by_path(&path).unwrap().is_binary());
+        {
+            let (_, live) = picker.get_mut_file_by_path(&path).unwrap();
+            live.size -= 1;
+        }
+        picker.apply_snapshot_binary_flags(&snapshot);
+        assert!(picker.get_file_by_path(&path).unwrap().is_binary());
+    }
+
     #[test]
     fn replaced_picker_does_not_install_its_bigram_index_into_the_successor() {
         let old_root = tempfile::tempdir().unwrap();
@@ -462,7 +498,7 @@ mod tests {
             .read()
             .unwrap()
             .as_ref()
-            .and_then(|picker| unsafe { picker.post_scan_snapshot() })
+            .and_then(|picker| picker.post_scan_snapshot())
             .unwrap();
         // The root changes while the old post-scan is still building its index.
         let old = shared.write().unwrap().replace(collected(new_root.path()));

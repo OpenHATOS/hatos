@@ -149,10 +149,11 @@ impl Store {
         let destination = self
             .archives
             .join(format!("logs-{first:016}-{last:016}.jsonl.gz"));
-        let temporary = self.archives.join(".archive.partial");
         if !destination.try_exists()? {
+            // tempfile uses a random name and exclusive creation in this directory.
+            let mut temporary = tempfile::NamedTempFile::new_in(&self.archives)?;
             let mut output = GzEncoder::new(
-                BufWriter::new(File::create(&temporary)?),
+                BufWriter::new(temporary.as_file_mut()),
                 Compression::default(),
             );
             let mut query = self.db.prepare(
@@ -180,7 +181,8 @@ impl Store {
             let mut file = output.finish()?;
             file.flush()?;
             file.get_ref().sync_all()?;
-            fs::rename(&temporary, destination)?;
+            drop(file);
+            temporary.persist(destination)?;
         }
         File::open(&self.archives)?.sync_all()?;
         let transaction = self.db.transaction()?;
@@ -939,12 +941,14 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_stale_partial_file_is_overwritten_not_published() {
+        fn a_stale_partial_symlink_is_not_followed() {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::open(dir.path()).unwrap();
             insert_rows(&mut store, 1, 10_000);
             let partial = store.archives.join(".archive.partial");
-            fs::write(&partial, b"junk").unwrap();
+            let victim = dir.path().join("victim");
+            fs::write(&victim, b"junk").unwrap();
+            std::os::unix::fs::symlink(&victim, &partial).unwrap();
             store
                 .maintain_with(
                     &Retention {
@@ -956,7 +960,8 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(members(&archive(&store, 1, 1)), vec![1]);
             assert_eq!(lines(&archive(&store, 1, 1))[0]["message"], "hello");
-            assert!(!partial.exists());
+            assert_eq!(fs::read(&victim).unwrap(), b"junk");
+            assert!(partial.is_symlink());
         }
 
         #[test]

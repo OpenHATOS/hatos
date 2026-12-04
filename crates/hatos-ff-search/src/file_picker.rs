@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 //! Core file picker: filesystem indexing, background watching, and fuzzy search.
 //!
 //! [`FilePicker`] is the central component of fff-search. It:
@@ -506,7 +507,7 @@ impl FileItem {
             None => (0, 0),
         };
 
-        let is_binary = is_binary_file(&path);
+        let is_binary = is_binary_file(&path, base_path, false);
 
         let filename_start = relative_path
             .rfind(std::path::is_separator)
@@ -555,7 +556,7 @@ impl FileItem {
         size: u64,
         modified: u64,
     ) -> (Self, String) {
-        let is_binary = is_binary_file(path);
+        let is_binary = is_binary_file(path, base_path, false);
 
         let rel = pathdiff::diff_paths(path, base_path).unwrap_or_else(|| path.to_path_buf());
         // The index is '/'-canonical on every platform; fold native separators.
@@ -587,7 +588,12 @@ impl FileItem {
         size: u64,
         modified: u64,
     ) -> (Self, String) {
-        let is_binary = is_binary_file(path);
+        // HATOS: Without a root descriptor, defer ambiguous content sniffing.
+        let is_binary = is_known_binary_extension(path)
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_ambiguous_binary_name);
         // SAFETY-ish: paths on macOS/Linux are bytes; lossy conversion mirrors
         // the existing `to_string_lossy()` behavior on non-UTF8 names.
         let decoded = String::from_utf8_lossy(relative_path).into_owned();
@@ -744,7 +750,66 @@ impl FFFStringStorage for &FilePicker {
     }
 }
 
+// HATOS: Reject watcher paths outside the root and symlink components when
+// following links is disabled. Read-time descriptor checks are still needed
+// because filesystem entries can change after this admission check.
+fn watcher_path_allowed(root: &Path, path: &Path) -> bool {
+    let (Ok(canonical_root), Ok(resolved)) = (
+        crate::path_utils::canonicalize(root),
+        crate::path_utils::canonicalize(path),
+    ) else {
+        return false;
+    };
+    if !resolved.starts_with(&canonical_root) {
+        return false;
+    }
+    // HATOS: Windows events may use a spelling that dunce normalizes to the
+    // picker's canonical base (for example a short name or verbatim prefix).
+    #[cfg(windows)]
+    let normalized = if path.starts_with(root) {
+        None
+    } else {
+        Some(resolved.clone())
+    };
+    #[cfg(windows)]
+    let event_path = normalized.as_deref().unwrap_or(path);
+    #[cfg(not(windows))]
+    let event_path = path;
+    let Ok(relative) = event_path.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return false;
+        }
+        current.push(component.as_os_str());
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
 impl FilePicker {
+    /// Resolve a file that belongs to this picker, rejecting foreign or stale items.
+    ///
+    /// Raw arena pointers are not part of the public API:
+    /// ```compile_fail
+    /// use hatos_ff_search::simd_path::ArenaPtr;
+    /// ```
+    // HATOS: Validate item identity before pairing it with this picker's arena.
+    pub fn file_relative_path(&self, file: &FileItem) -> Option<String> {
+        self.sync_data
+            .files
+            .iter()
+            .any(|item| std::ptr::eq(item, file))
+            .then(|| file.relative_path(self))
+    }
+
     pub fn base_path(&self) -> &Path {
         &self.base_path
     }
@@ -822,7 +887,8 @@ impl FilePicker {
         self.sync_data.bigram_overlay.as_deref()
     }
 
-    pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
+    #[allow(dead_code)] // HATOS: retained for internal mutable item consumers.
+    pub(crate) fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
         self.sync_data.get_file_mut(index)
     }
 
@@ -1649,24 +1715,9 @@ impl FilePicker {
         Arc::clone(&self.scanned_files_count)
     }
 
-    /// Capture raw pointers to the picker's internal arrays for off-lock use.
-    ///
-    /// Sets `post_scan_indexing_active` and returns a snapshot that clears it
-    /// on drop. This is the ONLY approved way to escape the lock for
-    /// long-running parallel work (git status, warmup, bigram).
-    ///
-    /// Returns `None` if `post_scan_indexing_active` is already set — this
-    /// means another post-scan is in flight and we must not create a second
-    /// set of dangling pointers.
-    ///
-    /// # Safety
-    /// 1. `walk_filesystem` reserved `MAX_OVERFLOW_FILES` capacity on the
-    ///    files Vec at creation — watcher pushes cannot reallocate it.
-    /// 2. `post_scan_indexing_active` is set — prevents `commit_new_sync`
-    ///    from replacing the Vec (ScanJob::new checks this flag).
-    /// 3. Only `[..base_count]` is accessed — base files use the immutable
-    ///    base arena. Overflow files use a different arena.
-    pub(crate) unsafe fn post_scan_snapshot(&self) -> Option<PostScanUnsafeSnapshot> {
+    // HATOS: The copied file metadata and Arc-owned base arena form an
+    // independent snapshot. The flag excludes overlapping post-scan jobs.
+    pub(crate) fn post_scan_snapshot(&self) -> Option<PostScanSnapshot> {
         if self
             .signals
             .post_scan_indexing_active
@@ -1679,8 +1730,9 @@ impl FilePicker {
             return None;
         }
 
-        Some(PostScanUnsafeSnapshot {
-            files: self.sync_data.files.clone(),
+        Some(PostScanSnapshot {
+            // HATOS: Copy metadata under the picker lock for independent off-lock reads.
+            files: self.sync_data.files[..self.sync_data.base_count].to_vec(),
             arena: self.sync_data.chunked_paths.as_ref().map(Arc::clone),
             base_count: self.sync_data.base_count,
             indexable_count: self.sync_data.indexable_count,
@@ -1688,6 +1740,29 @@ impl FilePicker {
             post_scan_flag: Arc::clone(&self.signals.post_scan_indexing_active),
             _budget: Arc::clone(&self.cache_budget),
         })
+    }
+
+    // HATOS: Publish only classifications for unchanged, live base entries.
+    pub(crate) fn apply_snapshot_binary_flags(&self, snapshot: &PostScanSnapshot) {
+        // HATOS: The picker may have been replaced with another at the same path.
+        if !self
+            .sync_data
+            .chunked_paths
+            .as_ref()
+            .zip(snapshot.arena.as_ref())
+            .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
+        {
+            return;
+        }
+        for (live, old) in self.sync_data.files.iter().zip(&snapshot.files) {
+            if !live.is_deleted()
+                && old.is_binary()
+                && live.size == old.size
+                && live.modified == old.modified
+            {
+                live.set_binary(true);
+            }
+        }
     }
 
     pub(crate) fn unchanged_text_files(&self, previous: &FileSync) -> Vec<u64> {
@@ -1834,7 +1909,8 @@ impl FilePicker {
             .and_then(|index| self.sync_data.files().get(index))
     }
 
-    pub fn get_mut_file_by_path(
+    #[allow(dead_code)] // HATOS: retained for internal mutable item consumers.
+    pub(crate) fn get_mut_file_by_path(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Option<(ArenaPtr, &mut FileItem)> {
@@ -1849,6 +1925,14 @@ impl FilePicker {
     #[tracing::instrument(skip(self),level = Level::DEBUG)]
     pub fn handle_create_or_modify(&mut self, path: impl AsRef<Path> + Debug) -> Option<&FileItem> {
         let path = path.as_ref();
+
+        // HATOS: Never admit watcher events for links or paths outside the root.
+        if !self.follow_symlinks && !watcher_path_allowed(&self.base_path, path) {
+            if let Some(index) = self.sync_data.find_file_index(path, &self.base_path) {
+                self.tombstone_file(index);
+            }
+            return None;
+        }
 
         if let Some(idx) = self.sync_data.find_file_index(path, &self.base_path) {
             let slot = if idx < self.sync_data.base_count {
@@ -1897,7 +1981,7 @@ impl FilePicker {
         // buffer). Already-binary files are left alone.
         if !file.is_binary() {
             let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
-            file.detect_binary_per_byte(path, &mut chunk);
+            file.detect_binary_per_byte(path, &self.base_path, &mut chunk);
         }
 
         // Indexable base-region files feed fresh content to the bigram overlay.
@@ -1909,8 +1993,17 @@ impl FilePicker {
                 pos < guard.base_file_count()
             };
 
-            if in_indexable && let Ok(content) = std::fs::read(path) {
-                overlay.write().modify_file(pos, &content);
+            // HATOS: Overlay reads use the same confined open as grep.
+            if in_indexable
+                && let Ok(rel) = path.strip_prefix(&self.base_path)
+                && let Ok(mut input) =
+                    crate::types::open_confined(&self.base_path, rel, self.follow_symlinks)
+            {
+                use std::io::Read;
+                let mut content = Vec::new();
+                if input.read_to_end(&mut content).is_ok() {
+                    overlay.write().modify_file(pos, &content);
+                }
             }
         }
 
@@ -1921,6 +2014,10 @@ impl FilePicker {
     /// which indicates that it's time to trigger a new sync
     #[tracing::instrument(skip(self))]
     pub fn add_new_file(&mut self, path: &Path) -> Option<&FileItem> {
+        // HATOS: Direct additions follow the same watcher admission policy.
+        if !self.follow_symlinks && !watcher_path_allowed(&self.base_path, path) {
+            return None;
+        }
         if self.get_overflow_files().len() >= MAX_OVERFLOW_FILES {
             return None;
         }
@@ -1945,11 +2042,18 @@ impl FilePicker {
 
         let (mut file_item, rel_path) =
             FileItem::new(path_for_index.to_path_buf(), &self.base_path, None);
+        // HATOS: Keep the read policy with the file, including snapshot clones.
+        file_item.follow_symlinks = self.follow_symlinks;
+        // HATOS: Preserve initial classification when following links is enabled.
+        if self.follow_symlinks {
+            file_item.set_binary(is_binary_file(path_for_index, &self.base_path, true));
+        }
 
         // we have to perform manual classification for every new file this will be
         // batched during the scan, this is the path when the file is ad-hoc added to the sync
         file_item.detect_binary_per_byte(
             path_for_index,
+            &self.base_path,
             // inline chunk buf
             &mut [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE],
         );
@@ -2210,19 +2314,10 @@ impl FileSlot {
     }
 }
 
-/// Snapshot of FilePicker state for off-lock post-scan work.
-///
-/// Each data field is an Arc-shared clone of the picker's backing
-/// allocation, so dropping the `FilePicker` (e.g. via
-/// `SharedFilePicker::write().take()`) cannot free memory this
-/// snapshot is still reading — UAF is impossible by construction.
-///
-/// Implements `Drop` to clear `post_scan_indexing_active`. Since only
-/// one snapshot can exist at a time (enforced by the flag check in
-/// `post_scan_snapshot`) and it is always created/dropped within
-/// `ScanJob::run`, `scan_job_running == false` implies no live snapshot.
-pub(crate) struct PostScanUnsafeSnapshot {
-    pub files: StableVec<FileItem>,
+// HATOS: Snapshot metadata is independently owned; the immutable arena is
+// retained by Arc until the snapshot is dropped.
+pub(crate) struct PostScanSnapshot {
+    pub files: Vec<FileItem>,
     pub arena: Option<Arc<crate::simd_path::ChunkedPathStore>>,
     // TODO figure this out
     pub _budget: Arc<crate::types::ContentCacheBudget>,
@@ -2232,17 +2327,11 @@ pub(crate) struct PostScanUnsafeSnapshot {
     post_scan_flag: Arc<AtomicBool>,
 }
 
-impl Drop for PostScanUnsafeSnapshot {
+impl Drop for PostScanSnapshot {
     fn drop(&mut self) {
         self.post_scan_flag.store(false, Ordering::Release);
     }
 }
-
-// SAFETY: every data field is Arc-shared and outlives the snapshot
-// via its own refcount. The mutable cast in `apply_git_status_and_frecency`
-// is consumed on the scan thread under the single-writer discipline.
-unsafe impl Send for PostScanUnsafeSnapshot {}
-unsafe impl Sync for PostScanUnsafeSnapshot {}
 
 /// A point-in-time snapshot of the file-scanning progress.
 ///
@@ -2343,7 +2432,14 @@ impl FileSync {
         let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked_dirs, &mut builder);
         drop(walked_dirs);
 
-        let mut files: Vec<FileItem> = pairs.into_iter().map(|(file, _)| file).collect();
+        let mut files: Vec<FileItem> = pairs
+            .into_iter()
+            .map(|(mut file, _)| {
+                // HATOS: Preserve configured symlink policy through post-scan copies.
+                file.follow_symlinks = follow_symlinks;
+                file
+            })
+            .collect();
         let chunked_paths = builder.finish();
         let arena = chunked_paths.as_arena_ptr();
 
@@ -2458,7 +2554,7 @@ pub(crate) fn warmup_mmaps(
             continue;
         }
 
-        let _ = file.get_cached_content(arena, base_path, budget);
+        let _ = file.get_cached_content(arena, base_path, None, budget);
 
         if budget.is_exhausted() {
             break;
@@ -2564,13 +2660,13 @@ pub fn is_known_binary_extension(path: &Path) -> bool {
 }
 
 // Extension check, then a content sniff for extensions shared by text and binary formats.
-pub(crate) fn is_binary_file(path: &Path) -> bool {
+pub(crate) fn is_binary_file(path: &Path, base: &Path, follow: bool) -> bool {
     is_known_binary_extension(path)
         && (!path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_ambiguous_binary_name)
-            || starts_with_binary_content(path))
+            || starts_with_binary_content(path, base, follow))
 }
 
 // `.blp` names both GTK Blueprint text and a binary texture format.
@@ -2580,12 +2676,15 @@ pub(crate) fn is_ambiguous_binary_name(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".blp")
 }
 
-pub(crate) fn starts_with_binary_content(path: &Path) -> bool {
+pub(crate) fn starts_with_binary_content(path: &Path, base: &Path, follow: bool) -> bool {
     use std::io::Read;
     let mut chunk = [0u8; 4096];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read(&mut chunk))
-        .is_ok_and(|read| crate::types::detect_binary_content(&chunk[..read]))
+    // HATOS: Initial sniffing cannot follow links before policy is installed.
+    path.strip_prefix(base)
+        .ok()
+        .and_then(|rel| crate::types::open_confined(base, rel, follow).ok())
+        .and_then(|mut file| file.read(&mut chunk).ok())
+        .is_some_and(|read| crate::types::detect_binary_content(&chunk[..read]))
 }
 
 /// Like [`is_known_binary_extension`] but takes a basename string directly,
@@ -2724,6 +2823,111 @@ pub(crate) fn hint_allocator_collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // HATOS: Watcher admission rejects links and out-of-root targets.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_rejects_links_and_outside_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, "text").unwrap();
+        let external = outside.path().join("external");
+        std::fs::write(&external, "private").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        assert!(watcher_path_allowed(root.path(), &file));
+        assert!(!watcher_path_allowed(root.path(), &link));
+        assert!(!watcher_path_allowed(root.path(), &external));
+    }
+
+    // HATOS: Events retain a symlinked root's lexical spelling.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_accepts_aliased_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        let alias = parent.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file"), "text").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(watcher_path_allowed(&alias, &alias.join("file")));
+    }
+
+    // HATOS: Public path resolution rejects a foreign or cloned item.
+    #[test]
+    fn path_resolution_rejects_items_from_other_pickers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("item.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let make = || {
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: root.path().to_string_lossy().into_owned(),
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            picker
+        };
+        let first = make();
+        let second = make();
+        let item = first.get_file_by_path(&path).unwrap();
+        assert_eq!(first.file_relative_path(item).as_deref(), Some("item.txt"));
+        assert_eq!(second.file_relative_path(item), None);
+        assert_eq!(first.file_relative_path(&item.clone()), None);
+    }
+
+    // HATOS: A file replaced after admission must not expose the target via grep.
+    #[cfg(unix)]
+    #[test]
+    fn grep_rejects_symlink_replacement_after_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = root.path().join("item.txt");
+        std::fs::write(&path, "safe content").unwrap();
+        let target = outside.path().join("private");
+        std::fs::write(&target, "secret value").unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            watch: false,
+            enable_mmap_cache: false,
+            enable_content_indexing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let mut following = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            follow_symlinks: true,
+            watch: false,
+            enable_mmap_cache: false,
+            enable_content_indexing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        following.collect_files().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let query =
+            fff_query_parser::QueryParser::new(fff_query_parser::AiGrepConfig).parse("secret");
+        let result = picker.grep(
+            &query,
+            &crate::grep::GrepSearchOptions {
+                time_budget_ms: 0,
+                ..Default::default()
+            },
+        );
+        assert!(result.matches.is_empty());
+        let result = following.grep(
+            &query,
+            &crate::grep::GrepSearchOptions {
+                time_budget_ms: 0,
+                ..Default::default()
+            },
+        );
+        assert!(!result.matches.is_empty());
+    }
 
     #[test]
     fn blueprint_text_is_searchable_while_blp_textures_stay_binary() {

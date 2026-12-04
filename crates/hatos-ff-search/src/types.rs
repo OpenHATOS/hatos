@@ -1,3 +1,4 @@
+// HATOS: Internal visibility changes keep raw arena access out of the public API.
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
@@ -12,10 +13,155 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
+// HATOS: With following disabled, resolve components relative to directory descriptors so
+// replacement with a symlink cannot escape the selected root on kernels
+// that implement openat directory anchoring and O_NOFOLLOW.
+#[cfg(unix)]
+pub(crate) fn open_confined(
+    base: &Path,
+    rel: &Path,
+    follow: bool,
+) -> std::io::Result<std::fs::File> {
+    open_confined_at(base, rel, follow, None)
+}
+
+// HATOS: Reuse the operation's pinned directory descriptor when supplied.
+#[cfg(unix)]
+fn open_confined_at(
+    base: &Path,
+    rel: &Path,
+    follow: bool,
+    root_fd: Option<i32>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    // HATOS: Following links needs search permission, not read access to parents.
+    if follow {
+        let file = if let Some(root_fd) = root_fd {
+            let path = std::ffi::CString::new(rel.as_os_str().as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path")
+            })?;
+            // SAFETY: root_fd is borrowed from the caller and path is a valid C string.
+            let fd = unsafe {
+                libc::openat(
+                    root_fd,
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: openat returned a new owned descriptor.
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        } else {
+            // HATOS: A replaced FIFO must not block before the regular-file check.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(base.join(rel))?
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        return Ok(file);
+    }
+    let root = if root_fd.is_none() {
+        Some(std::fs::File::open(base)?)
+    } else {
+        None
+    };
+    let mut directory = None;
+    let mut dir_fd = root_fd.unwrap_or_else(|| root.as_ref().unwrap().as_raw_fd());
+    let mut components = rel.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid relative path",
+            ));
+        };
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+        let directory_flag = if components.peek().is_some() {
+            libc::O_DIRECTORY
+        } else {
+            0
+        };
+        // SAFETY: directory is an open descriptor, and name is a valid C string.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                name.as_ptr(),
+                libc::O_RDONLY
+                    | libc::O_CLOEXEC
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | directory_flag,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a new owned descriptor.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        if directory_flag == 0 {
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "not a regular file",
+                ));
+            }
+            return Ok(file);
+        }
+        dir_fd = file.as_raw_fd();
+        directory = Some(file);
+    }
+    drop(directory);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "empty path",
+    ))
+}
+
+// HATOS: Non-Unix lacks the descriptor-relative implementation; reject
+// links and out-of-root canonical targets as a best-effort fallback.
+#[cfg(not(unix))]
+pub(crate) fn open_confined(
+    base: &Path,
+    rel: &Path,
+    follow: bool,
+) -> std::io::Result<std::fs::File> {
+    let path = base.join(rel);
+    if !follow {
+        let root = base.canonicalize()?;
+        if !path.canonicalize()?.starts_with(root)
+            || std::fs::symlink_metadata(&path)?.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "outside root or symlink",
+            ));
+        }
+    }
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Different sources of the string storage used by FFF
 /// implements as a deduplicated 16-bytes alined heap
 /// can be stored in RAM or on disk
-pub trait FFFStringStorage {
+pub(crate) trait FFFStringStorage {
     /// Resolve the arena for a [`FileItem`] (handles base vs overflow split).
     fn arena_for(&self, file: &FileItem) -> ArenaPtr;
 
@@ -180,7 +326,7 @@ impl DirItem {
     }
 
     /// Relative dir path as owned String (cold path).
-    pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
+    pub(crate) fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut out = String::new();
         let ptr = if self.is_overflow() {
             arena.overflow_arena()
@@ -193,7 +339,7 @@ impl DirItem {
     }
 
     /// Write the last segment (dirname) of this directory path to `out`.
-    pub fn write_dir_name(&self, arena: ArenaPtr, out: &mut String) {
+    pub(crate) fn write_dir_name(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
         let total = self.path.byte_len as usize;
         let offset = self.last_segment_offset as usize;
@@ -207,7 +353,8 @@ impl DirItem {
     }
 
     /// The dirname (last segment) as an owned String. Cold path.
-    pub fn dir_name(&self, arena: impl FFFStringStorage) -> String {
+    #[allow(dead_code)] // HATOS: retained for internal directory path consumers.
+    pub(crate) fn dir_name(&self, arena: impl FFFStringStorage) -> String {
         let mut out = String::new();
         let ptr = if self.is_overflow() {
             arena.overflow_arena()
@@ -219,7 +366,8 @@ impl DirItem {
     }
 
     /// A path = base_path + "/" + relative. Cold path, allocates.
-    pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
+    #[allow(dead_code)] // HATOS: retained for internal path consumers.
+    pub(crate) fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
         let rel = self.relative_path(arena);
         if rel.is_empty() {
             base_path.to_path_buf()
@@ -254,6 +402,8 @@ impl Constrainable for DirItem {
 
 #[derive(Debug)]
 pub struct FileItem {
+    // HATOS: Capture the picker policy in each independently cloned item.
+    pub(crate) follow_symlinks: bool,
     pub size: u64,
     pub modified: u64,
     pub access_frecency_score: i16,
@@ -279,6 +429,7 @@ impl Drop for FileItem {
 impl Clone for FileItem {
     fn clone(&self) -> Self {
         Self {
+            follow_symlinks: self.follow_symlinks,
             path: self.path.clone(),
             parent_dir_index: self.parent_dir_index,
             size: self.size,
@@ -324,6 +475,7 @@ impl FileItem {
         path.filename_offset = filename_start;
 
         Self {
+            follow_symlinks: false,
             path,
             parent_dir_index: u32::MAX,
             size,
@@ -339,7 +491,8 @@ impl FileItem {
     }
 
     /// Returns an absolute path of the file
-    pub fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
+    #[allow(dead_code)] // HATOS: retained for internal path consumers.
+    pub(crate) fn absolute_path(&self, arena: impl FFFStringStorage, base_path: &Path) -> PathBuf {
         let mut buf = [0u8; PATH_BUF_SIZE];
         let rel = self.path.read_to_buf(arena.arena_for(self), &mut buf);
         base_path.join(rel)
@@ -349,7 +502,8 @@ impl FileItem {
         self.path = path;
     }
 
-    pub fn dir_str(&self, arena: impl FFFStringStorage) -> String {
+    #[allow(dead_code)] // HATOS: retained for internal path consumers.
+    pub(crate) fn dir_str(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
         self.path.write_dir_to(arena.arena_for(self), &mut s);
         s
@@ -359,7 +513,7 @@ impl FileItem {
         self.path.write_dir_to(arena, out);
     }
 
-    pub fn file_name(&self, arena: impl FFFStringStorage) -> String {
+    pub(crate) fn file_name(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(32);
         self.path.write_filename_to(arena.arena_for(self), &mut s);
         s
@@ -369,7 +523,7 @@ impl FileItem {
         self.path.write_filename_to(arena, out);
     }
 
-    pub fn relative_path(&self, arena: impl FFFStringStorage) -> String {
+    pub(crate) fn relative_path(&self, arena: impl FFFStringStorage) -> String {
         let mut s = String::with_capacity(64);
         self.path.write_to_string(arena.arena_for(self), &mut s);
         s
@@ -420,7 +574,10 @@ impl FileItem {
         // separator so the result matches git-cache keys, the frecency DB, and
         // Win32 file APIs. No-op off Windows.
         crate::path_utils::nativize_slashes_in_place(&mut buf[base_end_idx..total]);
-        Path::new(unsafe { std::str::from_utf8_unchecked(&buf[..total]) })
+        // HATOS: Preserve arbitrary OS path bytes rather than assuming UTF-8.
+        // SAFETY: The prefix is a complete OsStr encoding and the appended
+        // separator and relative path are valid UTF-8, joined at boundaries.
+        Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&buf[..total]) })
     }
 
     /// Write the relative path into `buf` and NUL-terminate, returning
@@ -430,6 +587,7 @@ impl FileItem {
     /// absolute-path memcpy: `openat(dir_fd, cstr.as_ptr(), O_RDONLY)`
     /// resolves the name relative to `dir_fd`. Unix-only.
     #[cfg(unix)]
+    #[allow(dead_code)] // HATOS: retained for descriptor-relative path consumers.
     pub(crate) fn write_relative_cstr<'a>(
         &self,
         arena: ArenaPtr,
@@ -455,96 +613,37 @@ impl FileItem {
         self.access_frecency_score > 0 || self.git_status.is_some()
     }
 
-    /// Reads a fixed bytes count from the file optimized for quick speed of opening
-    #[inline]
+    // HATOS: The descriptor walk enforces the picker policy at read time.
     pub(crate) fn read_trimmed_into_buf(
         &self,
         base_fd: i32,
         base_path: &Path,
         arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
+        _path_buf: &mut [u8; PATH_BUF_SIZE],
         buf: &mut [u8],
     ) -> usize {
+        let mut path_buf = [0u8; PATH_BUF_SIZE];
+        let rel = self.path.read_to_buf(arena, &mut path_buf);
         #[cfg(unix)]
-        {
-            self.read_into_buf_unix(base_fd, base_path, arena, path_buf, buf)
-        }
+        let opened = open_confined_at(
+            base_path,
+            Path::new(rel),
+            self.follow_symlinks,
+            (base_fd >= 0).then_some(base_fd),
+        );
         #[cfg(not(unix))]
-        {
+        let opened = {
             let _ = base_fd;
-            self.read_into_buf_std(base_path, arena, path_buf, buf)
-        }
-    }
-
-    #[cfg(unix)]
-    fn read_into_buf_unix(
-        &self,
-        base_fd: libc::c_int,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        let fd = if base_fd >= 0 {
-            let relative_path = self.write_relative_cstr(arena, path_buf);
-            // SAFETY: `relative_path` is NUL-terminated, `base_fd` is a
-            // valid directory descriptor owned by the caller.
-            unsafe { libc::openat(base_fd, relative_path.as_ptr(), libc::O_RDONLY) }
-        } else {
-            use std::os::unix::io::IntoRawFd;
-            let abs = self.write_absolute_path(arena, base_path, path_buf);
-            match std::fs::File::open(abs) {
-                Ok(f) => f.into_raw_fd(),
-                Err(e) => {
-                    tracing::error!(?e, "Failed to fopen file");
-                    return 0;
-                }
-            }
+            open_confined(base_path, Path::new(rel), self.follow_symlinks)
         };
-        if fd < 0 {
-            return 0;
-        }
-
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            // SAFETY: `fd` is an owned descriptor, `buf[filled..]` is a
-            // valid writable slice for `buf.len() - filled` bytes.
-            let n = unsafe {
-                libc::read(
-                    fd,
-                    buf[filled..].as_mut_ptr() as *mut libc::c_void,
-                    (buf.len() - filled) as libc::size_t,
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            filled += n as usize;
-        }
-
-        // SAFETY: matching close for the owned descriptor.
-        unsafe { libc::close(fd) };
-        filled
-    }
-
-    #[cfg(not(unix))]
-    fn read_into_buf_std(
-        &self,
-        base_path: &Path,
-        arena: ArenaPtr,
-        path_buf: &mut [u8; PATH_BUF_SIZE],
-        buf: &mut [u8],
-    ) -> usize {
-        let abs = self.write_absolute_path(arena, base_path, path_buf);
-        let Ok(mut f) = std::fs::File::open(abs) else {
+        let Ok(mut file) = opened else {
             return 0;
         };
-        let mut filled = 0usize;
+        let mut filled = 0;
         while filled < buf.len() {
-            match f.read(&mut buf[filled..]) {
-                Ok(0) => break,
+            match file.read(&mut buf[filled..]) {
+                Ok(0) | Err(_) => break,
                 Ok(n) => filled += n,
-                Err(_) => return 0,
             }
         }
         filled
@@ -608,17 +707,16 @@ impl FileItem {
 
     /// Chunked classifier of the binary content of the file chunk by chunk
     /// accepts path which to reuse the allocated buffer for absolute path read
-    pub(crate) fn detect_binary_per_byte(&self, path: &Path, chunk: &mut [u8]) {
+    pub(crate) fn detect_binary_per_byte(&self, path: &Path, base: &Path, chunk: &mut [u8]) {
         if self.size == 0 {
             return;
         }
 
-        let Ok(file) = std::fs::OpenOptions::new()
-            .write(false)
-            .read(true)
-            .open(path)
-        else {
-            tracing::error!(path = ?path.display(), "Failed to open indexed file");
+        // HATOS: Reject replacement links at the content-classification boundary.
+        let Ok(rel) = path.strip_prefix(base) else {
+            return;
+        };
+        let Ok(file) = open_confined(base, rel, self.follow_symlinks) else {
             return;
         };
         // only classify the first MAX_FFFILE_SIZE bytes, never read large files to EOF
@@ -665,7 +763,8 @@ impl FileItem {
     }
 
     #[inline]
-    pub fn set_overflow(&self, val: bool) {
+    // HATOS: Arena selection must stay consistent with the item’s originating store.
+    pub(crate) fn set_overflow(&self, val: bool) {
         if val {
             self.flags
                 .fetch_or(FileItemFlags::OVERFLOW, Ordering::Relaxed);
@@ -745,6 +844,7 @@ impl FileItem {
         &self,
         _arena: ArenaPtr,
         _base_path: &Path,
+        _base_dir: Option<&std::fs::File>,
         _budget: &ContentCacheBudget,
     ) -> Option<&[u8]> {
         None
@@ -758,6 +858,7 @@ impl FileItem {
         &self,
         arena: ArenaPtr,
         base_path: &Path,
+        base_dir: Option<&std::fs::File>,
         budget: &ContentCacheBudget,
     ) -> Option<&[u8]> {
         if let Some(content) = self.cached_content() {
@@ -777,8 +878,8 @@ impl FileItem {
             return None;
         }
 
-        let path = self.absolute_path(arena, base_path);
-        let file = std::fs::File::open(&path).ok()?;
+        // HATOS: Do not cache data read through a replaced symlink.
+        let file = self.open_for_search(arena, base_path, base_dir)?;
         // SAFETY: the mmap is backed by the kernel page cache and reflects
         // file updates; the only risk is SIGBUS on a concurrent truncate,
         // which the watcher mitigates by invalidating on modification.
@@ -817,7 +918,7 @@ impl FileItem {
             // Fast path: persistent cache hit (zero-copy). Safe here because
             // grep callers hold the picker read lock for the lifetime of the
             // returned slice — see [`Self::get_cached_content`] safety note.
-            if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
+            if let Some(cached) = self.get_cached_content(arena, base_path, base_dir, budget) {
                 return Some(cached);
             }
         }
@@ -845,40 +946,30 @@ impl FileItem {
         Some(buf.as_slice())
     }
 
+    // HATOS: All grep and cache reads use the descriptor-relative policy.
     fn open_for_search(
         &self,
         arena: ArenaPtr,
         base_path: &Path,
-        #[cfg_attr(not(unix), allow(unused_variables))] base_dir: Option<&std::fs::File>,
+        base_dir: Option<&std::fs::File>,
     ) -> Option<std::fs::File> {
         let mut path_buf = [0u8; PATH_BUF_SIZE];
+        let rel = self.path.read_to_buf(arena, &mut path_buf);
         #[cfg(unix)]
-        if let Some(dir) = base_dir
-            && self.relative_path_len() < path_buf.len()
         {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            let path = self.write_relative_cstr(arena, &mut path_buf);
-            // The directory FD stays borrowed; a successful openat returns an owned FD.
-            loop {
-                let fd = unsafe {
-                    libc::openat(
-                        dir.as_raw_fd(),
-                        path.as_ptr(),
-                        libc::O_RDONLY | libc::O_CLOEXEC,
-                    )
-                };
-                if fd >= 0 {
-                    return Some(unsafe { std::fs::File::from_raw_fd(fd) });
-                }
-                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                    return None;
-                }
-            }
+            use std::os::fd::AsRawFd;
+            open_confined_at(
+                base_path,
+                Path::new(rel),
+                self.follow_symlinks,
+                base_dir.map(AsRawFd::as_raw_fd),
+            )
+            .ok()
         }
-        if base_path.as_os_str().len() + self.relative_path_len() + 1 < path_buf.len() {
-            std::fs::File::open(self.write_absolute_path(arena, base_path, &mut path_buf)).ok()
-        } else {
-            std::fs::File::open(self.absolute_path(arena, base_path)).ok()
+        #[cfg(not(unix))]
+        {
+            let _ = base_dir;
+            open_confined(base_path, Path::new(rel), self.follow_symlinks).ok()
         }
     }
 }
@@ -1131,6 +1222,145 @@ impl Default for ContentCacheBudget {
 mod content_cache_budget_tests {
     use super::*;
 
+    // HATOS: Replacing an admitted file or parent with a link cannot redirect reads.
+    #[cfg(unix)]
+    #[test]
+    fn confined_open_rejects_symlink_replacement() {
+        use std::io::Read;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("sub/file"), b"inside").unwrap();
+        std::fs::write(outside.path().join("file"), b"outside").unwrap();
+        let rel = Path::new("sub/file");
+        assert!(open_confined(root.path(), rel, false).is_ok());
+        std::fs::remove_file(root.path().join(rel)).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("file"), root.path().join(rel)).unwrap();
+        assert!(open_confined(root.path(), rel, false).is_err());
+        let mut data = Vec::new();
+        open_confined(root.path(), rel, true)
+            .unwrap()
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, b"outside");
+        std::fs::remove_file(root.path().join(rel)).unwrap();
+        std::fs::remove_dir(root.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        assert!(open_confined(root.path(), rel, false).is_err());
+        assert!(open_confined(root.path(), Path::new("../file"), false).is_err());
+    }
+
+    // HATOS: An operation remains anchored after the configured path is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn confined_open_uses_pinned_root() {
+        use std::os::fd::AsRawFd;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"original").unwrap();
+        let fd = std::fs::File::open(&root).unwrap();
+        std::fs::rename(&root, parent.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"replacement").unwrap();
+        let mut item = FileItem::new_raw(0, 8, 0, None, false);
+        let (store, strings) = crate::simd_path::build_chunked_path_store_from_strings(
+            &["file".to_string()],
+            std::slice::from_ref(&item),
+        );
+        item.set_path(strings.into_iter().next().unwrap());
+        let arena = store.as_arena_ptr();
+        let mut scratch = [0; PATH_BUF_SIZE];
+        let mut indexed = [0; 8];
+        assert_eq!(
+            item.read_trimmed_into_buf(fd.as_raw_fd(), &root, arena, &mut scratch, &mut indexed),
+            8
+        );
+        assert_eq!(&indexed, b"original");
+        let mut buf = Vec::new();
+        let mut mmap = MmapSlot::default();
+        let budget = ContentCacheBudget::with_max_files(0);
+        assert_eq!(
+            item.get_content_for_search(&mut buf, &mut mmap, arena, &root, &budget, Some(&fd)),
+            Some(&b"original"[..])
+        );
+        for follow in [false, true] {
+            let mut content = String::new();
+            open_confined_at(&root, Path::new("file"), follow, Some(fd.as_raw_fd()))
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "original");
+        }
+    }
+
+    // HATOS: Following links requires only search permission on parent directories.
+    #[cfg(unix)]
+    #[test]
+    fn follow_open_accepts_search_only_parent() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("file"), b"content").unwrap();
+        let fd = std::fs::File::open(root.path()).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o111)).unwrap();
+        for root_fd in [None, Some(fd.as_raw_fd())] {
+            let mut content = String::new();
+            open_confined_at(root.path(), Path::new("sub/file"), true, root_fd)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "content");
+        }
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // HATOS: A FIFO with no writer is rejected promptly on the pathname branch.
+    #[cfg(unix)]
+    #[test]
+    fn follow_pathname_rejects_fifo_without_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = root.path().to_owned();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send.send(open_confined(&path, Path::new("fifo"), true).map(|_| ()))
+                .unwrap();
+        });
+        let result = receive
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO open blocked");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // HATOS: Non-UTF-8 root names remain valid OS paths.
+    #[cfg(unix)]
+    #[test]
+    fn absolute_buffer_preserves_non_utf8_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff"));
+        let mut file = FileItem::new_raw(0, 0, 0, None, false);
+        let (store, strings) = crate::simd_path::build_chunked_path_store_from_strings(
+            &["name".to_string()],
+            std::slice::from_ref(&file),
+        );
+        file.set_path(strings.into_iter().next().unwrap());
+        let mut buf = [0; PATH_BUF_SIZE];
+        assert_eq!(
+            file.write_absolute_path(store.as_arena_ptr(), root, &mut buf),
+            root.join("name")
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn uncached_search_reads_relative_and_absolute_paths() {
@@ -1207,7 +1437,11 @@ mod detect_binary_tests {
         let path = root.path().join("f");
         std::fs::write(&path, content).unwrap();
         let (item, _) = FileItem::new(path.clone(), root.path(), None);
-        item.detect_binary_per_byte(&path, &mut [0u8; BINARY_CLASSIFICATION_CHUNK_SIZE]);
+        item.detect_binary_per_byte(
+            &path,
+            path.parent().unwrap(),
+            &mut [0u8; BINARY_CLASSIFICATION_CHUNK_SIZE],
+        );
         item.is_binary()
     }
 
