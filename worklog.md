@@ -1228,3 +1228,19 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+## 2026-12-04 — Aikido findings: pinned Actions, russh fixture keys, rusqlite 0.42
+
+- Pinned every GitHub Actions `uses:` in `ci.yml`, `qemu-smoke.yml` and
+  `sonarcloud.yml` to a full commit SHA with a version comment (checkout
+  v4.4.0, cache v4.3.0, upload-artifact v4.6.2, install-action v2.90.13,
+  sonarqube-scan-action v5.3.2, rust-toolchain `stable` branch head). The
+  floating major tags were resolved to the commits they pointed to today.
+- Aikido "leaked secret" findings in `crates/hatos-russh/src/keys/` are test
+  fixtures (inside `#[cfg(test)]`, RFC 8410 samples, upstream russh vectors and
+  public keys). Nothing else in the repo references them and none is a deployed
+  host key. Added `// test fixture key, not a secret` comments; the SonarCloud
+  secrets rules S6706/S6693 were already path-scoped to `crates/hatos-russh/**`
+  in `sonar-project.properties`.
+- Bumped `rusqlite` 0.40 to 0.42 in `hatos-logd` (AIKIDO-2026-78633); no source
+  changes were needed. Also moved `libsqlite3-sys` 0.40.0.
