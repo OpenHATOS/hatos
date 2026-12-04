@@ -85,6 +85,12 @@ unmet storage dependency, and PID 1 publishes the failure in
 `hatosctl restart storage.service` to retry. The record clears after a
 successful retry.
 
+On an SD-root reboot or poweroff, PID 1 stops the services and reaps
+remaining guest processes. It deactivates swap, removes the data binds and
+other storage mounts, and syncs before asking the kernel to reboot or power
+off. It records the userspace teardown result before the shutdown-complete
+journal entry and keeps the shutdown moving if an individual operation fails.
+
 ## Manage services inside HATOS
 
 Run these in the Console app, a serial shell, or an [SSH session](networking-ssh.md):

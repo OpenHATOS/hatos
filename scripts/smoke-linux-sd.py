@@ -57,15 +57,20 @@ def make_image(fixture: Path, bootable: bool, generation: str = MARKER, data_lab
 
 
 @contextmanager
-def boot_image(image: Path, log: Path, options: str = "", *, hard_stop=False, display=False):
+def boot_image(
+    image: Path, log: Path, options: str = "", *,
+    hard_stop=False, display=False, shutdown: str | None = None,
+):
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
-    mode = "snapshot=off,cache=writethrough" if hard_stop else "snapshot=on"
+    mode = "snapshot=off,cache=writethrough" if hard_stop or shutdown else "snapshot=on"
     args = qemu_args(port) + ["-drive", f"if=sd,format=raw,file={image},{mode}"]
     if display:
         args[args.index("-dtb") + 1] = "build/qemu-pi3-display.dtb"
         args.extend(["-global", "bcm2835-fb.xres=1024", "-global", "bcm2835-fb.yres=768"])
+    if shutdown == "reboot":
+        args.append("-no-reboot")
     args[args.index("-append") + 1] += f" {options}"
     base = [*ssh_base(port, BUILD / "ssh"), "hatos@127.0.0.1"]
 
@@ -85,6 +90,13 @@ def boot_image(image: Path, log: Path, options: str = "", *, hard_stop=False, di
         try:
             wait_ready(vm, ssh)
             yield guest
+            if shutdown:
+                requested = ssh(f"hatosctl {shutdown}")
+                # PID 1 stops sshd as soon as it handles the request.
+                if requested.returncode not in (0, 255):
+                    raise RuntimeError(f"hatosctl {shutdown}: {requested.stderr}")
+                if vm.wait(timeout=20) != 0:
+                    raise RuntimeError(f"QEMU did not exit cleanly after guest {shutdown}")
         finally:
             if hard_stop:
                 vm.kill()
@@ -180,6 +192,24 @@ def check_storage_mounts(guest) -> None:
     guest('test "$HOME" = /root && test -d "$HOME"')
 
 
+def data_state(image: Path) -> str:
+    return subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "-p", "hatos-image", "--", "probe", "--image", image],
+        cwd=ROOT,
+        text=True,
+    )
+
+
+def check_shutdown(log: Path, message: str, image: Path) -> None:
+    transcript = log.read_text(errors="replace")
+    clean = transcript.find("HATOS storage teardown (userspace): clean")
+    kernel = transcript.find(message)
+    if clean < 0 or kernel <= clean:
+        raise RuntimeError(f"Missing clean storage teardown before {message}; see {log}")
+    if "state=Clean" not in data_state(image).splitlines():
+        raise RuntimeError("Guest shutdown left a dirty data partition")
+
+
 def check_persistence(fixture: Path) -> None:
     image = make_image(fixture, True)
     options = "hatos.root=LABEL=hatos-root hatos.target=multi-user.target"
@@ -188,23 +218,34 @@ def check_persistence(fixture: Path) -> None:
         check_storage_mounts(guest)
         for path in markers:
             guest(f"printf '%s\\n' '{path}' | dd of={path} conv=fsync")
-    state = subprocess.check_output(
-        ["cargo", "run", "--quiet", "--locked", "-p", "hatos-image", "--", "probe", "--image", image],
-        cwd=ROOT,
-        text=True,
-    )
+    state = data_state(image)
     if "state=NeedsRecovery" not in state.splitlines():
         raise RuntimeError(f"Hard stop did not leave the ext4 journal needing recovery:\n{state}")
     rebuilt = MARKER + "-rebuilt"
     make_image(fixture, True, generation=rebuilt)
-    with boot_image(image, BUILD / "linux-sd-rebuilt.log", options) as guest:
+    reboot_log = BUILD / "linux-sd-rebuilt.log"
+    with boot_image(image, reboot_log, options, shutdown="reboot") as guest:
         check_storage_mounts(guest)
         if guest("cat /etc/generation /boot/generation").splitlines() != [rebuilt, rebuilt]:
             raise RuntimeError("Guest did not see the rebuilt boot and root partitions")
         for path in markers:
             if guest(f"cat {path}").strip() != path:
                 raise RuntimeError(f"Persistent marker lost: {path}")
-    print("PASS [linux-persistence]: four directories survived a QEMU hard stop and image rebuild")
+    check_shutdown(reboot_log, "reboot: Restarting system", image)
+    poweroff_log = BUILD / "linux-sd-poweroff.log"
+    with boot_image(image, poweroff_log, options, shutdown="poweroff") as guest:
+        check_storage_mounts(guest)
+        for path in markers:
+            if guest(f"cat {path}").strip() != path:
+                raise RuntimeError(f"Persistent marker lost after guest reboot: {path}")
+    check_shutdown(poweroff_log, "reboot: Power down", image)
+    subprocess.run(
+        ["cargo", "run", "--quiet", "--locked", "-p", "hatos-image", "--", "fsck", "--image", image, "--check"],
+        cwd=ROOT,
+        check=True,
+    )
+    print("PASS [linux-persistence]: four directories survived a hard stop, rebuild, and guest reboot")
+    print("PASS [linux-shutdown]: guest reboot and poweroff left clean storage")
 
 
 def check_degraded(fixture: Path) -> None:

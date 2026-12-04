@@ -5,6 +5,7 @@ mod preflight;
 mod process;
 mod root;
 mod services;
+mod teardown;
 #[expect(
     unsafe_code,
     reason = "Small Linux libc boundary for PID 1 boot operations"
@@ -85,6 +86,80 @@ mod platform {
                 // SAFETY: The static C string names the stacked old root after pivot.
                 result(unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) }.into())
             }
+        }
+    }
+
+    pub fn release_storage() -> Vec<String> {
+        // Only kernel-launched PID 1 may broadcast signals and unmount this namespace.
+        if std::process::id() != 1 {
+            return vec!["storage teardown requires PID 1".into()];
+        }
+        super::teardown::release(&mut Shutdown)
+    }
+
+    struct Shutdown;
+    impl super::teardown::Ops for Shutdown {
+        fn signal(&mut self, signal: i32) -> io::Result<()> {
+            // SAFETY: release_storage only invokes this under PID 1. Linux kill(-1)
+            // excludes PID 1 and the caller. The signal is SIGTERM or SIGKILL.
+            match result(unsafe { libc::kill(-1, signal) }.into()) {
+                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                result => result,
+            }
+        }
+
+        fn reap_until(&mut self, timeout: std::time::Duration) -> io::Result<bool> {
+            super::process::reap_until(timeout)
+        }
+
+        fn swaps(&mut self) -> io::Result<Vec<std::path::PathBuf>> {
+            Ok(hatos_mount::parse_swaps_bytes(&fs::read("/proc/swaps")?))
+        }
+
+        fn swapoff(&mut self, path: &Path) -> io::Result<()> {
+            let path = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: path is a NUL-terminated string that outlives the syscall.
+            result(unsafe { libc::syscall(libc::SYS_swapoff, path.as_ptr()) })
+        }
+
+        fn mounts(&mut self) -> io::Result<Vec<hatos_mount::MountRecord>> {
+            hatos_mount::parse_mountinfo_bytes(&fs::read("/proc/self/mountinfo")?)
+        }
+
+        fn fstab(&mut self) -> io::Result<Vec<Entry>> {
+            match fs::read_to_string("/etc/fstab") {
+                Ok(text) => hatos_mount::parse(&text).map_err(io::Error::other),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn unmount(&mut self, path: &Path) -> io::Result<()> {
+            let path = CString::new(path.as_os_str().as_bytes())?;
+            // SAFETY: path is NUL-terminated; flags request a normal, synchronous unmount.
+            result(unsafe { libc::umount2(path.as_ptr(), 0) }.into())
+        }
+
+        fn readonly_root(&mut self) -> io::Result<()> {
+            // SAFETY: The target is a static C string; remount uses no source,
+            // filesystem type, or data argument.
+            result(
+                unsafe {
+                    libc::mount(
+                        ptr::null(),
+                        c"/".as_ptr(),
+                        ptr::null(),
+                        libc::MS_REMOUNT | libc::MS_RDONLY,
+                        ptr::null(),
+                    )
+                }
+                .into(),
+            )
+        }
+
+        fn sync(&mut self) {
+            // SAFETY: sync has no arguments and does not use userspace pointers.
+            unsafe { libc::sync() };
         }
     }
 
@@ -195,6 +270,20 @@ fn start_forwarding(
             }
         }
     })
+}
+
+fn report_storage_teardown(manager: &services::Manager, errors: Vec<String>) {
+    let detail = if errors.is_empty() {
+        "clean".to_owned()
+    } else {
+        format!("{} errors", errors.len())
+    };
+    for error in errors {
+        eprintln!("HATOS shutdown: {error}");
+    }
+    let summary = format!("Storage teardown (userspace): {detail}");
+    eprintln!("HATOS storage teardown (userspace): {detail}");
+    manager.system_event(&summary);
 }
 
 fn finish_shutdown(
@@ -351,6 +440,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control::poll(&socket, &mut manager);
         manager.tick();
         if manager.shutdown_complete() {
+            if switched {
+                report_storage_teardown(&manager, platform::release_storage());
+            }
             let action = if manager.reboot_requested() {
                 process::reboot
             } else {
@@ -370,6 +462,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_teardown_refuses_outside_pid_one() {
+        assert_eq!(
+            platform::release_storage(),
+            ["storage teardown requires PID 1"]
+        );
+    }
+
     #[test]
     fn explicit_targets_override_legacy_gui_flag() {
         assert_eq!(

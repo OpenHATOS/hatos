@@ -89,7 +89,8 @@ With the SD root and working storage, files under `/home`, `/var`,
 `/usr/local`, and `/etc/local` live on the journaled data partition. Your
 shell uses `/root`, which resolves to `/home/root`. Rebuilding the boot and
 root partitions preserves the data partition. The Linux QEMU persistence
-smoke exercises this with an abrupt VM stop.
+smoke exercises this with an abrupt VM stop, a guest reboot, and a clean
+poweroff.
 
 The regular initramfs VM still starts with temporary guest files. `/run`
 and `/tmp` are runtime storage. Guest paths are separate from the host

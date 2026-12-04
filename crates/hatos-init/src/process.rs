@@ -1,29 +1,61 @@
 //! Linux process boundary used by the system manager.
 use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
+enum Reap {
+    Child(u32, ExitStatus),
+    Pending,
+    Empty,
+}
+
 #[expect(
     unsafe_code,
-    reason = "PID 1 reaps adopted children and signals service process groups"
+    reason = "PID 1 reaps adopted children with a nonblocking waitpid"
 )]
-pub fn reap() -> io::Result<Option<(u32, ExitStatus)>> {
+fn reap_one() -> io::Result<Reap> {
     let mut status = 0;
     // SAFETY: status points to writable storage; WNOHANG makes this nonblocking.
     let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
     if pid > 0 {
-        return Ok(Some((
+        return Ok(Reap::Child(
             u32::try_from(pid).map_err(io::Error::other)?,
             ExitStatus::from_raw(status),
-        )));
+        ));
     }
     if pid == 0 {
-        return Ok(None);
+        return Ok(Reap::Pending);
     }
     let error = io::Error::last_os_error();
-    if matches!(error.raw_os_error(), Some(libc::ECHILD | libc::EINTR)) {
-        Ok(None)
-    } else {
-        Err(error)
+    match error.raw_os_error() {
+        Some(libc::ECHILD) => Ok(Reap::Empty),
+        Some(libc::EINTR) => Ok(Reap::Pending),
+        _ => Err(error),
     }
 }
+
+pub fn reap() -> io::Result<Option<(u32, ExitStatus)>> {
+    match reap_one()? {
+        Reap::Child(pid, status) => Ok(Some((pid, status))),
+        Reap::Pending | Reap::Empty => Ok(None),
+    }
+}
+
+pub fn reap_until(timeout: std::time::Duration) -> io::Result<bool> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + timeout;
+    loop {
+        let outcome = reap_one()?;
+        if matches!(outcome, Reap::Empty) {
+            return Ok(true);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        if matches!(outcome, Reap::Pending) {
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+    }
+}
+
 pub fn signal_group(pid: u32, force: bool) -> io::Result<()> {
     signal_group_with(pid, force, kill_group)
 }
