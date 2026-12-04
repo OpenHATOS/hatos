@@ -72,15 +72,16 @@ pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), i64> {
     check_user_range(user_va, src.len())?;
     let rc: i64;
     // SAFETY: `src` is valid readable kernel memory; `sttrb` enforces EL0 write permissions
-    // and any fault is caught by the `.ex_table` entry, returning `-EFAULT`.
+    // and a fault on the `sttrb` (label 1) is caught by the `.ex_table` entry, returning `-EFAULT`.
     unsafe {
         asm!(
-            "1:",
+            "4:",
             "ldrb {tmp:w}, [{src}], #1",
+            "1:",
             "sttrb {tmp:w}, [{dst}]",
             "add {dst}, {dst}, #1",
             "subs {len}, {len}, #1",
-            "b.ne 1b",
+            "b.ne 4b",
             "mov {rc}, #0",
             "b 3f",
             "2:",

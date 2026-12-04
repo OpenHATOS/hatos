@@ -64,6 +64,8 @@ pub struct Task {
     pub exe_path: String,
     pub ctty: Option<u32>,
     pub pending_signals: u64,
+    /// Kernel-created signal frames awaiting `rt_sigreturn` (see `kernel_core::sigframe`).
+    pub sig_frames: kernel_core::sigframe::SigFrameStack,
     pub sig_mask: u64,
     pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
     pub clear_child_tid: u64,
@@ -299,6 +301,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         exe_path: path.to_string(),
         ctty: None,
         pending_signals: 0,
+        sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         sig_mask: 0,
         sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
         clear_child_tid: 0,
@@ -428,6 +431,7 @@ pub fn clone_current(
         exe_path: parent_exe,
         ctty: parent_ctty,
         pending_signals: 0,
+        sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         sig_mask: parent_mask,
         sig_actions: child_actions,
         clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
@@ -631,7 +635,9 @@ pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(
                 let matches = match target_pid {
                     -1 | 0 => true,
                     p if p > 0 => i32::try_from(task.pid).ok() == Some(p),
-                    neg => i32::try_from(task.pgid).ok() == Some(-neg),
+                    neg => neg
+                        .checked_neg()
+                        .is_some_and(|g| i32::try_from(task.pgid).ok() == Some(g)),
                 };
                 if matches {
                     has_child = true;
@@ -672,7 +678,8 @@ pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(
 /// # Errors
 /// Returns `-ESRCH` or `-EINVAL`.
 pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
-    if sig > 64 {
+    // `i32::MIN` cannot be negated to a process-group id.
+    if sig > 64 || target == i32::MIN {
         return Err(-errno::EINVAL);
     }
     let caller = current_pid();
@@ -845,6 +852,10 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         if uaccess::write_pod(sp, &uframe).is_err() {
             exit_group(11); // SIGSEGV on bad user signal stack
         }
+        // Record the frame so `sigreturn` only accepts kernel-created, outstanding frames.
+        if !with_current_mut(|task| task.sig_frames.push(sp)).unwrap_or(false) {
+            exit_group(11);
+        }
         let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
         frame.sp_el0 = sp;
         frame.regs[0] = u64::from(sig);
@@ -863,10 +874,31 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
 /// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
 pub fn sigreturn(frame: &mut TrapFrame) {
     let sp = frame.sp_el0;
+    // The handler returned through the trampoline, so SP is exactly the frame we pushed.
+    let outstanding = with_current_mut(|task| task.sig_frames.consume(sp).is_ok()).unwrap_or(false);
+    if !outstanding {
+        exit_current(11);
+    }
     let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {
         exit_current(11);
     };
-    *frame = uframe.saved_frame;
+    let saved = uframe.saved_frame;
+    // The frame lives in EL0-writable memory: never ERET to an attacker-chosen PSTATE/PC/SP.
+    if kernel_core::sigframe::validate_user_context(
+        saved.spsr_el1,
+        saved.elr_el1,
+        saved.sp_el0,
+        uaccess::USER_VA_LIMIT,
+    )
+    .is_err()
+    {
+        exit_current(11);
+    }
+    let kernel_esr = frame.esr_el1;
+    let kernel_far = frame.far_el1;
+    *frame = saved;
+    frame.esr_el1 = kernel_esr;
+    frame.far_el1 = kernel_far;
     let _ = with_current_mut(|task| {
         task.sig_mask = uframe.saved_mask;
     });

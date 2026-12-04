@@ -504,52 +504,85 @@ impl VmSpace {
         Some(base)
     }
 
+    /// Validate a user `[addr, addr + len)` range and return page-aligned `(start, end)`.
+    ///
+    /// # Errors
+    /// `-EINVAL` if `addr` is unaligned, the range overflows, or it leaves the user address space.
+    fn checked_user_range(addr: u64, len: u64) -> Result<(u64, u64), i64> {
+        if addr & (PAGE_SIZE as u64 - 1) != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let end = addr
+            .checked_add(len)
+            .and_then(|e| e.checked_next_multiple_of(PAGE_SIZE as u64))
+            .ok_or(-errno::EINVAL)?;
+        if end > crate::arch::uaccess::USER_VA_LIMIT {
+            return Err(-errno::EINVAL);
+        }
+        Ok((addr, end))
+    }
+
+    /// Mapped page addresses in `[start, end)`; cost is bounded by mapped pages, not range size.
+    fn mapped_in(&self, start: u64, end: u64) -> Vec<u64> {
+        self.pages.range(start..end).map(|(&va, _)| va).collect()
+    }
+
     /// Unmap `[addr, addr + len)` and release owned backing physical frames.
-    pub fn munmap(&mut self, addr: u64, len: u64) {
+    ///
+    /// # Errors
+    /// `-EINVAL` for an unaligned, overflowing or out-of-user-space range.
+    pub fn munmap(&mut self, addr: u64, len: u64) -> Result<(), i64> {
         if len == 0 {
-            return;
+            return Err(-errno::EINVAL);
         }
-        let mut page = align_down(addr);
-        let end = align_up(addr.saturating_add(len));
-        while page < end {
+        let (start, end) = Self::checked_user_range(addr, len)?;
+        for page in self.mapped_in(start, end) {
             self.unmap_single(page);
-            page += PAGE_SIZE as u64;
         }
+        Ok(())
     }
 
     /// Update page permissions over `[addr, addr + len)`.
-    pub fn mprotect(&mut self, addr: u64, len: u64, prot_bits: u64) {
+    ///
+    /// # Errors
+    /// `-EINVAL` for an unaligned, overflowing or out-of-user-space range.
+    pub fn mprotect(&mut self, addr: u64, len: u64, prot_bits: u64) -> Result<(), i64> {
         if len == 0 {
-            return;
+            return Ok(());
         }
+        let (start, end) = Self::checked_user_range(addr, len)?;
         let flags = prot_to_flags(prot_bits);
-        let mut page = align_down(addr);
-        let end = align_up(addr.saturating_add(len));
-        while page < end {
-            if let Some(&existing) = self.pages.get(&page) {
-                let next_flags = if existing.flags.contains(MapFlags::NOCACHE) {
-                    flags | MapFlags::NOCACHE
-                } else {
-                    flags
-                };
-                let hw_flags = if existing.cow {
-                    next_flags - MapFlags::WRITE
-                } else {
-                    next_flags
-                };
-                let _ = self.page_table.update_flags(page, hw_flags);
-                self.pages.insert(
-                    page,
-                    VmPage {
-                        pa: existing.pa,
-                        flags: next_flags,
-                        owned: existing.owned,
-                        cow: existing.cow,
-                    },
-                );
-            }
-            page += PAGE_SIZE as u64;
+        for page in self.mapped_in(start, end) {
+            let Some(&existing) = self.pages.get(&page) else {
+                continue;
+            };
+            let next_flags = if existing.flags.contains(MapFlags::NOCACHE) {
+                flags | MapFlags::NOCACHE
+            } else {
+                flags
+            };
+            // A frame still shared after fork() must be privatized before it becomes writable.
+            let cow = existing.cow
+                || (existing.owned
+                    && next_flags.contains(MapFlags::WRITE)
+                    && mm::frame_ref_count(existing.pa) > 1);
+            let hw_flags = if cow {
+                next_flags - MapFlags::WRITE
+            } else {
+                next_flags
+            };
+            let _ = self.page_table.update_flags(page, hw_flags);
+            self.pages.insert(
+                page,
+                VmPage {
+                    pa: existing.pa,
+                    flags: next_flags,
+                    owned: existing.owned,
+                    cow,
+                },
+            );
         }
+        Ok(())
     }
 
     /// Resize or relocate an existing virtual memory mapping (`mremap`).
@@ -634,7 +667,7 @@ impl VmSpace {
             if dst_end > old_addr && new_addr < old_end {
                 return Err(-errno::EINVAL);
             }
-            self.munmap(new_addr, new_len);
+            let _ = self.munmap(new_addr, new_len);
             new_addr
         } else {
             let start = self.mmap_cursor;

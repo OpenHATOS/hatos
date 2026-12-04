@@ -1228,3 +1228,29 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+## 2026-12-04 — Aikido kernel security findings (critical + high)
+
+Fixed ten Aikido pentest findings in `kernel/`:
+
+- `rt_sigreturn` forgery (critical): the kernel now records each signal frame it pushes
+  (`kernel_core::sigframe::SigFrameStack`, per task) and `sigreturn` only accepts an SP matching an
+  outstanding frame, consuming it once. The restored `SPSR` must be EL0t with only NZCV set and
+  `ELR`/`SP` must be below `USER_VA_LIMIT`; otherwise the task gets SIGSEGV. ESR/FAR stay
+  kernel-owned. Limit: a forked child starts with no outstanding frames, so returning from a
+  handler it inherited mid-signal is rejected.
+- Netboot: unauthenticated HTTP initramfs is now compiled in only with
+  `HATOS_ALLOW_INSECURE_NETBOOT=1` (default off). No hash/signature check yet (no SHA-256 crate).
+- ELF parser: all program-header offset arithmetic is checked (`phoff = u64::MAX` returns
+  `Truncated`); regression tests added.
+- `munmap`/`mprotect`: unaligned, overflowing or out-of-user-space ranges return `-EINVAL`; work
+  is proportional to mapped pages (BTreeMap range), not range size.
+- `mprotect` to writable on a fork-shared frame now marks the page copy-on-write instead of
+  granting a writable mapping of the shared frame.
+- `mount` requires `CAP_SYS_ADMIN`; tmpfs `size=` uses checked arithmetic and is clamped to the
+  `/run` cap (`kernel_core::vfs::parse_tmpfs_size`).
+- `kill(i32::MIN)` and `wait4(i32::MIN)` no longer negate (`-EINVAL` / no match).
+- `copy_to_user`: the exception-table entry pointed at the `ldrb`, not the faulting `sttrb`, so a
+  fault on the user store was unhandled; the label now sits on `sttrb`.
+- `sendmsg` SCM_RIGHTS parsing: `cmsg_len` bounds check no longer adds, and the aligned step is
+  checked.

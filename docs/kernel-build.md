@@ -351,7 +351,8 @@ Material limits of the current Rust kernel compared to Linux:
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd;
+                            # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
@@ -387,6 +388,20 @@ writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
 arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
 to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 (`kernel/rust-toolchain.toml`).
+
+## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
+
+The `hatos.net_initrd=IP:PORT/PATH` HTTP/1.0 initramfs download has no authentication or
+integrity check, and the downloaded archive becomes PID 1's filesystem. The kernel therefore
+ignores `hatos.net_initrd` (logging `netboot: ignored ...`) unless it was built with
+`HATOS_ALLOW_INSECURE_NETBOOT=1`:
+
+```sh
+HATOS_ALLOW_INSECURE_NETBOOT=1 just build-rust-kernel-slim   # trusted provisioning LAN only
+```
+
+Default builds never netboot. There is no signature or pinned-hash verification yet (no SHA-256
+dependency is vendored); use the flag only on a trusted provisioning network.
 
 ## Physical Pi deployment (UART chainloader workflow)
 

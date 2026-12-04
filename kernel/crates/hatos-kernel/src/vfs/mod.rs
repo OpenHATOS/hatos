@@ -180,7 +180,8 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
         ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
         ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
         ("tmpfs", "/run") => {
-            let cap = parse_tmpfs_size(data).unwrap_or(RUN_MAX_BYTES);
+            let cap =
+                kernel_core::vfs::parse_tmpfs_size(data, RUN_MAX_BYTES).unwrap_or(RUN_MAX_BYTES);
             vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
             vfs.mounted.insert(MountedFs::RUN);
         }
@@ -188,21 +189,6 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
         _ => return Err(-errno::EINVAL),
     }
     Ok(())
-}
-
-fn parse_tmpfs_size(options: &str) -> Option<u64> {
-    for part in options.split(',') {
-        if let Some(val) = part.strip_prefix("size=") {
-            if let Some(num) = val.strip_suffix('m').or_else(|| val.strip_suffix('M')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024 * 1024);
-            }
-            if let Some(num) = val.strip_suffix('k').or_else(|| val.strip_suffix('K')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024);
-            }
-            return val.parse::<u64>().ok();
-        }
-    }
-    None
 }
 
 /// Underlying open object referenced by a file descriptor.

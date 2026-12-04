@@ -244,7 +244,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().munmap(addr, len);
+        return vm.lock().munmap(addr, len).map_or_else(|e| e, |()| 0);
     }
     0
 }
@@ -260,7 +260,10 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().mprotect(addr, len, prot);
+        return vm
+            .lock()
+            .mprotect(addr, len, prot)
+            .map_or_else(|e| e, |()| 0);
     }
     0
 }

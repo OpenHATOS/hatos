@@ -149,7 +149,21 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
     let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
-    let net_initrd = net::fetch_http_initramfs(&full_cmdline);
+    // Netboot downloads an unauthenticated initramfs that becomes PID 1's filesystem, so it is
+    // compiled in only when the build explicitly sets `HATOS_ALLOW_INSECURE_NETBOOT=1`.
+    let net_initrd = if netboot_allowed(option_env!("HATOS_ALLOW_INSECURE_NETBOOT")) {
+        net::fetch_http_initramfs(&full_cmdline)
+    } else {
+        if full_cmdline
+            .split_whitespace()
+            .any(|tok| tok.starts_with("hatos.net_initrd="))
+        {
+            kprintln!(
+                "netboot: ignored hatos.net_initrd (build lacks HATOS_ALLOW_INSECURE_NETBOOT=1)"
+            );
+        }
+        None
+    };
     let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
         downloaded.as_slice()
     } else if !INITRAMFS.is_empty() {
@@ -177,6 +191,11 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     sched::mark_ready();
     kprintln!("sched: starting PID 1 (/init)");
     sched::run_scheduler_loop(0)
+}
+
+/// True only when the build opted in to insecure (unauthenticated) HTTP netboot.
+fn netboot_allowed(flag: Option<&str>) -> bool {
+    matches!(flag, Some("1" | "true"))
 }
 
 fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {

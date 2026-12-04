@@ -465,6 +465,10 @@ pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u
 }
 
 pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {
+    // Mounting changes the global namespace: require CAP_SYS_ADMIN.
+    if !sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
+        return -errno::EPERM;
+    }
     let Ok(target) = uaccess::read_cstr(target_va, 4096) else {
         return -errno::EFAULT;
     };

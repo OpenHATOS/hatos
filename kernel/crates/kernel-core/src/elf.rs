@@ -59,18 +59,28 @@ pub enum ElfError {
     InvalidSegment,
 }
 
+fn at(base: usize, add: usize) -> Result<usize, ElfError> {
+    base.checked_add(add).ok_or(ElfError::Truncated)
+}
+
 fn read_u16(bytes: &[u8], off: usize) -> Result<u16, ElfError> {
-    let s = bytes.get(off..off + 2).ok_or(ElfError::Truncated)?;
+    let s = bytes
+        .get(off..off.checked_add(2).ok_or(ElfError::Truncated)?)
+        .ok_or(ElfError::Truncated)?;
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
 fn read_u32(bytes: &[u8], off: usize) -> Result<u32, ElfError> {
-    let s = bytes.get(off..off + 4).ok_or(ElfError::Truncated)?;
+    let s = bytes
+        .get(off..off.checked_add(4).ok_or(ElfError::Truncated)?)
+        .ok_or(ElfError::Truncated)?;
     Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 fn read_u64(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
-    let s = bytes.get(off..off + 8).ok_or(ElfError::Truncated)?;
+    let s = bytes
+        .get(off..off.checked_add(8).ok_or(ElfError::Truncated)?)
+        .ok_or(ElfError::Truncated)?;
     Ok(u64::from_le_bytes([
         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
     ]))
@@ -113,7 +123,10 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 
     for idx in 0..usize::from(e_phnum) {
         let ph_off = e_phoff
-            .checked_add(idx * usize::from(e_phentsize))
+            .checked_add(
+                idx.checked_mul(usize::from(e_phentsize))
+                    .ok_or(ElfError::Truncated)?,
+            )
             .ok_or(ElfError::Truncated)?;
         let p_type = read_u32(bytes, ph_off)?;
         if p_type != PT_LOAD {
@@ -122,16 +135,16 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         if segment_count >= MAX_LOAD_SEGMENTS {
             return Err(ElfError::TooManySegments);
         }
-        let p_flags = read_u32(bytes, ph_off + 4)?;
-        let p_offset =
-            usize::try_from(read_u64(bytes, ph_off + 8)?).map_err(|_| ElfError::InvalidSegment)?;
-        let p_vaddr = read_u64(bytes, ph_off + 16)?
+        let p_flags = read_u32(bytes, at(ph_off, 4)?)?;
+        let p_offset = usize::try_from(read_u64(bytes, at(ph_off, 8)?)?)
+            .map_err(|_| ElfError::InvalidSegment)?;
+        let p_vaddr = read_u64(bytes, at(ph_off, 16)?)?
             .checked_add(load_bias)
             .ok_or(ElfError::InvalidSegment)?;
-        let p_filesz =
-            usize::try_from(read_u64(bytes, ph_off + 32)?).map_err(|_| ElfError::InvalidSegment)?;
-        let p_memsz =
-            usize::try_from(read_u64(bytes, ph_off + 40)?).map_err(|_| ElfError::InvalidSegment)?;
+        let p_filesz = usize::try_from(read_u64(bytes, at(ph_off, 32)?)?)
+            .map_err(|_| ElfError::InvalidSegment)?;
+        let p_memsz = usize::try_from(read_u64(bytes, at(ph_off, 40)?)?)
+            .map_err(|_| ElfError::InvalidSegment)?;
 
         if p_filesz > p_memsz {
             return Err(ElfError::InvalidSegment);
@@ -143,7 +156,9 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
             return Err(ElfError::Truncated);
         }
         if p_offset <= e_phoff && e_phoff < file_end {
-            phdr_vaddr = p_vaddr + (e_phoff - p_offset) as u64;
+            phdr_vaddr = p_vaddr
+                .checked_add((e_phoff - p_offset) as u64)
+                .ok_or(ElfError::InvalidSegment)?;
         }
         let seg_end = p_vaddr
             .checked_add(p_memsz as u64)
@@ -215,5 +230,33 @@ mod tests {
     fn rejects_bad_magic() {
         let buf = [0u8; 64];
         assert_eq!(parse(&buf), Err(ElfError::BadMagic));
+    }
+
+    #[test]
+    fn huge_phoff_returns_truncated_without_panic() {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        buf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse(&buf), Err(ElfError::Truncated));
+    }
+
+    #[test]
+    fn near_max_phoff_with_many_headers_does_not_overflow() {
+        let mut buf = vec![0u8; 64];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        buf[32..40].copy_from_slice(&(u64::MAX - 60).to_le_bytes());
+        buf[54..56].copy_from_slice(&u16::MAX.to_le_bytes());
+        buf[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(parse(&buf), Err(ElfError::Truncated));
     }
 }

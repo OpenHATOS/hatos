@@ -14,6 +14,7 @@ pub mod hid;
 pub mod oom;
 pub mod periph;
 pub mod ring;
+pub mod sigframe;
 pub mod thermal;
 pub mod usb_class;
 pub mod v3d;

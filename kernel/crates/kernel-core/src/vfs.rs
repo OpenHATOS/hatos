@@ -727,8 +727,45 @@ impl MemFs {
     }
 }
 
+/// Parse the `size=` option of a tmpfs mount (`k`/`m` suffixes) using checked arithmetic.
+///
+/// Returns `None` when no `size=` option is present. Malformed or overflowing values and values
+/// above `max_bytes` are clamped to `max_bytes`, so a caller can never exceed the mount policy.
+#[must_use]
+pub fn parse_tmpfs_size(options: &str, max_bytes: u64) -> Option<u64> {
+    let val = options.split(',').find_map(|p| p.strip_prefix("size="))?;
+    let (digits, mult) = if let Some(n) = val.strip_suffix(['m', 'M']) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = val.strip_suffix(['k', 'K']) {
+        (n, 1024)
+    } else {
+        (val, 1)
+    };
+    let bytes = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .unwrap_or(max_bytes);
+    Some(bytes.min(max_bytes))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tmpfs_size_is_clamped_and_checked() {
+        const MAX: u64 = 64 << 20;
+        assert_eq!(parse_tmpfs_size("mode=755", MAX), None);
+        assert_eq!(parse_tmpfs_size("size=1m", MAX), Some(1 << 20));
+        assert_eq!(parse_tmpfs_size("a,size=4K", MAX), Some(4096));
+        assert_eq!(parse_tmpfs_size("size=1048576", MAX), Some(1 << 20));
+        assert_eq!(parse_tmpfs_size("size=999999999m", MAX), Some(MAX));
+        assert_eq!(
+            parse_tmpfs_size("size=18446744073709551615m", MAX),
+            Some(MAX)
+        );
+        assert_eq!(parse_tmpfs_size("size=junk", MAX), Some(MAX));
+    }
+
     use super::*;
 
     #[test]
