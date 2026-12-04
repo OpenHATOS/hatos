@@ -33,9 +33,11 @@ pub const fn user_write_permitted(user: bool, read: bool, write: bool, cow: bool
 pub const fn leaf_permits_access(leaf: u64, write: bool, execute: bool) -> bool {
     let ap = (leaf >> 6) & 3;
     leaf & 3 == 3
-        && (ap == 1 || ap == 3)
-        && (!write || ap == 1)
-        && (!execute || leaf & (1 << 54) == 0)
+        && if execute {
+            leaf & (1 << 54) == 0
+        } else {
+            ap == 1 || (ap == 3 && !write)
+        }
 }
 
 /// Translation and permission aborts can race a leaf replacement.
@@ -90,6 +92,10 @@ mod tests {
         assert!(!leaf_permits_access(ro, true, false));
         assert!(!leaf_permits_access(rw | (1 << 54), false, true));
         assert!(leaf_permits_access(ro, false, true));
+        let execute_only = 3 | (2 << 6);
+        assert!(leaf_permits_access(execute_only, false, true));
+        assert!(!leaf_permits_access(execute_only, false, false));
+        assert!(!leaf_permits_access(execute_only | (1 << 54), false, true));
         assert!(!leaf_permits_access(0, false, false));
         assert!(!leaf_permits_access(3, false, false));
         assert!(retryable_abort(4, 1, 100));
