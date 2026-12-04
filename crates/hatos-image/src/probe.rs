@@ -21,6 +21,9 @@ const COMPAT_ALLOWED: u32 = 0x4 | 0x8;
 const INCOMPAT_ALLOWED: u32 = 0x2 | 0x4 | 0x40 | 0x200;
 const INCOMPAT_REQUIRED: u32 = 0x2 | 0x40;
 const RO_COMPAT_ALLOWED: u32 = 0x1 | 0x2 | 0x8 | 0x20 | 0x40 | 0x400;
+/// `metadata_csum`: without it `Ext4Super::checksum_ok` is vacuously true, so
+/// the superblock checksum gate would pass an unchecked volume.
+const RO_COMPAT_REQUIRED: u32 = 0x400;
 /// Journal incompat bits the replay policy accepts: `revoke` and `csum_v3`.
 const JOURNAL_ALLOWED: u32 = 0x1 | 0x10;
 
@@ -278,6 +281,11 @@ pub fn check_data_identity_for(
         return Err(Refusal(format!(
             "HATOS data partition uses unsupported ro_compat features ({}); {reset}",
             bit_names(m.ro_compat & !RO_COMPAT_ALLOWED, &RO_COMPAT_NAMES)
+        )));
+    }
+    if m.ro_compat & RO_COMPAT_REQUIRED != RO_COMPAT_REQUIRED {
+        return Err(Refusal(format!(
+            "HATOS data partition lacks metadata_csum, so its superblock checksum cannot be verified; {reset}"
         )));
     }
     if m.journal_incompat & !JOURNAL_ALLOWED != 0 {

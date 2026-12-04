@@ -134,7 +134,12 @@ cargo fmt --check
 `/tmp`, never a block device). `hatos-image`'s repair tests inject the checker
 and the publication operations to record their order and to fail or "crash" at
 each step; `fsck_default_repairs_a_torn_primary_with_an_outstanding_journal`
-runs the real `e2fsck -f -y`.
+runs the real `e2fsck -f -y` over a journaled directory edit (a rename in
+`/home`) and checks the name after the repair; the acceptance test starts from a
+zeroed directory block and verifies the written-back clone with the real
+`e2fsck -fn`. The boot-partition test runs `fsck.fat -n` on a volume with
+nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
+`build/fixtures/` check to the locked file and refuses hard-link aliases.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes

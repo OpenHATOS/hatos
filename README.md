@@ -308,7 +308,7 @@ desktop distribution.
 - Basic US key map; Boot Protocol USB keyboards and mice only (no USB mass storage or USB audio)
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - QEMU USB CDC-Ethernet is not yet wired in the Rust kernel (full Ethernet, Wi-Fi, OpenSSH, HDMI audio/video, and FAT32 microSD are verified on physical Raspberry Pi 3 B)
-- The SD-image builder (`hatos-image`) is a host tool that needs `e2fsprogs` 1.47.x and a Linux host; it is not yet wired into `just` recipes, no kernel boots from the image yet, and its boot partition holds plain-named files only (no subdirectories)
+- The SD-image builder (`hatos-image`) is a host tool that needs `e2fsprogs` 1.47.x and a Linux host; it is not yet wired into `just` recipes, no kernel boots from the image yet, and its boot partition accepts nested firmware paths such as `overlays/*.dtbo` (checked with `fsck.fat`)
 - Non-PTY SSH stdin streaming of large binary payloads currently stalls; use HTTP or `/data` for bulk transfers (see [kernel build limits](docs/kernel-build.md))
 
 ## Host test notes

@@ -31,6 +31,24 @@ impl ImageLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Unlink the path, but only while it still names the locked inode.
+    ///
+    /// Used by a creator to undo its own `create_new`; a path that was
+    /// replaced meanwhile belongs to someone else and is left alone.
+    ///
+    /// # Errors
+    /// An I/O error other than the path having vanished.
+    pub fn unlink_if_still_named(&self) -> io::Result<bool> {
+        if !names_same_inode(&self.file, &self.path)? {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 fn in_use(path: &Path) -> io::Error {
@@ -99,6 +117,31 @@ pub fn lock_image_with(path: &Path, mut after_open: impl FnMut(u32)) -> io::Resu
         "HATOS image {} changed while locking; retry",
         path.display()
     )))
+}
+
+/// Lock an already open descriptor of `path` (the creator's own `create_new`
+/// descriptor), then check that the path still names it. There is no reopen:
+/// the caller holds the inode it created and must not follow a replacement.
+///
+/// # Errors
+/// [`io::ErrorKind::WouldBlock`] with the in-use message when another open file
+/// description locked the inode first (the caller must then leave the file
+/// alone: it is that other process's now); [`io::ErrorKind::Other`] when the
+/// path no longer names the descriptor's file.
+pub fn lock_open_file(file: File, path: &Path) -> io::Result<ImageLock> {
+    if !try_lock(&file)? {
+        return Err(in_use(path));
+    }
+    if !names_same_inode(&file, path)? {
+        return Err(io::Error::other(format!(
+            "HATOS image {} changed while locking; retry",
+            path.display()
+        )));
+    }
+    Ok(ImageLock {
+        file,
+        path: path.to_path_buf(),
+    })
 }
 
 /// Lock `path` for writing: see [`lock_image_with`].

@@ -19,8 +19,10 @@ count fits a `u32`, and the 29 GiB end lets the table fit a retail 32 GB card.
 ## Host requirements
 
 `e2fsprogs` **1.47.x** (`mke2fs`, `debugfs`, `e2fsck`, `tune2fs`) and
-`dosfstools` (`fsck.fat`, used by tests). `hatos-image` runs `mke2fs -V` and
-refuses any other version with a message naming the requirement.
+`dosfstools` (`fsck.fat`, used by tests). `hatos-image` runs `-V` on `mke2fs`,
+`debugfs` and `e2fsck` and refuses any other version with a message naming the
+requirement, at every entry point that formats or checks a filesystem (`build`,
+`make_ext4`, `fsck` and `fsck --check`), before it changes anything.
 
 ## Commands
 
@@ -46,7 +48,11 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 - `fsck` repairs p4 (see below). `--check` only checks; `--rollback` restores the
   kept original.
 - `extract` copies one partition to a plain file (a bounded, sparse copy), for
-  smokes and for `e2fsck`.
+  smokes and for `e2fsck`. It checks the partition against the image's length
+  first, then opens the output without truncating, and refuses an output that is
+  the image itself (the same inode through any name, hard link or symlink) or
+  not a regular file, before it truncates or writes anything. `fsck` staging
+  files are created exclusively (an existing name or planted link is an error).
 - `probe` prints p4's label, block count, state, feature masks and journal mask,
   and p1's `generation`. `--p1-only` prints only `generation=<id>` and succeeds
   when p4 cannot be probed (for example after a torn superblock).
@@ -61,7 +67,13 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 ## Safety rules
 
 - **One lock.** Every command that writes or repairs takes an `F_OFD_SETLK`
-  write lock over the whole file in one atomic call. `EAGAIN`/`EACCES` means a
+  write lock over the whole file in one atomic call. `build` takes it before it
+  builds anything, so a held lock or a refused image costs no `mke2fs` run and
+  comes before any input error. When `build` creates the image it locks the
+  descriptor it created, never a reopened path, and a failed lock or failed build
+  unlinks the path only while it still names that inode: another builder that
+  locked the new file first owns it, and a replacement is left alone. An existing
+  empty image is a truncated one and is refused without `--reset`. `EAGAIN`/`EACCES` means a
   running VM (QEMU's raw-file locks conflict in both directions) or another
   `hatos-image`: `HATOS image <path> is in use by a running VM or another
   hatos-image; stop it first`. After locking, the path must still name the
@@ -73,12 +85,16 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   else is refused with a message naming `just sd-reset`, which erases `/home`,
   `/var`, `/usr/local` and `/etc/local`.
 - **Every input is validated before the first write:** each prepared partition
-  image against its slot, the root list and data layout, and the `generation`
-  boot input. A failed create leaves no image behind.
+  image is opened once (it must be a regular file no longer than its slot) and
+  the write loop copies at most that validated length from the open handle, so a
+  file replaced or grown afterwards cannot cross into the next partition. The
+  root list, data layout and `generation` boot input are checked too. A failed
+  create leaves no image behind.
 - **The identity check.** Before an update, p4 is probed through
   `hatos-fsprobe`: ext4 magic, a valid superblock checksum, the expected label,
   block size 4096, `blocks × 4096` no larger than p4, features within the shared
-  format plus `recover`, and a journal incompat mask within the replay policy
+  format plus `recover` and **including `metadata_csum`** (without it the
+  superblock checksum cannot be verified, so an unchecked volume is refused), and a journal incompat mask within the replay policy
   (any subset of `revoke` `0x1` and `csum_v3` `0x10`). A foreign or oversized
   volume refuses naming `just sd-reset`; a bad checksum refuses naming
   `just sd-fsck`. A volume that needs recovery or records errors is reported
@@ -101,16 +117,27 @@ the clone, verifies it (a fresh `e2fsck -f -n` exits 0; the MBR and p1–p3 are
 byte-identical; p4 probes `Clean`), then publishes:
 
 1. `fsync(clone)`
-2. `link(image, <image>.pre-fsck.new-<pid>)`
-3. `rename(clone, image)` (the one atomic step)
-4. `rename(<image>.pre-fsck.new-<pid>, <image>.pre-fsck)`
-5. `fsync` of the directory
+2. `link(image, <image>.pre-fsck.new-<pid>)`, then `fsync` of the directory
+   (commit point A: the original is durably reachable under a second name)
+3. `rename(clone, image)` (the one atomic step), then `fsync` of the directory
+   (commit point B: the path names the verified clone)
+4. `rename(<image>.pre-fsck.new-<pid>, <image>.pre-fsck)`, then `fsync` of the
+   directory (commit point C: the rollback is in place)
 
 An existing `<image>.pre-fsck` is never removed before the new one is complete.
-A crash at any step leaves the original image at its path unchanged; the next
-run removes stale staging files of dead processes and finishes an interrupted
-publication (a staged link whose inode differs from the image is the pre-repair
-image and replaces `.pre-fsck`; one that is the image's own inode is removed).
+What a crash leaves, by commit point: before B the image path names the original
+inode, unchanged (the staged link names the same inode and the next run removes
+it); after B and before C the image path names the repaired clone and the
+original is reachable as `<image>.pre-fsck.new-<pid>`, which the next `fsck`
+(not `--check`) or `--rollback` renames over `.pre-fsck`; after C the original is
+`<image>.pre-fsck`. Because the directory is synced after the link and after
+the image rename, a host power loss cannot leave the original without a name.
+The next run removes stale staging files (each is locked first and stays locked
+until it is unlinked) and finishes an interrupted publication. A leftover
+`.pre-fsck.new-*` link is treated as abandoned whatever pid its name carries:
+while a publication runs, its process holds the lock of the image path (the
+original inode before B, the clone after B), so a run that holds the image lock
+knows no publication is active.
 There is no state file and no resume. An `e2fsck` exit of 4 or more publishes
 nothing. `--check` runs the same clone and `e2fsck -f -n` and publishes nothing;
 it never links, renames or unlinks the image, `.pre-fsck` or a staged link, and
@@ -136,8 +163,12 @@ simulate a crash after each step.
 
 ## Known limits
 
-- Boot inputs are plain file names in the FAT root. `fatfs` 0.3 writes the `.`
-  and `..` entries of a created subdirectory with long-name entries in front
-  that dosfstools rejects, so `write_fat32` refuses names with `/` for now.
+- Boot inputs may be nested paths such as `overlays/vc4-kms-v3d.dtbo` (relative,
+  no empty, `.` or `..` component). `fatfs` 0.3.6 writes the `.` and `..`
+  entries of a created directory as long-name entries that dosfstools rejects,
+  so `write_fat32` rewrites them as plain short entries after unmounting (and
+  points `..` of a first-level directory at cluster 0); the result is checked
+  with `fsck.fat -n` in the tests. The recognizer matches only the exact
+  four-entry pattern `fatfs` writes.
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.

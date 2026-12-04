@@ -75,6 +75,61 @@ mod positive {
     }
 
     #[test]
+    fn nested_boot_files_pass_fsck_fat_and_read_back() {
+        let dir = TestDir::new("fatnest");
+        let src = |name: &str, bytes: Vec<u8>| {
+            let p = dir.path(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+        let files = vec![
+            ("kernel8.img".to_owned(), src("k", vec![7; 70_000])),
+            (
+                "overlays/vc4-kms-v3d.dtbo".to_owned(),
+                src("o1", vec![1; 9000]),
+            ),
+            (
+                "overlays/miniuart-bt.dtbo".to_owned(),
+                src("o2", vec![2; 5000]),
+            ),
+            (
+                "overlays/sub/deep.bin".to_owned(),
+                src("o3", vec![3; 40_000]),
+            ),
+            ("bcm2710-rpi-3-b.dtb".to_owned(), src("d", vec![4; 20_000])),
+            (
+                "zlast.txt".to_owned(),
+                src("z", b"after the directories\n".to_vec()),
+            ),
+        ];
+        let out = dir.path("boot.img");
+        write_fat32(&out, 64 * MIB, "HATOS-BOOT", &files).unwrap();
+        // dosfstools must accept the volume (`.`/`..` entries, FAT copies, sizes).
+        let check = std::process::Command::new("fsck.fat")
+            .arg("-n")
+            .arg(&out)
+            .output()
+            .expect("fsck.fat (dosfstools) is a required host tool");
+        assert!(
+            check.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&check.stdout),
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let file = File::open(&out).unwrap();
+        for (name, source) in &files {
+            assert_eq!(
+                read_fat_file(&file, 0, 64 * MIB, name).unwrap(),
+                fs::read(source).unwrap(),
+                "{name}"
+            );
+        }
+        // The first-level `..` names cluster 0 and the entries after `.`/`..` stay reachable
+        // (checked above through `zlast.txt` and the second overlay).
+        assert!(read_fat_file(&file, 0, 64 * MIB, "overlays/missing").is_err());
+    }
+
+    #[test]
     fn fat32_volume_has_type_label_and_files() {
         let dir = TestDir::new("fat");
         let source = dir.path("kernel.src");
@@ -290,6 +345,33 @@ mod positive {
     }
 
     #[test]
+    #[expect(
+        unsafe_code,
+        reason = "set_var is unsafe; nextest runs each test in its own process"
+    )]
+    fn a_competing_host_profile_in_the_environment_changes_nothing() {
+        // A profile that would add resize_inode and dir_index to every volume.
+        let dir = TestDir::new("competing");
+        let competing = dir.path("competing.conf");
+        fs::write(
+            &competing,
+            "[defaults]\n\tbase_features = sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr\n\tblocksize = 1024\n\tinode_size = 128\n[fs_types]\n\thatos = {\n\t\tfeatures = has_journal\n\t}\n",
+        )
+        .unwrap();
+        // SAFETY: this test is the only thread of its nextest process when it sets the variable.
+        unsafe { std::env::set_var("MKE2FS_CONFIG", &competing) };
+        let image = dir.path("v.img");
+        ext4::make_ext4(&[], &image, 16 * MIB, "l", 4).unwrap();
+        let m = ext4::read_masks(&image).unwrap();
+        assert_eq!(
+            (m.compat, m.incompat, m.ro_compat),
+            EXPECTED_MASKS,
+            "the pinned profile won over the environment's"
+        );
+        assert_eq!(m.compat & 0x30, 0, "no resize_inode or dir_index");
+    }
+
+    #[test]
     fn ext4_has_root_ownership_modes_and_links() {
         let dir = TestDir::new("owner");
         let key = dir.path("host_key.src");
@@ -336,6 +418,72 @@ mod positive {
 
 mod negative {
     use super::*;
+
+    #[test]
+    fn make_ext4_refuses_unsupported_tools_before_creating_anything() {
+        let dir = TestDir::new("gate");
+        let out = dir.path("v.img");
+        let e = ext4::make_ext4_gated(
+            || ext4::check_program_with("mke2fs", || Ok("mke2fs 1.46.6 (1-Feb-2023)".to_owned())),
+            &[],
+            &out,
+            16 * MIB,
+            "l",
+            4,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("1.47"), "{e}");
+        assert!(!out.exists(), "nothing was created");
+        for program in ["debugfs", "e2fsck"] {
+            let e = ext4::check_program_with(program, || {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .unwrap_err();
+            assert!(e.to_string().contains(program), "{e}");
+        }
+        assert!(ext4::check_tools().is_ok(), "the host tools are 1.47.x");
+    }
+
+    #[test]
+    fn debugfs_exit_zero_does_not_hide_a_failed_command() {
+        let dir = TestDir::new("debugfs-exit0");
+        let image = dir.path("v.img");
+        ext4::make_ext4(&[], &image, 16 * MIB, "l", 4).unwrap();
+        let script = dir.path("s");
+        fs::write(
+            &script,
+            "sif / uid 0\nsif /nonexistent mode 0100644\nbogus_command\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("debugfs")
+            .args(["-w", "-f"])
+            .arg(&script)
+            .arg(&image)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Whatever the exit status, the transcript names the first failure.
+        let line = ext4::debugfs_script_failure(&text).expect(&text);
+        assert!(line.contains("File not found"), "{line}");
+        assert!(
+            ext4::debugfs_script_failure("debugfs: sif / uid 0\ndebugfs: jo -c\nSetting csum v3\n")
+                .is_none()
+        );
+        assert!(
+            ext4::debugfs_script_failure(
+                "debugfs: jw\njw: No such file or directory while opening journal data file\n"
+            )
+            .is_some()
+        );
+        assert!(
+            ext4::debugfs_script_failure("debugfs: x\ndebugfs: Command not found x\n").is_none()
+        );
+        assert!(ext4::debugfs_script_failure("Command not found x\n").is_some());
+    }
 
     #[test]
     fn non_power_of_two_size_is_rejected() {
@@ -526,7 +674,16 @@ mod negative {
         let dir = TestDir::new("badboot");
         let src = dir.path("s");
         fs::write(&src, "x").unwrap();
-        for name in ["", "../x", "a//b", "./x", "overlays/x.dtbo", ".."] {
+        for name in [
+            "",
+            "../x",
+            "a//b",
+            "./x",
+            "/abs",
+            "dir/",
+            "overlays/../x",
+            "..",
+        ] {
             let r = write_fat32(
                 &dir.path("b.img"),
                 64 * MIB,

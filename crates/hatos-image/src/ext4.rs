@@ -95,14 +95,17 @@ pub fn parse_version(output: &str) -> io::Result<E2fsVersion> {
     Ok(version)
 }
 
-/// Check the installed `mke2fs` through an injected runner of `mke2fs -V`.
+/// Check one tool through an injected runner of `<tool> -V`.
 ///
 /// # Errors
 /// A missing tool or an unsupported version.
-pub fn check_tools_with(run: impl FnOnce() -> io::Result<String>) -> io::Result<E2fsVersion> {
+pub fn check_program_with(
+    program: &str,
+    run: impl FnOnce() -> io::Result<String>,
+) -> io::Result<E2fsVersion> {
     let text = run().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            invalid(format!("mke2fs not found; {REQUIREMENT}"))
+            invalid(format!("{program} not found; {REQUIREMENT}"))
         } else {
             e
         }
@@ -110,19 +113,37 @@ pub fn check_tools_with(run: impl FnOnce() -> io::Result<String>) -> io::Result<
     parse_version(&text)
 }
 
-/// Check the installed `mke2fs` (`mke2fs -V` prints to stderr).
+/// Check the installed `mke2fs` through an injected runner of `mke2fs -V`.
 ///
 /// # Errors
 /// A missing tool or an unsupported version.
-pub fn check_tools() -> io::Result<E2fsVersion> {
-    check_tools_with(|| {
-        let out = Command::new("mke2fs").arg("-V").output()?;
+pub fn check_tools_with(run: impl FnOnce() -> io::Result<String>) -> io::Result<E2fsVersion> {
+    check_program_with("mke2fs", run)
+}
+
+/// Check one installed tool (`<tool> -V` prints to stderr).
+///
+/// # Errors
+/// A missing tool or an unsupported version.
+pub fn check_program(program: &str) -> io::Result<E2fsVersion> {
+    check_program_with(program, || {
+        let out = Command::new(program).arg("-V").output()?;
         Ok(format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ))
     })
+}
+
+/// Check every e2fsprogs tool HATOS runs (`mke2fs`, `debugfs`, `e2fsck`).
+///
+/// # Errors
+/// A missing tool or an unsupported version, naming the requirement.
+pub fn check_tools() -> io::Result<E2fsVersion> {
+    check_program("debugfs")?;
+    check_program("e2fsck")?;
+    check_program("mke2fs")
 }
 
 /// The exact `mke2fs` command for a volume (not yet run).
@@ -231,6 +252,22 @@ pub fn make_ext4(
     label: &str,
     journal_mib: u32,
 ) -> io::Result<()> {
+    make_ext4_gated(check_tools, entries, out, bytes, label, journal_mib)
+}
+
+/// [`make_ext4`] with an injected tool check, run before anything is created.
+///
+/// # Errors
+/// The gate's error, or as [`make_ext4`].
+pub fn make_ext4_gated(
+    gate: impl FnOnce() -> io::Result<E2fsVersion>,
+    entries: &[Entry],
+    out: &Path,
+    bytes: u64,
+    label: &str,
+    journal_mib: u32,
+) -> io::Result<()> {
+    gate()?;
     let parent = out
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -266,7 +303,13 @@ pub fn make_ext4(
     }
     let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
     fs::write(&script_path, script)?;
-    let result = run_debugfs(&["-w", "-f"], &script_path, out);
+    let result = run_debugfs(&["-w", "-f"], &script_path, out).and_then(|text| {
+        debugfs_script_failure(&text).map_or(Ok(()), |line| {
+            Err(io::Error::other(format!(
+                "debugfs ownership pass failed: {line}"
+            )))
+        })
+    });
     let _ = fs::remove_file(&script_path);
     result?;
     verify_ext4(entries, out)
@@ -287,6 +330,26 @@ fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<String
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     ))
+}
+
+/// The first line of a `debugfs -f` transcript that reports a failed command.
+///
+/// `debugfs` exits 0 (and sometimes 1 only for the last command) when a command
+/// in a script fails, so the transcript is the only reliable signal. A failing
+/// command prints a diagnostic right after its `debugfs: <command>` echo.
+#[must_use]
+pub fn debugfs_script_failure(transcript: &str) -> Option<String> {
+    const MARKERS: [&str; 5] = [
+        "File not found",
+        "Command not found",
+        " while ",
+        "Usage:",
+        "No such file",
+    ];
+    transcript
+        .lines()
+        .find(|line| !line.starts_with("debugfs: ") && MARKERS.iter().any(|m| line.contains(m)))
+        .map(str::to_owned)
 }
 
 /// Check every entry of `entries` in the ext4 volume at `image` with `debugfs

@@ -6,7 +6,10 @@
 use std::{
     fs::{self, File},
     io,
-    os::unix::fs::FileExt,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -14,8 +17,9 @@ use std::{
 use hatos_fsprobe::{Ext4Super, seal_superblock};
 
 use crate::{
+    ext4::debugfs_script_failure,
     invalid,
-    lock::lock_image,
+    lock::{ImageLock, lock_image},
     mbr::{Partition, decode_mbr},
     repair::extract_range,
     sparse::{ZeroMode, copy_range},
@@ -40,6 +44,15 @@ pub fn fixtures_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/fixtures")
 }
 
+fn outside(image: &Path) -> io::Error {
+    invalid(format!(
+        "corrupt-for-test only touches images under build/fixtures/, not {}",
+        image.display()
+    ))
+}
+
+/// A cheap early refusal by path, before anything is opened or locked. The
+/// authoritative check is [`check_locked_fixture`], on the locked descriptor.
 fn check_fixture_path(image: &Path) -> io::Result<()> {
     let root = fs::canonicalize(fixtures_dir())
         .map_err(|e| invalid(format!("build/fixtures is not usable: {e}")))?;
@@ -47,10 +60,33 @@ fn check_fixture_path(image: &Path) -> io::Result<()> {
     if real.starts_with(&root) {
         Ok(())
     } else {
-        Err(invalid(format!(
-            "corrupt-for-test only touches images under build/fixtures/, not {}",
-            image.display()
-        )))
+        Err(outside(image))
+    }
+}
+
+/// Validate the **locked descriptor**: a regular file with no other name (an
+/// in-tree hard link of the shared image has two), whose real path, resolved
+/// from the descriptor itself, lies under `build/fixtures/`.
+fn check_locked_fixture(lock: &ImageLock) -> io::Result<()> {
+    let file = lock.file();
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid("corrupt-for-test needs a regular file"));
+    }
+    if meta.nlink() != 1 {
+        return Err(invalid(format!(
+            "{} has {} names; corrupt-for-test refuses hard-link aliases",
+            lock.path().display(),
+            meta.nlink()
+        )));
+    }
+    let root = fs::canonicalize(fixtures_dir())
+        .map_err(|e| invalid(format!("build/fixtures is not usable: {e}")))?;
+    let real = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    if real.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(outside(lock.path()))
     }
 }
 
@@ -68,11 +104,16 @@ fn read_superblock(file: &File, p4: &Partition) -> io::Result<[u8; 1024]> {
 pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
     check_fixture_path(image)?;
     let lock = lock_image(image)?;
+    check_locked_fixture(&lock)?;
     let file = lock.file();
     let mut sector = [0_u8; 512];
     file.read_exact_at(&mut sector, 0)?;
     let p4 =
         decode_mbr(&sector).ok_or_else(|| invalid("the image has no HATOS partition table"))?[3];
+    // Every edit below lands inside p4, and p4 inside the file.
+    if p4.end() > file.metadata()?.len() {
+        return Err(invalid("partition 4 extends past the end of the image"));
+    }
     match op {
         CorruptOp::ErrorState => {
             let mut sb = read_superblock(file, &p4)?;
@@ -94,7 +135,8 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             let parsed = Ext4Super::parse(&sb).map_err(io::Error::other)?;
             let backup_block =
                 u64::from(parsed.first_data_block) + u64::from(parsed.blocks_per_group);
-            if backup_block >= parsed.blocks {
+            let backup_end = (backup_block + 1) * u64::from(parsed.block_size);
+            if backup_block >= parsed.blocks || backup_end > p4.len() {
                 return Err(invalid(
                     "the volume has a single block group, so no backup superblock to tear from",
                 ));
@@ -116,6 +158,7 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
                 image,
                 &format!(".corrupt-{}.p4", std::process::id()),
             );
+            // Exclusive creation: an existing name (or a link planted there) is an error.
             extract_range(file, &p4, &work)?;
             let result = (|| {
                 let output = Command::new("debugfs")
@@ -128,6 +171,15 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
                         "debugfs failed: {}",
                         String::from_utf8_lossy(&output.stderr)
                     )));
+                }
+                // Exit status 0 does not mean every command worked.
+                let transcript = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if let Some(line) = debugfs_script_failure(&transcript) {
+                    return Err(io::Error::other(format!("debugfs script failed: {line}")));
                 }
                 let edited = File::open(&work)?;
                 copy_range(&edited, 0, file, p4.offset(), p4.len(), ZeroMode::Punch)

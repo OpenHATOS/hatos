@@ -236,24 +236,44 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
 }
 
 /// Remove `{image}.fsck-<pid>*` staging files of processes that are gone.
+///
+/// Each file is locked first and stays locked until it is unlinked, so a file
+/// that another process still holds is never removed from under it.
 fn remove_stale_staging(image: &Path) -> io::Result<()> {
-    for (path, pid, rest) in staged(image, ".fsck-")? {
+    for (path, pid, _rest) in staged(image, ".fsck-")? {
         if pid == std::process::id() || pid_alive(pid) {
             continue;
         }
-        if rest.is_empty() && lock_image(&path).is_err() {
-            continue; // another process still holds the clone's lock
-        }
+        let Ok(guard) = lock_image(&path) else {
+            continue; // another process still holds it, or it is not lockable
+        };
         let _ = fs::remove_file(&path);
+        drop(guard);
     }
     Ok(())
 }
 
-/// Pending rollback links of dead processes: `{image}.pre-fsck.new-<pid>`.
+/// Remove this process's own leftovers (`{image}.fsck-<mypid>` and its `.p4`).
+/// The caller holds the image lock, and a live process owns its pid exclusively,
+/// so anything under these names is abandoned (a reused pid, or an earlier call
+/// in this process that crashed).
+fn remove_own_staging(staging: &Staging) {
+    for path in [&staging.clone, &staging.p4] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Pending rollback links: `{image}.pre-fsck.new-<pid>`.
+///
+/// The caller holds the image lock. A publisher keeps the lock of the original
+/// inode until its image rename and the lock of the new inode (the clone) after
+/// it, so no other process can hold the image lock while a publication is in
+/// progress: every link found is abandoned, whatever its pid names (a pid may
+/// have been reused, or be this process's own earlier call).
 fn pending_links(image: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(staged(image, ".pre-fsck.new-")?
         .into_iter()
-        .filter(|(_, pid, rest)| rest.is_empty() && *pid != std::process::id() && !pid_alive(*pid))
+        .filter(|(_, _, rest)| rest.is_empty())
         .map(|(path, ..)| path)
         .collect())
 }
@@ -289,11 +309,15 @@ fn p4_of(file: &File) -> io::Result<Partition> {
     Ok(decode_mbr(&sector).ok_or_else(bad_table)?[3])
 }
 
-/// Copy partition `part` (`1..=4`) of `image` to the new plain file `out`
-/// (sparse, bounded to the partition).
+/// Copy partition `part` (`1..=4`) of `image` to the plain file `out`
+/// (sparse, bounded to the partition). An existing regular file is
+/// overwritten, but never the image itself (the same inode, through any name
+/// or hard link) and never anything that is not a regular file.
 ///
 /// # Errors
-/// An unknown partition, a missing table, or an I/O error.
+/// An unknown partition, a missing table, a source shorter than the partition,
+/// an output that aliases the source, or an I/O error. Nothing is created or
+/// truncated before these checks pass.
 pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()> {
     let mut sector = [0_u8; 512];
     std::os::unix::fs::FileExt::read_exact_at(image, &mut sector, 0)?;
@@ -301,28 +325,61 @@ pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()
     let p = *parts
         .get(part.wrapping_sub(1))
         .ok_or_else(|| invalid("partition must be 1 to 4"))?;
-    extract_range(image, &p, out)
+    extract_to(image, &p, out, false)
 }
 
-/// Copy `p`'s range of `image` to the new plain file `out`.
+/// Copy `p`'s range of `image` to the **new** plain file `out` (created
+/// exclusively with mode 0600, so an existing name, symlink or alias is an error).
 ///
 /// # Errors
-/// An I/O error or an image shorter than the partition.
+/// An existing `out`, an image shorter than the partition, or an I/O error.
 pub fn extract_range(image: &File, p: &Partition, out: &Path) -> io::Result<()> {
-    let target = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(out)?;
-    target.set_len(p.len())?;
-    let available = image.metadata()?.len();
-    if p.end() > available {
+    extract_to(image, p, out, true)
+}
+
+fn extract_to(image: &File, p: &Partition, out: &Path, exclusive: bool) -> io::Result<()> {
+    // Bounds first: a short source must not cost the destination anything.
+    let source = image.metadata()?;
+    if p.end() > source.len() {
         return Err(invalid(
             "the image is shorter than its partition table says",
         ));
     }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true);
+    }
+    // No `truncate`: the alias check below comes before any byte is destroyed.
+    let target = options.open(out)?;
+    let meta = target.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "{} is not a regular file; refusing to write a partition into it",
+            out.display()
+        )));
+    }
+    if (meta.dev(), meta.ino()) == (source.dev(), source.ino()) {
+        return Err(invalid(format!(
+            "{} is the image itself (or a link to it); refusing to overwrite the source",
+            out.display()
+        )));
+    }
+    target.set_len(0)?;
+    target.set_len(p.len())?;
     copy_range(image, p.offset(), &target, 0, p.len(), ZeroMode::Skip)
+}
+
+/// [`extract_range`] over a staging name this run owns: an earlier copy is removed first.
+fn extract_fresh(image: &File, p: &Partition, out: &Path) -> io::Result<()> {
+    match fs::remove_file(out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    extract_range(image, p, out)
 }
 
 /// Staging bookkeeping for cleanup after a failure.
@@ -396,6 +453,7 @@ fn fsck_locked(
 ) -> io::Result<RepairOutcome> {
     // Step 1: stale staging files, then (not for --check) an interrupted publication.
     remove_stale_staging(image)?;
+    remove_own_staging(staging);
     let mut notice = None;
     if mode == RepairMode::Check {
         if !pending_links(image)?.is_empty() {
@@ -426,7 +484,7 @@ fn fsck_locked(
     // Step 3: p4 as a plain file, checked or repaired there, so no offset or
     // geometry can reach outside p4.
     let p4 = p4_of(clone)?;
-    extract_range(clone, &p4, &staging.p4)?;
+    extract_fresh(clone, &p4, &staging.p4)?;
     let checker_mode = if mode == RepairMode::Check {
         CheckerMode::Check
     } else {
@@ -452,7 +510,7 @@ fn fsck_locked(
     fs.step_done(4)?;
 
     // Step 5: verify the clone.
-    extract_range(clone, &p4, &staging.p4)?;
+    extract_fresh(clone, &p4, &staging.p4)?;
     let verify = run_e2fsck(&staging.p4, CheckerMode::Check)?;
     if verify != 0 {
         return Err(io::Error::other(format!(
@@ -473,16 +531,24 @@ fn fsck_locked(
     fs.step_done(5)?;
 
     // Step 6: publish. An existing `.pre-fsck` is never removed or replaced
-    // before the new image is in place.
+    // before the new image is in place, and each commit point is made durable
+    // before the next step: the staged rollback link (so a power loss after the
+    // image rename still finds the original), then the image rename, then the
+    // rollback rename.
     fs.fsync_file(clone)?;
     fs.link(image, &staging.link)?;
     staging.linked = true;
+    fs.fsync_dir(parent_of(image))?;
     if let Err(e) = fs.rename(&staging.clone, image) {
-        let _ = fs.unlink(&staging.link);
-        staging.linked = false;
+        // A real crash cannot clean up; the next run drops the link that names the image's own inode.
+        if !is_crash(&e) {
+            let _ = fs.unlink(&staging.link);
+            staging.linked = false;
+        }
         return Err(e);
     }
     staging.published = true;
+    fs.fsync_dir(parent_of(image))?;
     fs.rename(&staging.link, pre_fsck).map_err(|e| {
         if is_crash(&e) {
             return e;
@@ -492,6 +558,7 @@ fn fsck_locked(
             format!("the repaired image is published but its rollback is not in place ({e}); the next just sd-fsck or just sd-fsck-rollback finishes it"),
         )
     })?;
+    staging.linked = false;
     fs.fsync_dir(parent_of(image))?;
     // Step 7: the locks drop with the handles; the caller removes the `.p4` copy.
     Ok(RepairOutcome::Repaired { checker_exit: exit })
@@ -510,10 +577,27 @@ fn rollback(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Resul
     Ok(RepairOutcome::RolledBack)
 }
 
-/// `fsck` with the real checker and filesystem.
+/// [`fsck_real`] with an injected tool check, run before the image is touched
+/// (and not at all for a rollback, which runs no tool).
 ///
 /// # Errors
-/// As [`fsck`].
-pub fn fsck_real(image: &Path, mode: RepairMode) -> io::Result<RepairOutcome> {
+/// The gate's error, or as [`fsck`].
+pub fn fsck_real_gated(
+    image: &Path,
+    mode: RepairMode,
+    gate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<RepairOutcome> {
+    if mode != RepairMode::Rollback {
+        gate()?;
+    }
     fsck(image, mode, real_e2fsck, &mut RealFs)
+}
+
+/// `fsck` with the real checker and filesystem, after checking that the
+/// installed e2fsprogs is the supported 1.47.x.
+///
+/// # Errors
+/// An unsupported or missing e2fsprogs, or as [`fsck`].
+pub fn fsck_real(image: &Path, mode: RepairMode) -> io::Result<RepairOutcome> {
+    fsck_real_gated(image, mode, || crate::ext4::check_tools().map(|_| ()))
 }

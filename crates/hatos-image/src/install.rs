@@ -9,7 +9,7 @@ use std::{
 
 use crate::{
     EntryKind, check_root_entries, ext4, fat, invalid,
-    lock::{ImageLock, lock_image},
+    lock::{ImageLock, lock_image, lock_open_file},
     mbr::{PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
     probe::{DATA_LABEL, check_data_identity_for, probe_data},
     read_layout, read_list,
@@ -113,10 +113,26 @@ fn random<const N: usize>() -> [u8; N] {
     bytes
 }
 
-fn check_slot(name: &str, path: &Path, slot: &Partition) -> io::Result<u64> {
-    let len = fs::metadata(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("{name} input {}: {e}", path.display())))?
-        .len();
+/// A validated input: the open regular file and the length that was checked.
+/// The write loop reads exactly `len` bytes from this handle, so a file that is
+/// replaced or grows after validation cannot reach beyond its slot.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    pub(crate) file: File,
+    pub(crate) len: u64,
+}
+
+fn open_slot(name: &str, path: &Path, slot: &Partition) -> io::Result<Slot> {
+    let file = File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{name} input {}: {e}", path.display())))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "{name} input {} is not a regular file",
+            path.display()
+        )));
+    }
+    let len = meta.len();
     if len > slot.len() {
         return Err(invalid(format!(
             "{name} input {} is {len} bytes but its partition holds {} bytes",
@@ -124,10 +140,17 @@ fn check_slot(name: &str, path: &Path, slot: &Partition) -> io::Result<u64> {
             slot.len()
         )));
     }
-    Ok(len)
+    Ok(Slot { file, len })
 }
 
-fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<()> {
+/// The validated boot, root and swap inputs.
+struct Slots {
+    boot: Slot,
+    root: Slot,
+    swap: Slot,
+}
+
+fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<Slots> {
     if !inputs
         .boot_files
         .iter()
@@ -145,91 +168,87 @@ fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<()> {
             )));
         }
     }
-    check_slot("boot", &inputs.boot, &parts[0])?;
-    check_slot("root", &inputs.root, &parts[1])?;
-    check_slot("swap", &inputs.swap, &parts[2])?;
+    let slots = Slots {
+        boot: open_slot("boot", &inputs.boot, &parts[0])?,
+        root: open_slot("root", &inputs.root, &parts[1])?,
+        swap: open_slot("swap", &inputs.swap, &parts[2])?,
+    };
     check_root_entries(&read_list(&inputs.rootfs_list)?)?;
     read_layout(&inputs.data_layout)?;
-    Ok(())
+    Ok(slots)
 }
 
 /// Open and lock `image`, creating it empty when it does not exist.
 /// Returns the lock and whether this call created the file.
+///
+/// A creator locks the descriptor it created, never a reopened path, and a
+/// failed lock never unlinks anything: when another builder locked the new
+/// inode first, the file is theirs.
 fn open_locked(image: &Path) -> io::Result<(ImageLock, bool)> {
-    let created = match OpenOptions::new().write(true).create_new(true).open(image) {
-        Ok(_) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
-        Err(e) => return Err(e),
-    };
-    match lock_image(image) {
-        Ok(lock) => Ok((lock, created)),
-        Err(e) => {
-            if created {
-                let _ = fs::remove_file(image);
-            }
-            Err(e)
+    open_locked_with(image, || {})
+}
+
+/// [`open_locked`] with a hook between the exclusive create and the lock
+/// (tests start the second builder there).
+pub(crate) fn open_locked_with(
+    image: &Path,
+    after_create: impl FnOnce(),
+) -> io::Result<(ImageLock, bool)> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(image)
+    {
+        Ok(file) => {
+            after_create();
+            lock_open_file(file, image).map(|lock| (lock, true))
         }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            lock_image(image).map(|lock| (lock, false))
+        }
+        Err(e) => Err(e),
     }
 }
 
-/// Write `slots` (partition, source image) into `file`; for an update each
-/// range is punched first so stale bytes are zeroed.
-fn write_slots(file: &File, slots: &[(Partition, &Path)], punch_first: bool) -> io::Result<()> {
+/// Write `slots` (partition, source handle, validated length) into `file`; for
+/// an update each range is punched first so stale bytes are zeroed.
+pub(crate) fn write_slots(
+    file: &File,
+    slots: &[(Partition, &Slot)],
+    punch_first: bool,
+) -> io::Result<()> {
     for (part, source) in slots {
         if punch_first {
             punch(file, part.offset(), part.len())?;
         }
-        let src = File::open(source)?;
-        let len = src.metadata()?.len();
-        copy_range(&src, 0, file, part.offset(), len, ZeroMode::Skip)?;
+        copy_range(
+            &source.file,
+            0,
+            file,
+            part.offset(),
+            source.len,
+            ZeroMode::Skip,
+        )?;
     }
     Ok(())
 }
 
-/// Install the prepared inputs into `image` as described in the module docs,
-/// against an explicit partition table, reporting warnings through `warn`.
-///
-/// Fixed order: lock → read the existing MBR and length → [`decide_with`] →
-/// validate every input and list → for an update, probe and check p4 →
-/// for a create or reset, build the data partition → write. An update writes
-/// p1–p3 only: the write loop never receives p4.
-///
-/// # Errors
-/// A held lock, a refusal, an invalid input, or an I/O error.
-pub fn install_with(
-    parts: &[Partition; 4],
-    image: &Path,
-    size: u64,
-    reset: bool,
-    inputs: &Inputs,
-    make_data: impl FnOnce() -> io::Result<PathBuf>,
-    warn: &mut dyn FnMut(&str),
-) -> io::Result<Outcome> {
-    let (lock, created) = open_locked(image)?;
-    let result = install_locked(parts, &lock, size, reset, inputs, make_data, warn, created);
-    if result.is_err() && created {
-        let _ = fs::remove_file(image);
-    }
-    result
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one fixed-order pipeline with its injected pieces"
-)]
-fn install_locked(
+/// What the locked image allows.
+fn plan_locked(
     parts: &[Partition; 4],
     lock: &ImageLock,
     size: u64,
     reset: bool,
-    inputs: &Inputs,
-    make_data: impl FnOnce() -> io::Result<PathBuf>,
-    warn: &mut dyn FnMut(&str),
     created: bool,
-) -> io::Result<Outcome> {
+    data_label: &str,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Plan> {
     let file = lock.file();
     let len = file.metadata()?.len();
-    let existing = if created || len == 0 {
+    // An existing empty image is a truncated one (refused without --reset); only
+    // a file this call created is a fresh create.
+    let existing = if created {
         None
     } else {
         let mut sector = [0_u8; 512];
@@ -244,65 +263,109 @@ fn install_locked(
             lock.path().display()
         )));
     }
-    validate_inputs(parts, inputs)?;
-    let data = match plan {
-        Plan::Update => {
-            let id = probe_data(file, &parts[3])?;
-            match check_data_identity_for(&id, &parts[3], &inputs.data_label) {
-                Ok(Some(warning)) => warn(&warning.to_string()),
-                Ok(None) => {}
-                Err(refusal) => {
-                    return Err(invalid(format!(
-                        "HATOS image {} refused: {refusal}",
-                        lock.path().display()
-                    )));
-                }
+    if plan == Plan::Update {
+        let id = probe_data(file, &parts[3])?;
+        match check_data_identity_for(&id, &parts[3], data_label) {
+            Ok(Some(warning)) => warn(&warning.to_string()),
+            Ok(None) => {}
+            Err(refusal) => {
+                return Err(invalid(format!(
+                    "HATOS image {} refused: {refusal}",
+                    lock.path().display()
+                )));
             }
-            None
         }
-        Plan::Create | Plan::Reset => {
-            let data = make_data()?;
-            check_slot("data", &data, &parts[3])?;
-            Some(data)
-        }
-        Plan::Refuse(_) => unreachable!("handled above"),
-    };
-    let boot: &Path = &inputs.boot;
-    let root: &Path = &inputs.root;
-    let swap: &Path = &inputs.swap;
-    match data {
-        None => {
+    }
+    Ok(plan)
+}
+
+/// Validate the inputs, build p4 when the plan needs it, and write.
+fn write_locked(
+    parts: &[Partition; 4],
+    lock: &ImageLock,
+    plan: &Plan,
+    size: u64,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<Outcome> {
+    let file = lock.file();
+    let slots = validate_inputs(parts, inputs)?;
+    match plan {
+        Plan::Update => {
             // p4 is not in the list the write loop receives.
             write_slots(
                 file,
-                &[(parts[0], boot), (parts[1], root), (parts[2], swap)],
+                &[
+                    (parts[0], &slots.boot),
+                    (parts[1], &slots.root),
+                    (parts[2], &slots.swap),
+                ],
                 true,
             )?;
             file.sync_all()?;
             Ok(Outcome::Updated)
         }
-        Some(data) => {
+        Plan::Create | Plan::Reset => {
+            let data_path = make_data()?;
+            let data = open_slot("data", &data_path, &parts[3])?;
             file.set_len(0)?;
             file.set_len(size)?;
             file.write_all_at(&encode_mbr(parts, u32::from_le_bytes(random::<4>())), 0)?;
             write_slots(
                 file,
                 &[
-                    (parts[0], boot),
-                    (parts[1], root),
-                    (parts[2], swap),
+                    (parts[0], &slots.boot),
+                    (parts[1], &slots.root),
+                    (parts[2], &slots.swap),
                     (parts[3], &data),
                 ],
                 false,
             )?;
             file.sync_all()?;
-            Ok(if plan == Plan::Reset {
+            Ok(if *plan == Plan::Reset {
                 Outcome::Reset
             } else {
                 Outcome::Created
             })
         }
+        Plan::Refuse(_) => unreachable!("refusals return before the write"),
     }
+}
+
+/// Remove an image this call created when the run failed, but only while the
+/// path still names the inode this call locked.
+fn undo_create(lock: &ImageLock, created: bool) {
+    if created {
+        let _ = lock.unlink_if_still_named();
+    }
+}
+
+/// Install the prepared inputs into `image` as described in the module docs,
+/// against an explicit partition table, reporting warnings through `warn`.
+///
+/// Fixed order: lock → read the existing MBR and length → [`decide_with`] →
+/// for an update, probe and check p4 → validate every input and list → for a
+/// create or reset, build the data partition → write. An update writes
+/// p1–p3 only: the write loop never receives p4.
+///
+/// # Errors
+/// A held lock, a refusal, an invalid input, or an I/O error.
+pub fn install_with(
+    parts: &[Partition; 4],
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Outcome> {
+    let (lock, created) = open_locked(image)?;
+    let result = plan_locked(parts, &lock, size, reset, created, &inputs.data_label, warn)
+        .and_then(|plan| write_locked(parts, &lock, &plan, size, inputs, make_data));
+    if result.is_err() {
+        undo_create(&lock, created);
+    }
+    result
 }
 
 /// [`install_with`] for the real 32 GiB layout, printing warnings to stderr.
@@ -356,9 +419,9 @@ impl BuildArgs {
 
 /// Build every slot image next to the image and install them.
 ///
-/// The slot images are prepared before the lock is taken (they are temporary
-/// files beside the image, never in `/tmp`); the lock, the checks and the
-/// writes happen in [`install_with`].
+/// The image lock is taken first and held to the end, so a refusal (a held
+/// lock, a foreign partition table or data partition) costs no build. The slot
+/// images are temporary files beside the image, never in `/tmp`.
 ///
 /// # Errors
 /// Missing `e2fsprogs`, an invalid input, a held lock, a refusal, or an I/O error.
@@ -370,26 +433,54 @@ pub fn run_build(
     warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
     ext4::check_tools()?;
-    let root_entries = read_list(&args.rootfs_list)?;
-    check_root_entries(&root_entries)?;
-    let data_layout = read_layout(&args.data_layout)?;
     let work_dir = args
         .image
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(work_dir)?;
+    let (lock, created) = open_locked(&args.image)?;
+    let result = (|| {
+        let plan = plan_locked(
+            parts,
+            &lock,
+            size,
+            args.reset,
+            created,
+            &args.data_label,
+            warn,
+        )?;
+        build_and_write(args, parts, size, journal_mib, work_dir, &lock, &plan)
+    })();
+    if result.is_err() {
+        undo_create(&lock, created);
+    }
+    result
+}
+
+fn build_and_write(
+    args: &BuildArgs,
+    parts: &[Partition; 4],
+    size: u64,
+    journal_mib: u32,
+    work_dir: &Path,
+    lock: &ImageLock,
+    plan: &Plan,
+) -> io::Result<Outcome> {
+    let root_entries = read_list(&args.rootfs_list)?;
+    check_root_entries(&root_entries)?;
+    let data_layout = read_layout(&args.data_layout)?;
+    if !args.boot_files.iter().any(|(n, _)| n == "generation") {
+        return Err(invalid(
+            "boot inputs must include generation=PATH (the selected kernel's generation file)",
+        ));
+    }
     let work = tempfile::Builder::new()
         .prefix(".hatos-image-")
         .tempdir_in(work_dir)?;
     let boot = work.path().join("boot.img");
     let root = work.path().join("root.img");
     let swap = work.path().join("swap.img");
-    if !args.boot_files.iter().any(|(n, _)| n == "generation") {
-        return Err(invalid(
-            "boot inputs must include generation=PATH (the selected kernel's generation file)",
-        ));
-    }
     fat::write_fat32(&boot, parts[0].len(), "HATOS-BOOT", &args.boot_files)?;
     ext4::make_ext4(
         &root_entries,
@@ -425,13 +516,5 @@ pub fn run_build(
         ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
         Ok(data_path)
     };
-    install_with(
-        parts,
-        &args.image,
-        size,
-        args.reset,
-        &inputs,
-        make_data,
-        warn,
-    )
+    write_locked(parts, lock, plan, size, &inputs, make_data)
 }

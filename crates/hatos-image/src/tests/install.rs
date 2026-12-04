@@ -9,7 +9,10 @@ use hatos_fsprobe::{Ext4Super, seal_journal_superblock, seal_superblock};
 use super::support::{Env, MIB, TestDir, dead_pid, env, env_with, ofd_lock, peek, poke};
 use crate::{
     ext4,
-    install::{Inputs, Outcome, Plan, decide, decide_with, install_with},
+    install::{
+        Inputs, Outcome, Plan, Slot, decide, decide_with, install_with, open_locked_with,
+        run_build, write_slots,
+    },
     lock::{lock_image, lock_image_with},
     mbr::{PartKind, Partition, decode_mbr, encode_mbr, layout},
     probe::{
@@ -626,6 +629,194 @@ mod negative {
             run_install(&env, false, &inputs).unwrap().0,
             Outcome::Updated
         );
+    }
+
+    #[test]
+    fn a_builder_that_loses_the_creation_race_leaves_the_winners_image_alone() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = TestDir::new("create-race");
+        let path = dir.path("hatos-sd.img");
+        let mut winner = None;
+        // Between our create_new and our lock another builder opens and locks the new inode.
+        let e = open_locked_with(&path, || {
+            let other = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            ofd_lock(&other, libc::F_WRLCK, 0, 0);
+            winner = Some(other);
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::WouldBlock);
+        assert!(e.to_string().contains("in use"), "{e}");
+        let winner = winner.unwrap();
+        assert!(path.exists(), "the loser never unlinks the winner's image");
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            winner.metadata().unwrap().ino()
+        );
+        // The winner proceeds to write; its image is complete and intact.
+        std::io::Write::write_all(&mut &winner, b"winner").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"winner");
+    }
+
+    #[test]
+    fn a_creator_does_not_follow_or_remove_a_replacement_inode() {
+        let dir = TestDir::new("create-replaced");
+        let path = dir.path("hatos-sd.img");
+        let e = open_locked_with(&path, || {
+            let other = dir.path("other");
+            fs::write(&other, "replacement").unwrap();
+            fs::rename(other, &path).unwrap();
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("changed while locking"), "{e}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "replacement",
+            "the replacement is not ours to remove or write"
+        );
+        // Undoing a create only unlinks the inode that was locked.
+        let lock = lock_image(&path).unwrap();
+        let swapped = dir.path("swapped");
+        fs::write(&swapped, "newer").unwrap();
+        fs::rename(&swapped, &path).unwrap();
+        assert!(!lock.unlink_if_still_named().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "newer");
+        drop(lock);
+        let lock = lock_image(&path).unwrap();
+        assert!(lock.unlink_if_still_named().unwrap());
+        assert!(!path.exists());
+        assert!(!lock.unlink_if_still_named().unwrap(), "already gone");
+    }
+
+    #[test]
+    fn a_failed_first_create_removes_only_its_own_image() {
+        let env = env("create-fail");
+        let mut inputs = fake_inputs(&env);
+        inputs.root = env.dir.path("no-such-root.img");
+        assert!(run_install(&env, false, &inputs).is_err());
+        assert!(!env.image().exists(), "the created empty image is removed");
+        // An image that already existed (empty) is refused and kept.
+        fs::write(env.image(), b"").unwrap();
+        let inputs = fake_inputs(&env);
+        let e = run_install(&env, false, &inputs).unwrap_err();
+        assert!(e.to_string().contains("partition table"), "{e}");
+        assert!(env.image().exists());
+    }
+
+    #[test]
+    fn an_existing_empty_image_needs_reset() {
+        let env = env("empty-existing");
+        fs::write(env.image(), b"").unwrap();
+        let inputs = fake_inputs(&env);
+        let e = run_install(&env, false, &inputs).unwrap_err();
+        assert!(e.to_string().contains("sd-reset"), "{e}");
+        assert_eq!(fs::metadata(env.image()).unwrap().len(), 0);
+        assert_eq!(run_install(&env, true, &inputs).unwrap().0, Outcome::Reset);
+    }
+
+    #[test]
+    fn lock_refusal_comes_before_input_errors_and_costs_no_build() {
+        let env = env("lock-first");
+        env.build().unwrap();
+        let before = env.hash();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(env.image())
+            .unwrap();
+        ofd_lock(&holder, libc::F_WRLCK, 0, 0);
+        let mut args = env.args.clone();
+        fs::write(&args.rootfs_list, "dir /home/x 755 0 0\n").unwrap(); // would be an input error
+        let e = run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::WouldBlock, "{e}");
+        assert_eq!(env.hash(), before);
+        // A foreign p4 refuses before any slot image is built.
+        drop(holder);
+        args.rootfs_list = env.dir.path("rootfs-good.list");
+        fs::write(&args.rootfs_list, "dir /etc 755 0 0\n").unwrap();
+        edit_superblock(&env, |sb| sb[0x78..0x7e].copy_from_slice(b"other\0"));
+        let e = run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("refused"), "{e}");
+        assert!(
+            !fs::read_dir(&env.dir.0).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".hatos-image-")),
+            "a refusal builds nothing"
+        );
+    }
+
+    #[test]
+    fn slot_writes_are_bounded_by_the_validated_length() {
+        let dir = TestDir::new("slot-bound");
+        let image = dir.path("image");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&image)
+            .unwrap();
+        file.set_len(8 * MIB).unwrap();
+        // The input grew after validation: only the validated 4096 bytes are copied.
+        let grown = dir.path("grown");
+        fs::write(&grown, vec![0x77_u8; 1 << 20]).unwrap();
+        let slot = Slot {
+            file: File::open(&grown).unwrap(),
+            len: 4096,
+        };
+        let part = Partition {
+            start_lba: 8,
+            sectors: 8192,
+            kind: PartKind::Linux,
+        };
+        write_slots(&file, &[(part, &slot)], false).unwrap();
+        assert_eq!(peek(&image, part.offset(), 4096), vec![0x77; 4096]);
+        assert_eq!(peek(&image, part.offset() + 4096, 4096), vec![0; 4096]);
+        assert_eq!(
+            peek(&image, part.end(), 4096),
+            vec![0; 4096],
+            "nothing past the slot"
+        );
+    }
+
+    #[test]
+    fn inputs_must_be_regular_files() {
+        let env = env("not-regular");
+        env.build().unwrap();
+        let before = env.hash();
+        let mut inputs = fake_inputs(&env);
+        inputs.root = env.dir.0.clone(); // a directory
+        let e = run_install(&env, false, &inputs).unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
+        assert_eq!(env.hash(), before, "no slot was punched");
+    }
+
+    #[test]
+    fn p4_without_metadata_csum_is_refused_and_the_image_unchanged() {
+        let env = env("no-csum");
+        env.build().unwrap();
+        edit_superblock(&env, |sb| {
+            let ro = u32::from_le_bytes(sb[0x64..0x68].try_into().unwrap()) & !0x400;
+            sb[0x64..0x68].copy_from_slice(&ro.to_le_bytes());
+        });
+        // Without metadata_csum the superblock checksum is vacuously "ok" ...
+        let id = probe_data(&File::open(env.image()).unwrap(), &env.parts[3]).unwrap();
+        assert_eq!(id.masks.ro_compat & 0x400, 0);
+        // ... so identity must refuse it.
+        let before = env.hash();
+        let inputs = fake_inputs(&env);
+        let e = run_install(&env, false, &inputs).unwrap_err();
+        assert!(e.to_string().contains("metadata_csum"), "{e}");
+        assert!(e.to_string().contains("sd-reset"), "{e}");
+        assert_eq!(env.hash(), before);
+        let e = run_build(&env.args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("metadata_csum"), "{e}");
+        assert_eq!(env.hash(), before);
     }
 
     #[test]

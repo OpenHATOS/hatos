@@ -189,3 +189,19 @@ fn build_command_reports_argument_errors() {
         );
     }
 }
+
+#[test]
+fn extract_command_refuses_to_overwrite_the_image() {
+    let env = env("cli-extract-alias");
+    env.build().unwrap();
+    let image = p(env.image());
+    let before = env.hash();
+    let hard = env.dir.path("hard.img");
+    fs::hard_link(env.image(), &hard).unwrap();
+    for out in [image, p(&hard)] {
+        let (r, ..) = go("extract", &["--image", image, "--part", "4", "--out", out]);
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("the image itself"), "{e}");
+        assert_eq!(env.hash(), before, "{out}");
+    }
+}
