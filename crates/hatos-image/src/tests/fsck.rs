@@ -14,7 +14,7 @@ use crate::{
     repair::{
         CHECK_ARGS, CheckerMode, PublishFs, REPAIR_ARGS, RealFs, RepairMode, RepairOutcome,
         SimulatedCrash, checker_args, extract_partition, extract_range, fsck, fsck_real,
-        fsck_real_gated, real_e2fsck,
+        fsck_real_gated, real_e2fsck, remove_if_created,
     },
     sparse::{ranges_equal, sha256_file},
     testing::{CorruptOp, corrupt_for_test},
@@ -460,10 +460,11 @@ mod positive {
 
     #[test]
     fn fsck_uses_the_documented_checker_commands() {
-        assert_eq!(REPAIR_ARGS, ["-f", "-y"]);
-        assert_eq!(CHECK_ARGS, ["-f", "-n"]);
-        assert_eq!(checker_args(CheckerMode::Repair), ["-f", "-y"]);
-        assert_eq!(checker_args(CheckerMode::Check), ["-f", "-n"]);
+        // `-j /dev/null`: an external journal is never looked up on the host.
+        assert_eq!(REPAIR_ARGS, ["-f", "-y", "-j", "/dev/null"]);
+        assert_eq!(CHECK_ARGS, ["-f", "-n", "-j", "/dev/null"]);
+        assert_eq!(checker_args(CheckerMode::Repair), REPAIR_ARGS);
+        assert_eq!(checker_args(CheckerMode::Check), CHECK_ARGS);
         let env = fixture("fsck-cmds");
         let tag = Cell::new(0);
         let modes = std::cell::RefCell::new(Vec::new());
@@ -875,6 +876,57 @@ mod positive {
         let e = extract_range(&File::open(env.image()).unwrap(), &env.parts[3], &out).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&out).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_p4_that_names_an_external_journal_fails_the_checker_closed() {
+        let env = fixture("external-journal");
+        let p4 = extract_p4(&env);
+        // Turn the internal journal into a reference to an external one.
+        for request in [
+            "ssv journal_inum 0",
+            "ssv journal_uuid 0b5c3f4e-7d1a-4c2b-9e8f-1a2b3c4d5e6f",
+            "ssv journal_dev 0x0801",
+        ] {
+            let out = std::process::Command::new("debugfs")
+                .args(["-w", "-R", request])
+                .arg(&p4)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{request}: {out:?}");
+        }
+        assert!(debugfs("stats", &p4).contains("Journal UUID:             0b5c3f4e"));
+        for mode in [CheckerMode::Check, CheckerMode::Repair] {
+            let exit = real_e2fsck(&p4, mode).unwrap();
+            assert!(exit >= 4, "{mode:?}: exit {exit}");
+        }
+    }
+
+    #[test]
+    fn cleanup_never_removes_a_name_replaced_after_creation() {
+        let env = fixture("extract-replaced");
+        let out = env.dir.path("work.p4");
+        let ours = File::create_new(&out).unwrap();
+        // Another process renames its own file over the name.
+        let theirs = env.dir.path("theirs");
+        fs::write(&theirs, "theirs").unwrap();
+        fs::rename(&theirs, &out).unwrap();
+        remove_if_created(&out, &ours);
+        assert_eq!(fs::read(&out).unwrap(), b"theirs", "the replacement stays");
+        // A symlink in its place is not followed or removed either.
+        fs::remove_file(&out).unwrap();
+        let ours = File::create_new(&out).unwrap();
+        fs::remove_file(&out).unwrap();
+        std::os::unix::fs::symlink(env.image(), &out).unwrap();
+        remove_if_created(&out, &ours);
+        assert!(fs::symlink_metadata(&out).unwrap().is_symlink());
+        assert!(env.image().exists());
+        // The name this call created is removed; a missing name is no error.
+        fs::remove_file(&out).unwrap();
+        let ours = File::create_new(&out).unwrap();
+        remove_if_created(&out, &ours);
+        assert!(fs::symlink_metadata(&out).is_err());
+        remove_if_created(&out, &ours);
     }
 
     fn no_corrupt_leftovers(env: &Env) {

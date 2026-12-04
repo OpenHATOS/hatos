@@ -30,9 +30,17 @@ use crate::{
 /// The only checker command line that repairs: `-p` (preen) does not fall back
 /// to a backup superblock when the primary's checksum fails, `-y` does and
 /// replays the journal.
-pub const REPAIR_ARGS: [&str; 2] = ["-f", "-y"];
-/// The only checker command line that never writes.
-pub const CHECK_ARGS: [&str; 2] = ["-f", "-n"];
+///
+/// HATOS: `-j /dev/null` confines the checker to the staged p4 file. A p4
+/// that names an external journal would otherwise make `e2fsck` look the
+/// journal up on the host (by UUID through blkid, then by `s_journal_dev`)
+/// and open that device read-write. With `/dev/null` such a p4 fails the check
+/// (exit 12, nothing is published). The option is used only for an external
+/// journal, so an internal journal and backup-superblock recovery are unchanged.
+pub const REPAIR_ARGS: [&str; 4] = ["-f", "-y", "-j", "/dev/null"];
+/// The only checker command line that never writes (`-j /dev/null` as in
+/// [`REPAIR_ARGS`]).
+pub const CHECK_ARGS: [&str; 4] = ["-f", "-n", "-j", "/dev/null"];
 
 /// What `fsck` was asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,7 +180,7 @@ fn after_publish(e: io::Error, done: &str, next: &str) -> io::Error {
 
 /// The argument list for a checker mode.
 #[must_use]
-pub fn checker_args(mode: CheckerMode) -> [&'static str; 2] {
+pub fn checker_args(mode: CheckerMode) -> [&'static str; 4] {
     match mode {
         CheckerMode::Repair => REPAIR_ARGS,
         CheckerMode::Check => CHECK_ARGS,
@@ -424,9 +432,22 @@ fn extract_to(image: &File, p: &Partition, out: &Path, exclusive: bool) -> io::R
     if exclusive && result.is_err() {
         // HATOS: this call created the name exclusively, so the partial copy
         // is ours to remove; a retry must not find it.
-        let _ = fs::remove_file(out);
+        remove_if_created(out, &target);
     }
     result
+}
+
+/// Remove `out` only while it still names `created` (same device and inode,
+/// not followed through a symlink): a file another process renamed over the
+/// name after this call created it is never unlinked. Errors are ignored; the
+/// caller already reports the failure that led here.
+pub(crate) fn remove_if_created(out: &Path, created: &File) {
+    let (Ok(now), Ok(ours)) = (fs::symlink_metadata(out), created.metadata()) else {
+        return;
+    };
+    if (now.dev(), now.ino()) == (ours.dev(), ours.ino()) {
+        let _ = fs::remove_file(out);
+    }
 }
 
 fn fill_extract(

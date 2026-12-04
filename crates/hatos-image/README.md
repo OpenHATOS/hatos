@@ -119,7 +119,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   file, so concurrent builds share nothing. A symlink target is compared whole
   (only the quotes `debugfs` prints around it are removed), so a target that
   contains a quote verifies. The working copy of p4 is created exclusively; if
-  the copy fails part-way, the file it created is removed.
+  the copy fails part-way, the file it created is removed, but only while the
+  name still refers to that file (same device and inode, symlinks not
+  followed), so a file renamed over the name meanwhile is kept.
 
 `probe` and `extract` open the image read-only and take no lock; `build`,
 `fsck` (including `--check`), `lock` and `corrupt-for-test` lock.
@@ -200,11 +202,16 @@ It never writes the original inode. Under the image lock it clones the whole
 image to `<image>.fsck-<pid>` (`FICLONE`, else a sparse copy; mode `0600` while
 staged, then the image's permission bits by an explicit `chmod` before
 publication, so the umask cannot narrow them), copies p4's range
-to a plain file `<image>.fsck-<pid>.p4`, runs `e2fsck -f -y` on that file (so no
+to a plain file `<image>.fsck-<pid>.p4`, runs `e2fsck -f -y -j /dev/null` on that file (so no
 offset or geometry can reach outside p4; `-p` is not used because preen mode
 does not fall back to a backup superblock), writes every 64 KiB block back into
-the clone, verifies it (a fresh `e2fsck -f -n` exits 0; the MBR and p1–p3 are
-byte-identical; p4 probes `Clean`), then publishes:
+the clone, verifies it (a fresh `e2fsck -f -n -j /dev/null` exits 0; the MBR and p1–p3 are
+byte-identical; p4 probes `Clean`), then publishes. `-j /dev/null` keeps the
+checker off host devices: a p4 that names an external journal would make
+`e2fsck` search the host's block devices for it (by UUID, then by device
+number) and open the match read-write; with `/dev/null` it exits 12 and
+nothing is published. An internal journal and backup-superblock recovery do
+not use `-j` and work as before. The steps are:
 
 1. `fsync(clone)`
 2. `link(image, <image>.pre-fsck.new-<pid>)`, then `fsync` of the directory
