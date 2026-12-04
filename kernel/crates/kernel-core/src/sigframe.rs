@@ -40,9 +40,12 @@ impl SigFrameStack {
         Self { frames: Vec::new() }
     }
 
-    /// Record a newly pushed frame at `sp`. Returns `false` when nesting is too deep or the address is already outstanding.
+    /// Record a newly pushed frame, replacing any authorization at the same address.
+    /// Returns false when a distinct frame would exceed the limit.
     pub fn push(&mut self, sp: u64) -> bool {
-        if self.frames.len() >= MAX_SIGNAL_FRAMES || self.frames.contains(&sp) {
+        if let Some(pos) = self.frames.iter().position(|&frame| frame == sp) {
+            self.frames.remove(pos);
+        } else if self.frames.len() >= MAX_SIGNAL_FRAMES {
             return false;
         }
         self.frames.push(sp);
@@ -171,20 +174,50 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_frame_address_cannot_be_replayed() {
+    fn reused_frame_address_is_authorized_once() {
         let mut s = SigFrameStack::new();
         assert!(s.push(0x100));
-        assert!(!s.push(0x100));
+        assert!(s.push(0x100));
         assert_eq!(s.consume(0x100), Ok(()));
         assert_eq!(s.consume(0x100), Err(SigFrameError::NotOutstanding));
+    }
+
+    #[test]
+    fn nested_returns_work_in_both_address_orders() {
+        for (outer, inner) in [(0x100, 0x200), (0x200, 0x100)] {
+            let mut s = SigFrameStack::new();
+            assert!(s.push(outer));
+            assert!(s.push(inner));
+            assert_eq!(s.consume(inner), Ok(()));
+            assert_eq!(s.consume(outer), Ok(()));
+        }
+    }
+
+    #[test]
+    fn abandoned_distinct_frames_preserve_outer_until_capacity() {
+        let mut s = SigFrameStack::new();
+        assert!(s.push(0x10000));
+        for i in 0..(MAX_SIGNAL_FRAMES - 1) {
+            assert!(s.push(0x800 + i as u64 * 16));
+        }
+        assert!(!s.push(0x100));
+        assert_eq!(s.consume(0x10000), Ok(()));
+        assert!(s.is_empty());
     }
 
     #[test]
     fn depth_bounded() {
         let mut s = SigFrameStack::new();
         for i in 0..MAX_SIGNAL_FRAMES as u64 {
-            assert!(s.push(i));
+            assert!(s.push(1000 - i));
         }
-        assert!(!s.push(9999));
+        assert!(!s.push(1));
+        assert_eq!(s.len(), MAX_SIGNAL_FRAMES);
+        assert!(s.push(1000));
+        assert_eq!(s.len(), MAX_SIGNAL_FRAMES);
+        assert_eq!(s.consume(1000), Ok(()));
+        for i in (1..MAX_SIGNAL_FRAMES as u64).rev() {
+            assert_eq!(s.consume(1000 - i), Ok(()));
+        }
     }
 }

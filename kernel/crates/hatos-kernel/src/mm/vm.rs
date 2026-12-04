@@ -195,7 +195,7 @@ impl VmSpace {
         let flags = normalize_flags(flags);
         if let Some(&existing) = self.pages.get(&aligned) {
             let merged = normalize_flags(existing.flags | flags);
-            self.set_page_flags(aligned, existing, merged)?;
+            self.set_page_flags(aligned, merged)?;
             return Some(existing.pa);
         }
         let pa = mm::alloc_zeroed_frame()?;
@@ -215,7 +215,17 @@ impl VmSpace {
         Some(pa)
     }
 
-    fn set_page_flags(&mut self, va: u64, existing: VmPage, flags: MapFlags) -> Option<()> {
+    fn set_page_flags(&mut self, va: u64, flags: MapFlags) -> Option<()> {
+        Self::update_page_flags(&mut self.page_table, va, self.pages.get_mut(&va)?, flags)
+    }
+
+    fn update_page_flags(
+        page_table: &mut PageTable,
+        va: u64,
+        page: &mut VmPage,
+        flags: MapFlags,
+    ) -> Option<()> {
+        let existing = *page;
         let flags = normalize_flags(flags);
         let cow = kernel_core::pmap::needs_cow(
             existing.owned,
@@ -223,15 +233,12 @@ impl VmSpace {
             existing.cow,
         );
         let hw_flags = if cow { flags - MapFlags::WRITE } else { flags };
-        self.page_table.update_flags(va, hw_flags)?;
-        self.pages.insert(
-            va,
-            VmPage {
-                flags,
-                cow,
-                ..existing
-            },
-        );
+        page_table.update_flags(va, hw_flags)?;
+        *page = VmPage {
+            flags,
+            cow,
+            ..existing
+        };
         Some(())
     }
 
@@ -579,11 +586,6 @@ impl VmSpace {
         Ok((addr, end))
     }
 
-    /// Mapped page addresses in `[start, end)`; cost is bounded by mapped pages, not range size.
-    fn mapped_in(&self, start: u64, end: u64) -> Vec<u64> {
-        self.pages.range(start..end).map(|(&va, _)| va).collect()
-    }
-
     /// Unmap `[addr, addr + len)` and release owned backing physical frames.
     ///
     /// # Errors
@@ -593,7 +595,7 @@ impl VmSpace {
             return Err(-errno::EINVAL);
         }
         let (start, end) = Self::checked_user_range(addr, len)?;
-        for page in self.mapped_in(start, end) {
+        while let Some((&page, _)) = self.pages.range(start..end).next() {
             self.unmap_single(page);
         }
         Ok(())
@@ -609,16 +611,13 @@ impl VmSpace {
         }
         let (start, end) = Self::checked_user_range(addr, len)?;
         let flags = prot_to_flags(prot_bits);
-        for page in self.mapped_in(start, end) {
-            let Some(&existing) = self.pages.get(&page) else {
-                continue;
-            };
-            let next_flags = if existing.flags.contains(MapFlags::NOCACHE) {
+        for (&va, page) in self.pages.range_mut(start..end) {
+            let next_flags = if page.flags.contains(MapFlags::NOCACHE) {
                 flags | MapFlags::NOCACHE
             } else {
                 flags
             };
-            self.set_page_flags(page, existing, next_flags)
+            Self::update_page_flags(&mut self.page_table, va, page, next_flags)
                 .ok_or(-errno::ENOMEM)?;
         }
         Ok(())
