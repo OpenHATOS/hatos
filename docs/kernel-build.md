@@ -158,10 +158,11 @@ include:
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
   `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
   `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
-  `rt_sigprocmask`/`rt_sigreturn` trampoline). Signal frame records assume a
-  downward-growing stack; a new frame retires records at or below its address.
-  At the 64-record limit, the oldest authorization is retired, so returning
-  through more than 64 outstanding frames is unsupported. Verified on physical Pi 3 B with
+  `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
+  existing authorization at the same address; distinct addresses remain recorded
+  regardless of stack order. At the 64-record limit, delivery of a distinct
+  frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust
+  this limit. Verified on physical Pi 3 B with
   DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
   forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
