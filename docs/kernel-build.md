@@ -24,7 +24,8 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 4. Copy the maintained kernel fragment and append its absolute manifest path.
 5. Resolve that fragment through Linux's `allnoconfig` mechanism.
 6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.
-7. Generate a separate DTB describing QEMU's initialized framebuffer.
+7. Generate QEMU-only DTBs. Both route the SD card through SDHOST and
+   the display variant describes QEMU's initialized framebuffer.
 
 | Host path | Meaning |
 | --- | --- |
@@ -37,15 +38,32 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `build/linux-qemu/.config` | Fully resolved Linux configuration |
 | `build/linux-qemu/arch/arm64/boot/Image` | Bootable uncompressed kernel with initramfs |
 | `build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb` | Upstream board DTB |
-| `build/qemu-pi3-display.dtb` | Generated QEMU display DTB |
+| `build/qemu-pi3.dtb` | Generated Linux QEMU DTB with SDHOST as `mmc0` |
+| `build/qemu-pi3-display.dtb` | Linux QEMU SDHOST DTB plus framebuffer description |
 
 All Linux build commands use `O=build/linux-qemu` with an absolute path. Source
 files and generated objects remain separate. There is no post-boot installation
 step and no guest package database.
 
+The Linux fallback enables MBR, BCM2835 SDHOST with DMA, VFAT, ext4
+with JBD2, and swap in the kernel. The generated QEMU DTBs disable the
+secondary SDHCI controller and set `/aliases/mmc0` to
+`/soc/mmc@7e202000`, which uses GPIO 48–53 in SDHOST mode. The build
+checks `build/qemu-pi3.dtb` and `build/qemu-pi3-display.dtb` with
+`python3 scripts/check-qemu-dtb.py` from the repository root. The checker opens
+each DTB once and passes its descriptor to `fdtget` for each property read.
+The upstream board blob is kept for physical boot.
+
+Run `just smoke-linux-sd` to attach a disposable HATOS image to a Linux
+QEMU guest. The guest's `/bin/check-mmc-driver` resolves the platform
+controller behind `mmcblk0` and verifies its device-tree alias. Linux
+reports the card's block device as `removable 0` because it creates and
+removes the block device when the card appears and disappears. The
+smoke then checks FAT32, both ext4 volumes, and swap from the initramfs.
+
 ## Changing configuration
 
-Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build`.
+Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build-linux`.
 Do not edit only the generated `.config`: the next build regenerates it from
 the maintained fragment. Kconfig may disable a requested symbol if its
 prerequisites are missing. Always inspect the resolved config after adding a

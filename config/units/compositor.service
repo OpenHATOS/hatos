@@ -1,5 +1,6 @@
 description = "Wayland graphical session and app launcher"
 conflicts = ["console.service"]
+after = ["storage.service"]
 [service]
 exec = ["/bin/hatos-compositor"]
 kind = "notify"

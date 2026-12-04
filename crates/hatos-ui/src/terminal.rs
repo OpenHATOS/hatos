@@ -69,7 +69,14 @@ impl Session {
             .args(shell_args)
             .env("TERM", "vt100")
             .env("PATH", "/bin")
-            .env("HOME", "/")
+            .env(
+                "HOME",
+                if std::path::Path::new("/root").is_dir() {
+                    "/root"
+                } else {
+                    "/"
+                },
+            )
             .env("USER", "hatos")
             .env("SHELL", shell)
             .env("PS1", "hatos> ")

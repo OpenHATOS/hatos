@@ -616,6 +616,33 @@ The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
 `/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
 and verifying both files survive intact.
 
+`just smoke-linux-sd` attaches a disposable HATOS image with QEMU
+snapshot writes. It checks that `mmcblk0` belongs to SDHOST and that
+`hatos-mount` can mount the two journaled ext4 volumes and FAT32 by
+label, write to the data volume, and activate the swap partition. The
+test enters the guest over SSH and records Linux serial output in
+`build/linux-sd-smoke.log`.
+
+`just smoke-linux-root-handoff` boots the Linux fallback with
+`hatos.root=LABEL=hatos-root` and checks that PID 1 re-executes from the
+read-only ext4 root. It checks the selected mount in `/proc/1/mountinfo`,
+the root image's generation marker, and the one-time import of the
+stage-1 journal record. A second boot selects the ext4 data partition as
+root to verify preflight rollback and activation of the recovery console.
+The serial logs are `build/linux-root-handoff.log` and
+`build/linux-root-recovery.log`.
+
+`just smoke-linux-sd-persistence` writes and syncs a marker in each
+persistent directory. It sends SIGKILL to its QEMU process, checks that
+ext4 requires recovery, rebuilds the boot and root partitions, and checks
+all four markers after a fresh boot. It requests a guest reboot, checks
+the markers again, then requests guest poweroff. Both shutdowns must
+report clean teardown and leave the data partition clean. The smoke
+checks the final image with `e2fsck -fn` through `hatos-image fsck --check`.
+A separate
+fixture has a mismatched data label. Its GUI reaches the launcher and reports the failure while
+SSH can still write to `/tmp`.
+
 `just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
 under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
 verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,

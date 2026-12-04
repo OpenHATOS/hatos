@@ -1,0 +1,2 @@
+description = "Initramfs recovery console"
+requires = ["console.service"]

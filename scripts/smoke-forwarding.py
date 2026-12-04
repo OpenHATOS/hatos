@@ -68,7 +68,7 @@ with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
                 'bash', 'scripts/qemu-journal.sh', 'qemu-system-aarch64',
                 '-M', 'raspi3b', '-m', '1G', '-smp', '4',
                 '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
-                '-dtb', 'build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb',
+                '-dtb', 'build/qemu-pi3.dtb',
                 '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
                 '-netdev', 'user,id=net0',
                 '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.target=console.target',
