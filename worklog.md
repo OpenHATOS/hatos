@@ -2134,3 +2134,9 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Connected writable kernel-core mounts to the journal writer. Mounting and unmounting manage the ext4 recovery anchor. Reads of inode tables, extent blocks, and directory blocks see staged metadata. File data is written to its home blocks before the journal commit.
 - Added checksummed block and inode allocation for flex block groups. File and directory creation, inline and block-backed symlinks, mode changes, sparse writes, conversion of unwritten extents, and depth-one extent growth pass host tests. The QEMU VFS still keeps ext4 mounts read-only while the remaining namespace operations are implemented.
 - Tested a durable sync followed by a simulated hard stop, a multi-group 6 MiB write, directory growth, and seven cut positions surrounding the commit and checkpoint of a directory and file. Recovery produced either the old namespace or the complete committed subtree with its ordered data. e2fsprogs accepted the images.
+
+### 2026-12-04 — journal replay validates the volume and destinations
+
+- The read-only ext4 PR merged as `24c5418`, and the journal replay PR now targets `main`. Review prompted preflight checks for the internal journal UUID, unsupported tag flags and nonzero high destination words in the 32-bit journal format. The pinned Linux writer does not emit deleted tags. HATOS rejects them before replay.
+- Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
+- The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.

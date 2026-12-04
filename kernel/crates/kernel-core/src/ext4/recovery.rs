@@ -51,7 +51,14 @@ impl<D: BlockDevice> Ext4Fs<D> {
             let block = self.map_block(&journal, logical)?.ok_or(invalid_inode)?;
             blocks.push(u32::try_from(block).map_err(|_| invalid_inode)?);
         }
-        Journal::open(&mut self.device, blocks, fs_blocks).map_err(Error::Io)
+        let log = Journal::open(&mut self.device, blocks, fs_blocks).map_err(Error::Io)?;
+        if log.uuid() != self.superblock().uuid {
+            return Err(Error::Corrupt(
+                "internal journal UUID",
+                u64::from(JOURNAL_INODE),
+            ));
+        }
+        Ok(log)
     }
 
     pub(super) fn begin_writable(&mut self, options: MountOptions) -> Result<(), Error> {

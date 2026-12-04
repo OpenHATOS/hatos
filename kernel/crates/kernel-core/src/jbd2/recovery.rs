@@ -91,6 +91,12 @@ impl Journal {
         })
     }
 
+    /// UUID from the internal journal superblock.
+    #[must_use]
+    pub fn uuid(&self) -> [u8; 16] {
+        self.superblock.uuid
+    }
+
     /// Replay committed home blocks and flush them before returning.
     ///
     /// # Errors
@@ -180,6 +186,9 @@ impl Journal {
                             }
                             if tag.escaped {
                                 data[..4].copy_from_slice(&format::MAGIC.to_be_bytes());
+                            }
+                            if tag.home == 0 {
+                                validate_primary_block(dev, &data)?;
                             }
                             write_block(dev, tag.home, &data, || report.wrote_home_sector = true)
                         });
@@ -280,9 +289,12 @@ impl Journal {
                     return Err(err(-errno::EBADMSG));
                 }
                 Record::Descriptor if phase == Phase::Revoke => {
-                    cursor
-                        .skip(self.superblock.tags(&raw).count())
-                        .map_err(err)?;
+                    for tag in self.superblock.tags(&raw) {
+                        if !tag.supported || !self.valid_home(tag.home) {
+                            return Err(err(-errno::EUCLEAN));
+                        }
+                        cursor.take().map_err(err)?;
+                    }
                 }
                 Record::Commit => cursor.seq = cursor.seq.wrapping_add(1),
                 _ => {}
@@ -409,6 +421,40 @@ impl<'a> Cursor<'a> {
         }
         Ok(())
     }
+}
+
+fn validate_primary_block(dev: &mut impl BlockDevice, new: &Block) -> Result<(), i64> {
+    // On HATOS volumes, block zero contains the primary superblock at bytes
+    // 1024 to 2047. Replay may update its counters but must preserve the areas
+    // outside that structure and the identity and geometry of the volume.
+    let mut old = [0; BLOCK_SIZE];
+    read_block(dev, 0, &mut old)?;
+    let (old_sb, new_sb) = (&old[1024..2048], &new[1024..2048]);
+    let parse = |raw: &[u8]| {
+        let raw = <&[u8; 1024]>::try_from(raw).map_err(|_| -errno::EUCLEAN)?;
+        hatos_fsprobe::Ext4Super::parse(raw).map_err(|_| -errno::EUCLEAN)
+    };
+    let before = parse(old_sb)?;
+    let after = parse(new_sb)?;
+    if !after.checksum_ok
+        || old[..1024] != new[..1024]
+        || old[2048..] != new[2048..]
+        || before.uuid != after.uuid
+        || before.blocks != after.blocks
+        || before.block_size != after.block_size
+        || before.first_data_block != after.first_data_block
+        || before.inodes_per_group != after.inodes_per_group
+        || before.blocks_per_group != after.blocks_per_group
+        || before.inode_size != after.inode_size
+        || before.compat != after.compat
+        || before.ro_compat != after.ro_compat
+        || before.incompat != after.incompat
+        || before.journal_inum != after.journal_inum
+        || old_sb[..4] != new_sb[..4]
+    {
+        return Err(-errno::EUCLEAN);
+    }
+    Ok(())
 }
 
 fn failure(phase: Phase, errno: i64, transaction: u32, log_block: u32) -> RecoveryError {
