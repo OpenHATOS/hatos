@@ -100,6 +100,13 @@ impl VchiqOpen {
         self.pending = Some((self.next, port, None, false));
         Some(self.next)
     }
+    /// Reserve the current local port and advance the cursor only on success.
+    pub fn reserve_next(&mut self, cursor: &mut u16) -> Option<(u16, u64)> {
+        let port = *cursor;
+        let token = self.reserve(port)?;
+        *cursor = cursor.wrapping_add(1).max(1);
+        Some((port, token))
+    }
     pub fn ack(&mut self, port: u16, remote: u16, version: i16) -> bool {
         if let Some((_, p, ack, closed)) = &mut self.pending
             && *p == port
@@ -355,7 +362,11 @@ mod tests {
         assert_eq!(vchiq_tx_recycled(31, 2, 34), None);
         assert_eq!(vchiq_tx_recycled(31, 2, 30), None);
         let mut open = VchiqOpen::new();
-        let a = open.reserve(1).unwrap();
+        let mut cursor = 1;
+        let (port, a) = open.reserve_next(&mut cursor).unwrap();
+        assert_eq!((port, cursor), (1, 2));
+        assert_eq!(open.reserve_next(&mut cursor), None);
+        assert_eq!(cursor, 2);
         assert!(open.ack(1, 2, 3));
         assert!(!open.ack(1, 4, 5));
         open.close(1);

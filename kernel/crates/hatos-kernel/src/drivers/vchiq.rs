@@ -725,9 +725,14 @@ pub fn open_service(
         if !st.ready || !st.connected {
             return Err("vchiq not connected");
         }
-        let port = st.next_local_port;
-        st.next_local_port = st.next_local_port.wrapping_add(1).max(1);
-        let token = st.open.reserve(port).ok_or("vchiq open already pending")?;
+        let VchiqState {
+            open,
+            next_local_port,
+            ..
+        } = &mut *st;
+        let (port, token) = open
+            .reserve_next(next_local_port)
+            .ok_or("vchiq open already pending")?;
         (port, token)
     };
 
