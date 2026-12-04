@@ -210,3 +210,26 @@ mod tests {
         assert_eq!(empty.cursor, empty.latest);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn stage_one_records_are_imported_once() {
+    let runtime = tempfile::tempdir().unwrap();
+    let path = runtime.path().join("stage1.log");
+    let manager = super::services::Manager::new(std::collections::BTreeMap::new(), runtime.path());
+    import_stage1(&manager, &path);
+    assert_eq!(manager.journal.lock().unwrap().latest(), 0);
+    std::fs::write(&path, "Root mounted\nPreflight passed\n").unwrap();
+    import_stage1(&manager, &path);
+    import_stage1(&manager, &path);
+    assert!(!path.exists());
+    let journal = manager.journal.lock().unwrap();
+    let entries = journal.page(0, None, 10).entries;
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["Root mounted", "Preflight passed"]
+    );
+}

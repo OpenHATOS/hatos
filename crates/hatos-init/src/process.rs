@@ -149,6 +149,21 @@ fn poweroff_with(sync: impl FnOnce(), reboot: impl FnOnce() -> io::Error) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reap_distinguishes_pending_children_and_an_empty_table() {
+        use std::{process::Command, time::Duration};
+
+        let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let pending = reap_until(Duration::ZERO);
+        child.kill().unwrap();
+        let empty = reap_until(Duration::from_secs(2));
+        let extra_wait = child.wait();
+        assert!(!pending.unwrap());
+        assert!(empty.unwrap());
+        assert_eq!(extra_wait.unwrap_err().raw_os_error(), Some(libc::ECHILD));
+    }
+
     mod positive {
         use super::*;
         #[test]

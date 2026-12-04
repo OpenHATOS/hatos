@@ -139,6 +139,7 @@ mod tests {
     struct Fake {
         calls: Vec<String>,
         break_shutdown: bool,
+        unreadable_mounts: bool,
     }
 
     impl Ops for Fake {
@@ -161,6 +162,9 @@ mod tests {
             Ok(())
         }
         fn mounts(&mut self) -> io::Result<Vec<MountRecord>> {
+            if self.unreadable_mounts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             hatos_mount::parse_mountinfo(MOUNTS)
         }
         fn fstab(&mut self) -> io::Result<Vec<Entry>> {
@@ -213,6 +217,19 @@ mod tests {
             ops.calls
                 .ends_with(&["unmount /data".into(), "sync".into()])
         );
+    }
+
+    #[test]
+    fn unreadable_mount_table_still_attempts_a_readonly_root_and_sync() {
+        let mut ops = Fake {
+            unreadable_mounts: true,
+            ..Fake::default()
+        };
+        let errors = release(&mut ops);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("read /proc/self/mountinfo"));
+        assert!(ops.calls.ends_with(&["remount".into(), "sync".into()]));
+        assert!(!ops.calls.iter().any(|call| call.starts_with("unmount ")));
     }
 
     #[test]

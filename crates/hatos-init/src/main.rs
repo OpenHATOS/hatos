@@ -362,50 +362,82 @@ fn select_root(spec: &str, target: &str) -> Result<(), root::Recovery> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BootMode {
+    Initramfs,
+    Switched,
+    Recovery,
+}
+
+fn choose_boot(
+    cmdline: &str,
+    switched: bool,
+    full_system: bool,
+    switch: impl FnOnce(&str, &str) -> Result<(), root::Recovery>,
+) -> Result<(BootMode, &str), root::Recovery> {
+    let target = boot_target(cmdline);
+    if switched {
+        return Ok((BootMode::Switched, target));
+    }
+    if let Some(generation) = boot_option(cmdline, "hatos.generation=") {
+        eprintln!("HATOS generation {generation}");
+    }
+    match root::boot_plan(cmdline, full_system) {
+        root::BootPlan::Switch(spec) => match switch(spec, target) {
+            Ok(()) => Ok((BootMode::Switched, target)),
+            Err(failure) => {
+                eprintln!(
+                    "HATOS root {spec} unavailable: {}; starting recovery",
+                    failure.error
+                );
+                if failure.undo_errors.is_empty() {
+                    Ok((BootMode::Recovery, root::CONSOLE))
+                } else {
+                    Err(failure)
+                }
+            }
+        },
+        root::BootPlan::Recovery => {
+            eprintln!("HATOS no hatos.root= on a boot initramfs; starting recovery");
+            Ok((BootMode::Recovery, root::CONSOLE))
+        }
+        root::BootPlan::Start(requested) => Ok((BootMode::Initramfs, requested)),
+    }
+}
+
+fn activate_boot_target<'a>(
+    manager: &mut services::Manager,
+    mode: BootMode,
+    target: &'a str,
+) -> std::io::Result<&'a str> {
+    match manager.activate(target, true) {
+        Ok(()) => Ok(target),
+        Err(error) if mode == BootMode::Switched && target != root::CONSOLE => {
+            eprintln!("HATOS cannot activate {target}: {error}; starting console.target");
+            manager.activate(root::CONSOLE, true)?;
+            Ok(root::CONSOLE)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut switched = std::env::args_os()
+    let switched = std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == root::SWITCHED_ARG);
     if !switched {
         platform::mount_virtual_filesystems()?;
     }
     let cmdline = std::fs::read_to_string("/proc/cmdline")?;
-    let mut target = boot_target(&cmdline);
-    let mut recovery = false;
-    if !switched {
-        if let Some(generation) = boot_option(&cmdline, "hatos.generation=") {
-            eprintln!("HATOS generation {generation}");
-        }
-        let full_system = std::path::Path::new("/etc/hatos/full-system").is_file();
-        match root::boot_plan(&cmdline, full_system) {
-            root::BootPlan::Switch(spec) => {
-                let saved_console = rescue_console();
-                match select_root(spec, target) {
-                    Ok(()) => switched = true,
-                    Err(failure) => {
-                        eprintln!(
-                            "HATOS root {spec} unavailable: {}; starting recovery",
-                            failure.error
-                        );
-                        if !failure.undo_errors.is_empty() {
-                            recovery_console(&failure.undo_errors.join(", "), saved_console);
-                        }
-                        recovery = true;
-                    }
-                }
-            }
-            root::BootPlan::Recovery => {
-                eprintln!("HATOS no hatos.root= on a boot initramfs; starting recovery");
-                recovery = true;
-            }
-            root::BootPlan::Start(requested) => target = requested,
-        }
-    }
-    if switched {
+    let full_system = std::path::Path::new("/etc/hatos/full-system").is_file();
+    let mut saved_console = None;
+    let (mode, requested) = choose_boot(&cmdline, switched, full_system, |spec, target| {
+        saved_console = rescue_console();
+        select_root(spec, target)
+    })
+    .unwrap_or_else(|failure| recovery_console(&failure.undo_errors.join(", "), saved_console));
+    if mode == BootMode::Switched {
         eprintln!("HATOS PID 1 running from switched root");
-    }
-    if recovery {
-        target = root::CONSOLE;
     }
     let directory = std::path::Path::new(hatos_service::RUNTIME);
     let socket = control::bind(directory)?;
@@ -415,19 +447,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut manager = services::Manager::new(definitions, directory);
     manager.publish_degraded_to(std::path::Path::new("/run/hatos/degraded"));
-    if switched {
+    if mode == BootMode::Switched {
         journal::import_stage1(&manager, std::path::Path::new(root::STAGE_LOG));
     }
-    if let Err(error) = manager.activate(target, true) {
-        if !switched || target == root::CONSOLE {
-            return Err(error.into());
-        }
-        eprintln!("HATOS cannot activate {target}: {error}; starting console.target");
-        target = root::CONSOLE;
-        manager.activate(target, true)?;
-    }
+    let target = activate_boot_target(&mut manager, mode, requested)?;
     manager.system_event(&format!("System boot started (target={target})"));
-    let forwarding = if recovery {
+    let forwarding = if mode == BootMode::Recovery {
         None
     } else {
         start_forwarding(&cmdline, &manager, forward::start)
@@ -440,7 +465,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         control::poll(&socket, &mut manager);
         manager.tick();
         if manager.shutdown_complete() {
-            if switched {
+            if mode == BootMode::Switched {
                 report_storage_teardown(&manager, platform::release_storage());
             }
             let action = if manager.reboot_requested() {
@@ -462,6 +487,89 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn choose_boot_handles_switch_commit_and_both_recovery_paths() {
+        let cmdline =
+            "hatos.root=LABEL=hatos-root hatos.target=graphical.target hatos.generation=one";
+        let ready = choose_boot(cmdline, false, false, |spec, target| {
+            assert_eq!(spec, "LABEL=hatos-root");
+            assert_eq!(target, "graphical.target");
+            Ok(())
+        });
+        assert!(matches!(
+            ready,
+            Ok((BootMode::Switched, "graphical.target"))
+        ));
+        let rollback = choose_boot(cmdline, false, true, |_, _| {
+            Err(root::Recovery {
+                error: "invalid root".into(),
+                undo_errors: Vec::new(),
+            })
+        });
+        assert!(matches!(
+            rollback,
+            Ok((BootMode::Recovery, "console.target"))
+        ));
+        let failure = choose_boot(cmdline, false, true, |_, _| {
+            Err(root::Recovery {
+                error: "move failed".into(),
+                undo_errors: vec!["cannot undo move".into()],
+            })
+        });
+        assert_eq!(
+            failure.expect_err("direct recovery needed").undo_errors,
+            ["cannot undo move"]
+        );
+    }
+
+    #[test]
+    fn choose_boot_preserves_the_full_archive_and_skips_pivot_on_stage_two() {
+        let cmdline = "hatos.target=multi-user.target";
+        let no_switch = |_: &str, _: &str| panic!("must not mount the SD root");
+        assert!(matches!(
+            choose_boot(cmdline, false, true, no_switch),
+            Ok((BootMode::Initramfs, "multi-user.target"))
+        ));
+        assert!(matches!(
+            choose_boot(cmdline, false, false, no_switch),
+            Ok((BootMode::Recovery, "console.target"))
+        ));
+        assert!(matches!(
+            choose_boot("hatos.root=LABEL=hatos-root", true, false, no_switch),
+            Ok((BootMode::Switched, "console.target"))
+        ));
+    }
+
+    #[test]
+    fn switched_target_falls_back_to_console_and_records_teardown_before_exit() {
+        let units = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units");
+        let mut manager = services::Manager::new(hatos_service::load(&units).unwrap(), &units);
+        assert!(activate_boot_target(&mut manager, BootMode::Initramfs, "missing.target").is_err());
+        assert_eq!(
+            activate_boot_target(&mut manager, BootMode::Switched, "missing.target").unwrap(),
+            "console.target"
+        );
+        report_storage_teardown(&manager, vec!["unmount /data failed".into()]);
+        report_storage_teardown(&manager, Vec::new());
+        finish_shutdown(&manager, None, |_, _| {}, || Ok(())).unwrap();
+        assert_eq!(
+            manager
+                .journal
+                .lock()
+                .unwrap()
+                .page(0, None, 10)
+                .entries
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect::<Vec<_>>(),
+            [
+                "Storage teardown (userspace): 1 errors",
+                "Storage teardown (userspace): clean",
+                "System shutdown complete"
+            ]
+        );
+    }
+
     #[test]
     fn storage_teardown_refuses_outside_pid_one() {
         assert_eq!(

@@ -100,6 +100,7 @@ const BEFORE_PIVOT: &[Step] = &[
     Step::Pivot,
 ];
 
+#[derive(Debug)]
 pub struct Recovery {
     pub error: String,
     pub undo_errors: Vec<String>,
@@ -288,7 +289,6 @@ mod tests {
                 _ => Ok(()),
             }
         })
-        .ok()
         .expect("pivot succeeded");
         assert_eq!(errors, ["Detach: injected", "Chdir(\"/\"): injected"]);
         assert!(!seen.contains(&Step::Unmount));

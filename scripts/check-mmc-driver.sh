@@ -10,10 +10,10 @@ alias=$(tr -d '\000' < "$dt/aliases/mmc0")
 
 for level in 1 2 3 4 5 6 7 8; do
     bus=$(readlink "$controller/subsystem" 2>/dev/null || true)
-    if [ "${bus##*/}" = platform ]; then
+    if [[ "${bus##*/}" == platform ]]; then
         driver=$(readlink "$controller/driver")
         node=$(readlink -f "$controller/of_node")
-        if [ -z "$driver" ] || [ "$node" != "$dt_root$alias" ]; then
+        if [[ -z "$driver" || "$node" != "$dt_root$alias" ]]; then
             printf 'mmcblk0 controller disagrees with mmc0 alias %s (%s)\n' "$alias" "$node" >&2
             exit 1
         fi

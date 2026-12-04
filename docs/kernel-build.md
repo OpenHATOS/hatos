@@ -49,8 +49,9 @@ The Linux fallback enables MBR, BCM2835 SDHOST with DMA, VFAT, ext4
 with JBD2, and swap in the kernel. The generated QEMU DTBs disable the
 secondary SDHCI controller and set `/aliases/mmc0` to
 `/soc/mmc@7e202000`, which uses GPIO 48–53 in SDHOST mode. The build
-checks both generated blobs with `scripts/check-qemu-dtb.py`. The upstream
-board blob is kept for physical boot.
+checks both generated blobs with `scripts/check-qemu-dtb.py`. The checker
+opens each DTB once and passes its descriptor to `fdtget` for each property
+read. The upstream board blob is kept for physical boot.
 
 Run `just smoke-linux-sd` to attach a disposable HATOS image to a Linux
 QEMU guest. The guest's `/bin/check-mmc-driver` resolves the platform

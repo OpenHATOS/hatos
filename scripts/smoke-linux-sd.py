@@ -15,6 +15,8 @@ BUILD = ROOT / "build"
 
 
 MARKER = "linux-sd-smoke"
+DATA_MOUNTS = ("/data", "/home", "/var", "/usr/local", "/etc/local")
+MOUNTINFO = "cat /proc/1/mountinfo"
 
 
 def make_image(fixture: Path, bootable: bool, generation: str = MARKER, data_label=None) -> Path:
@@ -33,8 +35,7 @@ def make_image(fixture: Path, bootable: bool, generation: str = MARKER, data_lab
         lines.extend(
             f"dir {path} 755 0 0"
             for path in [
-                "/boot", "/data", "/home", "/var", "/usr", "/usr/local",
-                "/etc/local", "/usr/share", "/usr/share/hatos",
+                "/boot", "/usr", *DATA_MOUNTS, "/usr/share", "/usr/share/hatos",
             ]
         )
         lines.extend([
@@ -153,7 +154,7 @@ def check_handoff(image: Path) -> None:
     ) as guest:
         if guest("cat /etc/generation").strip() != MARKER:
             raise RuntimeError("The session did not start from the SD root")
-        mount, backing = root_mount(guest("cat /proc/1/mountinfo"))
+        mount, backing = root_mount(guest(MOUNTINFO))
         if backing[:2] != ["ext4", "/dev/mmcblk0p2"] or "ro" not in mount[5].split(","):
             raise RuntimeError(f"PID 1 does not have the read-only SD root: {mount} {backing}")
         if "--switched-root" not in guest("cat /proc/1/cmdline").split("\0"):
@@ -172,7 +173,7 @@ def check_handoff(image: Path) -> None:
         guest("test ! -e /etc/generation")
         if "console.target active" not in guest("hatosctl status console.target"):
             raise RuntimeError("Preflight failure did not activate the recovery console")
-        _, backing = root_mount(guest("cat /proc/1/mountinfo"))
+        _, backing = root_mount(guest(MOUNTINFO))
         if backing[0] == "ext4":
             raise RuntimeError("Recovery console started on the invalid SD root")
     recovery = recovery_log.read_text(errors="replace")
@@ -182,9 +183,9 @@ def check_handoff(image: Path) -> None:
 
 
 def check_storage_mounts(guest) -> None:
-    mountinfo = guest("cat /proc/1/mountinfo")
+    mountinfo = guest(MOUNTINFO)
     mounts = {line.split()[4]: line.split(" - ", 1)[1].split()[:2] for line in mountinfo.splitlines()}
-    for path in ["/data", "/home", "/var", "/usr/local", "/etc/local"]:
+    for path in DATA_MOUNTS:
         if mounts.get(path) != ["ext4", "/dev/mmcblk0p4"]:
             raise RuntimeError(f"{path} is not backed by the journaled data partition")
     if "/dev/mmcblk0p3" not in guest("cat /proc/swaps"):
@@ -259,8 +260,8 @@ def check_degraded(fixture: Path) -> None:
             raise RuntimeError("Storage failure did not reach the final Failed state")
         if "storage.service: " not in guest("cat /run/hatos/degraded"):
             raise RuntimeError("The launcher has no storage degradation record")
-        mountinfo = guest("cat /proc/1/mountinfo")
-        if any(line.split()[4] in {"/data", "/home", "/var", "/usr/local", "/etc/local"} for line in mountinfo.splitlines()):
+        mountinfo = guest(MOUNTINFO)
+        if any(line.split()[4] in DATA_MOUNTS for line in mountinfo.splitlines()):
             raise RuntimeError("A persistent volume was mounted despite the missing data label")
         guest('test "$HOME" = / && touch /tmp/session-alive')
         deadline = time.monotonic() + 20

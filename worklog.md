@@ -2042,3 +2042,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - The first guest reboot closed its SSH transport before the command response. The QEMU check now uses the emulator exit, kernel reboot or poweroff line, preceding clean teardown line, and the ext4 state as the completion evidence.
 - Linux QEMU recovered the journal after the hard stop, read all four markers after rebuilding, and then executed a guest reboot and poweroff. Both shutdowns unmounted p4 and left it clean. A host `hatos-image fsck --check` on the powered-off image passed with e2fsck 1.47.4. The degraded graphical boot passed again.
 - `just check` passed with 1,526 userspace, 96 kernel-core, and 10 Python tests. `just coverage` generated LCOV. A local intersection of the patch and instrumented Rust lines estimated 72.5% line coverage, with the runtime PID 1 paths accounting for most uncovered lines. The Rust full SSH smoke timed out during its large transfer, which matches the known limit in #38.
+
+### 2026-12-04 — Linux SD draft gate follow-up
+
+- SonarCloud reported 72.5% new coverage and flagged the caller-supplied DTB path flowing into a command argument. The checker now opens the file itself and invokes `fdtget` with a fixed-form descriptor path and an option terminator. A DTB named `-t` passed via that path.
+- Separated boot selection from PID 1's event loop and tested recovery decisions, stage-1 journal import, reaping, target fallback, and teardown with an unreadable mount table. `just check` passed with 1,532 userspace tests, and `just coverage` measured 951 of 1,182 added instrumented Rust lines locally (80.46%). The Linux QEMU root handoff and failed-preflight recovery smoke passed again. Hosted review checks must confirm the new results.
