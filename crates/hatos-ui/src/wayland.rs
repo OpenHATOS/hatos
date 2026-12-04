@@ -161,7 +161,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
                 state: wayland_client::WEnum::Value(pressed),
                 ..
             } => {
-                if pressed == wl_keyboard::KeyState::Pressed {
+                if pressed == wl_keyboard::KeyState::Pressed
+                    && !u16::try_from(key).is_ok_and(hatos_otel::is_modifier_key)
+                {
                     state.latency.key(serial, hatos_otel::monotonic_ns());
                 }
                 if let Ok(code) = u16::try_from(key) {

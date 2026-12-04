@@ -157,6 +157,13 @@ with an instance filter.
 Limits: the physical Pi 3 B path (`just deploy-pi3`) builds and boots with the
 arguments, but its end-to-end export has not been verified: the bench Pi had no
 Ethernet link and `deploy-pi3` uploads the slim initramfs, which has no certificates.
+An SD-staged Pi (`just install-pi3-sd`) bakes `hatos.clock_unix` into `cmdline.txt` at staging
+time, so every boot starts its wall clock at that moment; successive boots overlap in time and
+OpenObserve may reject the readings as outside its ingest window (not tested). It needs a real
+time source on the Pi.
+Modifier keys (Ctrl, Shift, Alt, Caps Lock, Super) are not latency samples. Histogram bounds
+are 1 ms to 5 s (1, 2, 4, 8, 12, 16, 24, 33, 50, ...) so frame-scale values resolve.
+Re-running `just telemetry-install` without `HATOS_OTEL_BIND` returns the gateway to loopback.
 The `hatos.run=smoke|bench` kinds exist but no smoke script sets them yet.
 Compositor key and focus hooks have unit tests for the tracker only; the wiring is
 verified by the QEMU end-to-end run.

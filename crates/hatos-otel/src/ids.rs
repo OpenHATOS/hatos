@@ -30,6 +30,13 @@ pub(crate) fn parse_session(text: &str) -> Option<SessionId> {
     Some(id)
 }
 
+/// Evdev codes of keys that change state without producing output (Ctrl, Shift, Alt, Caps
+/// Lock and Super). They never repaint on their own, so they are not latency samples.
+#[must_use]
+pub fn is_modifier_key(code: u16) -> bool {
+    matches!(code, 29 | 42 | 54 | 56 | 58 | 97 | 100 | 125 | 126)
+}
+
 /// A fresh random session identifier.
 #[must_use]
 pub fn new_session() -> SessionId {
@@ -103,6 +110,16 @@ mod tests {
             root_span_id(&s, Flow::Key, 5),
             opentelemetry::trace::SpanId::INVALID
         );
+    }
+
+    #[test]
+    fn modifier_keys_are_recognised() {
+        for code in [29, 42, 54, 56, 58, 97, 100, 125, 126] {
+            assert!(is_modifier_key(code), "{code}");
+        }
+        for code in [1, 30, 28, 57, 103] {
+            assert!(!is_modifier_key(code), "{code}");
+        }
     }
 
     #[test]

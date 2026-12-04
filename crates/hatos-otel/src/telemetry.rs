@@ -23,6 +23,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Histogram bounds in ms. The SDK defaults (0, 5, 10, 25, 50, 75, 100, ...) cannot tell a 29 ms
+/// key from a 40 ms one or resolve a few-millisecond UI frame.
+pub(crate) const LATENCY_BOUNDARIES_MS: [f64; 16] = [
+    1.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0, 33.0, 50.0, 75.0, 100.0, 150.0, 250.0, 500.0, 1000.0,
+    5000.0,
+];
 const MAX_SPAN_NS: u64 = 60_000_000_000;
 
 /// `CLOCK_MONOTONIC` in nanoseconds.
@@ -339,6 +345,7 @@ impl Telemetry {
                 .meter("hatos-otel")
                 .f64_histogram(name)
                 .with_unit("ms")
+                .with_boundaries(LATENCY_BOUNDARIES_MS.to_vec())
                 .build()
         });
         histogram.record(value, &[KeyValue::new("kind", kind)]);
@@ -377,6 +384,37 @@ mod tests {
         assert!(!t.is_enabled());
         t.span("x", Flow::Key, 1, true, 10, 20, &[]);
         t.latency_ms("x", "key", 1.0);
+    }
+
+    #[test]
+    fn latency_histogram_resolves_frame_scale_values() {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader};
+        let exporter = InMemoryMetricExporter::default();
+        let meter = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let tracer = SdkTracerProvider::builder().build();
+        let t = Telemetry::from_providers(tracer, meter.clone(), [3u8; 16]);
+        t.latency_ms("hatos.input.latency", "key", 29.0);
+        meter.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let metric = finished
+            .iter()
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+            .next()
+            .unwrap();
+        let AggregatedMetrics::F64(MetricData::Histogram(h)) = metric.data() else {
+            panic!("not an f64 histogram")
+        };
+        let bounds: Vec<f64> = h.data_points().next().unwrap().bounds().collect();
+        assert_eq!(bounds, LATENCY_BOUNDARIES_MS.to_vec());
+        let below = bounds.iter().filter(|b| **b < 50.0 && **b >= 16.0).count();
+        assert!(
+            below >= 3,
+            "need several bounds between 16 and 50 ms: {bounds:?}"
+        );
     }
 
     #[test]

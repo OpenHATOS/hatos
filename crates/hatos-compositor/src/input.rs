@@ -81,6 +81,7 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
             return;
         }
         if value != 0
+            && !hatos_otel::is_modifier_key(code)
             && let Some(id) = state.active.clone()
             && state
                 .windows

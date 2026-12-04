@@ -9,7 +9,8 @@ pub use transport::MtlsClient;
 
 pub use config::{Config, ConfigError, ConfigWarning, RunKind};
 pub use ids::{
-    Flow, SessionId, new_session, root_span_id, session_from_env, session_to_hex, trace_id,
+    Flow, SessionId, is_modifier_key, new_session, root_span_id, session_from_env, session_to_hex,
+    trace_id,
 };
 pub use telemetry::{Telemetry, monotonic_ns};
 
