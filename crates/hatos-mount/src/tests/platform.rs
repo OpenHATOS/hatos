@@ -45,6 +45,12 @@ fn swaps_are_parsed() {
     );
     assert_eq!(s, [Path::new("/dev/mmcblk0p3"), Path::new("/a b")]);
     assert_eq!(parse_swaps("Filename Type\n").len(), 0);
+    // Kernel-shaped row (mm/swapfile.c pads the escaped name with spaces):
+    // a raw carriage return is part of the name.
+    assert_eq!(
+        parse_swaps("Filename\tType\n/swap\rfile                              file\t\t1\t0\t-2\n"),
+        [Path::new("/swap\rfile")]
+    );
 }
 
 struct Tree {
@@ -125,6 +131,19 @@ fn a_non_utf8_mount_point_does_not_stop_inspection() {
     let odd =
         Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/mnt/\xff\xfe"));
     assert_eq!(t.p.mounted(odd).unwrap().unwrap().fstype, "vfat");
+}
+
+#[test]
+fn a_raw_carriage_return_stays_inside_its_mount_point() {
+    // Linux escapes only space, tab, newline and backslash in paths
+    // (fs/proc_namespace.c), so other control bytes arrive raw.
+    let recs = crate::parse_mountinfo_bytes(
+        b"22 1 179:2 / / ro - ext4 /dev/root ro\n23 22 8:1 / /mnt/with\rreturn rw,noatime - vfat /dev/sda1 rw\n",
+    )
+    .unwrap();
+    assert_eq!(recs[1].mount_point, Path::new("/mnt/with\rreturn"));
+    assert_eq!(recs[1].state.mount_options, ["rw", "noatime"]);
+    assert_eq!(recs[1].state.fstype, "vfat");
 }
 
 #[test]

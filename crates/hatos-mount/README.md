@@ -64,7 +64,9 @@ Linux prints a tmpfs `size=` only when it differs from half of RAM, so a
 requested size equal to that default shows as a conflict.
 
 The mount table is read as bytes, so a mount point that is not UTF-8 does not
-stop the run. A target or bind source is looked up by its resolved path (the
+stop the run. Fields of mountinfo and `/proc/swaps` are split only on space and
+tab, the separators Linux escapes in paths, so a raw `\r` or other control byte
+stays part of its path. A target or bind source is looked up by its resolved path (the
 kernel mounts on the directory a symlink names); a path that does not exist
 yet is looked up as written. Mounts hidden under another mount at the same
 mount point, and everything below them, are ignored, using the mount and

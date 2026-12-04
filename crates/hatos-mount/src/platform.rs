@@ -84,6 +84,15 @@ pub fn parse_mountinfo(text: &str) -> io::Result<Vec<MountRecord>> {
     parse_mountinfo_bytes(text.as_bytes())
 }
 
+/// The bytes Linux puts between fields of `/proc/self/mountinfo` and
+/// `/proc/swaps`. Path fields escape exactly these (and newline and
+/// backslash), so other control bytes such as `\r` are part of a path.
+const FIELD_SEPARATORS: [char; 2] = [' ', '\t'];
+
+fn is_field_separator(b: u8) -> bool {
+    FIELD_SEPARATORS.contains(&char::from(b))
+}
+
 /// Parse `/proc/self/mountinfo` as bytes: the kernel prints path bytes as they
 /// are (only blanks, `\\` and newlines are escaped), so a mount point need
 /// not be UTF-8. Paths become `OsStr`s; the other fields are text.
@@ -96,7 +105,7 @@ pub fn parse_mountinfo_bytes(text: &[u8]) -> io::Result<Vec<MountRecord>> {
         .filter(|l| !l.trim_ascii().is_empty())
         .map(|line| {
             let f: Vec<&[u8]> = line
-                .split(u8::is_ascii_whitespace)
+                .split(|b| is_field_separator(*b))
                 .filter(|t| !t.is_empty())
                 .collect();
             let dash = f
@@ -176,7 +185,7 @@ fn resolved(path: &Path) -> PathBuf {
 pub fn parse_swaps(text: &str) -> Vec<PathBuf> {
     text.lines()
         .skip(1)
-        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|l| l.split(FIELD_SEPARATORS).find(|t| !t.is_empty()))
         .map(unescape)
         .collect()
 }
