@@ -1540,3 +1540,9 @@ changes host CI policy only; no guest runtime or QEMU smoke test was needed.
   layout. `apply` now takes `LayoutInput::{Absent, Loaded, Failed}`; `Failed`
   fails the layout step after `/data` is mounted, which skips the binds and
   still runs `/tmp` and swap.
+
+### 2026-12-04: Self-parented mount namespace root
+
+- A self-parented root was mistaken both for its own stacked overmount and for
+  an ancestor sibling of `/data`, hiding the reachable mount. Excluded the root
+  from both comparisons and added a regression fixture for this mount tree.

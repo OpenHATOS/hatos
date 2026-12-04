@@ -137,7 +137,8 @@ pub fn parse_mountinfo_bytes(text: &[u8]) -> io::Result<Vec<MountRecord>> {
 /// is stacked on it (same mount point, its ID as parent), when a sibling (same
 /// parent) sits on a strict ancestor of its mount point (the lookup walks into
 /// that sibling first; the kernel does not reparent the earlier mount), and so
-/// is everything mounted below a hidden mount. When IDs are not unique the
+/// is everything mounted below a hidden mount. A self-parented root is neither
+/// its own overmount nor a sibling of its children. When IDs are not unique the
 /// kernel's table is not trusted for this and every record is kept.
 fn visible(records: Vec<MountRecord>) -> Vec<MountRecord> {
     let mut ids: Vec<u64> = records.iter().map(|r| r.id).collect();
@@ -150,12 +151,13 @@ fn visible(records: Vec<MountRecord>) -> Vec<MountRecord> {
     let covered = |r: &MountRecord| {
         records
             .iter()
-            .any(|o| o.parent == r.id && o.mount_point == r.mount_point)
+            .any(|o| o.id != r.id && o.parent == r.id && o.mount_point == r.mount_point)
     };
     // HATOS: a later mount on an ancestor directory hides `r` from lookups.
     let overmounted = |r: &MountRecord| {
         records.iter().any(|o| {
             o.id != r.id
+                && o.id != r.parent
                 && o.parent == r.parent
                 && o.mount_point != r.mount_point
                 && r.mount_point.starts_with(&o.mount_point)
@@ -179,6 +181,25 @@ fn visible(records: Vec<MountRecord>) -> Vec<MountRecord> {
         false
     };
     records.iter().filter(|r| reachable(r)).cloned().collect()
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::{parse_mountinfo, visible};
+    use std::path::Path;
+
+    #[test]
+    fn child_of_self_parented_root_is_visible() {
+        let records = parse_mountinfo(
+            "22 22 8:1 / / rw - ext4 /dev/root rw\n30 22 8:2 / /data rw - ext4 /dev/data rw\n",
+        )
+        .unwrap();
+        assert!(
+            visible(records)
+                .iter()
+                .any(|r| r.mount_point == Path::new("/data"))
+        );
+    }
 }
 
 /// `path` with its symlinks resolved, as the kernel resolves a mount target;
