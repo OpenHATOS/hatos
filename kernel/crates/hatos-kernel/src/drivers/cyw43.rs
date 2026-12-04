@@ -499,6 +499,7 @@ impl Cyw43State {
                     let status = i32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
                     if resp_id == req_id {
                         if status != 0 {
+                            kprintln!("cyw43: ioctl cmd={cmd} failed status={status}");
                             return Err(-errno::EIO);
                         }
                         return Ok(pkt[16..].to_vec());
@@ -534,10 +535,12 @@ impl Cyw43State {
     }
 
     fn iovar_set_bsscfg_u32(&mut self, name: &str, bsscfg_idx: u32, val: u32) -> Result<(), i64> {
+        let mut full_name = String::from("bsscfg:");
+        full_name.push_str(name);
         let mut payload = [0u8; 8];
         payload[0..4].copy_from_slice(&bsscfg_idx.to_le_bytes());
         payload[4..8].copy_from_slice(&val.to_le_bytes());
-        self.iovar_set(name, &payload)
+        self.iovar_set(&full_name, &payload)
     }
 
     fn upload_clm_blob(&mut self, clm: &[u8]) -> Result<(), i64> {
@@ -585,6 +588,14 @@ impl Cyw43State {
                 .unwrap_or(ver_bytes.len());
             let raw = String::from_utf8_lossy(&ver_bytes[..end]);
             self.fw_version = raw.lines().next().unwrap_or("").trim().to_string();
+        }
+        if let Ok(cap_bytes) = self.iovar_get("cap", 256) {
+            let end = cap_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(cap_bytes.len());
+            let caps = String::from_utf8_lossy(&cap_bytes[..end]);
+            kprintln!("cyw43: caps=\"{}\"", caps.trim());
         }
 
         // Standard STA mode, disable TX glomming & power save for crisp latency.
@@ -661,9 +672,10 @@ impl Cyw43State {
         } else {
             // Enable AES (4) | TKIP (2) = 6 for broad WPA2 compatibility, internal firmware supplicant!
             self.ioctl(WLC_SET_WSEC, true, &6u32.to_le_bytes(), 4)?;
-            let _ = self.iovar_set_bsscfg_u32("sup_wpa", 0, 1);
-            let _ = self.iovar_set_bsscfg_u32("sup_wpa2_eapver", 0, 0xffff_ffff);
-            let _ = self.iovar_set_bsscfg_u32("sup_wpa_tmo", 0, 2500);
+            let sup_res = self.iovar_set_bsscfg_u32("sup_wpa", 0, 1);
+            let eap_res = self.iovar_set_bsscfg_u32("sup_wpa2_eapver", 0, 0xffff_ffff);
+            let tmo_res = self.iovar_set_bsscfg_u32("sup_wpa_tmo", 0, 2500);
+            kprintln!("cyw43: sup_wpa={sup_res:?} eapver={eap_res:?} tmo={tmo_res:?}");
             // WPA2_AUTH_PSK = 0x80
             self.ioctl(WLC_SET_WPA_AUTH, true, &0x80u32.to_le_bytes(), 4)?;
 

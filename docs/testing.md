@@ -206,6 +206,13 @@ persistence, and checking filesystem integrity with `fsck.vfat -n`.
 `/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
 and verifying both files survive intact.
 
+`just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
+under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
+verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,
+WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
+credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
+OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
+
 ## Before committing
 
 ```sh

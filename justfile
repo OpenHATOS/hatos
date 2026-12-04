@@ -149,6 +149,10 @@ smoke-rust-storage: build-rust-kernel
 smoke-pi3-storage host="192.168.1.91" reboot="--reboot":
     python3 scripts/smoke-rust-storage.py --target pi3 --host "{{host}}" {{reboot}}
 
+# Verify CYW43438 Wi-Fi scan, WPA2-PSK join, DHCPv4, ping, and OpenSSH over wlan0 on Pi 3 B (requires SOPS env).
+smoke-pi3-wifi host="192.168.1.91":
+    sops exec-env "$HOME/secrets/secrets.env" 'python3 scripts/smoke-rust-wifi.py --host "{{host}}"'
+
 # Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
 ssh-pi3 host="192.168.1.91":
     ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}

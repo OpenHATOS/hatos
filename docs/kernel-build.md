@@ -227,23 +227,24 @@ leaving `linux/` untouched. Its current tested capabilities include:
   (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
   across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
 
-- **Onboard Wi-Fi Bringup (Phase 4 WIP — physical Raspberry Pi 3 B CYW43438 SDIO):**
+- **Onboard Wi-Fi (Phase 4 — physical Raspberry Pi 3 B CYW43438 SDIO + `wlan0`):**
   Arasan SDHCI SDIO host controller (`drivers/sdio.rs`, `0x3f30_0000`,
   `EXPGPIO_WL_ON = 129` power-on, GPIO34–39 `Alt3` `SD1_*`, 4-bit 25 MHz,
   `CMD5`/`CMD3`/`CMD7`/`CMD52`/`CMD53`) and CYW43438 `FullMAC` driver
   (`drivers/cyw43.rs`, backplane windowing, 512 KiB SOCSRAM Bank 3 wake,
   firmware + NVRAM footer + `clmload` CLM blob download from
-  `/lib/firmware/brcm/`, SDPCM/CDC/BDC framing, `escan` & WPA2-PSK control via
-  `/dev/wifi`, `/proc/wifi`, and secondary `smoltcp` `wlan0` interface at
-  `/sys/class/net/wlan0` and `/proc/net/ip`). **Tested on Pi 3 B silicon so
-  far:** SDIO enumeration (`rca=0x1`, 4-bit 25 MHz), chip detection
-  (`0xa9a6` rev 1), full firmware + NVRAM + CLM download, Function 2 ready,
-  factory Wi-Fi MAC (`b8:27:eb:5a:0a:7b`) and firmware version readback
-  (`wl0: Mar 30 2021 01:12:21 version 7.45.98.118`), and `/proc/wifi` +
-  `/sys/class/net/wlan0` + `/proc/net/ip` exposure alongside `eth0` and
-  `/data`. **Next / remaining:** verify async `I_HMB_FRAME_IND` RX event
-  delivery for live 2.4 GHz `escan` results, WPA2-PSK association, and `wlan0`
-  DHCPv4/ping/SSH.
+  `/lib/firmware/brcm/`, `I_HMB_FRAME_IND`-gated SDPCM/CDC/BDC framing, active
+  2.4 GHz `escan`, `bsscfg:sup_wpa` internal WPA2-PSK supplicant via `/dev/wifi`,
+  and `/proc/wifi` status) wired into a dual-interface `smoltcp` IPv4 + DHCPv4
+  stack (`net/mod.rs`: `wlan0` alongside `eth0`, mirroring `0.0.0.0` TCP listen
+  backlogs onto both interfaces so `hatos-sshd` accepts connections on both
+  Ethernet and Wi-Fi; exposed at `/sys/class/net/wlan0` and `/proc/net/ip`).
+  Verified on physical Pi 3 B silicon (`just smoke-pi3-wifi`): chip `0xa9a6`,
+  factory MAC `b8:27:eb:5a:0a:7b`, firmware `7.45.98.118`, 6 live 2.4 GHz APs
+  discovered via `escan`, WPA2-PSK 4-way handshake (`psk_keyed=true`), DHCPv4
+  lease (`wlan0=192.168.1.141/24`), 5/5 ICMP ping (`1.9–2.9 ms` min RTT), and
+  full OpenSSH session directly over `wlan0` concurrently with `eth0`, `/data`,
+  `/dev/audio`, USB HID, and Wayland GUI.
 
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
@@ -292,6 +293,7 @@ just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B
 just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
 just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
 just smoke-pi3-storage      # verify persistent microSD /data storage across a real Pi 3 B reboot
+just smoke-pi3-wifi         # verify CYW43438 Wi-Fi scan, WPA2-PSK, DHCPv4, ping, and SSH over wlan0
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 

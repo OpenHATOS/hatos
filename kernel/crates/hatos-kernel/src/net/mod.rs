@@ -104,6 +104,8 @@ struct NetStack {
     dhcp_handle: Option<SocketHandle>,
     closing: Vec<SocketHandle>,
     mac: [u8; 6],
+    ifname: &'static str,
+    was_link_up: bool,
     dhcp_active: bool,
     ipv4_cidr: Option<Ipv4Cidr>,
     gateway: Option<Ipv4Address>,
@@ -113,84 +115,8 @@ struct NetStack {
 }
 
 static NET: SpinLock<Option<NetStack>> = SpinLock::new(None);
-static WLAN: SpinLock<Option<WlanStack>> = SpinLock::new(None);
+static WLAN: SpinLock<Option<NetStack>> = SpinLock::new(None);
 static LAST_POLL_NS: AtomicU64 = AtomicU64::new(0);
-
-struct WlanStack {
-    device: NetDevice,
-    iface: Interface,
-    sockets: SocketSet<'static>,
-    dhcp_handle: SocketHandle,
-    mac: [u8; 6],
-    was_link_up: bool,
-    ipv4_cidr: Option<Ipv4Cidr>,
-    gateway: Option<Ipv4Address>,
-    dns_server: Option<Ipv4Address>,
-}
-
-impl WlanStack {
-    fn poll_once(&mut self) {
-        drivers::cyw43::poll_rx();
-        let link_up = drivers::cyw43::is_link_up();
-        if link_up && !self.was_link_up {
-            self.sockets
-                .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
-                .reset();
-            kprintln!("net: wlan0 link up — starting DHCPv4");
-        } else if !link_up && self.was_link_up {
-            self.ipv4_cidr = None;
-            self.gateway = None;
-            self.dns_server = None;
-            self.iface.update_ip_addrs(|addrs| {
-                addrs.clear();
-            });
-            self.iface.routes_mut().remove_default_ipv4_route();
-            kprintln!("net: wlan0 link down");
-        }
-        self.was_link_up = link_up;
-        if !link_up {
-            return;
-        }
-        let ts = now_instant();
-        let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
-        if let Some(event) = self
-            .sockets
-            .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
-            .poll()
-        {
-            match event {
-                dhcpv4::Event::Configured(cfg) => {
-                    self.ipv4_cidr = Some(cfg.address);
-                    self.gateway = cfg.router;
-                    self.dns_server = cfg.dns_servers.first().copied();
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
-                    });
-                    if let Some(gw) = cfg.router {
-                        let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
-                    }
-                    kprintln!(
-                        "net: wlan0 dhcp ip={} gw={:?} dns={:?}",
-                        cfg.address,
-                        cfg.router,
-                        self.dns_server
-                    );
-                }
-                dhcpv4::Event::Deconfigured => {
-                    self.ipv4_cidr = None;
-                    self.gateway = None;
-                    self.dns_server = None;
-                    self.iface.update_ip_addrs(|addrs| {
-                        addrs.clear();
-                    });
-                    self.iface.routes_mut().remove_default_ipv4_route();
-                    kprintln!("net: wlan0 dhcp deconfigured");
-                }
-            }
-        }
-    }
-}
 
 fn now_instant() -> Instant {
     let ms = drivers::timer::uptime_ns() / 1_000_000;
@@ -225,6 +151,30 @@ impl NetStack {
     }
 
     fn poll_once(&mut self) {
+        if matches!(self.device, NetDevice::Wlan) {
+            drivers::cyw43::poll_rx();
+            let link_up = drivers::cyw43::is_link_up();
+            if link_up && !self.was_link_up {
+                if let Some(h) = self.dhcp_handle {
+                    self.sockets.get_mut::<dhcpv4::Socket>(h).reset();
+                }
+                kprintln!("net: wlan0 link up — starting DHCPv4");
+            } else if !link_up && self.was_link_up {
+                self.dhcp_active = false;
+                self.ipv4_cidr = None;
+                self.gateway = None;
+                self.dns_server = None;
+                self.iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                });
+                self.iface.routes_mut().remove_default_ipv4_route();
+                kprintln!("net: wlan0 link down");
+            }
+            self.was_link_up = link_up;
+            if !link_up {
+                return;
+            }
+        }
         let ts = now_instant();
         // Loopback transmits directly into its own RX queue; poll up to 3 times to drain local exchanges.
         let iters = match self.device {
@@ -264,7 +214,8 @@ impl NetStack {
                         let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
                     }
                     kprintln!(
-                        "net: eth0 dhcp ip={} gw={:?} dns={:?}",
+                        "net: {} dhcp ip={} gw={:?} dns={:?}",
+                        self.ifname,
                         cfg.address,
                         cfg.router,
                         self.dns_server
@@ -279,7 +230,7 @@ impl NetStack {
                         addrs.clear();
                     });
                     self.iface.routes_mut().remove_default_ipv4_route();
-                    kprintln!("net: eth0 dhcp deconfigured");
+                    kprintln!("net: {} dhcp deconfigured", self.ifname);
                 }
             }
         }
@@ -307,6 +258,8 @@ pub fn init() {
             dhcp_handle: Some(dhcp_handle),
             closing: Vec::new(),
             mac,
+            ifname: "eth0",
+            was_link_up: false,
             dhcp_active: false,
             ipv4_cidr: None,
             gateway: None,
@@ -334,6 +287,8 @@ pub fn init() {
             dhcp_handle: None,
             closing: Vec::new(),
             mac: lo_mac,
+            ifname: "lo",
+            was_link_up: true,
             dhcp_active: false,
             ipv4_cidr: Some(lo_cidr),
             gateway: None,
@@ -360,16 +315,21 @@ pub fn attach_wlan0() {
     let iface = Interface::new(cfg, &mut device, now_instant());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
-    *WLAN.lock() = Some(WlanStack {
+    *WLAN.lock() = Some(NetStack {
         device,
         iface,
         sockets,
-        dhcp_handle,
+        dhcp_handle: Some(dhcp_handle),
+        closing: Vec::new(),
         mac,
+        ifname: "wlan0",
         was_link_up: false,
+        dhcp_active: false,
         ipv4_cidr: None,
         gateway: None,
         dns_server: None,
+        next_ephemeral_port: 49_152,
+        static_ip_pending: None,
     });
     kprintln!("net: smoltcp IPv4 + DHCPv4 attached on wlan0");
 }
@@ -737,8 +697,10 @@ pub type Ipv4Endpoint = ([u8; 4], u16);
 /// Handle backing an open Linux `AF_INET` socket (`SOCK_STREAM` or `SOCK_DGRAM`).
 pub struct InetSocket {
     pub kind: u64,
+    on_wlan: bool,
     handle: Option<SocketHandle>,
     listen_handles: Vec<SocketHandle>,
+    wlan_listen_handles: Vec<SocketHandle>,
     pub local_port: u16,
     pub remote: Option<([u8; 4], u16)>,
     pub listening_port: Option<u16>,
@@ -749,6 +711,10 @@ pub struct InetSocket {
 }
 
 impl InetSocket {
+    const fn stack_lock(&self) -> &'static SpinLock<Option<NetStack>> {
+        if self.on_wlan { &WLAN } else { &NET }
+    }
+
     /// Allocate a new `AF_INET` socket in the global `smoltcp` `SocketSet`.
     ///
     /// # Errors
@@ -766,8 +732,10 @@ impl InetSocket {
         });
         Ok(Self {
             kind,
+            on_wlan: false,
             handle,
             listen_handles: Vec::new(),
+            wlan_listen_handles: Vec::new(),
             local_port: 0,
             remote: None,
             listening_port: None,
@@ -841,57 +809,100 @@ impl InetSocket {
         }
         self.listening_port = Some(port);
         stack.poll_once();
+        drop(guard);
+
+        // Also mirror TCP listen backlog onto `wlan0` so services like `hatos-sshd` accept Wi-Fi connections.
+        if let Some(wlan) = WLAN.lock().as_mut() {
+            while self.wlan_listen_handles.len() < LISTEN_BACKLOG {
+                let h = wlan.sockets.add(new_tcp_socket());
+                if wlan.sockets.get_mut::<tcp::Socket>(h).listen(port).is_ok() {
+                    self.wlan_listen_handles.push(h);
+                } else {
+                    let _ = wlan.sockets.remove(h);
+                    break;
+                }
+            }
+            wlan.poll_once();
+        }
         Ok(())
     }
 
-    /// Non-blocking accept on a listening TCP socket.
+    /// Non-blocking accept on a listening TCP socket (checks both `eth0` and `wlan0`).
     ///
     /// # Errors
     /// Returns `-EAGAIN` if no client has completed the handshake yet.
     pub fn try_accept(&mut self) -> Result<(Self, [u8; 4], u16), i64> {
         let listen_port = self.listening_port.ok_or(-errno::EINVAL)?;
-        let mut guard = NET.lock();
-        let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
-        stack.poll_once();
+        {
+            let mut guard = NET.lock();
+            let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
+            stack.poll_once();
+            if let Some(pos) = self.listen_handles.iter().position(|&h| {
+                let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
+                tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+            }) {
+                let handle = self.listen_handles.swap_remove(pos);
+                let (peer_ip, peer_port) = extract_remote_ep(stack, handle);
+                let replacement = stack.sockets.add(new_tcp_socket());
+                let _ = stack
+                    .sockets
+                    .get_mut::<tcp::Socket>(replacement)
+                    .listen(listen_port);
+                self.listen_handles.push(replacement);
+                return Ok((
+                    Self::from_accepted(handle, false, listen_port, peer_ip, peer_port),
+                    peer_ip,
+                    peer_port,
+                ));
+            }
+        }
+        if !self.wlan_listen_handles.is_empty()
+            && let Some(wlan) = WLAN.lock().as_mut()
+        {
+            wlan.poll_once();
+            if let Some(pos) = self.wlan_listen_handles.iter().position(|&h| {
+                let tcp_sock = wlan.sockets.get::<tcp::Socket>(h);
+                tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+            }) {
+                let handle = self.wlan_listen_handles.swap_remove(pos);
+                let (peer_ip, peer_port) = extract_remote_ep(wlan, handle);
+                let replacement = wlan.sockets.add(new_tcp_socket());
+                let _ = wlan
+                    .sockets
+                    .get_mut::<tcp::Socket>(replacement)
+                    .listen(listen_port);
+                self.wlan_listen_handles.push(replacement);
+                return Ok((
+                    Self::from_accepted(handle, true, listen_port, peer_ip, peer_port),
+                    peer_ip,
+                    peer_port,
+                ));
+            }
+        }
+        Err(-errno::EAGAIN)
+    }
 
-        let ready_pos = self.listen_handles.iter().position(|&h| {
-            let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
-            tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
-        });
-        let Some(pos) = ready_pos else {
-            return Err(-errno::EAGAIN);
-        };
-        let handle = self.listen_handles.swap_remove(pos);
-        let remote_ep = stack.sockets.get::<tcp::Socket>(handle).remote_endpoint();
-        let (peer_ip, peer_port) = match remote_ep {
-            Some(IpEndpoint {
-                addr: IpAddress::Ipv4(ip),
-                port,
-            }) => (ip.octets(), port),
-            None => ([0; 4], 0),
-        };
-
-        // Replenish the listen backlog immediately so concurrent SYNs never get RST.
-        let replacement = stack.sockets.add(new_tcp_socket());
-        let _ = stack
-            .sockets
-            .get_mut::<tcp::Socket>(replacement)
-            .listen(listen_port);
-        self.listen_handles.push(replacement);
-
-        let accepted = Self {
+    fn from_accepted(
+        handle: SocketHandle,
+        on_wlan: bool,
+        local_port: u16,
+        peer_ip: [u8; 4],
+        peer_port: u16,
+    ) -> Self {
+        Self {
             kind: sock::SOCK_STREAM,
+            on_wlan,
             handle: Some(handle),
             listen_handles: Vec::new(),
-            local_port: listen_port,
+            wlan_listen_handles: Vec::new(),
+            local_port,
             remote: Some((peer_ip, peer_port)),
             listening_port: None,
             rcv_timeout_ns: None,
             snd_timeout_ns: None,
             connecting: false,
             last_error: 0,
-        };
-        Ok((accepted, peer_ip, peer_port))
+        }
     }
 
     /// Initiate a TCP connection or set the default UDP destination.
@@ -932,7 +943,7 @@ impl InetSocket {
     /// Return and clear pending socket error (`SO_ERROR`) for non-blocking `connect`.
     pub fn take_error(&mut self) -> i32 {
         if self.connecting {
-            let mut guard = NET.lock();
+            let mut guard = self.stack_lock().lock();
             if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
                 stack.poll_once();
                 let tcp_sock = stack.sockets.get::<tcp::Socket>(handle);
@@ -955,7 +966,7 @@ impl InetSocket {
     /// # Errors
     /// Returns `-ECONNREFUSED` if the remote closed/reset the connection.
     pub fn check_connected(&self) -> Result<bool, i64> {
-        let mut guard = NET.lock();
+        let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
         let handle = self.handle.ok_or(-errno::ENETUNREACH)?;
@@ -974,7 +985,7 @@ impl InetSocket {
     /// # Errors
     /// Returns `-EAGAIN`, `-EPIPE`, `-ENOTCONN`, or `-ENETUNREACH`.
     pub fn try_send(&mut self, data: &[u8], dest: Option<([u8; 4], u16)>) -> Result<usize, i64> {
-        let mut guard = NET.lock();
+        let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
         let handle = self.handle.ok_or(-errno::ENETUNREACH)?;
@@ -1028,7 +1039,7 @@ impl InetSocket {
     /// # Errors
     /// Returns `-EAGAIN` when no bytes/datagrams are ready yet.
     pub fn try_recv(&mut self, dst: &mut [u8]) -> Result<(usize, Option<Ipv4Endpoint>), i64> {
-        let mut guard = NET.lock();
+        let mut guard = self.stack_lock().lock();
         let stack = guard.as_mut().ok_or(-errno::ENETUNREACH)?;
         stack.poll_once();
         let handle = self.handle.ok_or(-errno::ENETUNREACH)?;
@@ -1058,22 +1069,40 @@ impl InetSocket {
     /// Compute `poll`/`ppoll`/`epoll` readiness bits for this `AF_INET` socket.
     #[must_use]
     pub fn poll_events(&mut self, events: i16) -> i16 {
-        let mut guard = NET.lock();
-        let Some(stack) = guard.as_mut() else {
-            return 0;
-        };
-        stack.poll_once();
         if self.listening_port.is_some() {
-            let has_client = self.listen_handles.iter().any(|&h| {
-                let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
-                tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
-            });
+            let mut has_client = {
+                let mut guard = NET.lock();
+                if let Some(stack) = guard.as_mut() {
+                    stack.poll_once();
+                    self.listen_handles.iter().any(|&h| {
+                        let tcp_sock = stack.sockets.get::<tcp::Socket>(h);
+                        tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+                    })
+                } else {
+                    false
+                }
+            };
+            if !has_client
+                && !self.wlan_listen_handles.is_empty()
+                && let Some(wlan) = WLAN.lock().as_mut()
+            {
+                wlan.poll_once();
+                has_client = self.wlan_listen_handles.iter().any(|&h| {
+                    let tcp_sock = wlan.sockets.get::<tcp::Socket>(h);
+                    tcp_sock.is_active() && tcp_sock.state() != tcp::State::Listen
+                });
+            }
             return if has_client && (events & poll::POLLIN) != 0 {
                 poll::POLLIN
             } else {
                 0
             };
         }
+        let mut guard = self.stack_lock().lock();
+        let Some(stack) = guard.as_mut() else {
+            return 0;
+        };
+        stack.poll_once();
         let Some(handle) = self.handle else {
             return 0;
         };
@@ -1116,7 +1145,8 @@ impl InetSocket {
     /// Return local `(ipv4_octets, port)` for `getsockname`.
     #[must_use]
     pub fn local_addr(&self) -> ([u8; 4], u16) {
-        let ip = NET
+        let ip = self
+            .stack_lock()
             .lock()
             .as_ref()
             .and_then(|s| s.ipv4_cidr)
@@ -1126,7 +1156,7 @@ impl InetSocket {
 
     /// Gracefully close/shutdown the socket endpoint.
     pub fn shutdown(&mut self) {
-        let mut guard = NET.lock();
+        let mut guard = self.stack_lock().lock();
         if let (Some(stack), Some(handle)) = (guard.as_mut(), self.handle) {
             if self.kind == sock::SOCK_STREAM {
                 stack.sockets.get_mut::<tcp::Socket>(handle).close();
@@ -1138,17 +1168,39 @@ impl InetSocket {
     }
 }
 
+fn extract_remote_ep(stack: &NetStack, handle: SocketHandle) -> ([u8; 4], u16) {
+    match stack.sockets.get::<tcp::Socket>(handle).remote_endpoint() {
+        Some(IpEndpoint {
+            addr: IpAddress::Ipv4(ip),
+            port,
+        }) => (ip.octets(), port),
+        None => ([0; 4], 0),
+    }
+}
+
 impl Drop for InetSocket {
     fn drop(&mut self) {
-        let mut guard = NET.lock();
-        let Some(stack) = guard.as_mut() else {
-            return;
-        };
-        for h in self.listen_handles.drain(..) {
-            stack.sockets.get_mut::<tcp::Socket>(h).abort();
-            let _ = stack.sockets.remove(h);
+        if !self.listen_handles.is_empty()
+            && let Some(stack) = NET.lock().as_mut()
+        {
+            for h in self.listen_handles.drain(..) {
+                stack.sockets.get_mut::<tcp::Socket>(h).abort();
+                let _ = stack.sockets.remove(h);
+            }
+            stack.poll_once();
         }
-        if let Some(handle) = self.handle.take() {
+        if !self.wlan_listen_handles.is_empty()
+            && let Some(wlan) = WLAN.lock().as_mut()
+        {
+            for h in self.wlan_listen_handles.drain(..) {
+                wlan.sockets.get_mut::<tcp::Socket>(h).abort();
+                let _ = wlan.sockets.remove(h);
+            }
+            wlan.poll_once();
+        }
+        if let Some(handle) = self.handle.take()
+            && let Some(stack) = self.stack_lock().lock().as_mut()
+        {
             if self.kind == sock::SOCK_STREAM {
                 let tcp_sock = stack.sockets.get_mut::<tcp::Socket>(handle);
                 if tcp_sock.is_active() {

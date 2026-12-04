@@ -911,3 +911,36 @@ and Wayland GUI):
     `poll_rx()` to gate on `CCCR_INT_PENDING & 0x06` + `SDIO_INTSTATUS & (1<<6)`
     before reading F2; next step is redeploying and verifying live 2.4 GHz
     `escan` SSID results, WPA2-PSK association, and `wlan0` DHCP/ping/SSH.
+
+
+---
+
+## 2026-12-03 23:37 EST — Phase 4 Complete: CYW43438 Wi-Fi `escan`, WPA2-PSK, `wlan0` DHCPv4, Ping & OpenSSH Over Wi-Fi
+
+Completed and verified Phase 4 end-to-end on the physical Raspberry Pi 3 B:
+
+- **Two protocol fixes that brought Wi-Fi all the way to full OpenSSH over `wlan0`:**
+  1. **`I_HMB_FRAME_IND` RX gating (`drivers/cyw43.rs`):** gating `poll_rx()` on
+     `CCCR_INT_PENDING & 0x06` + Function 1 `SDIO_INTSTATUS` bit 6
+     (`I_HMB_FRAME_IND`) immediately delivered async `WLC_E_ESCAN_RESULT` events
+     without stalling on an empty Function 2 FIFO, discovering 4–6 real 2.4 GHz
+     access points (`HatchNet`, `HatchNetIOT`, `HatchNet-IoT24`) with channels,
+     RSSI (`-34 dBm`), security flags, and BSSIDs.
+  2. **`bsscfg:` prefix for firmware WPA2 supplicant (`drivers/cyw43.rs`):**
+     initial `join` failed with `-EIO` because `iovar_set_bsscfg_u32` sent
+     `"sup_wpa"` instead of `"bsscfg:sup_wpa"`. Prepending `"bsscfg:"` enabled
+     the CYW43438 internal WPA2-PSK 4-way handshake (`WLC_SET_WSEC_PMK` +
+     `WLC_SET_SSID`), reaching `link=true associated=true psk_keyed=true` on the
+     very first attempt and pulling `wlan0 ip=192.168.1.141/24` via DHCPv4.
+- **Dual-interface `eth0` + `wlan0` TCP listening (`net/mod.rs`):**
+  - Unified `WLAN` onto `NetStack` and mirrored `0.0.0.0` TCP listen backlogs
+    onto both `eth0` and `wlan0`, routing accepted `on_wlan` sockets through
+    `WLAN` so `hatos-sshd` serves SSH concurrently over both copper Ethernet and
+    Wi-Fi.
+- **Verification (`just check-kernel` + `just smoke-pi3-wifi`):**
+  - `just smoke-pi3-wifi` (credentials injected via `sops exec-env`, never
+    logged or written to disk):
+    - `CYW43438 ready (chip=0xa9a6, scan_count=6)`
+    - `Associated + WPA2-PSK keyed + DHCPv4 leased: wlan0=192.168.1.141`
+    - `Ping 192.168.1.141: 5/5 packets, 0% loss, min RTT 1.92–2.89 ms`
+    - `PASS [pi3 wlan0=192.168.1.141]: OpenSSH directly over Wi-Fi verified!`
