@@ -107,7 +107,12 @@ is refused instead of hanging. The whole read, compare, write and rename runs
 under an exclusive `flock(2)` on `/data/.hatos-layout.lock` (a regular file,
 opened without following links), so a run holding an older version can never
 rename over a newer one; a run that finds a version at least as new under the
-lock drops its write. The lock file stays in place. A crash can leave a
+lock drops its write. The lock file stays in place.
+If the kernel has no `flock(2)` (`ENOSYS`; the Rust kernel for now, until a
+later plan adds it), the mounter logs `HATOS mount: flock unsupported;
+publishing the layout marker without a lock` and runs the same read, compare,
+write and rename without the lock; `storage.service` is the only writer by
+design. Any other `flock(2)` error still fails the layout step. A crash can leave a
 `.hatos-layout.tmp.*` file behind; it is harmless and never reused. The layout parser returns
 `ParseError` like the fstab parser. It
 logs `HATOS mount: data layout v{N} ({k} directories created)`. A layout change

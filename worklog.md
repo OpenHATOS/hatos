@@ -1199,3 +1199,10 @@ Refines the round 2 entry above (not rewritten).
 - **Marker lost update.** The round 2 recheck was not a lock: v2 could read v1, pause, let v3 publish, then rename over v3. The read, compare, write and rename now run under an exclusive `flock(2)` on `.hatos-layout.lock` (regular file, `O_NOFOLLOW|O_CLOEXEC`). A test seam pauses a v2 writer just before its rename while v3 starts; v3 waits for the lock and the final version is 3. With the lock disabled that test fails (checked).
 - **Geometry without `/sys/dev/block`.** The Rust-kernel storage plan exposes `/sys/class/block/NAME/{dev,size}`; `check_ext4` now scans those entries for the `dev` equal to the opened node's `st_rdev` and reads its `size`. The test uses a node and sysfs entry with different names plus a decoy.
 - **Non-block explicit source.** An explicit ext4 source is opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC`, `fstat`ed and must be a block device (regular files only through `LinuxPlatform::with_regular_files`, a test seam) before any read. A FIFO fails its entry and later fstab entries still run (tested with a bounded wait).
+
+### 2026-12-04 — `hatos-mount`: review round 4 fix (flock on the Rust kernel)
+
+Refines the round 3 entry above (not rewritten).
+
+- **`flock(2)` is `ENOSYS` on the Rust kernel.** Round 3 made marker publication take an exclusive `flock(2)`, but the Rust kernel sends that syscall to its unimplemented path (`kernel/crates/hatos-kernel/src/syscall/mod.rs`), so with writable `/data` mounted there the mounter would fail the layout step and exit 1. The initramfs smoke has no SD drive, so it could not catch this.
+- **Fix.** On `ENOSYS`, and only `ENOSYS`, the mounter logs `HATOS mount: flock unsupported; publishing the layout marker without a lock` and runs the same unlocked read, compare, write and rename. `storage.service` is the only writer by design, so the lost-update race needs a second writer that does not exist. Any other `flock` error still fails. The lock call is a seam: tests inject `ENOSYS` (publishes, logs the line) and `EIO` (fails, marker unchanged, no rename). A later plan adds `flock` to the Rust kernel.

@@ -5,7 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{LayoutFs, RealLayoutFs, ensure_layout, layout::publish, parse_layout};
+use crate::{
+    LayoutFs, RealLayoutFs, ensure_layout,
+    layout::{flock_exclusive, publish},
+    parse_layout,
+};
 
 use super::{SHIPPED_LAYOUT, scratch};
 
@@ -319,7 +323,7 @@ fn a_paused_older_writer_cannot_rename_over_a_newer_one() {
     // v2 has read v1 and sits just before its rename, holding the lock.
     let m2 = marker.clone();
     let v2 = std::thread::spawn(move || {
-        publish(&m2, "version 2\n", || {
+        publish(&m2, "version 2\n", flock_exclusive, &mut io::sink(), || {
             paused_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
         })
@@ -353,4 +357,46 @@ fn a_linked_lock_file_is_refused() {
     assert!(RealLayoutFs.write(&marker, "version 1\n").is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     assert!(!marker.exists());
+}
+
+#[test]
+fn a_kernel_without_flock_publishes_unlocked_and_says_so() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    fs::write(&marker, "version 1\n").unwrap();
+    let mut log = Vec::new();
+    publish(
+        &marker,
+        "version 2\n",
+        |_| Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+        &mut log,
+        || {},
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "version 2\n");
+    assert_eq!(
+        String::from_utf8(log).unwrap(),
+        "HATOS mount: flock unsupported; publishing the layout marker without a lock\n"
+    );
+    assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
+}
+
+#[test]
+fn any_other_flock_error_still_fails() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    fs::write(&marker, "version 1\n").unwrap();
+    let mut log = Vec::new();
+    let err = publish(
+        &marker,
+        "version 2\n",
+        |_| Err(io::Error::from_raw_os_error(libc::EIO)),
+        &mut log,
+        || panic!("nothing may be renamed without the lock"),
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(String::from_utf8(log).unwrap(), "");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "version 1\n");
+    assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
 }

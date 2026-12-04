@@ -184,20 +184,29 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn write(&mut self, p: &Path, text: &str) -> io::Result<()> {
-        publish(p, text, || {})
+        publish(p, text, flock_exclusive, &mut io::stdout(), || {})
     }
 }
 
 /// Publish `text` as the marker `p`: under an exclusive `flock(2)` on
 /// `{p}.lock`, re-read the marker, drop the write when a version at least as
 /// new is there, else write a uniquely named temporary file in the same
-/// directory, sync it and rename it over `p`. `before_rename` runs after the
-/// recheck and before the rename, as a seam for tests.
+/// directory, sync it and rename it over `p`. `lock` takes the lock on the
+/// open lock file (`flock_exclusive` in production); `before_rename` runs after
+/// the recheck and before the rename. Both are seams for tests.
 ///
 /// HATOS: the lock serializes the whole read-compare-write-rename, so a slow
-/// writer holding an older version can never rename over a newer one.
-pub(crate) fn publish(p: &Path, text: &str, before_rename: impl FnOnce()) -> io::Result<()> {
-    let _lock = lock_for(p)?;
+/// writer holding an older version can never rename over a newer one. A kernel
+/// without `flock(2)` (`ENOSYS`, the Rust kernel for now) gets one line on `log`
+/// and the same steps without the lock: `storage.service` is the only writer.
+pub(crate) fn publish(
+    p: &Path,
+    text: &str,
+    lock: impl FnOnce(&fs::File) -> io::Result<()>,
+    log: &mut impl Write,
+    before_rename: impl FnOnce(),
+) -> io::Result<()> {
+    let _lock = lock_for(p, lock, log)?;
     let ours = recorded_version(text);
     let current = RealLayoutFs
         .read(p)
@@ -229,9 +238,13 @@ pub(crate) fn publish(p: &Path, text: &str, before_rename: impl FnOnce()) -> io:
 
 /// Take the exclusive lock for marker `p`; it is released when the returned
 /// file is dropped. The lock file is a regular file next to the marker, opened
-/// without following links.
-#[expect(unsafe_code, reason = "flock(2) has no safe std wrapper")]
-fn lock_for(p: &Path) -> io::Result<fs::File> {
+/// without following links. `ENOSYS` from `lock` is logged and tolerated;
+/// any other error fails.
+fn lock_for(
+    p: &Path,
+    lock: impl FnOnce(&fs::File) -> io::Result<()>,
+    log: &mut impl Write,
+) -> io::Result<fs::File> {
     let mut name = p.as_os_str().to_owned();
     name.push(".lock");
     let path = PathBuf::from(name);
@@ -250,11 +263,28 @@ fn lock_for(p: &Path) -> io::Result<fs::File> {
             path.display()
         )));
     }
+    match lock(&file) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+            // A closed log must never stop the publication.
+            let _ = writeln!(
+                log,
+                "HATOS mount: flock unsupported; publishing the layout marker without a lock"
+            );
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(file)
+}
+
+/// `flock(file, LOCK_EX)`, retried on `EINTR`.
+#[expect(unsafe_code, reason = "flock(2) has no safe std wrapper")]
+pub(crate) fn flock_exclusive(file: &fs::File) -> io::Result<()> {
     loop {
         // SAFETY: the descriptor is owned by `file`, which outlives the call.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if rc == 0 {
-            return Ok(file);
+            return Ok(());
         }
         let e = io::Error::last_os_error();
         if e.kind() != io::ErrorKind::Interrupted {
