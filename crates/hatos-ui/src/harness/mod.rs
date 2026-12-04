@@ -3,6 +3,7 @@ pub mod geometry;
 mod slint;
 use crate::env::Env;
 pub use slint::SlintHarness;
+use std::os::unix::fs::PermissionsExt as _;
 use std::{cell::RefCell, fs, os::unix::net::UnixDatagram, path::Path, rc::Rc, time::Duration};
 
 pub struct Snapshot {
@@ -20,6 +21,8 @@ pub struct Snapshot {
     pub terminal_status: String,
     pub cursor: Option<(u16, u16)>,
     pub files_searching: bool,
+    pub files_path: String,
+    pub files_query: String,
 }
 pub struct Frame {
     pub pixels: Vec<u16>,
@@ -35,6 +38,7 @@ pub trait UiHarness {
     fn scroll(&mut self, x: f32, y: f32, dy: f32);
     fn set_active(&mut self, active: bool);
     fn advance(&mut self, by: Duration);
+    fn wait_for_progress(&mut self, timeout: Duration);
     fn frame(&mut self) -> Frame;
     fn snapshot(&self) -> Snapshot;
 }
@@ -50,18 +54,45 @@ pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
     for file in ["alpha.txt", "beta/gamma.rs", "zeta.md"] {
         fs::write(files_root.join(file), "").unwrap();
     }
+    let shell = dir.join("fixture-shell");
+    fs::write(
+        &shell,
+        "#!/bin/sh\nunset ENV BASH_ENV\nexport LC_ALL=C\nexport PS1='hatos> '\nexec /bin/sh -i\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     let serial = Rc::new(RefCell::new(Vec::new()));
     (
         Env {
             run_dir,
             proc_dir,
             files_root,
-            shell: "/bin/sh".into(),
-            shell_args: vec!["-i".into()],
+            shell,
+            shell_args: vec![],
             serial: serial.clone(),
+            search_control: None,
         },
         serial,
     )
+}
+#[derive(Default)]
+pub struct SearchControl {
+    pub requests: Vec<(String, String)>,
+    pub pending: std::collections::VecDeque<std::sync::mpsc::Sender<String>>,
+}
+impl SearchControl {
+    pub fn complete(&mut self, result: &str) {
+        self.pending
+            .pop_front()
+            .unwrap()
+            .send(result.into())
+            .unwrap();
+    }
+}
+pub fn controlled_search(env: &mut Env) -> Rc<RefCell<SearchControl>> {
+    let control = Rc::new(RefCell::new(SearchControl::default()));
+    env.search_control = Some(control.clone());
+    control
 }
 pub fn unix_listener(dir: &Path) -> UnixDatagram {
     let socket = UnixDatagram::bind(dir.join("run/launch")).unwrap();
@@ -75,18 +106,22 @@ pub fn run_until(
     limit: Duration,
     done: impl Fn(&Snapshot) -> bool,
 ) -> bool {
-    let mut elapsed = Duration::ZERO;
+    let start = std::time::Instant::now();
     loop {
         if done(&h.snapshot()) {
             return true;
         }
-        if elapsed >= limit {
+        let Some(remaining) = limit.checked_sub(start.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
             return false;
         }
-        let step = Duration::from_millis(16).min(limit.saturating_sub(elapsed));
-        std::thread::sleep(step);
-        h.advance(step);
-        elapsed += step;
+        h.advance(Duration::from_millis(16));
+        if done(&h.snapshot()) {
+            return true;
+        }
+        h.wait_for_progress(remaining.min(Duration::from_millis(16)));
     }
 }
 #[test]

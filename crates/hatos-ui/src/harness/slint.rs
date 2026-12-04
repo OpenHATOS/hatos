@@ -172,6 +172,13 @@ impl UiHarness for SlintHarness {
         }
         terminal::update();
     }
+    fn wait_for_progress(&mut self, timeout: Duration) {
+        if self.console {
+            terminal::wait_for_output(timeout);
+        } else {
+            std::thread::yield_now();
+        }
+    }
     fn frame(&mut self) -> Frame {
         if self.active.get() || self.initial {
             slint::platform::update_timers_and_animations();
@@ -220,6 +227,8 @@ impl UiHarness for SlintHarness {
                 )
             }),
             files_searching: self.app.get_files_searching(),
+            files_path: self.app.get_files_path().to_string(),
+            files_query: self.app.get_files_query().to_string(),
         }
     }
 }

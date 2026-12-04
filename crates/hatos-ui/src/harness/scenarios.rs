@@ -109,9 +109,12 @@ fn launcher_wheel_scroll_reveals_last_row<H: UiHarness>() {
     let socket = unix_listener(d.path());
     let mut h = H::start("launcher", env);
     h.frame();
-    h.scroll(700.0, 600.0, -400.0);
+    let tile = tile_rect(5);
+    let x = f32::from(u16::try_from(tile.x + tile.width / 2).unwrap());
+    let y = f32::from(u16::try_from(tile.y - 40).unwrap());
+    h.scroll(x, y, -400.0);
     h.frame();
-    h.click(700.0, 600.0);
+    h.click(x, y);
     assert_eq!(receive(&socket), hatos_apps::APPS[5].id);
 }
 fn launcher_keyboard_selection_scrolls_into_view<H: UiHarness>() {
@@ -124,15 +127,27 @@ fn launcher_keyboard_selection_scrolls_into_view<H: UiHarness>() {
     }
     assert_eq!(h.snapshot().selected, 5);
     let frame = h.frame();
-    let mint = (505..520)
-        .map(|x| {
-            (131..720)
-                .filter(|&y| frame.pixels[y * 1024 + x] == 0x7738)
+    let tile = tile_rect(5);
+    let rows: Vec<_> = (131..710)
+        .filter(|&y| {
+            (tile.x + 30..tile.x + tile.width - 30)
+                .filter(|&x| is_mint(frame.pixels[y * 1024 + x]))
                 .count()
+                > 200
         })
-        .max()
-        .unwrap();
-    assert!(mint > 100);
+        .collect();
+    assert!(
+        rows.iter().any(|&top| rows
+            .iter()
+            .any(|&bottom| (210..=216).contains(&bottom.saturating_sub(top)))),
+        "selected tile lacks visible top and bottom borders: {rows:?}"
+    );
+}
+fn is_mint(pixel: u16) -> bool {
+    let red = ((pixel >> 11) & 31) * 255 / 31;
+    let green = ((pixel >> 5) & 63) * 255 / 63;
+    let blue = (pixel & 31) * 255 / 31;
+    green >= 140 && blue >= 90 && green > red + 40
 }
 fn app_title_comes_from_catalog<H: UiHarness>() {
     for app in &hatos_apps::APPS {
@@ -245,22 +260,8 @@ fn files_enter_in_path_lists_that_directory<H: UiHarness>() {
 }
 fn files_query_runs_search<H: UiHarness>() {
     let d = tempfile::tempdir().unwrap();
-    let (env, _) = fixture_env(d.path());
-    let mut h = H::start("files", env);
-    h.frame();
-    let r = super::geometry::query_input();
-    h.click(
-        f32::from(u16::try_from(r.x + 20).unwrap()),
-        f32::from(u16::try_from(r.y + r.height / 2).unwrap()),
-    );
-    h.type_text("gam");
-    press(&mut h, 28);
-    assert!(super::run_until(&mut h, Duration::from_secs(3), |s| !s.files_searching));
-    assert!(h.snapshot().details.contains("gamma.rs"));
-}
-fn files_inputs_ignore_typing_while_searching<H: UiHarness>() {
-    let d = tempfile::tempdir().unwrap();
-    let (env, _) = fixture_env(d.path());
+    let (mut env, _) = fixture_env(d.path());
+    let control = super::controlled_search(&mut env);
     let mut h = H::start("files", env);
     h.frame();
     let r = super::geometry::query_input();
@@ -271,27 +272,109 @@ fn files_inputs_ignore_typing_while_searching<H: UiHarness>() {
     h.type_text("gam");
     press(&mut h, 28);
     assert!(h.snapshot().files_searching);
-    h.type_text("xxxx");
-    press(&mut h, 28);
+    control.borrow_mut().complete("beta/gamma.rs");
     assert!(super::run_until(&mut h, Duration::from_secs(3), |s| !s.files_searching));
     assert!(h.snapshot().details.contains("gamma.rs"));
+}
+fn files_inputs_ignore_typing_while_searching<H: UiHarness>() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut env, _) = fixture_env(d.path());
+    let control = super::controlled_search(&mut env);
+    let mut h = H::start("files", env);
+    h.frame();
+    let path = super::geometry::path_input();
+    let query = super::geometry::query_input();
+    let click = |h: &mut H, r: hatos_graphics::Rect| {
+        h.click(
+            f32::from(u16::try_from(r.x + 20).unwrap()),
+            f32::from(u16::try_from(r.y + r.height / 2).unwrap()),
+        );
+    };
+    click(&mut h, query);
+    h.type_text("gam");
     press(&mut h, 28);
-    assert!(super::run_until(&mut h, Duration::from_secs(3), |s| !s.files_searching));
-    assert!(h.snapshot().details.contains("gamma.rs"));
+    assert!(h.snapshot().files_searching);
+    let before = h.snapshot();
+    assert_eq!(before.files_query, "gam");
+    assert_eq!(
+        control.borrow().requests,
+        [(before.files_path.clone(), "gam".to_owned())]
+    );
+    h.type_text("xxx");
+    press(&mut h, 28);
+    click(&mut h, path);
+    h.type_text("xxx");
+    press(&mut h, 28);
+    let after = h.snapshot();
+    assert_eq!(after.files_path, before.files_path);
+    assert_eq!(after.files_query, before.files_query);
+    assert_eq!(control.borrow().requests.len(), 1);
+    control.borrow_mut().complete("first result");
+    assert!(super::run_until(&mut h, Duration::from_secs(3), |s| !s
+        .files_searching
+        && s.details == "first result"));
+    click(&mut h, query);
+    press(&mut h, 28);
+    assert!(h.snapshot().files_searching);
+    assert_eq!(
+        control.borrow().requests,
+        [
+            (before.files_path.clone(), "gam".to_owned()),
+            (before.files_path.clone(), "gam".to_owned())
+        ]
+    );
+    control.borrow_mut().complete("second result");
+    assert!(super::run_until(&mut h, Duration::from_secs(3), |s| !s
+        .files_searching
+        && s.details == "second result"));
 }
 fn files_arrows_in_input_do_not_change_anything_else<H: UiHarness>() {
     let d = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(d.path());
+    let root = env.files_root.to_string_lossy().into_owned();
+    fs::create_dir_all(env.files_root.join("beta")).unwrap();
+    let socket = unix_listener(d.path());
+    socket.set_nonblocking(true).unwrap();
     let mut h = H::start("files", env);
     h.frame();
-    let before = h.snapshot();
-    for key in [103, 108, 105, 106] {
+    let r = super::geometry::path_input();
+    h.click(
+        f32::from(u16::try_from(r.x + r.width - 20).unwrap()),
+        f32::from(u16::try_from(r.y + r.height / 2).unwrap()),
+    );
+    h.type_text("/bta");
+    for key in [103, 108, 105, 105] {
+        let before = h.snapshot();
         press(&mut h, key);
+        let after = h.snapshot();
+        assert_eq!(after.selected, before.selected);
+        assert_eq!(after.details, before.details);
+        assert_eq!(after.files_path, before.files_path);
+        assert_eq!(after.files_query, before.files_query);
+        assert_eq!(
+            socket.recv(&mut [0; 64]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
+    h.type_text("e");
+    assert_eq!(h.snapshot().files_path, format!("{root}/beta"));
+    let before = h.snapshot();
+    press(&mut h, 106);
     let after = h.snapshot();
-    assert_eq!(after.selected, before.selected);
     assert_eq!(after.details, before.details);
-    assert_eq!(after.terminal_rows, before.terminal_rows);
+    assert_eq!(after.selected, before.selected);
+    assert_eq!(after.files_path, before.files_path);
+    assert_eq!(after.files_query, before.files_query);
+    assert_eq!(
+        socket.recv(&mut [0; 64]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    h.type_text("X");
+    assert_eq!(h.snapshot().files_path, format!("{root}/betXa"));
+    press(&mut h, 14);
+    assert_eq!(h.snapshot().files_path, format!("{root}/beta"));
+    press(&mut h, 28);
+    assert_eq!(h.snapshot().details, "gamma.rs");
 }
 fn about_shows_kernel_version<H: UiHarness>() {
     let d = tempfile::tempdir().unwrap();
@@ -360,21 +443,26 @@ fn console_ctrl_c_sends_etx<H: UiHarness>() {
     let (env, _) = fixture_env(d.path());
     let mut h = H::start("console", env);
     h.frame();
-    h.type_text("cat");
-    press(&mut h, 28);
-    let _ = super::run_until(&mut h, Duration::from_millis(200), |_| false);
-    h.type_text("cat-ready");
-    press(&mut h, 28);
     assert!(
         super::run_until(&mut h, Duration::from_secs(3), |s| s
             .terminal_rows
             .iter()
-            .filter(|r| r.contains("cat-ready"))
-            .count()
-            >= 2),
+            .any(|r| r.contains("hatos> "))),
         "{:?}",
         h.snapshot().terminal_rows
     );
+    h.type_text("sh -c 'printf \"CAT-READY\\n\"; exec cat'");
+    press(&mut h, 28);
+    assert!(super::run_until(&mut h, Duration::from_secs(3), |s| s
+        .terminal_rows
+        .iter()
+        .any(|r| r.trim() == "CAT-READY")));
+    let prompt_count = h
+        .snapshot()
+        .terminal_rows
+        .iter()
+        .filter(|r| r.contains("hatos> "))
+        .count();
     h.key(29, true);
     press(&mut h, 46);
     h.key(29, false);
@@ -384,7 +472,7 @@ fn console_ctrl_c_sends_etx<H: UiHarness>() {
             .iter()
             .filter(|r| r.contains("hatos> "))
             .count()
-            >= 2),
+            > prompt_count),
         "{:?}",
         h.snapshot().terminal_rows
     );

@@ -521,6 +521,28 @@ pub fn install() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arrow_dispatch_only_writes_to_an_active_terminal_sink() {
+        let mut modifiers = crate::display::Modifiers::default();
+        let mut bytes = Vec::new();
+        for console_active in [false, true] {
+            for code in [103, 108, 105, 106] {
+                let event = key_event(code, true, &mut modifiers, |code, shift, control, down| {
+                    if console_active && down {
+                        bytes.extend(
+                            crate::terminal::key_bytes(code, shift, control, false).unwrap(),
+                        );
+                    }
+                    console_active
+                });
+                assert_eq!(event.is_none(), console_active);
+            }
+            if !console_active {
+                assert_eq!(bytes, Vec::<u8>::new());
+            }
+        }
+        assert_eq!(bytes, b"\x1b[A\x1b[B\x1b[D\x1b[C");
+    }
     mod positive {
         use super::*;
         use slint::platform::{PointerEventButton, WindowEvent};

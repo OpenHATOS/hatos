@@ -190,7 +190,12 @@ impl Console {
     }
 }
 
-fn key_bytes(code: u16, shift: bool, control: bool, application_cursor: bool) -> Option<Vec<u8>> {
+pub(crate) fn key_bytes(
+    code: u16,
+    shift: bool,
+    control: bool,
+    application_cursor: bool,
+) -> Option<Vec<u8>> {
     let text = match code {
         1 => "\x1b",
         14 => "\x7f",
@@ -331,6 +336,17 @@ pub fn update() {
         console.session = None;
         app.set_cursor_visible(false);
         app.set_terminal_status(message.into());
+    });
+}
+
+#[cfg(test)]
+pub fn wait_for_output(timeout: Duration) {
+    CONSOLE.with_borrow(|slot| {
+        if let Some(session) = slot.as_ref().and_then(|console| console.session.as_ref()) {
+            let _ = hatos_graphics::wait_for_input(&[session.master.as_fd()], timeout);
+        } else {
+            std::thread::yield_now();
+        }
     });
 }
 

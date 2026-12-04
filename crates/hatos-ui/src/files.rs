@@ -56,12 +56,25 @@ fn search_text(result: Result<Vec<String>, Box<dyn Error>>) -> String {
     }
 }
 
+fn spawn_search(path: String, query: String) -> std::io::Result<mpsc::Receiver<String>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("files-search".into())
+        .spawn(move || {
+            let result = search_text(hatos_ff::search(Path::new(&path), &query, VISIBLE_RESULTS));
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
+}
+
 pub fn install(app: &App, env: &Env) {
     let root = env.files_root.to_string_lossy();
     app.set_files_path(root.as_ref().into());
     app.set_details(directory(&root).into());
     let timer = Rc::new(Timer::default());
     let weak = app.as_weak();
+    #[cfg(test)]
+    let control = env.search_control.clone();
     app.on_browse(move |path, query| {
         let Some(app) = weak.upgrade() else { return };
         if app.get_files_searching() {
@@ -74,21 +87,25 @@ pub fn install(app: &App, env: &Env) {
             }
             Browse::Search { path, query } => (path, query),
         };
-        let (sender, receiver) = mpsc::channel();
-        let worker = std::thread::Builder::new()
-            .name("files-search".into())
-            .spawn(move || {
-                let result = search_text(hatos_ff::search(
-                    Path::new(path.as_str()),
-                    &query,
-                    VISIBLE_RESULTS,
-                ));
-                let _ = sender.send(result);
-            });
-        if let Err(error) = worker {
-            app.set_details(format!("Could not start search: {error}").into());
-            return;
-        }
+        #[cfg(test)]
+        let controlled = control.as_ref().map(|control| {
+            let (sender, receiver) = mpsc::channel();
+            let mut control = control.borrow_mut();
+            control.requests.push((path.clone(), query.clone()));
+            control.pending.push_back(sender);
+            receiver
+        });
+        #[cfg(test)]
+        let worker = controlled.map_or_else(|| spawn_search(path, query), Ok);
+        #[cfg(not(test))]
+        let worker = spawn_search(path, query);
+        let receiver = match worker {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                app.set_details(format!("Could not start search: {error}").into());
+                return;
+            }
+        };
 
         app.set_files_searching(true);
         app.set_details("Searching…".into());

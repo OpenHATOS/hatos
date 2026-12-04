@@ -41,6 +41,7 @@ export component App inherits Window {
     in property <string> details;
     in property <bool> files-searching;
     in-out property <string> files-path: "/";
+    in-out property <string> files-query: "";
     in property <string> big-value;
     in-out property <string> running-snapshot;
     in-out property <string> launch-status: "Choose an app. Scroll down for more.";
@@ -180,7 +181,7 @@ export component App inherits Window {
                     height: 40px; background: #1c2b38; border-radius: 6px;
                     query-input := TextInput {
                         x: 12px; width: parent.width - 24px; height: parent.height;
-                        color: #e1eaf0; font-size: 18px;
+                        text <=> root.files-query; color: #e1eaf0; font-size: 18px;
                         single-line: true; vertical-alignment: center; read-only: root.files-searching;
                         accepted => { root.browse(path-input.text, self.text); }
                     }

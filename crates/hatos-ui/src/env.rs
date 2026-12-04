@@ -34,6 +34,8 @@ pub struct Env {
     pub shell: PathBuf,
     pub shell_args: Vec<String>,
     pub serial: Rc<RefCell<dyn Write>>,
+    #[cfg(test)]
+    pub search_control: Option<Rc<RefCell<crate::harness::SearchControl>>>,
 }
 
 impl Env {
@@ -54,6 +56,8 @@ impl Env {
                 .map(String::from)
                 .collect(),
             serial: Rc::new(RefCell::new(serial)),
+            #[cfg(test)]
+            search_control: None,
         }
     }
     pub fn launch_socket(&self) -> PathBuf {
@@ -95,6 +99,7 @@ mod tests {
                 .map(String::from)
                 .collect(),
             serial: Rc::new(RefCell::new(Vec::<u8>::new())),
+            search_control: None,
         }
     }
     #[test]
@@ -145,6 +150,7 @@ mod tests {
             shell: "/bin/sh".into(),
             shell_args: vec!["-i".into()],
             serial: Rc::new(RefCell::new(writer)),
+            search_control: None,
         };
         env.serial_line("first");
         env.serial_line("second");

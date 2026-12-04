@@ -127,8 +127,9 @@ the entire batch and its full-text index entries.
 UI host tests read distinct files through injected run and proc directories,
 check missing-file defaults and serial retry after an injected open failure, and
 capture complete Notes and Telemetry markers in memory. The Slint harness uses
-a temporary Files root and `/bin/sh`; its current self-tests do not establish a
-Console shell round trip or Files browsing behavior. Guest defaults are
+a temporary Files root and `/bin/sh` for Console round trips and Files browsing
+scenarios. Parity search completion is controlled, so those scenarios do not
+exercise the background search worker. Guest defaults are
 `/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
 for each marker and an open failure drops that marker silently. Host tests do
 not establish guest boot or UART behavior. `just smoke-wayland` checks guest
@@ -699,7 +700,7 @@ Files host tests cover browse decisions, search-result formatting, and the root 
 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
 
-The UI harness runs `/bin/sh -i` in its Console fixture, paces asynchronous waits in real time while preserving deterministic virtual timer advances, and mirrors activation and renderer damage semantics. Its Notes callback is shared with guest setup.
+The UI harness runs a controlled `/bin/sh -i` fixture and waits for Console PTY readiness under a separate wall-clock watchdog while advancing virtual timers in fixed steps. Files parity tests hold and complete search requests deterministically. The harness mirrors activation and renderer damage semantics; its Notes callback is shared with guest setup.
 
 The generic UI parity suite also probes RGB565 layout in each initial mode,
 including launcher tiles and scrollbar, gauge bars, fields, divider, terminal
