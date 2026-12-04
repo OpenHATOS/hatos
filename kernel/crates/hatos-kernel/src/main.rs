@@ -164,16 +164,18 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         }
         None
     };
-    let net_initrd = net_initrd.filter(|bytes| {
-        if kernel_core::cpio::validate_boot_archive(bytes).is_err() {
-            kprintln!("netboot: invalid initramfs or missing executable /init, falling back to local image");
-            false
+    let prepared = net_initrd.as_deref().and_then(|bytes| {
+        if let Ok(root) = kernel_core::cpio::prepare_boot_archive(bytes, Some(64 * 1024 * 1024)) {
+            Some(root)
         } else {
-            true
+            kprintln!("netboot: invalid or oversized initramfs, falling back to local image");
+            None
         }
     });
-    let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
-        downloaded.as_slice()
+    // Release the download before unpacking the local fallback.
+    drop(net_initrd);
+    let initramfs_bytes = if prepared.is_some() {
+        &[]
     } else if !INITRAMFS.is_empty() {
         INITRAMFS
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
@@ -186,8 +188,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     } else {
         &[]
     };
-    let entries = vfs::init(initramfs_bytes, &full_cmdline);
-    drop(net_initrd);
+    let entries = vfs::init(initramfs_bytes, &full_cmdline, prepared);
     kprintln!("vfs: unpacked {} initramfs entries", entries);
 
     // Initialize onboard CYW43438 Wi-Fi after VFS unpacks `/lib/firmware/brcm/*`.

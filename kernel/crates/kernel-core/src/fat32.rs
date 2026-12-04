@@ -399,12 +399,12 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
         let mut chain = Vec::new();
         let mut cur = start_cluster;
-        let mut visited = BTreeSet::new();
-        let max_steps = self.total_clusters.min(1_048_576);
-        for _ in 0..max_steps {
-            if !visited.insert(cur) {
-                return Err(-errno::EIO);
-            }
+        // Brent cycle detection adds constant space and detects short cycles promptly.
+        let mut checkpoint = cur;
+        let mut power = 1u32;
+        let mut distance = 0u32;
+        for _ in 0..self.total_clusters {
+            chain.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
             chain.push(cur);
             let next = self.read_fat_entry(cur)?;
             if next >= FAT32_EOC {
@@ -412,6 +412,15 @@ impl<D: BlockDevice> Fat32Fs<D> {
             }
             if next < 2 {
                 return Err(-errno::EIO);
+            }
+            distance += 1;
+            if next == checkpoint {
+                return Err(-errno::EIO);
+            }
+            if distance == power {
+                checkpoint = next;
+                power = power.saturating_mul(2);
+                distance = 0;
             }
             cur = next;
         }
@@ -1534,6 +1543,120 @@ mod tests {
         fs.unlink("/notes", true).expect("rmdir");
         assert_eq!(fs.stat("/notes").unwrap_err(), -errno::ENOENT);
     }
+    #[test]
+    fn long_sparse_chain_supports_file_operations() {
+        use alloc::collections::BTreeMap;
+        const LAST: u32 = 1_048_580;
+        const FAT_SECTORS: u32 = (LAST + 128) / 128;
+        struct Sparse {
+            changed: BTreeMap<u32, [u8; SECTOR_SIZE]>,
+            cached_lba: u32,
+            cached: [u8; SECTOR_SIZE],
+        }
+        impl BlockDevice for Sparse {
+            fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                if lba != self.cached_lba {
+                    self.cached = [0; SECTOR_SIZE];
+                    if let Some(data) = self.changed.get(&lba) {
+                        self.cached = *data;
+                    } else if lba < FAT_SECTORS {
+                        for (i, entry) in self.cached.as_chunks_mut::<4>().0.iter_mut().enumerate()
+                        {
+                            let c = lba * 128 + u32::try_from(i).unwrap();
+                            let value = if c == 2 || c == LAST {
+                                FAT32_EOC_WRITE
+                            } else if (3..LAST).contains(&c) {
+                                c + 1
+                            } else {
+                                0
+                            };
+                            entry.copy_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                    self.cached_lba = lba;
+                }
+                *buf = self.cached;
+                Ok(())
+            }
+            fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.cached_lba = lba;
+                self.cached = *buf;
+                self.changed.insert(lba, *buf);
+                Ok(())
+            }
+            fn sector_count(&self) -> u64 {
+                u64::from(FAT_SECTORS + LAST + 1)
+            }
+        }
+        let mut fs = Fat32Fs {
+            dev: Sparse {
+                changed: BTreeMap::new(),
+                cached_lba: u32::MAX,
+                cached: [0; SECTOR_SIZE],
+            },
+            part_index: 1,
+            part_lba: 0,
+            sectors_per_cluster: 1,
+            reserved_sectors: 0,
+            num_fats: 1,
+            fat_size_sectors: FAT_SECTORS,
+            root_cluster: 2,
+            fs_info_sector: 0,
+            mount_root_cluster: 2,
+            scoped_to_data_subdir: false,
+            total_clusters: LAST,
+            next_alloc_hint: 3,
+        };
+        let length = (LAST - 2) as usize * SECTOR_SIZE;
+        fs.insert_dir_entry(
+            2,
+            "long.bin",
+            ATTR_ARCHIVE,
+            3,
+            u32::try_from(length).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs.read_file("/long.bin", length - 1, &mut [0]).unwrap(), 1);
+        fs.truncate_file("/long.bin", length - SECTOR_SIZE).unwrap();
+        assert_eq!(
+            usize::try_from(fs.stat("/long.bin").unwrap().st_size).unwrap(),
+            length - SECTOR_SIZE
+        );
+        fs.unlink("/long.bin", false).unwrap();
+        assert_eq!(fs.stat("/long.bin").unwrap_err(), -errno::ENOENT);
+    }
+
+    #[test]
+    fn short_cycle_on_large_volume_is_detected_without_scanning_volume() {
+        struct Counted {
+            disk: RamDisk,
+            reads: usize,
+        }
+        impl BlockDevice for Counted {
+            fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.reads += 1;
+                self.disk.read_sector(lba, buf)
+            }
+            fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.disk.write_sector(lba, buf)
+            }
+            fn sector_count(&self) -> u64 {
+                self.disk.sector_count()
+            }
+        }
+        let disk = Counted {
+            disk: RamDisk::formatted_mbr_fat32(2),
+            reads: 0,
+        };
+        let mut fs = Fat32Fs::mount(disk).unwrap();
+        fs.write_fat_entry(2, 3).unwrap();
+        fs.write_fat_entry(3, 2).unwrap();
+        fs.total_clusters = 10_000_000;
+        fs.dev.reads = 0;
+        assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        assert!(fs.dev.reads <= 4);
+    }
+
     #[test]
     fn rejects_invalid_geometry_and_fat_chains() {
         let mut disk = RamDisk::formatted_mbr_fat32(2);

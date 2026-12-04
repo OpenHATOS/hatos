@@ -24,6 +24,7 @@ pub enum CpioError {
     BadHex,
     InvalidUtf8,
     MissingExecutableInit,
+    ExtractionFailed,
 }
 
 /// Iterator over entries in a `newc` CPIO byte slice.
@@ -66,21 +67,27 @@ pub fn validate(bytes: &[u8]) -> Result<(), CpioError> {
 /// # Errors
 /// Returns an error for malformed archives or a missing executable init.
 pub fn validate_boot_archive(bytes: &[u8]) -> Result<(), CpioError> {
-    let mut entries = iter(bytes);
-    let mut executable_init = false;
-    for entry in entries.by_ref() {
-        let entry = entry?;
-        if crate::vfs::normalize_path("/", entry.path) == "/init" {
-            executable_init = entry.mode & 0o170_000 == 0o100_000 && entry.mode & 0o111 != 0;
-        }
+    prepare_boot_archive(bytes, None).map(|_| ())
+}
+
+/// Extract and validate a boot archive, returning the filesystem for reuse.
+///
+/// # Errors
+/// Returns an error if parsing, extraction, or the final init check fails.
+pub fn prepare_boot_archive(
+    bytes: &[u8],
+    max_bytes: Option<u64>,
+) -> Result<(crate::vfs::MemFs, usize), CpioError> {
+    validate(bytes)?;
+    let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, max_bytes);
+    let count = fs.unpack_cpio_strict(bytes)?;
+    let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
+    if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
+        fs.clear_byte_limit();
+        Ok((fs, count))
+    } else {
+        Err(CpioError::MissingExecutableInit)
     }
-    if !entries.trailer {
-        return Err(CpioError::Truncated);
-    }
-    if !executable_init {
-        return Err(CpioError::MissingExecutableInit);
-    }
-    Ok(())
 }
 
 const fn align4(value: usize) -> usize {
@@ -250,6 +257,29 @@ mod tests {
     }
 
     #[test]
+    fn rejected_download_falls_back_to_tolerant_local_archive() {
+        let mut download = Vec::new();
+        push_entry(&mut download, "init", 0o100_755, b"test");
+        push_entry(&mut download, TRAILER_NAME, 0, &[]);
+        let mut local = Vec::new();
+        push_entry(&mut local, "init", 0o100_755, b"local");
+        push_entry(&mut local, "bad-link", 0o120_777, &[0xff]);
+        push_entry(&mut local, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            prepare_boot_archive(&local, None).err(),
+            Some(CpioError::InvalidUtf8)
+        );
+        let prepared = prepare_boot_archive(&download, Some(3)).ok();
+        let (fs, _) = prepared.unwrap_or_else(|| {
+            let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, None);
+            let count = fs.unpack_cpio(&local).unwrap();
+            (fs, count)
+        });
+        assert!(fs.lookup("/init").is_ok());
+        assert!(fs.lookup_nofollow("/bad-link").is_err());
+    }
+
+    #[test]
     fn validation_requires_complete_archive_and_trailer() {
         let mut bytes = Vec::new();
         push_entry(&mut bytes, "init", 0o100_755, b"test");
@@ -272,6 +302,23 @@ mod tests {
         push_entry(&mut good, "./init", 0o100_755, b"test");
         push_entry(&mut good, TRAILER_NAME, 0, &[]);
         assert_eq!(validate_boot_archive(&good), Ok(()));
+        assert!(matches!(
+            prepare_boot_archive(&good, Some(3)),
+            Err(CpioError::ExtractionFailed)
+        ));
+        let (mut fs, _) = prepare_boot_archive(&good, Some(4)).unwrap();
+        let init = fs.lookup("/init").unwrap();
+        assert_eq!(fs.write_at(init, 4, b"more"), Ok(4));
+        for mode in [0o040_755, 0o120_777, 0o020_600] {
+            let mut bad = Vec::new();
+            push_entry(&mut bad, "init", 0o100_755, b"test");
+            push_entry(&mut bad, "init/child", mode, b"target");
+            push_entry(&mut bad, TRAILER_NAME, 0, &[]);
+            assert!(matches!(
+                prepare_boot_archive(&bad, Some(64)),
+                Err(CpioError::ExtractionFailed)
+            ));
+        }
         let mut alias = Vec::new();
         push_entry(&mut alias, "/./init", 0o100_755, b"test");
         push_entry(&mut alias, TRAILER_NAME, 0, &[]);
@@ -282,6 +329,15 @@ mod tests {
         push_entry(&mut replaced, TRAILER_NAME, 0, &[]);
         assert_eq!(
             validate_boot_archive(&replaced),
+            Err(CpioError::MissingExecutableInit)
+        );
+        let mut symlink_parent = Vec::new();
+        push_entry(&mut symlink_parent, "init", 0o100_755, b"test");
+        push_entry(&mut symlink_parent, "alias", 0o120_777, b"/");
+        push_entry(&mut symlink_parent, "alias/init", 0o100_644, b"");
+        push_entry(&mut symlink_parent, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            validate_boot_archive(&symlink_parent),
             Err(CpioError::MissingExecutableInit)
         );
         assert!(validate_boot_archive(&good[..good.len() - 8]).is_err());

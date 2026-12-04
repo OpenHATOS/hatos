@@ -123,10 +123,13 @@ static VFS: IrqSpinLock<Option<VfsState>> = IrqSpinLock::new(None);
 ///
 /// # Panics
 /// Panics if the embedded CPIO archive is corrupted.
-pub fn init(initramfs: &[u8], bootargs: &str) -> usize {
+pub fn init(initramfs: &[u8], bootargs: &str, prepared: Option<(MemFs, usize)>) -> usize {
     let mut state = VfsState::new();
     state.bootargs = bootargs.to_string();
-    let count = if initramfs.is_empty() {
+    let count = if let Some((root, count)) = prepared {
+        state.root = root;
+        count
+    } else if initramfs.is_empty() {
         0
     } else {
         state
