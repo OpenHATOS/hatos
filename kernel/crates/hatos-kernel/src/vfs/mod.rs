@@ -25,6 +25,7 @@ use kernel_core::{
 
 mod backend;
 mod dev;
+mod ext4;
 mod proc;
 mod sd;
 mod sys;
@@ -183,6 +184,12 @@ impl VfsState {
         Ok(())
     }
 
+    fn allocate_fs(&mut self) -> Result<FsId, i64> {
+        let fs = FsId(self.next_fs);
+        self.next_fs = self.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        Ok(fs)
+    }
+
     fn attach(
         &mut self,
         location: Loc,
@@ -193,9 +200,10 @@ impl VfsState {
         flags: MountFlags,
     ) -> Result<(), i64> {
         self.require_directory(&location)?;
-        let root = match backend {
-            Backend::Mem(_) => VnodeKey::Ino(1),
-            _ => VnodeKey::Path("/".into()),
+        let (root, super_options) = match backend {
+            Backend::Mem(_) => (VnodeKey::Ino(1), "rw"),
+            Backend::Ext4(_) => (VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO)), "ro"),
+            _ => (VnodeKey::Path("/".into()), "rw"),
         };
         let id = self.mounts.attach(
             location,
@@ -205,7 +213,7 @@ impl VfsState {
                 flags,
                 fstype: fstype.into(),
                 source: if source.is_empty() { fstype } else { source }.into(),
-                super_options: "rw".into(),
+                super_options: super_options.into(),
             },
         )?;
         self.refs.insert(id, Arc::new(()));
@@ -262,25 +270,48 @@ pub fn register_legacy_data() {
 /// # Errors
 /// Returns `-ENOENT` or `-EISDIR`.
 pub fn read_file_bytes(abs_path: &str) -> Result<Vec<u8>, i64> {
-    read_exec(&PathRequest::absolute(abs_path)).map(|(bytes, _)| bytes)
+    read_backing_file(&PathRequest::absolute(abs_path), false).map(|(bytes, _)| bytes)
 }
 
 pub fn read_exec(path: &PathRequest) -> Result<(Vec<u8>, String), i64> {
+    read_backing_file(path, true)
+}
+
+fn read_backing_file(path: &PathRequest, executable: bool) -> Result<(Vec<u8>, String), i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     let node = vfs.resolve(path, true)?;
-    if vfs
-        .mounts
-        .spec(node.mount)
-        .ok_or(-errno::ENOENT)?
-        .flags
-        .bits()
-        & ms::MS_NOEXEC
-        != 0
+    if executable
+        && vfs
+            .mounts
+            .spec(node.mount)
+            .ok_or(-errno::ENOENT)?
+            .flags
+            .bits()
+            & ms::MS_NOEXEC
+            != 0
     {
         return Err(-errno::EACCES);
     }
-    let fs = vfs.memfs(vfs.filesystem(&node)?).ok_or(-errno::ENOENT)?;
+    let fs = vfs.filesystem(&node)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let volume = Arc::clone(volume);
+        let ino = ext4::node_id(&node.vnode)?;
+        // ext4 file inodes can have several hardlink names. Retain the name
+        // the caller supplied, relative to its working directory if needed.
+        let name = if path.raw.starts_with('/') {
+            path.raw.clone()
+        } else {
+            let directory = path.cwd.as_ref().map_or_else(
+                || Ok(String::from("/")),
+                |cwd| vfs.mounts.path_of(&cwd.location, &mut vfs.query()),
+            )?;
+            backend::child_path(&directory, &path.raw)
+        };
+        drop(guard);
+        return Ok((volume.read_exec(ino, executable)?, name));
+    }
+    let fs = vfs.memfs(fs).ok_or(-errno::ENOENT)?;
     let inode = fs
         .inode(backend::inode(&node.vnode)?)
         .ok_or(-errno::ENOENT)?;
@@ -299,6 +330,7 @@ pub use namespace::{mount, pivot_root, umount2};
 pub enum DirBacking {
     MemFs(FsId, InodeId),
     Data,
+    Ext4,
     Synthetic,
 }
 
@@ -344,6 +376,11 @@ pub enum FileObject {
     },
     FatFile {
         rel_path: String,
+        offset: usize,
+    },
+    Ext4File {
+        volume: Arc<ext4::Ext4Volume>,
+        ino: u32,
         offset: usize,
     },
     SyntheticFile {
@@ -433,6 +470,7 @@ impl Drop for FileObject {
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::FatFile { .. }
+            | Self::Ext4File { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
             | Self::EventFd(_)
@@ -703,6 +741,14 @@ pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFi
     let held = vfs.hold(location.clone())?;
     if flags & (open_flags::O_ACCMODE | open_flags::O_TRUNC) != 0 {
         vfs.require_writable(location.mount)?;
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        if exclusive {
+            return Err(-errno::EEXIST);
+        }
+        let volume = Arc::clone(volume);
+        drop(guard);
+        return Ok(hold_open(volume.open(&location, flags)?, held));
     }
     if let Some(memory) = vfs.memfs_mut(fs) {
         if exclusive {
@@ -990,6 +1036,11 @@ pub fn stat_path_ex(path: &PathRequest, follow_links: bool) -> Result<Stat, i64>
     if let Some(memory) = vfs.memfs(fs) {
         return memory.stat(backend::inode(&node.vnode)?);
     }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let volume = Arc::clone(volume);
+        drop(guard);
+        return volume.stat(ext4::node_id(&node.vnode)?);
+    }
     let sub = backend::path(&node.vnode)?;
     if fs == DATA_FS {
         drop(guard);
@@ -1123,6 +1174,9 @@ pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
     if let Some(memory) = vfs.memfs(mount) {
         return Ok(memory.statfs());
     }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return Ok(volume.fs.lock().statfs());
+    }
     if mount == DATA_FS {
         drop(guard);
         return Ok(drivers::sdhost::statfs());
@@ -1228,6 +1282,11 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
             let fs = vfs.memfs_mut(*mount).ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
         }
+        FileObject::Ext4File { .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4,
+            ..
+        } => Err(-errno::EROFS),
         FileObject::FatFile { .. } => file.require_backing_writable(),
         // FAT32 (/data) and synthetic directories have no mutable POSIX mode bits.
         _ => Err(-errno::EINVAL),
@@ -1273,6 +1332,7 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.read_at(*ino, offset, dst)
         }
+        FileObject::Ext4File { volume, ino, .. } => volume.read(*ino, offset, dst),
         FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
         FileObject::SdBlock { minor, .. } => drivers::sdhost::read_at(*minor, offset, dst),
         FileObject::SyntheticFile { data, .. } => {
@@ -1305,6 +1365,7 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
         return drivers::sdhost::write_file(&rel, offset, src);
     }
     match &*file.object.lock() {
+        FileObject::Ext4File { .. } => Err(-errno::EROFS),
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
@@ -1336,6 +1397,7 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
         return drivers::sdhost::truncate_file(&rel, len);
     }
     match &*file.object.lock() {
+        FileObject::Ext4File { .. } => Err(-errno::EROFS),
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
@@ -1397,6 +1459,14 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
                 usize::try_from(fs.stat(*ino)?.st_size.max(0)).unwrap_or(0),
             )
         }
+        FileObject::Ext4File {
+            volume,
+            ino,
+            offset: off,
+        } => (
+            *off,
+            usize::try_from(volume.stat(*ino)?.st_size).map_err(|_| -errno::EFBIG)?,
+        ),
         FileObject::Framebuffer { offset: off } => {
             (*off, drivers::fb::info().map_or(0, |f| f.size))
         }
@@ -1427,6 +1497,7 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
     let next_usize = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
     match &mut *obj {
         FileObject::MemFile { offset: off, .. }
+        | FileObject::Ext4File { offset: off, .. }
         | FileObject::SyntheticFile { offset: off, .. }
         | FileObject::SdBlock { offset: off, .. }
         | FileObject::UsbBlock { offset: off }
@@ -1566,12 +1637,17 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
             Ok(st)
         }
+        FileObject::Ext4File { volume, ino, .. } => volume.stat(*ino),
         FileObject::FatFile { .. } => unreachable!(),
     }
 }
 
 /// Check nonblocking poll readiness bits for an open descriptor (`ppoll` / `epoll`).
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatch readiness by open file type"
+)]
 pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
     enum SpinTarget {
         Inet(Arc<SpinLock<InetSocket>>),
@@ -1625,6 +1701,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::I2c { .. }
         | FileObject::Spi { .. }
         | FileObject::MemFile { .. }
+        | FileObject::Ext4File { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
@@ -1766,6 +1843,15 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             | FileObject::Video
             | FileObject::V3d
             | FileObject::GpioChip => Ok(0),
+            FileObject::Ext4File {
+                volume,
+                ino,
+                offset,
+            } => {
+                let count = volume.read(*ino, *offset, dst)?;
+                *offset += count;
+                Ok(count)
+            }
             FileObject::BtHci => drivers::bt_hci::read_hci(dst),
             FileObject::Camera => drivers::camera::read_frame(dst),
             FileObject::SdBlock { minor, offset } => {
@@ -1949,6 +2035,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
+            FileObject::Ext4File { .. } => Err(-errno::EROFS),
             FileObject::MemFile { mount, ino, offset } => {
                 let mut guard = VFS.lock();
                 let vfs = guard.as_mut().ok_or(-errno::EBADF)?;

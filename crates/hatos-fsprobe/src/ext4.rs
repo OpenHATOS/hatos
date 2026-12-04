@@ -1,13 +1,20 @@
 //! ext4 primary superblock and journal superblock probes.
 
-use crate::{ProbeError, ReadAt, be32, crc32c, label_string, le16, le32};
+use crate::{ProbeError, crc32c, label_string, le16, le32};
+#[cfg(feature = "std")]
+use crate::{ReadAt, be32};
+use alloc::string::String;
 
 const MAGIC: u16 = 0xef53;
 const RO_COMPAT_METADATA_CSUM: u32 = 0x400;
 const INCOMPAT_64BIT: u32 = 0x80;
+#[cfg(feature = "std")]
 const JOURNAL_INODE: u32 = 8;
+#[cfg(feature = "std")]
 const JBD2_MAGIC: u32 = 0xc03b_3998;
+#[cfg(feature = "std")]
 const JBD2_INCOMPAT_CSUM_V2: u32 = 0x8;
+#[cfg(feature = "std")]
 const JBD2_INCOMPAT_CSUM_V3: u32 = 0x10;
 
 /// The fields of an ext4 primary superblock that HATOS reads.
@@ -112,6 +119,7 @@ pub fn seal_superblock(sb: &mut [u8; 1024]) {
 /// The fields of the internal journal's superblock that HATOS reads (both
 /// big-endian on disk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(feature = "std")]
 pub struct Jbd2Super {
     /// `s_feature_compat` (bit `0x1` is the v1 crc32 `checksum` feature).
     pub compat: u32,
@@ -126,6 +134,7 @@ pub struct Jbd2Super {
 ///
 /// # Errors
 /// As [`ext4_journal_super`].
+#[cfg(feature = "std")]
 pub fn ext4_journal_incompat(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<u32, ProbeError> {
     ext4_journal_super(dev, sb).map(|j| j.incompat)
 }
@@ -137,6 +146,7 @@ pub fn ext4_journal_incompat(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<u3
 /// Any [`ProbeError`]: unreadable device, a journal that is not inode 8, an
 /// extent tree deeper than one level, or a bad journal superblock magic or
 /// checksum.
+#[cfg(feature = "std")]
 pub fn ext4_journal_super(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<Jbd2Super, ProbeError> {
     if sb.journal_inum != JOURNAL_INODE {
         return Err(ProbeError::Unsupported(
@@ -200,6 +210,7 @@ pub fn ext4_journal_super(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<Jbd2S
 }
 
 /// Recompute the checksum of a journal superblock (`csum_v2`/`csum_v3`) in place.
+#[cfg(feature = "std")]
 pub fn seal_journal_superblock(jsb: &mut [u8; 1024]) {
     jsb[0xfc..0x100].fill(0);
     let sum = crc32c(0, jsb) ^ 0xffff_ffff;
