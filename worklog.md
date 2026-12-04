@@ -2010,3 +2010,11 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - Integrated PR #18 from `origin/main` while keeping main's worklog as an exact prefix. `just check` passed all 1,510 userspace tests with four nextest workers and four Rayon threads after a concurrent run received SIGTERM. `just check-no-c` also passed.
 - Rust QEMU rendered the launcher and passed the video smoke. Linux QEMU passed the Console and telemetry smoke and repeated the three-boot launcher comparison across all seven roles.
+
+## 2026-12-04 — Local Aikido SAST cleanup (`ci.yml`, `sonarcloud.yml`, `hatos-compositor`, `scripts/`)
+
+Addressed the actionable findings from the full local `aikido_scan_paths` sweep on `998181b` (one commit per file):
+
+- Set `persist-credentials: false` on `actions/checkout` in `.github/workflows/ci.yml` and `.github/workflows/sonarcloud.yml`.
+- Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
+- Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.
