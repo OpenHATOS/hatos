@@ -1,0 +1,610 @@
+//! `hatos-mount`: the label-aware fstab mounter for HATOS.
+//!
+//! It resolves `LABEL=` specs from on-disk superblocks through `hatos-fsprobe`,
+//! checks every ext4 volume before a mount, mounts the entries of an fstab in
+//! order, enables swap, and keeps the `/data` directory layout current. A mount
+//! that is already correct is left alone, and a mount that is not is reported as
+//! a conflict and never remounted. The same binary runs on the Rust kernel and
+//! on the Linux fallback.
+//!
+//! The kernel boundary is the [`Platform`] trait, so the policy in [`apply`] is
+//! tested without mounting anything; [`LinuxPlatform`] is the real one.
+
+mod check;
+mod label;
+mod layout;
+mod platform;
+
+pub use check::{Ext4Check, Refusal, check_ext4, check_ext4_rw};
+pub use label::{read_label, resolve_spec};
+pub use layout::{
+    DataLayout, LayoutDir, LayoutFs, LayoutReport, RealLayoutFs, ensure_layout, parse_layout,
+};
+pub use platform::{LinuxPlatform, MountRecord, parse_mountinfo, parse_swaps};
+
+use std::{
+    collections::BTreeSet,
+    fmt, fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+/// The `fstab` and layout paths the binary uses by default.
+pub const DEFAULT_FSTAB: &str = "/etc/fstab";
+/// The data layout manifest shipped on the root image.
+pub const DEFAULT_LAYOUT: &str = "/usr/share/hatos/data-layout";
+
+/// The per-mount flags an fstab entry can request, as `(bit, mountinfo name)`.
+/// `ro` is special: an absent flag shows as `rw`.
+const PER_MOUNT_FLAGS: [(libc::c_ulong, &str); 5] = [
+    (libc::MS_RDONLY, "ro"),
+    (libc::MS_NOSUID, "nosuid"),
+    (libc::MS_NODEV, "nodev"),
+    (libc::MS_NOEXEC, "noexec"),
+    (libc::MS_NOATIME, "noatime"),
+];
+
+/// One fstab line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// First field: `LABEL=x`, a `/dev/...` node, a source directory or `tmpfs`.
+    pub spec: String,
+    /// Second field: the mount point (`none` for swap).
+    pub target: PathBuf,
+    /// Third field: the filesystem type.
+    pub fstype: String,
+    /// `MS_*` flags from the fourth field.
+    pub flags: libc::c_ulong,
+    /// Options this crate does not interpret, comma-joined, passed as mount data.
+    pub data: String,
+    /// `nofail` was given.
+    pub nofail: bool,
+}
+
+/// The kind of mount an [`Entry`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Swap,
+    Bind,
+    Tmpfs,
+    Block,
+}
+
+impl Entry {
+    fn kind(&self) -> Kind {
+        if self.fstype == "swap" {
+            Kind::Swap
+        } else if self.flags & libc::MS_BIND != 0 {
+            Kind::Bind
+        } else if self.fstype == "tmpfs" {
+            Kind::Tmpfs
+        } else {
+            Kind::Block
+        }
+    }
+
+    /// The label of a `LABEL=` spec.
+    fn label(&self) -> Option<&str> {
+        self.spec.strip_prefix("LABEL=")
+    }
+}
+
+/// A malformed fstab line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError {
+    /// 1-based line number.
+    pub line: usize,
+    /// What is wrong.
+    pub message: String,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "fstab line {}: {}", self.line, self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parse an fstab. `#` comments and blank lines are ignored; fields are
+/// separated by blanks or tabs, four to six per line.
+///
+/// # Errors
+/// A line with the wrong field count or a relative mount point.
+pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
+    let mut entries = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = n + 1;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        if !(4..=6).contains(&fields.len()) {
+            return Err(ParseError {
+                line,
+                message: format!("expected 4 to 6 fields, found {}", fields.len()),
+            });
+        }
+        let target = fields[1];
+        if target != "none" && !target.starts_with('/') {
+            return Err(ParseError {
+                line,
+                message: format!("mount point {target:?} must be absolute or `none`"),
+            });
+        }
+        let mut flags = 0;
+        let mut nofail = false;
+        let mut data = Vec::new();
+        for opt in fields[3].split(',').filter(|o| !o.is_empty()) {
+            match opt {
+                "defaults" | "rw" => {}
+                "ro" => flags |= libc::MS_RDONLY,
+                "noatime" => flags |= libc::MS_NOATIME,
+                "nosuid" => flags |= libc::MS_NOSUID,
+                "nodev" => flags |= libc::MS_NODEV,
+                "noexec" => flags |= libc::MS_NOEXEC,
+                "bind" => flags |= libc::MS_BIND,
+                "nofail" => nofail = true,
+                other => data.push(other),
+            }
+        }
+        entries.push(Entry {
+            spec: fields[0].to_owned(),
+            target: PathBuf::from(target),
+            fstype: fields[2].to_owned(),
+            flags,
+            data: data.join(","),
+            nofail,
+        });
+    }
+    Ok(entries)
+}
+
+/// One mount as `/proc/self/mountinfo` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountState {
+    /// Field 3: the backing device's `(major, minor)`.
+    pub source_dev: (u32, u32),
+    /// Field 4: the mount's root within its filesystem.
+    pub root: PathBuf,
+    /// The filesystem type.
+    pub fstype: String,
+    /// Field 6: the per-mount options (`rw`, `nosuid`, `noatime`, ...).
+    pub mount_options: Vec<String>,
+    /// The super options after the source (`rw`, `size=262144k`, ...).
+    pub super_options: Vec<String>,
+}
+
+/// Whether an existing mount is what an entry asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Match {
+    /// The mount is as requested.
+    Same,
+    /// Something else is mounted; the text finishes `HATOS mount: {target} `.
+    Conflict(String),
+}
+
+/// What [`apply`] needs from the system. [`LinuxPlatform`] is the real one.
+pub trait Platform {
+    /// The topmost mount at `target`, if any.
+    ///
+    /// # Errors
+    /// The mount table cannot be read.
+    fn mounted(&self, target: &Path) -> io::Result<Option<MountState>>;
+    /// The mount that backs `path`, with `root` set to the path's location
+    /// within that filesystem.
+    ///
+    /// # Errors
+    /// The mount table cannot be read or names no mount for the path.
+    fn path_backing(&self, path: &Path) -> io::Result<MountState>;
+    /// The `(major, minor)` of a device node.
+    ///
+    /// # Errors
+    /// The node cannot be inspected.
+    fn rdev(&self, dev: &Path) -> io::Result<(u32, u32)>;
+    /// Create a directory and its parents.
+    ///
+    /// # Errors
+    /// Directory creation failed.
+    fn mkdir_all(&mut self, p: &Path) -> io::Result<()>;
+    /// Call `mount(2)` for an entry.
+    ///
+    /// # Errors
+    /// The kernel's error.
+    fn mount(&mut self, source: &Path, entry: &Entry) -> io::Result<()>;
+    /// Whether the device is an active swap area.
+    ///
+    /// # Errors
+    /// `/proc/swaps` cannot be read.
+    fn swap_active(&self, dev: &Path) -> io::Result<bool>;
+    /// Call `swapon(2)`.
+    ///
+    /// # Errors
+    /// The kernel's error.
+    fn swapon(&mut self, dev: &Path) -> io::Result<()>;
+    /// Turn a block spec (`LABEL=x` or `/dev/...`) into a device node.
+    ///
+    /// # Errors
+    /// No such partition, or two with the label.
+    fn resolve(&self, spec: &str) -> io::Result<PathBuf>;
+    /// Check an ext4 volume before mounting it (see [`check_ext4`]).
+    ///
+    /// # Errors
+    /// The volume is refused, with the user-facing message.
+    fn check_ext4(
+        &mut self,
+        dev: &Path,
+        expected_label: Option<&str>,
+        readonly: bool,
+    ) -> io::Result<()>;
+    /// Create missing layout directories under `root` (see [`ensure_layout`]).
+    ///
+    /// # Errors
+    /// A directory or the version file could not be written.
+    fn ensure_layout(&mut self, root: &Path, layout: &DataLayout) -> io::Result<LayoutReport>;
+}
+
+/// Parse a kernel size option (`256m`, `262144k`, `4096`) into bytes.
+fn size_bytes(value: &str) -> Option<u64> {
+    let (digits, shift) = match value.as_bytes().last()? {
+        b'k' | b'K' => (&value[..value.len() - 1], 10),
+        b'm' | b'M' => (&value[..value.len() - 1], 20),
+        b'g' | b'G' => (&value[..value.len() - 1], 30),
+        _ => (value, 0),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// Whether the mount's super options carry `option`, comparing sizes by value.
+fn has_super_option(state: &MountState, option: &str) -> bool {
+    let (key, value) = option.split_once('=').unwrap_or((option, ""));
+    state.super_options.iter().any(|have| {
+        let (hkey, hvalue) = have.split_once('=').unwrap_or((have, ""));
+        hkey == key
+            && (hvalue == value
+                || (key == "size"
+                    && size_bytes(hvalue).is_some()
+                    && size_bytes(hvalue) == size_bytes(value)))
+    })
+}
+
+/// The requested per-mount flags that differ from the mount's.
+fn differing_flags(entry: &Entry, state: &MountState) -> Vec<&'static str> {
+    PER_MOUNT_FLAGS
+        .iter()
+        .filter(|(bit, name)| {
+            let wanted = entry.flags & bit != 0;
+            let have = state.mount_options.iter().any(|o| o == name);
+            wanted != have
+        })
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+fn dev_text(dev: (u32, u32)) -> String {
+    format!("{}:{}", dev.0, dev.1)
+}
+
+/// Compare an existing mount with an entry, per entry type, then the
+/// per-mount flags. A difference is a [`Match::Conflict`], never a remount.
+///
+/// # Errors
+/// Inspection failed (device, mount table).
+pub fn matches(entry: &Entry, state: &MountState, p: &impl Platform) -> io::Result<Match> {
+    let have = format!("has {} from {}", state.fstype, dev_text(state.source_dev));
+    let conflict = |expected: String| Ok(Match::Conflict(format!("{have}, expected {expected}")));
+    match entry.kind() {
+        Kind::Swap => return conflict("no mount for a swap entry".to_owned()),
+        Kind::Tmpfs => {
+            if state.fstype != "tmpfs" {
+                return conflict(format!("tmpfs {}", entry.data));
+            }
+            if let Some(missing) = entry
+                .data
+                .split(',')
+                .filter(|o| !o.is_empty())
+                .find(|o| !has_super_option(state, o))
+            {
+                return conflict(format!("tmpfs with {missing}"));
+            }
+        }
+        Kind::Bind => {
+            let source = Path::new(&entry.spec);
+            let backing = p.path_backing(source)?;
+            if backing.source_dev != state.source_dev || backing.root != state.root {
+                return conflict(format!(
+                    "bind of {} ({} root {})",
+                    entry.spec,
+                    dev_text(backing.source_dev),
+                    backing.root.display()
+                ));
+            }
+        }
+        Kind::Block => {
+            let wanted = p.rdev(&p.resolve(&entry.spec)?)?;
+            if state.fstype != entry.fstype || state.source_dev != wanted {
+                return conflict(format!("{} from {}", entry.fstype, dev_text(wanted)));
+            }
+        }
+    }
+    let flags = differing_flags(entry, state);
+    if flags.is_empty() {
+        Ok(Match::Same)
+    } else {
+        Ok(Match::Conflict(format!(
+            "{have} with differing mount flags ({}); unmount it or fix the fstab",
+            flags.join(", ")
+        )))
+    }
+}
+
+/// What one [`apply`] run did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ApplyReport {
+    /// Targets mounted or enabled by this run.
+    pub applied: Vec<PathBuf>,
+    /// Entries that were already correct.
+    pub already: usize,
+    /// `nofail` entries that failed and were skipped.
+    pub skipped: Vec<PathBuf>,
+    /// Entries skipped because their source lies below a failed required target.
+    pub skipped_dependents: Vec<PathBuf>,
+    /// Required entries that failed, with the reason.
+    pub failures: Vec<(PathBuf, String)>,
+}
+
+impl ApplyReport {
+    /// No required entry failed.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
+/// How one entry ended.
+enum Outcome {
+    Already,
+    Applied,
+    /// `conflict` entries are failures even when `nofail`.
+    Failed {
+        conflict: bool,
+        message: String,
+    },
+}
+
+fn fail(e: &io::Error) -> Outcome {
+    Outcome::Failed {
+        conflict: false,
+        message: e.to_string(),
+    }
+}
+
+fn note(log: &mut impl Write, args: fmt::Arguments<'_>) {
+    // A closed log must never stop the mounts.
+    let _ = writeln!(log, "HATOS mount: {args}");
+}
+
+fn apply_swap(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
+    let dev = match p.resolve(&entry.spec) {
+        Ok(dev) => dev,
+        Err(e) => return Ok(fail(&e)),
+    };
+    if p.swap_active(&dev)? {
+        return Ok(Outcome::Already);
+    }
+    Ok(match p.swapon(&dev) {
+        Ok(()) => Outcome::Applied,
+        Err(e) => fail(&e),
+    })
+}
+
+fn apply_mount(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
+    if let Some(state) = p.mounted(&entry.target)? {
+        return Ok(match matches(entry, &state, p)? {
+            Match::Same => Outcome::Already,
+            Match::Conflict(message) => Outcome::Failed {
+                conflict: true,
+                message,
+            },
+        });
+    }
+    let kind = entry.kind();
+    if kind == Kind::Bind
+        && let Err(e) = p.mkdir_all(Path::new(&entry.spec))
+    {
+        return Ok(fail(&e));
+    }
+    if let Err(e) = p.mkdir_all(&entry.target) {
+        return Ok(fail(&e));
+    }
+    let source = if kind == Kind::Block {
+        match p.resolve(&entry.spec) {
+            Ok(dev) => dev,
+            Err(e) => return Ok(fail(&e)),
+        }
+    } else {
+        PathBuf::from(&entry.spec)
+    };
+    if kind == Kind::Block
+        && entry.fstype == "ext4"
+        && let Err(e) = p.check_ext4(&source, entry.label(), entry.flags & libc::MS_RDONLY != 0)
+    {
+        return Ok(fail(&e));
+    }
+    Ok(match p.mount(&source, entry) {
+        Ok(()) => Outcome::Applied,
+        Err(e) => fail(&e),
+    })
+}
+
+/// Apply `entries` in order.
+///
+/// Each entry that is already mounted as requested is skipped; one that
+/// conflicts, or fails and is not `nofail`, is a failure, after which the
+/// entries whose source lies below its target are skipped and the independent
+/// ones still run. After the `/data` entry is mounted or matched and a `layout`
+/// is given, missing layout directories are created before the binds run.
+///
+/// # Errors
+/// An inspection error (the mount table, a device node): nothing can be
+/// decided safely, so the run stops.
+pub fn apply(
+    entries: &[Entry],
+    layout: Option<&DataLayout>,
+    p: &mut impl Platform,
+    log: &mut impl Write,
+) -> io::Result<ApplyReport> {
+    let mut report = ApplyReport::default();
+    let mut unavailable: BTreeSet<PathBuf> = BTreeSet::new();
+    for entry in entries {
+        let target = &entry.target;
+        if let Some(down) = unavailable
+            .iter()
+            .find(|t| Path::new(&entry.spec).starts_with(t))
+        {
+            note(
+                log,
+                format_args!(
+                    "{} skipped: {} unavailable",
+                    target.display(),
+                    down.display()
+                ),
+            );
+            report.skipped_dependents.push(target.clone());
+            unavailable.insert(target.clone());
+            continue;
+        }
+        let outcome = if entry.kind() == Kind::Swap {
+            apply_swap(entry, p)?
+        } else {
+            apply_mount(entry, p)?
+        };
+        match outcome {
+            Outcome::Already => {
+                report.already += 1;
+                if entry.kind() == Kind::Swap {
+                    note(log, format_args!("swap {} already active", entry.spec));
+                } else {
+                    note(log, format_args!("{} already mounted", target.display()));
+                }
+            }
+            Outcome::Applied => {
+                note(
+                    log,
+                    format_args!("{} mounted from {}", target.display(), entry.spec),
+                );
+                report.applied.push(target.clone());
+            }
+            Outcome::Failed { conflict, message } => {
+                if entry.nofail && !conflict {
+                    note(log, format_args!("{} skipped: {message}", target.display()));
+                    report.skipped.push(target.clone());
+                } else {
+                    if conflict {
+                        note(log, format_args!("{} {message}", target.display()));
+                    } else {
+                        note(log, format_args!("{} failed: {message}", target.display()));
+                    }
+                    report.failures.push((target.clone(), message));
+                    unavailable.insert(target.clone());
+                }
+                continue;
+            }
+        }
+        if let Some(layout) = layout
+            && target == Path::new("/data")
+        {
+            match p.ensure_layout(target, layout) {
+                Ok(r) => note(
+                    log,
+                    format_args!(
+                        "data layout v{} ({} directories created)",
+                        r.version,
+                        r.created.len()
+                    ),
+                ),
+                Err(e) => {
+                    note(log, format_args!("data layout failed: {e}"));
+                    report
+                        .failures
+                        .push((PathBuf::from("data layout"), e.to_string()));
+                }
+            }
+        }
+    }
+    if !entries.is_empty() && report.already == entries.len() {
+        note(log, format_args!("nothing to do"));
+    }
+    Ok(report)
+}
+
+/// The whole program: read the fstab (`fstab` if given, else `default_fstab`)
+/// and the layout manifest, apply them, and return the exit status.
+///
+/// A missing *default* fstab is not an error (initramfs boots have none); a
+/// missing explicit one is.
+pub fn run(
+    fstab: Option<&Path>,
+    default_fstab: &Path,
+    layout_path: &Path,
+    p: &mut impl Platform,
+    log: &mut impl Write,
+) -> i32 {
+    let path = fstab.unwrap_or(default_fstab);
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && fstab.is_none() => {
+            note(
+                log,
+                format_args!("{} not found; nothing to mount", path.display()),
+            );
+            return 0;
+        }
+        Err(e) => {
+            note(log, format_args!("{}: {e}", path.display()));
+            return 1;
+        }
+    };
+    let entries = match parse(&text) {
+        Ok(entries) => entries,
+        Err(e) => {
+            note(log, format_args!("{}: {e}", path.display()));
+            return 1;
+        }
+    };
+    let mut status = 0;
+    let layout = match fs::read_to_string(layout_path) {
+        Ok(text) => match parse_layout(&text) {
+            Ok(layout) => Some(layout),
+            Err(e) => {
+                note(
+                    log,
+                    format_args!("data layout {}: {e}", layout_path.display()),
+                );
+                status = 1;
+                None
+            }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            note(
+                log,
+                format_args!("data layout {}: {e}", layout_path.display()),
+            );
+            status = 1;
+            None
+        }
+    };
+    match apply(&entries, layout.as_ref(), p, log) {
+        Ok(report) if report.is_success() => status,
+        Ok(_) => 1,
+        Err(e) => {
+            note(log, format_args!("cannot inspect mounts: {e}"));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

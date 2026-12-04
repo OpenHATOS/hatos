@@ -308,11 +308,11 @@ desktop distribution.
 - Basic US key map; Boot Protocol USB keyboards and mice only (no USB mass storage or USB audio)
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - QEMU USB CDC-Ethernet is not yet wired in the Rust kernel (full Ethernet, Wi-Fi, OpenSSH, HDMI audio/video, and FAT32 microSD are verified on physical Raspberry Pi 3 B)
-- The SD-image builder (`hatos-image`) is a host tool that needs `e2fsprogs` 1.47.x and a Linux host; it is not yet wired into `just` recipes, no kernel boots from the image yet, and its boot partition accepts nested firmware paths such as `overlays/*.dtbo` (checked with `fsck.fat`)
+- The SD-image builder (`hatos-image`) is a host tool that needs `e2fsprogs` 1.47.x and a Linux host; it is not yet wired into `just` recipes, no kernel boots from the image yet, `hatos-mount` (the label-aware fstab mounter) is built and tested but nothing in the initramfs or root image runs it yet, and its boot partition accepts nested firmware paths such as `overlays/*.dtbo` (checked with `fsck.fat`)
 - Non-PTY SSH stdin streaming of large binary payloads currently stalls; use HTTP or `/data` for bulk transfers (see [kernel build limits](docs/kernel-build.md))
 
 ## Host test notes
-The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap superblock probes shared with the guest) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image`. They are tested but not yet wired into `just` recipes or the boot path; see [hatos-image](crates/hatos-image/README.md).
+The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap superblock probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. They are tested but not yet wired into `just` recipes or the boot path; see [hatos-image](crates/hatos-image/README.md).
 
 The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
 

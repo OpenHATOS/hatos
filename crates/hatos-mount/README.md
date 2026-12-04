@@ -1,0 +1,122 @@
+# hatos-mount
+
+Label-aware fstab mounter for HATOS. `hatos-mount [FSTAB]` applies an fstab in
+order: it resolves `LABEL=` specs from on-disk superblocks (through
+`hatos-fsprobe`), checks every ext4 volume before mounting it, mounts block
+filesystems, bind mounts and `tmpfs`, enables swap, and keeps the `/data`
+directory layout current. It is a C-free static guest crate (`just
+check-no-c`) and runs unchanged on the Rust kernel and on the Linux fallback.
+
+**Status:** the crate, its tests and the shipped `config/fstab` exist and are
+tested on the host against fake platforms and real `mke2fs` volumes. Nothing in
+the initramfs or the root image runs it yet, so no boot behaviour changes; the
+boot wiring comes with the later SD-root tasks.
+
+## Usage
+
+```text
+hatos-mount [FSTAB]
+```
+
+- `FSTAB` defaults to `/etc/fstab`. A missing **default** fstab prints
+  `HATOS mount: /etc/fstab not found; nothing to mount` and exits 0 (initramfs
+  boots have none); a missing **explicit** path exits 1.
+- The data layout is read from `/usr/share/hatos/data-layout` when that file
+  exists.
+- Exit status is 1 when any required entry failed, a layout step failed, or the
+  mount table could not be inspected; otherwise 0. Everything is logged as
+  `HATOS mount: ...` lines on stdout.
+
+## fstab
+
+Four to six blank/tab separated fields; `#` comments and blank lines are
+ignored. Options: `defaults`/`rw` (nothing), `ro`, `noatime`, `nosuid`, `nodev`,
+`noexec`, `bind` (the matching `MS_*` flags), `nofail`; any other option is
+passed to `mount(2)` as filesystem data (`mode=1777,size=256m`). `LABEL=x` and
+`/dev/...` are block specs; `tmpfs` and directory sources are used literally;
+swap entries have target `none`. See `config/fstab` for the shipped file.
+
+Each entry is classified, then compared with what is already mounted at its
+target:
+
+| Entry | Existing mount matches when |
+| --- | --- |
+| block filesystem | same type and `major:minor` as the resolved device |
+| `tmpfs` | type `tmpfs` and every data option is among the mount's super options (`size=256m` equals `size=262144k`) |
+| `bind` | same backing device as the source path and the mount root equals the source's path within that filesystem |
+| swap | the resolved device is listed in `/proc/swaps` |
+
+For block, tmpfs and bind mounts the per-mount flags `ro`, `nosuid`, `nodev`,
+`noexec` and `noatime` must also equal the mount's. A difference is reported as
+`HATOS mount: {target} has ... expected ...` (or `... differing mount flags
+(...)`), is a failure, and is **never** fixed by an automatic remount.
+
+## Superblock check
+
+Before every ext4 `mount(2)` the mounter reads the primary superblock from the
+block node (read-only; allowed on both kernels) and refuses, with a
+`HATOS mount: {label}: ...` message, when:
+
+- the ext4 magic is missing;
+- the `metadata_csum` checksum does not match (`run just sd-fsck`);
+- the label differs from the `LABEL=` spec;
+- `s_blocks_count × block size` is larger than the partition (size from
+  `/sys/class/block/{name}/size`);
+- the features are outside the shared HATOS format plus `recover`, or
+  `metadata_csum`/`extents`/`journal` are missing;
+- `ERROR_FS` is set in `s_state` (`errors recorded; run just sd-fsck`). A
+  read-only mount skips this refusal only.
+
+`needs_recovery` is allowed: the kernel replays the journal at mount. The
+feature masks mirror `hatos-image`'s `probe.rs`; change them together.
+
+## Dependent entries
+
+When a **required** (not `nofail`) entry fails, later entries whose source path
+lies below its target are skipped
+(`HATOS mount: {target} skipped: {failed} unavailable`, transitively), and the
+independent entries still run. With the shipped fstab a failed `/data` skips the
+four binds but still mounts `/tmp` and enables swap; the exit status is 1. A
+`nofail` failure only logs `HATOS mount: {target} skipped: {error}` (this is how
+the Rust kernel's `ENODEV` for vfat is handled). When every entry was already
+correct the run logs `HATOS mount: nothing to do`.
+
+## Data layout
+
+`config/data-layout` (`version N`, then `dir PATH MODE` lines, parents first;
+parsed again here because `hatos-image` is host-only). Right after the entry
+for `/data` is mounted or matched, and before the binds run, `ensure_layout`
+creates every missing directory with its mode, never changes an existing one,
+and writes `/data/.hatos-layout` (`version N`) only when the version grows. It
+logs `HATOS mount: data layout v{N} ({k} directories created)`. A layout change
+bumps the version and only adds directories.
+
+## Library layout
+
+| Module | Contents |
+| --- | --- |
+| `label` | `read_label`, `resolve_spec` (scans `/sys/class/block/*/partition`) |
+| `check` | `check_ext4`, `check_ext4_rw`, `Refusal` |
+| `layout` | `parse_layout`, `ensure_layout`, `LayoutFs` |
+| `platform` | `LinuxPlatform`: mountinfo and swaps parsing, `mount(2)`, `swapon(2)` (the only `unsafe`, each in an `#[expect(unsafe_code)]` item) |
+| lib | `parse`, `Entry`, `matches`, `apply`, `run`, the `Platform` trait |
+
+## Tests
+
+```text
+cargo nextest run --locked -p hatos-mount
+```
+
+`apply` and `matches` run against an in-memory `Platform` that mimics the
+kernel's mountinfo bookkeeping, so a second run of the shipped fstab is checked
+to make no mount, swapon or mkdir calls. The superblock tests use real
+`mke2fs` volumes (shared HATOS format) and `debugfs -w`; they need
+`e2fsprogs` 1.47.x on the host and write fixtures under `target/`.
+
+## Limits
+
+- Only a read-only/read-write ext4 check exists; vfat and swap are not
+  validated beyond their labels.
+- A bind mount with per-mount flags other than `ro` is remounted once after the
+  bind; the shipped fstab has none.
+- `UUID=` specs are not supported.

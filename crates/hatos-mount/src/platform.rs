@@ -1,0 +1,319 @@
+//! The real [`Platform`]: `/proc/self/mountinfo`, `/proc/swaps`, `mount(2)`
+//! and `swapon(2)`. It uses only interfaces both HATOS kernels provide.
+
+use std::{
+    ffi::CString,
+    fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+    ptr,
+};
+
+use crate::{
+    DataLayout, Entry, LayoutReport, MountState, Platform, RealLayoutFs, check_ext4, ensure_layout,
+    resolve_spec,
+};
+
+/// One line of `/proc/self/mountinfo`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountRecord {
+    /// The mount as the kernel describes it.
+    pub state: MountState,
+    /// Field 5, unescaped.
+    pub mount_point: PathBuf,
+}
+
+/// Decode the `\040`-style octal escapes of mountinfo and swaps paths.
+fn unescape(field: &str) -> PathBuf {
+    let b = field.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let octal = b
+            .get(i + 1..i + 4)
+            .filter(|d| d.iter().all(|c| (b'0'..=b'7').contains(c)));
+        match (b[i], octal) {
+            (b'\\', Some(d)) => {
+                let v = d.iter().fold(0_u32, |acc, c| acc * 8 + u32::from(c - b'0'));
+                out.push(u8::try_from(v & 0xff).unwrap_or(b'?'));
+                i += 4;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&out))
+}
+
+fn invalid(line: &str, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("mountinfo: {why}: {line:?}"),
+    )
+}
+
+fn commas(s: &str) -> Vec<String> {
+    s.split(',')
+        .filter(|o| !o.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parse `/proc/self/mountinfo`.
+///
+/// # Errors
+/// A line without the fixed fields, the `-` separator, or a `major:minor`.
+pub fn parse_mountinfo(text: &str) -> io::Result<Vec<MountRecord>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let dash = f
+                .iter()
+                .position(|t| *t == "-")
+                .filter(|d| *d >= 6 && f.len() >= d + 4)
+                .ok_or_else(|| invalid(line, "too few fields"))?;
+            let (major, minor) = f[2]
+                .split_once(':')
+                .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
+                .ok_or_else(|| invalid(line, "bad major:minor"))?;
+            Ok(MountRecord {
+                state: MountState {
+                    source_dev: (major, minor),
+                    root: unescape(f[3]),
+                    fstype: f[dash + 1].to_owned(),
+                    mount_options: commas(f[5]),
+                    super_options: commas(f[dash + 3]),
+                },
+                mount_point: unescape(f[4]),
+            })
+        })
+        .collect()
+}
+
+/// Parse `/proc/swaps` into the active swap paths (the header is skipped).
+#[must_use]
+pub fn parse_swaps(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next())
+        .map(unescape)
+        .collect()
+}
+
+/// The kernel-facing [`Platform`].
+#[derive(Debug, Clone)]
+pub struct LinuxPlatform {
+    mountinfo: PathBuf,
+    swaps: PathBuf,
+    sys_block: PathBuf,
+    dev: PathBuf,
+}
+
+impl Default for LinuxPlatform {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxPlatform {
+    /// The standard locations: `/proc/self/mountinfo`, `/proc/swaps`,
+    /// `/sys/class/block` and `/dev`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_paths(
+            "/proc/self/mountinfo".into(),
+            "/proc/swaps".into(),
+            "/sys/class/block".into(),
+            "/dev".into(),
+        )
+    }
+
+    /// Other locations, for tests with fake trees.
+    #[must_use]
+    pub fn with_paths(
+        mountinfo: PathBuf,
+        swaps: PathBuf,
+        sys_block: PathBuf,
+        dev: PathBuf,
+    ) -> Self {
+        Self {
+            mountinfo,
+            swaps,
+            sys_block,
+            dev,
+        }
+    }
+
+    fn records(&self) -> io::Result<Vec<MountRecord>> {
+        parse_mountinfo(&fs::read_to_string(&self.mountinfo)?)
+    }
+}
+
+fn cstring(p: &[u8]) -> io::Result<CString> {
+    CString::new(p).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+/// `mount(2)` with optional data.
+#[expect(unsafe_code, reason = "mount(2) has no safe std wrapper")]
+fn sys_mount(
+    source: &CString,
+    target: &CString,
+    fstype: &CString,
+    flags: libc::c_ulong,
+    data: Option<&CString>,
+) -> io::Result<()> {
+    let data_ptr = data.map_or(ptr::null(), |d| d.as_ptr().cast());
+    // SAFETY: all pointers come from live `CString`s that outlive the call
+    // and are NUL-terminated; `data` is null or a NUL-terminated string.
+    let rc = unsafe {
+        libc::mount(
+            source.as_ptr(),
+            target.as_ptr(),
+            fstype.as_ptr(),
+            flags,
+            data_ptr,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// `swapon(2)` without flags.
+#[expect(unsafe_code, reason = "swapon(2) has no safe std wrapper")]
+fn sys_swapon(dev: &CString) -> io::Result<()> {
+    // SAFETY: `dev` is a live NUL-terminated string for the duration of the call.
+    let rc = unsafe { libc::swapon(dev.as_ptr(), 0) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+impl Platform for LinuxPlatform {
+    fn mounted(&self, target: &Path) -> io::Result<Option<MountState>> {
+        Ok(self
+            .records()?
+            .into_iter()
+            .rev()
+            .find(|r| r.mount_point == target)
+            .map(|r| r.state))
+    }
+
+    fn path_backing(&self, path: &Path) -> io::Result<MountState> {
+        let records = self.records()?;
+        // Later lines are mounted later; among equal depths the last wins.
+        let best = records
+            .iter()
+            .filter(|r| path.starts_with(&r.mount_point))
+            .reduce(|a, b| {
+                if b.mount_point.components().count() >= a.mount_point.components().count() {
+                    b
+                } else {
+                    a
+                }
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no mount backs {}", path.display()),
+                )
+            })?;
+        let mut state = best.state.clone();
+        if let Ok(below) = path.strip_prefix(&best.mount_point) {
+            state.root = state.root.join(below);
+        }
+        Ok(state)
+    }
+
+    fn rdev(&self, dev: &Path) -> io::Result<(u32, u32)> {
+        let rdev = fs::metadata(dev)?.rdev();
+        Ok((libc::major(rdev), libc::minor(rdev)))
+    }
+
+    fn mkdir_all(&mut self, p: &Path) -> io::Result<()> {
+        fs::create_dir_all(p)
+    }
+
+    fn mount(&mut self, source: &Path, entry: &Entry) -> io::Result<()> {
+        let src = cstring(source.as_os_str().as_bytes())?;
+        let target = cstring(entry.target.as_os_str().as_bytes())?;
+        let fstype = cstring(entry.fstype.as_bytes())?;
+        let data = if entry.data.is_empty() {
+            None
+        } else {
+            Some(cstring(entry.data.as_bytes())?)
+        };
+        // A bind mount ignores every flag but MS_BIND; the rest take a remount.
+        let per_mount = entry.flags & !libc::MS_BIND;
+        let first = entry.flags & (libc::MS_BIND | libc::MS_RDONLY);
+        sys_mount(&src, &target, &fstype, first, data.as_ref())?;
+        if entry.flags & libc::MS_BIND != 0 && per_mount != 0 {
+            sys_mount(
+                &src,
+                &target,
+                &fstype,
+                libc::MS_BIND | libc::MS_REMOUNT | per_mount,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn swap_active(&self, dev: &Path) -> io::Result<bool> {
+        let active = parse_swaps(&fs::read_to_string(&self.swaps)?);
+        let real = fs::canonicalize(dev).unwrap_or_else(|_| dev.to_owned());
+        Ok(active
+            .iter()
+            .any(|a| a == dev || a == &real || fs::canonicalize(a).is_ok_and(|c| c == real)))
+    }
+
+    fn swapon(&mut self, dev: &Path) -> io::Result<()> {
+        sys_swapon(&cstring(dev.as_os_str().as_bytes())?)
+    }
+
+    fn resolve(&self, spec: &str) -> io::Result<PathBuf> {
+        resolve_spec(spec, &self.sys_block, &self.dev)
+    }
+
+    fn check_ext4(
+        &mut self,
+        dev: &Path,
+        expected_label: Option<&str>,
+        readonly: bool,
+    ) -> io::Result<()> {
+        let name = dev
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device has no name"))?;
+        let size_file = self.sys_block.join(name).join("size");
+        let sectors: u64 = fs::read_to_string(&size_file)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", size_file.display())))?
+            .trim()
+            .parse()
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: not a number", size_file.display()),
+                )
+            })?;
+        let mut file = fs::File::open(dev)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dev.display())))?;
+        check_ext4(
+            &mut file,
+            sectors.saturating_mul(512),
+            expected_label,
+            readonly,
+        )?;
+        Ok(())
+    }
+
+    fn ensure_layout(&mut self, root: &Path, layout: &DataLayout) -> io::Result<LayoutReport> {
+        ensure_layout(root, layout, &mut RealLayoutFs)
+    }
+}

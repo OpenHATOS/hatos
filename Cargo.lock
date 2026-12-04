@@ -3338,6 +3338,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-mount"
+version = "0.1.0"
+dependencies = [
+ "hatos-fsprobe",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-net"
 version = "0.1.0"
 dependencies = [

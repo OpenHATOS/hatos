@@ -1,0 +1,65 @@
+use std::path::Path;
+
+use crate::{Entry, parse};
+
+use super::SHIPPED_FSTAB;
+
+#[test]
+fn parses_the_shipped_fstab() {
+    let e = parse(SHIPPED_FSTAB).unwrap();
+    let targets: Vec<&str> = e.iter().map(|e| e.target.to_str().unwrap()).collect();
+    assert_eq!(
+        targets,
+        [
+            "/boot",
+            "/data",
+            "/home",
+            "/var",
+            "/usr/local",
+            "/etc/local",
+            "/tmp",
+            "none"
+        ]
+    );
+    assert!(e[0].nofail && e[0].fstype == "vfat" && e[0].spec == "LABEL=HATOS-BOOT");
+    assert!(!e[1].nofail && e[1].flags == libc::MS_NOATIME && e[1].data.is_empty());
+    assert_eq!(e[2].flags, libc::MS_BIND);
+    assert_eq!(e[2].spec, "/data/home");
+    assert_eq!(e[6].fstype, "tmpfs");
+    assert_eq!(e[6].data, "mode=1777,size=256m");
+    assert!(e[7].nofail && e[7].fstype == "swap");
+}
+
+#[test]
+fn comments_blank_lines_and_tabs_are_ignored() {
+    let e = parse("# c\n\n  \nLABEL=x\t/x\text4\tro,nosuid,nodev,noexec,noatime\t0\t1\n").unwrap();
+    assert_eq!(e.len(), 1);
+    assert_eq!(
+        e[0].flags,
+        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOATIME
+    );
+    assert_eq!(e[0].target, Path::new("/x"));
+    let four = parse("tmpfs /t tmpfs defaults\n").unwrap();
+    assert_eq!(four[0].flags, 0);
+    assert_eq!(parse("a /b c rw,defaults 0 0\n").unwrap()[0].flags, 0);
+}
+
+#[test]
+fn unknown_options_become_mount_data() {
+    let e: Entry = parse("tmpfs /t tmpfs nofail,mode=0755,uid=5,size=1m 0 0\n")
+        .unwrap()
+        .remove(0);
+    assert_eq!(e.data, "mode=0755,uid=5,size=1m");
+    assert!(e.nofail);
+}
+
+#[test]
+fn malformed_line_reports_its_number() {
+    let err = parse("# ok\nLABEL=x /x ext4\n").unwrap_err();
+    assert_eq!(err.line, 2);
+    assert!(err.to_string().starts_with("fstab line 2: "), "{err}");
+    let err = parse("a /b c d 0 0 extra\n").unwrap_err();
+    assert_eq!(err.line, 1);
+    let err = parse("a b c d\n").unwrap_err();
+    assert!(err.to_string().contains("absolute"), "{err}");
+}
