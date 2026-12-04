@@ -485,6 +485,10 @@ is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
+The Iced launcher also passed `just smoke-pi3-gui` on the physical Pi 3 B
+after a UART deployment of the matching kernel and initramfs. The Flint
+capture showed the launcher at 1920×1080 with the compositor active.
+
 ## Slint UI baseline
 
 Run `just ui-baseline` to build the Linux QEMU image, exercise the launcher,
