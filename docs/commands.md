@@ -9,23 +9,31 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 
 | Command | Builds first? | Result |
 | --- | --- | --- |
-| `just build` | Yes | ARM64 Rust binaries, initramfs, Linux Image, DTBs |
-| `just gui` | Yes | Builds and replaces the graphical QEMU session |
-| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts |
-| `just run` | Yes | Starts interactive headless serial shell |
-| `just boot` | No | Starts serial shell using existing artifacts |
-| `just smoke-launcher` | Yes | Checks clicks, scrolling, Super navigation, distinct PIDs, and retained app state |
-| `just bench-ui` | Yes | Runs the multi-app workload and writes emulator CPU/focus measurements |
-| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc (needs `cargo-nextest`; CI selects profile `ci`) |
-| `just check-no-c` | No | Fails if the listed C-free guest packages or the crates.io guest tools (brush, coreutils) compile any C code |
+| `just build` | Yes | Builds default Rust kernel (`HATOS_KERNEL=rust`), musl apps, initramfs, and DTB (set `HATOS_KERNEL=linux` for Linux) |
+| `just gui` | Yes | Builds and replaces the graphical QEMU session for the active kernel |
+| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts for the active kernel |
+| `just run` | Yes | Starts interactive headless serial shell for the active kernel |
+| `just boot` | No | Starts serial shell using existing artifacts for the active kernel |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, and `kernel/` checks (needs `cargo-nextest`; CI selects profile `ci`) |
+| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
-| `just smoke` | Yes | Boots and verifies the headless guest, then stops that test VM |
-| `just smoke-wayland` | Yes | Verifies Wayland, USB input, terminal output, and System Monitor gauges |
+| `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
+| `just smoke-gui` | Yes | Verifies `graphical.target` + Slint rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
+| `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
+| `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
+| `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |
+| `just smoke-storage` | Yes | Verifies BCM2835 SDHOST + FAT32 `/data` persistence across two QEMU boots |
+| `just smoke-video` | Yes | Verifies VCHIQ/MMAL clean degradation in QEMU |
+| `just build-linux` / `just gui-linux` / `just run-linux` | Yes | Explicit upstream Linux v7.3.7 fallback recipes |
+| `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just smoke-hgit` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, `hgit` HTTP, and UI benchmark suites |
+| `just deploy-pi3` / `just smoke-pi3-*` / `just ssh-pi3` | Varies | Physical Raspberry Pi 3 B UART/HTTP deploy, bench smoke suites, and OpenSSH |
 
-`JOBS=8 just build` limits kernel make parallelism. It does not configure Cargo's
-job count. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix;
-Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml) separately.
-Do not assume changing one changes the other.
+Set `HATOS_KERNEL=linux` to swap `build`, `run`, `boot`, `gui`, `boot-gui`,
+`smoke`, `smoke-gui`, and `smoke-ssh` back to the pinned Linux submodule at any
+time. For Linux fallback builds, `JOBS=8 just build-linux` limits kernel make
+parallelism and `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool
+prefix; Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml)
+separately.
 
 The GUI recipes require a graphical host session. Headless tests use QEMU's
 `-display none`; they do not need a host display server. The GUI PID is written
@@ -159,21 +167,25 @@ Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
 
 ## SSH commands (host)
 
-- `just ssh`: log into the running VM using the generated key and pinned host key.
-- `HATOS_SSH_PORT=2223 just gui`: forward an alternative localhost port.
-- `HATOS_SSH_PORT=2223 just ssh`: connect to that port.
-- `just smoke-ssh`: build and run an isolated end-to-end network/SSH test.
+- `just ssh-pi3`: log into the live physical Raspberry Pi 3 B (`192.168.1.91`) over OpenSSH.
+- `just ssh`: log into a running Linux QEMU VM over forwarded localhost port `2222`.
+- `HATOS_SSH_PORT=2223 just gui-linux`: forward an alternative localhost port on Linux QEMU.
+- `HATOS_SSH_PORT=2223 just ssh`: connect to that Linux QEMU port.
+- `just smoke-ssh` / `just smoke-ssh-linux` / `just smoke-pi3-ssh`: run SSH verification suites.
 
 See [networking and SSH](networking-ssh.md) for remote command syntax.
 
-## System administration (guest)
+## System administration & media playback (guest)
 
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
-Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read or follow the current boot’s
-service journal. Run `/bin/hatosctl poweroff` to shut down the guest gracefully.
+Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read, filter, or follow the current
+boot’s service journal. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
+shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
+<path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
+H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.
 On the host, `just journal-install` installs the systemd user collector, and
-`just run-forwarding` or `just gui-forwarding` opts the guest into TLS syslog.
-See [services and targets](services.md#read-the-service-journal) for retention,
-dependencies, and shutdown effects.
-`just smoke-services` on the host verifies the lifecycle in an isolated QEMU.
+`just run-forwarding` or `just gui-forwarding` opts a Linux QEMU guest into TLS
+syslog. See [services and targets](services.md#read-the-service-journal) for
+retention, dependencies, and shutdown effects. `just smoke-services` on the host
+verifies the lifecycle in an isolated Linux QEMU VM.

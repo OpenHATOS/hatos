@@ -47,7 +47,7 @@ the ARM64 guest build. Host workspace checks need SQLite development files and
 | Display/input transport | UI Wayland adapter and compositor |
 | Add a service or change boot grouping | `config/units/`; [services guide](services.md) |
 | System-manager policy or core mounts | `hatos-init` and `hatos-service` |
-| Missing device or syscall | Maintained kernel configuration fragment |
+| Missing device or syscall | Rust kernel under `kernel/` (or `config/qemu-pi3.config` for the Linux fallback) |
 
 See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
 [kernel configuration](kernel-build.md) for the matching contracts.
@@ -61,20 +61,32 @@ See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
 5. Inspect a rendered screenshot for GUI changes.
 6. Review the diff, confirm the Linux checkout is clean, and commit on a topic branch, then open a pull request against `main` (direct pushes to `main` are blocked).
 
-For a guest-facing change:
+For a guest-facing change (default Rust kernel):
 
 ```sh
 cargo fmt
+cargo fmt --manifest-path kernel/Cargo.toml
 just check
-JOBS=8 just build
+just build
 just smoke
+just smoke-gui
+just smoke-hid
+just smoke-ssh
+just smoke-audio
+just smoke-storage
+just smoke-video
+git diff --check
+git status --short
+```
+
+To also cross-verify on the optional Linux fallback:
+
+```sh
+just smoke-linux
 just smoke-wayland
 just smoke-launcher
-just smoke-ssh
+just smoke-ssh-linux
 just smoke-services
-git diff --check
-git -C linux status --short
-git status --short
 ```
 
 Do not rerun every VM test for an ordinary documentation-only edit. Validate its

@@ -1,0 +1,8 @@
+# No default build.target: host `cargo test --lib` must stay on the host.
+# Firmware builds pass `--target xtensa-esp32s3-none-elf -Zbuild-std=core
+# --features firmware`; use the `just` recipes.
+[target.xtensa-esp32s3-none-elf]
+rustflags = [
+    "-C", "link-arg=-Tlinkall.x",
+    "-C", "link-arg=-Wl,--no-warn-rwx-segments",
+]

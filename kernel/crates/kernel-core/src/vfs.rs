@@ -1,0 +1,784 @@
+//! Pure-Rust in-memory POSIX filesystem (`MemFs`) supporting CPIO initramfs unpacking,
+//! bounded `tmpfs` (`statfs`), directory listing, and unlinked-open-inode lifetimes.
+
+extern crate alloc;
+
+use crate::{
+    abi::{Stat, StatFs, d_type, errno, file_mode},
+    cpio,
+    frame::PAGE_SIZE,
+};
+use alloc::{
+    collections::BTreeMap,
+    string::{String, ToString},
+    vec::Vec,
+};
+
+/// Unique inode identifier within a [`MemFs`] instance.
+pub type InodeId = u64;
+
+/// Type-specific payload stored inside an in-memory inode.
+#[derive(Debug, Clone)]
+pub enum InodeKind {
+    Dir(BTreeMap<String, InodeId>),
+    File(Vec<u8>),
+    Symlink(String),
+    CharDev { major: u32, minor: u32 },
+    Socket,
+}
+
+/// An inode stored inside [`MemFs`].
+#[derive(Debug, Clone)]
+pub struct Inode {
+    pub id: InodeId,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub open_count: usize,
+    pub kind: InodeKind,
+}
+
+impl Inode {
+    /// Convert inode metadata to Linux `AArch64` [`Stat`].
+    #[must_use]
+    pub fn to_stat(&self, dev: u64) -> Stat {
+        let size = match &self.kind {
+            InodeKind::File(data) => i64::try_from(data.len()).unwrap_or(i64::MAX),
+            InodeKind::Symlink(target) => i64::try_from(target.len()).unwrap_or(i64::MAX),
+            InodeKind::Dir(entries) => i64::try_from(entries.len()).unwrap_or(0),
+            InodeKind::CharDev { .. } | InodeKind::Socket => 0,
+        };
+        let rdev = match self.kind {
+            InodeKind::CharDev { major, minor } => {
+                ((u64::from(major) & 0xfff) << 8) | (u64::from(minor) & 0xff)
+            }
+            _ => 0,
+        };
+        Stat {
+            st_dev: dev,
+            st_ino: self.id,
+            st_mode: self.mode,
+            st_nlink: self.nlink,
+            st_uid: self.uid,
+            st_gid: self.gid,
+            st_rdev: rdev,
+            st_size: size,
+            st_blksize: 4096,
+            st_blocks: (size + 511) / 512,
+            ..Stat::default()
+        }
+    }
+
+    /// Directory entry type byte (`DT_*`) for `getdents64`.
+    #[must_use]
+    pub const fn dirent_type(&self) -> u8 {
+        match self.kind {
+            InodeKind::Dir(_) => d_type::DT_DIR,
+            InodeKind::File(_) => d_type::DT_REG,
+            InodeKind::Symlink(_) => d_type::DT_LNK,
+            InodeKind::CharDev { .. } => d_type::DT_CHR,
+            InodeKind::Socket => d_type::DT_SOCK,
+        }
+    }
+}
+
+/// Directory entry returned by [`MemFs::readdir`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub ino: u64,
+    pub name: String,
+    pub kind: u8,
+}
+
+/// Normalize an absolute or relative POSIX path against `cwd` into a clean `/a/b` path.
+#[must_use]
+pub fn normalize_path(cwd: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let seed = if path.starts_with('/') { "" } else { cwd };
+    for source in [seed, path] {
+        for component in source.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other),
+            }
+        }
+    }
+    if parts.is_empty() {
+        String::from("/")
+    } else {
+        let mut out = String::new();
+        for part in parts {
+            out.push('/');
+            out.push_str(part);
+        }
+        out
+    }
+}
+
+/// Split a normalized absolute path into `(parent_dir, basename)`.
+#[must_use]
+pub fn split_parent(normalized: &str) -> Option<(&str, &str)> {
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slash = trimmed.rfind('/')?;
+    let parent = if slash == 0 { "/" } else { &trimmed[..slash] };
+    let name = &trimmed[slash + 1..];
+    (!name.is_empty()).then_some((parent, name))
+}
+
+/// In-memory RAM/tmpfs filesystem with optional bounded byte capacity.
+pub struct MemFs {
+    dev: u64,
+    fs_magic: u64,
+    max_bytes: Option<u64>,
+    used_bytes: u64,
+    next_ino: InodeId,
+    inodes: BTreeMap<InodeId, Inode>,
+}
+
+impl MemFs {
+    /// Create a new empty [`MemFs`] rooted at inode `1`.
+    #[must_use]
+    pub fn new(dev: u64, fs_magic: u64, max_bytes: Option<u64>) -> Self {
+        let mut inodes = BTreeMap::new();
+        inodes.insert(
+            1,
+            Inode {
+                id: 1,
+                mode: file_mode::S_IFDIR | 0o755,
+                uid: 0,
+                gid: 0,
+                nlink: 2,
+                open_count: 0,
+                kind: InodeKind::Dir(BTreeMap::new()),
+            },
+        );
+        Self {
+            dev,
+            fs_magic,
+            max_bytes,
+            used_bytes: 0,
+            next_ino: 2,
+            inodes,
+        }
+    }
+
+    /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
+    ///
+    /// # Errors
+    /// Returns an error if the CPIO archive is malformed.
+    pub fn unpack_cpio(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
+        let mut count = 0usize;
+        for entry in cpio::iter(bytes) {
+            let entry = entry?;
+            let path = normalize_path("/", entry.path);
+            if path == "/" {
+                continue;
+            }
+            let file_type = entry.mode & file_mode::S_IFMT;
+            match file_type {
+                file_mode::S_IFDIR => {
+                    let _ = self.mkdir_all(&path, entry.mode & 0o7777);
+                }
+                file_mode::S_IFCHR => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        let _ = self.mkdir_all(parent, 0o755);
+                    }
+                    let _ = self.create_char_dev(
+                        &path,
+                        entry.mode & 0o7777,
+                        entry.rdev_major,
+                        entry.rdev_minor,
+                    );
+                }
+                file_mode::S_IFLNK => {
+                    if let Ok(target) = core::str::from_utf8(entry.data) {
+                        if let Some((parent, _)) = split_parent(&path) {
+                            let _ = self.mkdir_all(parent, 0o755);
+                        }
+                        let _ = self.create_symlink(&path, target);
+                    }
+                }
+                _ => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        let _ = self.mkdir_all(parent, 0o755);
+                    }
+                    if let Ok(ino) = self.create_file(&path, entry.mode & 0o7777, true) {
+                        let _ = self.write_at(ino, 0, entry.data);
+                    }
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Look up a normalized path, following symbolic links (up to 16 hops).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-ELOOP` if lookup fails.
+    pub fn lookup(&self, normalized: &str) -> Result<InodeId, i64> {
+        self.lookup_inner(normalized, true, 0)
+    }
+
+    /// Look up a normalized path without following a symbolic link on the final component.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-ELOOP` if lookup fails.
+    pub fn lookup_nofollow(&self, normalized: &str) -> Result<InodeId, i64> {
+        self.lookup_inner(normalized, false, 0)
+    }
+
+    fn lookup_inner(
+        &self,
+        normalized: &str,
+        follow_final: bool,
+        depth: usize,
+    ) -> Result<InodeId, i64> {
+        if depth > 16 {
+            return Err(-errno::ELOOP);
+        }
+        let parts: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        let mut current = 1u64;
+        let mut prefix = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            let inode = self.inodes.get(&current).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &inode.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            let next_id = *children.get(*part).ok_or(-errno::ENOENT)?;
+            let is_last = idx + 1 == parts.len();
+            if let Some(Inode {
+                kind: InodeKind::Symlink(target),
+                ..
+            }) = self.inodes.get(&next_id)
+                && (!is_last || follow_final)
+            {
+                let base_dir = if prefix.is_empty() { "/" } else { &prefix };
+                let mut resolved = normalize_path(base_dir, target);
+                for rem in &parts[idx + 1..] {
+                    if !resolved.ends_with('/') {
+                        resolved.push('/');
+                    }
+                    resolved.push_str(rem);
+                }
+                let final_path = normalize_path("/", &resolved);
+                return self.lookup_inner(&final_path, follow_final, depth + 1);
+            }
+            prefix.push('/');
+            prefix.push_str(part);
+            current = next_id;
+        }
+        Ok(current)
+    }
+
+    /// Read the target string of a symbolic link at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL` (if not a symlink).
+    pub fn readlink(&self, normalized: &str) -> Result<String, i64> {
+        let id = self.lookup_nofollow(normalized)?;
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        match &inode.kind {
+            InodeKind::Symlink(target) => Ok(target.clone()),
+            _ => Err(-errno::EINVAL),
+        }
+    }
+
+    /// Rename/move an entry within this filesystem (`renameat` / `renameat2`).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL`.
+    pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), i64> {
+        if old_norm == new_norm {
+            return Ok(());
+        }
+        let (old_parent_path, old_name) = split_parent(old_norm).ok_or(-errno::EINVAL)?;
+        let (new_parent_path, new_name) = split_parent(new_norm).ok_or(-errno::EINVAL)?;
+        let old_parent_id = self.lookup(old_parent_path)?;
+        let new_parent_id = self.lookup(new_parent_path)?;
+        let moved_id = {
+            let parent = self.inodes.get_mut(&old_parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &mut parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            children.remove(old_name).ok_or(-errno::ENOENT)?
+        };
+        let replaced = {
+            let parent = self.inodes.get_mut(&new_parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &mut parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            children.insert(new_name.to_string(), moved_id)
+        };
+        if let Some(old_id) = replaced {
+            let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
+                inode.nlink = inode.nlink.saturating_sub(1);
+                inode.nlink == 0 && inode.open_count == 0
+            } else {
+                false
+            };
+            if should_drop
+                && let Some(removed) = self.inodes.remove(&old_id)
+                && let InodeKind::File(data) = removed.kind
+            {
+                self.used_bytes = self.used_bytes.saturating_sub(data.len() as u64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fetch immutable inode reference by ID.
+    #[must_use]
+    pub fn inode(&self, id: InodeId) -> Option<&Inode> {
+        self.inodes.get(&id)
+    }
+
+    /// Increment open handle count for `id` (protects unlinked-but-open files).
+    pub fn retain(&mut self, id: InodeId) {
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.open_count += 1;
+        }
+    }
+
+    /// Decrement open handle count and free unlinked inode storage when count hits zero.
+    pub fn release(&mut self, id: InodeId) {
+        let should_remove = if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.open_count = inode.open_count.saturating_sub(1);
+            inode.nlink == 0 && inode.open_count == 0
+        } else {
+            false
+        };
+        if should_remove
+            && let Some(removed) = self.inodes.remove(&id)
+            && let InodeKind::File(data) = removed.kind
+        {
+            self.used_bytes = self.used_bytes.saturating_sub(data.len() as u64);
+        }
+    }
+
+    /// Create a single directory at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn mkdir(&mut self, normalized: &str, perm: u32) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EEXIST)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFDIR | (perm & 0o7777),
+            2,
+            InodeKind::Dir(BTreeMap::new()),
+            false,
+        )
+    }
+
+    /// Create a directory and any missing parent directories.
+    ///
+    /// # Errors
+    /// Returns `-ENOTDIR` if an existing prefix component is not a directory.
+    pub fn mkdir_all(&mut self, normalized: &str, perm: u32) -> Result<InodeId, i64> {
+        let mut current = 1u64;
+        for part in normalized.split('/').filter(|s| !s.is_empty()) {
+            let existing = {
+                let inode = self.inodes.get(&current).ok_or(-errno::ENOENT)?;
+                let InodeKind::Dir(children) = &inode.kind else {
+                    return Err(-errno::ENOTDIR);
+                };
+                children.get(part).copied()
+            };
+            current = if let Some(id) = existing {
+                if !matches!(
+                    self.inodes.get(&id).map(|i| &i.kind),
+                    Some(InodeKind::Dir(_))
+                ) {
+                    return Err(-errno::ENOTDIR);
+                }
+                id
+            } else {
+                self.insert_child(
+                    current,
+                    part,
+                    file_mode::S_IFDIR | (perm & 0o7777),
+                    2,
+                    InodeKind::Dir(BTreeMap::new()),
+                    false,
+                )?
+            };
+        }
+        Ok(current)
+    }
+
+    /// Create a regular file at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn create_file(
+        &mut self,
+        normalized: &str,
+        perm: u32,
+        replace: bool,
+    ) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EISDIR)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFREG | (perm & 0o7777),
+            1,
+            InodeKind::File(Vec::new()),
+            replace,
+        )
+    }
+
+    /// Create a character device node at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn create_char_dev(
+        &mut self,
+        normalized: &str,
+        perm: u32,
+        major: u32,
+        minor: u32,
+    ) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EEXIST)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFCHR | (perm & 0o7777),
+            1,
+            InodeKind::CharDev { major, minor },
+            true,
+        )
+    }
+
+    /// Create a symlink at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn create_symlink(&mut self, normalized: &str, target: &str) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EEXIST)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFLNK | 0o777,
+            1,
+            InodeKind::Symlink(target.to_string()),
+            true,
+        )
+    }
+
+    /// Create a Unix domain socket placeholder node at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EADDRINUSE` / `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn create_socket(&mut self, normalized: &str, perm: u32) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EINVAL)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFSOCK | (perm & 0o7777),
+            1,
+            InodeKind::Socket,
+            false,
+        )
+    }
+
+    /// Unlink a file, socket, symlink, or empty directory (`rmdir = true`).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, or `-ENOTEMPTY`.
+    pub fn unlink(&mut self, normalized: &str, rmdir: bool) -> Result<(), i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EBUSY)?;
+        let parent_id = self.lookup(parent_path)?;
+        let child_id = {
+            let parent = self.inodes.get(&parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            *children.get(name).ok_or(-errno::ENOENT)?
+        };
+        let child = self.inodes.get(&child_id).ok_or(-errno::ENOENT)?;
+        match &child.kind {
+            InodeKind::Dir(entries) => {
+                if !rmdir {
+                    return Err(-errno::EISDIR);
+                }
+                if !entries.is_empty() {
+                    return Err(-errno::ENOTEMPTY);
+                }
+            }
+            _ if rmdir => return Err(-errno::ENOTDIR),
+            _ => {}
+        }
+        if let Some(InodeKind::Dir(children)) = self.inodes.get_mut(&parent_id).map(|i| &mut i.kind)
+        {
+            children.remove(name);
+        }
+        let remove_now = if let Some(inode) = self.inodes.get_mut(&child_id) {
+            inode.nlink = 0;
+            inode.open_count == 0
+        } else {
+            false
+        };
+        if remove_now
+            && let Some(removed) = self.inodes.remove(&child_id)
+            && let InodeKind::File(data) = removed.kind
+        {
+            self.used_bytes = self.used_bytes.saturating_sub(data.len() as u64);
+        }
+        Ok(())
+    }
+
+    /// Read bytes from a regular file starting at `offset`.
+    ///
+    /// # Errors
+    /// Returns `-EBADF` or `-EISDIR` if `id` is not a regular file.
+    pub fn read_at(&self, id: InodeId, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+        let inode = self.inodes.get(&id).ok_or(-errno::EBADF)?;
+        let InodeKind::File(data) = &inode.kind else {
+            return Err(-errno::EISDIR);
+        };
+        if offset >= data.len() {
+            return Ok(0);
+        }
+        let count = dst.len().min(data.len() - offset);
+        dst[..count].copy_from_slice(&data[offset..offset + count]);
+        Ok(count)
+    }
+
+    /// Write bytes into a regular file starting at `offset`, enforcing `max_bytes` if set.
+    ///
+    /// # Errors
+    /// Returns `-EBADF`, `-EISDIR`, or `-ENOSPC`.
+    pub fn write_at(&mut self, id: InodeId, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        let new_end = offset.checked_add(src.len()).ok_or(-errno::ENOSPC)?;
+        let old_len = match &self.inodes.get(&id).ok_or(-errno::EBADF)?.kind {
+            InodeKind::File(data) => data.len(),
+            _ => return Err(-errno::EISDIR),
+        };
+        let growth = new_end.saturating_sub(old_len) as u64;
+        if let Some(limit) = self.max_bytes
+            && self.used_bytes.saturating_add(growth) > limit
+        {
+            return Err(-errno::ENOSPC);
+        }
+        let inode = self.inodes.get_mut(&id).ok_or(-errno::EBADF)?;
+        let InodeKind::File(data) = &mut inode.kind else {
+            return Err(-errno::EISDIR);
+        };
+        if new_end > data.len() {
+            data.resize(new_end, 0);
+            self.used_bytes = self.used_bytes.saturating_add(growth);
+        }
+        data[offset..new_end].copy_from_slice(src);
+        Ok(src.len())
+    }
+
+    /// Resize a regular file to `new_len` bytes.
+    ///
+    /// # Errors
+    /// Returns `-EBADF`, `-EISDIR`, or `-ENOSPC`.
+    pub fn truncate(&mut self, id: InodeId, new_len: usize) -> Result<(), i64> {
+        let old_len = match &self.inodes.get(&id).ok_or(-errno::EBADF)?.kind {
+            InodeKind::File(data) => data.len(),
+            _ => return Err(-errno::EISDIR),
+        };
+        if new_len > old_len {
+            let growth = (new_len - old_len) as u64;
+            if let Some(limit) = self.max_bytes
+                && self.used_bytes.saturating_add(growth) > limit
+            {
+                return Err(-errno::ENOSPC);
+            }
+            self.used_bytes = self.used_bytes.saturating_add(growth);
+        } else {
+            self.used_bytes = self.used_bytes.saturating_sub((old_len - new_len) as u64);
+        }
+        if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+            data.resize(new_len, 0);
+        }
+        Ok(())
+    }
+
+    /// Update permission bits on an inode (`fchmod`/`fchmodat`).
+    pub fn chmod(&mut self, id: InodeId, perm: u32) {
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.mode = (inode.mode & file_mode::S_IFMT) | (perm & 0o7777);
+        }
+    }
+
+    /// Return Linux `stat` metadata for `id`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` if `id` does not exist.
+    pub fn stat(&self, id: InodeId) -> Result<Stat, i64> {
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        Ok(inode.to_stat(self.dev))
+    }
+
+    /// List entries of directory `id` (including `.` and `..`).
+    ///
+    /// # Errors
+    /// Returns `-ENOTDIR` or `-ENOENT`.
+    pub fn readdir(&self, id: InodeId) -> Result<Vec<DirEntry>, i64> {
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        let InodeKind::Dir(children) = &inode.kind else {
+            return Err(-errno::ENOTDIR);
+        };
+        let mut out = Vec::with_capacity(children.len() + 2);
+        out.push(DirEntry {
+            ino: id,
+            name: String::from("."),
+            kind: d_type::DT_DIR,
+        });
+        out.push(DirEntry {
+            ino: 1,
+            name: String::from(".."),
+            kind: d_type::DT_DIR,
+        });
+        for (name, &child_id) in children {
+            if let Some(child) = self.inodes.get(&child_id) {
+                out.push(DirEntry {
+                    ino: child_id,
+                    name: name.clone(),
+                    kind: child.dirent_type(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return `statfs` filesystem statistics (reports bounded capacity for `/run` tmpfs).
+    #[must_use]
+    pub fn statfs(&self) -> StatFs {
+        let bsize = PAGE_SIZE as u64;
+        let blocks = self.max_bytes.unwrap_or(0) / bsize;
+        let used_blocks = self.used_bytes.div_ceil(bsize);
+        let free_blocks = blocks.saturating_sub(used_blocks);
+        StatFs {
+            f_type: self.fs_magic,
+            f_bsize: bsize,
+            f_blocks: blocks,
+            f_bfree: free_blocks,
+            f_bavail: free_blocks,
+            f_files: 65_536,
+            f_ffree: 65_536u64.saturating_sub(self.inodes.len() as u64),
+            f_namelen: 255,
+            f_frsize: bsize,
+            ..StatFs::default()
+        }
+    }
+
+    fn insert_child(
+        &mut self,
+        parent_id: InodeId,
+        name: &str,
+        mode: u32,
+        nlink: u32,
+        kind: InodeKind,
+        replace: bool,
+    ) -> Result<InodeId, i64> {
+        let existing = {
+            let parent = self.inodes.get(&parent_id).ok_or(-errno::ENOENT)?;
+            let InodeKind::Dir(children) = &parent.kind else {
+                return Err(-errno::ENOTDIR);
+            };
+            children.get(name).copied()
+        };
+        if let Some(old_id) = existing {
+            if !replace {
+                return Err(-errno::EEXIST);
+            }
+            if let Some(old) = self.inodes.get_mut(&old_id) {
+                old.nlink = 0;
+            }
+        }
+        let id = self.next_ino;
+        self.next_ino += 1;
+        self.inodes.insert(
+            id,
+            Inode {
+                id,
+                mode,
+                uid: 0,
+                gid: 0,
+                nlink,
+                open_count: 0,
+                kind,
+            },
+        );
+        if let Some(InodeKind::Dir(children)) = self.inodes.get_mut(&parent_id).map(|i| &mut i.kind)
+        {
+            children.insert(name.to_string(), id);
+        }
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_paths_and_handles_parent_traversal() {
+        assert_eq!(normalize_path("/etc/hatos", "../hosts"), "/etc/hosts");
+        assert_eq!(
+            normalize_path("/", "/bin//./hatos-shell/"),
+            "/bin/hatos-shell"
+        );
+        assert_eq!(normalize_path("/a/b", "../../.."), "/");
+    }
+
+    #[test]
+    fn bounded_tmpfs_enforces_capacity_and_unlinked_open_lifetime() {
+        let mut fs = MemFs::new(2, 0x0102_1994, Some(8192));
+        let ino = fs.create_file("/buf", 0o600, false).unwrap();
+        fs.retain(ino);
+        assert_eq!(fs.write_at(ino, 0, &[0xaa; 4096]), Ok(4096));
+        assert_eq!(fs.write_at(ino, 4096, &[0xbb; 4097]), Err(-errno::ENOSPC));
+
+        let stats = fs.statfs();
+        assert_eq!(stats.f_blocks, 2);
+        assert_eq!(stats.f_bfree, 1);
+
+        // Unlinking while open preserves data until released.
+        fs.unlink("/buf", false).unwrap();
+        assert_eq!(fs.lookup("/buf"), Err(-errno::ENOENT));
+        let mut out = [0u8; 4];
+        assert_eq!(fs.read_at(ino, 0, &mut out), Ok(4));
+        assert_eq!(out, [0xaa; 4]);
+
+        fs.release(ino);
+        assert_eq!(fs.statfs().f_bfree, 2);
+    }
+
+    #[test]
+    fn resolves_relative_and_absolute_symlinks_and_detects_loops() {
+        let mut fs = MemFs::new(1, 0x0102_1994, None);
+        fs.mkdir("/bin", 0o755).unwrap();
+        let target = fs.create_file("/bin/coreutils", 0o755, false).unwrap();
+        fs.create_symlink("/bin/uname", "coreutils").unwrap();
+        assert_eq!(fs.lookup("/bin/uname"), Ok(target));
+        assert_eq!(fs.readlink("/bin/uname"), Ok(String::from("coreutils")));
+
+        fs.create_symlink("/bin/a", "b").unwrap();
+        fs.create_symlink("/bin/b", "a").unwrap();
+        assert_eq!(fs.lookup("/bin/a"), Err(-errno::ELOOP));
+
+        fs.rename("/bin/uname", "/bin/cat").unwrap();
+        assert_eq!(fs.lookup("/bin/uname"), Err(-errno::ENOENT));
+        assert_eq!(fs.lookup("/bin/cat"), Ok(target));
+    }
+}

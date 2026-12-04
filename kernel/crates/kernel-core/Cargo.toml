@@ -1,0 +1,12 @@
+[package]
+name = "kernel-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Hardware-independent, host-testable core building blocks for the HATOS Rust kernel"
+publish = false
+
+[lints]
+workspace = true

@@ -1,0 +1,1042 @@
+//! Preemptive xv6-style SMP process/thread scheduler with eager `fork()`, `execve()`,
+//! process groups, signal termination, and orphan reparenting to PID 1.
+#![expect(
+    unsafe_code,
+    reason = "Context switching and raw TrapFrame/IrqSpinLock handoff across stacks require unsafe"
+)]
+
+use crate::{
+    arch::{
+        self,
+        context::{CpuContext, child_ret_from_fork, switch_context},
+        exceptions::TrapFrame,
+        pmap, uaccess,
+    },
+    drivers, kprintln,
+    mm::vm::VmSpace,
+    sync::IrqSpinLock,
+    vfs::{self, FdTable},
+};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::{String, ToString},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+};
+use kernel_core::{
+    abi::{KernelSigAction, errno, proc, signal},
+    dtb::MAX_CPUS,
+};
+
+const KERNEL_STACK_BYTES: usize = 32 * 1024;
+
+/// Lifecycle state of a kernel-scheduled task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Ready,
+    Running(usize),
+    Sleeping(u64),
+    Zombie(i32),
+    Dead,
+}
+
+/// A single schedulable process/thread owning a pinned kernel stack and `CpuContext`.
+pub struct Task {
+    pub pid: u32,
+    pub tgid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub state: TaskState,
+    pub ctx: CpuContext,
+    _kernel_stack: Vec<u8>,
+    pub vm: Option<Arc<IrqSpinLock<VmSpace>>>,
+    pub fds: Arc<IrqSpinLock<FdTable>>,
+    pub cwd: String,
+    pub exe_path: String,
+    pub ctty: Option<u32>,
+    pub pending_signals: u64,
+    pub sig_mask: u64,
+    pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
+    pub clear_child_tid: u64,
+}
+
+impl Task {
+    fn alloc_stack_with_frame(frame: &TrapFrame) -> (Vec<u8>, u64) {
+        let mut stack = vec![0u8; KERNEL_STACK_BYTES];
+        let top = (stack.as_mut_ptr() as usize + KERNEL_STACK_BYTES) & !0xf;
+        let frame_addr = top - core::mem::size_of::<TrapFrame>();
+        // SAFETY: `frame_addr` lies cleanly inside the newly allocated 32 KiB `stack` and is 16-byte aligned.
+        unsafe {
+            (frame_addr as *mut TrapFrame).write(*frame);
+        }
+        (stack, frame_addr as u64)
+    }
+}
+
+struct Scheduler {
+    tasks: BTreeMap<u32, Box<Task>>,
+    ready: VecDeque<u32>,
+    next_pid: u32,
+    empty_ttbr0: u64,
+}
+
+impl Scheduler {
+    const fn new() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            ready: VecDeque::new(),
+            next_pid: 1,
+            empty_ttbr0: 0,
+        }
+    }
+
+    fn wake_sleepers(&mut self, now_ns: u64) {
+        for task in self.tasks.values_mut() {
+            if let TaskState::Sleeping(wake_ns) = task.state
+                && (now_ns >= wake_ns || has_fatal_signal(task))
+            {
+                task.state = TaskState::Ready;
+                self.ready.push_back(task.pid);
+            }
+        }
+    }
+}
+
+struct CpuSchedSlot {
+    sched_ctx: UnsafeCell<CpuContext>,
+    saved_daif: AtomicU64,
+    current_pid: AtomicU32,
+}
+
+// SAFETY: Each `CpuSchedSlot` is accessed exclusively by its owning physical CPU core.
+unsafe impl Sync for CpuSchedSlot {}
+
+impl CpuSchedSlot {
+    const fn new() -> Self {
+        Self {
+            sched_ctx: UnsafeCell::new(CpuContext::new()),
+            saved_daif: AtomicU64::new(0),
+            current_pid: AtomicU32::new(0),
+        }
+    }
+}
+
+static SCHEDULER: IrqSpinLock<Scheduler> = IrqSpinLock::new(Scheduler::new());
+static CPU_SLOTS: [CpuSchedSlot; MAX_CPUS] = [
+    CpuSchedSlot::new(),
+    CpuSchedSlot::new(),
+    CpuSchedSlot::new(),
+    CpuSchedSlot::new(),
+];
+static SCHED_READY: AtomicBool = AtomicBool::new(false);
+
+fn first_deliverable_signal(task: &Task) -> Option<u32> {
+    let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
+    let deliverable =
+        (task.pending_signals & !task.sig_mask) | (task.pending_signals & sigkill_bit);
+    if deliverable == 0 {
+        None
+    } else {
+        Some(deliverable.trailing_zeros() + 1)
+    }
+}
+
+fn has_fatal_signal(task: &Task) -> bool {
+    first_deliverable_signal(task).is_some()
+}
+
+/// Return whether the calling task currently has any unmasked pending signal.
+#[must_use]
+pub fn has_deliverable_signal() -> bool {
+    with_current(has_fatal_signal).unwrap_or(false)
+}
+
+/// Format Linux `/proc/self/stat` including the controlling terminal device number (`tty_nr`).
+#[must_use]
+pub fn current_proc_stat() -> String {
+    with_current(|t| {
+        let comm = t
+            .exe_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hatos");
+        let tty_nr: u32 = t.ctty.map_or(0, |idx| (136 << 8) | (idx & 0xff));
+        format!(
+            "{} ({comm}) R {} {} {} {tty_nr} {} 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0\n",
+            t.tgid, t.ppid, t.pgid, t.sid, t.pgid
+        )
+    })
+    .unwrap_or_else(|| String::from("0 (kernel) R 0 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0\n"))
+}
+
+/// Attach a controlling PTY index (`TIOCSCTTY`) to the current process.
+pub fn set_ctty(pty_idx: u32) {
+    let _ = with_current_mut(|t| {
+        t.ctty = Some(pty_idx);
+    });
+}
+
+/// Initialize scheduler state with an empty fallback `TTBR0_EL1` page table.
+pub fn init(empty_ttbr0: u64) {
+    SCHEDULER.lock().empty_ttbr0 = empty_ttbr0;
+}
+
+/// Mark the scheduler ready so secondary CPUs 1..3 can begin picking up `Ready` tasks.
+pub fn mark_ready() {
+    SCHED_READY.store(true, Ordering::Release);
+}
+
+/// Return whether the scheduler has been started by CPU 0.
+#[must_use]
+pub fn is_ready() -> bool {
+    SCHED_READY.load(Ordering::Acquire)
+}
+
+/// Return the PID of the currently running task on this CPU (or `0` if idle).
+#[must_use]
+pub fn current_pid() -> u32 {
+    CPU_SLOTS[arch::cpu_id().min(MAX_CPUS - 1)]
+        .current_pid
+        .load(Ordering::Acquire)
+}
+
+/// Run a closure with immutable access to the current task's fields under the scheduler lock.
+pub fn with_current<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
+    let pid = current_pid();
+    if pid == 0 {
+        return None;
+    }
+    let sched = SCHEDULER.lock();
+    let task = sched.tasks.get(&pid)?;
+    Some(f(task))
+}
+
+/// Run a closure with mutable access to the current task's fields under the scheduler lock.
+pub fn with_current_mut<R>(f: impl FnOnce(&mut Task) -> R) -> Option<R> {
+    let pid = current_pid();
+    if pid == 0 {
+        return None;
+    }
+    let mut sched = SCHEDULER.lock();
+    let task = sched.tasks.get_mut(&pid)?;
+    Some(f(task))
+}
+
+/// Clone the current task's `VmSpace` handle without holding the scheduler lock.
+#[must_use]
+pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
+    with_current(|t| t.vm.clone()).flatten()
+}
+
+/// Resolve a Copy-on-Write write fault in the current task's user address space.
+#[must_use]
+pub fn handle_cow_fault(fault_va: u64) -> bool {
+    let Some(vm) = current_vm() else {
+        return false;
+    };
+    vm.lock().resolve_cow_fault(fault_va)
+}
+
+/// Clone the current task's `FdTable` handle without holding the scheduler lock.
+#[must_use]
+pub fn current_fds() -> Option<Arc<IrqSpinLock<FdTable>>> {
+    with_current(|t| t.fds.clone())
+}
+
+/// Spawn PID 1 (`/init`) from ELF bytes in the embedded initramfs.
+///
+/// # Panics
+/// Panics if PID 1 cannot be loaded or allocated.
+pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
+    let elf_bytes = vfs::read_file_bytes(path).expect("init executable must exist in initramfs");
+    let mut vm = VmSpace::new().expect("PID 1 VmSpace");
+    let loaded = vm.load_elf(&elf_bytes).expect("valid PID 1 ELF64");
+    let mut random16 = [0u8; 16];
+    drivers::rng::fill_bytes(&mut random16);
+    let sp = vm
+        .setup_user_stack(argv, envp, loaded, random16)
+        .expect("PID 1 initial stack");
+
+    let frame = TrapFrame {
+        regs: [0; 31],
+        sp_el0: sp,
+        elr_el1: loaded.entry,
+        spsr_el1: 0, // EL0t, DAIF unmasked
+        esr_el1: 0,
+        far_el1: 0,
+    };
+    let (kernel_stack, frame_sp) = Task::alloc_stack_with_frame(&frame);
+    let mut ctx = CpuContext::new();
+    ctx.sp = frame_sp;
+    ctx.gprs[11] = (child_ret_from_fork as *const () as usize) as u64;
+
+    let mut sched = SCHEDULER.lock();
+    let pid = sched.next_pid;
+    sched.next_pid += 1;
+    let task = Box::new(Task {
+        pid,
+        tgid: pid,
+        ppid: 0,
+        pgid: pid,
+        sid: pid,
+        state: TaskState::Ready,
+        ctx,
+        _kernel_stack: kernel_stack,
+        vm: Some(Arc::new(IrqSpinLock::new(vm))),
+        fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
+        cwd: String::from("/"),
+        exe_path: path.to_string(),
+        ctty: None,
+        pending_signals: 0,
+        sig_mask: 0,
+        sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
+        clear_child_tid: 0,
+    });
+    sched.tasks.insert(pid, task);
+    sched.ready.push_back(pid);
+}
+
+/// `clone` syscall implementation supporting eager `fork()`, `vfork()`, and `CLONE_THREAD`.
+///
+/// # Errors
+/// Returns `-ENOMEM` or `-ESRCH` on failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "clone_current snapshots parent state and constructs child Task in one linear sequence"
+)]
+pub fn clone_current(
+    parent_frame: &TrapFrame,
+    flags: u64,
+    child_stack: u64,
+    parent_tid_va: u64,
+    tls: u64,
+    child_tid_va: u64,
+) -> Result<u32, i64> {
+    let caller_id = current_pid();
+    let (
+        parent_vm,
+        parent_fds,
+        inherited_tgid,
+        inherited_ppid,
+        inherited_group,
+        inherited_session,
+        parent_cwd,
+        parent_exe,
+        parent_ctty,
+        parent_mask,
+        parent_actions,
+    ) = {
+        let sched = SCHEDULER.lock();
+        let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
+        let parent_vm = parent.vm.clone().ok_or(-errno::ENOMEM)?;
+        (
+            parent_vm,
+            parent.fds.clone(),
+            parent.tgid,
+            parent.ppid,
+            parent.pgid,
+            parent.sid,
+            parent.cwd.clone(),
+            parent.exe_path.clone(),
+            parent.ctty,
+            parent.sig_mask,
+            parent.sig_actions.clone(),
+        )
+    };
+
+    let share_vm = (flags & proc::CLONE_THREAD) != 0;
+    let child_vm = if share_vm {
+        parent_vm.clone()
+    } else {
+        let cloned = parent_vm.lock().clone_cow().ok_or(-errno::ENOMEM)?;
+        Arc::new(IrqSpinLock::new(cloned))
+    };
+
+    let child_fds = if share_vm {
+        parent_fds
+    } else {
+        Arc::new(IrqSpinLock::new(parent_fds.lock().fork_clone()))
+    };
+    let child_actions = if share_vm {
+        parent_actions
+    } else {
+        let copy = *parent_actions.lock();
+        Arc::new(IrqSpinLock::new(copy))
+    };
+
+    let mut child_frame = *parent_frame;
+    child_frame.regs[0] = 0; // Child sees 0 from clone/fork.
+    if child_stack != 0 {
+        child_frame.sp_el0 = child_stack;
+    }
+    let (kernel_stack, frame_sp) = Task::alloc_stack_with_frame(&child_frame);
+
+    let mut ctx = CpuContext::new();
+    ctx.sp = frame_sp;
+    ctx.gprs[11] = (child_ret_from_fork as *const () as usize) as u64;
+    if (flags & proc::CLONE_SETTLS) != 0 {
+        ctx.tpidr_el0 = tls;
+    } else {
+        ctx.tpidr_el0 = read_tpidr_el0();
+    }
+
+    let mut sched = SCHEDULER.lock();
+    let child_pid = sched.next_pid;
+    sched.next_pid += 1;
+
+    if (flags & proc::CLONE_CHILD_SETTID) != 0 && child_tid_va != 0 {
+        let _ = child_vm
+            .lock()
+            .write_user_bytes(child_tid_va, &child_pid.to_le_bytes());
+    }
+    if (flags & proc::CLONE_PARENT_SETTID) != 0 && parent_tid_va != 0 {
+        let _ = parent_vm
+            .lock()
+            .write_user_bytes(parent_tid_va, &child_pid.to_le_bytes());
+    }
+
+    let task = Box::new(Task {
+        pid: child_pid,
+        tgid: if share_vm { inherited_tgid } else { child_pid },
+        ppid: if share_vm {
+            inherited_ppid
+        } else {
+            inherited_tgid
+        },
+        pgid: inherited_group,
+        sid: inherited_session,
+        state: TaskState::Ready,
+        ctx,
+        _kernel_stack: kernel_stack,
+        vm: Some(child_vm),
+        fds: child_fds,
+        cwd: parent_cwd,
+        exe_path: parent_exe,
+        ctty: parent_ctty,
+        pending_signals: 0,
+        sig_mask: parent_mask,
+        sig_actions: child_actions,
+        clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
+            child_tid_va
+        } else {
+            0
+        },
+    });
+    sched.tasks.insert(child_pid, task);
+    sched.ready.push_back(child_pid);
+    Ok(child_pid)
+}
+
+/// Replace the current process image (`execve`), resetting its `TrapFrame` in place.
+///
+/// # Errors
+/// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), or `-ENOMEM`.
+pub fn exec_current(
+    frame: &mut TrapFrame,
+    abs_path: &str,
+    argv: &[String],
+    envp: &[String],
+) -> Result<(), i64> {
+    let elf_bytes = vfs::read_file_bytes(abs_path)?;
+    let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
+    let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
+    let mut random16 = [0u8; 16];
+    drivers::rng::fill_bytes(&mut random16);
+
+    let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let env_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
+    let sp = new_vm
+        .setup_user_stack(&arg_refs, &env_refs, loaded, random16)
+        .ok_or(-errno::ENOMEM)?;
+
+    new_vm.activate();
+    if let Some(fds) = current_fds() {
+        fds.lock().close_cloexec();
+    }
+    let old_vm = with_current_mut(|task| {
+        task.exe_path = abs_path.to_string();
+        task.clear_child_tid = 0;
+        let mut actions = task.sig_actions.lock();
+        for act in actions.iter_mut() {
+            if act.handler >= 2 {
+                *act = KernelSigAction::default();
+            }
+        }
+        drop(actions);
+        task.vm.replace(Arc::new(IrqSpinLock::new(new_vm)))
+    });
+    drop(old_vm);
+
+    write_tpidr_el0(0);
+    frame.regs = [0; 31];
+    frame.sp_el0 = sp;
+    frame.elr_el1 = loaded.entry;
+    frame.spsr_el1 = 0;
+    Ok(())
+}
+
+/// Terminate the calling thread only (`exit`), or the whole process if it is the leader.
+pub fn exit_current(wait_status: i32) -> ! {
+    exit_impl(wait_status, false)
+}
+
+/// Terminate the entire thread group (`exit_group` / fatal signal), releasing all shared resources.
+pub fn exit_group(wait_status: i32) -> ! {
+    exit_impl(wait_status, true)
+}
+
+fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
+    let pid = current_pid();
+    let (tgid, is_subthread, clear_tid) =
+        with_current(|t| (t.tgid, t.pid != t.tgid, t.clear_child_tid)).unwrap_or((pid, false, 0));
+    if pid == 1 || (whole_group && tgid == 1) {
+        kprintln!("HATOS-kernel: PID 1 attempted to exit (status={wait_status:#x}); halting");
+        arch::halt_forever();
+    }
+
+    if clear_tid != 0
+        && let Some(vm) = current_vm()
+    {
+        let _ = vm.lock().write_user_bytes(clear_tid, &0u32.to_le_bytes());
+    }
+
+    let teardown_process = whole_group || !is_subthread;
+    if teardown_process && let Some(fds) = current_fds() {
+        fds.lock().clear();
+    }
+
+    let empty_ttbr0 = SCHEDULER.lock().empty_ttbr0;
+    if empty_ttbr0 != 0 {
+        pmap::clear_boot_identity_map(empty_ttbr0);
+    }
+
+    let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
+    let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
+    // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
+    let sched = unsafe { &mut *sched_ptr };
+    let mut notify_parent = None;
+    let mut dropped_vms: Vec<Arc<IrqSpinLock<VmSpace>>> = Vec::new();
+
+    if teardown_process {
+        for task in sched.tasks.values_mut() {
+            if task.ppid == tgid {
+                task.ppid = 1;
+            }
+            if task.tgid == tgid && task.pid != pid {
+                if task.pid == tgid {
+                    // Subthread called exit_group: convert process leader into Zombie.
+                    notify_parent = Some(task.ppid);
+                    task.state = TaskState::Zombie(wait_status);
+                    if let Some(vm) = task.vm.take() {
+                        dropped_vms.push(vm);
+                    }
+                } else if let TaskState::Running(_) = task.state {
+                    task.pending_signals |= 1u64 << (proc::SIGKILL - 1);
+                } else {
+                    task.state = TaskState::Dead;
+                    if let Some(vm) = task.vm.take() {
+                        dropped_vms.push(vm);
+                    }
+                }
+            }
+        }
+    }
+
+    let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        if let Some(vm) = task.vm.take() {
+            dropped_vms.push(vm);
+        }
+        if is_subthread {
+            task.state = TaskState::Dead;
+        } else {
+            notify_parent = Some(task.ppid);
+            task.state = TaskState::Zombie(wait_status);
+        }
+        &raw mut task.ctx
+    } else {
+        // SAFETY: Releasing lock before halting.
+        unsafe { SCHEDULER.unlock_raw(saved_daif) };
+        drop(dropped_vms);
+        arch::halt_forever()
+    };
+
+    if let Some(ppid) = notify_parent
+        && ppid != 0
+        && let Some(parent) = sched.tasks.get_mut(&ppid)
+    {
+        let ignored = parent.sig_actions.lock()[usize::try_from(signal::SIGCHLD - 1).unwrap_or(0)]
+            .handler
+            == 1;
+        if !ignored {
+            parent.pending_signals |= 1u64 << (signal::SIGCHLD - 1);
+            if matches!(parent.state, TaskState::Sleeping(_)) {
+                parent.state = TaskState::Ready;
+                sched.ready.push_back(ppid);
+            }
+        }
+    }
+
+    // Release `dropped_vms` via `drop` safely on this kernel stack before switching out.
+    drop(dropped_vms);
+
+    CPU_SLOTS[cpu_id]
+        .saved_daif
+        .store(saved_daif, Ordering::Relaxed);
+    let sched_ctx = CPU_SLOTS[cpu_id].sched_ctx.get().cast_const();
+    // SAFETY: `old_ctx` is pinned inside `Box<Task>` and `sched_ctx` is this CPU's scheduler context.
+    unsafe {
+        switch_context(old_ctx, sched_ctx);
+    }
+    arch::halt_forever()
+}
+
+/// Reap (or peek if `nowait`) an exited child matching `target_pid`.
+///
+/// # Errors
+/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
+pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> {
+    wait4_ex(target_pid, wnohang, false)
+}
+
+/// Extended `wait4`/`waitid` supporting `WNOWAIT` (leave zombie intact when `nowait` is true).
+///
+/// # Errors
+/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
+pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(u32, i32)>, i64> {
+    let parent_tgid = with_current(|t| t.tgid).unwrap_or_else(current_pid);
+    loop {
+        check_pending_signals();
+        let result = {
+            let mut sched = SCHEDULER.lock();
+            let mut has_child = false;
+            let mut zombie: Option<(u32, i32)> = None;
+            for task in sched.tasks.values() {
+                if task.ppid != parent_tgid || task.pid != task.tgid {
+                    continue;
+                }
+                let matches = match target_pid {
+                    -1 | 0 => true,
+                    p if p > 0 => i32::try_from(task.pid).ok() == Some(p),
+                    neg => i32::try_from(task.pgid).ok() == Some(-neg),
+                };
+                if matches {
+                    has_child = true;
+                    if let TaskState::Zombie(status) = task.state {
+                        zombie = Some((task.pid, status));
+                        break;
+                    }
+                }
+            }
+            if let Some((zpid, status)) = zombie {
+                if !nowait {
+                    sched.tasks.remove(&zpid);
+                }
+                Ok(Some((zpid, status)))
+            } else if !has_child {
+                Err(-errno::ECHILD)
+            } else {
+                Ok(None)
+            }
+        };
+
+        match result {
+            Ok(Some(reaped)) => return Ok(Some(reaped)),
+            Err(e) => return Err(e),
+            Ok(None) if wnohang => return Ok(None),
+            Ok(None) => {
+                if has_deliverable_signal() {
+                    return Err(-errno::EINTR);
+                }
+                sleep_ns(2_000_000);
+            }
+        }
+    }
+}
+
+/// Deliver signal `sig` to a process (`target > 0`) or process group (`target < -1`).
+///
+/// # Errors
+/// Returns `-ESRCH` or `-EINVAL`.
+pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
+    if sig > 64 {
+        return Err(-errno::EINVAL);
+    }
+    let mut sched = SCHEDULER.lock();
+    let mut matched = false;
+    let mut wake_list = Vec::new();
+    for task in sched.tasks.values_mut() {
+        if matches!(task.state, TaskState::Zombie(_)) {
+            continue;
+        }
+        let hit = if target > 0 {
+            i32::try_from(task.pid).ok() == Some(target)
+        } else if target < -1 {
+            i32::try_from(task.pgid).ok() == Some(-target)
+        } else {
+            false
+        };
+        if hit {
+            matched = true;
+            if sig > 0 && task.pid != 1 {
+                task.pending_signals |= 1u64 << (sig - 1);
+                if matches!(task.state, TaskState::Sleeping(_)) {
+                    task.state = TaskState::Ready;
+                    wake_list.push(task.pid);
+                }
+            }
+        }
+    }
+    for pid in wake_list {
+        sched.ready.push_back(pid);
+    }
+    if matched { Ok(()) } else { Err(-errno::ESRCH) }
+}
+
+/// Saved state pushed onto the EL0 stack when delivering a user signal handler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UserSignalFrame {
+    saved_frame: TrapFrame,
+    saved_mask: u64,
+    _pad: u64,
+    siginfo: [u8; 128],
+}
+
+/// Inspect or update a signal handler (`rt_sigaction`).
+///
+/// # Errors
+/// Returns `-EINVAL` for invalid signal numbers.
+pub fn rt_sigaction(sig: u32, new_act: Option<KernelSigAction>) -> Result<KernelSigAction, i64> {
+    if sig == 0 || sig > 64 {
+        return Err(-errno::EINVAL);
+    }
+    let idx = (sig - 1) as usize;
+    let actions = with_current(|t| t.sig_actions.clone()).ok_or(-errno::ESRCH)?;
+    let mut table = actions.lock();
+    let old = table[idx];
+    if let Some(act) = new_act {
+        if sig == proc::SIGKILL || sig == 19 {
+            return Err(-errno::EINVAL);
+        }
+        table[idx] = act;
+    }
+    Ok(old)
+}
+
+/// Inspect or update the current thread's signal mask (`rt_sigprocmask`).
+///
+/// # Errors
+/// Returns `-EINVAL` for unknown `how`.
+pub fn rt_sigprocmask(how: u64, new_set: Option<u64>) -> Result<u64, i64> {
+    let unmaskable = (1u64 << (proc::SIGKILL - 1)) | (1u64 << 18);
+    with_current_mut(|task| {
+        let old = task.sig_mask;
+        if let Some(set) = new_set {
+            match how {
+                signal::SIG_BLOCK => task.sig_mask |= set,
+                signal::SIG_UNBLOCK => task.sig_mask &= !set,
+                signal::SIG_SETMASK => task.sig_mask = set,
+                _ => return Err(-errno::EINVAL),
+            }
+            task.sig_mask &= !unmaskable;
+        }
+        Ok(old)
+    })
+    .unwrap_or(Err(-errno::ESRCH))
+}
+
+/// Terminate the current task if an unmasked fatal signal with default action is pending.
+pub fn check_pending_signals() {
+    let sig = with_current(|task| {
+        let s = first_deliverable_signal(task)?;
+        let act = task.sig_actions.lock()[(s - 1) as usize];
+        (act.handler == 0 && !is_default_ignored(s)).then_some(s)
+    })
+    .flatten();
+    if let Some(s) = sig {
+        let status = i32::try_from(s & 0x7f).unwrap_or(9);
+        exit_group(status);
+    }
+}
+
+const fn is_default_ignored(sig: u32) -> bool {
+    matches!(sig, signal::SIGCHLD | signal::SIGURG | signal::SIGWINCH)
+}
+
+/// Deliver one pending unmasked signal right before returning to EL0 (`handle_el0_sync`/`irq`).
+pub fn deliver_pending_signals(frame: &mut TrapFrame) {
+    loop {
+        let next = with_current_mut(|task| {
+            let sig = first_deliverable_signal(task)?;
+            task.pending_signals &= !(1u64 << (sig - 1));
+            let mut actions = task.sig_actions.lock();
+            let act = actions[(sig - 1) as usize];
+            if (act.flags & signal::SA_RESETHAND) != 0 && act.handler >= 2 {
+                actions[(sig - 1) as usize] = KernelSigAction::default();
+            }
+            drop(actions);
+            let old_mask = task.sig_mask;
+            if act.handler >= 2 {
+                task.sig_mask |= act.mask;
+                if (act.flags & signal::SA_NODEFER) == 0 {
+                    task.sig_mask |= 1u64 << (sig - 1);
+                }
+            }
+            Some((sig, act, old_mask))
+        })
+        .flatten();
+
+        let Some((sig, act, old_mask)) = next else {
+            return;
+        };
+        if act.handler == 1 {
+            // SIG_IGN
+            continue;
+        }
+        if act.handler == 0 {
+            if is_default_ignored(sig) {
+                continue;
+            }
+            let status = i32::try_from(sig & 0x7f).unwrap_or(9);
+            exit_group(status);
+        }
+
+        // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
+        let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
+        let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
+        let mut siginfo = [0u8; 128];
+        siginfo[0..4].copy_from_slice(&sig.cast_signed().to_le_bytes());
+        let uframe = UserSignalFrame {
+            saved_frame: *frame,
+            saved_mask: old_mask,
+            _pad: 0,
+            siginfo,
+        };
+        if uaccess::write_pod(sp, &uframe).is_err() {
+            exit_group(11); // SIGSEGV on bad user signal stack
+        }
+        let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
+        frame.sp_el0 = sp;
+        frame.regs[0] = u64::from(sig);
+        frame.regs[1] = siginfo_va;
+        frame.regs[2] = sp;
+        frame.regs[30] = if act.restorer != 0 {
+            act.restorer
+        } else {
+            crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
+        };
+        frame.elr_el1 = act.handler;
+        return;
+    }
+}
+
+/// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
+pub fn sigreturn(frame: &mut TrapFrame) {
+    let sp = frame.sp_el0;
+    let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {
+        exit_current(11);
+    };
+    *frame = uframe.saved_frame;
+    let _ = with_current_mut(|task| {
+        task.sig_mask = uframe.saved_mask;
+    });
+}
+
+/// Yield the calling task back to the ready queue.
+pub fn yield_now() {
+    switch_out(TaskState::Ready);
+}
+
+/// Put the calling task to sleep for at least `duration_ns` nanoseconds.
+pub fn sleep_ns(duration_ns: u64) {
+    let wake = drivers::timer::uptime_ns().saturating_add(duration_ns);
+    switch_out(TaskState::Sleeping(wake));
+}
+
+/// Called from `handle_el0_irq` when a 100 Hz timer tick fires while in EL0.
+pub fn on_timer_tick() {
+    if current_pid() != 0 {
+        yield_now();
+    }
+}
+
+fn switch_out(next_state: TaskState) {
+    let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
+    let pid = CPU_SLOTS[cpu_id].current_pid.load(Ordering::Acquire);
+    if pid == 0 {
+        return;
+    }
+
+    let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
+    // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
+    let sched = unsafe { &mut *sched_ptr };
+    let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        task.state = next_state;
+        if next_state == TaskState::Ready {
+            sched.ready.push_back(pid);
+        }
+        &raw mut task.ctx
+    } else {
+        // SAFETY: Releasing lock before returning.
+        unsafe { SCHEDULER.unlock_raw(saved_daif) };
+        return;
+    };
+
+    CPU_SLOTS[cpu_id]
+        .saved_daif
+        .store(saved_daif, Ordering::Relaxed);
+    let sched_ctx = CPU_SLOTS[cpu_id].sched_ctx.get().cast_const();
+    // SAFETY: Both `old_ctx` and `sched_ctx` are pinned; lock remains held across the switch.
+    unsafe {
+        switch_context(old_ctx, sched_ctx);
+    }
+    sched_after_switch();
+}
+
+/// Release the `SCHEDULER` spinlock handed off across `switch_context`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sched_after_switch() {
+    let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
+    let saved_daif = CPU_SLOTS[cpu_id].saved_daif.load(Ordering::Relaxed);
+    // SAFETY: `run_scheduler_loop` acquired `SCHEDULER` via `lock_raw()` before switching to us.
+    unsafe {
+        SCHEDULER.unlock_raw(saved_daif);
+    }
+}
+
+/// Per-CPU idle/scheduler loop entered by CPU 0 (after spawning PID 1) and CPUs 1..3.
+pub fn run_scheduler_loop(cpu_id: usize) -> ! {
+    let slot = cpu_id.min(MAX_CPUS - 1);
+    loop {
+        let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
+        // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
+        let sched = unsafe { &mut *sched_ptr };
+        sched.wake_sleepers(drivers::timer::uptime_ns());
+
+        let mut picked: Option<(u32, u64, *const CpuContext)> = None;
+        while let Some(pid) = sched.ready.pop_front() {
+            if let Some(task) = sched.tasks.get_mut(&pid)
+                && task.state == TaskState::Ready
+                && let Some(ref vm) = task.vm
+            {
+                task.state = TaskState::Running(slot);
+                let ttbr0 = vm.lock().root_pa();
+                let ctx_ptr: *const CpuContext = &raw const task.ctx;
+                picked = Some((pid, ttbr0, ctx_ptr));
+                break;
+            }
+        }
+
+        if let Some((pid, ttbr0, next_ctx)) = picked {
+            CPU_SLOTS[slot].current_pid.store(pid, Ordering::Release);
+            CPU_SLOTS[slot]
+                .saved_daif
+                .store(saved_daif, Ordering::Relaxed);
+            // Switch TTBR0_EL1 to the chosen process's address space before switching stacks.
+            pmap::clear_boot_identity_map(ttbr0);
+            let sched_ctx = CPU_SLOTS[slot].sched_ctx.get();
+            // SAFETY: `sched_ctx` and `next_ctx` are pinned; lock is released inside the resumed task.
+            unsafe {
+                switch_context(sched_ctx, next_ctx);
+            }
+            // Returned from `switch_out` / `exit_current` with `SCHEDULER` lock held!
+            CPU_SLOTS[slot].current_pid.store(0, Ordering::Release);
+            // Collect dead subthreads now that this CPU is safely back on `sched_ctx`.
+            let dead_pids: Vec<u32> = sched
+                .tasks
+                .iter()
+                .filter_map(|(&p, t)| (t.state == TaskState::Dead).then_some(p))
+                .collect();
+            let mut reaped = Vec::with_capacity(dead_pids.len());
+            for dp in dead_pids {
+                if let Some(t) = sched.tasks.remove(&dp) {
+                    reaped.push(t);
+                }
+            }
+            let returned_daif = CPU_SLOTS[slot].saved_daif.load(Ordering::Relaxed);
+            // SAFETY: The switched-out task handed `SCHEDULER` lock back to us.
+            unsafe {
+                SCHEDULER.unlock_raw(returned_daif);
+            }
+            drop(reaped);
+        } else {
+            // SAFETY: No runnable task; release lock before polling net / idling in `wfi`.
+            unsafe {
+                SCHEDULER.unlock_raw(saved_daif);
+            }
+            if slot == 0 {
+                crate::net::poll_periodic();
+                crate::drivers::hid::poll_periodic();
+                crate::drivers::audio::poll_periodic();
+            }
+            arch::wfi();
+        }
+    }
+}
+
+fn read_tpidr_el0() -> u64 {
+    let val: u64;
+    // SAFETY: Reading `TPIDR_EL0` in EL1 has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {0}, tpidr_el0", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+fn write_tpidr_el0(val: u64) {
+    // SAFETY: Writing `TPIDR_EL0` sets the user-space TLS base pointer.
+    unsafe {
+        core::arch::asm!("msr tpidr_el0, {0}", in(reg) val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Set the process group ID (`setpgid`) of `target_pid` (`0` = current process).
+///
+/// # Errors
+/// Returns `-ESRCH` if the target process does not exist.
+pub fn setpgid(target_pid: u32, group_id: u32) -> Result<(), i64> {
+    let cur = current_pid();
+    let resolved = if target_pid == 0 { cur } else { target_pid };
+    let new_group = if group_id == 0 { resolved } else { group_id };
+    let mut sched = SCHEDULER.lock();
+    let task = sched.tasks.get_mut(&resolved).ok_or(-errno::ESRCH)?;
+    task.pgid = new_group;
+    Ok(())
+}
+
+/// Create a new session and process group (`setsid`).
+///
+/// # Errors
+/// Returns `-ESRCH` if no current task exists.
+pub fn setsid() -> Result<u32, i64> {
+    with_current_mut(|task| {
+        task.sid = task.pid;
+        task.pgid = task.pid;
+        task.ctty = None;
+        task.pid
+    })
+    .ok_or(-errno::ESRCH)
+}
+
+/// Get the process group ID (`getpgid`) of `target_pid` (`0` = current process).
+///
+/// # Errors
+/// Returns `-ESRCH` if the target process does not exist.
+pub fn getpgid(target_pid: u32) -> Result<u32, i64> {
+    let pid = if target_pid == 0 {
+        current_pid()
+    } else {
+        target_pid
+    };
+    let sched = SCHEDULER.lock();
+    sched.tasks.get(&pid).map(|t| t.pgid).ok_or(-errno::ESRCH)
+}

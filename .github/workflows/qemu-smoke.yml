@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y bc bison clang cpio device-tree-compiler flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: aarch64-unknown-linux-musl, aarch64-unknown-none-softfloat
       - uses: taiki-e/install-action@v2
         with:
           tool: just
@@ -74,9 +74,12 @@ jobs:
           key: qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-${{ hashFiles('crates/**', 'config/units/**', 'scripts/build-qemu.sh') }}
           restore-keys: |
             qemu-kernel-objects-v1-arm64-${{ steps.kernel.outputs.sha }}-${{ hashFiles('config/qemu-pi3.config', 'Cargo.lock') }}-
-      - name: Smoke SSH
+      - name: Smoke Rust kernel
+        id: rust_kernel
+        run: time just smoke
+      - name: Smoke SSH (Linux fallback)
         id: ssh
-        run: time just smoke-ssh
+        run: time just smoke-ssh-linux
       - name: Smoke services
         id: services
         run: time just smoke-services
@@ -116,6 +119,7 @@ jobs:
       - name: Summarize smoke results
         if: always()
         env:
+          RUST_KERNEL: ${{ steps.rust_kernel.outcome || 'skipped' }}
           SSH: ${{ steps.ssh.outcome || 'skipped' }}
           SERVICES: ${{ steps.services.outcome || 'skipped' }}
           HGIT: ${{ steps.hgit.outcome || 'skipped' }}
@@ -139,7 +143,8 @@ jobs:
             echo '## QEMU smoke results'
             echo '| Smoke | Outcome |'
             echo '| --- | --- |'
-            echo "| SSH | $SSH |"
+            echo "| Rust kernel (default) | $RUST_KERNEL |"
+            echo "| SSH (Linux fallback) | $SSH |"
             echo "| Services | $SERVICES |"
             echo "| hgit | $HGIT |"
             echo "| Wayland | $WAYLAND |"

@@ -1,0 +1,92 @@
+//! Linear framebuffer driver (`/dev/fb0`) backed by `VideoCore` Property Mailbox.
+//!
+//! Allocates a `1024x768` 16-bit RGB565 framebuffer on both QEMU `-M raspi3b` and
+//! physical Raspberry Pi 3 B HDMI output so `hatos-compositor` can `mmap("/dev/fb0")`
+//! with `MapFlags::NOCACHE` and composite Slint applications directly.
+#![expect(
+    unsafe_code,
+    reason = "Clearing and reading/writing linear framebuffer RAM via PhysMap requires raw pointer access"
+)]
+
+use crate::{
+    arch,
+    drivers::mailbox::{self, FramebufferInfo},
+    kprintln, mm,
+    sync::IrqSpinLock,
+};
+
+const TARGET_WIDTH: u32 = 1024;
+const TARGET_HEIGHT: u32 = 768;
+const TARGET_BPP: u32 = 16;
+
+static FB_INFO: IrqSpinLock<Option<FramebufferInfo>> = IrqSpinLock::new(None);
+
+/// Allocate and initialize the `1024x768` RGB565 framebuffer via `VideoCore` Mailbox.
+pub fn init() {
+    let Some(info) = mailbox::alloc_framebuffer(TARGET_WIDTH, TARGET_HEIGHT, TARGET_BPP) else {
+        kprintln!("fb: VideoCore framebuffer allocation unavailable");
+        return;
+    };
+    kprintln!(
+        "fb: /dev/fb0 {}x{} {}bpp pitch={} pa={:#x} size={} KiB",
+        info.width,
+        info.height,
+        info.bpp,
+        info.pitch,
+        info.phys_addr,
+        info.size / 1024
+    );
+    // Clear initial framebuffer to clean dark slate (#101820 in RGB565 = 0x10c4) and flush to PoC.
+    let va = mm::phys_to_virt(info.phys_addr);
+    let pixels = info.size / 2;
+    // SAFETY: `info.phys_addr..info.phys_addr+info.size` is VideoCore-allocated RAM inside PhysMap.
+    unsafe {
+        let ptr = va as *mut u16;
+        for i in 0..pixels {
+            ptr.add(i).write_volatile(0x10c4);
+        }
+    }
+    arch::cache::clean_invalidate_dcache_poc(va, info.size);
+    *FB_INFO.lock() = Some(info);
+}
+
+/// Return active `/dev/fb0` geometry and physical address, if initialized.
+#[must_use]
+pub fn info() -> Option<FramebufferInfo> {
+    *FB_INFO.lock()
+}
+
+/// Read bytes from `/dev/fb0` at `offset` (for diagnostics or `read`/`pread64`).
+pub fn read_at(offset: usize, dst: &mut [u8]) -> usize {
+    let Some(fb) = info() else {
+        return 0;
+    };
+    if offset >= fb.size {
+        return 0;
+    }
+    let n = dst.len().min(fb.size - offset);
+    let src = mm::phys_to_virt(fb.phys_addr) + offset;
+    // SAFETY: Range `[offset, offset+n)` is bounds-checked inside the VideoCore framebuffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src as *const u8, dst.as_mut_ptr(), n);
+    }
+    n
+}
+
+/// Write bytes into `/dev/fb0` at `offset` and flush to `PoC`.
+pub fn write_at(offset: usize, src: &[u8]) -> usize {
+    let Some(fb) = info() else {
+        return 0;
+    };
+    if offset >= fb.size {
+        return 0;
+    }
+    let n = src.len().min(fb.size - offset);
+    let dst = mm::phys_to_virt(fb.phys_addr) + offset;
+    // SAFETY: Range `[offset, offset+n)` is bounds-checked inside the VideoCore framebuffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), dst as *mut u8, n);
+    }
+    arch::cache::clean_invalidate_dcache_poc(dst, n);
+    n
+}
