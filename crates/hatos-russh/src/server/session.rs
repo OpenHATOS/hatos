@@ -29,6 +29,9 @@ pub struct Session {
     pub(crate) pending_reads: Vec<Vec<u8>>,
     pub(crate) pending_len: u32,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
+    // HATOS: Keep terminal delivery ordered without blocking the session.
+    pub(crate) terminal_tasks: HashMap<ChannelId, tokio::task::JoinHandle<()>>,
+    pub(crate) terminal_eof: std::collections::HashSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
 }
@@ -1678,6 +1681,8 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: HashMap::new(),
+            terminal_tasks: HashMap::new(),
+            terminal_eof: std::collections::HashSet::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }

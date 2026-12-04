@@ -677,10 +677,21 @@ impl MemFs {
     }
 
     /// Update permission bits on an inode (`fchmod`/`fchmodat`).
-    pub fn chmod(&mut self, id: InodeId, perm: u32) {
-        if let Some(inode) = self.inodes.get_mut(&id) {
-            inode.mode = (inode.mode & file_mode::S_IFMT) | (perm & 0o7777);
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EPERM` for an unauthorized caller.
+    pub fn chmod(
+        &mut self,
+        id: InodeId,
+        perm: u32,
+        cred: &crate::cred::Credentials,
+    ) -> Result<(), i64> {
+        let inode = self.inodes.get_mut(&id).ok_or(-errno::ENOENT)?;
+        if !cred.may_chmod(inode.uid) {
+            return Err(-errno::EPERM);
         }
+        inode.mode = (inode.mode & file_mode::S_IFMT) | (perm & 0o7777);
+        Ok(())
     }
 
     /// Return Linux `stat` metadata for `id`.
@@ -940,5 +951,44 @@ mod tests {
         fs.rename("/bin/uname", "/bin/cat").unwrap();
         assert_eq!(fs.lookup("/bin/uname"), Err(-errno::ENOENT));
         assert_eq!(fs.lookup("/bin/cat"), Ok(target));
+    }
+}
+
+/// Validate an open descriptor for `fchmod`.
+///
+/// # Errors
+/// Returns `-EBADF` for missing or path-only descriptors.
+pub const fn validate_fchmod_fd(flags: Option<u32>) -> Result<(), i64> {
+    match flags {
+        Some(flags) if flags & crate::abi::open_flags::O_PATH == 0 => Ok(()),
+        _ => Err(-errno::EBADF),
+    }
+}
+
+#[cfg(test)]
+mod fchmod_fd_tests {
+    use super::*;
+    #[test]
+    fn chmod_checks_inode_owner_and_preserves_mode_on_failure() {
+        let mut fs = MemFs::new(1, 0, None);
+        let id = fs.create_file("/f", 0o600, false).unwrap();
+        let mut cred = crate::cred::Credentials::root();
+        cred.euid = 42;
+        cred.caps_effective = 0;
+        assert_eq!(fs.chmod(id, 0o755, &cred), Err(-errno::EPERM));
+        assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o600);
+        cred.caps_effective = crate::cred::CAP_FOWNER;
+        assert_eq!(fs.chmod(id, 0o755, &cred), Ok(()));
+        assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o755);
+        assert_eq!(fs.chmod(u64::MAX, 0, &cred), Err(-errno::ENOENT));
+    }
+    #[test]
+    fn rejects_closed_and_path_only_descriptors() {
+        assert_eq!(validate_fchmod_fd(None), Err(-errno::EBADF));
+        assert_eq!(
+            validate_fchmod_fd(Some(crate::abi::open_flags::O_PATH)),
+            Err(-errno::EBADF)
+        );
+        assert_eq!(validate_fchmod_fd(Some(0)), Ok(()));
     }
 }

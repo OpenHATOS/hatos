@@ -1888,8 +1888,7 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
                 .as_mut()
                 .and_then(|vfs| vfs.memfs_mut(*mount))
                 .ok_or(-errno::ENOENT)?;
-            fs.chmod(*ino, mode);
-            Ok(())
+            fs.chmod(*ino, mode, &sched::current_cred())
         }
         FileObject::FatFile { .. } => Ok(()),
         _ => Err(-errno::EINVAL),
@@ -1910,7 +1909,7 @@ pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     if let Some(fs) = vfs.memfs_mut(mount) {
         let ino = fs.lookup(sub)?;
-        fs.chmod(ino, mode);
+        fs.chmod(ino, mode, &sched::current_cred())?;
     }
     Ok(())
 }

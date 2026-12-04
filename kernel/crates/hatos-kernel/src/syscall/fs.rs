@@ -389,6 +389,9 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd) else {
         return -errno::EBADF;
     };
+    if kernel_core::vfs::validate_fchmod_fd(Some(*entry.file.status_flags.lock())).is_err() {
+        return -errno::EBADF;
+    }
     #[expect(
         clippy::cast_possible_truncation,
         reason = "POSIX mode bits fit in u32"
