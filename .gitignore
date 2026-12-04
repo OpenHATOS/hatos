@@ -27,3 +27,4 @@ rustc-ice-*.txt
 
 # Python bytecode
 __pycache__/
+*.profraw

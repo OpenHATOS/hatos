@@ -6,10 +6,13 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
   <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
   <img alt="Hardware: QEMU + Pi 3 B verified" src="https://img.shields.io/badge/hardware-QEMU%20%2B%20Pi%203%20B-brightgreen.svg">
+  <a href="https://coderabbit.ai"><img alt="CodeRabbit pull request reviews" src="https://img.shields.io/coderabbit/prs/github/kerryhatcher/hatos"></a>
+  <a href="https://sonarcloud.io/project/overview?id=kerryhatcher_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=kerryhatcher_hatos&metric=alert_status"></a>
 </p>
 
 **HATOS** (the HATcher Operating System) is a Raspberry Pi 3 B operating system
@@ -30,7 +33,8 @@ Real frames captured from the HATOS Wayland compositor and Slint apps.
 - **🦀 Rust from EL1 to GUI** — bare-metal AArch64 Linux-ABI kernel, PID 1, compositor, UI, SSH, and shell
 - **🔁 Swappable kernel** — Rust kernel is default; switch back to upstream Linux v7.3.7 with `HATOS_KERNEL=linux`
 - **🖥️ Verified on Pi 3 B** — HDMI framebuffer, USB HID, Ethernet, Wi-Fi, audio, microSD, and 1080p H.264 decode
-- **⚙️ Service units and targets** — dependencies, readiness, restart policies, journal forwarding, and `hatosctl`
+- **🔒 C-free guest packages** — `just check-no-c` enforces zero C builds across HATOS guest crates (`hff`, `hgit`, `hrg`, `hatos-russh`, `hatos-syslog`)
+- **⚙️ Service units and targets** — dependencies, readiness, restart policies, TLS syslog forwarding, and `hatosctl`
 - **🪟 Custom Wayland compositor** — fullscreen apps with `SCM_RIGHTS` shared buffers and damage-based drawing
 - **🚀 Multi-app launcher** — six apps, each its own process; press Super to return
 - **📡 Dual-stack networking** — SMSC9514 Ethernet, CYW43438 WPA2-PSK Wi-Fi, DHCPv4, and OpenSSH on both
@@ -126,6 +130,23 @@ just check          # Format, lint, test, and document userspace + Rust kernel
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
 
+`just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
+Host line coverage on main before merge commit `9b584e1` measured 84.52% on
+2026-12-03, including test support;
+[testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
+and measurement limits. The recipe runs workspace tests with nextest and
+doctests separately with Cargo. Service tests cover unit validation, readiness
+notifications, generated service inputs, and consistency of the shipped unit graph.
+PID 1 tests cover service commands, control-socket boundaries, boot-target parsing,
+process guards, dependency invariants, failures, and process-group cleanup.
+Telemetry tests cover fake-root sampling, invalid counters, and bounded readings.
+Catalog tests check app metadata and exact launch allowlist lookup.
+`hatosctl` tests cover command parsing, output formatting, and fake PID 1 replies.
+Network tests cover ioctl argument encoding and TCP/UDP probes with bounded loopback fixtures.
+Shell host tests cover built-in commands, error exits, interactive recovery, and input boundaries.
+Syslog, collector, forwarding, journal, FFF, and UI tests cover framing, storage,
+decision logic, wrapper errors, and in-memory Console and Files behavior.
+
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
@@ -144,8 +165,10 @@ HATOS_KERNEL=linux just smoke    # or: just smoke-linux
 just smoke-wayland               # Linux QEMU Wayland + keyboard smoke test
 just smoke-launcher              # Linux QEMU 6-app launcher + state smoke test
 just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
+just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
 just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
 just smoke-forwarding            # Linux QEMU mutual-TLS syslog smoke test
+just bench-ui                    # Linux QEMU multi-app performance measurements
 just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```
 
@@ -155,6 +178,8 @@ just ssh                         # Connect to a running Linux QEMU VM over SSH
 <summary><b>Verification and physical Raspberry Pi 3 B bench commands</b></summary>
 
 ```sh
+just check-no-c      # Verify guest crates and crates.io tools compile no C code
+just coverage        # Write LCOV host coverage to build/sonar/lcov.info
 just smoke-gui       # QEMU Rust kernel graphical.target + Slint screendump
 just smoke-hid       # QEMU Rust kernel DWC2 USB HID keyboard -> compositor
 just smoke-ssh       # QEMU Rust kernel brush/coreutils/sshd epoll check
@@ -173,7 +198,7 @@ just smoke-pi3-video # Pi 3 B 1080p MMAL H.264 decode + 48 kHz audio (Flint + C9
 just ssh-pi3         # Open an SSH session on the live Raspberry Pi 3 B
 ```
 
-See [testing](docs/testing.md) for what each check proves.
+See [testing](docs/testing.md) for what each check proves and the [test classes and conventions](docs/testing.md#test-classes-and-conventions).
 
 </details>
 
@@ -195,7 +220,15 @@ sampling pause while hidden.
 </details>
 
 <details>
-<summary><b>Play hardware-decoded H.264 video and audio on Pi 3 B</b></summary>
+<summary><b>SSH, bundled CLI tools, and Pi 3 B media playback</b></summary>
+
+The Rust SSH server (`hatos-sshd` on pure-Rust `hatos-russh`) supports
+public-key login and runs Brush for remote commands and interactive terminals.
+Run `just ssh-pi3` to connect to a physical Pi 3 B, or `just ssh` to connect to
+a running Linux QEMU VM on localhost port 2222. The guest ships uutils
+coreutils, `hff` fuzzy path search (`hff hatos /bin`), `hrg` content search
+(`hrg PATTERN PATH`), and `hgit` (see [command reference](docs/commands.md) and
+[networking and SSH](docs/networking-ssh.md)).
 
 On a physical Raspberry Pi 3 B, `hatosctl play` streams Annex-B H.264 to
 `/dev/video0` (VideoCore IV MMAL `ril.video_decode` → `ril.video_render`) in
@@ -229,26 +262,36 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS and gzip archives |
-| `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
+| `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
-| `crates/hatos-compositor` | Wayland server, app supervision, focus, evdev input |
+| `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and apps, software renderer |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
+| `crates/hatos-russh` | HATOS build of russh with pure-Rust ciphers instead of `ring` |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
-| `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
+| `crates/hatos-ff` | `hff`: fuzzy file path search CLI |
+| `crates/hatos-ff-search` | HATOS build of the FFF search engine, modified to remove C dependencies |
+| `crates/hatos-git` | `hgit`: small Git client with anonymous HTTP(S) clone/fetch on pure-Rust gitoxide |
+| `crates/hatos-rg` | `hrg`: HATOS build of ripgrep, modified to remove C dependencies |
 | `tools/xiao-uart-bridge` | `#![no_std]` Embassy USB CDC-ACM to UART0 bridge for XIAO RP2040 |
 | `tools/esp32s3-hid-injector` | `#![no_std]` ESP32-S3 UART-driven USB boot keyboard/mouse for Pi 3 B bench tests |
 | `config/qemu-pi3.config` | Minimal Linux kernel config fragment for the fallback build |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
-`/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
-[system services](docs/services.md) and [architecture](docs/architecture.md)
-for details.
+`/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
+[system services](docs/services.md#read-the-service-journal) for administration.
+Use `just journal-install` and `just run-forwarding` to retain logs on the host;
+see the [collector guide](docs/services.md#forward-the-journal-to-kudzu) for
+queries and graceful poweroff.
+
+The compositor owns display and input. It keeps one cached fullscreen surface
+per app and sends input only to the foreground app. See the
+[architecture guide](docs/architecture.md) for the boot chain.
 
 ## ⚠️ Limits
 
@@ -261,6 +304,29 @@ desktop distribution.
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - QEMU USB CDC-Ethernet is not yet wired in the Rust kernel (full Ethernet, Wi-Fi, OpenSSH, HDMI audio/video, and FAT32 microSD are verified on physical Raspberry Pi 3 B)
 - Non-PTY SSH stdin streaming of large binary payloads currently stalls; use HTTP or `/data` for bulk transfers (see [kernel build limits](docs/kernel-build.md))
+
+## Host test notes
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
+
+The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
+
+The compositor rejects presentation damage rectangles outside the display bounds.
+
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+
+Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
+
+The compositor rejects unknown Wayland clients and failed application spawns without ending the session; session I/O failures remain fatal.
+
+The compositor processes at most 32 launch requests per loop iteration.
+
+Host compositor tests cover input focus and bounds, pixel presentation, launch requests, and application reaping with isolated session fixtures.
+
+Client admission uses peer credentials and disconnects clients that do not belong to a supervised application.
+
+Unknown client connections are shut down immediately before backend cleanup.
+
+Host tests assert session rejection diagnostics for isolated invalid requests, spawn failures, and unknown clients.
 
 ## 📚 Documentation
 
@@ -288,6 +354,17 @@ how to run `just check` and smoke tests, and the pull request process. Please
 follow the [code of conduct](CODE_OF_CONDUCT.md) and report security issues as
 described in [SECURITY.md](SECURITY.md).
 
+Pull requests are reviewed by [CodeRabbit](https://coderabbit.ai) (configured in
+`.coderabbit.yaml`, "chill" profile) and scanned by SonarCloud
+(`sonar-project.properties` and `.github/workflows/sonarcloud.yml`). The scan
+uploads Clippy findings and `cargo llvm-cov nextest` LCOV coverage (`just coverage`
+reproduces the coverage report locally with `cargo-nextest`, `cargo-llvm-cov`,
+and `llvm-tools-preview`). Doctests are not included in coverage. A few reviewed,
+rule-and-file scoped findings (upstream russh test keys, an upstream ripgrep
+macro, a deliberate umask probe, a developer-run script) are suppressed in
+`sonar-project.properties`; all other code, including the vendored copies, is
+analysed. The default quality gate requires 80% coverage of new code.
+
 Questions, bug reports, and ideas go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
 and rules live in [AGENTS.md](AGENTS.md).
@@ -305,3 +382,13 @@ their licenses are in `crates/hatos-ui/assets/`.
 - [QEMU](https://www.qemu.org) for Raspberry Pi 3 B emulation
 - [Linux](https://kernel.org) for the ABI reference and optional fallback kernel
 - [Wayland](https://wayland.freedesktop.org) for the display protocol
+- [russh](https://github.com/warp-tech/russh) by Pierre-Étienne Meunier and contributors:
+  `hatos-russh` is based on russh 0.65.4 but modified (Apache-2.0)
+- [FFF](https://github.com/dmtrKovalenko/fff) by Dmitriy Kovalenko and contributors:
+  `hatos-ff-search` is based on `fff-search` 0.11.1-nightly.f9760ac but modified (MIT)
+- [gitoxide](https://github.com/GitoxideLabs/gitoxide) (`gix`) by Sebastian Thiel and contributors:
+  pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
+- [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
+- [webpki-roots](https://github.com/rustls/webpki-roots): unmodified Mozilla trust anchors (CDLA-Permissive-2.0)
+- [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
+  `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

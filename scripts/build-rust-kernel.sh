@@ -8,38 +8,19 @@ mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
 cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
 guest_tools="$root/build/guest-tools"
-coreutils_applets=(
-    arch base32 base64 basename basenc cat chmod comm
-    cp csplit cut date dd dir dircolors dirname du echo env expand expr
-    factor false fmt fold head hostid join link ln ls mkdir mktemp mv
-    nl numfmt od paste pathchk pr printenv printf ptx pwd readlink realpath
-    rm rmdir seq shred shuf
-    sleep sort split stat sum tac tail tee test touch tr true truncate tsort
-    tty uname unexpand uniq unlink vdir wc whoami yes
-)
-if [[ ! -x "$guest_tools/bin/brush" ]]; then
-    cargo install --config "$root/.cargo/config.toml" --offline --locked --version '=0.5.0' \
-        --target aarch64-unknown-linux-musl --root "$guest_tools" \
-        --target-dir "$root/target/guest-tools" brush-shell
+# shellcheck source=scripts/guest-tools.sh
+source "$root/scripts/guest-tools.sh"
+if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; then
+    install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
-if [[ ! -x "$guest_tools/bin/coreutils" ]]; then
-    coreutils_features=$(IFS=,; printf '%s' "${coreutils_applets[*]}")
-    cargo install --config "$root/.cargo/config.toml" --offline --locked --version '=0.13.0' \
-        --target aarch64-unknown-linux-musl --root "$guest_tools" \
-        --target-dir "$root/target/guest-tools" \
-        --no-default-features --features "$coreutils_features" coreutils
-fi
-# Guest crates with vendored C dependencies (ring, fff-search) need target musl headers.
-guest_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
 guest_packages=(
     -p hatos-init -p hatos-console -p hatosctl -p hatos-net
-    -p hatos-sshd -p hatos-shell -p hatos-fff
+    -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
     guest_packages+=(-p hatos-compositor -p hatos-ui)
 fi
-HATOS_ZIG="$guest_zig" CC_aarch64_unknown_linux_musl="$root/scripts/guest-zig-cc" \
-    cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
+cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 
 cat > "$root/build/initramfs.list" <<LIST
@@ -50,6 +31,9 @@ dir /etc/hatos/licenses 755 0 0
 file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
 file /etc/hatos/licenses/coreutils.txt $root/config/licenses/coreutils.txt 644 0 0
 file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
+file /etc/hatos/licenses/ripgrep.txt $root/config/licenses/ripgrep.txt 644 0 0
+file /etc/hatos/licenses/russh.txt $root/config/licenses/russh.txt 644 0 0
+file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt 644 0 0
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
@@ -58,7 +42,9 @@ file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /tmp 1777 0 0
 dir /bin 755 0 0
-file /bin/fff $root/target/aarch64-unknown-linux-musl/release/fff 755 0 0
+file /bin/hff $root/target/aarch64-unknown-linux-musl/release/hff 755 0 0
+file /bin/hgit $root/target/aarch64-unknown-linux-musl/release/hgit 755 0 0
+file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
@@ -117,6 +103,14 @@ HATOS_INITRAMFS_CPIO="$out/initramfs.cpio" \
     cargo build --manifest-path "$root/kernel/Cargo.toml" \
     --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
 
-aarch64-linux-gnu-objcopy -O binary \
+objcopy=${OBJCOPY:-}
+if [[ -z "$objcopy" ]]; then
+    if command -v aarch64-linux-gnu-objcopy >/dev/null 2>&1; then
+        objcopy=aarch64-linux-gnu-objcopy
+    else
+        objcopy=objcopy
+    fi
+fi
+"$objcopy" -O binary \
     "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
     "$out/Image"

@@ -7,7 +7,7 @@ use wayland_server::protocol::{wl_keyboard, wl_pointer};
     clippy::cast_precision_loss,
     reason = "QEMU tablet coordinates and cursor positions are clamped to the 1024x768 display"
 )]
-pub(super) fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
+pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
     let kind = u16::from_ne_bytes([event[16], event[17]]);
     let code = u16::from_ne_bytes([event[18], event[19]]);
     let value = i32::from_ne_bytes(event[20..24].try_into().unwrap_or_default());
@@ -88,6 +88,110 @@ pub(super) fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
                         wl_keyboard::KeyState::Pressed
                     },
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn event(kind: u16, code: u16, value: i32) -> [u8; 24] {
+        let mut event = [0; 24];
+        event[16..18].copy_from_slice(&kind.to_ne_bytes());
+        event[18..20].copy_from_slice(&code.to_ne_bytes());
+        event[20..24].copy_from_slice(&value.to_ne_bytes());
+        event
+    }
+
+    mod positive {
+        use super::*;
+        #[test]
+        fn absolute_axes_map_to_display_corners() {
+            let mut state = State {
+                pointer: (500.0, 500.0),
+                ..State::default()
+            };
+            dispatch(&mut state, event(3, 0, 0), Duration::ZERO);
+            assert_eq!(state.pointer.0, 0.0);
+            dispatch(&mut state, event(3, 0, 32767), Duration::ZERO);
+            assert_eq!(state.pointer.0, 1023.0);
+            dispatch(&mut state, event(3, 1, 32767), Duration::ZERO);
+            assert_eq!(state.pointer.1, 767.0);
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn out_of_range_and_unknown_events_are_ignored() {
+            let mut state = State::default();
+            dispatch(&mut state, event(3, 0, -1), Duration::ZERO);
+            assert_eq!(state.pointer.0, 0.0);
+            dispatch(&mut state, event(3, 1, 32768), Duration::ZERO);
+            assert_eq!(state.pointer.1, 767.0);
+            let snapshot = (
+                state.pointer,
+                state.held.clone(),
+                state.suppressed.clone(),
+                state.active.clone(),
+                state.pending_app.clone(),
+                state.cursor_dirty,
+            );
+            let serial = state.serial;
+            dispatch(&mut state, event(1, 256, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(1));
+            dispatch(&mut state, event(42, 0, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(2));
+            dispatch(&mut state, event(1, 0x111, 1), Duration::ZERO);
+            assert_eq!(
+                (
+                    state.pointer,
+                    state.held.clone(),
+                    state.suppressed.clone(),
+                    state.active.clone(),
+                    state.pending_app.clone(),
+                    state.cursor_dirty
+                ),
+                snapshot
+            );
+            assert_eq!(state.serial, serial.wrapping_add(3));
+        }
+    }
+    mod robustness {
+        use super::*;
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn any_24_byte_event_keeps_the_pointer_in_bounds_and_never_panics(bytes in prop_oneof![any::<[u8; 24]>(), (0u16..=1, prop_oneof![Just(-1i32), Just(0), Just(32767), Just(32768)]).prop_map(|(code, value)| event(3, code, value))]) {
+                let mut state = State { serial: u32::MAX, ..State::default() };
+                dispatch(&mut state, bytes, Duration::ZERO);
+                prop_assert!((0.0..=1023.0).contains(&state.pointer.0));
+                prop_assert!((0.0..=767.0).contains(&state.pointer.1));
+                prop_assert_eq!(state.serial, 0);
             }
         }
     }

@@ -1,38 +1,8 @@
 //! Copy only damaged pixels to the framebuffer; cursor movement never clones a frame.
 use crate::{Buffer, HEIGHT, WIDTH};
 use hatos_graphics::{FRAME_BYTES, Rect, STRIDE};
-use std::{
-    fs::{File, OpenOptions},
-    io,
-    os::unix::fs::FileExt,
-};
+use std::{io, os::unix::fs::FileExt};
 use wayland_server::{Resource, protocol::wl_buffer};
-
-/// Fixed-size, coherent framebuffer mapping for the built-in QEMU display.
-pub(super) struct Framebuffer {
-    _device: File,
-    pub bytes: memmap2::MmapMut,
-}
-impl Framebuffer {
-    #[expect(
-        unsafe_code,
-        reason = "The fixed QEMU simplefb device is stable for the compositor lifetime"
-    )]
-    pub fn open() -> io::Result<Self> {
-        let device = OpenOptions::new().read(true).write(true).open("/dev/fb0")?;
-        // SAFETY: This target's built-in simplefb memory is a fixed FRAME_BYTES region,
-        // cannot be truncated or hot-unplugged, and the device handle is retained.
-        let bytes = unsafe {
-            memmap2::MmapOptions::new()
-                .len(FRAME_BYTES)
-                .map_mut(&device)?
-        };
-        Ok(Self {
-            _device: device,
-            bytes,
-        })
-    }
-}
 
 pub(super) fn read_damage(
     buffer: &wl_buffer::WlBuffer,
@@ -79,7 +49,8 @@ pub(super) fn read_damage(
     clippy::cast_possible_truncation,
     reason = "Cursor position is clamped to display bounds at the input boundary"
 )]
-pub(super) fn cursor_rect(position: (f64, f64)) -> Rect {
+#[must_use]
+pub fn cursor_rect(position: (f64, f64)) -> Rect {
     Rect::clip(position.0 as i32, position.1 as i32, 10, 18).unwrap_or(Rect {
         x: 0,
         y: 0,
@@ -88,7 +59,10 @@ pub(super) fn cursor_rect(position: (f64, f64)) -> Rect {
     })
 }
 /// Restore damaged cache pixels, then redraw the small cursor if those pixels touch it.
-pub(super) fn present(
+///
+/// # Errors
+/// Returns an error when either framebuffer has an invalid length or damage is out of range.
+pub fn present(
     fb: &mut [u8],
     cache: &[u8],
     damage: &[Rect],
@@ -96,6 +70,16 @@ pub(super) fn present(
 ) -> io::Result<()> {
     if fb.len() != FRAME_BYTES || cache.len() != FRAME_BYTES {
         return Err(io::Error::other("invalid framebuffer/cache length"));
+    }
+    for rect in damage {
+        if rect.x.checked_add(rect.width).is_none_or(|end| end > WIDTH)
+            || rect
+                .y
+                .checked_add(rect.height)
+                .is_none_or(|end| end > HEIGHT)
+        {
+            return Err(io::Error::other("damage rectangle out of range"));
+        }
     }
     for rect in damage {
         if rect.width == WIDTH {
@@ -167,5 +151,144 @@ mod tests {
         assert_eq!(&fb[FRAME_BYTES - 2..], &[0, 0]);
         assert_eq!(fb.len(), FRAME_BYTES);
         Ok(())
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn present_rejects_wrong_framebuffer_length() {
+            let mut fb = vec![0; 1];
+            let cache = vec![0; FRAME_BYTES];
+            assert_eq!(
+                present(&mut fb, &cache, &[], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid framebuffer/cache length"
+            );
+        }
+        #[test]
+        fn present_rejects_wrong_cache_length() {
+            let mut fb = vec![0; FRAME_BYTES];
+            let cache = vec![0; 1];
+            assert_eq!(
+                present(&mut fb, &cache, &[], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid framebuffer/cache length"
+            );
+        }
+        #[test]
+        fn present_rejects_out_of_range_rect() {
+            let mut fb = vec![0; FRAME_BYTES];
+            let cache = vec![0; FRAME_BYTES];
+            let invalid = Rect {
+                x: WIDTH,
+                y: HEIGHT - 1,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                present(&mut fb, &cache, &[invalid], (0.0, 0.0))
+                    .unwrap_err()
+                    .to_string(),
+                "damage rectangle out of range"
+            );
+        }
+    }
+    mod robustness {
+        use super::*;
+        use proptest::prelude::*;
+        #[test]
+        fn cursor_edge_contact_preserves_cursor_but_one_pixel_overlap_redraws() {
+            let cache = vec![0x55; FRAME_BYTES];
+            for (damage, redraw) in [
+                (Rect::clip(109, 100, 1, 1).unwrap(), true),
+                (Rect::clip(110, 100, 1, 1).unwrap(), false),
+            ] {
+                let mut fb = vec![0x22; FRAME_BYTES];
+                present(&mut fb, &cache, &[damage], (100.0, 100.0)).unwrap();
+                let at = 100 * STRIDE + 100 * 2;
+                assert_eq!(
+                    &fb[at..at + 2],
+                    if redraw { &[0, 0] } else { &[0x22, 0x22] }
+                );
+            }
+        }
+        #[test]
+        fn cursor_rect_handles_nan_negative_and_infinite_positions() {
+            let fallback = Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                cursor_rect((f64::NAN, f64::NAN)),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 18
+                }
+            );
+            assert_eq!(
+                cursor_rect((-1.0, -1.0)),
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 9,
+                    height: 17
+                }
+            );
+            assert_eq!(cursor_rect((-100.0, 0.0)), fallback);
+            assert_eq!(cursor_rect((f64::INFINITY, 0.0)), fallback);
+            assert_eq!(cursor_rect((f64::NEG_INFINITY, 0.0)), fallback);
+        }
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 32, failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn present_matches_a_naive_pixel_model(
+                rects in prop::collection::vec(prop_oneof![
+                    3 => (-20i32..1045, -20i32..789, 1i32..40, 1i32..40),
+                    2 => (prop_oneof![Just(-20i32), Just(-1), Just(0), Just(1023), Just(1024)], -20i32..789, 1i32..40, 1i32..40),
+                    2 => (-20i32..1045, prop_oneof![Just(-20i32), Just(-1), Just(0), Just(767), Just(768)], 1i32..40, 1i32..40),
+                    3 => (Just(0i32), 0i32..768, Just(1024i32), 1i32..40),
+                ], 1..5),
+                x in prop_oneof![0i32..1024, 0i32..12, 1012i32..1024],
+                y in prop_oneof![0i32..768, 0i32..20, 748i32..768],
+                cursor_damage in any::<bool>(),
+            ) {
+                let mut damage: Vec<_> = rects.into_iter().filter_map(|(x,y,w,h)| Rect::clip(x,y,w,h)).collect();
+                if cursor_damage { damage.push(Rect::clip(x, y, 1, 1).unwrap()); }
+                let cache = vec![0x55; FRAME_BYTES];
+                let mut fb = vec![0x22; FRAME_BYTES];
+                let mut expected = fb.clone();
+                for rect in &damage {
+                    for y in rect.y..rect.y + rect.height {
+                        for x in rect.x..rect.x + rect.width {
+                            let at = y * STRIDE + x * 2;
+                            expected[at..at+2].copy_from_slice(&cache[at..at+2]);
+                        }
+                    }
+                }
+                let cursor = cursor_rect((f64::from(x), f64::from(y)));
+                if damage.iter().any(|r| {
+                    (r.x..r.x + r.width).any(|px| (cursor.x..cursor.x + cursor.width).contains(&px))
+                        && (r.y..r.y + r.height).any(|py| (cursor.y..cursor.y + cursor.height).contains(&py))
+                }) {
+                    for cy in 0..cursor.height {
+                        for cx in 0..cursor.width {
+                            let at = (cursor.y + cy) * STRIDE + (cursor.x + cx) * 2;
+                            expected[at..at+2].copy_from_slice(&cache[at..at+2]);
+                            if cx <= cy / 2 {
+                                let value = if cx == 0 || cx == cy / 2 || cy == 17 { 0u16 } else { 0xffffu16 };
+                                expected[at..at+2].copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                prop_assert!(present(&mut fb, &cache, &damage, (f64::from(x), f64::from(y))).is_ok());
+                prop_assert_eq!(fb, expected);
+            }
+        }
     }
 }

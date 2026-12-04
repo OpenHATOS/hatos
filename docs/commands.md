@@ -14,16 +14,18 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts for the active kernel |
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
 | `just boot` | No | Starts serial shell using existing artifacts for the active kernel |
-| `just check` | No guest image | Rust format, Clippy, unit tests, and rustdoc for both userspace and Rust kernel |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, and `kernel/` checks (needs `cargo-nextest`; CI selects profile `ci`) |
+| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
-| `just smoke-gui` | Yes | Verifies graphical.target + Slint rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
+| `just smoke-gui` | Yes | Verifies `graphical.target` + Slint rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
 | `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |
 | `just smoke-storage` | Yes | Verifies BCM2835 SDHOST + FAT32 `/data` persistence across two QEMU boots |
 | `just smoke-video` | Yes | Verifies VCHIQ/MMAL clean degradation in QEMU |
 | `just build-linux` / `just gui-linux` / `just run-linux` | Yes | Explicit upstream Linux v7.3.7 fallback recipes |
-| `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, and UI benchmark suites |
+| `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just smoke-hgit` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, `hgit` HTTP, and UI benchmark suites |
 | `just deploy-pi3` / `just smoke-pi3-*` / `just ssh-pi3` | Varies | Physical Raspberry Pi 3 B UART/HTTP deploy, bench smoke suites, and OpenSSH |
 
 Set `HATOS_KERNEL=linux` to swap `build`, `run`, `boot`, `gui`, `boot-gui`,
@@ -39,22 +41,79 @@ to `build/qemu-gui.pid`. Both GUI recipes stop the QEMU process that owns this
 checkout’s PID file before launching a replacement. Guest state in RAM is lost
 on replacement. See [troubleshooting](troubleshooting.md).
 
-## Fuzzy file search
+## Fuzzy file search with `hff`
 
-Console and SSH include `fff QUERY [DIRECTORY]`, a one-shot CLI built on the
-[upstream FFF search engine](https://github.com/dmtrKovalenko/fff). For example:
+Console and SSH include `hff QUERY [DIRECTORY]`, a one-shot CLI built on
+[hatos-ff-search](../crates/hatos-ff-search/README.md), the HATOS build of the
+[FFF search engine](https://github.com/dmtrKovalenko/fff). It is based on
+upstream `fff-search` 0.11.1-nightly.f9760ac but modified: renamed, and built
+without libgit2, LMDB and zlib so the guest stays C-free. The
+[change list](../crates/hatos-ff-search/HATOS-CHANGES.md) has the details. For
+example:
 
 ```sh
-fff hatos /bin
+hff hatos /bin
 cd /etc
-fff resolv
+hff resolv
 ```
 
-Matches are ranked by FFF and printed as paths relative to the search
-directory, up to 100 per invocation. Quote a query containing spaces. The
-directory defaults to the current directory. From the initial guest prompt at
-`/`, supply a narrower directory explicitly. The CLI scans on each run and
-does not keep a background index or history.
+Matches are ranked and printed as paths relative to the search directory, up to
+100 per invocation. Quote a query containing spaces. The directory defaults to
+the current directory. From the initial guest prompt at `/`, supply a narrower
+directory explicitly. The CLI scans on each run and does not keep a background
+index or history. Inside a Git repository, changed files rank higher (status and recent
+commits are read with pure Rust gitoxide). History is not kept. The command
+was `fff` before the engine was vendored.
+
+## Git with `hgit`
+
+Console and SSH include `hgit`, a small Git client written for HATOS on pure
+Rust [gitoxide](https://github.com/GitoxideLabs/gitoxide). It is not `git`. It
+supports `init`, `status`, `add`, `commit`, `log`, `diff`, `show`, `restore`,
+`rm`, `mv`, `tag`, `branch`, `checkout`, and anonymous `clone`, `remote` and `fetch`
+over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
+`user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
+`GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
+
+```sh
+cd /tmp && hgit init demo && cd demo
+echo hello > a.txt
+hgit add . && hgit commit -m first
+echo more >> a.txt && hgit add a.txt && hgit commit -m second
+hgit diff HEAD~1
+hgit tag v1
+hgit show v1
+hgit restore a.txt
+```
+
+```sh
+hgit clone https://example.org/project.git && cd project
+hgit remote -v
+hgit fetch
+```
+
+Guest HTTPS needs a correct clock (`hatos.clock_unix=` or a synced clock) and
+DNS from `hatos-net`. Without these, use an HTTP IP address such as
+`http://10.0.2.2` for the QEMU host.
+
+The [package README](../crates/hatos-git/README.md) lists the exact scope and limits.
+
+## Content search with `hrg`
+
+Console and SSH include `hrg`, the HATOS build of
+[ripgrep](https://github.com/BurntSushi/ripgrep). It is based on ripgrep 16.0.0
+but modified: renamed, and built without the jemalloc C allocator so the guest
+stays C-free. It accepts ripgrep's flags:
+
+```sh
+hrg -n address /run/network.ready
+hrg --files --sort path /etc/hatos/units
+hrg --version
+```
+
+PCRE2 (`-P`) is not available. See
+[hatos-rg](../crates/hatos-rg/README.md) and its
+[change list](../crates/hatos-rg/HATOS-CHANGES.md).
 
 The graphical [Files app](user-guide.md#files-search) uses the same FFF engine.
 
@@ -120,12 +179,13 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
-Use `/bin/hatosctl logs [UNIT] [--follow]` to read or follow the current boot’s
-service journal. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to shut
-down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
+Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read, filter, or follow the current
+boot’s service journal. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
+shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
 <path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
 H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.
 On the host, `just journal-install` installs the systemd user collector, and
 `just run-forwarding` or `just gui-forwarding` opts a Linux QEMU guest into TLS
-syslog. See [services and targets](services.md) for retention, dependencies, and
-shutdown effects. `just smoke-services` verifies the lifecycle in Linux QEMU.
+syslog. See [services and targets](services.md#read-the-service-journal) for
+retention, dependencies, and shutdown effects. `just smoke-services` on the host
+verifies the lifecycle in an isolated Linux QEMU VM.

@@ -1,0 +1,27 @@
+# Guest tools installed from crates.io. Sourced by build-qemu.sh (which installs
+# them into the image) and by check-no-c.py (which builds them with the C
+# compiler disabled), so both always use the same versions and applets.
+
+brush_version=0.5.0
+coreutils_version=0.13.0
+# Select applets that build with the guest toolchain without a C sysroot.
+coreutils_applets=(
+    arch base32 base64 basename basenc cat chmod comm
+    cp csplit cut date dd dir dircolors dirname du echo env expand expr
+    factor false fmt fold head hostid join link ln ls mkdir mktemp mv
+    nl numfmt od paste pathchk pr printenv printf ptx pwd readlink realpath
+    rm rmdir seq shred shuf
+    sleep sort split stat sum tac tail tee test touch tr true truncate tsort
+    tty uname unexpand uniq unlink vdir wc whoami yes
+)
+
+# install_guest_tools REPO_ROOT INSTALL_ROOT TARGET_DIR
+install_guest_tools() {
+    local root=$1 install_root=$2 target_dir=$3 coreutils_features
+    cargo install --config "$root/.cargo/config.toml" --locked --version "=$brush_version" \
+        --target aarch64-unknown-linux-musl --root "$install_root" --target-dir "$target_dir" brush-shell
+    coreutils_features=$(IFS=,; printf '%s' "${coreutils_applets[*]}")
+    cargo install --config "$root/.cargo/config.toml" --locked --version "=$coreutils_version" \
+        --target aarch64-unknown-linux-musl --root "$install_root" --target-dir "$target_dir" \
+        --no-default-features --features "$coreutils_features" coreutils
+}

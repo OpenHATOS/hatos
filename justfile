@@ -37,8 +37,18 @@ check: check-userspace check-kernel
 check-userspace:
     cargo fmt --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    cargo test --workspace --locked
+    cargo nextest run --workspace --locked
+    cargo test --doc --workspace --exclude hatos-russh --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+
+# Verify the guest packages and crates.io guest tools still compile no C code.
+check-no-c:
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-git hatos-graphics hatos-init hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
+
+# Generate LCOV coverage for SonarCloud (needs cargo-nextest, cargo-llvm-cov, and llvm-tools-preview).
+coverage:
+    mkdir -p build/sonar
+    cargo llvm-cov nextest --workspace --locked --lcov --output-path build/sonar/lcov.info
 
 # Build and verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU using the active kernel.
 smoke-gui:
@@ -110,6 +120,9 @@ smoke-ssh-linux: build-linux
 smoke-services: build-linux
     python3 scripts/smoke-services.py
 
+# Run the hgit commands in the guest, including clone/remote/fetch against a host git http-backend (Linux QEMU).
+smoke-hgit: build-linux
+    python3 scripts/smoke-hgit.py
 # Install and start the local TLS syslog collector as a systemd user service.
 journal-install:
     cargo build --locked --release -p hatos-logd

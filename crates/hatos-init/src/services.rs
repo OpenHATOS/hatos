@@ -556,6 +556,522 @@ mod tests {
             hatos_service::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units"))?;
         Ok(Manager::new(definitions, Path::new("/unused-hatos-test")))
     }
+    use proptest::prelude::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn request(manager: &mut Manager, command: &str, unit: Option<&str>) -> Response {
+        manager.request(&Request {
+            command: command.into(),
+            unit: unit.map(str::to_string),
+            cursor: 0,
+        })
+    }
+    fn unit(requires: &[&str], conflicts: &[&str]) -> Unit {
+        Unit {
+            description: "fixture".into(),
+            requires: requires.iter().map(ToString::to_string).collect(),
+            after: vec![],
+            conflicts: conflicts.iter().map(ToString::to_string).collect(),
+            service: None,
+        }
+    }
+    fn service(kind: Kind, restart: Restart, exec: &[&str]) -> Unit {
+        let mut unit = unit(&[], &[]);
+        unit.service = Some(hatos_service::Service {
+            exec: exec.iter().map(ToString::to_string).collect(),
+            kind,
+            restart,
+            restart_ms: 0,
+            timeout_start_ms: 30_000,
+            console: false,
+        });
+        unit
+    }
+    fn synthetic(units: &[(&str, Unit)]) -> Manager {
+        Manager::new(
+            units
+                .iter()
+                .map(|(name, unit)| ((*name).into(), unit.clone()))
+                .collect(),
+            Path::new("."),
+        )
+    }
+    fn shutdown_fixture() -> Manager {
+        synthetic(&[
+            ("t.target", unit(&["a.service"], &[])),
+            (
+                "a.service",
+                service(Kind::Simple, Restart::No, &["/bin/true"]),
+            ),
+        ])
+    }
+    mod positive {
+        use super::*;
+        #[test]
+        fn poweroff_queues_shutdown_once() {
+            let mut m = shutdown_fixture();
+            m.activate("t.target", true).unwrap();
+            assert!(m.units.values().all(|unit| unit.desired));
+            let first = request(&mut m, "poweroff", None);
+            assert!(first.ok);
+            assert_eq!(first.message, "System shutdown queued");
+            assert!(m.units.values().all(|unit| !unit.desired));
+            let second = request(&mut m, "poweroff", None);
+            assert!(second.ok);
+            assert_eq!(second.message, "System shutdown queued");
+            let page = m.journal.lock().unwrap().page(0, None, 8);
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].message, "System shutdown requested");
+        }
+        #[test]
+        fn system_events_get_increasing_sequences() {
+            let m = shutdown_fixture();
+            assert_eq!(m.system_event("first"), 1);
+            assert_eq!(m.system_event("second"), 2);
+            let page = m.journal.lock().unwrap().page(0, None, 8);
+            assert_eq!(page.entries.len(), 2);
+            for entry in &page.entries {
+                assert_eq!(entry.unit, "hatos-init");
+                assert_eq!(entry.pid, 1);
+                assert_eq!(entry.stream, "manager");
+            }
+            assert_eq!(page.entries[0].sequence, 1);
+            assert_eq!(page.entries[1].sequence, 2);
+        }
+        #[test]
+        fn logs_accept_the_manager_pseudo_unit_and_page_by_eight() {
+            let mut m = shutdown_fixture();
+            for _ in 0..10 {
+                m.system_event("event");
+            }
+            let response = request(&mut m, "logs", Some("hatos-init"));
+            assert!(response.ok);
+            let page = response.journal.unwrap();
+            assert_eq!(
+                page.entries.iter().map(|e| e.sequence).collect::<Vec<_>>(),
+                vec![1, 2, 3, 4, 5, 6, 7, 8]
+            );
+            assert_eq!(page.cursor, 8);
+        }
+        #[test]
+        fn status_and_logs_still_answer_during_shutdown() {
+            let mut m = shutdown_fixture();
+            m.activate("t.target", true).unwrap();
+            assert!(request(&mut m, "poweroff", None).ok);
+            let status = request(&mut m, "status", None);
+            assert!(status.ok);
+            assert_eq!(status.message, "HATOS PID 1 target=t.target");
+            assert_eq!(status.units.len(), 2);
+            assert_eq!(status.units[0].name, "a.service");
+            assert_eq!(status.units[1].name, "t.target");
+            assert!(status.units.iter().all(|unit| !unit.desired));
+            let logs = request(&mut m, "logs", Some("hatos-init"));
+            assert!(logs.ok);
+            assert_eq!(logs.message, "");
+            let page = logs.journal.unwrap();
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].message, "System shutdown requested");
+        }
+        #[test]
+        fn isolate_with_a_valid_target_succeeds_before_shutdown() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "isolate", Some("t.target"));
+            assert!(response.ok);
+            assert_eq!(
+                response.message,
+                "operation queued; use status to observe completion"
+            );
+        }
+        #[test]
+        fn status_lists_all_units_and_filters_by_name() {
+            let mut m = manager().unwrap();
+            m.activate("graphical.target", true).unwrap();
+            let all = request(&mut m, "status", None);
+            assert!(all.ok);
+            assert_eq!(all.units.len(), 7);
+            assert!(all.message.contains("target=graphical.target"));
+            let one = request(&mut m, "status", Some("sshd.service"));
+            assert!(one.ok);
+            assert_eq!(one.units.len(), 1);
+            assert_eq!(one.units[0].name, "sshd.service");
+        }
+        #[test]
+        fn start_stop_restart_isolate_return_ok_and_queue() {
+            let mut m = manager().unwrap();
+            for (command, name, desired) in [
+                ("start", "sshd.service", true),
+                ("stop", "sshd.service", false),
+                ("restart", "sshd.service", true),
+                ("isolate", "multi-user.target", true),
+            ] {
+                let response = request(&mut m, command, Some(name));
+                assert!(response.ok);
+                assert!(response.message.contains("queued"));
+                assert_eq!(m.units[name].desired, desired);
+            }
+        }
+        #[test]
+        fn oneshot_exit_zero_becomes_active_and_unblocks_requirers() {
+            let mut m = synthetic(&[
+                (
+                    "a.service",
+                    service(Kind::Oneshot, Restart::No, &["/bin/true"]),
+                ),
+                ("b.target", unit(&["a.service"], &[])),
+            ]);
+            m.activate("b.target", false).unwrap();
+            let r = m.units.get_mut("a.service").unwrap();
+            r.pid = Some(u32::MAX);
+            r.state = State::Starting;
+            m.exited(u32::MAX, ExitStatus::from_raw(0));
+            assert_eq!(m.units["a.service"].state, State::Active);
+            assert_eq!(m.units["a.service"].detail, "completed successfully");
+            m.tick();
+            assert_eq!(m.units["b.target"].state, State::Active);
+        }
+        #[test]
+        fn target_activates_only_after_all_requirements_are_active() {
+            let mut b = unit(&[], &[]);
+            b.after = vec!["a.target".into()];
+            let mut m = synthetic(&[
+                ("a.target", unit(&[], &[])),
+                ("b.target", b),
+                ("c.target", unit(&["a.target", "b.target"], &[])),
+            ]);
+            m.activate("c.target", false).unwrap();
+            m.units.get_mut("a.target").unwrap().next = Instant::now() + Duration::from_secs(30);
+            m.tick();
+            assert_eq!(m.units["a.target"].state, State::Inactive);
+            assert_eq!(m.units["b.target"].state, State::Inactive);
+            assert_eq!(m.units["c.target"].state, State::Inactive);
+            m.units.get_mut("a.target").unwrap().state = State::Active;
+            m.units.get_mut("b.target").unwrap().next = Instant::now() + Duration::from_secs(30);
+            m.tick();
+            assert_eq!(m.units["b.target"].state, State::Inactive);
+            assert_eq!(m.units["c.target"].state, State::Inactive);
+            m.units.get_mut("b.target").unwrap().next = Instant::now();
+            m.tick();
+            assert_eq!(m.units["b.target"].state, State::Active);
+            assert_eq!(m.units["c.target"].state, State::Active);
+        }
+    }
+    mod negative {
+        use super::*;
+        #[test]
+        fn requests_after_shutdown_are_refused() {
+            let mut m = shutdown_fixture();
+            assert!(request(&mut m, "poweroff", None).ok);
+            for (command, unit) in [
+                ("start", "a.service"),
+                ("stop", "a.service"),
+                ("restart", "a.service"),
+                ("isolate", "t.target"),
+            ] {
+                let response = request(&mut m, command, Some(unit));
+                assert!(!response.ok, "{command}");
+                assert_eq!(response.message, "system is shutting down", "{command}");
+            }
+        }
+        #[test]
+        fn poweroff_with_a_unit_argument_is_unknown() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "poweroff", Some("a.service"));
+            assert!(!response.ok);
+            assert_eq!(response.message, "unknown command or unit");
+        }
+        #[test]
+        fn logs_for_an_unknown_unit_are_refused() {
+            let mut m = shutdown_fixture();
+            let response = request(&mut m, "logs", Some("missing.service"));
+            assert!(!response.ok);
+            assert_eq!(response.message, "unknown unit");
+        }
+        #[test]
+        fn unknown_commands_units_and_missing_arguments() {
+            let mut m = manager().unwrap();
+            for (command, name) in [
+                ("frobnicate", None),
+                ("start", None),
+                ("stop", Some("nope")),
+                ("restart", Some("nope")),
+                ("status", Some("nope")),
+                ("isolate", Some("console.service")),
+            ] {
+                let response = request(&mut m, command, name);
+                assert!(!response.ok);
+                assert_ne!(response.message, "");
+                if command == "isolate" {
+                    assert!(response.message.contains("isolate requires a target"));
+                }
+            }
+        }
+        #[test]
+        fn conflicting_units_are_rejected_in_both_directions() {
+            for (a_conflicts, b_conflicts) in
+                [(&["b.target"][..], &[][..]), (&[][..], &["a.target"][..])]
+            {
+                let mut m = synthetic(&[
+                    ("a.target", unit(&[], a_conflicts)),
+                    ("b.target", unit(&[], b_conflicts)),
+                    ("all.target", unit(&["a.target", "b.target"], &[])),
+                ]);
+                assert!(m.activate("all.target", false).is_err());
+                assert!(m.units.values().all(|r| !r.desired));
+            }
+        }
+        #[test]
+        fn missing_executable_hits_the_start_limit_without_ever_starting() {
+            let mut m = synthetic(&[(
+                "a.service",
+                service(Kind::Simple, Restart::Always, &["/nonexistent/x"]),
+            )]);
+            m.activate("a.service", false).unwrap();
+            for _ in 0..6 {
+                m.tick();
+            }
+            let r = &m.units["a.service"];
+            assert_eq!(r.state, State::Failed);
+            assert!(r.detail.contains("start limit"));
+            assert_eq!(r.starts, 0);
+        }
+        #[test]
+        fn notify_service_that_exits_before_ready_is_failed() {
+            let mut m = synthetic(&[(
+                "a.service",
+                service(Kind::Notify, Restart::No, &["/bin/false"]),
+            )]);
+            let r = m.units.get_mut("a.service").unwrap();
+            r.desired = true;
+            r.state = State::Starting;
+            r.pid = Some(u32::MAX);
+            m.exited(u32::MAX, ExitStatus::from_raw(1 << 8));
+            assert_eq!(m.units["a.service"].state, State::Failed);
+            assert!(m.units["a.service"].pid.is_none());
+        }
+        #[test]
+        fn notify_successful_exit_before_ready_is_not_active() {
+            let mut m = synthetic(&[(
+                "a.service",
+                service(Kind::Notify, Restart::No, &["/bin/true"]),
+            )]);
+            let r = m.units.get_mut("a.service").unwrap();
+            r.desired = true;
+            r.state = State::Starting;
+            r.pid = Some(u32::MAX);
+            m.exited(u32::MAX, ExitStatus::from_raw(0));
+            assert_eq!(m.units["a.service"].state, State::Inactive);
+            assert!(!m.units["a.service"].desired);
+            assert!(m.units["a.service"].pid.is_none());
+        }
+        #[test]
+        fn oneshot_nonzero_exit_with_on_failure_schedules_restart() {
+            let mut m = synthetic(&[(
+                "a.service",
+                service(Kind::Oneshot, Restart::OnFailure, &["/bin/false"]),
+            )]);
+            let r = m.units.get_mut("a.service").unwrap();
+            r.desired = true;
+            r.state = State::Starting;
+            r.pid = Some(u32::MAX);
+            m.exited(u32::MAX, ExitStatus::from_raw(1 << 8));
+            let r = &m.units["a.service"];
+            assert_eq!(r.state, State::Inactive);
+            assert!(r.desired);
+            assert!(r.detail.contains("restart scheduled"));
+        }
+        #[test]
+        fn ready_must_be_exactly_ready_equals_one() {
+            for bytes in [
+                &b"READY=1\n"[..],
+                &b"READY=1 "[..],
+                &b"ready=1"[..],
+                &b""[..],
+            ] {
+                let mut m = manager().unwrap();
+                let r = m.units.get_mut("sshd.service").unwrap();
+                let (tx, rx) = UnixDatagram::pair().unwrap();
+                rx.set_nonblocking(true).unwrap();
+                r.notify = Some(rx);
+                r.state = State::Starting;
+                r.deadline = Instant::now() + Duration::from_secs(30);
+                tx.send(bytes).unwrap();
+                advance(r);
+                assert_eq!(r.state, State::Starting);
+            }
+        }
+    }
+    mod robustness {
+        use super::*;
+        #[test]
+        fn shutdown_completes_only_after_every_process_exits() {
+            let mut m = synthetic(&[
+                (
+                    "a.service",
+                    service(Kind::Simple, Restart::No, &["/bin/true"]),
+                ),
+                (
+                    "b.service",
+                    service(Kind::Simple, Restart::No, &["/bin/true"]),
+                ),
+            ]);
+            // Both values are outside i32, so group signalling rejects them before the syscall.
+            let first = u32::MAX;
+            let second = u32::MAX - 1;
+            m.units.get_mut("a.service").unwrap().pid = Some(first);
+            m.units.get_mut("b.service").unwrap().pid = Some(second);
+            assert!(request(&mut m, "poweroff", None).ok);
+            assert!(!m.shutdown_complete());
+            m.exited(first, ExitStatus::from_raw(0));
+            assert!(!m.shutdown_complete());
+            m.exited(second, ExitStatus::from_raw(0));
+            assert!(m.shutdown_complete());
+        }
+        #[test]
+        fn exit_of_an_unknown_pid_is_ignored() {
+            let mut m = manager().unwrap();
+            m.activate("graphical.target", true).unwrap();
+            let before = serde_json::to_string(&request(&mut m, "status", None)).unwrap();
+            m.exited(u32::MAX, ExitStatus::from_raw(0));
+            assert_eq!(
+                before,
+                serde_json::to_string(&request(&mut m, "status", None)).unwrap()
+            );
+        }
+        struct Fixture {
+            directory: std::path::PathBuf,
+            pid: Option<u32>,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Some(pid) = self.pid {
+                    let _ = process::signal_group(pid, true);
+                    let _ = process::reap();
+                }
+                let _ = std::fs::remove_dir_all(&self.directory);
+            }
+        }
+        fn alive(pid: u32) -> bool {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let state = stat
+                        .rsplit_once(')')
+                        .expect("proc stat command")
+                        .1
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .expect("proc stat state");
+                    state != 'Z'
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => panic!("cannot inspect process {pid}: {error}"),
+            }
+        }
+        #[test]
+        fn sigterm_ignoring_service_is_killed_at_the_deadline_with_its_children() {
+            let directory =
+                std::env::temp_dir().join(format!("hatos-init-deadline-{}", std::process::id()));
+            std::fs::create_dir(&directory).unwrap();
+            let mut fixture = Fixture {
+                directory,
+                pid: None,
+            };
+            let handshake = fixture.directory.join("ready");
+            let path = handshake.to_str().unwrap();
+            let mut m = synthetic(&[(
+                "a.service",
+                service(
+                    Kind::Simple,
+                    Restart::No,
+                    &[
+                        "/bin/sh",
+                        "-c",
+                        "trap \"\" TERM; sleep 30 & printf '%s %s\\n' \"$$\" \"$!\" > \"$1\"; wait",
+                        "fixture",
+                        path,
+                    ],
+                ),
+            )]);
+            m.activate("a.service", false).unwrap();
+            m.tick();
+            let pid = m.units["a.service"].pid.unwrap();
+            fixture.pid = Some(pid);
+            let limit = Instant::now() + Duration::from_secs(3);
+            let pids = loop {
+                if let Ok(contents) = std::fs::read_to_string(&handshake) {
+                    let pids: Vec<u32> = contents
+                        .split_whitespace()
+                        .filter_map(|p| p.parse().ok())
+                        .collect();
+                    if pids.len() == 2 {
+                        break pids;
+                    }
+                }
+                assert!(Instant::now() < limit, "fixture did not signal readiness");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(pids[0], pid);
+            assert!(
+                pids.iter().all(|&p| alive(p)),
+                "fixture processes must be alive before stop"
+            );
+            m.request_stop("a.service");
+            m.tick();
+            assert_eq!(m.units["a.service"].state, State::Stopping);
+            let term_check_until = Instant::now() + Duration::from_millis(50);
+            while Instant::now() < term_check_until {
+                assert!(
+                    pids.iter().all(|&p| alive(p)),
+                    "processes must survive TERM"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let r = m.units.get_mut("a.service").unwrap();
+            r.deadline = Instant::now();
+            advance(r);
+            let limit = Instant::now() + Duration::from_secs(3);
+            loop {
+                if pids.iter().all(|&p| !alive(p)) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < limit,
+                    "fixture processes did not terminate"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            fixture.pid = None;
+            while let Some((p, status)) = process::reap().unwrap() {
+                m.exited(p, status);
+            }
+            assert_eq!(m.units["a.service"].state, State::Inactive);
+        }
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn state_invariants_hold_for_random_operation_sequences(ops in prop::collection::vec((0u8..4, 0usize..6), 0..=20)) {
+                let names = ["a.target", "b.target", "c.target", "d.target", "e.target", "f.target"];
+                let expected: [&[&str]; 6] = [
+                    &["a.target"],
+                    &["a.target", "b.target"],
+                    &["a.target", "b.target", "c.target"],
+                    &["d.target"],
+                    &["d.target", "e.target"],
+                    &["f.target"],
+                ];
+                let mut m = synthetic(&[(names[0], unit(&[], &[])), (names[1], unit(&[names[0]], &[])), (names[2], unit(&[names[1]], &[])), (names[3], unit(&[], &[names[1]])), (names[4], unit(&[names[3]], &[])), (names[5], unit(&[], &[]))]);
+                for (op, index) in ops {
+                    let name = names[index]; let cmd = ["start", "stop", "restart", "isolate"][usize::from(op)];
+                    let result = request(&mut m, cmd, Some(name));
+                    if cmd == "stop" {
+                        for (other, dependencies) in names.iter().zip(expected) { if dependencies.contains(&name) { prop_assert!(!m.units[*other].desired); } }
+                    }
+                    if cmd == "start" && result.ok { for dep in expected[index] { prop_assert!(m.units[*dep].desired); } }
+                    if result.ok && cmd != "stop" { for r in m.units.values() { for conflict in &r.unit.conflicts { prop_assert!(!(r.desired && m.units[conflict].desired)); } } }
+                }
+            }
+        }
+    }
     #[test]
     fn graphical_and_headless_targets_have_separate_sessions() -> io::Result<()> {
         let mut manager = manager()?;

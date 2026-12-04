@@ -9,7 +9,7 @@ description = "Slint launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
-hatos-fff = { path = "../hatos-fff" }
+hatos-ff = { path = "../hatos-ff" }
 bytemuck = "1"
 nix = { version = "0.31.4", features = ["fs", "term"] }
 vt100 = "0.18.1"
@@ -25,3 +25,7 @@ slint-build = "=1.19.1"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+proptest = "1"

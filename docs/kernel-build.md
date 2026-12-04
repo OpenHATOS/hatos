@@ -17,8 +17,7 @@ The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build
 invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs these steps:
 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
-   The host collector builds separately. The guest workspace build uses Zig for target C compilation, including the vendored
-   libraries used by the FFF CLI and graphical Files app.
+   The host collector (`hatos-logd`) builds separately. No C compiler or sysroot is needed for the guest.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
 3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
    `config/units/*` definitions under `/etc/hatos/units/`.

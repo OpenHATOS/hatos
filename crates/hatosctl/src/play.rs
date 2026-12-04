@@ -5,6 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufReader, Read, Write},
     net::TcpStream,
+    path::Path,
     sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
@@ -260,7 +261,19 @@ fn parse_play_args(
 }
 
 /// Entry point for `hatosctl play --video <src> [--audio <src>] [--fps <rate>] [--seconds <max>]`.
-pub fn run_play(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_play_to(
+    args: impl Iterator<Item = String>,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_play_with_devices(args, Path::new("/dev/video0"), Path::new("/dev/audio"), out)
+}
+
+fn run_play_with_devices(
+    args: impl Iterator<Item = String>,
+    video_device: &Path,
+    audio_device: &Path,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
     let PlayConfig {
         video_src,
         audio_src,
@@ -269,12 +282,12 @@ pub fn run_play(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::e
     } = parse_play_args(args)?;
 
     let mut video_reader = open_stream(&video_src)?;
-    let mut video_dev = OpenOptions::new().write(true).open("/dev/video0")?;
+    let mut video_dev = OpenOptions::new().write(true).open(video_device)?;
 
     let barrier = Arc::new(Barrier::new(if audio_src.is_some() { 2 } else { 1 }));
     let audio_handle = if let Some(src) = audio_src {
         let mut audio_reader = open_stream(&src)?;
-        let mut audio_dev = OpenOptions::new().write(true).open("/dev/audio")?;
+        let mut audio_dev = OpenOptions::new().write(true).open(audio_device)?;
         let audio_barrier = Arc::clone(&barrier);
         Some(thread::spawn(move || -> Result<u64, String> {
             let mut buf = vec![0u8; 16_384];
@@ -352,94 +365,339 @@ pub fn run_play(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::e
         None => 0,
     };
     let elapsed_ms = start.elapsed().as_millis();
-    println!(
+    writeln!(
+        out,
         "play: done frames={frames_sent} video_bytes={bytes_sent} audio_bytes={audio_bytes} elapsed_ms={elapsed_ms}"
-    );
+    )?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
 
-    #[test]
-    fn parses_file_and_http_sources() {
-        assert_eq!(
-            parse_source("/data/crab.h264").unwrap(),
-            MediaSource::File("/data/crab.h264".into())
-        );
-        assert_eq!(
-            parse_source("http://192.168.1.199:18081/crab.h264").unwrap(),
-            MediaSource::Http {
-                host: "192.168.1.199".into(),
-                port: 18081,
-                path: "/crab.h264".into(),
-            }
-        );
-        assert_eq!(
-            parse_source("http://192.168.1.199/clip.pcm").unwrap(),
-            MediaSource::Http {
-                host: "192.168.1.199".into(),
-                port: 80,
-                path: "/clip.pcm".into(),
-            }
-        );
-        assert!(parse_source("").is_err());
-        assert!(parse_source("http://192.168.1.199:bad/x").is_err());
-    }
-
-    #[test]
-    fn annexb_splitter_groups_sps_pps_idr_and_splits_following_frames() {
+    fn sample_annexb() -> Vec<u8> {
         let mut stream = Vec::new();
         // Frame 1: SPS (7) + PPS (8) + IDR slice (5, first_mb=0 => 0x88) + second slice (5, first_mb>0 => 0x40)
         stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x64, 0x1f]);
         stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xee, 0x3c]);
         stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0xaa]);
         stream.extend_from_slice(&[0, 0, 1, 0x65, 0x40, 0xbb]);
-        let frame1_len = stream.len();
         // Frame 2: non-IDR P-slice (1, first_mb=0 => 0x9a)
         stream.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a, 0xcc]);
-        let frame2_len = stream.len() - frame1_len;
         // Frame 3: AUD (9) + non-IDR slice (1, first_mb=0 => 0x9a)
         stream.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x30]);
         stream.extend_from_slice(&[0, 0, 1, 0x41, 0x9a, 0xdd]);
-        let frame3_len = stream.len() - frame1_len - frame2_len;
-
-        let mut sp = AnnexBSplitter::default();
-        // Feed in small irregular chunks to verify boundary reassembly.
-        for part in stream.chunks(5) {
-            sp.push(part);
-        }
-        let f1 = sp.next_frame().expect("frame 1");
-        assert_eq!(f1.len(), frame1_len);
-        let f2 = sp.next_frame().expect("frame 2");
-        assert_eq!(f2.len(), frame2_len);
-        assert!(sp.next_frame().is_none());
-        let f3 = sp.finish().expect("frame 3 at EOF");
-        assert_eq!(f3.len(), frame3_len);
-        assert!(sp.finish().is_none());
+        stream
     }
 
-    #[test]
-    fn prefixed_reader_preserves_unaligned_http_leftover_bytes() {
-        // Regression test: an HTTP header whose length is not a multiple of 4 leaves an
-        // unaligned prefix (here 5 bytes); every PCM byte must pass through verbatim so
-        // 16-bit s16le samples never byte-shift into static.
-        let expected: Vec<u8> = (0..64u8).collect();
-        let mut reader = PrefixedReader {
-            prefix: expected[..5].to_vec(),
-            offset: 0,
-            inner: &expected[5..],
-        };
-        let mut out = Vec::new();
-        let mut tmp = [0u8; 7];
-        loop {
-            let n = reader.read(&mut tmp).unwrap();
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&tmp[..n]);
+    fn spawn_http_once(response: Vec<u8>) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        });
+        (port, handle)
+    }
+
+    fn args(values: &[&str]) -> impl Iterator<Item = String> {
+        values
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    mod positive {
+        use super::*;
+
+        #[test]
+        fn parses_file_and_http_sources() {
+            assert_eq!(
+                parse_source("/data/crab.h264").unwrap(),
+                MediaSource::File("/data/crab.h264".into())
+            );
+            assert_eq!(
+                parse_source("http://192.168.1.199:18081/crab.h264").unwrap(),
+                MediaSource::Http {
+                    host: "192.168.1.199".into(),
+                    port: 18081,
+                    path: "/crab.h264".into(),
+                }
+            );
+            assert_eq!(
+                parse_source("http://192.168.1.199/clip.pcm").unwrap(),
+                MediaSource::Http {
+                    host: "192.168.1.199".into(),
+                    port: 80,
+                    path: "/clip.pcm".into(),
+                }
+            );
+            assert_eq!(
+                parse_source("http://127.0.0.1:8080").unwrap(),
+                MediaSource::Http {
+                    host: "127.0.0.1".into(),
+                    port: 8080,
+                    path: "/".into(),
+                }
+            );
         }
-        assert_eq!(out, expected);
+
+        #[test]
+        fn parses_play_arguments_with_all_options() {
+            let cfg = parse_play_args(args(&[
+                "--video",
+                "/data/clip.h264",
+                "--audio",
+                "http://127.0.0.1:9000/clip.pcm",
+                "--fps",
+                "24",
+                "--seconds",
+                "5.5",
+            ]))
+            .unwrap();
+            assert_eq!(cfg.video_src, MediaSource::File("/data/clip.h264".into()));
+            assert_eq!(
+                cfg.audio_src,
+                Some(MediaSource::Http {
+                    host: "127.0.0.1".into(),
+                    port: 9000,
+                    path: "/clip.pcm".into(),
+                })
+            );
+            assert!((cfg.fps - 24.0).abs() < f64::EPSILON);
+            assert_eq!(cfg.max_seconds, Some(5.5));
+        }
+
+        #[test]
+        fn annexb_splitter_groups_sps_pps_idr_and_splits_following_frames() {
+            let stream = sample_annexb();
+            let frame1_len = 7 + 7 + 7 + 6;
+            let frame2_len = 7;
+            let frame3_len = stream.len() - frame1_len - frame2_len;
+
+            let mut sp = AnnexBSplitter::default();
+            for part in stream.chunks(5) {
+                sp.push(part);
+            }
+            let f1 = sp.next_frame().expect("frame 1");
+            assert_eq!(f1.len(), frame1_len);
+            let f2 = sp.next_frame().expect("frame 2");
+            assert_eq!(f2.len(), frame2_len);
+            assert!(sp.next_frame().is_none());
+            let f3 = sp.finish().expect("frame 3 at EOF");
+            assert_eq!(f3.len(), frame3_len);
+            assert!(sp.finish().is_none());
+        }
+
+        #[test]
+        fn prefixed_reader_preserves_unaligned_http_leftover_bytes() {
+            // Regression test: an HTTP header whose length is not a multiple of 4 leaves an
+            // unaligned prefix (here 5 bytes); every PCM byte must pass through verbatim so
+            // 16-bit s16le samples never byte-shift into static.
+            let expected: Vec<u8> = (0..64u8).collect();
+            let mut reader = PrefixedReader {
+                prefix: expected[..5].to_vec(),
+                offset: 0,
+                inner: &expected[5..],
+            };
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 7];
+            loop {
+                let n = reader.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(out, expected);
+        }
+
+        #[test]
+        fn run_play_streams_file_video_and_http_audio_verbatim() {
+            let dir = tempfile::tempdir().unwrap();
+            let video_src = dir.path().join("clip.h264");
+            let video_dev = dir.path().join("video0");
+            let audio_dev = dir.path().join("audio0");
+            let h264 = sample_annexb();
+            let pcm: Vec<u8> = (0..128u8).collect();
+            std::fs::write(&video_src, &h264).unwrap();
+            std::fs::write(&video_dev, []).unwrap();
+            std::fs::write(&audio_dev, []).unwrap();
+
+            // Header length intentionally unaligned to 4 bytes so leftover audio bytes test alignment.
+            let mut http_resp = b"HTTP/1.0 200 OK\r\nX-Pad: 1\r\n\r\n".to_vec();
+            http_resp.extend_from_slice(&pcm);
+            let (port, server) = spawn_http_once(http_resp);
+
+            let mut out = Vec::new();
+            let audio_url = format!("http://127.0.0.1:{port}/clip.pcm");
+            run_play_with_devices(
+                args(&[
+                    "--video",
+                    video_src.to_str().unwrap(),
+                    "--audio",
+                    &audio_url,
+                    "--fps",
+                    "1000",
+                    "--seconds",
+                    "10",
+                ]),
+                &video_dev,
+                &audio_dev,
+                &mut out,
+            )
+            .unwrap();
+            server.join().unwrap();
+
+            let summary = String::from_utf8(out).unwrap();
+            assert!(
+                summary.contains(&format!(
+                    "play: done frames=3 video_bytes={} audio_bytes={}",
+                    h264.len(),
+                    pcm.len()
+                )),
+                "{summary}"
+            );
+            assert_eq!(std::fs::read(&video_dev).unwrap(), h264);
+            assert_eq!(std::fs::read(&audio_dev).unwrap(), pcm);
+        }
+
+        #[test]
+        fn run_play_streams_video_only_without_audio_device() {
+            let dir = tempfile::tempdir().unwrap();
+            let video_src = dir.path().join("clip.h264");
+            let video_dev = dir.path().join("video0");
+            let missing_audio_dev = dir.path().join("unused-audio");
+            let h264 = sample_annexb();
+            std::fs::write(&video_src, &h264).unwrap();
+            std::fs::write(&video_dev, []).unwrap();
+
+            let mut out = Vec::new();
+            run_play_with_devices(
+                args(&["--video", video_src.to_str().unwrap(), "--fps", "1000"]),
+                &video_dev,
+                &missing_audio_dev,
+                &mut out,
+            )
+            .unwrap();
+
+            let summary = String::from_utf8(out).unwrap();
+            assert!(summary.contains("audio_bytes=0"), "{summary}");
+            assert_eq!(std::fs::read(&video_dev).unwrap(), h264);
+        }
+    }
+
+    mod negative {
+        use super::*;
+
+        #[test]
+        fn rejects_invalid_sources_and_arguments() {
+            assert!(parse_source("").is_err());
+            assert!(parse_source("http:///clip.h264").is_err());
+            assert!(parse_source("http://192.168.1.199:bad/x").is_err());
+            for invalid in [
+                &[][..],
+                &["--video"][..],
+                &["--audio"][..],
+                &["--fps"][..],
+                &["--seconds"][..],
+                &["--video", "/a", "--fps", "0"][..],
+                &["--video", "/a", "--fps", "nan"][..],
+                &["--video", "/a", "--seconds", "-1"][..],
+                &["--video", "/a", "--bogus"][..],
+            ] {
+                assert!(parse_play_args(args(invalid)).is_err(), "{invalid:?}");
+            }
+        }
+
+        #[test]
+        fn open_stream_rejects_http_error_eof_and_oversized_header() {
+            let (port_404, h1) = spawn_http_once(b"HTTP/1.0 404 Not Found\r\n\r\n".to_vec());
+            let err = open_stream(&MediaSource::Http {
+                host: "127.0.0.1".into(),
+                port: port_404,
+                path: "/missing".into(),
+            })
+            .err()
+            .unwrap();
+            h1.join().unwrap();
+            assert!(err.to_string().contains("404"), "{err}");
+
+            let (port_eof, h2) = spawn_http_once(b"HTTP/1.0 200 OK\r\n".to_vec());
+            let err = open_stream(&MediaSource::Http {
+                host: "127.0.0.1".into(),
+                port: port_eof,
+                path: "/eof".into(),
+            })
+            .err()
+            .unwrap();
+            h2.join().unwrap();
+            assert!(err.to_string().contains("unexpected EOF"), "{err}");
+
+            let (port_big, h3) = spawn_http_once(vec![b'A'; 17_000]);
+            let err = open_stream(&MediaSource::Http {
+                host: "127.0.0.1".into(),
+                port: port_big,
+                path: "/big".into(),
+            })
+            .err()
+            .unwrap();
+            h3.join().unwrap();
+            assert!(err.to_string().contains("exceeded 16 KiB"), "{err}");
+        }
+    }
+
+    mod robustness {
+        use super::*;
+
+        #[test]
+        fn find_start_code_and_splitter_handle_short_and_truncated_buffers() {
+            assert_eq!(find_start_code(&[], 0), None);
+            assert_eq!(find_start_code(&[0, 0], 0), None);
+            assert_eq!(find_start_code(&[0, 0, 1], 1), None);
+            let mut sp = AnnexBSplitter::default();
+            sp.push(&[0, 0, 0, 1, 0x67]);
+            assert!(sp.next_frame().is_none());
+            assert_eq!(sp.finish().unwrap(), vec![0, 0, 0, 1, 0x67]);
+        }
+
+        #[test]
+        fn run_play_stops_promptly_when_seconds_limit_is_tiny() {
+            let dir = tempfile::tempdir().unwrap();
+            let video_src = dir.path().join("clip.h264");
+            let audio_src = dir.path().join("clip.pcm");
+            let video_dev = dir.path().join("video0");
+            let audio_dev = dir.path().join("audio0");
+            std::fs::write(&video_src, sample_annexb()).unwrap();
+            std::fs::write(&audio_src, vec![0u8; 64]).unwrap();
+            std::fs::write(&video_dev, []).unwrap();
+            std::fs::write(&audio_dev, []).unwrap();
+
+            let mut out = Vec::new();
+            run_play_with_devices(
+                args(&[
+                    "--video",
+                    video_src.to_str().unwrap(),
+                    "--audio",
+                    audio_src.to_str().unwrap(),
+                    "--fps",
+                    "10",
+                    "--seconds",
+                    "0.0001",
+                ]),
+                &video_dev,
+                &audio_dev,
+                &mut out,
+            )
+            .unwrap();
+            let summary = String::from_utf8(out).unwrap();
+            assert!(summary.starts_with("play: done "), "{summary}");
+        }
     }
 }

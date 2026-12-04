@@ -74,6 +74,32 @@ try:
     if ssh('/bin/hatosctl logs not-a-unit.service', check=False).returncode == 0:
         raise RuntimeError('Journal accepted an unknown unit')
 
+    ready = ssh("/bin/hatosctl logs sshd.service --grep 'SSH READY:' -n 1").stdout
+    if len(ready.splitlines()) != 1 or f'sshd.service[{ssh_pid}] stderr: SSH READY:' not in ready:
+        raise RuntimeError('Filtered SSH ready entry is missing or duplicated')
+    network = ssh('/bin/hatosctl logs network.service -n 3').stdout.splitlines()
+    if len(network) > 3 or any(' network.service[' not in line for line in network):
+        raise RuntimeError('Network tail contains unexpected entries')
+    for command in ["/bin/hatosctl logs --grep 'SSH READY:'", "/bin/hatosctl logs --grep 'ssh ready:' -i"]:
+        result = ssh(command).stdout
+        if 'SSH READY:' not in result or 'NETWORK READY:' in result:
+            raise RuntimeError('Journal regex filter failed')
+    if ssh("/bin/hatosctl logs --grep '('", check=False).returncode == 0:
+        raise RuntimeError('Invalid regex accepted')
+    manager = ssh('/bin/hatosctl logs --stream manager').stdout.splitlines()
+    if not manager or any('] manager: ' not in line for line in manager):
+        raise RuntimeError('Journal stream filter failed')
+    stamp = ready.split()[0]
+    seconds, millis = map(int, stamp.split('.'))
+    before = seconds * 1000 + millis - 1
+    previous = f'{before // 1000}.{before % 1000:03d}'
+    if ready.strip() not in ssh(f'/bin/hatosctl logs sshd.service --since {stamp} --until {stamp}').stdout:
+        raise RuntimeError('Inclusive time bounds omitted ready entry')
+    if 'SSH READY:' in ssh(f"/bin/hatosctl logs sshd.service --grep 'SSH READY:' --until {previous}").stdout:
+        raise RuntimeError('Upper time bound included ready entry')
+    if ssh('/bin/hatosctl logs --since 10 --until 5', check=False).returncode == 0:
+        raise RuntimeError('Reversed time bounds accepted')
+
     def wait_log(output, marker):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -82,22 +108,43 @@ try:
             time.sleep(0.1)
         raise RuntimeError(f'Live journal did not report {marker}')
 
-    # Restart graphics while following its journal over SSH.
-    with tempfile.TemporaryFile() as output:
-        follow = subprocess.Popen([*base, '/bin/hatosctl logs compositor.service --follow'],
-                                  stdout=output, stderr=subprocess.STDOUT)
+    # Restart graphics while both ordinary and filtered followers are running.
+    commands = ['/bin/hatosctl logs compositor.service --follow',
+                "/bin/hatosctl logs compositor.service -n 1 --grep 'WAYLAND COMPOSITOR READY' --stream stderr --follow"]
+    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, \
+            tempfile.TemporaryFile() as filtered_output, tempfile.TemporaryFile() as filtered_errors:
+        outputs = [output, filtered_output]
+        error_files = [errors, filtered_errors]
+        followers = []
         try:
-            wait_log(output, f'compositor.service[{compositor_pid}] stderr: WAYLAND COMPOSITOR READY:')
+            for command, out, err in zip(commands, outputs, error_files):
+                followers.append(subprocess.Popen([*base, command], stdout=out, stderr=err))
+            for out in outputs:
+                wait_log(out, f'compositor.service[{compositor_pid}] stderr: WAYLAND COMPOSITOR READY:')
             ssh('/bin/hatosctl restart compositor.service')
             new_compositor, starts = wait_unit('compositor.service', 'active', compositor_pid)
             if starts != 2:
                 raise RuntimeError('Compositor restart counter incorrect')
-            wait_log(output, f'compositor.service[{new_compositor}] stderr: WAYLAND COMPOSITOR READY:')
+            for out in outputs:
+                wait_log(out, f'compositor.service[{new_compositor}] stderr: WAYLAND COMPOSITOR READY:')
+            lines = os.pread(filtered_output.fileno(), 1024 * 1024, 0).decode(errors='replace').splitlines()
+            for pid in [compositor_pid, new_compositor]:
+                if sum(f'compositor.service[{pid}] stderr: WAYLAND COMPOSITOR READY:' in line for line in lines) != 1:
+                    raise RuntimeError('Filtered follower missed or duplicated a ready marker')
+            if any('WAYLAND COMPOSITOR READY' not in line for line in lines):
+                raise RuntimeError('Filtered follower included an unrelated entry')
         finally:
-            follow.terminate()
-            follow.wait(timeout=5)
-            transcript.append('$ /bin/hatosctl logs compositor.service --follow\n' +
-                              os.pread(output.fileno(), 1024 * 1024, 0).decode(errors='replace'))
+            for follower in followers:
+                follower.terminate()
+            for follower in followers:
+                try:
+                    follower.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    follower.kill()
+                    follower.wait(timeout=5)
+            for command, out, err in zip(commands, outputs, error_files):
+                transcript.append(f'$ {command}\n' + os.pread(out.fileno(), 1024 * 1024, 0).decode(errors='replace') +
+                                  os.pread(err.fileno(), 1024 * 1024, 0).decode(errors='replace'))
     wait_launcher(old_launcher)
     if ssh(f'cat /proc/{old_launcher}/status', check=False).returncode == 0:
         raise RuntimeError('Old launcher survived compositor process-group teardown')

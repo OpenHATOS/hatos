@@ -40,6 +40,24 @@ material for a future blog series).
 - Append new entries alongside code/hardware milestones and include `worklog.md`
   in the corresponding commit.
 
+## Vendored and modified upstream code
+
+When an upstream project must be copied into this repository so HATOS can
+customize it (for example to remove C dependencies), follow this pattern:
+
+- Give the vendored package a new HATOS name. Never ship a modified copy under
+  the upstream name, crate name, or binary name.
+- Keep upstream's license text and copyright notices, and add the license to
+  `config/licenses/` when the binary ships in the guest.
+- Link and name the original project, its version or commit, and its license in
+  the package's `Cargo.toml` description, the crate-level docs or top-of-file
+  comments, and the package `README.md`.
+- Mark every change from upstream. Keep a `HATOS-CHANGES.md` in the package that
+  lists each modification and why, and comment modified code with `HATOS:`.
+- Document the package in the top-level README, `docs/`, and the licenses/credits
+  section, saying plainly that it is based on upstream but modified.
+- Keep the diff from upstream small so upstream updates can be merged.
+
 ## Development
 
 - Use Cargo workspaces with Rust Edition 2024 and shared package/lint settings
@@ -56,4 +74,24 @@ material for a future blog series).
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 
-- Stay on main and commit verified changes there until the user requests otherwise.
+- The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
+- `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
+
+## Pull request workflow
+
+`main` is protected by a repository ruleset (see the bullet above).
+
+- The ruleset requires a pull request (no approving review is required) and these
+  status checks to pass before it merges: the CI `check` job (`just check`), the
+  SonarCloud `scan` job, the `SonarCloud Code Analysis` quality gate, and the
+  `CodeRabbit` check. It also blocks force pushes and deletion of `main`, and has no
+  bypass actors. The `scan` job is skipped on fork pull requests, so a passing
+  check there does not prove it ran. Run `just check` and the relevant smoke
+  recipes locally first; see [docs/testing.md](docs/testing.md).
+- The SonarCloud gate judges each pull request's own new lines: at least 80%
+  coverage, at most 3% duplication, A ratings for reliability, security and
+  maintainability, and every security hotspot reviewed. Add tests with the code.
+  Suppress a finding only by rule and file in `sonar-project.properties`, with a
+  comment saying why.
+- Record known limits and deferred work as GitHub issues (labels `limitation`,
+  `testing`, `hgit`, `hatosctl`), and keep the README "Limits" text in step.

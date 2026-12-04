@@ -45,12 +45,67 @@ pub fn find(id: &str) -> Option<&'static AppSpec> {
 }
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn catalog_ids_are_unique_and_paths_are_not_launchable() {
-        let ids: std::collections::HashSet<_> = super::APPS.iter().map(|app| app.id).collect();
-        assert_eq!(ids.len(), super::APPS.len());
-        assert!(super::find("/bin/hatos-shell").is_none());
-        assert!(super::find("console --command reboot").is_none());
-        assert!(super::find("notes").is_some());
+    mod positive {
+        #[test]
+        fn catalog_ids_are_unique_and_notes_is_launchable() {
+            let ids: std::collections::HashSet<_> =
+                super::super::APPS.iter().map(|app| app.id).collect();
+            assert_eq!(ids.len(), super::super::APPS.len());
+            assert!(super::super::find("notes").is_some());
+        }
+
+        use super::super::{APPS, find};
+
+        #[test]
+        fn every_app_resolves_to_itself() {
+            for app in &APPS {
+                let found = find(app.id).expect("catalog entry must resolve");
+                assert_eq!(
+                    (found.id, found.name, found.description),
+                    (app.id, app.name, app.description)
+                );
+            }
+        }
+
+        #[test]
+        fn ids_are_launch_safe() {
+            for app in &APPS {
+                assert_ne!(app.id, "");
+                assert!(app.id.len() <= 32);
+                assert!(app.id.bytes().all(|byte| byte.is_ascii_lowercase()));
+            }
+        }
+
+        #[test]
+        fn name_and_description_are_present_and_trimmed() {
+            for app in &APPS {
+                for text in [app.name, app.description] {
+                    assert_ne!(text, "");
+                    assert_eq!(text, text.trim());
+                }
+            }
+        }
+    }
+
+    mod negative {
+        use super::super::find;
+
+        #[test]
+        fn lookups_reject_variants() {
+            let long_id = "a".repeat(10 * 1024);
+            for id in [
+                "",
+                "Console",
+                "console ",
+                "console\0",
+                "launcher",
+                "../console",
+                "/bin/hatos-shell",
+                "console --command reboot",
+                &long_id,
+            ] {
+                assert!(find(id).is_none(), "unexpected match for {id:?}");
+            }
+        }
     }
 }
