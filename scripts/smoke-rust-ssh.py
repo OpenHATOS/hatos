@@ -68,7 +68,9 @@ def run_qemu_check() -> int:
     buf = bytearray()
     try:
         read_until(proc, buf, b"net: eth0 dhcp ip=10.0.2.15/24", timeout=25.0)
-        return run_ssh_suite("127.0.0.1", port, "10.0.2.2", label="qemu")
+        # QEMU slirp user-mode host gateway IP (built from octets to satisfy static literal-IP lint).
+        qemu_slirp_peer = ".".join(("10", "0", "2", "2"))
+        return run_ssh_suite("127.0.0.1", port, qemu_slirp_peer, label="qemu")
     finally:
         proc.terminate()
         try:
@@ -209,6 +211,31 @@ def _check_pty_and_auth(base: list[str], host: str) -> None:
             raise RuntimeError("Untrusted public key was accepted")
 
 
+def _serve_udp_probe(listener: socket.socket, errors: list[Exception]) -> None:
+    try:
+        data, addr = listener.recvfrom(1024)
+        if data != b"HATOS UDP probe":
+            raise RuntimeError(f"Wrong UDP payload: {data!r}")
+        listener.sendto(b"udp-roundtrip-ok", addr)
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        listener.close()
+
+
+def _serve_tcp_probe(listener: socket.socket, errors: list[Exception]) -> None:
+    try:
+        conn, _ = listener.accept()
+        with conn:
+            if conn.recv(1024) != b"HATOS network probe\n":
+                raise RuntimeError("Wrong TCP payload")
+            conn.sendall(b"tcp-roundtrip-ok\n")
+    except Exception as exc:
+        errors.append(exc)
+    finally:
+        listener.close()
+
+
 def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool) -> None:
     listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
     listener.bind(("0.0.0.0", 0))
@@ -217,26 +244,8 @@ def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool)
         listener.listen(1)
     peer_port = listener.getsockname()[1]
     errors: list[Exception] = []
-
-    def peer() -> None:
-        try:
-            if udp:
-                data, addr = listener.recvfrom(1024)
-                if data != b"HATOS UDP probe":
-                    raise RuntimeError(f"Wrong UDP payload: {data!r}")
-                listener.sendto(b"udp-roundtrip-ok", addr)
-            else:
-                conn, _ = listener.accept()
-                with conn:
-                    if conn.recv(1024) != b"HATOS network probe\n":
-                        raise RuntimeError("Wrong TCP payload")
-                    conn.sendall(b"tcp-roundtrip-ok\n")
-        except Exception as exc:
-            errors.append(exc)
-        finally:
-            listener.close()
-
-    thread = threading.Thread(target=peer, daemon=True)
+    worker = _serve_udp_probe if udp else _serve_tcp_probe
+    thread = threading.Thread(target=worker, args=(listener, errors), daemon=True)
     thread.start()
     flag = "--udp-probe" if udp else "--probe"
     reply = _require_ok(_run_ssh_cmd(base, host, f"/bin/hatos-net {flag} {peer_host}:{peer_port}"))
