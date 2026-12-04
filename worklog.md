@@ -1254,3 +1254,23 @@ Fixed ten Aikido pentest findings in `kernel/`:
   fault on the user store was unhandled; the label now sits on `sttrb`.
 - `sendmsg` SCM_RIGHTS parsing: `cmsg_len` bounds check no longer adds, and the aligned step is
   checked.
+
+## 2026-12-04 — Aikido userspace findings: untrusted tree paths, argv hardening
+
+Triage of the Aikido critical/high userspace findings. Real bugs:
+`hgit checkout` flattened tree entries without validation and wrote
+`root.join(path)`, so a remote commit could carry `..`, absolute paths,
+`.git/hooks/*` or a symlink-then-file pair and write outside the worktree or
+plant a hook. Fix: `validate_tree_path` (also case-insensitive `.git`,
+trailing dot/space aliases, backslash, NUL, empty), applied to every flattened
+entry before any filesystem change, plus `check_parents` (no symlink
+ancestors) before each write and delete. `write_blob` (restore path) got the
+same guard. Tests: `crates/hatos-git/tests/checkout_safety.rs` builds hostile
+trees with `git hash-object --literally`.
+
+Reviewed, not changed in behaviour: `hatos-shell ls`, `hatos-sshd` key
+directory and `hgit clone DIR` take operator-typed paths (no privilege
+boundary), so they are intended behaviour and are commented in code. The
+`hatos-rg` preprocessor and compositor `Command` uses were already argv-style
+with no shell; hardened anyway (`./` prefix for dash-led relative paths,
+application id allowlist in `spawn_app`).

@@ -586,9 +586,25 @@ impl Drop for Running {
 /// # Errors
 /// Returns an error if the application cannot be spawned.
 pub fn spawn_app(app: &str) -> io::Result<Running> {
+    if !valid_app_id(app) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid application id",
+        ));
+    }
     let child = app_command("/bin/hatos-ui", app).spawn()?;
     diagnostic(&format!("APP START: {app} pid={}", child.id()));
     Ok(Running { child })
+}
+/// Application ids are short lowercase identifiers; anything else is refused
+/// before it reaches the child environment.
+fn valid_app_id(app: &str) -> bool {
+    !app.is_empty()
+        && app.len() <= 64
+        && !app.starts_with('-')
+        && app
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 fn app_command(program: &str, app: &str) -> std::process::Command {
     configure_app_command(std::process::Command::new(program), app)
@@ -772,6 +788,37 @@ fn retry_launcher(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::valid_app_id;
+
+    #[test]
+    fn app_ids_are_validated() {
+        for ok in ["launcher", "notes", "my-app_2"] {
+            assert!(valid_app_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "A",
+            "a b",
+            "a/b",
+            "../x",
+            "a;b",
+            "a\0b",
+            &"a".repeat(65),
+        ] {
+            assert!(!valid_app_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn spawn_app_rejects_invalid_ids() {
+        let error = super::spawn_app("../evil").err().expect("must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
 }
 
 #[cfg(test)]

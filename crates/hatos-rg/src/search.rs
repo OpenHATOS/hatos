@@ -303,7 +303,9 @@ impl<W: WriteColor> SearchWorker<W> {
 
         let bin = self.config.preprocessor.as_ref().unwrap();
         let mut cmd = std::process::Command::new(bin);
-        cmd.arg(path).stdin(Stdio::from(File::open(path)?));
+        // HATOS: argv-style spawn (no shell). A relative path that begins with
+        // `-` is made explicit so it can never be read as a preprocessor flag.
+        cmd.arg(preprocessor_arg(path)).stdin(Stdio::from(File::open(path)?));
 
         let mut rdr = self.command_builder.build(&mut cmd).map_err(|err| {
             io::Error::new(
@@ -479,5 +481,36 @@ fn search_reader<M: Matcher, R: io::Read, W: WriteColor>(
                 stats: Some(sink.stats().clone()),
             })
         }
+    }
+}
+
+/// The path argument handed to a preprocessor: a relative path starting with
+/// `-` gets a `./` prefix so it is not parsed as an option.
+fn preprocessor_arg(path: &Path) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(test)]
+mod preprocessor_arg_tests {
+    use super::*;
+
+    #[test]
+    fn dash_prefixed_relative_paths_are_made_explicit() {
+        assert_eq!(preprocessor_arg(Path::new("-rf")), Path::new("./-rf"));
+        assert_eq!(
+            preprocessor_arg(Path::new("--pre=x/a")),
+            Path::new("./--pre=x/a")
+        );
+    }
+
+    #[test]
+    fn other_paths_are_unchanged() {
+        assert_eq!(preprocessor_arg(Path::new("a/-b")), Path::new("a/-b"));
+        assert_eq!(preprocessor_arg(Path::new("/-b")), Path::new("/-b"));
     }
 }

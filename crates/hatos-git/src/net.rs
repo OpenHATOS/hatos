@@ -780,6 +780,10 @@ pub fn clone(
         }
         Ok(name.into())
     };
+    // Aikido path-traversal finding reviewed: an explicit DIR is the operator's
+    // own command-line argument (as with `git clone URL DIR`), not remote data.
+    // The name guessed from the remote URL is validated above; the destination
+    // must be absent or an empty directory and is published with NOREPLACE.
     let dest = cwd.join(directory.map_or_else(guessed, |p| Ok(p.to_owned()))?);
     let existing = match std::fs::symlink_metadata(&dest) {
         Ok(m) if m.file_type().is_dir() && std::fs::read_dir(&dest)?.next().is_none() => Some(m),
