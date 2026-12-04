@@ -445,10 +445,25 @@ fn state_change_damages_frame<H: UiHarness>() {
     h.type_text("a");
     assert!(h.frame().damaged);
 }
+fn layout_probes_hold_in_every_mode<H: UiHarness>() {
+    for role in std::iter::once("launcher").chain(hatos_apps::APPS.iter().map(|a| a.id)) {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut h = H::start(role, env);
+        if role == "console" {
+            assert!(super::run_until(&mut h, Duration::from_secs(3), |s| s
+                .cursor
+                .is_some()));
+        }
+        let frame = h.frame();
+        let failures = super::probes::check(&frame, &super::probes::probes(role, &h.snapshot()));
+        assert!(failures.is_empty(), "{role}: {failures:?}");
+    }
+}
 macro_rules! parity_cases { ($harness:ty; $($name:ident),+ $(,)?) => { $(#[test] fn $name() { super::$name::<$harness>(); })+ }; }
 macro_rules! parity_tests {
     ($harness:ty) => {
-        parity_cases!($harness; every_mode_has_mint_and_light_text, idle_second_frame_is_not_damaged, state_change_damages_frame, monitor_starts_with_four_readings, monitor_logs_telemetry_on_ticks_2_and_3_only, monitor_pauses_while_inactive, clock_formats_proc_uptime, clock_shows_placeholder_when_uptime_unreadable, notes_typing_updates_note_and_logs_bytes, notes_backspace_edits, files_starts_with_sorted_root_listing, files_enter_in_path_lists_that_directory, files_query_runs_search, files_inputs_ignore_typing_while_searching, files_arrows_in_input_do_not_change_anything_else, about_shows_kernel_version, console_echo_round_trip, console_cursor_tracks_input, console_exit_shows_restart_status, console_enter_restarts_after_exit, console_ctrl_c_sends_etx, app_title_comes_from_catalog, home_button_requests_launcher, launcher_lists_catalog_in_order, launcher_arrows_move_in_two_column_grid, launcher_enter_sends_selected_id, launcher_space_also_launches, launcher_click_tile_launches_and_selects, launcher_status_counts_running_and_rejected, launcher_entries_refresh_on_running_change, launcher_wheel_scroll_reveals_last_row, launcher_keyboard_selection_scrolls_into_view);
+        parity_cases!($harness; layout_probes_hold_in_every_mode, every_mode_has_mint_and_light_text, idle_second_frame_is_not_damaged, state_change_damages_frame, monitor_starts_with_four_readings, monitor_logs_telemetry_on_ticks_2_and_3_only, monitor_pauses_while_inactive, clock_formats_proc_uptime, clock_shows_placeholder_when_uptime_unreadable, notes_typing_updates_note_and_logs_bytes, notes_backspace_edits, files_starts_with_sorted_root_listing, files_enter_in_path_lists_that_directory, files_query_runs_search, files_inputs_ignore_typing_while_searching, files_arrows_in_input_do_not_change_anything_else, about_shows_kernel_version, console_echo_round_trip, console_cursor_tracks_input, console_exit_shows_restart_status, console_enter_restarts_after_exit, console_ctrl_c_sends_etx, app_title_comes_from_catalog, home_button_requests_launcher, launcher_lists_catalog_in_order, launcher_arrows_move_in_two_column_grid, launcher_enter_sends_selected_id, launcher_space_also_launches, launcher_click_tile_launches_and_selects, launcher_status_counts_running_and_rejected, launcher_entries_refresh_on_running_change, launcher_wheel_scroll_reveals_last_row, launcher_keyboard_selection_scrolls_into_view);
     };
 }
 mod slint_tests {

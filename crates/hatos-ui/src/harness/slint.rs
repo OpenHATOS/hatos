@@ -210,6 +210,7 @@ impl UiHarness for SlintHarness {
                 .iter()
                 .map(|r| (r.title.to_string(), r.value.to_string(), r.available))
                 .collect(),
+            reading_fractions: readings.iter().map(|r| r.fraction).collect(),
             terminal_rows: rows.iter().map(|r| r.to_string()).collect(),
             terminal_status: self.app.get_terminal_status().to_string(),
             cursor: self.app.get_cursor_visible().then(|| {

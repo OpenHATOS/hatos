@@ -700,3 +700,13 @@ Files host tests cover browse decisions, search-result formatting, and the root 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
 
 The UI harness runs `/bin/sh -i` in its Console fixture, paces asynchronous waits in real time while preserving deterministic virtual timer advances, and mirrors activation and renderer damage semantics. Its Notes callback is shared with guest setup.
+
+The generic UI parity suite also probes RGB565 layout in each initial mode,
+including launcher tiles and scrollbar, gauge bars, fields, divider, terminal
+cursor, and panel colors. Probe interiors are inset three pixels; thin borders
+use edge bands, and the clipped last launcher row checks its visible top edge.
+Gauge fractions come from the harness snapshot. Layout probes characterize the
+initial viewport; they do not measure arbitrary launcher scroll positions.
+Run `just ui-snapshots` to write optional P6 PPM images under
+`build/ui-snapshots/slint/` for visual comparison. Generated images are not
+committed.

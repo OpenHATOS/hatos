@@ -15,6 +15,7 @@ pub struct Snapshot {
     pub note: String,
     pub big_value: String,
     pub readings: Vec<(String, String, bool)>,
+    pub reading_fractions: Vec<f32>,
     pub terminal_rows: Vec<String>,
     pub terminal_status: String,
     pub cursor: Option<(u16, u16)>,
@@ -179,3 +180,6 @@ fn inactive_timer_pumping_resumes_on_activation() {
 
 #[cfg(test)]
 mod scenarios;
+
+mod probes;
+mod snapshots;
