@@ -279,6 +279,36 @@ approved design without changing what it delivers.
   are derived from the session ID and the Wayland serial of the key event or
   focus configure, which both the compositor and the client already see.
 
+## Instance identity (owner request, 2026-12-04)
+
+Several instances will send at the same time: the VM and the Pi while
+debugging today, and more Pis later for parallel work. Every reading must say
+which instance sent it, so OpenObserve can filter and group by instance.
+
+- **`host.name` is the instance name** (OpenTelemetry's standard attribute;
+  OpenObserve shows it as `host_name`). It comes from the kernel command line
+  option `hatos.instance=NAME`, which Kudzu's launch recipes always set.
+  Names are 1–32 characters of `a-z`, `0-9` and `-`.
+- **Defaults on Kudzu**, overridable with `HATOS_INSTANCE=NAME`:
+  - QEMU: `qemu-<ssh port>`, for example `qemu-2222`. Parallel VMs already
+    need different forwarded SSH ports, so the default is unique.
+  - Pi deployed over UART: `pi3-<bridge serial>`, from the UART bridge's
+    USB serial number, lowercased (today `HATOS-UART0` gives `pi3-uart0`).
+    Each bench station has its own bridge, so adding Pis adds names
+    automatically.
+  - Pi booted from an SD card staged with `install-pi3-sd`: `pi3-sd` unless
+    `HATOS_INSTANCE` is set; set it when more than one SD-booted Pi runs.
+- Launch recipes refuse an invalid `HATOS_INSTANCE`. If the guest still sees
+  a missing or invalid name, it exports with `host.name = unnamed` and
+  prints one diagnostic, rather than losing the data.
+- The other identity attributes stay: `hatos.board` (`qemu` or `pi3`),
+  `hatos.session.id` (one per compositor start, so reboots of the same
+  instance are separable), `service.instance.id` (`<instance>/<pid>`, one
+  per process) and `service.name` (`hatos-compositor` or `hatos-ui`, with
+  `hatos.app` for the app).
+- Dashboards have an instance filter, and their charts group by
+  `host_name`.
+
 ## Left to the builder
 
 - Which mutual-TLS front end to use on Kudzu (for example a small Rust proxy

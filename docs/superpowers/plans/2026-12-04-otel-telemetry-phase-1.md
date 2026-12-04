@@ -18,6 +18,7 @@
 - Telemetry never blocks or panics the compositor or UI loop. Disabled (no `hatos.otel=`) means no thread is started and every call is a no-op.
 - No typed characters, note text, file names or file contents in any span name, attribute or metric label.
 - OpenObserve UI and API listen on `127.0.0.1:5080` only. The gateway listens on `127.0.0.1:4318` by default; `HATOS_OTEL_BIND=0.0.0.0:4318` for the Pi.
+- Every reading carries `host.name` = the instance name from `hatos.instance=` (1–32 chars of `a-z0-9-`). Kudzu defaults: `qemu-<ssh port>`, `pi3-<UART bridge USB serial, lowercased>` (today `pi3-uart0`), `pi3-sd` for SD-staged Pis; `HATOS_INSTANCE` overrides. See the spec's "Instance identity".
 - Kudzu LAN address `192.168.1.199` (reserved in DHCP). QEMU guests reach Kudzu as `10.0.2.2`.
 - OpenObserve image: `public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e`.
 - Retention 14 days (`ZO_COMPACT_DATA_RETENTION_DAYS=14`). OpenObserve's own usage reporting off (`ZO_TELEMETRY=false`).
@@ -41,28 +42,39 @@
 
 **Interfaces:**
 - Produces:
-  - `pub struct Config { pub endpoint: std::net::SocketAddr, pub run: RunKind, pub target: String, pub kernel: String }`
+  - `pub struct Config { pub endpoint: std::net::SocketAddr, pub instance: String, pub run: RunKind, pub target: String, pub kernel: String }`
   - `pub enum RunKind { Interactive, Smoke, Bench }` with `fn as_str(self) -> &'static str` returning `"interactive" | "smoke" | "bench"`
   - `pub fn Config::from_cmdline(cmdline: &str) -> Result<Option<Config>, ConfigError>`; `Ok(None)` when `hatos.otel=` is absent.
   - `pub const COMMIT: &str` = `option_env!("HATOS_BUILD_COMMIT").unwrap_or("unknown")`
-  - Command-line keys: `hatos.otel=IP:PORT`, `hatos.run=interactive|smoke|bench` (default `interactive`), `hatos.board=qemu|pi3` (default `qemu`), `hatos.kernel=rust|linux` (default `rust`).
+  - Command-line keys: `hatos.otel=IP:PORT`, `hatos.run=interactive|smoke|bench` (default `interactive`), `hatos.board=qemu|pi3` (default `qemu`), `hatos.kernel=rust|linux` (default `rust`), `hatos.instance=NAME` (1–32 chars of `a-z0-9-`; missing or invalid gives `instance = "unnamed"` and `ConfigWarning::Instance`, without disabling export).
+  - `pub fn Config::from_cmdline` returns `Result<Option<(Config, Vec<ConfigWarning>)>, ConfigError>`; callers print each warning once.
 
 - [ ] **Step 1: Write failing tests in `config.rs`**
 
 ```rust
 #[test] fn absent_option_is_disabled() { assert_eq!(Config::from_cmdline("rdinit=/init").unwrap(), None); }
 #[test] fn parses_endpoint_and_defaults() {
-    let c = Config::from_cmdline("x hatos.otel=10.0.2.2:4318 y").unwrap().unwrap();
+    let (c, _) = Config::from_cmdline("x hatos.otel=10.0.2.2:4318 y").unwrap().unwrap();
     assert_eq!(c.endpoint, "10.0.2.2:4318".parse().unwrap());
     assert_eq!((c.run, c.target.as_str(), c.kernel.as_str()), (RunKind::Interactive, "qemu", "rust"));
 }
 #[test] fn parses_run_board_kernel() {
-    let c = Config::from_cmdline("hatos.otel=192.168.1.199:4318 hatos.run=bench hatos.board=pi3 hatos.kernel=linux").unwrap().unwrap();
+    let (c, _) = Config::from_cmdline("hatos.otel=192.168.1.199:4318 hatos.run=bench hatos.board=pi3 hatos.kernel=linux").unwrap().unwrap();
     assert_eq!((c.run, c.target.as_str(), c.kernel.as_str()), (RunKind::Bench, "pi3", "linux"));
 }
 #[test] fn rejects_malformed_endpoint() {
     for bad in ["hatos.otel=", "hatos.otel=10.0.2.2", "hatos.otel=kudzu:4318", "hatos.otel=1.2.3.4:4318 hatos.otel=1.2.3.4:4319"] {
         assert!(Config::from_cmdline(bad).is_err(), "{bad}");
+    }
+}
+#[test] fn parses_instance() {
+    let (c, w) = Config::from_cmdline("hatos.otel=1.2.3.4:4318 hatos.instance=pi3-uart0").unwrap().unwrap();
+    assert_eq!((c.instance.as_str(), w.len()), ("pi3-uart0", 0));
+}
+#[test] fn bad_or_missing_instance_is_unnamed() {
+    for line in ["hatos.otel=1.2.3.4:4318", "hatos.otel=1.2.3.4:4318 hatos.instance=Pi_1", "hatos.otel=1.2.3.4:4318 hatos.instance=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        let (c, w) = Config::from_cmdline(line).unwrap().unwrap();
+        assert_eq!((c.instance.as_str(), w.len()), ("unnamed", 1), "{line}");
     }
 }
 #[test] fn rejects_unknown_run_kind() { assert!(Config::from_cmdline("hatos.otel=1.2.3.4:4318 hatos.run=x").is_err()); }
@@ -128,7 +140,7 @@
 - Produces:
   - `pub struct MtlsClient` implementing `opentelemetry_http::HttpClient`; `pub fn MtlsClient::new(tls_dir: &Path) -> io::Result<MtlsClient>` loading `ca.pem`, `client.pem`, `client.key`. Uses `ureq` with `rustls-no-provider`, `unversioned_rustls_crypto_provider(rustls_rustcrypto::provider())`, the CA as the only root, the client certificate, a 2 s connect and 5 s overall timeout. Blocking I/O inside `send_bytes` is acceptable: the SDK runs exporters on its own thread.
   - `pub fn Telemetry::init(service: &'static str, cmdline: &str, session: Option<SessionId>) -> Telemetry`: returns `disabled()` when `hatos.otel=` is absent, when the config is invalid, or when `/etc/hatos/syslog` cannot be loaded, printing one `HATOS otel: ...` line to stderr in the last two cases. Otherwise builds span and metric exporters with `.with_endpoint(format!("https://{endpoint}/v1/traces"))` and `/v1/metrics`, `BatchSpanProcessor` with `max_queue_size = 512`, `max_export_batch_size = 128`, `scheduled_delay = 5 s`, and a `PeriodicReader` every 10 s with delta temporality.
-  - Resource attributes: `service.name = service`, `service.version = COMMIT`, `service.instance.id = <pid>`, `hatos.session.id`, `hatos.run`, `hatos.board`, `hatos.kernel`.
+  - Resource attributes: `host.name = config.instance`, `service.name = service`, `service.version = COMMIT`, `service.instance.id = "<instance>/<pid>"`, `hatos.session.id`, `hatos.run`, `hatos.board`, `hatos.kernel`.
   - `pub fn Telemetry::init_from_proc(service: &'static str) -> Telemetry` reads `/proc/cmdline` and `session_from_env()` and calls `init`.
 
 - [ ] **Step 1: Write failing tests** (test certificates are generated at test time with the `openssl` CLI into a `tempfile` directory, mirroring `scripts/install-journal.sh`: CA, `server` with `IP:127.0.0.1`, `client`):
@@ -224,13 +236,13 @@
 - Modify: `scripts/build-rust-kernel.sh`, `scripts/build-qemu.sh` (export `HATOS_BUILD_COMMIT="$(git describe --always --dirty --abbrev=12)"` for the cargo build; embed `/etc/hatos/syslog/*` when telemetry is installed), `scripts/qemu-journal.sh` (also add `hatos.otel`), `justfile` (`boot-rust-kernel`, `boot-gui-rust`, `deploy-pi3`, `smoke-pi3`, `install-pi3-sd`, Linux boot recipes), smoke scripts' `-append` (add `hatos.run=smoke`), docs as in Task 5, `worklog.md`
 
 **Interfaces:**
-- `scripts/otel-env.sh <board>` prints `hatos.otel=<addr>:4318 hatos.clock_unix=<epoch> hatos.board=<board> hatos.kernel=<rust|linux>` where `<addr>` is `10.0.2.2` for `qemu` and `192.168.1.199` for `pi3`; prints nothing when `HATOS_OTEL=off` or `~/.config/hatos-openobserve/credentials.env` does not exist.
+- `scripts/otel-env.sh <board> [ssh-port|uart-port]` prints `hatos.otel=<addr>:4318 hatos.instance=<name> hatos.clock_unix=<epoch> hatos.board=<board> hatos.kernel=<rust|linux>`. `<name>` is `HATOS_INSTANCE` if set (exit 2 with a message if it is not 1–32 chars of `a-z0-9-`); otherwise `qemu-<ssh-port>` for `qemu`, `pi3-<serial>` for `pi3` with a UART port (the USB serial in the `/dev/serial/by-id/usb-..._<SERIAL>-if00` name, lowercased; `HATOS-UART0` → `pi3-uart0`), and `pi3-sd` for `pi3` without one where `<addr>` is `10.0.2.2` for `qemu` and `192.168.1.199` for `pi3`; prints nothing when `HATOS_OTEL=off` or `~/.config/hatos-openobserve/credentials.env` does not exist.
 - QEMU recipes append its output to `-append`. Pi recipes pass it through `HATOS_EXTRA_CMDLINE` when building `Image-slim` (already supported, see `docs/kernel-build.md`) and through `--cmdline-extra` for `install-pi3-sd`.
 
-- [ ] **Step 1:** Add a `tests/test_otel_env.py` (run by `just check-python`): with a fake `HOME` and no credentials it prints nothing; with credentials and board `pi3` it prints `hatos.otel=192.168.1.199:4318` and `hatos.board=pi3`; with `HATOS_OTEL=off` it prints nothing. Run — FAIL.
+- [ ] **Step 1:** Add a `tests/test_otel_env.py` (run by `just check-python`): with a fake `HOME` and no credentials it prints nothing; with credentials and board `pi3` plus the default UART port it prints `hatos.otel=192.168.1.199:4318`, `hatos.board=pi3` and `hatos.instance=pi3-uart0`; board `qemu` with port `2223` gives `hatos.instance=qemu-2223`; `HATOS_INSTANCE=pi3-b` overrides; `HATOS_INSTANCE=Bad_Name` exits 2; with `HATOS_OTEL=off` it prints nothing. Run — FAIL.
 - [ ] **Step 2:** Implement `otel-env.sh` and the recipe changes. Run the test — PASS.
-- [ ] **Step 3 (QEMU end to end):** `just gui`, type ten keys in Notes and press Super twice, then query OpenObserve for traces with `service_version` equal to `git describe --always --dirty --abbrev=12`. Expect `input.key` roots with three children and `app.switch` roots. Record the median `hatos.input.latency` in the worklog.
-- [ ] **Step 4 (Pi end to end):** `HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install` (once), `just deploy-pi3`, then type ten keys and switch apps through the HID injector (`hatos-hid-injector` skill). Expect the same spans with `hatos_board = pi3`. Record the medians and the per-stage split in the worklog; this is the first real data on the sluggishness.
+- [ ] **Step 3 (QEMU end to end):** `just gui`, type ten keys in Notes and press Super twice, then query OpenObserve for traces with `service_version` equal to `git describe --always --dirty --abbrev=12`. Expect `input.key` roots with three children and `app.switch` roots, all with `host_name = qemu-2222`. Record the median `hatos.input.latency` in the worklog.
+- [ ] **Step 4 (Pi end to end):** `HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install` (once), `just deploy-pi3`, then type ten keys and switch apps through the HID injector (`hatos-hid-injector` skill). Expect the same spans with `hatos_board = pi3` and `host_name = pi3-uart0`. With the QEMU GUI from Step 3 still running, confirm OpenObserve separates the two instances by `host_name`. Record the medians and the per-stage split in the worklog; this is the first real data on the sluggishness.
 - [ ] **Step 5 (overhead and fallback):** Repeat Step 4 with `HATOS_OTEL=off` and compare `just bench-ui`-style idle CPU on QEMU with and without telemetry; record both. Stop the gateway (`systemctl --user stop hatos-otel-gateway.service`), boot QEMU, confirm typing and switching still work and `HATOS otel` prints no repeated errors; restart the gateway.
-- [ ] **Step 6 (dashboard):** In the OpenObserve UI, build one dashboard with `hatos.input.latency` p50/p95 by `kind`, `hatos_board` and `service_version`, plus `hatos.ui.frame` p95 by app. Export it as JSON to `config/openobserve/dashboards/latency.json`, and make `install-telemetry.sh` import every file in that directory through OpenObserve's dashboard API (idempotent: replace by title).
+- [ ] **Step 6 (dashboard):** In the OpenObserve UI, build one dashboard with a `host_name` filter variable, `hatos.input.latency` p50/p95 by `kind`, `host_name` and `service_version`, plus `hatos.ui.frame` p95 by app. Export it as JSON to `config/openobserve/dashboards/latency.json`, and make `install-telemetry.sh` import every file in that directory through OpenObserve's dashboard API (idempotent: replace by title).
 - [ ] **Step 7:** Run `just check`, `just smoke-rust-gui`, `just smoke-telemetry`. Update docs, append the worklog, commit `feat(otel): enable telemetry in Kudzu launch recipes`. Fetch `origin/main`, merge if it moved, rerun checks, push the branch and open a PR.
