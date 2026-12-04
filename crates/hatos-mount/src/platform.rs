@@ -109,6 +109,7 @@ pub struct LinuxPlatform {
     mountinfo: PathBuf,
     swaps: PathBuf,
     sys_block: PathBuf,
+    sys_dev_block: PathBuf,
     dev: PathBuf,
 }
 
@@ -143,8 +144,16 @@ impl LinuxPlatform {
             mountinfo,
             swaps,
             sys_block,
+            sys_dev_block: "/sys/dev/block".into(),
             dev,
         }
+    }
+
+    /// Another `/sys/dev/block` (the `MAJOR:MINOR` index), for tests.
+    #[must_use]
+    pub fn with_sys_dev_block(mut self, sys_dev_block: PathBuf) -> Self {
+        self.sys_dev_block = sys_dev_block;
+        self
     }
 
     fn records(&self) -> io::Result<Vec<MountRecord>> {
@@ -197,8 +206,10 @@ pub(crate) struct MountCall {
 /// An ordinary mount passes every per-mount flag (`MS_RDONLY`, `MS_NOATIME`,
 /// `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`) in its one call. A bind ignores those
 /// at creation and inherits the source mount's flags, so a second
-/// `MS_BIND | MS_REMOUNT` call always sets exactly the requested flags (and so
-/// also clears an inherited one such as `noatime` from `/data`).
+/// `MS_BIND | MS_REMOUNT` call always sets exactly the requested flags. Linux
+/// keeps the inherited atime mode on a remount that names none, so the call
+/// always names one: `MS_NOATIME` when requested, else `MS_RELATIME` (the
+/// default of an ordinary mount). That clears a `noatime` inherited from `/data`.
 pub(crate) fn mount_plan(entry: &Entry) -> Vec<MountCall> {
     // HATOS: per-mount flags are applied to every mount, not just to remounted binds.
     let per_mount = entry.flags & !libc::MS_BIND;
@@ -210,6 +221,12 @@ pub(crate) fn mount_plan(entry: &Entry) -> Vec<MountCall> {
             data,
         }];
     }
+    // HATOS: name the atime mode; Linux preserves the source's when none is given.
+    let atime = if per_mount & libc::MS_NOATIME == 0 {
+        libc::MS_RELATIME
+    } else {
+        0
+    };
     vec![
         MountCall {
             fstype: entry.fstype.clone(),
@@ -218,7 +235,7 @@ pub(crate) fn mount_plan(entry: &Entry) -> Vec<MountCall> {
         },
         MountCall {
             fstype: entry.fstype.clone(),
-            flags: libc::MS_BIND | libc::MS_REMOUNT | per_mount,
+            flags: libc::MS_BIND | libc::MS_REMOUNT | per_mount | atime,
             data: None,
         },
     ]
@@ -371,14 +388,15 @@ impl Platform for LinuxPlatform {
         expected_label: Option<&str>,
         readonly: bool,
     ) -> io::Result<()> {
-        // HATOS: an alias such as /dev/disk/by-label/x names the kernel block
-        // device through its link target, so look the size up by that name.
-        let real = fs::canonicalize(dev)
+        // HATOS: identify the device by the opened node's st_rdev, through
+        // /sys/dev/block/MAJOR:MINOR, not by the node's file name.
+        let mut file = fs::File::open(dev)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dev.display())))?;
-        let name = real
-            .file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device has no name"))?;
-        let size_file = self.sys_block.join(name).join("size");
+        let rdev = file.metadata()?.rdev();
+        let size_file = self
+            .sys_dev_block
+            .join(format!("{}:{}", libc::major(rdev), libc::minor(rdev)))
+            .join("size");
         let sectors: u64 = fs::read_to_string(&size_file)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", size_file.display())))?
             .trim()
@@ -389,8 +407,6 @@ impl Platform for LinuxPlatform {
                     format!("{}: not a number", size_file.display()),
                 )
             })?;
-        let mut file = fs::File::open(dev)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dev.display())))?;
         check_ext4(
             &mut file,
             sectors.saturating_mul(512),

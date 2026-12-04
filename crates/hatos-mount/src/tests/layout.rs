@@ -194,27 +194,111 @@ fn a_linked_marker_is_refused_and_its_target_untouched() {
     assert!(ensure_layout(other.path(), &layout, &mut RealLayoutFs).is_err());
 }
 
+/// Names under `root`, sorted.
+fn names(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
 #[test]
-fn a_failed_publication_keeps_the_recorded_version() {
+fn a_fifo_marker_is_refused_without_blocking() {
+    let tmp = scratch();
+    let made = std::process::Command::new("mkfifo")
+        .arg(tmp.path().join(".hatos-layout"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let root = tmp.path().to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Without O_NONBLOCK the open would wait for a writer forever.
+    std::thread::spawn(move || {
+        let layout = parse_layout("version 2\n").unwrap();
+        let _ = tx.send(ensure_layout(&root, &layout, &mut RealLayoutFs));
+    });
+    let res = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("opening a FIFO marker must not block");
+    assert!(res.unwrap_err().to_string().contains("not a regular file"));
+}
+
+#[test]
+fn a_failed_rename_cleans_up_and_keeps_the_marker() {
+    let tmp = scratch();
+    let root = tmp.path();
+    // A non-empty directory is the destination: the temporary file is created,
+    // written and synced, and only the rename fails.
+    let marker = root.join(".hatos-layout");
+    fs::create_dir(&marker).unwrap();
+    fs::write(marker.join("keep"), "x").unwrap();
+    assert!(RealLayoutFs.write(&marker, "version 2\n").is_err());
+    assert_eq!(names(root), [".hatos-layout"]);
+    assert!(marker.join("keep").exists());
+    // A failure to even create the temporary file leaves nothing behind.
+    assert!(
+        RealLayoutFs
+            .write(&root.join("absent/.hatos-layout"), "version 2\n")
+            .is_err()
+    );
+    assert_eq!(names(root), [".hatos-layout"]);
+}
+
+#[test]
+fn publication_replaces_the_marker_with_no_leftovers() {
     let tmp = scratch();
     let root = tmp.path();
     fs::write(root.join(".hatos-layout"), "version 1\n").unwrap();
-    // The temporary name is taken by a directory: the write cannot start.
+    // A shared legacy temporary name is neither used nor disturbed.
     fs::create_dir(root.join(".hatos-layout.tmp")).unwrap();
     let layout = parse_layout("version 2\n").unwrap();
-    assert!(ensure_layout(root, &layout, &mut RealLayoutFs).is_err());
-    assert_eq!(
-        fs::read_to_string(root.join(".hatos-layout")).unwrap(),
-        "version 1\n"
-    );
-    // Once the obstacle is gone the marker is replaced in one step, and a
-    // stale temporary file from an interrupted run is cleared.
-    fs::remove_dir(root.join(".hatos-layout.tmp")).unwrap();
-    fs::write(root.join(".hatos-layout.tmp"), "stale").unwrap();
     ensure_layout(root, &layout, &mut RealLayoutFs).unwrap();
     assert_eq!(
         fs::read_to_string(root.join(".hatos-layout")).unwrap(),
         "version 2\n"
     );
-    assert!(!root.join(".hatos-layout.tmp").exists());
+    assert_eq!(names(root), [".hatos-layout", ".hatos-layout.tmp"]);
+}
+
+#[test]
+fn concurrent_publishers_never_share_a_temporary_file() {
+    let tmp = scratch();
+    let root = tmp.path().to_owned();
+    fs::write(root.join(".hatos-layout"), "version 0\n").unwrap();
+    let handles: Vec<_> = (1..=8_u32)
+        .map(|v| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    RealLayoutFs
+                        .write(&root.join(".hatos-layout"), &format!("version {v}\n"))
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    // Always a complete, well-formed marker, and no temporary left over.
+    let text = fs::read_to_string(root.join(".hatos-layout")).unwrap();
+    let v: u32 = text
+        .strip_prefix("version ")
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or_else(|| panic!("torn marker {text:?}"));
+    assert!((1..=8).contains(&v));
+    assert_eq!(names(&root), [".hatos-layout"]);
+}
+
+#[test]
+fn a_concurrent_newer_marker_is_not_overwritten() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    // The marker already holds a newer version when this run publishes.
+    fs::write(&marker, "version 5\n").unwrap();
+    RealLayoutFs.write(&marker, "version 3\n").unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "version 5\n");
+    assert_eq!(names(tmp.path()), [".hatos-layout"]);
 }

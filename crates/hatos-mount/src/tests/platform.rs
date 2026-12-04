@@ -65,7 +65,8 @@ fn tree(mountinfo: &str, swaps: &str) -> Tree {
         root.join("swaps"),
         root.join("sys"),
         root.join("dev"),
-    );
+    )
+    .with_sys_dev_block(root.join("sysdev"));
     Tree { _tmp: tmp, p, root }
 }
 
@@ -166,16 +167,18 @@ fn linux_platform_mkdir_and_failing_syscalls() {
 fn linux_platform_checks_a_block_node() {
     let mut t = tree("", "");
     let img = ext4_image(&t.root, "hatos-data");
-    fs::create_dir_all(t.root.join("sys/node")).unwrap();
+    // A regular file has st_rdev 0, so its sysfs entry is 0:0.
+    let size = t.root.join("sysdev/0:0/size");
+    fs::create_dir_all(size.parent().unwrap()).unwrap();
     let node = t.root.join("dev/node");
     fs::copy(&img, &node).unwrap();
-    fs::write(t.root.join("sys/node/size"), "32768\n").unwrap(); // 16 MiB in sectors
+    fs::write(&size, "32768\n").unwrap(); // 16 MiB in sectors
     t.p.check_ext4(&node, Some("hatos-data"), false).unwrap();
     let err = t.p.check_ext4(&node, Some("other"), false).unwrap_err();
     assert!(err.to_string().contains("does not match"), "{err}");
-    fs::write(t.root.join("sys/node/size"), "8\n").unwrap();
+    fs::write(&size, "8\n").unwrap();
     assert!(t.p.check_ext4(&node, None, false).is_err());
-    fs::write(t.root.join("sys/node/size"), "junk\n").unwrap();
+    fs::write(&size, "junk\n").unwrap();
     assert!(t.p.check_ext4(&node, None, false).is_err());
     assert!(
         t.p.check_ext4(&t.root.join("dev/absent"), None, false)
@@ -261,7 +264,7 @@ fn bind_mount_sets_exactly_the_requested_flags() {
             ("mount /home".to_owned(), libc::MS_BIND, None),
             (
                 "mount /home".to_owned(),
-                libc::MS_BIND | libc::MS_REMOUNT,
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RELATIME,
                 None
             ),
         ]
@@ -271,7 +274,13 @@ fn bind_mount_sets_exactly_the_requested_flags() {
     mount_entry(&mut sys, Path::new("/data/home"), &flagged).unwrap();
     assert_eq!(
         sys.calls[1].1,
-        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_RELATIME
+    );
+    // An entry that asks for noatime gets exactly that, not relatime.
+    let noatime = entry("/data/home /home none bind,noatime 0 0\n");
+    assert_eq!(
+        mount_plan(&noatime)[1].flags,
+        libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOATIME
     );
 }
 
@@ -305,8 +314,9 @@ fn failed_flag_remount_undoes_the_new_bind() {
     );
 }
 
-/// A model of the kernel's flag bookkeeping: a new bind inherits the flags of
-/// the mount it was made from, and a bind remount replaces them.
+/// A model of the kernel's flag bookkeeping (`do_mount`): a new bind inherits
+/// the flags of the mount it was made from; a remount replaces the per-mount
+/// flags, except that it keeps the existing atime mode when it names none.
 #[derive(Default)]
 struct KernelModel {
     flags: std::collections::BTreeMap<std::path::PathBuf, libc::c_ulong>,
@@ -316,8 +326,14 @@ impl MountSys for KernelModel {
     fn mount(&mut self, source: &Path, target: &Path, call: &MountCall) -> io::Result<()> {
         let per_mount =
             libc::MS_RDONLY | libc::MS_NOATIME | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        let atime_named = libc::MS_NOATIME | libc::MS_RELATIME | libc::MS_STRICTATIME;
         let have = if call.flags & libc::MS_REMOUNT != 0 {
-            call.flags & per_mount
+            let kept = if call.flags & atime_named == 0 {
+                self.flags.get(target).copied().unwrap_or(0) & libc::MS_NOATIME
+            } else {
+                call.flags & libc::MS_NOATIME
+            };
+            (call.flags & per_mount & !libc::MS_NOATIME) | kept
         } else if call.flags & libc::MS_BIND != 0 {
             self.flags
                 .iter()
@@ -389,14 +405,22 @@ fn shipped_fstab_mounts_match_on_the_second_run() {
 }
 
 #[test]
-fn check_ext4_finds_the_size_through_a_device_alias() {
+fn check_ext4_identifies_the_device_by_rdev_not_by_name() {
     let mut t = tree("", "");
     let img = ext4_image(&t.root, "hatos-data");
+    // The node's name matches a decoy sysfs entry that is far too small; the
+    // real geometry is under the node's major:minor (0:0 for a regular file).
     fs::create_dir_all(t.root.join("sys/mmcblk0p9")).unwrap();
-    fs::write(t.root.join("sys/mmcblk0p9/size"), "32768\n").unwrap();
-    let node = t.root.join("dev/mmcblk0p9");
+    fs::write(t.root.join("sys/mmcblk0p9/size"), "8\n").unwrap();
+    fs::create_dir_all(t.root.join("sysdev/0:0")).unwrap();
+    fs::write(t.root.join("sysdev/0:0/size"), "32768\n").unwrap();
+    let node = t.root.join("dev/some-other-name");
     fs::copy(&img, &node).unwrap();
-    let alias = t.root.join("dev/by-label-hatos-data");
+    let alias = t.root.join("dev/mmcblk0p9");
     std::os::unix::fs::symlink(&node, &alias).unwrap();
+    t.p.check_ext4(&node, Some("hatos-data"), false).unwrap();
     t.p.check_ext4(&alias, Some("hatos-data"), false).unwrap();
+    // No entry for the node's major:minor: refused, whatever its name.
+    fs::remove_dir_all(t.root.join("sysdev/0:0")).unwrap();
+    assert!(t.p.check_ext4(&alias, None, false).is_err());
 }

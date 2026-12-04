@@ -5,6 +5,8 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::ParseError;
@@ -156,10 +158,11 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn read(&self, p: &Path) -> io::Result<Option<String>> {
-        // HATOS: the marker must be a regular file; a link could point anywhere.
+        // HATOS: the marker must be a regular file; a link could point anywhere,
+        // and O_NONBLOCK keeps a FIFO in its place from blocking the open.
         let file = match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(p)
         {
             Ok(f) => f,
@@ -178,26 +181,29 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn write(&mut self, p: &Path, text: &str) -> io::Result<()> {
-        // HATOS: publish atomically (temporary file in the same directory,
-        // synced, then renamed) so an interrupted write keeps the old marker.
-        let mut tmp = p.as_os_str().to_owned();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
+        // HATOS: publish atomically (a uniquely named temporary file in the
+        // same directory, synced, then renamed) so an interrupted write keeps
+        // the old marker and concurrent publishers never share a temporary.
+        let (tmp, mut file) = create_unique_tmp(p)?;
         let published = file
             .write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&tmp, p));
+            .and_then(|()| {
+                // A concurrent run may have published a version at least as
+                // new while this one wrote; the version only ever grows.
+                let ours = recorded_version(text);
+                let current = self
+                    .read(p)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(recorded_version);
+                if ours.is_some() && current >= ours {
+                    fs::remove_file(&tmp)
+                } else {
+                    fs::rename(&tmp, p)
+                }
+            });
         if published.is_err() {
             let _ = fs::remove_file(&tmp);
         }
@@ -208,6 +214,37 @@ impl LayoutFs for RealLayoutFs {
         }
         Ok(())
     }
+}
+
+/// A fresh temporary file next to `p`: `{name}.tmp.{pid}.{nanos}.{n}`,
+/// created exclusively, so no two publishers (or runs) share one.
+fn create_unique_tmp(p: &Path) -> io::Result<(PathBuf, fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut last = io::Error::other("no temporary name");
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let mut name = p.as_os_str().to_owned();
+        name.push(format!(
+            ".tmp.{}.{nanos}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp = PathBuf::from(name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
 }
 
 fn not_regular(p: &Path, e: &io::Error) -> io::Error {

@@ -67,8 +67,8 @@ block node (read-only; allowed on both kernels) and refuses, with a
 - the `metadata_csum` checksum does not match (`run just sd-fsck`);
 - the label differs from the `LABEL=` spec;
 - `s_blocks_count × block size` is larger than the partition (size from
-  `/sys/class/block/{name}/size`, where `{name}` is the kernel name of the
-  opened device: a `/dev/...` alias is followed to it);
+  `/sys/dev/block/{major}:{minor}/size`, from the `st_rdev` of the opened
+  node, so the node's file name does not matter);
 - the features are outside the shared HATOS format plus `recover`, or
   `metadata_csum`/`extents`/`filetype`/`has_journal` are missing (a volume
   without a journal is refused);
@@ -97,8 +97,12 @@ for `/data` is mounted or matched, and before the binds run, `ensure_layout`
 creates every missing directory with its mode, never changes an existing one,
 and writes `/data/.hatos-layout` (`version N`) only when the version grows. The
 marker must be a regular file (a link is refused, never followed) and is
-replaced atomically (temporary file in `/data`, synced, renamed), so an
-interrupted write keeps the old version. The layout parser returns
+replaced atomically (a uniquely named temporary file in `/data`, synced,
+renamed), so an interrupted write keeps the old version and concurrent runs
+never share a temporary file. It is opened non-blocking, so a FIFO in its place
+is refused instead of hanging. A run that finds a version at least as new just
+before renaming drops its own file. A crash can leave a
+`.hatos-layout.tmp.*` file behind; it is harmless and never reused. The layout parser returns
 `ParseError` like the fstab parser. It
 logs `HATOS mount: data layout v{N} ({k} directories created)`. A layout change
 bumps the version and only adds directories.
@@ -134,7 +138,9 @@ to make no mount, swapon or mkdir calls. The superblock tests use real
 - Every ordinary mount passes `ro`, `nosuid`, `nodev`, `noexec` and `noatime`
   to `mount(2)`. A bind inherits the source mount's flags, so each new bind is
   followed by one `MS_BIND|MS_REMOUNT` call that sets exactly the requested
-  flags (clearing `noatime` inherited from `/data`); when that call fails the
+  flags. Linux keeps the inherited atime mode on a remount that names none, so
+  that call always names one (`MS_NOATIME` as requested, else `MS_RELATIME`),
+  which clears the `noatime` inherited from `/data`; when that call fails the
   new bind is unmounted again. This remount applies to a mount this run just
   made, never to one found during inspection. The Rust kernel has no bind or
   remount support yet; these paths are verified on a model of the flag

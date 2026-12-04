@@ -1182,3 +1182,12 @@ The review of `ccdc9fc` found real problems in the production mount path; all fi
 - **Journal.** The superblock check now requires `has_journal`; the crate README promised it. `hatos-image`'s probe does not require it (it fails later reading the journal); left as is.
 - Smaller: the geometry lookup follows a device alias to the kernel name; tmpfs `mode=` compares as octal; `parse_layout` returns `ParseError`; test fixtures moved to `build/fixtures/hatos-mount-tests/`.
 - The Rust kernel has no `MS_BIND`/`MS_REMOUNT` support (no match in `kernel/`), so the bind paths are only exercised on a model until the kernel plan lands.
+
+### 2026-12-04 — `hatos-mount`: review round 2 fixes
+
+Re-review of the round 1 fixes found four open items (this refines the round 1 entry; it is not rewritten).
+
+- **Atime on bind remounts.** Linux (`do_mount`, "the default atime for remount is preservation") keeps the inherited atime mode when a remount names none, so the round 1 `MS_BIND|MS_REMOUNT` left `noatime` on the plain binds of `/data` and a second run reported a conflict. The remount now names the mode: `MS_NOATIME` when requested, else `MS_RELATIME`. The kernel model in the tests now preserves atime on an unnamed remount; with the old plan `shipped_fstab_mounts_match_on_the_second_run` fails (checked by reverting the fix).
+- **Marker FIFO.** The marker is opened `O_NOFOLLOW|O_NONBLOCK`, so a FIFO in its place is refused instead of blocking PID-1-adjacent boot code. Tested with a real FIFO under a timeout.
+- **Marker publication.** The shared `.hatos-layout.tmp` let one run rename another's half-written file. Each run now creates `.hatos-layout.tmp.{pid}.{nanos}.{n}` exclusively, and re-reads the marker just before the rename, dropping its file when a version at least as new is already there. Tested with 8 writer threads, a failed rename (destination is a directory) and a newer concurrent marker. The recheck narrows the window, it is not a lock; a crash leaves a unique stale temp file.
+- **Device geometry.** `check_ext4` identifies the block device by the opened node's `st_rdev` through `/sys/dev/block/MAJOR:MINOR/size`, not by file name. The test uses a node whose name matches a decoy sysfs entry with the wrong size.
