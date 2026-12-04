@@ -1117,3 +1117,17 @@ The task review (codex gpt-6.2-sol) of commit `cbf6ede` found two Critical and n
 - **Tool gates (I9).** `make_ext4` and `fsck_real` now check `mke2fs`, `debugfs` and `e2fsck` for 1.47.x at the public entry points before changing anything (`fsck --rollback` runs no tool and skips the gate).
 - **Minor.** The host-profile test now sets a competing `MKE2FS_CONFIG` in the environment of its own nextest process and checks the volume still has the exact masks. The brief's `Cargo.toml` members edit needs no hunk: the existing `crates/*` glob already includes both crates.
 - **Verification.** `cargo nextest run --locked -p hatos-fsprobe -p hatos-image`: 111 passed (was 92); clippy `-D warnings`, `cargo fmt --check` and `just check-no-c` clean. `just coverage` new-line figures (lcov, includes test code): `hatos-fsprobe` 168/190 = 88.4%, `hatos-image` 1,971/2,112 = 93.3%.
+
+---
+
+## 2026-12-04 — Task 1 fix round 2: re-review findings on `hatos-image`
+
+The scoped re-review (codex gpt-6.2-sol) of `fc42382` left I4, I5 and I9 open and added two Important findings. This entry refines the "fix round 1" entry above; nothing earlier is edited.
+
+- **I4 (own-pid staging).** Round 1 locked dead-pid staging files before unlinking them but removed this process's own `.fsck-<pid>` and `.p4` unlocked. They are now locked first and unlinked under the lock; a leftover another open file description holds is an error ("held by another process"), and `Staging::owned` keeps the final cleanup from removing a name this run never verified as its own. A symlink or hard-link alias of the image under a staging name is just unlinked (the image lock is ours; removing a name never writes the inode).
+- **I5 (fixture bounds).** The superblock edits reach byte 2047 of p4, but only `p4.end() <= file length` was checked, and the MBR decoder accepts a two-sector p4. `corrupt-for-test` now refuses a p4 under 2048 bytes.
+- **I9 (debugfs diagnostics).** debugfs 1.47.4 exits 0 after `sif / bogus 5` and prints `sif: invalid field specifier: bogus`, which none of the parser's markers matched, so a later valid edit was copied back. The parser now also treats any non-echo line of the form `<lowercase command>: <message>` as a failure.
+- **FAT normalization.** The rewrite of fatfs's `.`/`..` entries scanned every data cluster, so a boot file whose payload began with the same 128 bytes was rewritten. It now walks the directory entries from the root and touches only the first cluster of real subdirectories. A volume too small for FAT32 (fatfs lays 16 MiB out as FAT12/16 whatever type is asked) is left alone.
+- **Fixed order.** p4 was probed in planning, before slot and list validation. `plan_locked` now only decides; `write_locked` validates every input and list, then probes p4 for an update. In `run_build` the lists and boot inputs are validated, and the three slot images built, before the probe (p4 is still never built before it).
+- **Tests.** One failing-first regression per finding: `own_pid_staging_held_by_another_description_is_not_removed`, `corrupt_for_test_refuses_a_p4_too_small_for_a_superblock`, `a_script_that_fails_one_command_then_edits_changes_nothing` (plus parser cases in `debugfs_exit_zero_does_not_hide_a_failed_command`), `fat_normalization_leaves_file_payload_clusters_alone`, `inputs_are_validated_before_p4_is_probed`. 116 tests pass.
+

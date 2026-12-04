@@ -464,6 +464,84 @@ mod positive {
     }
 
     #[test]
+    fn own_pid_staging_held_by_another_description_is_not_removed() {
+        let env = fixture("fsck-own-held");
+        let image = env.image().to_path_buf();
+        let before = hash_of(&image);
+        for suffix in [
+            format!(".fsck-{}.p4", std::process::id()),
+            format!(".fsck-{}", std::process::id()),
+        ] {
+            let leftover = with(&image, &suffix);
+            fs::write(&leftover, "someone else's work").unwrap();
+            let holder = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&leftover)
+                .unwrap();
+            ofd_lock(&holder, libc::F_WRLCK, 0, 0);
+            for mode in [RepairMode::Repair, RepairMode::Check] {
+                let tag = Cell::new(0);
+                let modes = std::cell::RefCell::new(Vec::new());
+                let e = fsck(&image, mode, repairer(&tag, &modes), &mut RealFs).unwrap_err();
+                assert!(e.to_string().contains("held by another process"), "{e}");
+                assert!(modes.borrow().is_empty(), "the checker never ran");
+            }
+            assert_eq!(fs::read(&leftover).unwrap(), b"someone else's work");
+            assert_eq!(hash_of(&image), before);
+            drop(holder);
+            // Once the holder is gone the leftover is abandoned and removed.
+            let tag = Cell::new(0);
+            let modes = std::cell::RefCell::new(Vec::new());
+            fsck(
+                &image,
+                RepairMode::Check,
+                repairer(&tag, &modes),
+                &mut RealFs,
+            )
+            .unwrap();
+            assert!(!leftover.exists(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn corrupt_for_test_refuses_a_p4_too_small_for_a_superblock() {
+        let env = env("corrupt-tiny");
+        env.build().unwrap();
+        // A table whose p4 is two sectors, in a file with plenty of bytes after it.
+        let mut parts = env.parts;
+        parts[3].sectors = 2;
+        let tiny = env.dir.path("tiny.img");
+        let mut bytes = vec![0xab_u8; usize::try_from(parts[3].offset() + 8192).unwrap()];
+        bytes[..512].copy_from_slice(&crate::mbr::encode_mbr(&parts, 7));
+        fs::write(&tiny, bytes).unwrap();
+        let before = hash_of(&tiny);
+        for op in [
+            CorruptOp::ErrorState,
+            CorruptOp::GrowBlocks,
+            CorruptOp::TearSuperblock,
+        ] {
+            let e = corrupt_for_test(&tiny, &op).unwrap_err();
+            assert!(e.to_string().contains("too small"), "{op:?}: {e}");
+            assert_eq!(hash_of(&tiny), before, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_that_fails_one_command_then_edits_changes_nothing() {
+        let env = env("corrupt-partial");
+        env.build().unwrap();
+        let before = hash_of(env.image());
+        let script = env.dir.path("partial.script");
+        // The first command fails (debugfs prints `sif: invalid field specifier: bogus`
+        // and still exits 0); the second is a valid edit that must not be copied back.
+        fs::write(&script, "sif / bogus 5\nsif / uid 1234\n").unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+        assert!(e.to_string().contains("invalid field specifier"), "{e}");
+        assert_eq!(hash_of(env.image()), before);
+    }
+
+    #[test]
     fn fsck_check_never_writes() {
         let env = fixture("fsck-check");
         let image = env.image().to_path_buf();

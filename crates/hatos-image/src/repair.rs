@@ -254,13 +254,40 @@ fn remove_stale_staging(image: &Path) -> io::Result<()> {
 }
 
 /// Remove this process's own leftovers (`{image}.fsck-<mypid>` and its `.p4`).
-/// The caller holds the image lock, and a live process owns its pid exclusively,
-/// so anything under these names is abandoned (a reused pid, or an earlier call
-/// in this process that crashed).
-fn remove_own_staging(staging: &Staging) {
+/// A live process owns its pid, so a leftover is normally abandoned (a reused
+/// pid, or an earlier call in this process that crashed) — but each one is
+/// locked first and stays locked until it is unlinked, so a file another open
+/// file description still holds is never removed from under it. A held leftover
+/// is an error, and this run then owns no staging name (see [`Staging::owned`]).
+fn remove_own_staging(image: &Path, staging: &mut Staging) -> io::Result<()> {
+    let image_id = fs::metadata(image).map(|m| (m.dev(), m.ino()))?;
     for path in [&staging.clone, &staging.p4] {
-        let _ = fs::remove_file(path);
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        // A symlink, a non-file, or another name of the image itself (which this
+        // run has locked) is not anyone's staging file: removing the name never
+        // touches the inode behind it.
+        let alias =
+            !meta.is_file() || fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == image_id);
+        if alias {
+            fs::remove_file(path)?;
+            continue;
+        }
+        let guard = lock_image(path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "staging file {} is held by another process: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        fs::remove_file(path)?;
+        drop(guard);
     }
+    staging.owned = true;
+    Ok(())
 }
 
 /// Pending rollback links: `{image}.pre-fsck.new-<pid>`.
@@ -389,10 +416,17 @@ struct Staging {
     link: PathBuf,
     linked: bool,
     published: bool,
+    /// Set once the clone and `.p4` names were verified free (or removed under
+    /// their lock): until then they may belong to someone else, so cleanup
+    /// removes nothing.
+    owned: bool,
 }
 
 impl Staging {
     fn cleanup(&self) {
+        if !self.owned {
+            return;
+        }
         let _ = fs::remove_file(&self.p4);
         if !self.published {
             let _ = fs::remove_file(&self.clone);
@@ -426,6 +460,7 @@ pub fn fsck(
         link: with_suffix(image, &format!(".pre-fsck.new-{pid}")),
         linked: false,
         published: false,
+        owned: false,
     };
     let result = fsck_locked(
         image,
@@ -453,7 +488,7 @@ fn fsck_locked(
 ) -> io::Result<RepairOutcome> {
     // Step 1: stale staging files, then (not for --check) an interrupted publication.
     remove_stale_staging(image)?;
-    remove_own_staging(staging);
+    remove_own_staging(image, staging)?;
     let mut notice = None;
     if mode == RepairMode::Check {
         if !pending_links(image)?.is_empty() {

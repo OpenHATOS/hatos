@@ -130,6 +130,56 @@ mod positive {
     }
 
     #[test]
+    fn fat_normalization_leaves_file_payload_clusters_alone() {
+        let dir = TestDir::new("fatpayload");
+        // A payload whose first 128 bytes look exactly like a fatfs directory's
+        // first four entries (long `.`, short `.`, long `..`, short `..`).
+        let mut look_alike = vec![0_u8; 128];
+        look_alike[0] = 0x41;
+        look_alike[1] = b'.';
+        look_alike[11] = 0x0f;
+        look_alike[32..43].copy_from_slice(b".          ");
+        look_alike[43] = 0x10;
+        look_alike[64] = 0x41;
+        look_alike[65] = b'.';
+        look_alike[67] = b'.';
+        look_alike[75] = 0x0f;
+        look_alike[96..107].copy_from_slice(b"..         ");
+        look_alike[107] = 0x10;
+        look_alike[52..54].copy_from_slice(&[9, 9]);
+        let mut payload = look_alike.clone();
+        payload.extend(vec![0x5a_u8; 20_000]);
+        let src = dir.path("payload.bin");
+        fs::write(&src, &payload).unwrap();
+        let top = dir.path("top.bin");
+        fs::write(&top, &payload).unwrap();
+        let files = vec![
+            ("overlays/payload.bin".to_owned(), src),
+            ("top.bin".to_owned(), top),
+        ];
+        let out = dir.path("boot.img");
+        write_fat32(&out, 64 * MIB, "HATOS-BOOT", &files).unwrap();
+        let file = File::open(&out).unwrap();
+        for (name, _) in &files {
+            assert_eq!(
+                read_fat_file(&file, 0, 64 * MIB, name).unwrap(),
+                payload,
+                "{name} must be byte-identical"
+            );
+        }
+        let check = std::process::Command::new("fsck.fat")
+            .arg("-n")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stdout)
+        );
+    }
+
+    #[test]
     fn fat32_volume_has_type_label_and_files() {
         let dir = TestDir::new("fat");
         let source = dir.path("kernel.src");
@@ -483,6 +533,21 @@ mod negative {
             ext4::debugfs_script_failure("debugfs: x\ndebugfs: Command not found x\n").is_none()
         );
         assert!(ext4::debugfs_script_failure("Command not found x\n").is_some());
+        // A command's own diagnostic, which has none of the markers above.
+        assert_eq!(
+            ext4::debugfs_script_failure(
+                "debugfs: sif / bogus 5\nsif: invalid field specifier: bogus\ndebugfs: sif / uid 0\n"
+            )
+            .as_deref(),
+            Some("sif: invalid field specifier: bogus")
+        );
+        // Ordinary output is not a diagnostic.
+        assert!(
+            ext4::debugfs_script_failure(
+                "debugfs: stat /a\nInode: 12   Type: regular    Mode:  0644\nFast link dest: \"x: y\"\n"
+            )
+            .is_none()
+        );
     }
 
     #[test]

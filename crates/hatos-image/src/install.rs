@@ -234,15 +234,14 @@ pub(crate) fn write_slots(
     Ok(())
 }
 
-/// What the locked image allows.
+/// What the locked image allows (the fixed order's `decide` step; p4 is probed
+/// later, after every input is validated).
 fn plan_locked(
     parts: &[Partition; 4],
     lock: &ImageLock,
     size: u64,
     reset: bool,
     created: bool,
-    data_label: &str,
-    warn: &mut dyn FnMut(&str),
 ) -> io::Result<Plan> {
     let file = lock.file();
     let len = file.metadata()?.len();
@@ -263,23 +262,35 @@ fn plan_locked(
             lock.path().display()
         )));
     }
-    if plan == Plan::Update {
-        let id = probe_data(file, &parts[3])?;
-        match check_data_identity_for(&id, &parts[3], data_label) {
-            Ok(Some(warning)) => warn(&warning.to_string()),
-            Ok(None) => {}
-            Err(refusal) => {
-                return Err(invalid(format!(
-                    "HATOS image {} refused: {refusal}",
-                    lock.path().display()
-                )));
-            }
-        }
-    }
     Ok(plan)
 }
 
-/// Validate the inputs, build p4 when the plan needs it, and write.
+/// For an update, probe and check p4 (refusal stops here; warnings print).
+fn probe_for_update(
+    parts: &[Partition; 4],
+    lock: &ImageLock,
+    plan: &Plan,
+    data_label: &str,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<()> {
+    if *plan != Plan::Update {
+        return Ok(());
+    }
+    let id = probe_data(lock.file(), &parts[3])?;
+    match check_data_identity_for(&id, &parts[3], data_label) {
+        Ok(Some(warning)) => warn(&warning.to_string()),
+        Ok(None) => {}
+        Err(refusal) => {
+            return Err(invalid(format!(
+                "HATOS image {} refused: {refusal}",
+                lock.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the inputs, probe p4 for an update, build p4 when the plan needs it, and write.
 fn write_locked(
     parts: &[Partition; 4],
     lock: &ImageLock,
@@ -287,9 +298,11 @@ fn write_locked(
     size: u64,
     inputs: &Inputs,
     make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
     let file = lock.file();
     let slots = validate_inputs(parts, inputs)?;
+    probe_for_update(parts, lock, plan, &inputs.data_label, warn)?;
     match plan {
         Plan::Update => {
             // p4 is not in the list the write loop receives.
@@ -344,7 +357,7 @@ fn undo_create(lock: &ImageLock, created: bool) {
 /// against an explicit partition table, reporting warnings through `warn`.
 ///
 /// Fixed order: lock → read the existing MBR and length → [`decide_with`] →
-/// for an update, probe and check p4 → validate every input and list → for a
+/// validate every input and list → for an update, probe and check p4 → for a
 /// create or reset, build the data partition → write. An update writes
 /// p1–p3 only: the write loop never receives p4.
 ///
@@ -360,8 +373,8 @@ pub fn install_with(
     warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
     let (lock, created) = open_locked(image)?;
-    let result = plan_locked(parts, &lock, size, reset, created, &inputs.data_label, warn)
-        .and_then(|plan| write_locked(parts, &lock, &plan, size, inputs, make_data));
+    let result = plan_locked(parts, &lock, size, reset, created)
+        .and_then(|plan| write_locked(parts, &lock, &plan, size, inputs, make_data, warn));
     if result.is_err() {
         undo_create(&lock, created);
     }
@@ -420,7 +433,8 @@ impl BuildArgs {
 /// Build every slot image next to the image and install them.
 ///
 /// The image lock is taken first and held to the end, so a refusal (a held
-/// lock, a foreign partition table or data partition) costs no build. The slot
+/// lock or a foreign partition table) costs no build; the lists and boot
+/// inputs are validated before p4 is probed. The slot
 /// images are temporary files beside the image, never in `/tmp`.
 ///
 /// # Errors
@@ -441,16 +455,8 @@ pub fn run_build(
     fs::create_dir_all(work_dir)?;
     let (lock, created) = open_locked(&args.image)?;
     let result = (|| {
-        let plan = plan_locked(
-            parts,
-            &lock,
-            size,
-            args.reset,
-            created,
-            &args.data_label,
-            warn,
-        )?;
-        build_and_write(args, parts, size, journal_mib, work_dir, &lock, &plan)
+        let plan = plan_locked(parts, &lock, size, args.reset, created)?;
+        build_and_write(args, parts, size, journal_mib, work_dir, &lock, &plan, warn)
     })();
     if result.is_err() {
         undo_create(&lock, created);
@@ -458,6 +464,10 @@ pub fn run_build(
     result
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lock, plan and warning sink all come from run_build"
+)]
 fn build_and_write(
     args: &BuildArgs,
     parts: &[Partition; 4],
@@ -466,6 +476,7 @@ fn build_and_write(
     work_dir: &Path,
     lock: &ImageLock,
     plan: &Plan,
+    warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
     let root_entries = read_list(&args.rootfs_list)?;
     check_root_entries(&root_entries)?;
@@ -516,5 +527,5 @@ fn build_and_write(
         ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
         Ok(data_path)
     };
-    write_locked(parts, lock, plan, size, &inputs, make_data)
+    write_locked(parts, lock, plan, size, &inputs, make_data, warn)
 }

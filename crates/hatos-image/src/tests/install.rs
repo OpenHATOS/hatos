@@ -555,6 +555,48 @@ mod negative {
     }
 
     #[test]
+    fn inputs_are_validated_before_p4_is_probed() {
+        // A p4 that would warn (needs recovery) must stay silent when an input is bad.
+        let env = env("order-warn");
+        env.build().unwrap();
+        edit_superblock(&env, |sb| sb[0x3a] |= 2);
+        let before = env.hash();
+        let mut inputs = fake_inputs(&env);
+        fs::write(env.dir.path("bad.list"), "garbage line\n").unwrap();
+        inputs.rootfs_list = env.dir.path("bad.list");
+        let mut warnings = Vec::new();
+        let e = install_with(
+            &env.parts,
+            env.image(),
+            env.size,
+            false,
+            &inputs,
+            fake_data(&env),
+            &mut |w| warnings.push(w.to_owned()),
+        )
+        .unwrap_err();
+        assert!(!e.to_string().contains("refused"), "{e}");
+        assert!(
+            warnings.is_empty(),
+            "no p4 warning before input errors: {warnings:?}"
+        );
+        assert_eq!(env.hash(), before);
+        // A p4 that would be refused: the input error comes first, in both install paths.
+        let foreign = super::super::support::env("order-foreign");
+        foreign.build().unwrap();
+        corrupt_for_test(foreign.image(), &CorruptOp::GrowBlocks).unwrap();
+        let mut inputs = fake_inputs(&foreign);
+        inputs.rootfs_list = env.dir.path("bad.list");
+        let e = run_install(&foreign, false, &inputs).unwrap_err();
+        assert!(!e.to_string().contains("larger than partition 4"), "{e}");
+        let mut bad = foreign.args.clone();
+        bad.rootfs_list = env.dir.path("bad.list");
+        let e = run_build(&bad, &foreign.parts, foreign.size, 4, &mut |_| {}).unwrap_err();
+        assert!(!e.to_string().contains("larger than partition 4"), "{e}");
+        assert!(!e.to_string().contains("refused"), "{e}");
+    }
+
+    #[test]
     fn p4_with_a_bad_checksum_is_refused_naming_sd_fsck() {
         let env = env("badsum");
         env.build().unwrap();

@@ -59,7 +59,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 - `lock` holds the image lock for a number of seconds (a diagnostic for the lock
   smoke).
 - `corrupt-for-test` damages a fixture; it refuses any path outside
-  `build/fixtures/`.
+  `build/fixtures/`, and a p4 under 2048 bytes (the superblock edits reach byte
+  2047). A `--debugfs-script` fails on any command diagnostic in `debugfs`'s
+  transcript (`debugfs` exits 0 after a failed command) and writes nothing back.
 
 `probe` and `extract` open the image read-only and take no lock; `build`,
 `fsck` (including `--check`), `lock` and `corrupt-for-test` lock.
@@ -68,8 +70,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 
 - **One lock.** Every command that writes or repairs takes an `F_OFD_SETLK`
   write lock over the whole file in one atomic call. `build` takes it before it
-  builds anything, so a held lock or a refused image costs no `mke2fs` run and
-  comes before any input error. When `build` creates the image it locks the
+  builds anything, so a held lock or a refused table costs no `mke2fs` run and
+  comes before any input error. Inputs and lists are validated before p4 is
+  probed, so a p4 warning or refusal never precedes an input error. When `build` creates the image it locks the
   descriptor it created, never a reopened path, and a failed lock or failed build
   unlinks the path only while it still names that inode: another builder that
   locked the new file first owns it, and a replacement is left alone. An existing
@@ -132,8 +135,9 @@ original is reachable as `<image>.pre-fsck.new-<pid>`, which the next `fsck`
 (not `--check`) or `--rollback` renames over `.pre-fsck`; after C the original is
 `<image>.pre-fsck`. Because the directory is synced after the link and after
 the image rename, a host power loss cannot leave the original without a name.
-The next run removes stale staging files (each is locked first and stays locked
-until it is unlinked) and finishes an interrupted publication. A leftover
+The next run removes stale staging files and its own pid's leftovers (each is
+locked first and stays locked until it is unlinked; a leftover another open file
+description holds is an error and is never removed) and finishes an interrupted publication. A leftover
 `.pre-fsck.new-*` link is treated as abandoned whatever pid its name carries:
 while a publication runs, its process holds the lock of the image path (the
 original inode before B, the clone after B), so a run that holds the image lock
@@ -169,6 +173,9 @@ simulate a crash after each step.
   so `write_fat32` rewrites them as plain short entries after unmounting (and
   points `..` of a first-level directory at cluster 0); the result is checked
   with `fsck.fat -n` in the tests. The recognizer matches only the exact
-  four-entry pattern `fatfs` writes.
+  four-entry pattern `fatfs` writes, and only at the first cluster of a real
+  subdirectory (found by walking the directory entries from the root); file
+  payload clusters are never scanned or rewritten. A volume too small for
+  FAT32 (`fatfs` lays it out as FAT12/16) is left as `fatfs` wrote it.
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.

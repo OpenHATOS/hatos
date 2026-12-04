@@ -111,11 +111,27 @@ fn fix_dot_entries(file: &File) -> io::Result<()> {
     if cluster_bytes == 0 || bytes_per_sector == 0 {
         return Err(io::Error::other("not a FAT32 volume"));
     }
+    // A FAT32 BPB has no fixed root directory and a zero 16-bit FAT size. `fatfs`
+    // lays a volume that is too small for FAT32 out as FAT12/16 whatever type was
+    // asked for; its fields are not those read below, so it is left alone.
+    if bpb[17..19] != [0, 0] || bpb[22..24] != [0, 0] {
+        return Ok(());
+    }
+    let fat_start = reserved * bytes_per_sector;
     let data_start = (reserved + fats * fat_sectors) * bytes_per_sector;
     let end = file.metadata()?.len();
-    let mut at = data_start;
-    let mut entries = [0_u8; 128];
-    while at + cluster_bytes <= end {
+    let geometry = FatGeometry {
+        file,
+        fat_start,
+        data_start,
+        cluster_bytes,
+        end,
+    };
+    // HATOS: only the first cluster of a real subdirectory is ever rewritten;
+    // file payload clusters are never scanned, whatever bytes they start with.
+    for cluster in geometry.subdirectories(root_cluster)? {
+        let at = geometry.cluster_offset(cluster)?;
+        let mut entries = [0_u8; 128];
         file.read_exact_at(&mut entries, at)?;
         if is_fatfs_dot_block(&entries) {
             let mut fixed = [0_u8; 128];
@@ -132,9 +148,82 @@ fn fix_dot_entries(file: &File) -> io::Result<()> {
             fixed[96] = 0xe5;
             file.write_all_at(&fixed, at)?;
         }
-        at += cluster_bytes;
     }
     Ok(())
+}
+
+/// Where the FAT and the data area lie, for walking directory chains.
+struct FatGeometry<'a> {
+    file: &'a File,
+    fat_start: u64,
+    data_start: u64,
+    cluster_bytes: u64,
+    end: u64,
+}
+
+impl FatGeometry<'_> {
+    fn cluster_offset(&self, cluster: u32) -> io::Result<u64> {
+        let at = u64::from(
+            cluster
+                .checked_sub(2)
+                .ok_or_else(|| io::Error::other("FAT directory entry names a cluster below 2"))?,
+        ) * self.cluster_bytes
+            + self.data_start;
+        if at + self.cluster_bytes > self.end {
+            return Err(io::Error::other(
+                "FAT cluster lies past the end of the volume",
+            ));
+        }
+        Ok(at)
+    }
+
+    fn next_cluster(&self, cluster: u32) -> io::Result<Option<u32>> {
+        let mut raw = [0_u8; 4];
+        self.file
+            .read_exact_at(&mut raw, self.fat_start + u64::from(cluster) * 4)?;
+        let next = u32::from_le_bytes(raw) & 0x0fff_ffff;
+        Ok((2..0x0fff_fff0).contains(&next).then_some(next))
+    }
+
+    /// The first clusters of every subdirectory below the root (not `.` or `..`).
+    fn subdirectories(&self, root: u32) -> io::Result<Vec<u32>> {
+        let mut found: Vec<u32> = Vec::new();
+        let mut queue = vec![root];
+        while let Some(dir) = queue.pop() {
+            let mut cluster = Some(dir);
+            let mut hops = 0_u64;
+            while let Some(c) = cluster {
+                hops += 1;
+                if hops > self.end / self.cluster_bytes + 1 {
+                    return Err(io::Error::other("FAT directory chain loops"));
+                }
+                let mut data = vec![0_u8; usize::try_from(self.cluster_bytes).unwrap_or(0)];
+                self.file
+                    .read_exact_at(&mut data, self.cluster_offset(c)?)?;
+                for entry in data.as_chunks::<32>().0 {
+                    if entry[0] == 0 {
+                        break;
+                    }
+                    let is_subdir = entry[0] != 0xe5
+                        && entry[11] & 0x3f != 0x0f
+                        && entry[11] & 0x10 != 0
+                        && !entry.starts_with(b".          ")
+                        && !entry.starts_with(b"..         ");
+                    if !is_subdir {
+                        continue;
+                    }
+                    let first = u32::from(u16::from_le_bytes([entry[20], entry[21]])) << 16
+                        | u32::from(u16::from_le_bytes([entry[26], entry[27]]));
+                    if first >= 2 && !found.contains(&first) {
+                        found.push(first);
+                        queue.push(first);
+                    }
+                }
+                cluster = self.next_cluster(c)?;
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// The first four entries of a `fatfs`-created directory: a long-name entry

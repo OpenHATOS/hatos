@@ -348,8 +348,24 @@ pub fn debugfs_script_failure(transcript: &str) -> Option<String> {
     ];
     transcript
         .lines()
-        .find(|line| !line.starts_with("debugfs: ") && MARKERS.iter().any(|m| line.contains(m)))
+        .find(|line| {
+            !line.starts_with("debugfs: ")
+                && (MARKERS.iter().any(|m| line.contains(m)) || is_command_diagnostic(line))
+        })
         .map(str::to_owned)
+}
+
+/// A diagnostic in `debugfs`'s own style: `<command>: <message>`, where the
+/// command is a lowercase name (for example `sif: invalid field specifier:
+/// bogus`). Normal output lines start with a capital or a symbol.
+fn is_command_diagnostic(line: &str) -> bool {
+    line.split_once(": ").is_some_and(|(cmd, message)| {
+        !message.is_empty()
+            && cmd.starts_with(|c: char| c.is_ascii_lowercase())
+            && cmd
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    })
 }
 
 /// Check every entry of `entries` in the ext4 volume at `image` with `debugfs

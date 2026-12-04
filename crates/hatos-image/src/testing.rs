@@ -90,6 +90,9 @@ fn check_locked_fixture(lock: &ImageLock) -> io::Result<()> {
     }
 }
 
+/// The superblock occupies bytes 1024..2048 of its partition.
+const SUPERBLOCK_END: u64 = 2048;
+
 fn read_superblock(file: &File, p4: &Partition) -> io::Result<[u8; 1024]> {
     let mut sb = [0_u8; 1024];
     file.read_exact_at(&mut sb, p4.offset() + 1024)?;
@@ -110,7 +113,14 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
     file.read_exact_at(&mut sector, 0)?;
     let p4 =
         decode_mbr(&sector).ok_or_else(|| invalid("the image has no HATOS partition table"))?[3];
-    // Every edit below lands inside p4, and p4 inside the file.
+    // Every edit below lands inside p4 (the superblock edits reach byte 2047 of
+    // it), and p4 inside the file.
+    if p4.len() < SUPERBLOCK_END {
+        return Err(invalid(format!(
+            "partition 4 is {} bytes, too small to hold a superblock",
+            p4.len()
+        )));
+    }
     if p4.end() > file.metadata()?.len() {
         return Err(invalid("partition 4 extends past the end of the image"));
     }
