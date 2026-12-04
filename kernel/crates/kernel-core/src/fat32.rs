@@ -17,8 +17,7 @@ use alloc::{
     vec::Vec,
 };
 
-/// Standard 512-byte sector size for SD/SDHC/SDXC block devices and FAT32.
-pub const SECTOR_SIZE: usize = 512;
+pub use crate::block::{BlockDevice, MbrPartition, SECTOR_SIZE, parse_mbr};
 const SECTOR_SIZE_U32: u32 = 512;
 
 /// Linux `MSDOS_SUPER_MAGIC` reported in `statfs()`.
@@ -33,33 +32,6 @@ const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LFN: u8 = 0x0f;
-
-/// Block device abstraction implemented by BCM2835 SDHOST (hardware) or RAM disks (tests).
-pub trait BlockDevice {
-    /// Read one 512-byte sector at logical block address `lba`.
-    ///
-    /// # Errors
-    /// Returns a negative Linux errno (for example `-EIO`).
-    fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64>;
-
-    /// Write one 512-byte sector at logical block address `lba`.
-    ///
-    /// # Errors
-    /// Returns a negative Linux errno (for example `-EIO`).
-    fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64>;
-
-    /// Total number of 512-byte sectors on the underlying device.
-    fn sector_count(&self) -> u64;
-}
-
-/// Parsed MBR partition table entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MbrPartition {
-    pub index: u8,
-    pub part_type: u8,
-    pub start_lba: u32,
-    pub sector_count: u32,
-}
 
 /// Directory entry metadata returned by [`Fat32Fs::list_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,44 +82,6 @@ pub struct Fat32Fs<D: BlockDevice> {
     scoped_to_data_subdir: bool,
     total_clusters: u32,
     next_alloc_hint: u32,
-}
-
-/// Parse the 4 primary MBR partition records from LBA 0.
-#[must_use]
-pub fn parse_mbr(sector0: &[u8; SECTOR_SIZE]) -> Vec<MbrPartition> {
-    if sector0[510] != 0x55 || sector0[511] != 0xaa {
-        return Vec::new();
-    }
-    let mut parts = Vec::new();
-    for i in 0..4usize {
-        let base = 446 + i * 16;
-        let part_type = sector0[base + 4];
-        let start_lba = u32::from_le_bytes([
-            sector0[base + 8],
-            sector0[base + 9],
-            sector0[base + 10],
-            sector0[base + 11],
-        ]);
-        let sector_count = u32::from_le_bytes([
-            sector0[base + 12],
-            sector0[base + 13],
-            sector0[base + 14],
-            sector0[base + 15],
-        ]);
-        if part_type != 0 && start_lba != 0 && sector_count != 0 {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "MBR primary partition index is 1..=4"
-            )]
-            parts.push(MbrPartition {
-                index: (i + 1) as u8,
-                part_type,
-                start_lba,
-                sector_count,
-            });
-        }
-    }
-    parts
 }
 
 const fn is_fat32_type(part_type: u8) -> bool {

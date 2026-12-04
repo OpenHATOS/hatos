@@ -83,13 +83,14 @@ def create_mbr_fat32_image(path: Path, size_mib: int = 64) -> None:
             f.write(fat0)
 
 
-def add_journaled_partition(sd_img: Path, ext_img: Path) -> int:
-    """Add a real journaled ext4 volume after FAT32 and return its byte offset."""
+def add_ext_partition(sd_img: Path, ext_img: Path, filesystem: str) -> int:
+    """Add an ext volume after FAT32 and return its byte offset."""
     start = sd_img.stat().st_size
     size = 32 * 1024 * 1024
     with ext_img.open("wb") as volume:
         volume.truncate(size)
-    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", str(ext_img)], check=True)
+    features = ["-O", "none,filetype,sparse_super,large_file"] if filesystem == "ext2" else []
+    subprocess.run(["mke2fs", "-q", "-F", "-t", filesystem, *features, str(ext_img)], check=True)
 
     with sd_img.open("r+b") as card, ext_img.open("rb") as volume:
         card.truncate(2 * start)  # QEMU's SD controller requires a power-of-two card size.
@@ -100,7 +101,9 @@ def add_journaled_partition(sd_img: Path, ext_img: Path) -> int:
     return start
 
 
-def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[str]) -> str:
+def run_qemu_session(
+    image: Path, dtb: Path, sd_img: Path, commands: list[str], *, snapshot: bool = False
+) -> str:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -109,12 +112,13 @@ def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[str]) 
     def ssh(command: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run([*ssh_args, command], capture_output=True, text=True, timeout=20)
 
+    drive = f"file={sd_img},if=sd,format=raw,snapshot={'on' if snapshot else 'off'}"
     with tempfile.TemporaryFile() as serial:
         proc = subprocess.Popen(
             [
                 "qemu-system-aarch64", "-M", "raspi3b", "-m", "1G", "-smp", "4",
                 "-kernel", str(image), "-dtb", str(dtb),
-                "-drive", f"file={sd_img},if=sd,format=raw",
+                "-drive", drive,
                 "-device", "usb-net,netdev=net0,mac=52:54:00:12:34:56",
                 "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
                 "-append", "console=ttyAMA0,115200 rdinit=/init hatos.target=multi-user.target",
@@ -132,6 +136,10 @@ def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[str]) 
                 if result.returncode:
                     raise RuntimeError(f"Guest command {command!r} failed:\n{result.stderr}")
                 outputs.append(result.stdout)
+        except Exception as error:
+            serial.seek(0)
+            tail = serial.read()[-4096:].decode("utf-8", "replace")
+            raise RuntimeError(f"QEMU SD session failed:\n{tail}") from error
         finally:
             proc.terminate()
             try:
@@ -141,6 +149,74 @@ def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[str]) 
                 proc.wait()
         serial.seek(0)
         return serial.read().decode("utf-8", "replace") + "".join(outputs)
+
+
+def check_legacy_ext2_card(image: Path, dtb: Path, fixture: Path) -> None:
+    card = fixture / "ext2-card.img"
+    create_mbr_fat32_image(card, size_mib=64)
+    volume = fixture / "ext2.img"
+    start = add_ext_partition(card, volume, "ext2")
+    size = volume.stat().st_size
+    out = run_qemu_session(
+        image, dtb, card,
+        ["cat /proc/storage", "printf legacy-ext2 > /data/block-smoke"],
+    )
+    if "mounted=true driver=bcm2835-sdhost mount=/data fs=ext2 part=2" not in out:
+        raise RuntimeError(f"Legacy ext2 did not auto-mount:\n{out[-2500:]}")
+    with card.open("rb") as source, volume.open("wb") as destination:
+        source.seek(start)
+        for _ in range(0, size, 1024 * 1024):
+            destination.write(source.read(min(1024 * 1024, size - (source.tell() - start))))
+    marker = subprocess.check_output(
+        ["debugfs", "-R", "cat /block-smoke", volume], text=True, stderr=subprocess.PIPE
+    )
+    if marker != "legacy-ext2":
+        raise RuntimeError("Legacy ext2 write did not reach the selected partition")
+    subprocess.run(["e2fsck", "-fn", volume], check=True, stdout=subprocess.DEVNULL)
+    print("PASS [qemu]: plain ext2 still auto-mounts and writes within its partition")
+
+
+def check_hatos_card(image: Path, dtb: Path, fixture: Path) -> None:
+    root_list = fixture / "root.list"
+    root_list.write_text("dir /etc 755 0 0\n")
+    generation = fixture / "generation"
+    generation.write_text("rust-block-smoke\n")
+    card = fixture / "hatos-card.img"
+    subprocess.run(
+        [
+            "cargo", "run", "--locked", "-p", "hatos-image", "--", "build",
+            "--image", card, "--rootfs-list", root_list, "--data-layout", "config/data-layout",
+            "--boot", f"generation={generation}",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    out = run_qemu_session(
+        image,
+        dtb,
+        card,
+        [
+            "cat /proc/storage /proc/partitions",
+            "test -b /dev/mmcblk0 && test -b /dev/mmcblk0p1 && test -b /dev/mmcblk0p2 "
+            "&& test -b /dev/mmcblk0p3 && test -b /dev/mmcblk0p4",
+            'test ! -e /dev/mmcblk0p5 && test -z "$(ls -A /data)"',
+            'test "$(cat /sys/class/block/mmcblk0p2/dev)" = 179:2 && '
+            'test "$(cat /sys/class/block/mmcblk0p2/size)" = 16777216 && '
+            'test "$(cat /sys/class/block/mmcblk0p2/partition)" = 2',
+            'test "$(dd if=/dev/mmcblk0p2 bs=1 skip=1144 count=10)" = hatos-root',
+            'test "$(dd if=/dev/mmcblk0p2 bs=512 skip=16777215 count=2 | wc -c)" = 512',
+            "if printf x > /dev/mmcblk0p2; then exit 1; fi",
+        ],
+        snapshot=True,
+    )
+    for expected in [
+        "mounted=false driver=bcm2835-sdhost",
+        "partitions=4 layout=hatos",
+        " 179       2    8388608 mmcblk0p2",
+    ]:
+        if expected not in out:
+            raise RuntimeError(f"Missing HATOS block status {expected!r}:\n{out[-2500:]}")
+    print("PASS [qemu]: HATOS card exposes read-only block nodes and skips the legacy mount")
 
 
 def run_qemu_check() -> int:
@@ -153,7 +229,7 @@ def run_qemu_check() -> int:
         sd_img = Path(tmp) / "sdcard.img"
         create_mbr_fat32_image(sd_img, size_mib=64)
         ext_img = Path(tmp) / "journaled.img"
-        ext_start = add_journaled_partition(sd_img, ext_img)
+        ext_start = add_ext_partition(sd_img, ext_img, "ext4")
 
         # Boot 1: verify SDHOST mount, write LFN file + subdir + multi-cluster file, rename/delete.
         out1 = run_qemu_session(
@@ -215,6 +291,9 @@ def run_qemu_check() -> int:
             if res.returncode != 0:
                 raise RuntimeError(f"fsck.vfat reported issues:\n{res.stdout}\n{res.stderr}")
             print(f"[qemu-storage] fsck.vfat clean: {res.stdout.strip().splitlines()[-1]}")
+
+        check_legacy_ext2_card(image, dtb, Path(tmp))
+        check_hatos_card(image, dtb, Path(tmp))
 
     print("PASS [qemu]: journaled ext4 untouched across both boots")
     print("PASS [qemu]: BCM2835 SDHOST + MBR/FAT32 /data persisted LFN + 16 KiB multi-cluster files across reboot")

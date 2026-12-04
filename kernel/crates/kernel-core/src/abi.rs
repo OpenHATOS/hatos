@@ -229,6 +229,7 @@ pub mod file_mode {
     pub const S_IFLNK: u32 = 0o120_000;
     pub const S_IFREG: u32 = 0o100_000;
     pub const S_IFDIR: u32 = 0o040_000;
+    pub const S_IFBLK: u32 = 0o060_000;
     pub const S_IFCHR: u32 = 0o020_000;
     pub const S_IFIFO: u32 = 0o010_000;
 }
@@ -238,6 +239,7 @@ pub mod d_type {
     pub const DT_FIFO: u8 = 1;
     pub const DT_CHR: u8 = 2;
     pub const DT_DIR: u8 = 4;
+    pub const DT_BLK: u8 = 6;
     pub const DT_REG: u8 = 8;
     pub const DT_LNK: u8 = 10;
     pub const DT_SOCK: u8 = 12;
