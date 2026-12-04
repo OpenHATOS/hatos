@@ -20,6 +20,9 @@ use crate::keys::Error;
 use crate::keys::key::PrivateKeyWithHashAlg;
 
 const MAX_AGENT_FRAME_LEN: usize = 256 * 1024;
+// HATOS: Bound aggregate connection memory and stalled frame reads.
+const MAX_AGENT_CONNECTIONS: usize = 32;
+const AGENT_FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 #[allow(clippy::type_complexity)]
@@ -75,17 +78,24 @@ where
 {
     let keys = KeyStore(Arc::new(RwLock::new(HashMap::new())));
     let lock = Lock(Arc::new(RwLock::new(CryptoVec::new())));
+    // HATOS: Acquire before spawning; the permit covers the entire connection.
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_AGENT_CONNECTIONS));
     while let Some(Ok(stream)) = listener.next().await {
-        russh_util::runtime::spawn(
+        let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+        let lock = lock.clone();
+        let keys = keys.clone();
+        let agent = agent.clone();
+        russh_util::runtime::spawn(async move {
+            let _permit = permit;
             (Connection {
-                lock: lock.clone(),
-                keys: keys.clone(),
-                agent: Some(agent.clone()),
+                lock,
+                keys,
+                agent: Some(agent),
                 s: stream,
                 buf: Vec::new(),
             })
-            .run(),
-        );
+            .run().await
+        });
     }
     Ok(())
 }
@@ -107,7 +117,19 @@ struct Connection<S: AsyncRead + AsyncWrite + Send + 'static, A: Agent> {
 impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync + 'static>
     Connection<S, A>
 {
+    // HATOS: The deadline applies to both header and body as one frame.
     async fn read_frame(&mut self) -> Result<(), Error> {
+        self.read_frame_with_timeout(AGENT_FRAME_TIMEOUT).await
+    }
+
+    // HATOS: Parameterize the deadline so stalled headers and bodies are testable.
+    async fn read_frame_with_timeout(&mut self, deadline: Duration) -> Result<(), Error> {
+        tokio::time::timeout(deadline, self.read_frame_inner())
+            .await
+            .map_err(|_| Error::AgentProtocolError)?
+    }
+
+    async fn read_frame_inner(&mut self) -> Result<(), Error> {
         self.buf.clear();
         self.buf.resize(4, 0);
         self.s.read_exact(&mut self.buf).await?;
@@ -396,6 +418,39 @@ mod tests {
 
     use super::{Connection, KeyStore, Lock, MAX_AGENT_FRAME_LEN};
     use crate::keys::Error;
+
+    // HATOS: A peer cannot retain a connection by stalling either frame segment.
+    #[tokio::test]
+    async fn stalled_frame_header_and_body_time_out() {
+        for body in [false, true] {
+            let (server, mut client) = tokio::io::duplex(64);
+            let mut connection = Connection {
+                lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(crate::CryptoVec::new()))),
+                keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()))),
+                agent: Some(()), s: server, buf: Vec::new(),
+            };
+            if body { client.write_all(&4u32.to_be_bytes()).await.unwrap(); }
+            assert!(matches!(connection.read_frame_with_timeout(std::time::Duration::from_millis(10)).await, Err(Error::AgentProtocolError)));
+        }
+    }
+
+    // HATOS: Excess agent connections are dropped before a task is spawned.
+    #[tokio::test]
+    async fn connection_limit_rejects_excess() {
+        use tokio::io::AsyncReadExt;
+        let mut clients = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..=super::MAX_AGENT_CONNECTIONS {
+            let (server, client) = tokio::io::duplex(64);
+            servers.push(Ok(server));
+            clients.push(client);
+        }
+        super::serve(futures::stream::iter(servers), ()).await.unwrap();
+        let mut excess = clients.pop().unwrap();
+        let mut byte = [0];
+        assert_eq!(excess.read(&mut byte).await.unwrap(), 0);
+        drop(clients);
+    }
 
     #[test]
     fn oversized_agent_request_is_rejected_before_allocation() -> std::io::Result<()> {

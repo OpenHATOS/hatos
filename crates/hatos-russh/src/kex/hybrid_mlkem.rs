@@ -31,6 +31,7 @@ impl KexType for MlKem768X25519KexType {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         }
         .into()
     }
@@ -42,6 +43,8 @@ pub struct MlKem768X25519Kex {
     x25519_secret: Option<[u8; 32]>,
     k_pq: Option<ml_kem::SharedKey>,
     k_cl: Option<MontgomeryPoint>,
+    // HATOS: Store the canonical hybrid secret for the callback and key derivation.
+    combined_secret: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for MlKem768X25519Kex {
@@ -51,6 +54,14 @@ impl std::fmt::Debug for MlKem768X25519Kex {
             "MlKem768X25519Kex {{ mlkem_secret: [hidden], x25519_secret: [hidden], k_pq: [hidden], k_cl: [hidden] }}",
         )
     }
+}
+
+// HATOS: Keep hybrid secret construction identical across KEX consumers.
+fn hybrid_secret(pq: &[u8], classical: &[u8]) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(pq);
+    hasher.update(classical);
+    hasher.finalize().into()
 }
 
 impl KexAlgorithmImplementor for MlKem768X25519Kex {
@@ -106,6 +117,8 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
             .extend_from_slice(s_ct2.as_slice());
         exchange.server_ephemeral.extend_from_slice(&s_pk1.0);
 
+        // HATOS: Use the same combined secret for all hybrid KEX consumers.
+        self.combined_secret = Some(hybrid_secret(&k_pq_shared_secret, &k_cl.0));
         self.k_pq = Some(k_pq_shared_secret);
         self.k_cl = Some(k_cl);
 
@@ -162,6 +175,8 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
             return Err(Error::Kex);
         }
 
+        // HATOS: Use the same combined secret for all hybrid KEX consumers.
+        self.combined_secret = Some(hybrid_secret(&k_pq_shared_secret, &k_cl.0));
         self.k_pq = Some(k_pq_shared_secret);
         self.k_cl = Some(k_cl);
 
@@ -169,11 +184,8 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
     }
 
     fn shared_secret_bytes(&self) -> Option<&[u8]> {
-        // For hybrid KEX, the shared secret is a combination of ML-KEM and X25519.
-        // The actual combined secret is computed during compute_keys.
-        // We return the X25519 portion as that's what's directly available.
-        // Users needing the full hybrid secret should use compute_keys.
-        self.k_cl.as_ref().map(|k| k.0.as_slice())
+        // HATOS: Expose the complete hybrid secret, including ML-KEM.
+        self.combined_secret.as_ref().map(|k| k.as_slice())
     }
 
     fn compute_exchange_hash(
@@ -193,18 +205,10 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         exchange.client_ephemeral.encode(buffer)?;
         exchange.server_ephemeral.encode(buffer)?;
 
-        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
-        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
+        // HATOS: Reuse the canonical secret exposed to the callback.
+        let k = self.combined_secret.as_ref().ok_or(Error::KexInit)?;
 
-        let mut combined = Vec::new();
-        combined.extend_from_slice(k_pq);
-        combined.extend_from_slice(&k_cl.0);
-
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&combined);
-        let k = hasher.finalize();
-
-        (*k).encode(buffer)?;
+        k.encode(buffer)?;
 
         let mut hasher = sha2::Sha256::new();
         hasher.update(&buffer);
@@ -221,18 +225,10 @@ impl KexAlgorithmImplementor for MlKem768X25519Kex {
         local_to_remote_mac: mac::Name,
         is_server: bool,
     ) -> Result<super::cipher::CipherPair, Error> {
-        let k_pq = self.k_pq.as_ref().ok_or(Error::KexInit)?;
-        let k_cl = self.k_cl.as_ref().ok_or(Error::KexInit)?;
+        // HATOS: Reuse the canonical secret exposed to the callback.
+        let k = self.combined_secret.as_ref().ok_or(Error::KexInit)?;
 
-        let mut combined = Vec::new();
-        combined.extend_from_slice(k_pq);
-        combined.extend_from_slice(&k_cl.0);
-
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&combined);
-        let k = hasher.finalize();
-
-        let shared_secret = SharedSecret::from_string(&k)?;
+        let shared_secret = SharedSecret::from_string(k)?;
 
         compute_keys::<sha2::Sha256>(
             Some(&shared_secret),
@@ -258,6 +254,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut server_kex = MlKem768X25519Kex {
@@ -265,6 +262,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut client_ephemeral = Vec::new();
@@ -300,6 +298,13 @@ mod tests {
         assert!(client_kex.k_pq.is_some());
         assert!(client_kex.k_cl.is_some());
 
+        // HATOS: The callback secret includes the post-quantum contribution.
+        assert_eq!(client_kex.shared_secret_bytes(), server_kex.shared_secret_bytes());
+        let callback_secret = client_kex.shared_secret_bytes().unwrap().to_vec();
+        let mut other_pq = client_kex.k_pq.unwrap();
+        other_pq[0] ^= 1;
+        assert_ne!(callback_secret, hybrid_secret(&other_pq, &client_kex.k_cl.unwrap().0));
+
         let client_k_pq = client_kex.k_pq.unwrap();
         let server_k_pq = server_kex.k_pq.unwrap();
         assert_eq!(
@@ -322,6 +327,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut server_kex = MlKem768X25519Kex {
@@ -329,6 +335,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut client_ephemeral = Vec::new();
@@ -379,6 +386,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut client_ephemeral = Vec::new();
@@ -400,6 +408,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut invalid_init = Vec::new();
@@ -420,6 +429,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
+            combined_secret: None,
         };
 
         let mut client_ephemeral = Vec::new();

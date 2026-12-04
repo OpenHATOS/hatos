@@ -32,6 +32,14 @@ use crate::helpers::{AlgorithmExt, NameList};
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
 
+// HATOS: A full queue is fatal; a dropped receiver remains harmless as upstream.
+fn request_queue_result(result: Result<(), tokio::sync::mpsc::error::TrySendError<ChannelMsg>>) -> Result<(), Error> {
+    match result {
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(Error::Inconsistent),
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(()),
+    }
+}
+
 impl Session {
     /// Returns false iff a request was rejected.
     pub(crate) async fn server_read_encrypted<H: Handler + Send>(
@@ -738,6 +746,25 @@ mod tests {
             session.common.is_established_channel(channel),
             "CHANNEL_OPEN_FAILURE removed an established channel"
         );
+    }
+
+    // HATOS: Request floods fail promptly without invoking the application callback.
+    #[tokio::test]
+    async fn full_request_queue_terminates_session() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Eof).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut packet = vec![msg::CHANNEL_REQUEST];
+        channel.encode(&mut packet).unwrap();
+        "exec".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+        "true".encode(&mut packet).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        assert!(matches!(session.process_packet(&mut handler, &packet).await, Err(Error::Inconsistent)));
+        assert!(!handler.exec_called);
     }
 
     #[tokio::test]
@@ -1532,7 +1559,8 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.send(ChannelMsg::Close).await.unwrap_or(())
+                    // HATOS: A full request queue must not block channel close.
+                    request_queue_result(chan.try_send(ChannelMsg::Close))?
                 }
                 self.channels.remove(&channel_num);
                 debug!("handler.channel_close {channel_num:?}");
@@ -1545,7 +1573,8 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.send(ChannelMsg::Eof).await.unwrap_or(())
+                    // HATOS: A full request queue must not block EOF handling.
+                    request_queue_result(chan.try_send(ChannelMsg::Eof))?
                 }
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
@@ -1688,6 +1717,8 @@ impl Session {
                     // was denied): drop it without invoking any handler callback.
                     return Ok(());
                 }
+                // HATOS: A full application queue terminates the session instead of
+                // blocking network processing behind an authenticated request flood.
                 match req_type.as_str() {
                     "pty-req" => {
                         let term = map_err!(String::decode(r))?;
@@ -1744,8 +1775,7 @@ impl Session {
                             // not be passed on as if the client had sent it.
                             #[allow(clippy::indexing_slicing)] // `i <= modes.len()` checked above
                             let terminal_modes = modes[..i].to_vec();
-                            let _ = chan
-                                .send(ChannelMsg::RequestPty {
+                            request_queue_result(chan.try_send(ChannelMsg::RequestPty {
                                     want_reply: true,
                                     term: term.clone(),
                                     col_width,
@@ -1753,8 +1783,7 @@ impl Session {
                                     pix_width,
                                     pix_height,
                                     terminal_modes,
-                                })
-                                .await;
+                                }))?;
                         }
 
                         debug!("handler.pty_request {channel_num:?}");
@@ -1780,15 +1809,13 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestX11 {
+                            request_queue_result(chan.try_send(ChannelMsg::RequestX11 {
                                     want_reply: true,
                                     single_connection,
                                     x11_authentication_cookie: x11_auth_cookie.clone(),
                                     x11_authentication_protocol: x11_auth_protocol.clone(),
                                     x11_screen_number,
-                                })
-                                .await;
+                                }))?;
                         }
                         debug!("handler.x11_request {channel_num:?}");
                         handler
@@ -1808,13 +1835,11 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::SetEnv {
+                            request_queue_result(chan.try_send(ChannelMsg::SetEnv {
                                     want_reply: true,
                                     variable_name: env_variable.clone(),
                                     variable_value: env_value.clone(),
-                                })
-                                .await;
+                                }))?;
                         }
 
                         debug!("handler.env_request {channel_num:?}");
@@ -1825,9 +1850,7 @@ impl Session {
                     "shell" => {
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestShell { want_reply: true })
-                                .await;
+                            request_queue_result(chan.try_send(ChannelMsg::RequestShell { want_reply: true }))?;
                         }
                         debug!("handler.shell_request {channel_num:?}");
                         handler.shell_request(channel_num, self).await
@@ -1835,9 +1858,7 @@ impl Session {
                     "auth-agent-req@openssh.com" => {
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::AgentForward { want_reply: true })
-                                .await;
+                            request_queue_result(chan.try_send(ChannelMsg::AgentForward { want_reply: true }))?;
                         }
                         debug!("handler.agent_request {channel_num:?}");
 
@@ -1853,12 +1874,10 @@ impl Session {
                         let req = map_err!(Bytes::decode(r))?;
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::Exec {
+                            request_queue_result(chan.try_send(ChannelMsg::Exec {
                                     want_reply: true,
                                     command: req.to_vec(),
-                                })
-                                .await;
+                                }))?;
                         }
                         debug!("handler.exec_request {channel_num:?}");
                         handler.exec_request(channel_num, &req, self).await
@@ -1868,12 +1887,10 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::RequestSubsystem {
+                            request_queue_result(chan.try_send(ChannelMsg::RequestSubsystem {
                                     want_reply: true,
                                     name: name.clone(),
-                                })
-                                .await;
+                                }))?;
                         }
                         debug!("handler.subsystem_request {channel_num:?}");
                         handler.subsystem_request(channel_num, &name, self).await
@@ -1886,14 +1903,12 @@ impl Session {
                         map_err!(ensure_end(r))?;
 
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            let _ = chan
-                                .send(ChannelMsg::WindowChange {
+                            request_queue_result(chan.try_send(ChannelMsg::WindowChange {
                                     col_width,
                                     row_height,
                                     pix_width,
                                     pix_height,
-                                })
-                                .await;
+                                }))?;
                         }
 
                         debug!("handler.window_change {channel_num:?}");
@@ -1912,11 +1927,9 @@ impl Session {
                         let signal = Sig::from_name(&map_err!(String::decode(r))?);
                         map_err!(ensure_end(r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            chan.send(ChannelMsg::Signal {
+                            request_queue_result(chan.try_send(ChannelMsg::Signal {
                                 signal: signal.clone(),
-                            })
-                            .await
-                            .unwrap_or(())
+                            }))?
                         }
                         debug!("handler.signal {channel_num:?} {signal:?}");
                         handler.signal(channel_num, signal, self).await

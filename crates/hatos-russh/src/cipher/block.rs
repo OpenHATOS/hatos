@@ -343,13 +343,16 @@ mod tests {
         let bytes_read = runtime
             .block_on(async {
                 let (mut writer, mut reader) = tokio::io::duplex(64);
-                writer.write_all(&[0; 17]).await?;
+                // HATOS: Supply valid padding under the stricter frame checks.
+                let mut packet = [0; 17];
+                packet[4] = 4;
+                writer.write_all(&packet).await?;
                 drop(writer);
                 crate::cipher::read(&mut reader, &mut buffer, &mut opening).await
             })
             .map_err(std::io::Error::other)?;
 
-        assert_eq!(bytes_read, 16);
+        assert_eq!(bytes_read, 12);
         Ok(())
     }
 

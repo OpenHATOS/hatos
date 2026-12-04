@@ -24,3 +24,9 @@ tamper rejection.
 
 Unchanged: key exchange, authentication, channels, key formats, the remaining
 ciphers (AES-CTR/CBC, 3DES), MACs, compression and the client and server.
+
+- Reject channel data exceeding the remaining receive window before dispatch, and avoid reserving global reply slots for no-reply requests.
+- Expose the canonical ML-KEM/X25519 combined secret to KEX callbacks and reuse it for transport derivation.
+- Limit agent connections to 32 and impose a 30-second deadline on each complete request frame.
+- Reject undersized transport packets and invalid padding before updating sequence or byte counters.
+- Close sessions when the application request queue is full instead of blocking packet processing on channel requests.

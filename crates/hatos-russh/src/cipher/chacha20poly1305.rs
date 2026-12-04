@@ -223,6 +223,25 @@ mod tests {
         p
     }
 
+    // HATOS: Reject authenticated malformed transport frames before accounting.
+    #[tokio::test]
+    async fn read_rejects_short_frames_and_invalid_padding() {
+        for (len, padding) in [(1usize, 0u8), (5, 4), (12, 3), (12, 12)] {
+            let k = key(9);
+            let mut plain = (len as u32).to_be_bytes().to_vec();
+            plain.resize(4 + len, 0);
+            plain[4] = padding;
+            let mut tag = [0; TAG_LEN];
+            SealingKey(Keys::new(&k)).seal(0, &mut plain, &mut tag);
+            plain.extend_from_slice(&tag);
+            let mut buffer = crate::sshbuffer::SSHBuffer::new();
+            let result = super::super::read(&mut &plain[..], &mut buffer, &mut OpeningKey(Keys::new(&k))).await;
+            assert!(result.is_err());
+            assert_eq!(buffer.seqn.0, 0);
+            assert_eq!(buffer.bytes, 0);
+        }
+    }
+
     #[test]
     fn seals_exactly_like_ring() {
         for seq in [0u32, 1, 255, 0x0102_0304, u32::MAX] {

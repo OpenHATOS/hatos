@@ -309,7 +309,8 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
             let len = cipher.decrypt_packet_length(seqn, &len);
             let len = BigEndian::read_u32(&len) as usize;
 
-            if len > MAXIMUM_PACKET_LEN {
+            // HATOS: A packet needs a padding-length byte, payload, and four padding bytes.
+            if !(6..=MAXIMUM_PACKET_LEN).contains(&len) {
                 return Err(Error::PacketSize(len));
             }
 
@@ -344,11 +345,18 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
 
     let padding_length = *plaintext.first().to_owned().unwrap_or(&0) as usize;
     trace!("reading, padding_length {padding_length:?}");
+    // HATOS: Invalid padding must not advance sequence or byte counters.
+    if padding_length < 4 {
+        return Err(Error::Inconsistent);
+    }
     let plaintext_end = plaintext
         .len()
         .checked_sub(padding_length)
         .ok_or(Error::IndexOutOfBounds)?;
-    let payload_len = plaintext_end.saturating_sub(PADDING_LENGTH_LEN);
+    if plaintext_end <= PADDING_LENGTH_LEN {
+        return Err(Error::Inconsistent);
+    }
+    let payload_len = plaintext_end - PADDING_LENGTH_LEN;
 
     // Sequence numbers are on 32 bits and wrap.
     // https://tools.ietf.org/html/rfc4253#section-6.4

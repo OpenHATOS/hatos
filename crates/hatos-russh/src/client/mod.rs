@@ -2237,6 +2237,26 @@ mod tests {
         packet
     }
 
+    // HATOS: No-reply requests must not consume later forwarding replies.
+    #[tokio::test]
+    async fn no_reply_requests_leave_forwarding_responses_aligned() {
+        for no_more in [false, true] {
+            for port in [0, 2222] {
+                let (mut session, _sender, _replies) = keyboard_interactive_session();
+                session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+                if no_more { session.no_more_sessions(false).unwrap(); }
+                else { session.send_keepalive(false).unwrap(); }
+                let (tx, mut rx) = oneshot::channel();
+                session.tcpip_forward(Some(tx), "localhost", port).unwrap();
+                let mut packet = vec![msg::REQUEST_SUCCESS];
+                if port == 0 { 4321u32.encode(&mut packet).unwrap(); }
+                session.process_packet(&mut TestHandler, &packet).await.unwrap();
+                assert_eq!(rx.try_recv().unwrap(), Some(if port == 0 { 4321 } else { 0 }));
+                assert!(session.open_global_requests.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn hostkeys_prove_request_encodes_every_key_blob() {
         let (session, _sender, _reply, host_key) = hostkeys_prove_session();
