@@ -73,6 +73,26 @@ impl PageTable {
         Some(())
     }
 
+    /// Allocate the L2/L3 tables that would hold `va` without installing a leaf,
+    /// so a later `map_page(va, ..)` cannot fail. Tables are left in place even
+    /// when empty; the next leaf in that range reuses them.
+    pub fn reserve_tables(&mut self, va: u64) -> Option<()> {
+        let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;
+        let l2_idx = usize::try_from((va >> 21) & 0x1ff).ok()?;
+        let l1 = table_mut(self.root_pa);
+        let new_l2 = (l1[l1_idx] & 0b11) != 0b11;
+        let l2_pa = ensure_table(&mut l1[l1_idx])?;
+        if ensure_table(&mut table_mut(l2_pa)[l2_idx]).is_none() {
+            if new_l2 {
+                l1[l1_idx] = 0;
+                tlbi_all();
+                mm::free_frame(l2_pa);
+            }
+            return None;
+        }
+        Some(())
+    }
+
     /// Update the permissions of an already-mapped 4 KiB page.
     pub fn update_flags(&mut self, va: u64, flags: MapFlags) -> Option<()> {
         let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;

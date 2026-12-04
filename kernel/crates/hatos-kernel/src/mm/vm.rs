@@ -713,7 +713,8 @@ impl VmSpace {
             return Err(-errno::EINVAL);
         }
 
-        // Staged leaves are visible to siblings; writes to copied leaves affect the source frame.
+        // Staged leaves are visible to siblings; writes to copied leaves affect the source frame,
+        // so all fallible allocation happens before the first leaf is installed.
         let mut staged: Vec<(u64, Option<VmPage>, Option<VmPage>, bool)> = Vec::new();
         let copied_len = old_len.min(new_len);
         let source_count = self.pages.range(old_addr..old_addr + copied_len).count();
@@ -725,6 +726,11 @@ impl VmSpace {
             .and_then(|n| n.checked_add(growth_count))
             .ok_or(-errno::ENOMEM)?;
         staged.try_reserve(capacity).map_err(|_| -errno::ENOMEM)?;
+        // Allocate every growth frame and destination page table before the
+        // first destination leaf becomes visible: once a sibling thread can
+        // write through a staged alias, nothing may fail and roll back.
+        let growth = self.reserve_remap(dst_base, new_len, growth_count)?;
+        let mut growth = growth.into_iter();
         let mut off = 0;
         while off < new_len {
             let dst = dst_base + off;
@@ -732,7 +738,7 @@ impl VmSpace {
             let mut allocated = false;
             let next = if off < old_len.min(new_len) {
                 self.pages.get(&(old_addr + off)).copied()
-            } else if let Some(pa) = mm::alloc_zeroed_frame() {
+            } else if let Some(pa) = growth.next() {
                 allocated = true;
                 Some(VmPage {
                     pa,
@@ -741,6 +747,7 @@ impl VmSpace {
                     cow: false,
                 })
             } else {
+                // Unreachable: `growth_count` covers every page past `copied_len`.
                 self.rollback_remap(&staged);
                 return Err(-errno::ENOMEM);
             };
@@ -751,9 +758,11 @@ impl VmSpace {
                     page.flags
                 };
                 if self.page_table.map_page(dst, page.pa, hw).is_none() {
+                    // Unreachable after `reserve_tables`; kept as a safe fallback.
                     if allocated {
                         mm::free_frame(page.pa);
                     }
+                    growth.by_ref().for_each(mm::free_frame);
                     self.rollback_remap(&staged);
                     return Err(-errno::ENOMEM);
                 }
@@ -795,6 +804,38 @@ impl VmSpace {
             self.mmap_cursor = dst_end;
         }
         Ok(dst_base)
+    }
+
+    /// Allocate `growth_count` zeroed frames and the page tables for
+    /// `dst_base..dst_base + len`, freeing the frames on failure.
+    fn reserve_remap(
+        &mut self,
+        dst_base: u64,
+        len: u64,
+        growth_count: usize,
+    ) -> Result<Vec<u64>, i64> {
+        let page_sz = PAGE_SIZE as u64;
+        let mut growth: Vec<u64> = Vec::new();
+        growth
+            .try_reserve(growth_count)
+            .map_err(|_| -errno::ENOMEM)?;
+        let release = |frames: &[u64]| frames.iter().for_each(|&pa| mm::free_frame(pa));
+        for _ in 0..growth_count {
+            let Some(pa) = mm::alloc_zeroed_frame() else {
+                release(&growth);
+                return Err(-errno::ENOMEM);
+            };
+            growth.push(pa);
+        }
+        let mut off = 0;
+        while off < len {
+            if self.page_table.reserve_tables(dst_base + off).is_none() {
+                release(&growth);
+                return Err(-errno::ENOMEM);
+            }
+            off += page_sz;
+        }
+        Ok(growth)
     }
 
     fn rollback_remap(&mut self, staged: &[(u64, Option<VmPage>, Option<VmPage>, bool)]) {

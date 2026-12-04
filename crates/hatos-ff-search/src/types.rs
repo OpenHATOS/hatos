@@ -13,6 +13,22 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
+// HATOS: Item paths are relative to the picker root. Reject empty, absolute,
+// prefix, `.` and `..` components before any open, so even followed opens
+// (`openat(root_fd, rel)` or `base.join(rel)`) cannot name a path outside it.
+fn require_relative(rel: &Path) -> std::io::Result<()> {
+    let mut components = rel.components().peekable();
+    if components.peek().is_none()
+        || !components.all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid relative path",
+        ));
+    }
+    Ok(())
+}
+
 // HATOS: With following disabled, resolve components relative to directory descriptors so
 // replacement with a symlink cannot escape the selected root on kernels
 // that implement openat directory anchoring and O_NOFOLLOW.
@@ -36,6 +52,7 @@ fn open_confined_at(
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
+    require_relative(rel)?;
     // HATOS: Following links needs search permission, not read access to parents.
     if follow {
         let file = if let Some(root_fd) = root_fd {
@@ -136,6 +153,7 @@ pub(crate) fn open_confined(
     rel: &Path,
     follow: bool,
 ) -> std::io::Result<std::fs::File> {
+    require_relative(rel)?;
     let path = base.join(rel);
     if !follow {
         let root = base.canonicalize()?;
@@ -1248,6 +1266,34 @@ mod content_cache_budget_tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
         assert!(open_confined(root.path(), rel, false).is_err());
         assert!(open_confined(root.path(), Path::new("../file"), false).is_err());
+    }
+
+    // HATOS: Followed opens also stay below the root: no `..`, absolute or empty paths.
+    #[test]
+    fn confined_open_rejects_non_relative_paths_when_following() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(parent.path().join("secret"), b"outside").unwrap();
+        std::fs::write(root.join("file"), b"inside").unwrap();
+        let secret = parent.path().join("secret");
+        for rel in [
+            Path::new("../secret"),
+            Path::new("sub/../../secret"),
+            Path::new("./file"),
+            Path::new(""),
+            secret.as_path(),
+        ] {
+            for follow in [true, false] {
+                let err = open_confined(&root, rel, follow).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "{rel:?} {follow}"
+                );
+            }
+        }
+        assert!(open_confined(&root, Path::new("file"), true).is_ok());
     }
 
     // HATOS: An operation remains anchored after the configured path is replaced.
