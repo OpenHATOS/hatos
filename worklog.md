@@ -1254,3 +1254,30 @@ protocol standards in `docs/compliance.md` (linked from `docs/README.md` and
   ABI parity, SAE JA1020 & MISRA Addendum 6 `unsafe` discipline, SBOM/SLSA),
   Tier 2 (OSS VSX-PCTS license, OSPP hardening checklist), and Tier 3 (formal
   third-party certifications if ever commercially required).
+
+
+---
+
+## 2026-12-04 11:24 EST — Expanded & Fact-Checked `docs/compliance.md`
+
+Verified and incorporated additional safety-critical Rust, toolchain, and
+cross-domain OS certification details into `docs/compliance.md`:
+
+- **Verified additions:** `SAE JA1020_202603` (published March 2026), **MISRust**
+  (`arXiv:2605.23490`, SAFECOMP 2026: 179 MISRA C++:2023 rules audited, 47.75%
+  satisfied by safe Rust, 69 relevant, 36 reactivated inside `unsafe`),
+  **Ferrocene** railway support (`EN 50716:2023` class T3), **AdaCore GNAT Pro
+  for Rust 26** (MC/DC coverage via GNAT DAS), **HighTec** ISO 26262 ASIL D
+  Rust compiler, **CAST-32A / AMC 20-193**, **ISO/IEC 24772-1:2024**,
+  **DO-326A / ED-202A**, **Common Criteria SKPP**, **SEooC** (ISO 26262 Part 10)
+  & **FAA AC 20-148**, adjacent Rust OS efforts (Eclipse S-CORE, OxidOS,
+  Veecle, seL4 Microkit + HAMR, ELISA), exploratory domain profiles (education,
+  unmanned vehicles including proposed FAA Part 108 §108.860/§108.875 and ASTM
+  F3201/F3269, automotive FFI), and architectural guardrails.
+- **Corrections verified before inclusion:**
+  - `ISO/PAS 8926:2024` covers *use of pre-existing software architectural
+    elements (PSAE)* under ISO 26262 (not automotive virtualization/Type-1
+    hypervisors).
+  - AWS formally verified the Nitro Isolation Engine using **μRust +
+    Isabelle/HOL** (not Verus; Verus is documented accurately as an SMT-based
+    Rust formal verifier).

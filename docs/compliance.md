@@ -55,7 +55,7 @@ POSIX.13 defines four embedded subsets instead of requiring full POSIX:
 | Profile | Name | Key Capabilities |
 | :--- | :--- | :--- |
 | **PSE51** | Minimal Realtime System | Single process, threads, semaphores, minimal I/O |
-| **PSE52** | Realtime Controller | Adds real-time signals, clocks/timers, basic filesystems |
+| **PSE52** | Realtime Controller | Adds real-time signals, clocks/timers, basic filesystems (e.g., QNX target) |
 | **PSE53** | Dedicated Realtime System | Multi-process with memory protection, no full filesystem/shell |
 | **PSE54** | Multi-Purpose Realtime System | Multi-process, filesystems, networking, POSIX services |
 
@@ -90,77 +90,137 @@ POSIX.13 defines four embedded subsets instead of requiring full POSIX:
 
 ---
 
-## 2. Rust-Specific Safety and Coding Standards
+## 2. Rust-Specific Safety, Coding Standards, and Qualified Toolchains
 
-Because HATOS is written in **Rust Edition 2024** from EL1 to userspace, modern
-Rust safety-critical standards apply directly:
+Regulated Rust environments rely on three distinct layers: a **coding
+standard** (proving safe source code), a **language specification** (formally
+defining syntax and semantics), and a **qualified toolchain** (proving the
+compiler translates source to machine code without silently introducing
+defects).
 
-### SAE JA1020
+### Coding Standards and Mappings
 
-*Safety and Cybersecurity Recommendations for the Use of the Rust Language in
-Critical Systems* (SAE Functional Safety Committee, with aerospace/RTCA and
-automotive input).
+- **SAE JA1020** (`SAE JA1020_202603`, published March 2026 — *Safety and
+  Cybersecurity Recommendations for the Use of the Rust Language in Critical
+  Systems*):
+  - Developed by the SAE Functional Safety Committee with aerospace/RTCA and
+    automotive input. Explicitly targets **Rust 2021 and 2024 editions**.
+  - Closest formal Rust equivalent to JSF C++ for avionics and automotive;
+    maps Rust usage to **ISO 26262** and **RTCA DO-178C / DO-332** alongside
+    cybersecurity practices.
+- **MISRA C:2025 Addendum 6** (*Applicability of MISRA C:2025 to the Rust
+  Programming Language*, March 2025):
+  - Official MISRA Consortium mapping dividing rules into **Safe Rust** (where
+    ownership, borrow checking, and the type system satisfy or obsolete many C
+    rules) vs. **Unsafe Rust / FFI** (where manual memory-safety invariants
+    still apply—directly relevant to HATOS's EL1 kernel, page tables, MMIO/DMA,
+    inline assembly, and musl/syscall boundary).
+- **MISRust** (Molz et al., `arXiv:2605.23490`, SAFECOMP 2026):
+  - Systematic audit of all **179 MISRA C++:2023 rules** against Rust:
+    **47.75%** are satisfied automatically by safe Rust; **69 rules** remain
+    relevant; **36 rules** satisfied by safe Rust become active again inside
+    `unsafe` blocks.
+- **Safety-Critical Rust Consortium (SCRC) Coding Guidelines & FLS:**
+  - **SCRC** (Rust Foundation) maintains open-source Rust coding guidelines
+    with RFC 2119 requirement levels, compliant/non-compliant examples, and
+    cross-references to MISRA C:2025 and CERT-C.
+  - **Ferrocene Language Specification (FLS):** Formal paragraph-indexed
+    specification (`:fls:` tags), originally written by Ferrous Systems and
+    AdaCore and donated to the Rust Project's `t-spec` team. SCRC rules trace
+    directly to FLS paragraphs.
+- **Engineering & Security References:**
+  - **ANSSI Secure Rust Guidelines** (French Cybersecurity Agency) —
+    prescriptive `must`/`recommended` security rules for Rust (focuses on
+    cybersecurity rather than DO-178C/ISO 26262).
+  - **ISO/IEC 24772-1:2024** — language-independent catalog of software
+    vulnerabilities and mitigations.
+  - **High Assurance Rust** (`highassurance.rs`), **Microsoft Pragmatic Rust
+    Guidelines** (`microsoft/rust-guidelines`), and the **Google Rust Style
+    Guide** — practical engineering and style references (not formal safety
+    certification standards).
 
-- Explicitly targets **Rust 2021 and 2024 editions**.
-- Provides consensus guidance for building safety and cybersecurity arguments in
-  Rust under **ISO 26262** and **RTCA DO-178C / DO-332**.
-- Addresses toolchain considerations, coding discipline, `unsafe` governance,
-  and verification practices.
+### What Safety-Critical Rust Subsets Restrict
 
-### MISRA C:2025 Addendum 6
+Where C/C++ safety profiles restrict pointers and exceptions, safety-critical
+Rust profiles restrict what the borrow checker does **not** prevent:
 
-*Applicability of MISRA C:2025 to the Rust Programming Language* (MISRA
-Consortium, March 2025).
+- **Runtime panics:** Eliminate panicking paths (`.unwrap()`, `.expect()`,
+  divide-by-zero, unchecked indexing, overflow) in favor of explicit `Result`
+  and checked arithmetic.
+- **Dynamic allocation & determinism:** Prefer `#![no_std]` without `alloc` (or
+  zero post-init heap allocation) and bounded loops on kernel/IPC paths.
+- **`unsafe` and FFI isolation:** Confine `unsafe` blocks and C FFI to small,
+  reviewed modules with documented `// SAFETY:` invariants.
+- **Synchronous vs. async Rust:** Certified safety-critical systems currently
+  rely on **synchronous Rust**; async runtimes are generally not yet qualified
+  for higher criticality levels.
 
-- Evaluates each MISRA C:2025 guideline against Rust and divides guidance into:
-  1. **Safe Rust:** Guidelines automatically satisfied or rendered obsolete by
-     Rust's ownership model, borrow checker, and type system.
-  2. **Unsafe Rust / FFI:** Guidelines that remain necessary wherever manual
-     memory-safety invariants apply.
-- **Fit for HATOS:** Serves as a baseline audit checklist for HATOS's `unsafe`
-  surface—specifically EL1 kernel code, page tables, MMIO/DMA drivers, inline
-  assembly, and the musl/syscall boundary.
+### Qualified Toolchains and Formal Verification
 
-### Safety-Critical Rust Consortium (SCRC) Guidelines & FLS
+Vanilla `rustc` is not pre-qualified for formal functional safety certification.
 
-- **SCRC Coding Guidelines** (Rust Foundation): Community effort building a
-  dedicated MISRA-equivalent rulebook for Rust with RFC 2119 requirement levels,
-  compliant/non-compliant examples, and focus on `unsafe` isolation,
-  panic-freedom (checked arithmetic/indexing), determinism, and bounded
-  allocation.
-- **Ferrocene Language Specification (FLS):** Formal paragraph-indexed language
-  specification (`:fls:` tags), originally developed by Ferrous Systems and
-  AdaCore and donated to the Rust Project's `t-spec` team. SCRC rules trace back
-  to FLS paragraphs.
-
-### Ferrocene (Qualified Rust Toolchain)
-
-- Vanilla `rustc` is not pre-qualified for formal functional safety
-  certifications.
-- **Ferrocene** provides a TÜV SÜD-qualified Rust compiler and certified `core`
-  library subsets for **ISO 26262** (ASIL D compiler / ASIL B `core`),
-  **IEC 61508** (SIL 3 compiler / SIL 2 `core`), **IEC 62304** (Class C), and
-  **DO-178C** (DAL C support).
+| Toolchain / Verifier | Qualification / Capability | Notes |
+| :--- | :--- | :--- |
+| **Ferrocene** (Ferrous Systems) | **ISO 26262** (ASIL D compiler / ASIL B `core`), **IEC 61508** (SIL 3 / SIL 2 `core`), **IEC 62304** (Class C), **EN 50716:2023** (class T3 railway), **DO-178C** (DAL C support) | Downstream of upstream `rustc`; supports bare-metal Arm/x86-64, Linux, QNX, and RHIVOS |
+| **GNAT Pro for Rust 26** (AdaCore) | Industrial LTS Rust toolchain with **MC/DC coverage** (GNAT Dynamic Analysis Suite) | Targets DO-178C DAL A and ISO 26262 ASIL D workflows, including cross-compiled targets (e.g., QNX) |
+| **HighTec Rust** | **ISO 26262 ASIL D** qualified LLVM-based Rust compiler | Targets automotive/industrial MCUs (Infineon AURIX, Arm Stellar) and hybrid C/C++/Rust stacks |
+| **Kani** | Bounded model checker for Rust | Verifies panic-freedom, UB absence, and contracts on critical crates |
+| **Verus** | SMT-based formal verifier for Rust | Proves functional correctness and memory safety alongside systems code |
+| **μRust + Isabelle/HOL** | Interactive theorem proving | Used by AWS to formally verify the Nitro Isolation Engine |
 
 ---
 
 ## 3. Functional Safety and High-Integrity OS Standards
 
-Relevant only if HATOS's kernel/core runtime were ever positioned for regulated
-embedded sectors (these generally apply to a minimal `no_std` kernel/runtime,
-not a general-purpose GUI stack):
+Most life-safety standards are language-agnostic. Commercial RTOSes like QNX
+achieve multi-industry adoption by certifying a tiny microkernel as a **Safety
+Element out of Context (SEooC)** under **ISO 26262 Part 10** or as a compliant
+item under **IEC 61508**, while supplying reusable evidence packages for
+end-product standards (**IEC 62304** and **DO-178C** certify only the final
+system, not a standalone OS; in avionics, **FAA AC 20-148** governs Reusable
+Software Components).
 
-| Standard | Domain | Assurance Levels | Notes |
+### Core Functional Safety Standards
+
+| Standard | Domain | Target Tier | Focus for an OS / Microkernel |
 | :--- | :--- | :--- | :--- |
-| **IEC 61508** | Industrial / generic | SIL 1–4 | Umbrella functional safety standard |
-| **ISO 26262** | Automotive | ASIL A–D | Often paired with **AUTOSAR Adaptive** (POSIX PSE51/PSE54-based OS) |
-| **RTCA DO-178C** | Airborne / avionics | DAL A–E | Paired with **DO-330** (tool qualification) and **DO-333** (formal methods) |
-| **ARINC 653** | Avionics IMA | — | Space and time partitioning + APEX API |
-| **FACE Technical Standard** | Military avionics | — | Open Group MOSA; OSS profiles combine **POSIX (PSE52–PSE54)** + **ARINC 653** |
-| **IEC 62304** | Medical devices | Class A–C | Software lifecycle processes |
+| **IEC 61508 (Part 3)** | Industrial / umbrella | SIL 1–4 | Foundational functional safety; permits standalone OS certification |
+| **ISO 26262 (Parts 6, 8, 10)** | Automotive | ASIL A–D | Software lifecycle (Pt 6), tool qualification (Pt 8), SEooC (Pt 10), Freedom from Interference (Pts 6 & 9) |
+| **ISO/PAS 8926:2024** | Automotive | — | Safe integration of pre-existing software architectural elements (PSAE) under ISO 26262 |
+| **ISO 21448 (SOTIF)** | Automotive / autonomy | — | Safety of the intended functionality (sensor/autonomy edge cases) |
+| **RTCA DO-178C / ED-12C** | Airborne / avionics | DAL A–E | Paired with **DO-330** (tools), **DO-332** (OO), **DO-333** (formal methods), **FAA AC 20-148** (RSC) |
+| **IEC 62304 / ISO 14971** | Medical devices | Class A–C | Medical software lifecycle and risk management |
+| **EN 50128 / EN 50716** | Railway | SIL 3–4 / T3 | Railway control and protection software |
+| **NASA NPR 7150.2 / ECSS-E-ST-40C** | Space (US / ESA) | Class / Cat A–D | Flight software engineering and assurance (e.g., ESA `libCSP` Rust case study) |
+| **ISO 13849-1 / ISO 25119** | Machinery / robotics | PL e / AgPL e | Safety-related control systems for machinery and industrial vehicles |
+| **IEC 61513 / IEC 60880** | Nuclear | Category A | Nuclear instrumentation and control software |
+| **MIL-STD-882E / DEF STAN 00-55 & 00-56** | Defense | — | System safety and high-integrity defense software |
 
-All of these require formal requirements traceability, hazard analysis, MC/DC
-coverage, bounded memory/execution determinism, and a qualified toolchain.
+### High-Integrity OS Architecture, Partitioning, and Process Standards
+
+- **ARINC 653 (APEX):** Avionics strict **time and space partitioning** for
+  mixed-criticality applications on shared hardware.
+- **The Open Group FACE Technical Standard:** Modular Open Systems Approach
+  (MOSA) for military avionics; its Operating System Segment (OSS) profiles
+  combine **POSIX (PSE52–PSE54)** with **ARINC 653**.
+- **CAST-32A / EASA AMC 20-193 (FAA AC 20-193):** Multi-core processor
+  certification guidance addressing shared cache, bus, memory controller, and
+  DMA interference channels.
+- **AUTOSAR Adaptive:** POSIX (PSE51/PSE54)-based automotive OS architecture
+  for high-compute ECUs.
+- **Process & QMS:** **ASPICE 4.0** (automotive process maturity), **ISO 9001**,
+  **ISO 13485** (medical), and **AS9100** (aerospace).
+
+### Adjacent Rust Safety-Critical OS Ecosystem
+
+- **Eclipse S-CORE:** Open-source automotive middleware (dual C++/Rust,
+  Ferrocene integration) aligned with ISO 26262, ISO/SAE 21434, and ASPICE 4.0.
+- **OxidOS & Veecle:** Rust-native automotive OS/framework efforts (SCRC
+  participants; OxidOS builds on Tock microkernel isolation).
+- **seL4 Microkit + HAMR:** Pairing the formally verified seL4 microkernel with
+  Rust userland components generated from AADL/SysMLv2 models.
+- **ELISA Project (Linux Foundation):** Safety argumentation and isolation
+  metrics for mixed-criticality Linux systems.
 
 ---
 
@@ -169,21 +229,24 @@ coverage, bounded memory/execution determinism, and a qualified toolchain.
 Directly relevant to HATOS's custom kernel, networking stack (Ethernet and
 WPA2-PSK Wi-Fi), SSH server (`hatos-sshd`), and TLS syslog forwarding:
 
-- **Common Criteria (ISO/IEC 15408) & NIAP OSPP (Operating System Protection
-  Profile):** Standard framework for OS security evaluation. Even without a
-  third-party lab evaluation, the **OSPP** is a strong engineering checklist for
-  W^X memory protection, KASLR/ASLR, privilege separation (dropping `UID = 0` on
-  services), audit logging, and verified boot/updates.
+- **Common Criteria (ISO/IEC 15408), NIAP OSPP, EUCC, and SKPP:**
+  - **NIAP OSPP (Operating System Protection Profile):** Strong engineering
+    checklist for W^X memory protection, KASLR/ASLR, privilege separation
+    (dropping `UID = 0` on services), audit logging, and verified boot/updates.
+  - **SKPP (Separation Kernel Protection Profile):** High-robustness isolation
+    profile for separation kernels and Type-1 hypervisors.
+  - **EUCC:** EU Cybersecurity Certification Scheme on Common Criteria, which
+    connects to **EU CRA** conformity for critical products.
 - **FIPS 140-3 (ISO/IEC 19790):** Cryptographic module validation for TLS, SSH,
-  and Wi-Fi crypto if targeting US government or regulated enterprise
-  deployments.
-- **EU Cyber Resilience Act (CRA) / IEC 62443 / ISO/SAE 21434:** Cybersecurity
-  lifecycle frameworks emphasizing secure-by-default configuration,
-  vulnerability handling, and Software Bills of Materials (**SPDX** or
-  **CycloneDX**).
+  and Wi-Fi crypto when targeting US government or regulated deployments.
+- **Sector Cybersecurity & Resilience:** **ISO/SAE 21434** (automotive),
+  **IEC 62443 (Parts 4-1 & 4-2)** (industrial), **DO-326A / ED-202A**
+  (airworthiness cybersecurity), **EU Cyber Resilience Act (CRA)**, and
+  **NIST SP 800-193 / SP 800-218 (SSDF)**.
 - **SLSA & OpenSSF Best Practices:** Practical, free supply-chain standards for
   open-source projects—reproducible builds, signed release provenance,
-  `cargo-deny` / `cargo-audit`, and automated SBOM generation.
+  `cargo-deny` / `cargo-audit`, and automated **SPDX / CycloneDX SBOM**
+  generation.
 
 ---
 
@@ -196,35 +259,63 @@ WPA2-PSK Wi-Fi), SSH server (`hatos-sshd`), and TLS syslog forwarding:
 
 ---
 
-## Practical Roadmap for HATOS
+## 6. Potential Target Domain Profiles (Planned / Exploratory)
 
-### Tier 1 — High ROI, Achievable Now (OSS-Friendly)
+If HATOS is later adapted beyond Raspberry Pi 3 B research into specific
+product domains, each domain imposes distinct regulatory profiles:
 
-1. **ABI & POSIX conformance testing:** Run **musl `libc-test`** and a curated
-   **LTP / Open POSIX Test Suite** subset against both `HATOS_KERNEL=rust` and
-   `HATOS_KERNEL=linux`, tracking parity toward **POSIX.13 PSE54** and
-   **POSIX.1-2024 `XSH`**.
-2. **Rust safety discipline (SAE JA1020 / MISRA C:2025 Addendum 6 / SCRC):**
-   Require explicit `// SAFETY:` invariants on every `unsafe` block, eliminate
-   unhandled panics on kernel paths, enable stricter Clippy safety lints, and
-   run `Miri` (and optionally `Kani`) on pure-Rust kernel-core and parser
-   crates.
-3. **Supply chain & security hygiene:** Add **SPDX/CycloneDX SBOM** generation,
-   `cargo-deny` / `cargo-audit` in CI, and work toward **OpenSSF Best
-   Practices** and **SLSA** build provenance.
+- **Educational desktop / ChromeOS replacement:** Focuses on privacy, fleet
+  management, and accessibility rather than functional safety—**FERPA**,
+  **COPPA**, **CIPA** (district content filtering), **Section 508 / WCAG 2.1
+  AA**, **NIST SP 800-171**, verified boot, and immutable rootfs.
+- **Unmanned systems (UAV / USV / UGV):** Hard real-time determinism and
+  hardware watchdogs—**FAA Part 107**, **Part 89** (Remote ID), proposed **FAA
+  Part 108** BVLOS rules (§108.860 software dependability, §108.875
+  cybersecurity), **ASTM F3201** (UAS software) & **F3269** (run-time
+  assurance), **COLREGs / IEC 61162** (marine), and **ISO 3691-4 / ANSI/RIA
+  R15.08** (ground robots).
+- **Automotive ECU + infotainment:** Requires **ISO 26262 Freedom from
+  Interference** (physical MCU/SoC split or static Type-1 virtualization),
+  **ISO/SAE 21434**, and **SAE J1979 / ISO 15765** (OBD-II / UDS over CAN).
 
-### Tier 2 — Formal Alignment (Zero or Low License Cost)
+---
 
-1. Apply for The Open Group's **free 12-month open-source license** for
-   **VSX-PCTS** to measure formal POSIX conformance.
-2. Use **NIAP OSPP** controls as a kernel hardening checklist (W^X, ASLR/KASLR,
-   non-root service units, audit trail, signed boot artifacts).
+## Architectural Guardrails and Practical Roadmap for HATOS
 
-### Tier 3 — Formal Third-Party Certification (Only If Commercially Required)
+### Architectural Principles (Avoid Early Certification Traps)
 
-- **Ferrocene** + **ISO 26262 / IEC 61508 / DO-178C** (kernel/core subset),
-  **Common Criteria (NIAP/EUCC)**, **FIPS 140-3**, or **Open Group UNIX®**
-  branding.
+1. **Keep the kernel TCB small:** Keep drivers, filesystems, and networking
+   isolated so non-critical defects do not expand the kernel's trust boundary.
+2. **Avoid nightly-only Rust features in `kernel/`:** Qualified toolchains
+   (Ferrocene, AdaCore, HighTec) track stable upstream Rust.
+3. **Maintain deterministic kernel paths:** Minimize post-init allocation,
+   bound syscall/IPC loops, eliminate panicking paths, and document every
+   `unsafe` block with `// SAFETY:` invariants.
+4. **Track assumptions and traceability if targeting safety:** An SEooC
+   `SAFETY_MANUAL.md` (Assumptions of Use) and git-native traceability tools
+   (`strictdoc`, `sphinx-needs`, or `doorstop`) are far cheaper to adopt early
+   than to retrofit.
+
+### Tiered Roadmap
+
+- **Tier 1 — High ROI, Achievable Now (OSS-Friendly):**
+  1. Run **musl `libc-test`** and a curated **LTP / Open POSIX Test Suite**
+     subset against both `HATOS_KERNEL=rust` and `HATOS_KERNEL=linux`, tracking
+     parity toward **POSIX.13 PSE54** and **POSIX.1-2024 `XSH`**.
+  2. Apply **SAE JA1020 / MISRA C:2025 Addendum 6 / MISRust / SCRC** discipline
+     (`// SAFETY:` invariants, panic-free kernel paths, strict Clippy lints,
+     `Miri` / `Kani` on `kernel-core` and parsers).
+  3. Add **SPDX/CycloneDX SBOM** generation, `cargo-deny` / `cargo-audit` in
+     CI, and target **OpenSSF Best Practices** + **SLSA** provenance.
+- **Tier 2 — Formal Alignment (Zero or Low License Cost):**
+  1. Apply for The Open Group's **free 12-month open-source license** for
+     **VSX-PCTS** to measure formal POSIX conformance.
+  2. Use **NIAP OSPP** controls as a kernel hardening checklist (W^X,
+     ASLR/KASLR, non-root service units, audit trail, signed boot artifacts).
+- **Tier 3 — Formal Third-Party Certification (Only If Commercially Required):**
+  - **Ferrocene / AdaCore / HighTec** + **ISO 26262 / IEC 61508 / DO-178C**
+    (kernel/core subset), **Common Criteria (NIAP/EUCC/SKPP)**, **FIPS 140-3**,
+    or **Open Group UNIX®** branding.
 
 ---
 
