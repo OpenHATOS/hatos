@@ -215,23 +215,12 @@ impl FileSync {
         // can fail for 8.3 short names or a different casing; fall back to
         // canonicalize-then-strip so watcher events still land on the right
         // `FileItem`.
-        let rel_path = match path.strip_prefix(base_path) {
-            Ok(r) => r.to_string_lossy(),
-            Err(_) => {
-                #[cfg(windows)]
-                {
-                    std::borrow::Cow::Owned(canonical_relative_path(path, base_path)?)
-                }
-                #[cfg(not(windows))]
-                {
-                    return None;
-                }
-            }
-        };
+        let rel_path = relative_path_for_event(path, base_path)?;
+        let rel_str = rel_path.to_string_lossy();
         // The dir table and stored file paths are '/'-canonical; fold the
         // native relative path so the byte-wise comparisons below match.
         self.find_by_relative_path_with(
-            &crate::path_utils::to_canonical_slashes(&rel_path),
+            &crate::path_utils::to_canonical_slashes(&rel_str),
             find_dir,
         )
     }
@@ -1995,9 +1984,9 @@ impl FilePicker {
 
             // HATOS: Overlay reads use the same confined open as grep.
             if in_indexable
-                && let Ok(rel) = path.strip_prefix(&self.base_path)
+                && let Some(rel) = relative_path_for_event(path, &self.base_path)
                 && let Ok(mut input) =
-                    crate::types::open_confined(&self.base_path, rel, self.follow_symlinks)
+                    crate::types::open_confined(&self.base_path, &rel, self.follow_symlinks)
             {
                 use std::io::Read;
                 let mut content = Vec::new();
@@ -2275,6 +2264,28 @@ impl FilePicker {
 
         #[cfg(not(windows))]
         None
+    }
+}
+
+// HATOS: Share event-path stripping (and Windows canonical fallback) between lookup and overlay updates.
+fn relative_path_for_event<'a>(
+    path: &'a Path,
+    base_path: &Path,
+) -> Option<std::borrow::Cow<'a, Path>> {
+    match path.strip_prefix(base_path) {
+        Ok(r) => Some(std::borrow::Cow::Borrowed(r)),
+        Err(_) => {
+            #[cfg(windows)]
+            {
+                Some(std::borrow::Cow::Owned(PathBuf::from(
+                    canonical_relative_path(path, base_path)?,
+                )))
+            }
+            #[cfg(not(windows))]
+            {
+                None
+            }
+        }
     }
 }
 
@@ -3237,5 +3248,17 @@ mod tests {
         let outside = base.parent().unwrap().join("outside");
         assert_eq!(picker.remove_all_files_in_dir(&outside), 0);
         assert!(picker.get_file_by_path(&kept).is_some());
+    }
+
+    #[test]
+    fn relative_path_for_event_resolves_inside_and_rejects_outside() {
+        let base = Path::new("/tmp/picker-root");
+        let inside = base.join("sub/file.rs");
+        assert_eq!(
+            relative_path_for_event(&inside, base).as_deref(),
+            Some(Path::new("sub/file.rs"))
+        );
+        let outside = Path::new("/tmp/other/file.rs");
+        assert!(relative_path_for_event(outside, base).is_none());
     }
 }
