@@ -144,6 +144,10 @@ impl BlockDevice for Disk {
             .write_sector(lba, buf)
     }
 
+    fn flush(&mut self) -> Result<(), i64> {
+        DISK.lock().as_mut().ok_or(-errno::ENODEV)?.flush()
+    }
+
     fn sector_count(&self) -> u64 {
         self.sectors
     }
@@ -212,8 +216,12 @@ impl BlockDevice for Ext4Device {
         self.view.read_sector(lba, buf)
     }
 
-    fn write_sector(&mut self, _lba: u32, _buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
-        Err(-errno::EROFS)
+    fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.view.write_sector(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.view.flush()
     }
 
     fn sector_count(&self) -> u64 {

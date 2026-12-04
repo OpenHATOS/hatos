@@ -2112,3 +2112,18 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
 - Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
 - The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.
+
+### 2026-12-04 — Rust replays a dirty ext4 root
+
+- Added 4 KiB internal JBD2 recovery for read-only mounts on writable devices. The three passes scan committed transactions, collect revokes and restore eligible home blocks. The SD partition stays claimed through the final flush. A replay failure keeps the journal available, and a pending orphan list still requires Linux to finish recovery.
+- The host tests replayed e2fsprogs plain and checksum-v3 journals, including an escaped block, a committed revoke, a lost commit header, and a committed header with a stale second sector. A corrupt descriptor prevented home writes. A corrupt data block was skipped while a subsequent valid block was replayed. Both ordinary recovered images passed `e2fsck -fn`.
+- `just check` passed. QEMU booted the Rust kernel with the full initramfs from a root containing a deliberately dirty checksum-v3 journal. PID 1 switched to `/dev/mmcblk0p2` read-only and the console read the replayed marker. A missing data label still left the console running, and a bad root selection still entered recovery.
+- Rust read/write ext4, orphan processing, swap, the minimal initramfs, and physical card flashing remain open.
+- In the combined branch, `just check` and the QEMU ext4 scenarios passed with the directory and path-descriptor review fixes. The final kernel check also covered simultaneous wrap of the journal ring and transaction IDs, and preserved the log start as the next head when no commit survived.
+
+### 2026-12-04 — journal replay validates the volume and destinations
+
+- The read-only ext4 PR merged as `24c5418`, and the journal replay PR now targets `main`. Review prompted preflight checks for the internal journal UUID, unsupported tag flags and nonzero high destination words in the 32-bit journal format. The pinned Linux writer does not emit deleted tags. HATOS rejects them before replay.
+- Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
+- The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.
+- Primary-superblock replay now writes only sectors 2 and 3 after checking the surrounding bytes, the recovery flag, and the block and cluster geometry. The tests reject changes to the cluster geometry and check that a valid update writes only the intended sectors before final journal retirement. Deleted tags, nonzero high block words, and unknown flags are rejected explicitly before replay. The kernel checks, `just check`, and the disposable QEMU ext4 smoke passed.

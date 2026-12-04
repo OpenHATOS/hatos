@@ -342,10 +342,10 @@ include:
   before updating the cache. Data commands check the card's R1 status
   and use a single 500 ms deadline through transfer completion. A
   successful sector write requires a ready card in Transfer state.
-  The Rust kernel exposes the raw data read path. Journal replay and
-  writable ext4 are still pending.
+  The Rust kernel exposes raw device reads and allows its ext4 recovery
+  driver to write within the claimed partition.
 
-- **Read-only ext4 on Rust:** The kernel accepts clean ext4 volumes on
+- **Read-only ext4 on Rust:** The kernel accepts HATOS ext4 volumes on
   `/dev/mmcblk0p1` through `p4` with the supported feature masks. The
   partition stays claimed until its last mount and open reference are gone.
   The reader checks primary superblocks, group descriptors, inodes, external
@@ -362,8 +362,22 @@ include:
   Run `just smoke-rust-ext4-ro` to verify
   the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
   root and checks the console after storage failure and failed root preflight.
-  These boots use the full initramfs. The driver refuses recovery-required
-  volumes and writes. Ext4 bind mounts support directories.
+  The smoke writes a checksum-v3 journal with `debugfs` and checks that PID 1
+  reads the replayed generation marker after root handoff. These boots use the
+  full initramfs. Ext4 bind mounts support directories.
+
+- **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
+  volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
+  committed transactions, collects revokes, then replays and flushes the home
+  blocks. It supports plain v2 journal records and checksum v3. Replaying the
+  internal journal requires the volume UUID to match, and descriptor tags must
+  use the 32-bit HATOS format. Primary superblock replay preserves the reserved
+  bytes around it and the volume geometry. It writes only the two superblock
+  sectors. A replay error preserves the journal
+  for another recovery attempt. A read-only device
+  requires `ro,norecovery` to mount a dirty volume without replay. A pending
+  orphan list requires Linux to finish recovery. The Rust driver currently
+  rejects read/write mounts.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

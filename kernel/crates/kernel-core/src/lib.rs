@@ -14,6 +14,7 @@ pub mod ext4;
 pub mod fat32;
 pub mod frame;
 pub mod hid;
+pub mod jbd2;
 pub mod limits;
 pub mod mount;
 pub mod oom;

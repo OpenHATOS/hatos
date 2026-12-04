@@ -128,6 +128,10 @@ impl BlockDevice for TestDisk<'_> {
     fn sector_count(&self) -> u64 {
         (self.0.len() / SECTOR_SIZE) as u64
     }
+
+    fn read_only(&self) -> bool {
+        true
+    }
 }
 
 fn mount(bytes: &[u8]) -> Result<Ext4Fs<TestDisk<'_>>, Error> {
@@ -183,7 +187,7 @@ fn mounts_the_pinned_profile_and_checks_every_group() {
 }
 
 #[test]
-fn refuses_disallowed_features_and_pending_recovery() {
+fn refuses_disallowed_features_and_checks_recovery_options() {
     let fixture = Fixture::new();
     fixture.mkfs("");
     let original = fixture.load();
@@ -212,14 +216,14 @@ fn refuses_disallowed_features_and_pending_recovery() {
     assert_eq!(MountOptions::parse(true, "cheese"), Err(Error::BadOption));
 
     edit_super(&mut bytes, |sb| sb[0x60] |= 4);
-    assert_eq!(mount_error(&bytes), Error::NeedsRecovery);
-    assert!(matches!(
+    assert_eq!(mount_error(&bytes), Error::ReplayRequiresWrites);
+    assert!(
         Ext4Fs::mount(
             TestDisk(&bytes),
-            MountOptions::parse(true, "noload").unwrap(),
-        ),
-        Err(Error::NeedsRecovery)
-    ));
+            MountOptions::parse(true, "noload").unwrap()
+        )
+        .is_ok()
+    );
 
     bytes[1024..2048].copy_from_slice(&original[1024..2048]);
     edit_super(&mut bytes, |sb| {
@@ -476,4 +480,368 @@ fn reads_uninitialized_extents_as_zero_without_reading_their_data() {
     let mut output = [0xff; BLOCK];
     assert_eq!(fs.read(number, 8 * BLOCK as u64, &mut output), Ok(BLOCK));
     assert_eq!(output, [0; BLOCK]);
+}
+
+struct JournalDisk<'a> {
+    bytes: &'a mut [u8],
+    flushes: usize,
+    writes: usize,
+}
+
+impl BlockDevice for JournalDisk<'_> {
+    fn read_sector(&mut self, lba: u32, dst: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        TestDisk(self.bytes).read_sector(lba, dst)
+    }
+
+    fn write_sector(&mut self, lba: u32, src: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        let at = lba as usize * SECTOR_SIZE;
+        self.bytes
+            .get_mut(at..at + SECTOR_SIZE)
+            .ok_or(-errno::EIO)?
+            .copy_from_slice(src);
+        self.writes += 1;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.flushes += 1;
+        Ok(())
+    }
+
+    fn sector_count(&self) -> u64 {
+        TestDisk(self.bytes).sector_count()
+    }
+}
+
+fn image_blocks(fixture: &Fixture, path: &str) -> Vec<usize> {
+    let mut command = Command::new("debugfs");
+    command
+        .arg("-R")
+        .arg(format!("blocks {path}"))
+        .arg(&fixture.image);
+    String::from_utf8(checked(command).stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|block| block.parse().unwrap())
+        .collect()
+}
+
+#[test]
+fn read_only_mount_replays_plain_and_v3_journals_written_by_debugfs() {
+    for checksum_option in ["", " -c"] {
+        let fixture = Fixture::new();
+        let original = [0x61; BLOCK];
+        let mut wanted = [0x73; BLOCK];
+        wanted[..4].copy_from_slice(&0xc03b_3998u32.to_be_bytes());
+        fs::write(fixture.root.join("home"), original).unwrap();
+        fixture.mkfs("");
+        let home = image_blocks(&fixture, "/home")[0];
+        let image_data = fixture.dir.join("replacement");
+        fs::write(&image_data, wanted).unwrap();
+        fixture.debugfs(&format!(
+            "jo{checksum_option}\njw -b {home} {}\njc\n",
+            image_data.display()
+        ));
+        let journal = image_blocks(&fixture, "<8>")[0];
+
+        let mut bytes = fixture.load();
+        assert_eq!(&bytes[home * BLOCK..(home + 1) * BLOCK], &original);
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        let fs = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap())
+            .ok()
+            .unwrap();
+        assert_eq!(fs.superblock().incompat & 4, 0);
+        assert_eq!(disk.writes, BLOCK / SECTOR_SIZE + 3);
+        assert_eq!(disk.flushes, 3);
+        assert_eq!(&bytes[home * BLOCK..(home + 1) * BLOCK], &wanted);
+        assert_eq!(&bytes[journal * BLOCK + 28..journal * BLOCK + 32], &[0; 4]);
+        assert!(mount(&bytes).is_ok());
+        fs::write(&fixture.image, bytes).unwrap();
+        let mut fsck = Command::new("e2fsck");
+        fsck.arg("-fn").arg(&fixture.image);
+        checked(fsck);
+    }
+}
+
+#[test]
+fn corrupt_logged_data_replays_other_blocks_without_retiring_journal() {
+    let fixture = Fixture::new();
+    let original = [0x61; BLOCK * 2];
+    let wanted = [0x73; BLOCK * 2];
+    fs::write(fixture.root.join("home"), original).unwrap();
+    fixture.mkfs("");
+    let homes = image_blocks(&fixture, "/home");
+    let image_data = fixture.dir.join("replacement");
+    fs::write(&image_data, wanted).unwrap();
+    fixture.debugfs(&format!(
+        "jo -c\njw -b {},{} {}\njc\n",
+        homes[0],
+        homes[1],
+        image_data.display()
+    ));
+    let journal = image_blocks(&fixture, "<8>");
+
+    let mut bytes = fixture.load();
+    bytes[journal[2] * BLOCK + 512] ^= 1;
+    let mut disk = JournalDisk {
+        bytes: &mut bytes,
+        flushes: 0,
+        writes: 0,
+    };
+    let error = match Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()) {
+        Ok(_) => panic!("bad data checksum was accepted"),
+        Err(Error::Journal(error)) => error,
+        Err(error) => panic!("{error:?}"),
+    };
+    assert_eq!(error.errno, -errno::EBADMSG);
+    assert!(error.replayed_before_failure);
+    assert_eq!(disk.writes, BLOCK / SECTOR_SIZE);
+    assert_eq!(disk.flushes, 1);
+    assert_eq!(
+        &bytes[homes[0] * BLOCK..(homes[0] + 1) * BLOCK],
+        &original[..BLOCK]
+    );
+    assert_eq!(
+        &bytes[homes[1] * BLOCK..(homes[1] + 1) * BLOCK],
+        &wanted[..BLOCK]
+    );
+    assert_ne!(bytes[1024 + 0x60] & 4, 0);
+    assert_eq!(
+        &bytes[journal[0] * BLOCK + 28..journal[0] * BLOCK + 32],
+        &[0, 0, 0, 1]
+    );
+}
+
+#[test]
+fn a_later_revoke_suppresses_replay_only_if_its_commit_is_durable() {
+    let fixture = Fixture::new();
+    let original = [0x61; BLOCK];
+    let wanted = [0x73; BLOCK];
+    fs::write(fixture.root.join("home"), original).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let image_data = fixture.dir.join("replacement");
+    fs::write(&image_data, wanted).unwrap();
+    fixture.debugfs(&format!(
+        "jo -c\njw -b {home} {}\njw -r {home}\njc\n",
+        image_data.display()
+    ));
+    let journal = image_blocks(&fixture, "<8>");
+    let image = fixture.load();
+
+    for (torn_sector, expected) in [(None, original), (Some(0), wanted), (Some(1), original)] {
+        let mut bytes = image.clone();
+        if let Some(index) = torn_sector {
+            // The second commit follows the revoke, at logical journal block 5.
+            let torn = journal[5] * BLOCK + index * SECTOR_SIZE;
+            bytes[torn..torn + SECTOR_SIZE].fill(0xa5);
+        }
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        if let Err(err) = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()) {
+            panic!("journal cut at {torn_sector:?} failed: {err}");
+        }
+        assert_eq!(&bytes[home * BLOCK..(home + 1) * BLOCK], &expected);
+        assert_eq!(
+            &bytes[journal[0] * BLOCK + 28..journal[0] * BLOCK + 32],
+            &[0; 4]
+        );
+    }
+}
+
+#[test]
+fn checksummed_descriptor_corruption_in_a_committed_transaction_writes_nothing() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("home"), [0x61; BLOCK]).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let image_data = fixture.dir.join("replacement");
+    fs::write(&image_data, [0x73; BLOCK]).unwrap();
+    fixture.debugfs(&format!(
+        "jo -c\njw -b {home} {}\njc\n",
+        image_data.display()
+    ));
+    let journal = image_blocks(&fixture, "<8>");
+    let mut bytes = fixture.load();
+    bytes[(journal[1] + 1) * BLOCK - 1] ^= 1;
+    let mut disk = JournalDisk {
+        bytes: &mut bytes,
+        flushes: 0,
+        writes: 0,
+    };
+    assert!(matches!(
+        Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()),
+        Err(Error::Journal(error)) if error.errno == -errno::EBADMSG && !error.replayed_before_failure
+    ));
+    assert_eq!(disk.writes, 0);
+    assert_eq!(disk.flushes, 1);
+}
+
+#[test]
+fn journal_ring_and_transaction_ids_wrap_independently() {
+    let fixture = Fixture::new();
+    let original = [0x61; BLOCK];
+    let wanted = [0x73; BLOCK];
+    let final_data = [0x78; BLOCK];
+    fs::write(fixture.root.join("home"), original).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let first = fixture.dir.join("first");
+    let second = fixture.dir.join("second");
+    fs::write(&first, wanted).unwrap();
+    fs::write(&second, final_data).unwrap();
+    fixture.debugfs(&format!(
+        "jo\njw -b {home} {}\njw -b {home} {}\njc\n",
+        first.display(),
+        second.display()
+    ));
+    let journal = image_blocks(&fixture, "<8>");
+    let original_image = fixture.load();
+    let size = journal.len();
+    let start = u32::try_from(size - 2).unwrap();
+    let super_at = journal[0] * BLOCK;
+    let mut bytes = original_image.clone();
+    bytes[super_at + 24..super_at + 28].copy_from_slice(&u32::MAX.to_be_bytes());
+    bytes[super_at + 28..super_at + 32].copy_from_slice(&start.to_be_bytes());
+    for (index, log_block) in [size - 2, size - 1, 1, 2, 3, 4].into_iter().enumerate() {
+        let source = journal[index + 1] * BLOCK;
+        let dest = journal[log_block] * BLOCK;
+        bytes[dest..dest + BLOCK].copy_from_slice(&original_image[source..source + BLOCK]);
+        if index % 3 != 1 {
+            let sequence = if index < 3 { u32::MAX } else { 0 };
+            bytes[dest + 8..dest + 12].copy_from_slice(&sequence.to_be_bytes());
+        }
+    }
+
+    let mut no_commit = bytes.clone();
+    no_commit[journal[1] * BLOCK] = 0;
+    for (mut image, next_head, expected) in [(bytes, 5, final_data), (no_commit, start, original)] {
+        let mut disk = JournalDisk {
+            bytes: &mut image,
+            flushes: 0,
+            writes: 0,
+        };
+        if let Err(err) = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()) {
+            panic!("journal wrap failed: {err}");
+        }
+        assert_eq!(&image[home * BLOCK..(home + 1) * BLOCK], &expected);
+        assert_eq!(
+            &image[super_at + 88..super_at + 92],
+            &next_head.to_be_bytes()
+        );
+    }
+}
+
+#[test]
+fn refuses_unsupported_tags_in_a_committed_descriptor_before_replay() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("home"), [0x61; BLOCK]).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let data = fixture.dir.join("replacement");
+    fs::write(&data, [0x72; BLOCK]).unwrap();
+    fixture.debugfs(&format!("jo -c\njw -b {home} {}\njc\n", data.display()));
+    let journal = image_blocks(&fixture, "<8>");
+    let original = fixture.load();
+    let seed = hatos_fsprobe::crc32c_raw(
+        u32::MAX,
+        &original[journal[0] * BLOCK + 48..journal[0] * BLOCK + 64],
+    );
+    for (offset, bit) in [(19, 4), (23, 1)] {
+        let mut bytes = original.clone();
+        let descriptor = &mut bytes[journal[1] * BLOCK..(journal[1] + 1) * BLOCK];
+        descriptor[offset] |= bit;
+        descriptor[BLOCK - 4..].fill(0);
+        let checksum = hatos_fsprobe::crc32c_raw(seed, descriptor);
+        descriptor[BLOCK - 4..].copy_from_slice(&checksum.to_be_bytes());
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        assert!(matches!(
+            Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()),
+            Err(Error::Journal(error)) if error.errno == -errno::EUCLEAN && !error.replayed_before_failure
+        ));
+        assert_eq!(disk.writes, 0);
+    }
+}
+
+#[test]
+fn checks_the_uuid_before_replaying_the_internal_log() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("home"), [0x61; BLOCK]).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let data = fixture.dir.join("replacement");
+    fs::write(&data, [0x72; BLOCK]).unwrap();
+    // A plain journal has no checksum fields to change when substituting its UUID.
+    fixture.debugfs(&format!("jo\njw -b {home} {}\njc\n", data.display()));
+    let mut bytes = fixture.load();
+    let at = image_blocks(&fixture, "<8>")[0] * BLOCK;
+    bytes[at + 48] ^= 1;
+    let mut disk = JournalDisk {
+        bytes: &mut bytes,
+        flushes: 0,
+        writes: 0,
+    };
+    assert!(matches!(
+        Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()),
+        Err(Error::Corrupt("internal journal UUID", 8))
+    ));
+    assert_eq!(disk.writes, 0);
+}
+
+#[test]
+fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefix() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let original = fixture.load();
+    let data = fixture.dir.join("replacement");
+    for (change_reserved, clear_recovery, change_cluster) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        fs::write(&fixture.image, &original).unwrap();
+        let mut primary = original[..BLOCK].to_vec();
+        // Change a field that ext4's journal is allowed to update.
+        edit_super(&mut primary, |superblock| {
+            superblock[0x30..0x34].copy_from_slice(&100u32.to_le_bytes());
+            if !clear_recovery {
+                superblock[0x60] |= 4;
+            }
+            if change_cluster {
+                superblock[0x24] ^= 1;
+            }
+        });
+        if change_reserved {
+            primary[512] = 0x10;
+        }
+        fs::write(&data, primary).unwrap();
+        fixture.debugfs(&format!("jo -c\njw -b 0 {}\njc\n", data.display()));
+        let mut bytes = fixture.load();
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        let result = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap());
+        if change_reserved || clear_recovery || change_cluster {
+            assert!(matches!(result, Err(Error::Journal(err)) if err.errno == -errno::EUCLEAN));
+            assert_eq!(disk.writes, 0);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(&disk.bytes[1024 + 0x30..1024 + 0x34], &100u32.to_le_bytes());
+            assert_eq!(disk.writes, 5);
+        }
+    }
 }

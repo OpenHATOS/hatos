@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -93,13 +94,55 @@ def send(guest, command: bytes) -> None:
     guest.stdin.flush()
 
 
+def add_dirty_root_journal(card: Path, fixture: Path) -> None:
+    volume = fixture / "root.ext4"
+    with card.open("r+b") as image:
+        mbr = image.read(512)
+        root_part = 446 + 16
+        if mbr[510:512] != b"\x55\xaa" or mbr[root_part + 4] != 0x83:
+            raise RuntimeError("Missing ext4 root partition in the smoke image")
+        lba, sectors = struct.unpack_from("<II", mbr, root_part + 8)
+        offset, length = lba * 512, sectors * 512
+        if offset == 0 or length == 0 or offset + length > card.stat().st_size:
+            raise RuntimeError("Invalid root partition bounds in the smoke image")
+        image.seek(offset)
+        with volume.open("wb") as output:
+            remaining = length
+            while remaining:
+                chunk = image.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise RuntimeError("Short read of the smoke root partition")
+                output.write(chunk)
+                remaining -= len(chunk)
+
+        blocks = subprocess.check_output(
+            ["debugfs", "-R", "blocks /etc/generation", volume], text=True
+        ).split()
+        if len(blocks) != 1 or not blocks[0].isdigit():
+            raise RuntimeError("Expected one data block for the root generation marker")
+        data = b"rust-jbd2-replay!\n"
+        (fixture / "marker.block").write_bytes(data.ljust(4096, b"\0"))
+        commands = fixture / "journal.debugfs"
+        commands.write_text(f"jo -c\njw -b {blocks[0]} marker.block\njc\n")
+        subprocess.run(["debugfs", "-w", "-f", commands.name, volume.name], cwd=fixture, check=True)
+        header = subprocess.check_output(["dumpe2fs", "-h", volume], text=True)
+        if "needs_recovery" not in header or "journal_checksum_v3" not in header:
+            raise RuntimeError("Failed to build a dirty checksum-v3 root journal")
+        if volume.stat().st_size != length:
+            raise RuntimeError("Journal fixture changed the root partition size")
+        image.seek(offset)
+        with volume.open("rb") as root:
+            while chunk := root.read(1024 * 1024):
+                image.write(chunk)
+
+
 def check_handoff(card: Path, initrd: Path) -> None:
     with boot(card, initrd, "rust-sd-readonly-handoff.log", "hatos.root=LABEL=hatos-root") as (guest, log):
         read_until(guest, log, b"HATOS PID 1 running from switched root", timeout=80)
         read_until(guest, log, b"storage.service failed; console.target continues degraded", timeout=35)
         read_until(guest, log, b"hatos> ", timeout=20)
         send(guest, b"/bin/cat /etc/generation")
-        read_until(guest, log, b"rust-ext4-handoff", timeout=15)
+        read_until(guest, log, b"rust-jbd2-replay!", timeout=15)
         send(guest, b"/bin/cat /proc/self/mountinfo")
         read_until(guest, log, b" - ext4 /dev/mmcblk0p2 ro", timeout=15)
         if not any(b"179:2 / / ro" in line for line in log.splitlines()):
@@ -109,7 +152,7 @@ def check_handoff(card: Path, initrd: Path) -> None:
         read_until(guest, log, b"hatos> ", timeout=25)
         if b"Preflight:" not in log or b"HATOS PID 1 running from switched root" in log:
             raise RuntimeError("Expected recovery after failing SD root preflight")
-    print("PASS: Rust SD-root handoff, degraded console and failed-root recovery")
+    print("PASS: Rust SD-root journal replay, handoff, degraded console and failed-root recovery")
 
 
 def main() -> None:
@@ -128,6 +171,7 @@ def main() -> None:
         handoff = out / "handoff"
         handoff.mkdir()
         card = make_image(handoff, True, "rust-ext4-handoff", data_label="missing-data")
+        add_dirty_root_journal(card, handoff)
         check_handoff(card, build / "rust-kernel/initramfs.cpio")
 
 

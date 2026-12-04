@@ -4,7 +4,7 @@ use super::{Error, MountOptions};
 use hatos_fsprobe::Ext4Super;
 
 const INCOMPAT_REQUIRED: u32 = 0x0000_0042; // filetype, extents
-const INCOMPAT_RECOVER: u32 = 0x0000_0004;
+pub(super) const INCOMPAT_RECOVER: u32 = 0x0000_0004;
 const INCOMPAT_ALLOWED: u32 = INCOMPAT_REQUIRED | INCOMPAT_RECOVER | 0x0000_0200;
 const RO_COMPAT_ALLOWED: u32 = 0x0000_046b;
 const COMPAT_REFUSED: u32 = 0x0000_1600; // orphan_file, sparse_super2, fast_commit
@@ -75,9 +75,6 @@ pub(super) fn check(sb: &Ext4Super, options: MountOptions) -> Result<(), Error> 
         ],
         "unknown compatible",
     )?;
-    if sb.incompat & INCOMPAT_RECOVER != 0 {
-        return Err(Error::NeedsRecovery);
-    }
     if !options.read_only {
         if sb.state & 2 != 0 {
             return Err(Error::HasErrors);
