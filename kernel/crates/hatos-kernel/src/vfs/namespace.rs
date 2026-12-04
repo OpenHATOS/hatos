@@ -116,10 +116,21 @@ fn resolve_source(vfs: &VfsState, request: &PathRequest, source: &str) -> Result
 
 fn compatible_mountpoints(vfs: &VfsState, source: &Loc, target: &Loc) -> Result<(), i64> {
     let mut query = vfs.query();
-    let source = query.kind(vfs.filesystem(source)?, &source.vnode)?;
-    let target = query.kind(vfs.filesystem(target)?, &target.vnode)?;
-    if (source == NodeKind::Directory) != (target == NodeKind::Directory) {
+    let from = vfs.filesystem(source)?;
+    let to = vfs.filesystem(target)?;
+    let from_dir = query.kind(from, &source.vnode)? == NodeKind::Directory;
+    let to_dir = query.kind(to, &target.vnode)? == NodeKind::Directory;
+    if from_dir != to_dir {
         return Err(-errno::ENOTDIR);
+    }
+    // Directory inodes have parent entries. A file inode can have several
+    // names, so it alone cannot identify an ext4 file mountpoint in mountinfo.
+    if !from_dir
+        && [from, to]
+            .into_iter()
+            .any(|id| matches!(vfs.filesystems.get(&id), Some(Backend::Ext4(_))))
+    {
+        return Err(-errno::EOPNOTSUPP);
     }
     Ok(())
 }

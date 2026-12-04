@@ -358,7 +358,7 @@ include:
   the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
   root and checks the console after storage failure and failed root preflight.
   These boots use the full initramfs. The driver refuses recovery-required
-  volumes and writes.
+  volumes and writes. Ext4 bind mounts support directories.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

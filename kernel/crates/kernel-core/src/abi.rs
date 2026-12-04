@@ -34,6 +34,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
     pub const ENOTSOCK: i64 = 88;
+    pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;

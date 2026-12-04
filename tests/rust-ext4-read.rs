@@ -34,11 +34,11 @@ fn check(result: c_int) -> std::io::Result<()> {
     }
 }
 
-fn mount_at(target: &str, flags: c_ulong) -> std::io::Result<()> {
+fn mount_from(source: &str, target: &str, filesystem: &str, flags: c_ulong) -> std::io::Result<()> {
     let (src, dst, kind) = (
-        CString::new(SOURCE).unwrap(),
+        CString::new(source).unwrap(),
         CString::new(target).unwrap(),
-        CString::new("ext4").unwrap(),
+        CString::new(filesystem).unwrap(),
     );
     // SAFETY: The source, target and filesystem names are live C strings.
     check(unsafe {
@@ -50,6 +50,10 @@ fn mount_at(target: &str, flags: c_ulong) -> std::io::Result<()> {
             std::ptr::null(),
         )
     })
+}
+
+fn mount_at(target: &str, flags: c_ulong) -> std::io::Result<()> {
+    mount_from(SOURCE, target, "ext4", flags)
 }
 
 fn unmount(target: &str, flags: c_int) -> std::io::Result<()> {
@@ -94,6 +98,19 @@ fn main() {
         mount_at(SECOND, RDONLY).unwrap_err().raw_os_error(),
         Some(16)
     );
+    fs::write("/tmp/file-bind", []).unwrap();
+    assert_eq!(
+        mount_from(&format!("{ROOT}/etc/marker"), "/tmp/file-bind", "", 4096)
+            .unwrap_err()
+            .raw_os_error(),
+        Some(95),
+    );
+    mount_from(&format!("{ROOT}/etc"), SECOND, "", 4096).unwrap();
+    assert_eq!(
+        fs::read_to_string(format!("{SECOND}/marker")).unwrap(),
+        "rust-ext4\n"
+    );
+    unmount(SECOND, 0).unwrap();
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap();
     assert!(
         mountinfo
