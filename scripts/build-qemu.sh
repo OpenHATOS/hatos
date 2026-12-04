@@ -33,8 +33,10 @@ file /bin/hff $root/target/aarch64-unknown-linux-musl/release/hff 755 0 0
 file /bin/hgit $root/target/aarch64-unknown-linux-musl/release/hgit 755 0 0
 file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
+file /bin/check-mmc-driver $root/scripts/check-mmc-driver.sh 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
+file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
@@ -59,3 +61,4 @@ export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make -C linux O="$out" KCONFIG_ALLCONFIG="$out/seed.config" allnoconfig
 make -C linux O="$out" -j"${JOBS:-$(nproc)}" Image broadcom/bcm2837-rpi-3-b.dtb
 python3 scripts/prepare-display.py
+python3 scripts/check-qemu-dtb.py build/qemu-pi3.dtb build/qemu-pi3-display.dtb

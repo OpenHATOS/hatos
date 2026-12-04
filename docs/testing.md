@@ -612,6 +612,13 @@ The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
 `/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
 and verifying both files survive intact.
 
+`just smoke-linux-sd` attaches a disposable HATOS image with QEMU
+snapshot writes. It checks that `mmcblk0` belongs to SDHOST and that
+`hatos-mount` can mount the two journaled ext4 volumes and FAT32 by
+label, write to the data volume, and activate the swap partition. The
+test enters the guest over SSH and records Linux serial output in
+`build/linux-sd-smoke.log`.
+
 `just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
 under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
 verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,
