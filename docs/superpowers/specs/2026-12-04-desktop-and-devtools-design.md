@@ -1,0 +1,334 @@
+# Desktop compatibility, SD-card root, and on-device Rust development — design
+
+Status: draft for approval · 2026-12-04
+
+## Intent
+
+HATOS should become a place where you can write Rust apps **on the Raspberry Pi
+itself** and run them there. Two kinds of developers must be served:
+
+- a **GUI developer**, who works in the launcher with a graphical editor,
+  terminal, and file browser;
+- a **CLI/TUI developer**, who works in the Console app or over SSH with
+  terminal tools.
+
+Both must be able to write, edit, build, test, benchmark, profile, and run Rust
+apps. Apps they build with ordinary, off-the-shelf Rust GUI toolkits must open
+on the HATOS desktop. The launcher keeps its current look and behavior.
+
+Source list to start from: <https://github.com/kerryhatcher/rusty-dev/blob/main/tools.md>,
+extended with other crates that serve the intent.
+
+## Decisions made with the owner
+
+1. **Build on the Pi.** The compiler runs on HATOS. It is not cross-compile-only.
+2. **C/C++ is allowed only when no Rust option exists.** Each use is added
+   carefully and recorded in a log, so it can be replaced later.
+3. **Approach A: boot from the SD card.** The card has real partitions and a
+   standard Linux-like filesystem with persistent storage. A small initramfs
+   mounts it and switches root.
+4. **GUI editor.** First evaluate existing Rust GUI editors. Build a basic MVP
+   text editor crate only if none works. It must stay a plain editor, without
+   IDE features.
+5. **GUI apps started over SSH appear on screen.** SSH sessions get
+   `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`, and the compositor admits any client on
+   its private socket (mode 0700, root only). This matches the trusted-guest,
+   everything-runs-as-root model.
+6. **Slow QEMU checks run locally, not in PR CI.** PR CI keeps `just check`
+   plus the no-C/ledger check. The new smokes are run locally before merge,
+   and the PR notes their results.
+7. **Card size: 32 GiB.** The owner has 32 GiB and 64 GiB cards. The 32 GiB
+   size gives an 8 GiB system partition with no tight per-tool size limit.
+
+## Goals
+
+- Persistent SD-card root and data storage under QEMU `raspi3b`, with the same
+  layout as a physical Pi.
+- A Rust toolchain on the device: `cargo`, `rustc`, the musl std, `rustfmt`,
+  `clippy`, `rust-analyzer`, and `rust-src`. It builds and runs a hello-world
+  CLI crate, a crate with a proc-macro dependency, and a GUI app.
+- An MVP desktop protocol layer. Unmodified winit-based apps that draw in
+  software (Slint winit+software, iced with tiny-skia, and egui through a
+  softbuffer path if one exists) open fullscreen, take keyboard and pointer
+  input, and return to the launcher with Super.
+- GUI apps launched from a terminal (`cargo run`) appear on the desktop.
+- The launcher also lists installed apps from desktop entry files.
+- A curated CLI/TUI tool suite covering each development stage (see Tool
+  suite).
+- A GUI text editor in the launcher.
+- A C/C++ ledger, with an automated check that fails on any C/C++ use not in
+  the ledger.
+
+## Non-goals
+
+- GPU acceleration, OpenGL, or Vulkan. QEMU `raspi3b` has no GPU, so Zed,
+  Lapce, Alacritty, WezTerm, Rio, and wgpu/glow-only apps are out of scope.
+- A full desktop environment: no overlapping windows, window decorations,
+  panels, multi-monitor setup, or clipboard sharing beyond what the apps strictly
+  need.
+- IDE features in the GUI editor: LSP, completion, debugging, and project
+  build panes.
+- Multi-user accounts and privilege separation. Everything stays root, as it is
+  today.
+- Physical Pi validation. The FAT boot partition is laid out for it, but
+  testing on real hardware comes later.
+
+## Anti-goals (failure even if it "works")
+
+- C/C++ that enters the guest without a ledger entry.
+- A changed launcher look, or a launcher that breaks the existing
+  `smoke-launcher` behavior.
+- Modified upstream code shipped under its upstream name. Follow the AGENTS.md
+  vendoring rules.
+- A build that wipes the user's `/home` data on every `just build`.
+- A Linux submodule changed instead of using config fragments.
+
+## Constraints
+
+- QEMU `raspi3b`: 1 GiB RAM, 4× Cortex-A53, emulated with TCG, so it is slow.
+  On-device compiles of small crates take minutes, so tests must use small
+  fixtures and generous timeouts.
+- No GPU. Rendering is software only, through `wl_shm`, at 1024×768. The
+  compositor's native format is RGB565, and XRGB/ARGB8888 is converted.
+- HATOS system binaries stay static musl and C-free. Only additions in the
+  ledger may break this.
+- The QEMU SD image size must be a power of two.
+
+## Approaches considered
+
+| | A. Boot from SD (chosen) | B. RAM system + SD for storage only | C. Pure-Rust-only compatibility |
+| --- | --- | --- | --- |
+| Root | ext4 on SD via `switch_root` | initramfs; SD at /home, /var, /opt | either |
+| Standard layout | Yes | Partial | — |
+| System updates | Rewrite root partition | Rebuild kernel/initramfs | — |
+| Cost | New boot stage, image builder, test migration | Smaller change, bigger initramfs | Vendor-patch winit/sctk/xkbcommon-dl, so not "off the shelf" |
+
+A was chosen because the owner wants a standard Linux-like filesystem.
+C was rejected: real off-the-shelf winit apps load `libwayland-client` and
+`libxkbcommon` at runtime, so those libraries ship as ledger entries instead.
+
+## Design
+
+### 1. SD card and boot
+
+**Image** `build/hatos-sd.img`, raw, 32 GiB (the owner's physical card size; a sparse file on the host, so only written blocks use space), MBR:
+
+| # | Type | Size | Mount | Contents |
+| --- | --- | --- | --- | --- |
+| 1 | FAT32 (`HATOS-BOOT`) | 256 MiB | `/boot` | kernel `Image`, DTBs, cmdline (Pi firmware later) |
+| 2 | ext4 (`hatos-root`) | 8 GiB | `/` | system: `/usr`, `/etc`, `/opt/rust`, `/lib` |
+| 3 | ext4 (`hatos-data`) | rest | `/home`, `/var` | user data, cargo home, swap file |
+
+- The host builds the image with standard host tools: `sfdisk`, `mkfs.ext4 -d`,
+  and `mkfs.vfat` with `mtools`. Host-side C tools are fine; the ledger covers
+  only C/C++ that enters the guest.
+- **Data survives rebuilds.** `just build` recreates partitions 1 and 2 inside
+  the existing image. It creates partition 3 only when the image is new or
+  `just sd-reset` is run.
+- Kernel: a config fragment enables bcm2835 SD host/MMC, ext4, vfat, and swap.
+  The Linux checkout stays clean.
+- QEMU gets `-drive if=sd,format=raw,file=build/hatos-sd.img`. The kernel still
+  comes from `-kernel` under QEMU, but the same `Image` is also copied to the
+  boot partition.
+- **Early boot:** the embedded initramfs keeps `hatos-init`. When the command
+  line has `root=LABEL=hatos-root` (or a device path), PID 1 waits for the
+  device, mounts it, moves `/dev`, `/proc`, `/sys`, and `/run` onto it, and calls
+  `switch_root` in Rust. It then reloads units from the new root's
+  `/etc/hatos/units` and continues as PID 1. Without `root=`, it behaves as
+  today. This keeps initramfs-only boots working for tests and recovery.
+  Mounting the root is a core mount, so it fits AGENTS.md's PID 1 scope.
+- `/etc/fstab`-style mounts for `/home`, `/var`, and `/boot` come from a new
+  unit type or a small `mounts.service` running `hatos-mount`, with readiness.
+  The builder chooses the exact mechanism; core-only stays inside PID 1.
+- **Swap:** a 1 GiB swap file on the data partition, enabled by a unit. Linking
+  rustc output on 1 GiB RAM needs it.
+- Filesystem layout on root: `/bin` → `/usr/bin`, `/lib` (musl loader and
+  ledger `.so` files), `/usr/share/hatos/apps`, `/usr/share/applications`,
+  `/opt/rust`, `/etc/hatos`, `/tmp` (tmpfs), and `/root` → `/home/root`.
+
+### 2. On-device Rust toolchain
+
+- Official `rust-lang` prebuilt **aarch64-unknown-linux-musl host** toolchain,
+  pinned to the repo's Rust version. It is installed to `/opt/rust` with the
+  components rustc, cargo, rust-std (musl), rust-src, rustfmt, clippy, and
+  rust-analyzer. The builder verifies whether these binaries are dynamically
+  linked to musl. Proc-macros need dynamic loading, so the musl dynamic loader
+  `/lib/ld-musl-aarch64.so.1` ships as a ledger entry.
+- **Linker:** `rust-lld`, with self-contained musl crt objects, configured in
+  the system-wide `/etc/cargo/config.toml` (`CARGO_HOME` default config). No
+  gcc goes in the guest.
+- `CARGO_HOME=/home/root/.cargo`, `RUSTUP` not used. The `PATH` includes
+  `/opt/rust/bin` and `~/.cargo/bin`.
+- Default linking stays static musl. GUI apps that load Wayland libraries must
+  be dynamic. The global cargo config sets `-C target-feature=-crt-static` for
+  the native target, so on-device builds link dynamically against
+  `/lib/ld-musl`. This is the builder's call to confirm. The alternative is a
+  documented `cargo hatos-gui` alias.
+- Network: cargo reaches crates.io through QEMU user networking, using the
+  existing DNS config. An offline fallback is documented: `cargo vendor` on the
+  host, then copy the result to `/home`.
+- Ledger entries this adds: the LLVM inside rustc, rust-lld (LLVM), cargo's
+  bundled C (curl/OpenSSL/libgit2/zlib, as present in the official build), and
+  the musl dynamic loader/libc.so.
+
+### 3. Desktop compatibility (compositor + launcher)
+
+The compositor's limited protocol surface grows into an MVP that stock
+winit/smithay-client-toolkit clients accept. Every toplevel stays fullscreen.
+
+- `wl_seat` keyboard sends a real **xkb_v1 keymap** fd: a static US keymap text
+  file in `/usr/share/hatos/keymap.xkb`, generated at build time. Add
+  modifiers, repeat info, and enter/leave with pressed keys.
+- `xdg_wm_base` v2+: `xdg_toplevel` configure with the fullscreen size and
+  states (fullscreen/activated), `set_title`, `set_app_id`, min/max size,
+  `set_window_geometry`, `close` on exit requests, and ping/pong.
+- `wl_output` global: a 1024×768 mode, scale 1, and `done`.
+- `wl_shm`: any buffer size up to the screen, drawn at the top-left of a
+  cleared background. Pool resize is supported. ARGB is blended over black.
+- Frame callbacks fire after presentation.
+- Pointer: `set_cursor` is accepted and ignored. The compositor keeps its own
+  cursor.
+- `wl_subcompositor`, `wl_data_device_manager`, and `xdg_popup` are supported to
+  the degree the target apps need. Popups are composited over their parent. The
+  builder decides how far to go, driven by what the acceptance apps request.
+  Each global must have tests.
+- **Client admission:** today only PIDs the compositor spawned may connect.
+  This changes to **any client on the private socket** (decision 5), so it
+  includes `cargo run` from Console and from SSH. `hatos-sshd` and Console
+  export `XDG_RUNTIME_DIR=/run/hatos` and `WAYLAND_DISPLAY=wayland-0`. An
+  unlaunched client becomes a running "ad-hoc" app, takes
+  focus when its first frame is ready, appears as a running tile, and Super
+  still returns to the launcher.
+- **Launcher catalog:** the built-in roles stay first and unchanged. Installed
+  apps come from freedesktop `.desktop` files in `/usr/share/applications` and
+  `~/.local/share/applications` (Name, Exec, Icon as SVG/PNG, with a fallback
+  icon). The compositor launches only `Exec` values read from those files, not
+  arbitrary strings sent through the socket. The launch request names a desktop
+  entry ID. The grid grows past six apps with the same two-column tile look and
+  scrolling. This removes today's fixed six-app layout assumption, and the
+  visible design stays the same.
+- **Wayland client libraries in the guest (ledger):** `libwayland-client.so`
+  and `libxkbcommon.so` (with the minimal xkb data needed for the US keymap),
+  built for aarch64 musl. The source is either Alpine aarch64 packages
+  (pinned version and checksum) or a host cross-build, at the builder's choice.
+  The choice is recorded in the ledger.
+
+**Acceptance apps** are built on the device and launched both from the
+launcher (`.desktop`) and from Console:
+1. A Slint app using `backend-winit` with the software renderer.
+2. An iced app using the tiny-skia renderer.
+3. If one exists, an egui app using a software/softbuffer integration. If none
+   is viable, the docs record that egui needs GL.
+
+### 4. GUI text editor
+
+1. Evaluate in this order: **cosmic-edit** (pop-os), **Pinel** (iced), and
+   **Rode** (egui). An editor passes if it builds for the guest with no C beyond
+   ledger entries, starts and renders in software at 1024×768 within the 1 GiB
+   RAM budget, and can open, edit, and save a `.rs` file using the keyboard.
+2. If one passes, ship it unmodified under its upstream name with a `.desktop`
+   entry and a license file. If it needs patches, vendor it under a HATOS name
+   following AGENTS.md.
+3. If none passes, create **`hatos-edit`**, a new Slint crate (built in, so it
+   stays C-free and static). MVP scope: open a file (path field plus an FFF
+   picker from the existing library), edit multiline text, save and save-as,
+   undo/redo, line numbers, a dirty marker, find, and a monospace font. No
+   syntax highlighting, LSP, or project features. It becomes a launcher role or
+   a separate binary with a desktop entry, at the builder's choice; a separate
+   binary is preferred.
+4. Record the evaluation results (pass/fail and why) in `docs/`.
+
+### 5. CLI/TUI and dev tool suite
+
+Install each tool from crates.io with `--locked` at a pinned version, built with
+the existing `guest-tools.sh` pattern for static musl. Each tool goes through
+`check-no-c`. A tool that compiles C is either built with a pure-Rust feature
+set, added to the ledger with a reason, or dropped. Starting candidates follow;
+the builder adds and drops tools based on what builds and on value per MB:
+
+| Stage | Tools |
+| --- | --- |
+| Edit (TUI) | helix (grammars are C: prebuild a small set (rust, toml, markdown, json) as ledger `.so` files, or ship without grammars), kibi (pure, fallback) |
+| Terminal workspace | zellij (if pure), Console app upgrades to host full-screen TUIs: 256/truecolor, alternate screen, mouse, resize |
+| Build / iterate | cargo, bacon, cargo-watch, cargo-edit features built into cargo, sccache (optional) |
+| Test | cargo-nextest, cargo-insta, cargo-llvm-cov (needs llvm-tools: ledger) |
+| Bench | criterion/divan (crates used by projects: docs + template), hyperfine, cargo-criterion |
+| Profile / perf | samply (perf_event, pure Rust if it builds), inferno (flamegraphs), dhat (heap), bytehound if feasible, tokio-console, cargo-bloat, cargo-llvm-lines, cargo-show-asm, lurk (Rust strace) |
+| Debug | gdb or lldb is C/C++ with no Rust replacement. Decision: ship **gdb** (Alpine aarch64 musl) as a ledger entry with `rust-gdb`; the builder may defer if it cannot fit |
+| Quality / deps | clippy, rustfmt, cargo-deny, cargo-audit, cargo-outdated, cargo-machete, cargo-expand (needs nightly; drop if unusable) |
+| VCS | hgit (existing), gitoxide `gix`/`ein`, jj, delta, gitui (only if a gix backend builds without libgit2) |
+| Files / text | fd, eza, bat, dust, dua, tokei, sd, xh, procs, bottom, zoxide, ouch, kondo |
+| Docs | `cargo doc` and a static file server for local viewing (miniserve) |
+
+A `just devtools` recipe and a `scripts/dev-tools.sh` list hold the pinned
+versions. Tools install to `/usr/bin` on the root partition, not the
+initramfs.
+
+### 6. C/C++ ledger
+
+- `docs/c-dependencies.md` is human-readable. Each entry gives: the item,
+  version/source, the C/C++ code it carries, where it is installed, why no Rust
+  option exists today, the replacement candidate(s), and the date added.
+- `config/c-allowlist.toml` is machine-readable, with one entry per package or
+  file. `check-no-c.py` grows a mode that checks the SD root contents and fails
+  on any guest binary or `.so` that is not built by the C-free path and not in
+  the allowlist.
+- AGENTS.md and README get a short rule: new C/C++ needs a ledger entry in the
+  same commit.
+
+### 7. Documentation and tests
+
+- New docs: `docs/storage.md` (partitions, boot, reset), `docs/rust-on-hatos.md`
+  (both developer workflows, from end to end), `docs/desktop-apps.md` (making an
+  app appear in the launcher, toolkit support matrix), and `docs/c-dependencies.md`.
+  Update README, architecture, launcher, gui-wayland, testing, commands, and
+  troubleshooting.
+- New checks: `just smoke-storage` (data persists across two boots, swap on),
+  `just smoke-toolchain` (on-device `cargo new && cargo run`, plus a proc-macro
+  crate), `just smoke-desktop` (a prebuilt winit acceptance app shows through
+  `.desktop` and through Console, and Super returns), `just smoke-editor`
+  (open/edit/save). Existing smokes move to SD boot where relevant. They keep
+  an initramfs-only mode where they don't need the disk.
+- Prebuilt acceptance artifacts may be cross-built on the host to keep CI time
+  sane. One smoke test still proves the on-device build.
+
+### 8. Builder's calls (made while writing the design; the owner can override)
+
+- **Initramfs becomes a minimal boot stage:** `hatos-init`, `brush`, and the
+  coreutils applets, for recovery. The full system lives only on the SD root.
+  `just run`, `just gui`, and all smokes boot from the SD image by default. If
+  `root=` is missing or cannot be mounted, PID 1 starts a recovery shell on the
+  console instead of the GUI.
+- **Rebuilds and on-device changes:** `just build` rewrites the boot and root
+  partitions, so on-device edits to `/etc` and `/usr` are lost, like an
+  immutable system image. Persistent local state goes to the data partition:
+  `/usr/local` and `/etc/local` (bind-mounted from `/var/lib/hatos`), `~/.cargo`,
+  and `/home`. Units and cargo config read `/etc/local` overrides. A future
+  partition layout change must keep partition 3 or migrate it; `docs/storage.md`
+  says this.
+- **Licensing:** HATOS is GPL-3.0, so GPLv3 gdb is compatible. Each ledger item
+  ships its license in `config/licenses/` and `/usr/share/licenses`. SD images
+  are not published as release artifacts yet. Before they are, a source-offer
+  process for the GPL and LGPL items must be added. The ledger flags which
+  items carry that obligation.
+- **Home and user:** `HOME=/root` (→ `/home/root`) for both Console and SSH
+  (SSH currently sets `HOME=/`). The `USER=hatos` name is kept.
+
+## Order of work
+
+1. SD image + switch_root + mounts + swap (everything else depends on it)
+2. C ledger + allowlist check (before any C enters)
+3. On-device toolchain
+4. CLI/TUI tool suite + Console terminal upgrades
+5. Compositor protocol MVP + descendant admission + `.desktop` catalog
+6. GUI editor evaluation → ship or build `hatos-edit`
+
+Each step lands as its own PR with docs and passing checks.
+
+## Left to the builder
+
+- Exact mount mechanism after `switch_root` (PID 1 core vs a mount service)
+- Source of guest C libraries (Alpine packages vs cross-build), recorded in the ledger
+- Which Wayland globals beyond the listed core are needed, driven by the acceptance apps
+- Final tool list after no-C and size probing
+- Whether `hatos-edit` (if needed) is a separate binary (preferred) or a hatos-ui role
