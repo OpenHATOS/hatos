@@ -254,7 +254,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut server_kex = MlKem768X25519Kex {
@@ -262,7 +262,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut client_ephemeral = Vec::new();
@@ -332,7 +332,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut server_kex = MlKem768X25519Kex {
@@ -340,7 +340,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut client_ephemeral = Vec::new();
@@ -391,7 +391,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut client_ephemeral = Vec::new();
@@ -413,7 +413,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut invalid_init = Vec::new();
@@ -434,7 +434,7 @@ mod tests {
             x25519_secret: None,
             k_pq: None,
             k_cl: None,
-            combined_secret: None,
+            combined_secret: None, // HATOS: field added for the exposed combined KEX secret
         };
 
         let mut client_ephemeral = Vec::new();

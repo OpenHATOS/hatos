@@ -36,3 +36,4 @@ changes to those areas are listed below.
 - Validate transport block alignment before reading or decrypting packet bodies, including classic, encrypt-then-MAC, and AEAD conventions.
 
 - Release inbound client channel references on local close, retaining quota for deferred output until transport cleanup; bound agent response writes and flushes with a 30-second deadline.
+- Mark each `combined_secret: None` initializer in the existing `hybrid_mlkem` KEX test fixtures with a `// HATOS:` comment. The field was added for the exposed combined secret; the fixtures are otherwise unchanged from upstream.
