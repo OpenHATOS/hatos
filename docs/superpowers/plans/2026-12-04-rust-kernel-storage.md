@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, `no_std` + `alloc` (`kernel-core`); host e2fsprogs 1.47.x (`mke2fs`, `e2fsck`, `debugfs`, `dumpe2fs`) in `kernel-core` tests; QEMU `raspi3b` `-drive if=sd`.
 
-**Plan position:** Plan 1a (**revision 8**), the prerequisite of `2026-12-04-sd-card-root.md` (plan 1). It exists because PR #16 made the Rust kernel the default. Revision 8 applies review fix round 1 (see "Review fix round 1 (rev 8)"): the legacy ext2 guard becomes its own early PR B0 (sub-plan 1a.0). Revision 7 reassesses every sub-plan against the origin/main work merged in `fddb32a` (see "Revised after origin/main merge (fddb32a)"). Revision 4 applied the owner decisions of 2026-12-04 (full ext4 journal, swap in plan 1a) and the Sol review of revision 3. Revision 5 applies the second Sol review (of revision 4); plan 1's "Review disposition (rev 5)" table maps every finding to its change. Evidence for each kernel gap, with file:line citations, is in the findings note `hatos.worktrees/plans/sd-card-root-kernel-findings.md` (beside the worktree, outside the repository).
+**Plan position:** Plan 1a (**revision 9**), the prerequisite of `2026-12-04-sd-card-root.md` (plan 1). It exists because PR #16 made the Rust kernel the default. Revision 9 applies review fix round 2 (see "Review fix round 2 (rev 9)"): fixes in 1a.1 (flock key and lock order, SD write error masks, the interrupt test) and 1a.3 (capability scoping, journal checksum disposition). Revision 8 applies review fix round 1 (see "Review fix round 1 (rev 8)"): the legacy ext2 guard becomes its own early PR B0 (sub-plan 1a.0). Revision 7 reassesses every sub-plan against the origin/main work merged in `fddb32a` (see "Revised after origin/main merge (fddb32a)"). Revision 4 applied the owner decisions of 2026-12-04 (full ext4 journal, swap in plan 1a) and the Sol review of revision 3. Revision 5 applies the second Sol review (of revision 4); plan 1's "Review disposition (rev 5)" table maps every finding to its change. Evidence for each kernel gap, with file:line citations, is in the findings note `hatos.worktrees/plans/sd-card-root-kernel-findings.md` (beside the worktree, outside the repository).
 
 ## Sub-plans and execution order
 
@@ -28,6 +28,18 @@
 Execution order (rev 8): **A → B0 → B1 → B2 → B3 → B4 → B5 → C1 → C2 → D** (B5 may be developed after B1 and merges after B2; PR D's host code may be developed after A).
 
 Read/write ext4 is not used for persistent data on the default path until B3's gate (journal replay after hard stops, fault-injection matrix) and B4's gate (clean teardown) pass. Plan 1 PR C2 is the first change that boots from the SD card.
+
+## Review fix round 2 (rev 9)
+
+Re-review: `.superpowers/sdd/2026-12-04-sd-card-root/plan-rereview1.md` (of fix round 1, `135a99c..8c1c6c1`). Plan 1 items (C1, C2, I10, N3) are in plan 1's "Review fix round 2 (rev 11)". The execution order is unchanged: A → B0 → B1 → B2 → B3 → B4 → B5 → C1 → C2 → D. 1a.0, 1a.2, 1a.4 and 1a.5 are unchanged.
+
+| Finding | Sub-plan (revision) | Change |
+| --- | --- | --- |
+| I2 | 1a.1 (rev 10), Task 5 | `FlockKey { fs, ino, gen }` with a legacy-ext2 allocation epoch, never-reused `MemFs` ids and orphan-pinned ext4 inodes; deliverable-signal snapshot in `prepare_wait` before `FLOCKS`; per-CPU `IN_FLOCKS` guard; pure `flock::wait_loop` |
+| I3 | 1a.1 (rev 10), Task 2 | `R1_WRITE_ERRORS = 0xE7FF_0000` on CMD24 and every following CMD13; `R1_READ_ERRORS`; per-bit tests |
+| N2 | 1a.1 (rev 10), Task 5 | `flock-check` interrupt step: repeated `SIGUSR1` until the child reports, 5 s bound, `SIGKILL` + `waitpid` on timeout |
+| I4 | 1a.3 (rev 9), Task 5 | access checks (with `CAP_DAC_OVERRIDE`) separated from ownership checks (owner or `CAP_FOWNER`); `CAP_FSETID` |
+| N1 | 1a.3 (rev 9), Global Constraints "Recovery" | Linux's stale-versus-corrupt rule; a committed transaction with a bad descriptor or revoke tail fails with `EBADMSG` before any write |
 
 ## Review fix round 1 (rev 8)
 
