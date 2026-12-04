@@ -31,6 +31,7 @@ pub enum InodeKind {
 #[derive(Debug, Clone)]
 pub struct Inode {
     pub id: InodeId,
+    parent: InodeId,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -151,6 +152,7 @@ impl MemFs {
             1,
             Inode {
                 id: 1,
+                parent: 1,
                 mode: file_mode::S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
@@ -331,18 +333,16 @@ impl MemFs {
         let moved = self.inodes.get(&moved_id).ok_or(-errno::ENOENT)?;
         let is_dir = matches!(moved.kind, InodeKind::Dir(_));
         if is_dir {
-            let mut pending = alloc::vec![moved_id];
-            while let Some(id) = pending.pop() {
-                if id == new_parent_id {
+            let mut ancestor = new_parent_id;
+            loop {
+                if ancestor == moved_id {
                     return Err(-errno::EINVAL);
                 }
-                if let Some(Inode {
-                    kind: InodeKind::Dir(entries),
-                    ..
-                }) = self.inodes.get(&id)
-                {
-                    pending.extend(entries.values().copied());
+                let parent = self.inodes.get(&ancestor).ok_or(-errno::ENOENT)?.parent;
+                if parent == ancestor {
+                    break;
                 }
+                ancestor = parent;
             }
         }
         if let Some(id) = replaced {
@@ -373,6 +373,7 @@ impl MemFs {
         {
             entries.insert(new_name.to_string(), moved_id);
         }
+        self.inodes.get_mut(&moved_id).ok_or(-errno::ENOENT)?.parent = new_parent_id;
         if let Some(old_id) = replaced {
             let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
                 inode.nlink = 0;
@@ -774,6 +775,7 @@ impl MemFs {
             id,
             Inode {
                 id,
+                parent: parent_id,
                 mode,
                 uid: 0,
                 gid: 0,
@@ -910,6 +912,15 @@ mod tests {
         fs.rename("/a", "/empty").unwrap();
         assert!(fs.inode(old).is_none());
         assert!(fs.lookup("/empty/child").is_ok());
+        fs.create_symlink("/alias", "/empty/child").unwrap();
+        assert_eq!(fs.rename("/empty", "/alias/moved"), Err(-errno::EINVAL));
+        fs.mkdir("/other", 0o755).unwrap();
+        fs.rename("/empty/child", "/other/child").unwrap();
+        assert_eq!(
+            fs.rename("/other", "/other/child/moved"),
+            Err(-errno::EINVAL)
+        );
+        assert!(fs.lookup("/other/child").is_ok());
         assert_eq!(fs.rename("/missing", "/missing"), Err(-errno::ENOENT));
     }
 

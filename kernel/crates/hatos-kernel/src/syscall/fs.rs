@@ -41,21 +41,19 @@ pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    if !fds.lock().has_open_slot() {
+    let Some(fd) = fds.lock().reserve_open() else {
         return -errno::EMFILE;
-    }
+    };
     let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
         Ok(f) => f,
-        Err(e) => return e,
+        Err(e) => {
+            fds.lock().release_open(fd);
+            return e;
+        }
     };
     let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
-    let mut table = fds.lock();
-    if !table.has_open_slot() {
-        drop(table);
-        drop(file); // Unwind an allocated PTY if another thread took the last slot.
-        return -errno::EMFILE;
-    }
-    i64::from(table.insert_from(0, file, cloexec))
+    fds.lock().install_open(fd, file, cloexec);
+    i64::from(fd)
 }
 
 pub fn sys_close(fd: u64) -> i64 {
@@ -529,6 +527,9 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     let Some(entry) = table.get(old) else {
         return -errno::EBADF;
     };
+    if table.is_reserved(new) {
+        return -errno::EBUSY;
+    }
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
     table.insert_at(new, entry.file, cloexec);
     i64::from(new)

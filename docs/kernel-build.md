@@ -174,8 +174,9 @@ include:
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded). `openat`
   observes the reported 1024 descriptor soft limit. Hardware RNG failure makes
-  `getrandom` and exec fail with `EAGAIN`; networking is disabled if its initial
-  seed is unavailable, and PID 1 startup requires hardware entropy. These changes
+  `getrandom` and exec fail with `EAGAIN`; network initialization retries if its initial seed is unavailable, and PID 1 waits
+  up to two seconds for hardware entropy before halting. Downloaded netboot archives
+  must contain an executable regular `/init`; invalid archives fall back locally. These changes
   have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**

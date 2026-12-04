@@ -165,8 +165,8 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         None
     };
     let net_initrd = net_initrd.filter(|bytes| {
-        if kernel_core::cpio::validate(bytes).is_err() {
-            kprintln!("netboot: invalid initramfs, falling back to local image");
+        if kernel_core::cpio::validate_boot_archive(bytes).is_err() {
+            kprintln!("netboot: invalid initramfs or missing executable /init, falling back to local image");
             false
         } else {
             true

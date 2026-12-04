@@ -23,6 +23,7 @@ pub enum CpioError {
     BadMagic,
     BadHex,
     InvalidUtf8,
+    MissingExecutableInit,
 }
 
 /// Iterator over entries in a `newc` CPIO byte slice.
@@ -58,6 +59,28 @@ pub fn validate(bytes: &[u8]) -> Result<(), CpioError> {
     } else {
         Err(CpioError::Truncated)
     }
+}
+
+/// Validate a downloaded archive and require an executable regular `/init`.
+///
+/// # Errors
+/// Returns an error for malformed archives or a missing executable init.
+pub fn validate_boot_archive(bytes: &[u8]) -> Result<(), CpioError> {
+    let mut entries = iter(bytes);
+    let mut executable_init = false;
+    for entry in entries.by_ref() {
+        let entry = entry?;
+        if entry.path.trim_start_matches("./").trim_start_matches('/') == "init" {
+            executable_init = entry.mode & 0o170_000 == 0o100_000 && entry.mode & 0o111 != 0;
+        }
+    }
+    if !entries.trailer {
+        return Err(CpioError::Truncated);
+    }
+    if !executable_init {
+        return Err(CpioError::MissingExecutableInit);
+    }
+    Ok(())
 }
 
 const fn align4(value: usize) -> usize {
@@ -234,6 +257,22 @@ mod tests {
         push_entry(&mut bytes, "TRAILER!!!", 0, b"");
         assert_eq!(validate(&bytes), Ok(()));
         assert!(validate(&bytes[..bytes.len() - 8]).is_err());
+    }
+
+    #[test]
+    fn boot_archive_requires_executable_init() {
+        let mut bytes = Vec::new();
+        push_entry(&mut bytes, "init", 0o100_644, b"test");
+        push_entry(&mut bytes, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            validate_boot_archive(&bytes),
+            Err(CpioError::MissingExecutableInit)
+        );
+        let mut good = Vec::new();
+        push_entry(&mut good, "./init", 0o100_755, b"test");
+        push_entry(&mut good, TRAILER_NAME, 0, &[]);
+        assert_eq!(validate_boot_archive(&good), Ok(()));
+        assert!(validate_boot_archive(&good[..good.len() - 8]).is_err());
     }
 
     #[test]

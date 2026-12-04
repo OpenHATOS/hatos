@@ -247,7 +247,7 @@ impl NetStack {
 pub fn init() {
     let mut seed_bytes = [0u8; 8];
     if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
-        kprintln!("net: hardware RNG unavailable; interface disabled");
+        kprintln!("net: hardware RNG unavailable; interface initialization deferred");
         return;
     }
 
@@ -322,7 +322,7 @@ pub fn attach_wlan0() {
     };
     let mut seed_bytes = [0u8; 8];
     if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
-        kprintln!("net: hardware RNG unavailable; interface disabled");
+        kprintln!("net: hardware RNG unavailable; interface initialization deferred");
         return;
     }
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
@@ -363,6 +363,13 @@ pub fn has_wlan0() -> bool {
     drivers::cyw43::is_ready()
 }
 
+/// Retry a deferred initial interface once entropy becomes available.
+pub fn retry_init() {
+    if NET.lock().is_none() {
+        init();
+    }
+}
+
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
 pub fn poll_periodic() {
     let now = drivers::timer::uptime_ns();
@@ -376,6 +383,7 @@ pub fn poll_periodic() {
     {
         return;
     }
+    retry_init();
     if let Some(mut guard) = NET.try_lock()
         && let Some(stack) = guard.as_mut()
     {

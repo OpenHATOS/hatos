@@ -10,7 +10,7 @@ use crate::{
     sync::{IrqSpinLock, SpinLock},
 };
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     sync::Arc,
@@ -360,6 +360,7 @@ pub struct FdEntry {
 #[derive(Clone)]
 pub struct FdTable {
     entries: BTreeMap<i32, FdEntry>,
+    reserved: BTreeSet<i32>,
 }
 
 impl FdTable {
@@ -377,18 +378,37 @@ impl FdTable {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            reserved: BTreeSet::new(),
+        }
     }
 
-    /// Whether a descriptor below the reported soft limit is available.
-    pub fn has_open_slot(&self) -> bool {
-        (0..1024).any(|fd| !self.entries.contains_key(&fd))
+    /// Reserve an open descriptor before performing filesystem side effects.
+    pub fn reserve_open(&mut self) -> Option<i32> {
+        let fd =
+            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+        self.reserved.insert(fd);
+        Some(fd)
+    }
+
+    pub fn release_open(&mut self, fd: i32) {
+        self.reserved.remove(&fd);
+    }
+
+    pub fn install_open(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
+        assert!(self.reserved.remove(&fd));
+        self.entries.insert(fd, FdEntry { file, cloexec });
+    }
+
+    pub fn is_reserved(&self, fd: i32) -> bool {
+        self.reserved.contains(&fd)
     }
 
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
-        while self.entries.contains_key(&fd) {
+        while self.entries.contains_key(&fd) || self.reserved.contains(&fd) {
             fd += 1;
         }
         self.entries.insert(fd, FdEntry { file, cloexec });
@@ -428,7 +448,10 @@ impl FdTable {
     /// Clone table for `fork()`. Shared `Arc<OpenFile>` handles naturally track open-file-description lifetime.
     #[must_use]
     pub fn fork_clone(&self) -> Self {
-        self.clone()
+        Self {
+            entries: self.entries.clone(),
+            reserved: BTreeSet::new(),
+        }
     }
 }
 

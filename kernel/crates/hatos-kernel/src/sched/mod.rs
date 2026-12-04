@@ -264,7 +264,15 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     let mut vm = VmSpace::new().expect("PID 1 VmSpace");
     let loaded = vm.load_elf(&elf_bytes).expect("valid PID 1 ELF64");
     let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16).expect("hardware RNG required for PID 1");
+    let deadline = drivers::timer::uptime_ns().saturating_add(2_000_000_000);
+    while drivers::rng::fill_bytes(&mut random16).is_err() {
+        if drivers::timer::uptime_ns() >= deadline {
+            kprintln!("sched: hardware RNG unavailable after 2 seconds; cannot start PID 1");
+            arch::halt_forever();
+        }
+        arch::wfe();
+    }
+    crate::net::retry_init();
     let sp = vm
         .setup_user_stack(argv, envp, loaded, random16)
         .expect("PID 1 initial stack");
@@ -895,9 +903,10 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     {
         exit_current(11);
     }
+    let (esr, far) = (frame.esr_el1, frame.far_el1);
     *frame = saved;
-    frame.esr_el1 = 0;
-    frame.far_el1 = 0;
+    frame.esr_el1 = esr;
+    frame.far_el1 = far;
     let _ = with_current_mut(|task| {
         task.sig_mask = uframe.saved_mask;
     });
