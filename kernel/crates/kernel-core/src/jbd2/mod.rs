@@ -1,10 +1,12 @@
-//! Recovery of ext4's internal JBD2 journal.
+//! Recovery and checkpointing of ext4's internal JBD2 journal.
 
 mod format;
 mod recovery;
+mod txn;
 
 pub use format::BLOCK_SIZE;
 pub use recovery::{Journal, Phase, RecoveryError, RecoveryReport};
+pub use txn::{CommitPolicy, JournalWriter, Step};
 
 /// Compare transaction IDs across a 32-bit wrap.
 #[must_use]

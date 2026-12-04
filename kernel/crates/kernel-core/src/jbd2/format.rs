@@ -13,6 +13,13 @@ const REVOKE_FEATURE: u32 = 1;
 const SUPER_CHECKSUM: usize = 252;
 const COMMIT_HEADER_SIZE: usize = 64;
 const ZEROES: Block = [0; BLOCK_SIZE];
+const TAG_SIZE: usize = 16;
+const HEADER_SIZE: usize = 12;
+const UUID_SIZE: usize = 16;
+const ESCAPE: u32 = 1;
+const SAME_UUID: u32 = 2;
+const LAST_TAG: u32 = 8;
+pub(super) const DESCRIPTOR_TAGS: usize = (BLOCK_SIZE - 4 - HEADER_SIZE - UUID_SIZE) / TAG_SIZE;
 
 pub(super) const DESCRIPTOR: u32 = 1;
 pub(super) const COMMIT: u32 = 2;
@@ -25,7 +32,8 @@ pub(super) struct Super {
     pub sequence: u32,
     pub start: u32,
     pub head: u32,
-    checksummed: bool,
+    pub(super) checksummed: bool,
+    uuid: [u8; UUID_SIZE],
     seed: u32,
 }
 
@@ -74,6 +82,7 @@ impl Super {
                 first
             },
             checksummed,
+            uuid: raw[48..64].try_into().unwrap(),
             seed: crc32c_raw(!0, &raw[48..64]),
         })
     }
@@ -99,23 +108,27 @@ impl Super {
     }
 
     pub fn tags<'a>(&self, raw: &'a Block) -> impl Iterator<Item = Tag> + use<'a> {
-        let size = if self.checksummed { 16 } else { 8 };
+        let size = if self.checksummed { TAG_SIZE } else { 8 };
         let end = self.records_end();
-        let mut remaining = &raw[12..end];
+        let mut remaining = &raw[HEADER_SIZE..end];
         core::iter::from_fn(move || {
             let record = remaining.get(..size)?;
-            let flags = if size == 16 {
+            let flags = if size == TAG_SIZE {
                 be32(record, 4) & 0xffff
             } else {
                 u32::from(be16(record, 6))
             };
             let tag = Tag {
                 home: be32(record, 0),
-                escaped: flags & 1 != 0,
-                checksum: if size == 16 { be32(record, 12) } else { 0 },
+                escaped: flags & ESCAPE != 0,
+                checksum: if size == TAG_SIZE {
+                    be32(record, 12)
+                } else {
+                    0
+                },
             };
-            let uuid_bytes = if flags & 2 == 0 { 16 } else { 0 };
-            remaining = if flags & 8 == 0 {
+            let uuid_bytes = if flags & SAME_UUID == 0 { UUID_SIZE } else { 0 };
+            remaining = if flags & LAST_TAG == 0 {
                 remaining.get(size + uuid_bytes..).unwrap_or_default()
             } else {
                 &[]
@@ -125,8 +138,7 @@ impl Super {
     }
 
     pub fn data_ok(&self, raw: &Block, tag: &Tag, sequence: u32) -> bool {
-        !self.checksummed
-            || crc32c_raw(crc32c_raw(self.seed, &sequence.to_be_bytes()), raw) == tag.checksum
+        !self.checksummed || self.tag_checksum(sequence, raw, false) == tag.checksum
     }
 
     pub fn revoked<'a>(&self, raw: &'a Block) -> Result<impl Iterator<Item = u32> + use<'a>, i64> {
@@ -146,15 +158,87 @@ impl Super {
         BLOCK_SIZE - if self.checksummed { 4 } else { 0 }
     }
 
+    pub fn enable_checksums(&mut self, raw: &mut Block) {
+        self.checksummed = true;
+        let incompat = be32(raw, 40) | CSUM_V3;
+        raw[40..44].copy_from_slice(&incompat.to_be_bytes());
+        raw[80] = 4; // CRC-32C
+        self.seal(raw);
+    }
+
+    pub fn descriptor<'a>(
+        &self,
+        raw: &mut Block,
+        seq: u32,
+        entries: impl ExactSizeIterator<Item = (u32, &'a Block)>,
+    ) {
+        header(raw, DESCRIPTOR, seq);
+        let count = entries.len();
+        let mut offset = HEADER_SIZE;
+        for (index, (home, data)) in entries.enumerate() {
+            let escape = needs_escape(data);
+            let mut flags = if escape { ESCAPE } else { 0 };
+            if index > 0 {
+                flags |= SAME_UUID;
+            }
+            if index + 1 == count {
+                flags |= LAST_TAG;
+            }
+            raw[offset..offset + 4].copy_from_slice(&home.to_be_bytes());
+            raw[offset + 4..offset + 8].copy_from_slice(&flags.to_be_bytes());
+            let crc = self.tag_checksum(seq, data, escape);
+            raw[offset + 12..offset + TAG_SIZE].copy_from_slice(&crc.to_be_bytes());
+            offset += TAG_SIZE;
+            if index == 0 {
+                raw[offset..offset + UUID_SIZE].copy_from_slice(&self.uuid);
+                offset += UUID_SIZE;
+            }
+        }
+        let tail = BLOCK_SIZE - 4;
+        let crc = checksum(self.seed, raw, tail, &[]);
+        raw[tail..].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    pub fn commit(&self, raw: &mut Block, seq: u32, seconds: u64) {
+        header(raw, COMMIT, seq);
+        raw[48..56].copy_from_slice(&seconds.to_be_bytes());
+        let crc = checksum(self.seed, raw, 16, &[]);
+        raw[16..20].copy_from_slice(&crc.to_be_bytes());
+    }
+
+    fn tag_checksum(&self, sequence: u32, data: &Block, escape: bool) -> u32 {
+        let seed = crc32c_raw(self.seed, &sequence.to_be_bytes());
+        if escape {
+            crc32c_raw(crc32c_raw(seed, &[0; 4]), &data[4..])
+        } else {
+            crc32c_raw(seed, data)
+        }
+    }
+
     pub fn set_position(&self, raw: &mut Block, sequence: u32, start: u32, head: u32) {
         raw[24..28].copy_from_slice(&sequence.to_be_bytes());
         raw[28..32].copy_from_slice(&start.to_be_bytes());
         raw[88..92].copy_from_slice(&head.to_be_bytes());
+        self.seal(raw);
+    }
+
+    fn seal(&self, raw: &mut Block) {
         if self.checksummed {
             let checksum = checksum(!0, &raw[..1024], SUPER_CHECKSUM, &[]);
             raw[SUPER_CHECKSUM..SUPER_CHECKSUM + 4].copy_from_slice(&checksum.to_be_bytes());
         }
     }
+}
+
+pub(super) fn needs_escape(data: &Block) -> bool {
+    be32(data, 0) == MAGIC
+}
+
+fn header(raw: &mut Block, kind: u32, sequence: u32) {
+    raw.fill(0);
+    raw[..4].copy_from_slice(&MAGIC.to_be_bytes());
+    raw[4..8].copy_from_slice(&kind.to_be_bytes());
+    raw[8..12].copy_from_slice(&sequence.to_be_bytes());
 }
 
 pub(super) struct Tag {

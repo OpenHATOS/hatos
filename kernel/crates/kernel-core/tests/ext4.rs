@@ -738,3 +738,6 @@ fn journal_ring_and_transaction_ids_wrap_independently() {
         );
     }
 }
+
+#[path = "ext4/journal_write.rs"]
+mod journal_write;

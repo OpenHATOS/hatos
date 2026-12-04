@@ -50,7 +50,7 @@ pub struct Journal {
     blocks: Vec<u32>,
     sorted_blocks: Vec<u32>,
     fs_blocks: u64,
-    superblock: Super,
+    pub(super) superblock: Super,
 }
 
 impl Journal {
@@ -171,9 +171,7 @@ impl Journal {
                             report.revoked += 1;
                             continue;
                         }
-                        if u64::from(tag.home) >= self.fs_blocks
-                            || self.sorted_blocks.binary_search(&tag.home).is_ok()
-                        {
+                        if !self.valid_home(tag.home) {
                             return Err(-errno::EUCLEAN);
                         }
                         let result = self.read_log(dev, log_block, &mut data).and_then(|()| {
@@ -183,7 +181,7 @@ impl Journal {
                             if tag.escaped {
                                 data[..4].copy_from_slice(&format::MAGIC.to_be_bytes());
                             }
-                            write_block(dev, tag.home, &data, &mut report.wrote_home_sector)
+                            write_block(dev, tag.home, &data, || report.wrote_home_sector = true)
                         });
                         match result {
                             Ok(()) => report.blocks_replayed += 1,
@@ -313,8 +311,40 @@ impl Journal {
         })
     }
 
-    fn read_log(&self, dev: &mut impl BlockDevice, block: u32, raw: &mut Block) -> Result<(), i64> {
+    pub(super) fn read_log(
+        &self,
+        dev: &mut impl BlockDevice,
+        block: u32,
+        raw: &mut Block,
+    ) -> Result<(), i64> {
         read_block(dev, self.blocks[block as usize], raw)
+    }
+
+    pub(super) fn valid_home(&self, block: u32) -> bool {
+        u64::from(block) < self.fs_blocks && self.sorted_blocks.binary_search(&block).is_err()
+    }
+
+    pub(super) fn write_log(
+        &self,
+        dev: &mut impl BlockDevice,
+        logical: u32,
+        raw: &Block,
+    ) -> Result<(), i64> {
+        write_block(dev, self.blocks[logical as usize], raw, || {})
+    }
+
+    pub(super) fn write_super_sector(
+        &self,
+        dev: &mut impl BlockDevice,
+        raw: &Block,
+    ) -> Result<(), i64> {
+        // These updates and the superblock checksum fit in the first sector.
+        dev.write_sector(
+            self.blocks[0]
+                .checked_mul(SECTORS_PER_BLOCK)
+                .ok_or(-errno::EIO)?,
+            &raw.as_chunks::<SECTOR_SIZE>().0[0],
+        )
     }
 
     /// Retire the log after home blocks and filesystem recovery state are durable.
@@ -337,13 +367,7 @@ impl Journal {
             0,
             report.head_block,
         );
-        // All changed fields and their checksum are in the first sector.
-        dev.write_sector(
-            self.blocks[0]
-                .checked_mul(SECTORS_PER_BLOCK)
-                .ok_or(-errno::EIO)?,
-            &raw.as_chunks::<SECTOR_SIZE>().0[0],
-        )?;
+        self.write_super_sector(dev, &raw)?;
         dev.flush()
     }
 }
@@ -397,7 +421,11 @@ fn failure(phase: Phase, errno: i64, transaction: u32, log_block: u32) -> Recove
     }
 }
 
-fn read_block(dev: &mut impl BlockDevice, block: u32, dst: &mut Block) -> Result<(), i64> {
+pub(super) fn read_block(
+    dev: &mut impl BlockDevice,
+    block: u32,
+    dst: &mut Block,
+) -> Result<(), i64> {
     if read_bytes(dev, u64::from(block) * BLOCK_SIZE as u64, dst)? == dst.len() {
         Ok(())
     } else {
@@ -405,16 +433,49 @@ fn read_block(dev: &mut impl BlockDevice, block: u32, dst: &mut Block) -> Result
     }
 }
 
-fn write_block(
+pub(super) fn write_block(
     dev: &mut impl BlockDevice,
     block: u32,
     src: &Block,
-    wrote_sector: &mut bool,
+    mut on_sector: impl FnMut(),
 ) -> Result<(), i64> {
     let first = block.checked_mul(SECTORS_PER_BLOCK).ok_or(-errno::EIO)?;
-    for (lba, bytes) in (first..).zip(src.as_chunks::<SECTOR_SIZE>().0) {
-        dev.write_sector(lba, bytes)?;
-        *wrote_sector = true;
+    for (offset, bytes) in (0..SECTORS_PER_BLOCK).zip(src.as_chunks::<SECTOR_SIZE>().0) {
+        dev.write_sector(first + offset, bytes)?;
+        on_sector();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_SIZE, BlockDevice, SECTOR_SIZE, errno, write_block};
+
+    #[test]
+    fn last_addressable_block_includes_sector_u32_max() {
+        struct LastSector(u32);
+        impl BlockDevice for LastSector {
+            fn read_sector(&mut self, _: u32, _: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                Err(-errno::EIO)
+            }
+
+            fn write_sector(&mut self, lba: u32, _: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.0 = lba;
+                Ok(())
+            }
+
+            fn sector_count(&self) -> u64 {
+                u64::from(u32::MAX) + 1
+            }
+        }
+
+        let mut disk = LastSector(0);
+        let mut count = 0;
+        assert_eq!(
+            write_block(&mut disk, u32::MAX / 8, &[0; BLOCK_SIZE], || count += 1),
+            Ok(())
+        );
+        assert_eq!(count, 8);
+        assert_eq!(disk.0, u32::MAX);
+    }
 }

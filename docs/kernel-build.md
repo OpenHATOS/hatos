@@ -375,6 +375,22 @@ include:
   orphan list requires Linux to finish recovery. The Rust driver currently
   rejects read/write mounts.
 
+- **JBD2 write engine:** Kernel-core can initialize an empty journal with
+  checksum v3 and assemble transactions of up to 256 metadata blocks,
+  constrained by log capacity. Each operation reserves its block credits before
+  editing. A failed or abandoned step restores its previous metadata images.
+  Reads through the writer see the running transaction and then any deferred
+  commit. A filesystem caller can request a commit when a reservation would
+  exceed the bound or the transaction reaches its age limit (five seconds by
+  default). The engine flushes ordered data, publishes the journal start,
+  writes the descriptor and metadata blocks, then writes and flushes the
+  commit. Checkpointing flushes the home blocks before retiring the journal.
+  Deferred checkpointing retains the newest durable transaction. A commit
+  or checkpoint I/O failure disables further writes through that instance.
+  Kernel-core fixtures verify both Rust and e2fsprogs replay of Rust-written
+  transactions, and every sector cut through a single-block commit. Filesystem
+  mutation and VFS sync still need to call this engine.
+
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
   `/sys`, `/dev`, `/dev/pts`, and the legacy `/data` mount when SDHOST finds

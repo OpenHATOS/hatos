@@ -2120,3 +2120,11 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - `just check` passed. QEMU booted the Rust kernel with the full initramfs from a root containing a deliberately dirty checksum-v3 journal. PID 1 switched to `/dev/mmcblk0p2` read-only and the console read the replayed marker. A missing data label still left the console running, and a bad root selection still entered recovery.
 - Rust read/write ext4, orphan processing, swap, the minimal initramfs, and physical card flashing remain open.
 - In the combined branch, `just check` and the QEMU ext4 scenarios passed with the directory and path-descriptor review fixes. The final kernel check also covered simultaneous wrap of the journal ring and transaction IDs, and preserved the log start as the next head when no commit survived.
+
+### 2026-12-04 — Rust writes JBD2 transactions
+
+- Added a kernel-core writer for empty 4 KiB journals. It enables checksum v3 before publishing a log, reserves credits for each metadata step, restores both newly staged and previously staged blocks after a failed step, and bounds a transaction to 256 metadata blocks and the available log space.
+- Commits flush ordered data, publish the journal position, write records and the commit checksum, then flush before checkpointing. Deferred checkpoints preserve the newest committed transaction and provide its metadata to reads. An I/O failure latches the writer's error so a retry cannot replace an uncertain transaction.
+- The host tests recovered a checksummed inode-table update to identical bytes through Rust and e2fsprogs. They also checked the full 256-block reservation across descriptor boundaries, recovery and upgrade of a plain journal, and ordered-data and commit-flush failures.
+- All 35 sector-cut positions for a single-block transaction recovered either the old or committed block, followed by a clean `e2fsck -fn`. The QEMU read-only ext4, dirty-root handoff, degraded storage and failed-root recovery scenarios passed. `just check` and the final kernel checks passed.
+- The journal writer is exercised in kernel-core fixtures. Ext4 mutation and VFS sync still need to call it before read/write SD mounts can be enabled.
