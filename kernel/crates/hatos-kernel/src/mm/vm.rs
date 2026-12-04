@@ -591,7 +591,7 @@ impl VmSpace {
             len,
             PAGE_SIZE as u64,
             crate::arch::uaccess::USER_VA_LIMIT,
-            self.pages.keys().copied(),
+            self.pages.range(start..).map(|(&page, _)| page),
         )
     }
 
@@ -697,11 +697,12 @@ impl VmSpace {
         }
 
         if !fixed && new_len > old_len {
-            let new_end = old_addr
-                .checked_add(new_len)
-                .filter(|&end| end <= crate::arch::uaccess::USER_VA_LIMIT)
-                .ok_or(-errno::ENOMEM)?;
-            if self.pages.range(old_end..new_end).next().is_none() {
+            if let Some(new_end) = kernel_core::pmap::extent_end(
+                old_addr,
+                new_len,
+                crate::arch::uaccess::USER_VA_LIMIT,
+            ) && self.pages.range(old_end..new_end).next().is_none()
+            {
                 self.map_zeroed_rollback(old_end, new_end, grow_flags)?;
                 if old_end == self.mmap_cursor {
                     self.mmap_cursor = new_end;

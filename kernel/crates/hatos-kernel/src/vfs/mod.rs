@@ -244,6 +244,7 @@ pub enum FileObject {
         index: usize,
         stat: Stat,
         abs_path: String,
+        memfs: Option<(MountPoint, InodeId)>,
     },
     PipeRead(Arc<IrqSpinLock<Pipe>>),
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
@@ -258,7 +259,11 @@ pub enum FileObject {
 impl Drop for FileObject {
     fn drop(&mut self) {
         match self {
-            Self::MemFile { mount, ino, .. } => {
+            Self::MemFile { mount, ino, .. }
+            | Self::Dir {
+                memfs: Some((mount, ino)),
+                ..
+            } => {
                 if let Some(vfs) = VFS.lock().as_mut()
                     && let Some(fs) = vfs.memfs_mut(*mount)
                 {
@@ -603,12 +608,14 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             }
             if kind_is_dir {
                 let entries = fs.readdir(ino)?;
+                fs.retain(ino);
                 return Ok(OpenFile::new(
                     FileObject::Dir {
                         entries,
                         index: 0,
                         stat,
                         abs_path: abs_path.to_string(),
+                        memfs: Some((mount, ino)),
                     },
                     flags,
                 ));
@@ -675,6 +682,7 @@ fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>
                 index: 0,
                 stat,
                 abs_path: abs_path.to_string(),
+                memfs: None,
             },
             flags,
         ));
@@ -868,6 +876,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                memfs: None,
             },
             flags,
         ));
@@ -896,6 +905,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                memfs: None,
             },
             flags,
         ));
@@ -1125,6 +1135,7 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
                 index: 0,
                 stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                memfs: None,
             },
             flags,
         ));
@@ -1305,6 +1316,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    memfs: None,
                 },
                 flags,
             ))
@@ -1335,6 +1347,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    memfs: None,
                 },
                 flags,
             ))
@@ -1409,6 +1422,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    memfs: None,
                 },
                 flags,
             ))
@@ -1898,21 +1912,17 @@ pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
 pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
     let object = file.object.lock();
     match &*object {
-        FileObject::MemFile { mount, ino, .. } => {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            memfs: Some((mount, ino)),
+            ..
+        } => {
             let mut guard = VFS.lock();
             let fs = guard
                 .as_mut()
                 .and_then(|vfs| vfs.memfs_mut(*mount))
                 .ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
-        }
-        FileObject::Dir { abs_path, .. } => {
-            let mut guard = VFS.lock();
-            let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-            let (mount, sub) = vfs.classify(abs_path);
-            let fs = vfs.memfs_mut(mount).ok_or(-errno::EINVAL)?;
-            let ino = fs.lookup(sub)?;
-            fs.chmod(ino, mode, &sched::current_cred())
         }
         FileObject::FatFile { .. } => Ok(()),
         _ => Err(-errno::EINVAL),
@@ -2209,7 +2219,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
             Ok(st)
         }
-        FileObject::MemFile { mount, ino, .. } => {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            memfs: Some((mount, ino)),
+            ..
+        } => {
             let guard = VFS.lock();
             let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;

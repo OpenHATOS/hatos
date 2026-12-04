@@ -85,8 +85,8 @@ symbolic-link parents are refused, including when an ancestor is replaced before
 it is opened. On the Linux fallback, an already-open directory can be renamed
 elsewhere by a concurrent process and operations using its handle continue on
 that directory. On the Rust kernel, directory handles retain pathnames, so a
-rename is not followed; directory fchmod likewise resolves the stored pathname. These
-commands therefore require worktree parent directories to remain under the
+rename is not followed for path-relative operations. Directory `fchmod` and
+`fstat` use the retained MemFs inode instead. These commands therefore require worktree parent directories to remain under the
 worktree while they run. Pruning can also act on a replacement directory at an
 old name if another process renames directories concurrently. `hgit mv` uses
 no-follow directory handles for both rename endpoints. Concurrent writers inside
