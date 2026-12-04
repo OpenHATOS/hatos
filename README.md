@@ -280,6 +280,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS and gzip archives |
 | `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
+| `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
 | `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials |
 | `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
@@ -308,6 +309,8 @@ Use `just telemetry-install` on Kudzu for [OpenObserve](https://openobserve.ai)
 (AGPL-3.0; a host-only development tool that is never shipped or linked into
 HATOS) and the telemetry gateway; see
 [system services](docs/services.md#opentelemetry-store-on-kudzu-openobserve).
+It also installs `hatos-mcp`, a read-only [MCP](docs/telemetry.md#mcp-endpoint-for-ai-agents)
+endpoint so AI agents can query the telemetry without the OpenObserve password.
 Use `just journal-install` and `just run-forwarding` to retain logs on the host;
 see the [collector guide](docs/services.md#forward-the-journal-to-kudzu) for
 queries and graceful poweroff.

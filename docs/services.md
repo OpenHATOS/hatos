@@ -347,6 +347,8 @@ just smoke-telemetry    # posts a span through the gateway and finds it in OpenO
   (replacing dashboards of the same title). Launch recipes pass the telemetry
   arguments to guests unless `HATOS_OTEL=off`; `HATOS_INSTANCE=name` overrides the
   instance name (see [telemetry](telemetry.md#opentelemetry-export-to-kudzu)).
+- `just telemetry-install` also installs `hatos-mcp.service`, the read-only agent endpoint on
+  `127.0.0.1:5090` (see [telemetry](telemetry.md#mcp-endpoint-for-ai-agents)).
 - The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
   so a guest needs the same client certificate as for journal forwarding.
 - Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`

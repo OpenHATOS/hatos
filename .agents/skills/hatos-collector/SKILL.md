@@ -34,6 +34,11 @@ ingest. Search traces with `POST /api/default/_search?type=traces` using the
 Basic credentials in `~/.config/hatos-openobserve/credentials.env` (never print
 them), for example SQL `select * from "default" where service_host_name = 'qemu-2222'`.
 
+Agents should prefer the MCP endpoint `http://127.0.0.1:5090/mcp` (read-only, loopback,
+no token; it reads the credentials itself): `claude mcp add --transport http hatos
+http://127.0.0.1:5090/mcp`. Tools: `list_instances`, `latency_summary`, `search_traces`,
+`get_trace`, `query_metrics`, `list_dashboards`. Check it with `just smoke-mcp`.
+
 ## Search forwarded records
 
 Use `sqlite3 -readonly` on

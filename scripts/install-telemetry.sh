@@ -35,6 +35,11 @@ binary=$(mktemp "$HOME/.local/bin/.hatos-otel-gateway.XXXXXX")
 trap 'rm -f -- "$binary"' EXIT
 install -m 0755 target/release/hatos-otel-gateway "$binary"
 mv -fT -- "$binary" "$HOME/.local/bin/hatos-otel-gateway"
+mcp_binary=$(mktemp "$HOME/.local/bin/.hatos-mcp.XXXXXX")
+trap 'rm -f -- "$binary" "$mcp_binary"' EXIT
+install -m 0755 target/release/hatos-mcp "$mcp_binary"
+mv -fT -- "$mcp_binary" "$HOME/.local/bin/hatos-mcp"
+install -m 0644 config/systemd-user/hatos-mcp.service "$config_home/systemd/user/hatos-mcp.service"
 install -m 0644 config/systemd-user/hatos-otel-gateway.service "$config_home/systemd/user/hatos-otel-gateway.service"
 install -m 0644 config/systemd-user/hatos-openobserve.container "$config_home/containers/systemd/hatos-openobserve.container"
 
@@ -52,6 +57,7 @@ if [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null || true) != yes
 fi
 
 systemctl --user daemon-reload
-systemctl --user restart hatos-openobserve.service hatos-otel-gateway.service
-systemctl --user is-active hatos-openobserve.service hatos-otel-gateway.service
+systemctl --user enable hatos-mcp.service >/dev/null
+systemctl --user restart hatos-openobserve.service hatos-otel-gateway.service hatos-mcp.service
+systemctl --user is-active hatos-openobserve.service hatos-otel-gateway.service hatos-mcp.service
 python3 scripts/import-dashboards.py

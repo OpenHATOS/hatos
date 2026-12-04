@@ -2117,3 +2117,10 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Rust SD-root boot still needs the ext4 and swap drivers. Advisory file locking and switched-root shutdown are still pending on the Rust kernel.
 - Integrated the merged Linux SD boot work and preserved its worklog as an exact prefix. `just check` passed on the combined tree with 1,533 userspace tests, 114 kernel-core tests, and 13 Python tests.
 - On the combined Linux and Rust tree, the Rust mount, boot, GUI, and SD storage smokes passed. The SD smoke verified legacy FAT32 persistence, bounded ext2 writes, read-only HATOS partition nodes, and an unchanged journaled ext4 fixture.
+
+## 2026-12-04 — Read-only MCP endpoint for the telemetry
+
+- Added `crates/hatos-mcp` (rmcp 3.12, axum, tokio; host-only) serving six tools on `127.0.0.1:5090/mcp` with no token (owner decision), installed as `hatos-mcp.service` by `just telemetry-install`. It reads the OpenObserve credentials itself. Arguments are validated against closed character sets so nothing is escaped into SQL; there is no raw-SQL tool.
+- rmcp already rejects non-loopback `Host` headers and, with `enforce_origin_validation()`, any `Origin` (DNS rebinding / browser CSRF); tests pin both. Stateless JSON responses, so no session ids.
+- Live check against the QEMU data: `latency_summary` returned app.switch p50 10.8 ms, matching the earlier measurement; `start_time` is nanoseconds, `duration` microseconds. `query_metrics` on a bare `hatos_input_latency_count` returned an empty matrix; the histogram `_bucket` form worked earlier through the dashboard.
+- `hatos-logd` logs are deliberately not exposed yet.

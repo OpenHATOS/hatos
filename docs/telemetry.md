@@ -191,3 +191,29 @@ only on host fixtures. See [testing](testing.md).
 References: [Linux procfs](https://docs.kernel.org/filesystems/proc.html),
 [thermal sysfs](https://docs.kernel.org/driver-api/thermal/sysfs-api.html),
 [QEMU thermal model](https://gitlab.com/qemu-project/qemu/-/blob/master/hw/misc/bcm2835_thermal.c).
+
+## MCP endpoint for AI agents
+
+`hatos-mcp` (`crates/hatos-mcp`, `hatos-mcp.service`, installed by `just telemetry-install`) is a
+read-only [MCP](https://modelcontextprotocol.io) server over the OpenObserve data, streamable HTTP
+at `http://127.0.0.1:5090/mcp` (`HATOS_MCP_BIND` may only name a loopback address). There is no
+token: any local process on Kudzu can read all telemetry; reach it from another machine through an
+SSH tunnel. It reads `~/.config/hatos-openobserve/credentials.env` itself, so agents never see the
+password, and it only makes search, PromQL range and dashboard-list requests.
+
+Add it to an agent: `claude mcp add --transport http hatos http://127.0.0.1:5090/mcp`.
+
+| Tool | Returns |
+| --- | --- |
+| `list_instances` | instances (`service_host_name`) with commit, last-seen time and span count, last 24 h |
+| `latency_summary` | p50/p95 span duration (microseconds) and count by operation, instance and commit |
+| `search_traces` | spans filtered by instance, operation, service, minimum duration; at most 200 rows |
+| `get_trace` | every span of one trace id |
+| `query_metrics` | a PromQL range query over `hatos_input_latency_*` and `hatos_ui_frame_*` |
+| `list_dashboards` | dashboard titles and ids |
+
+Arguments are validated (instance `a-z0-9-` up to 32, trace ids 32 hex digits, windows 1 min to
+7 days, PromQL up to 512 restricted characters), there is no raw-SQL tool, answers are capped at
+256 KiB, and requests with a foreign `Host` or any `Origin` header get 403. Span `start_time` is in
+nanoseconds and durations in microseconds. `just smoke-mcp` checks the live service. Not covered:
+`hatos-logd` journal logs (a later addition), and the tools were exercised on QEMU data only.

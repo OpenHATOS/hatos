@@ -152,14 +152,18 @@ journal-install:
     cargo build --locked --release -p hatos-logd
     bash scripts/install-journal.sh
 
-# Install OpenObserve (Podman) and the mutual-TLS telemetry gateway as systemd user services.
+# Install OpenObserve (Podman), the mutual-TLS telemetry gateway and the read-only MCP endpoint as systemd user services.
 telemetry-install:
-    cargo build --locked --release -p hatos-otel-gateway
+    cargo build --locked --release -p hatos-otel-gateway -p hatos-mcp
     bash scripts/install-telemetry.sh
 
 # Send one span through the gateway and find it in OpenObserve (needs telemetry-install).
 smoke-telemetry:
     python3 scripts/smoke-telemetry.py
+
+# Call every hatos-mcp tool against the live service (needs telemetry-install).
+smoke-mcp:
+    python3 scripts/smoke-mcp.py
 
 # Build and boot a Linux serial guest with forwarding to the local collector.
 run-forwarding:
