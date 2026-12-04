@@ -39,6 +39,13 @@ def compare_metrics(actual, baseline):
     return errors
 
 
+def measure_ui_pixels(width, height, pixels):
+    """Measure every pixel for translation-stable baseline comparisons."""
+    if len(pixels) != width * height * 3:
+        raise ValueError('unexpected screenshot payload length')
+    return ui_metrics.analyze_hatos_ui_pixels(width, height, pixels, step=1)
+
+
 def median_metrics(samples):
     """Summarize three independent launches, including their pixel samples."""
     if len(samples) != 3:
@@ -78,10 +85,11 @@ if (options.metrics_out or options.compare) and not options.sample_out:
             raise RuntimeError('UI baseline comparison failed: ' + '; '.join(errors))
         print('PASS: UI baseline comparison')
     sys.exit(0)
-spec = importlib.util.spec_from_file_location('smoke_rust_gui', Path('scripts/smoke-rust-gui.py'))
-ui_metrics = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ui_metrics)
-measurements = {'apps': {}}
+if options.sample_out:
+    spec = importlib.util.spec_from_file_location('smoke_rust_gui', Path('scripts/smoke-rust-gui.py'))
+    ui_metrics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ui_metrics)
+    measurements = {'apps': {}}
 started = time.monotonic()
 qmp_path = build / 'launcher-smoke.qmp'
 qmp_path.unlink(missing_ok=True)
@@ -166,15 +174,16 @@ try:
     wait_for('QEMU USB Tablet')
     time.sleep(0.5)
     initial = capture('initial')
-    measurements['apps']['launcher'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, initial)
-    measurements['apps']['launcher']['cold_start_ms'] = round(launcher_start, 2)
+    if options.sample_out:
+        measurements['apps']['launcher'] = measure_ui_pixels(1024, 768, initial)
+        measurements['apps']['launcher']['cold_start_ms'] = round(launcher_start, 2)
     # Top-left Console; prove click-to-launch and command input first.
     start = timed_click(200, 220)
     wait_for('APP FOCUS: console')
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-console')
-        measurements['apps']['console'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['console'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['console']['cold_start_ms'] = round(cold, 2)
     text('echo launcher-ok >/dev/ttyAMA0')
     key('ret')
@@ -186,7 +195,7 @@ try:
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-notes')
-        measurements['apps']['notes'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['notes'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['notes']['cold_start_ms'] = round(cold, 2)
     text('retained-note')
     wait_for('NOTES EDIT: 13 bytes')
@@ -198,7 +207,7 @@ try:
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-monitor')
-        measurements['apps']['monitor'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['monitor'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['monitor']['cold_start_ms'] = round(cold, 2)
     text('xyz')
     if log_path.read_bytes().count(b'NOTES EDIT:') != note_edits:
@@ -218,7 +227,7 @@ try:
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-files')
-        measurements['apps']['files'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['files'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['files']['cold_start_ms'] = round(cold, 2)
     click(181, 132)
     text('bin')
@@ -251,7 +260,7 @@ try:
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-clock')
-        measurements['apps']['clock'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['clock'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['clock']['cold_start_ms'] = round(cold, 2)
     capture('clock')
     home(7)
@@ -260,7 +269,7 @@ try:
     cold = (time.monotonic() - start) * 1000
     if options.sample_out:
         pixels = capture('baseline-about')
-        measurements['apps']['about'] = ui_metrics.analyze_hatos_ui_pixels(1024, 768, pixels)
+        measurements['apps']['about'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['about']['cold_start_ms'] = round(cold, 2)
     capture('about')
     # The on-screen Apps control is an alternative when the host intercepts Super.

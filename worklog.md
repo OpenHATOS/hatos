@@ -1393,3 +1393,9 @@ An additional title-alignment test exposed that separated mint clusters could
 appear too far to the right and still pass. The checker now requires the first
 cluster near the expected left edge; the test failed before this change. The
 final three UI test runs each passed 123 tests with one ignored snapshot export.
+
+## 2026-12-04 — Slint baseline translation stability
+
+- The Linux QEMU UI baseline counted one phase of a 4×4 sampling grid, so a two-pixel translation of thin accents or text could change counts enough to fail comparison. Baseline measurements now count the full frame; the existing Rust GUI smoke analyzer still defaults to its original four-pixel grid and thresholds.
+- Added Python regression cases for translated thin mint accents and antialiased light text, plus truncated metric payloads. Restricted the synthetic translation scenario to Slint and retained the unshifted layout probe in the shared parity suite. The ordinary launcher smoke retains its initial screenshot without loading or running the metrics analyzer.
+- Regenerated the three-run Linux QEMU baseline with `just ui-baseline`; two independent `just ui-compare` runs and plain `just smoke-launcher` passed. `cargo nextest run -p hatos-ui --retries 0`, `just check`, and the Python comparison tests passed. The `linux/` checkout remained clean.

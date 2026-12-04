@@ -135,9 +135,8 @@ def read_png_rgb(path: Path) -> tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
-def analyze_hatos_ui_pixels(w: int, h: int, rgb: bytes) -> dict[str, int]:
+def analyze_hatos_ui_pixels(w: int, h: int, rgb: bytes, step: int = 4) -> dict[str, int]:
     """Sample rendered frame and verify non-blank HATOS launcher palette (dark slate + mint accents)."""
-    step = 4
     colors: set[tuple[int, int, int]] = set()
     non_black = 0
     mint_pixels = 0

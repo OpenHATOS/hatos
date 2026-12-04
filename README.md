@@ -126,7 +126,7 @@ just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
 just boot-gui       # Replace the GUI VM using existing artifacts
 just run            # Build and start the headless serial shell
 just boot           # Start headless QEMU using existing artifacts
-just check          # Check userspace, Rust kernel, and dependency licences
+just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
 just check-licenses # Check dependency licence policy and fixtures
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
@@ -171,6 +171,8 @@ HATOS_KERNEL=linux just run      # or: just run-linux
 HATOS_KERNEL=linux just smoke    # or: just smoke-linux
 just smoke-wayland               # Linux QEMU Wayland + keyboard smoke test
 just smoke-launcher              # Linux QEMU 6-app launcher + state smoke test
+just ui-baseline                 # Record the Linux QEMU Slint UI baseline
+just ui-compare                  # Compare Linux QEMU UI metrics with the baseline
 just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
 just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
 just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
@@ -314,7 +316,7 @@ desktop distribution.
 - UI host fixtures do not verify guest boot, the physical UART, Console shell interaction, or Files browsing; use guest smoke tests for integration coverage
 
 ## Host test notes
-The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Slint harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. `just ui-snapshots` exports optional Slint frames to `build/ui-snapshots/slint/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Slint harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Slint frames to `build/ui-snapshots/slint/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
 
 The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
 
