@@ -2135,3 +2135,24 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
 - The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.
 - Primary-superblock replay now writes only sectors 2 and 3 after checking the surrounding bytes, the recovery flag, and the block and cluster geometry. The tests reject changes to the cluster geometry and check that a valid update writes only the intended sectors before final journal retirement. Deleted tags, nonzero high block words, and unknown flags are rejected explicitly before replay. The kernel checks, `just check`, and the disposable QEMU ext4 smoke passed.
+## 2026-12-04 — Relicense: GPL-3.0-only → GPL-2.0-or-later
+
+The owner relicensed HATOS from `GPL-3.0-only` to `GPL-2.0-or-later`. Git
+history shows a single author, so no other contributor had to agree.
+`LICENSE` now holds the canonical GNU GPLv2 text (md5
+`751419260aa954499f7abaabaa882bbe`). `license` changed in `Cargo.toml`,
+`kernel/Cargo.toml` and both `tools/*` crates. The README badge and the License
+and Limits sections were updated. Vendored packages (`hatos-russh` Apache-2.0,
+`hatos-rg`, `hatos-ff-search`) keep their upstream licences.
+
+Why "or later" and not "only": a `cargo metadata` sweep found Apache-2.0-only
+crates in guest binaries: `ring`, `russh-cryptovec`/`russh-util`, the vendored
+`hatos-russh`, `gix-imara-diff`, `unicode-bom` and `borsh-derive`. It also found
+`unicode-linebreak`, which the planned Iced text stack needs. Apache-2.0 is
+incompatible with GPL-2.0-only, so a GPL-2.0-only HATOS would have to drop or
+isolate them. Issue #40 tracks a possible later move to GPL-2.0-only.
+
+This change also motivates the planned cargo-deny gate, which rejects
+GPLv3-family dependencies and allows GPLv2, LGPL-2.x, MPL and permissive
+licences, and the Slint→Iced migration (Slint is `GPL-3.0-only OR` proprietary).
+See `docs/superpowers/plans/2026-12-04-slint-to-iced.md`.
