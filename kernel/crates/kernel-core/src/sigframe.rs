@@ -40,10 +40,15 @@ impl SigFrameStack {
         Self { frames: Vec::new() }
     }
 
-    /// Record a newly pushed frame at `sp`. Returns `false` when nesting is too deep or the address is already outstanding.
+    /// Record a newly pushed frame on the downward-growing signal stack.
+    /// Frames at or below its address were abandoned or overwritten. If the stack
+    /// is full, retire the oldest authorization to keep delivery bounded.
     pub fn push(&mut self, sp: u64) -> bool {
-        if self.frames.len() >= MAX_SIGNAL_FRAMES || self.frames.contains(&sp) {
-            return false;
+        if let Some(pos) = self.frames.iter().position(|&frame| frame <= sp) {
+            self.frames.truncate(pos);
+        }
+        if self.frames.len() >= MAX_SIGNAL_FRAMES {
+            self.frames.remove(0);
         }
         self.frames.push(sp);
         true
@@ -171,20 +176,35 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_frame_address_cannot_be_replayed() {
+    fn reused_frame_address_is_authorized_once() {
         let mut s = SigFrameStack::new();
         assert!(s.push(0x100));
-        assert!(!s.push(0x100));
+        assert!(s.push(0x100));
         assert_eq!(s.consume(0x100), Ok(()));
         assert_eq!(s.consume(0x100), Err(SigFrameError::NotOutstanding));
+    }
+
+    #[test]
+    fn repeated_abandoned_frames_are_retired() {
+        let mut s = SigFrameStack::new();
+        assert!(s.push(0x10000));
+        for i in 0..(MAX_SIGNAL_FRAMES * 2) {
+            assert!(s.push(0x800 + i as u64 * 16));
+            assert_eq!(s.len(), 2);
+        }
+        assert_eq!(s.consume(0x10000), Ok(()));
+        assert!(s.is_empty());
     }
 
     #[test]
     fn depth_bounded() {
         let mut s = SigFrameStack::new();
         for i in 0..MAX_SIGNAL_FRAMES as u64 {
-            assert!(s.push(i));
+            assert!(s.push(1000 - i));
         }
-        assert!(!s.push(9999));
+        assert!(s.push(1));
+        assert_eq!(s.len(), MAX_SIGNAL_FRAMES);
+        assert_eq!(s.consume(1000), Err(SigFrameError::NotOutstanding));
+        assert_eq!(s.consume(1), Ok(()));
     }
 }
