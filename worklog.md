@@ -1014,3 +1014,33 @@ phases of the Rust kernel hardware roadmap:
     out-of-spec 4K SPS without configuring `video_decode.output[0]` (remained at
     its `320x240` default, no HDMI overlay drawn over Console, `errors=0`) while
     48 kHz audio played and the session tore down cleanly.
+
+
+---
+
+## 2026-12-04 00:48 EST — Promote Rust Kernel to Project Default (Linux v7.3.7 Retained as Swappable Fallback)
+
+Switched the repository's default build, boot, GUI, and verification workflow
+from the upstream Linux submodule to the bare-metal AArch64 Rust kernel
+(`HATOS_KERNEL=rust`), while keeping `linux/` clean and one-command swappable:
+
+- **Default `justfile` switch & parity (`justfile`, `scripts/build-rust-kernel.sh`):**
+  - Added `kernel := env("HATOS_KERNEL", "rust")` so `just build`, `just run`,
+    `just boot`, `just gui`, `just boot-gui`, `just smoke`, `just smoke-gui`,
+    and `just smoke-ssh` default to the Rust kernel, and `just check` now runs
+    both `check-userspace` and `check-kernel`.
+  - Preserved full Linux fallback via `HATOS_KERNEL=linux just ...` and explicit
+    `just *-linux` recipes (`build-linux`, `run-linux`, `boot-linux`,
+    `gui-linux`, `boot-gui-linux`, `smoke-linux`, `smoke-ssh-linux`), plus
+    `smoke-wayland`, `smoke-launcher`, `smoke-services`, `smoke-forwarding`, and
+    `bench-ui` explicitly depending on `build-linux`.
+  - Packed `/bin/fff` (`hatos-fff`) and `/etc/hatos/licenses/{brush,coreutils,fff}.txt`
+    into `scripts/build-rust-kernel.sh` for full userspace parity with `build-qemu.sh`.
+- **Documentation & brand assets (`README.md`, `AGENTS.md`, `assets/header*.svg`, `docs/`):**
+  - Updated `README.md` (scored `97.0/100` `A+` via `rmb`, zero anti-patterns),
+    `assets/header.svg`, `assets/header-dark.svg`, `AGENTS.md`, `docs/README.md`,
+    `docs/architecture.md`, `docs/getting-started.md`, `docs/commands.md`,
+    `docs/kernel-build.md`, `docs/testing.md`, and `docs/development.md`.
+- **Verification:**
+  - `just check`, `just build`, `just smoke`, `just smoke-gui`, `just smoke-hid`,
+    and `just smoke-video` all passed cleanly using the new defaults.

@@ -4,25 +4,30 @@
 
 ## Scope
 
-HATOS uses Linux as its current production kernel and builds Rust applications
-and services above it. An experimental Linux-ABI AArch64 Rust kernel workspace
-also lives under `kernel/` (tested through **Milestone 1**: higher-half MMU,
-`TTBR0` page tables, physical frame allocator, 16 MiB kernel heap, exception
-vectors, 100 Hz ARM Generic Timer IRQs, BCM2835 RNG, 4-core SMP, static ELF64
-loading, `.ex_table`-protected `uaccess`, preemptive multitasking with eager
-`fork()`/`execve()`/NEON save, mounted VFS with `/proc`/`/sys`/`/dev`/64 MiB
-`/run` tmpfs, pipes, and `AF_UNIX` IPC—booting unmodified `/init` (`hatos-init`
-PID 1) through `console.target`, `hatos-console`, interactive `hatos-shell`,
-and `hatosctl status` on QEMU `raspi3b`; framebuffer/Wayland GUI, DWC2 USB,
-PTYs, and TCP/IP networking remain Linux-only for now). Native libraries may be linked statically. The current target is ARM64 QEMU `raspi3b`;
-physical Pi support has not been validated. It is a bootable proof of concept
-with a small system service manager, not a complete distribution or desktop.
+HATOS defaults to its bare-metal AArch64 Linux-ABI Rust kernel (`kernel/`,
+selected by `HATOS_KERNEL=rust`) and boots the unmodified static musl Rust
+userspace starting at PID 1 on both QEMU `raspi3b` and physical Raspberry Pi 3
+Model B Rev 1.2 hardware. The pinned upstream Linux v7.3.7 submodule (`linux/`)
+stays clean and can be swapped back in at any time via `HATOS_KERNEL=linux` or
+`just *-linux` for A/B comparison.
+
+The Rust kernel implements higher-half `TTBR1_EL1` MMU + `TTBR0` user address
+spaces, CoW `fork()`, 4-core SMP, static ELF64 loading, `.ex_table`-protected
+`uaccess`, `epoll`/`eventfd2`, Unix98 PTYs, signals, VFS (`/proc`, `/sys`,
+`/dev`, `/run`, persistent FAT32 `/data`), `AF_UNIX` (`SCM_RIGHTS`) + `AF_INET`
+(`smoltcp` IPv4/DHCPv4), VideoCore Property Mailbox (1.2 GHz ARM boost, HDMI
+`/dev/fb0`, thermal/clock queries), DWC2 USB 2.0 host + split transactions +
+LAN9514 hub hotplug + SMSC9514 Ethernet + Boot Protocol HID, BCM2835 PWM+DMA
+stereo audio (`/dev/audio`), BCM2835 SDHOST microSD, Arasan SDIO + CYW43438
+WPA2-PSK Wi-Fi (`wlan0`), and VideoCore IV VCHIQ + MMAL 1080p H.264 hardware
+video decode (`/dev/video0`). Native libraries may be linked statically. It is a
+purpose-built OS and compositor, not a full desktop distribution.
 
 ## Boot and process ownership
 
 ```mermaid
 flowchart TD
-    Q[QEMU raspi3b] --> K[Linux Image + device tree]
+    Q[QEMU raspi3b / Pi 3 B] --> K[HATOS Rust Kernel Image or Linux fallback + DTB]
     K --> I[Embedded /init: hatos-init PID 1]
     I --> M[Mount procfs, sysfs, devtmpfs, /run tmpfs]
     M --> T[Load unit graph and select target]
@@ -39,9 +44,10 @@ flowchart TD
     C --> E[/dev/input/event*]
 ```
 
-QEMU loads the kernel and DTB directly. This bypasses the physical Pi firmware
-boot sequence. Linux unpacks the built-in initramfs and executes `/init` using
-`rdinit=/init`. The executable is a copy of `hatos-init`, not a script.
+QEMU loads the kernel and DTB directly; on a physical Pi 3 B, firmware runs
+`hatos-uartboot` (`kernel8.img`), which streams `Image-slim` over UART and
+fetches `initramfs-pi3.cpio` over HTTP. Either kernel unpacks the initramfs and
+executes `/init` (`hatos-init`, not a script).
 
 [PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems, devpts,
 and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
@@ -70,7 +76,7 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-sshd` | Binary | Key generation, public-key SSH authentication, exec and PTY sessions |
 | `hatos-init` | Binary | Core mounts, unit/target lifecycle, orphan reaping |
 | `hatos-service` | Library | Unit definitions, readiness helper, local control protocol |
-| `hatosctl` | Binary | Service control, poweroff, and journal client for PID 1 |
+| `hatosctl` | Binary | Service control, poweroff/reboot, journal client, and `play` H.264/PCM media player |
 | `hatos-syslog` | Library | TLS identity loading and octet-counted framing |
 | `hatos-logd` | Host binary | Local TLS syslog listener, SQLite FTS, and compressed retention |
 | `hatos-console` | Binary | VT text/keyboard setup, then exec diagnostic shell |

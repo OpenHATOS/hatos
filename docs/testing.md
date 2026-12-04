@@ -23,9 +23,11 @@ Use the smallest set of checks that establishes the behavior you changed.
 just check
 ```
 
-The recipe checks formatting, runs Clippy on all workspace targets with warnings
-denied, runs workspace tests, and builds rustdoc with warnings denied. It uses
-the committed lockfile. Generated API pages are under `target/doc/`.
+`just check` runs both `just check-userspace` and `just check-kernel`:
+formatting, Clippy with warnings denied (host userspace, host `kernel-core`, and
+bare-metal `aarch64-unknown-none-softfloat`), unit tests, and rustdoc with
+warnings denied. Both use their committed lockfiles. Generated API pages are
+under `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
 
 For a focused iteration:
 
@@ -41,14 +43,16 @@ new crate pass; isolate and justify the specific low-level exceptions it needs.
 ## Headless guest smoke test
 
 ```sh
-just smoke
+just smoke          # default Rust kernel (scripts/smoke-rust-kernel.py)
+just smoke-linux    # upstream Linux fallback (scripts/smoke-qemu.py)
 ```
 
-[scripts/smoke-qemu.py](../scripts/smoke-qemu.py) starts its own headless QEMU
-instance, waits for the guest shell prompt, and submits `pid`, `uname`,
-`cpuinfo`, and `meminfo`. It checks startup evidence, kernel output, four CPU
-entries, and memory information. It writes `build/qemu-smoke.log` and terminates
-its own emulator in cleanup.
+With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`
+and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in
+headless QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to
+run [scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux
+submodule instead. Both check startup evidence, kernel output, four CPU entries,
+and memory information, and terminate their own emulator in cleanup.
 
 The shell is a child of PID 1. The `PID 1` startup evidence in the log belongs
 to init; do not interpret the shell's own PID command as proof it is init.
@@ -128,11 +132,17 @@ command output, text clipping, input focus, and footer placement. A screenshot
 with many colors proves only that pixels exist, not that the layout is correct.
 For a new interactive behavior, exercise it in `just gui` as well.
 
-## Experimental Rust kernel checks
+## Rust kernel checks (default)
 
 ```sh
 just check-kernel
-just smoke-rust-kernel
+just smoke               # or: just smoke-rust-kernel
+just smoke-gui           # or: just smoke-rust-gui
+just smoke-hid           # or: just smoke-rust-hid
+just smoke-ssh           # or: just smoke-rust-ssh
+just smoke-audio         # or: just smoke-rust-audio
+just smoke-storage       # or: just smoke-rust-storage
+just smoke-video         # or: just smoke-rust-video
 just smoke-uartboot
 ```
 

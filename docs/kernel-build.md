@@ -2,10 +2,19 @@
 
 [Wiki home](README.md) · [Architecture](architecture.md) · [Testing](testing.md)
 
-## Inputs and generated outputs
+## Selecting the kernel backend (Rust default, Linux fallback)
 
-The build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
-invoked by `just build`. It performs these steps:
+HATOS defaults to its bare-metal AArch64 Linux-ABI Rust kernel
+(`HATOS_KERNEL=rust`), built by [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh).
+The pinned upstream Linux v7.3.7 submodule (`linux/`) stays clean and untouched;
+set `HATOS_KERNEL=linux` (or invoke `just build-linux`, `just gui-linux`,
+`just run-linux`, `just smoke-linux`) to build and boot the Linux fallback at
+any time.
+
+## Linux fallback inputs and generated outputs
+
+The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
+invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs these steps:
 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
    The host collector builds separately. The guest workspace build uses Zig for target C compilation, including the vendored
@@ -120,11 +129,12 @@ select a reviewed upstream revision, rebuild and test both guest paths, update
 the documentation, and commit the new gitlink in the parent repository. Fetching
 an upstream tag alone does not update that parent gitlink.
 
-## Experimental Rust kernel build (Milestone 1)
+## Default Rust kernel build (`kernel/`)
 
-An experimental AArch64 Linux-ABI Rust kernel lives in a separate Cargo
-workspace under `kernel/` (`kernel-core`, `hatos-kernel`, `hatos-uartboot`),
-leaving `linux/` untouched. Its current tested capabilities include:
+The default AArch64 Linux-ABI Rust kernel lives in a separate Cargo workspace
+under `kernel/` (`kernel-core`, `hatos-kernel`, `hatos-uartboot`), leaving
+`linux/` untouched as an optional fallback. Its current tested capabilities
+include:
 - **Headless HATOS (Milestone 1 — QEMU & physical Raspberry Pi 3 B):** ARM64
   Linux `Image` boot, `EL3`/`EL2` → `EL1` transition, higher-half `TTBR1_EL1`
   MMU + `TTBR0_EL1` 3-level 4 KiB page tables, 4 KiB bitmap frame allocator +

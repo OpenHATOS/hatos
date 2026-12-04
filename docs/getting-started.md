@@ -4,11 +4,13 @@
 
 ## What you need
 
-The documented workstation is Fedora x86-64 with a graphical session. QEMU
-emulates an ARM64 Raspberry Pi 3 B with four CPU cores and 1 GiB RAM. The build
-uses a cross-compiler; the guest does not run x86-64 binaries. A first build
-needs network access to obtain Rust components, crates, and the Linux submodule.
-Allow several GiB of free space for the kernel checkout and build artifacts.
+The documented workstation is Fedora x86-64 with a graphical session. HATOS
+defaults to its bare-metal AArch64 Rust kernel (`kernel/`), which targets both
+QEMU `raspi3b` and physical Raspberry Pi 3 Model B Rev 1.2 hardware. The
+upstream Linux v7.3.7 submodule (`linux/`) remains available as an optional
+fallback (`HATOS_KERNEL=linux`). A first build needs network access to obtain
+Rust components and crates (and the Linux submodule if you also want the Linux
+fallback).
 
 There is no installable disk image, package manager, or downloadable release
 bundle in this workflow. You build the kernel and embedded userspace together.
@@ -27,9 +29,11 @@ sudo dnf install just make gcc clang openssh-clients \
 
 Install Rust using rustup if it is not already available. Follow the
 [official installation instructions](https://www.rust-lang.org/tools/install).
-The repository's [rust-toolchain.toml](../rust-toolchain.toml) selects Rust
-1.100.0, rustfmt, Clippy, and the `aarch64-unknown-linux-musl` target. Running
-Cargo from the checkout lets rustup obtain those components.
+The repository's [rust-toolchain.toml](../rust-toolchain.toml) and
+[kernel/rust-toolchain.toml](../kernel/rust-toolchain.toml) pin Rust 1.100.0,
+rustfmt, Clippy, `aarch64-unknown-linux-musl`, and
+`aarch64-unknown-none-softfloat`. Running Cargo from the checkout lets rustup
+obtain those components.
 
 Check your host tools:
 
@@ -78,11 +82,18 @@ From the repository root on the **host**:
 just gui
 ```
 
-This compiles the Rust workspace for ARM64, embeds the applications in an
-initramfs, builds Linux and device trees, and opens a QEMU window. The window
-continues running after the command returns. You should see the scrollable Applications grid. Click Console, type `help`,
-and press Enter. Press Super/Windows (or click Apps) to return and launch another
-app. See the [launcher guide](launcher.md).
+This compiles the Rust workspace for ARM64 musl, packs the initramfs, builds the
+default bare-metal Rust kernel and standalone QEMU DTB, and opens a QEMU window.
+The window continues running after the command returns. You should see the
+scrollable Applications grid. Click Console, type `help`, and press Enter. Press
+Super/Windows (or click Apps) to return and launch another app. See the
+[launcher guide](launcher.md).
+
+To build and launch with the upstream Linux kernel fallback instead:
+
+```sh
+HATOS_KERNEL=linux just gui   # or: just gui-linux
+```
 
 If your workstation needs a different GTK backend, try:
 
@@ -107,11 +118,23 @@ application.
 Run automated checks separately:
 
 ```sh
-just check
-just smoke
+just check          # userspace + Rust kernel fmt, clippy, unit tests, rustdoc
+just smoke          # Rust kernel headless boot (PID 1, 4 CPUs, shell)
+just smoke-gui      # Rust kernel graphical.target + Slint screendump
+just smoke-hid      # Rust kernel DWC2 USB HID keyboard -> compositor
+just smoke-ssh      # Rust kernel brush/coreutils/sshd epoll check
+just smoke-audio    # Rust kernel /dev/audio + /proc/audio check
+just smoke-storage  # Rust kernel SDHOST + FAT32 /data persistence across 2 boots
+just smoke-video    # Rust kernel VCHIQ/MMAL clean degradation check
+```
+
+To run the Linux fallback QEMU smoke suite instead:
+
+```sh
+just smoke-linux
 just smoke-wayland
 just smoke-launcher
-just smoke-ssh
+just smoke-ssh-linux
 just smoke-services
 ```
 

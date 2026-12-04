@@ -2,16 +2,18 @@
 
 ## Intent
 
-HATOS is a Linux-based system whose userspace applications and services are
-written in Rust, starting at PID 1. Open-source crates and statically linked
-native libraries (including musl) are acceptable. Linux remains the kernel;
-keep its upstream submodule unchanged unless a kernel source change is necessary.
+HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
+AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
+Wayland compositor, and a multi-app Slint GUI. Open-source crates and statically
+linked native libraries (including musl) are acceptable. The bare-metal Rust
+kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
+(`linux/`) remains clean and ready to swap back in at any time via
+`HATOS_KERNEL=linux` or the `just *-linux` recipes.
 
-The current goal is a custom Rust Wayland compositor running a multi-app Slint launcher and GUI
-on the QEMU Raspberry Pi 3 B framebuffer. The first direct-framebuffer Slint
-proof of concept is the baseline. Keep UI, application logic, Wayland protocol
-handling, and Linux display/input access separate. This is a small compositor,
-not a full desktop environment. Physical Raspberry Pi deployment follows QEMU.
+The core runtime targets both QEMU `raspi3b` and physical Raspberry Pi 3 Model B
+Rev 1.2 hardware. Keep UI, application logic, Wayland protocol handling, and
+display/input access separate. This is a small purpose-built OS and compositor,
+not a full desktop environment.
 
 Keep PID 1 focused on core mounts and system service/target management. Put
 ordinary startup policy in `config/units/`, GUI/session policy in the compositor
@@ -40,11 +42,17 @@ material for a future blog series).
 
 ## Development
 
-- Use a Cargo workspace with Rust Edition 2024 and shared package/lint settings.
-- Build the guest for aarch64-unknown-linux-musl; keep kernel outputs under build/.
-- Expose reproducible build and verification commands through just.
-- Run Rust checks and the appropriate QEMU boot/input checks after relevant changes.
-- Keep Linux's source checkout clean; use config fragments and generated device trees.
+- Use Cargo workspaces with Rust Edition 2024 and shared package/lint settings
+  (`Cargo.toml` for userspace, `kernel/Cargo.toml` for the bare-metal kernel).
+- Build guest userspace for `aarch64-unknown-linux-musl` and the default kernel
+  for `aarch64-unknown-none-softfloat`; keep build outputs under `build/`.
+- Expose reproducible build and verification commands through `just` (defaulting
+  to the Rust kernel, with `HATOS_KERNEL=linux` / `just *-linux` for the Linux
+  fallback).
+- Run `just check` (userspace + kernel checks) and the appropriate QEMU or
+  physical Pi 3 B verification checks after relevant changes.
+- Keep the `linux/` submodule checkout clean; use config fragments and generated
+  device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 

@@ -1,58 +1,113 @@
 ssh_port := env("HATOS_SSH_PORT", "2222")
+# Select the active kernel backend: "rust" (default) or "linux" (upstream submodule fallback).
+kernel := env("HATOS_KERNEL", "rust")
 
-# Build the ARM64 kernel, embedded applications, and board device trees.
+# Build the active ARM64 kernel (Rust by default; set HATOS_KERNEL=linux for Linux), userspace, and DTB.
 build:
-    bash scripts/build-qemu.sh
+    @if [ "{{kernel}}" = "linux" ]; then just build-linux; else just build-rust-kernel; fi
 
-# Build and boot the emulated Raspberry Pi 3 B. Exit: Ctrl+A, X.
+# Build and boot the active kernel in headless QEMU Raspberry Pi 3 B. Exit: Ctrl+A, X.
 run: build
     just boot
 
-# Boot existing build artifacts.
+# Boot existing build artifacts for the active kernel in headless QEMU.
 boot:
-    bash scripts/qemu-journal.sh qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    @if [ "{{kernel}}" = "linux" ]; then just boot-linux; else just boot-rust-kernel; fi
 
-# Boot and verify userspace, all four CPUs, and memory.
+# Build and verify the active kernel in headless QEMU (PID 1, shell, four CPUs, memory).
 smoke: build
-    python3 scripts/smoke-qemu.py
+    @if [ "{{kernel}}" = "linux" ]; then python3 scripts/smoke-qemu.py; else python3 scripts/smoke-rust-kernel.py; fi
 
-# Build and replace the GUI VM with the new image.
+# Build and replace the graphical QEMU VM using the active kernel.
 gui: build
     just boot-gui
 
-# Replace the GUI VM using existing build artifacts.
+# Replace the graphical QEMU VM using existing build artifacts for the active kernel.
 boot-gui:
-    python3 scripts/restart-gui.py bash scripts/qemu-journal.sh qemu-system-aarch64 -name "HATOS Wayland POC - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+    @if [ "{{kernel}}" = "linux" ]; then just boot-gui-linux; else just boot-gui-rust; fi
 
-# Format, lint, test, and document all workspace crates.
-check:
+# Replace the graphical QEMU VM using the Rust kernel artifacts.
+boot-gui-rust:
+    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+
+# Format, lint, test, and document both the userspace workspace and the Rust kernel workspace.
+check: check-userspace check-kernel
+
+# Format, lint, test, and document the userspace workspace crates.
+check-userspace:
     cargo fmt --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
-# Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip.
-smoke-wayland: build
+# Build and verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU using the active kernel.
+smoke-gui:
+    @if [ "{{kernel}}" = "linux" ]; then just smoke-wayland; else just smoke-rust-gui; fi
+
+# Build and verify USB HID input in QEMU using the Rust kernel.
+smoke-hid: smoke-rust-hid
+
+# Build and verify audio (/dev/audio + /proc/audio) in QEMU using the Rust kernel.
+smoke-audio: smoke-rust-audio
+
+# Build and verify persistent FAT32 /data microSD storage in QEMU using the Rust kernel.
+smoke-storage: smoke-rust-storage
+
+# Build and verify VCHIQ/MMAL clean degradation in QEMU using the Rust kernel.
+smoke-video: smoke-rust-video
+
+# Build and verify SSH (Rust kernel QEMU smoke by default; set HATOS_KERNEL=linux for Linux QEMU USB-net SSH).
+smoke-ssh:
+    @if [ "{{kernel}}" = "linux" ]; then just smoke-ssh-linux; else just smoke-rust-ssh; fi
+
+# --- Upstream Linux kernel fallback recipes (set HATOS_KERNEL=linux or invoke *-linux directly) ---
+
+# Build the upstream Linux submodule kernel, embedded applications, and QEMU display DTB.
+build-linux:
+    bash scripts/build-qemu.sh
+
+# Build and boot the Linux kernel in headless QEMU. Exit: Ctrl+A, X.
+run-linux: build-linux
+    just boot-linux
+
+# Boot existing Linux kernel artifacts in headless QEMU.
+boot-linux:
+    bash scripts/qemu-journal.sh qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+
+# Build and replace the graphical QEMU VM using the Linux kernel.
+gui-linux: build-linux
+    just boot-gui-linux
+
+# Replace the graphical QEMU VM using existing Linux kernel artifacts.
+boot-gui-linux:
+    python3 scripts/restart-gui.py bash scripts/qemu-journal.sh qemu-system-aarch64 -name "HATOS Wayland POC (Linux) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+
+# Boot and verify the Linux kernel in headless QEMU.
+smoke-linux: build-linux
+    python3 scripts/smoke-qemu.py
+
+# Verify the Wayland compositor, framebuffer rendering, and USB keyboard roundtrip (Linux QEMU).
+smoke-wayland: build-linux
     python3 scripts/smoke-wayland.py
 
-# Verify launcher clicks, scrolling, Super navigation, and retained app state.
-smoke-launcher: build
+# Verify launcher clicks, scrolling, Super navigation, and retained app state (Linux QEMU).
+smoke-launcher: build-linux
     python3 scripts/smoke-launcher.py
 
-# Measure emulator idle CPU and cached focus latency with all six apps open.
-bench-ui: build
+# Measure emulator idle CPU and cached focus latency with all six apps open (Linux QEMU).
+bench-ui: build-linux
     python3 scripts/smoke-launcher.py --benchmark --report build/launcher-performance.json
 
-# Connect to a running network-enabled VM using the generated development key.
+# Connect to a running Linux QEMU VM over forwarded localhost SSH using the generated development key.
 ssh:
     ssh -F /dev/null -p {{ssh_port}} -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@127.0.0.1
 
-# Build and verify SSH authentication, remote exec, PTY shell, and outbound TCP/UDP.
-smoke-ssh: build
+# Build and verify SSH authentication, remote exec, PTY shell, and outbound TCP/UDP (Linux QEMU).
+smoke-ssh-linux: build-linux
     python3 scripts/smoke-ssh.py
 
-# Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle.
-smoke-services: build
+# Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle (Linux QEMU).
+smoke-services: build-linux
     python3 scripts/smoke-services.py
 
 # Install and start the local TLS syslog collector as a systemd user service.
@@ -60,16 +115,16 @@ journal-install:
     cargo build --locked --release -p hatos-logd
     bash scripts/install-journal.sh
 
-# Build and boot a serial guest with forwarding to the local collector.
+# Build and boot a Linux serial guest with forwarding to the local collector.
 run-forwarding:
-    HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just run
+    HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just run-linux
 
-# Build and boot a graphical guest with forwarding to the local collector.
+# Build and boot a Linux graphical guest with forwarding to the local collector.
 gui-forwarding:
-    HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just gui
+    HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just gui-linux
 
-# Check forwarding and shutdown with a separate collector database.
-smoke-forwarding: build
+# Check forwarding and shutdown with a separate collector database (Linux QEMU).
+smoke-forwarding: build-linux
     cargo build --locked --release -p hatos-logd
     python3 scripts/smoke-forwarding.py
 

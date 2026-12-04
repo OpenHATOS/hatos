@@ -1,42 +1,42 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header.svg" alt="HATOS: Linux kernel, Rust userspace from PID 1, Wayland and Slint" width="100%">
+    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Slint on Raspberry Pi 3 B" width="100%">
   </picture>
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
-  <img alt="Target: aarch64 musl" src="https://img.shields.io/badge/target-aarch64--unknown--linux--musl-informational.svg">
-  <img alt="Status: proof of concept" src="https://img.shields.io/badge/status-proof%20of%20concept-yellow.svg">
+  <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
+  <img alt="Hardware: QEMU + Pi 3 B verified" src="https://img.shields.io/badge/hardware-QEMU%20%2B%20Pi%203%20B-brightgreen.svg">
 </p>
 
-**HATOS** (the HATcher Operating System) is a small Linux system whose
-userspace is written in Rust, starting at PID 1, with a custom Wayland
-compositor and a multi-app Slint launcher for the Raspberry Pi 3 B.
+**HATOS** (the HATcher Operating System) is a Raspberry Pi 3 B operating system
+written in Rust from the bare-metal AArch64 kernel up through PID 1, a custom
+Wayland compositor, and a multi-app Slint GUI, with an optional Linux fallback.
 
 <p align="center">
-  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps in QEMU" width="48%">
+  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on Raspberry Pi 3 B" width="48%">
   <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
 <p align="center"><sub>
-Real frames captured from QEMU's emulated Raspberry Pi 3 B by the
-<code>just smoke-launcher</code> and <code>just smoke-wayland</code> tests.
+Real frames captured from the HATOS Wayland compositor and Slint apps.
 </sub></p>
 
 ## ✨ Features
 
-- **🦀 Rust from PID 1** — system service manager, compositor, UI, network, SSH, and shell
-- **⚙️ Service units and targets** — dependencies, readiness, restart policies, and `hatosctl`
-- **Service journal** — service output, boot and shutdown records, and optional TLS syslog forwarding to a host collector
-- **🪟 Custom Wayland compositor** — fullscreen apps, damage-based drawing
-- **🚀 Multi-app launcher** — six apps, each its own process; Super returns
-- **📊 Live gauges** — SoC temperature, CPU, RAM, and runtime filesystem
-- **🔐 Built-in SSH server** — public-key login, remote exec, and PTY shell
-- **📦 Static and tiny** — musl binaries in an initramfs, no disk image
-- **🧪 Scripted QEMU checks** — boot, input, launcher, and SSH smoke tests
+- **🦀 Rust from EL1 to GUI** — bare-metal AArch64 Linux-ABI kernel, PID 1, compositor, UI, SSH, and shell
+- **🔁 Swappable kernel** — Rust kernel is default; switch back to upstream Linux v7.3.7 with `HATOS_KERNEL=linux`
+- **🖥️ Verified on Pi 3 B** — HDMI framebuffer, USB HID, Ethernet, Wi-Fi, audio, microSD, and 1080p H.264 decode
+- **⚙️ Service units and targets** — dependencies, readiness, restart policies, journal forwarding, and `hatosctl`
+- **🪟 Custom Wayland compositor** — fullscreen apps with `SCM_RIGHTS` shared buffers and damage-based drawing
+- **🚀 Multi-app launcher** — six apps, each its own process; press Super to return
+- **📡 Dual-stack networking** — SMSC9514 Ethernet, CYW43438 WPA2-PSK Wi-Fi, DHCPv4, and OpenSSH on both
+- **🎵 Audio and 1080p video** — 48 kHz PWM+DMA stereo `/dev/audio` and VideoCore IV MMAL `/dev/video0`
+- **💾 Boot-safe microSD storage** — BCM2835 SDHOST + pure-Rust FAT32/LFN mounted at `/data`
+- **🧪 Scripted hardware and VM tests** — automated QEMU and physical Pi 3 B bench smoke suites
 
 ## 🚀 Quick Start
 
@@ -44,15 +44,22 @@ You need Fedora (or similar), [rustup](https://rustup.rs), and the host
 tools listed under [Installation](#-installation).
 
 ```sh
-git clone --recurse-submodules https://github.com/kerryhatcher/hatos.git
+git clone https://github.com/kerryhatcher/hatos.git
 cd hatos
 just gui
 ```
 
-`just gui` builds the kernel and apps, then opens QEMU's Raspberry Pi 3 B
-in a GTK window. On subsequent runs it replaces this checkout’s GUI VM after
-the build succeeds, discarding its in-memory guest state. Click an icon to
-launch an app. Press Super (the Windows key) to return to the launcher.
+`just gui` builds the default Rust kernel and ARM64 musl apps, then opens
+QEMU's Raspberry Pi 3 B in a GTK window. Click an icon to launch an app, and
+press Super (the Windows key) to return to the launcher.
+
+To swap back to the upstream Linux kernel at any time, initialize the submodule
+and pass `HATOS_KERNEL=linux`:
+
+```sh
+git submodule update --init --recursive
+HATOS_KERNEL=linux just gui
+```
 
 ## 📑 Table of Contents
 
@@ -68,21 +75,20 @@ launch an app. Press Super (the Windows key) to return to the launcher.
 
 ## 💡 Why HATOS
 
-Most Linux systems carry a large C userspace. HATOS asks a narrower
-question: how small can a graphical Linux be if every program you write
-is Rust, from the first process on?
+Most small systems carry a large C kernel and C userspace. HATOS explores how
+clean and small a graphical Raspberry Pi OS can be when you write both the
+bare-metal kernel and every userspace service in Rust.
 
-It is a purpose-built system, not a desktop environment. Linux stays the
-kernel, and the upstream submodule stays unchanged. Everything above it
-is split into clear layers: UI, app logic, Wayland protocol handling, and
-Linux display and input access.
-
-QEMU's Raspberry Pi 3 B comes first. A physical board follows.
+The Rust kernel implements the Linux AArch64 ABI directly, so the exact same
+unmodified musl binaries run on either the Rust kernel or upstream Linux. You
+can compare behavior side by side or fall back to Linux with one environment
+variable.
 
 ## 📦 Installation
 
-Install Rust with rustup. `rust-toolchain.toml` pins Rust 1.100.0 and the
-`aarch64-unknown-linux-musl` target.
+Install Rust with [rustup](https://rustup.rs). Both `rust-toolchain.toml` and
+`kernel/rust-toolchain.toml` pin Rust 1.100.0 along with the
+`aarch64-unknown-linux-musl` and `aarch64-unknown-none-softfloat` targets.
 
 ```sh
 sudo dnf install just make gcc clang openssh-clients \
@@ -91,12 +97,12 @@ sudo dnf install just make gcc clang openssh-clients \
   sqlite sqlite-devel pkgconf-pkg-config openssl
 ```
 
-Then clone with the kernel submodule:
+Clone the repository (add `--recurse-submodules` only if you also want the
+optional Linux fallback checkout):
 
 ```sh
 git clone --recurse-submodules https://github.com/kerryhatcher/hatos.git
 cd hatos
-git submodule update --init --recursive
 ```
 
 | Host | Status |
@@ -105,37 +111,66 @@ git submodule update --init --recursive
 | Other Linux | Should work with equivalent packages; untested |
 | macOS, Windows | Not supported |
 
-All guest programs are statically linked. The guest needs no libwayland,
-fontconfig, or udev daemon. The font is embedded at build time.
+All guest programs are statically linked. The guest needs no `libwayland`,
+`fontconfig`, or `udev` daemon, and the font is embedded at build time.
 
 ## 🕹️ Usage
 
 ```sh
-just build          # Static ARM64 apps, initramfs, kernel, device trees
-just gui            # Build and replace the GUI VM
-just boot-gui       # Replace the GUI VM with existing artifacts
-just run            # Build and start the headless diagnostic shell
-just boot           # Start existing artifacts with serial diagnostics
-just ssh            # Connect to a running VM over SSH
-just check          # Format, lint, test, and document the workspace
-just check-kernel   # Format, lint, host-test, and document the Rust kernel
-just smoke-rust-kernel # Build and verify the experimental Rust kernel (Milestone 1)
+just build          # Build default Rust kernel, musl apps, initramfs, and DTB
+just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
+just boot-gui       # Replace the GUI VM using existing artifacts
+just run            # Build and start the headless serial shell
+just boot           # Start headless QEMU using existing artifacts
+just check          # Format, lint, test, and document userspace + Rust kernel
+just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
 
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
 <details>
-<summary><b>Verification commands</b></summary>
+<summary><b>Swap to the upstream Linux kernel fallback</b></summary>
+
+The pinned upstream Linux v7.3.7 submodule (`linux/`) stays untouched and ready
+for A/B comparison. Set `HATOS_KERNEL=linux` or call the explicit `*-linux`
+recipes:
 
 ```sh
-just smoke           # Headless boot, four CPUs, and memory
-just smoke-wayland   # Wayland rendering and USB keyboard command entry
-just smoke-launcher  # Click, scroll, Super, PIDs, Notes retention
-just smoke-ssh       # SSH auth, remote exec, PTY shell, TCP/UDP
-just smoke-services  # Service lifecycle, target switching, GUI/SSH independence
-just smoke-forwarding # Syslog, graceful poweroff, SQLite FTS, and archive retention (after journal-install)
-just bench-ui        # Multi-app performance measurements
+HATOS_KERNEL=linux just build    # or: just build-linux
+HATOS_KERNEL=linux just gui      # or: just gui-linux
+HATOS_KERNEL=linux just run      # or: just run-linux
+HATOS_KERNEL=linux just smoke    # or: just smoke-linux
+just smoke-wayland               # Linux QEMU Wayland + keyboard smoke test
+just smoke-launcher              # Linux QEMU 6-app launcher + state smoke test
+just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
+just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
+just smoke-forwarding            # Linux QEMU mutual-TLS syslog smoke test
+just ssh                         # Connect to a running Linux QEMU VM over SSH
+```
+
+</details>
+
+<details>
+<summary><b>Verification and physical Raspberry Pi 3 B bench commands</b></summary>
+
+```sh
+just smoke-gui       # QEMU Rust kernel graphical.target + Slint screendump
+just smoke-hid       # QEMU Rust kernel DWC2 USB HID keyboard -> compositor
+just smoke-ssh       # QEMU Rust kernel brush/coreutils/sshd epoll check
+just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
+just smoke-storage   # QEMU Rust kernel SDHOST + FAT32 /data across 2 boots
+just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
+just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
+just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
+just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
+just smoke-pi3-gui   # Pi 3 B HDMI Slint launcher via Flint capture card
+just smoke-pi3-hid   # Pi 3 B ESP32-S3 USB HID + LAN9514 hotplug check
+just smoke-pi3-audio # Pi 3 B 3.5 mm PWM+DMA stereo audio via C920 mic
+just smoke-pi3-storage # Pi 3 B microSD /data persistence across real reboot
+just smoke-pi3-wifi  # Pi 3 B CYW43438 scan, WPA2-PSK, DHCPv4, SSH over wlan0
+just smoke-pi3-video # Pi 3 B 1080p MMAL H.264 decode + 48 kHz audio (Flint + C920)
+just ssh-pi3         # Open an SSH session on the live Raspberry Pi 3 B
 ```
 
 See [testing](docs/testing.md) for what each check proves.
@@ -148,92 +183,84 @@ See [testing](docs/testing.md) for what each check proves.
 | App | What it does |
 | --- | --- |
 | Console | Interactive Brush terminal with uutils coreutils |
-| System Monitor | Shows sensors and resource usage |
+| System Monitor | Shows SoC temperature, CPU, RAM, and filesystem gauges |
 | Notes | A RAM-only scratchpad that stays open |
-| Uptime Clock | Time since the VM booted |
-| Files | Read-only directory browsing and FFF fuzzy path search |
+| Uptime Clock | Time since the system booted |
+| Files | Directory browsing and FFF fuzzy path search |
 | About | About HATOS |
 
-Hidden apps keep running and are resumed, not started again. Their
-rendering and sampling pause while hidden.
+Hidden apps keep running and resume when re-selected. Their rendering and
+sampling pause while hidden.
 
 </details>
 
 <details>
-<summary><b>Connect over SSH</b></summary>
+<summary><b>Play hardware-decoded H.264 video and audio on Pi 3 B</b></summary>
 
-QEMU forwards localhost port 2222 to guest port 22. With a VM running,
-run `just ssh` from another terminal. The Rust SSH server supports
-public-key login and runs Brush for remote commands and interactive terminals.
-Brush supports line editing, tab completion, and pipelines. The guest ships
-uutils coreutils, including `ls -la`, `sort`, and `uname -a`. Run `fff hatos /bin`
-in Console or SSH to fuzzy-search guest file paths.
-See [networking and SSH](docs/networking-ssh.md) for keys and limits.
+On a physical Raspberry Pi 3 B, `hatosctl play` streams Annex-B H.264 to
+`/dev/video0` (VideoCore IV MMAL `ril.video_decode` → `ril.video_render`) in
+sync with 48 kHz s16le stereo PCM on `/dev/audio`:
+
+```sh
+hatosctl play --video /data/clip.h264 --audio /data/clip.pcm --fps 30
+hatosctl play --video http://192.168.1.199:18082/clip.h264 --audio http://192.168.1.199:18082/clip.pcm --fps 30
+```
+
+When playback ends, `/dev/video0` closes its HDMI overlay cleanly and restores
+the Slint launcher underneath.
 
 </details>
-
-Set `JOBS` to limit kernel build parallelism, and `CROSS_COMPILE` to
-change the kernel compiler prefix. Cargo's linker lives in
-`.cargo/config.toml`.
 
 ## 🧱 Architecture
 
 ```text
-Linux → hatos-init (PID 1): units, dependencies, targets
-          ├─ network.service → sshd.service → SSH shells
-          ├─ compositor.service → launcher + app processes
-          └─ console.service → text-console shell
+HATOS Rust Kernel (EL1) [or Linux fallback]
+  └─ hatos-init (PID 1): core mounts, units, dependencies, targets
+       ├─ network.service → sshd.service → SSH shells (eth0 + wlan0)
+       ├─ compositor.service → launcher + 6 independent app processes
+       └─ console.service → text-console shell
 ```
 
 | Component | Responsibility |
 | --- | --- |
-| `linux/` | Upstream kernel submodule, pinned to v7.3.7 |
-| `kernel/` | Experimental Linux-ABI AArch64 Rust kernel workspace (`kernel-core`, `hatos-kernel`, `hatos-uartboot`: PID 1, shell, 4-core SMP, VFS, `AF_UNIX`, VideoCore Mailbox, DWC2 USB, SMSC9514 Ethernet, `smoltcp` IPv4/DHCPv4/TCP/UDP, UART chainloader) |
-| `tools/xiao-uart-bridge` | Standalone `#![no_std]` Embassy USB CDC-ACM to 3.3V UART0 bridge firmware for Seeed Studio XIAO RP2040 |
-| `tools/esp32s3-hid-injector` | Standalone `#![no_std]` firmware that makes an ESP32-S3 a UART-driven USB boot keyboard and mouse for bench input tests (`just check-hid-injector`, `just build-hid-injector`, `just flash-hid-injector`); enumerates on a Linux host, not yet on the Pi kernel |
-| `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, orphan reaping |
+| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB + HID + SMSC9514 Ethernet, CYW43438 Wi-Fi, PWM+DMA audio, SDHOST + FAT32 `/data`, VideoCore IV VCHIQ + MMAL H.264 decode |
+| `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
+| `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service control, poweroff, and journal queries |
-| `crates/hatos-logd` | Host TLS syslog collector with SQLite FTS and gzip archives |
+| `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
+| `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS and gzip archives |
 | `crates/hatos-syslog` | Shared TLS configuration and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
-| `crates/hatos-compositor` | Wayland server, app supervision, focus, input |
+| `crates/hatos-compositor` | Wayland server, app supervision, focus, evdev input |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
 | `crates/hatos-ui` | Slint launcher and apps, software renderer |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
-| `crates/hatos-sshd` | SSH server with exec and PTY sessions |
+| `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
 | `crates/hatos-shell` | Command interpreter and diagnostic shell |
 | `crates/hatos-fff` | CLI for fuzzy file path search with the FFF engine |
-| `config/qemu-pi3.config` | Minimal kernel config for the emulated board |
+| `tools/xiao-uart-bridge` | `#![no_std]` Embassy USB CDC-ACM to UART0 bridge for XIAO RP2040 |
+| `tools/esp32s3-hid-injector` | `#![no_std]` ESP32-S3 UART-driven USB boot keyboard/mouse for Pi 3 B bench tests |
+| `config/qemu-pi3.config` | Minimal Linux kernel config fragment for the fallback build |
 
 Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [--follow]` inside HATOS. See
-[system services](docs/services.md) for administration. Use `just journal-install`
-and `just run-forwarding` to retain logs on the host. See the
-[collector guide](docs/services.md#forward-the-journal-to-kudzu) for queries and
-graceful poweroff.
-
-The compositor owns display and input. It keeps one cached fullscreen
-surface per app and sends input only to the foreground app. See the
-[architecture guide](docs/architecture.md) for the boot chain.
+[system services](docs/services.md) and [architecture](docs/architecture.md)
+for details.
 
 ## ⚠️ Limits
 
-This is a deliberately limited proof of concept. It is tested on QEMU
-only; the physical Raspberry Pi 3 B has not been tried.
+HATOS is a focused research OS and hardware bring-up platform, not a full
+desktop distribution.
 
-- One fullscreen 1024×768 surface per app; no resizing
-- Basic US key map; no international layouts or key repeat
-- No general-purpose Wayland clients, GPU acceleration, or clipboard
-- No privilege isolation between apps
-- The Console displays a fixed 96×36 monochrome terminal with no scrollback
-- QEMU's temperature reading is a fixed emulated value near 25 °C
-
-The generated display device tree describes QEMU's framebuffer and needs
-review for real hardware.
+- Single-user root-only runtime (`UID = 0`); no privilege isolation between apps
+- One fullscreen 1024×768 RGB565 surface per app; software Slint rendering (no V3D 3D yet)
+- Basic US key map; Boot Protocol USB keyboards and mice only (no USB mass storage or USB audio)
+- VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
+- QEMU USB CDC-Ethernet is not yet wired in the Rust kernel (full Ethernet, Wi-Fi, OpenSSH, HDMI audio/video, and FAT32 microSD are verified on physical Raspberry Pi 3 B)
+- Non-PTY SSH stdin streaming of large binary payloads currently stalls; use HTTP or `/data` for bulk transfers (see [kernel build limits](docs/kernel-build.md))
 
 ## 📚 Documentation
 
@@ -247,21 +274,23 @@ Start at the [documentation wiki](docs/README.md).
 | Add a crate | [Creating crates](docs/creating-crates.md) |
 | Change the GUI | [GUI and Wayland](docs/gui-wayland.md) |
 | Manage system services | [Services and targets](docs/services.md) |
-| Change the kernel | [Kernel build](docs/kernel-build.md) |
+| Kernel & Pi 3 B build | [Kernel build](docs/kernel-build.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |
+| Verify a change | [Testing](docs/testing.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
+| Engineering journal | [Worklog](worklog.md) |
 
 ## 🤝 Contributing
 
-Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for
-setup, checks, and the pull request process. Please follow the
-[code of conduct](CODE_OF_CONDUCT.md). Report security problems as
+Contributions are welcome! Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
+how to run `just check` and smoke tests, and the pull request process. Please
+follow the [code of conduct](CODE_OF_CONDUCT.md) and report security issues as
 described in [SECURITY.md](SECURITY.md).
 
-Questions and bug reports go to
+Questions, bug reports, and ideas go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
-and development rules live in [AGENTS.md](AGENTS.md).
+and rules live in [AGENTS.md](AGENTS.md).
 
 ## 📄 License
 
@@ -270,8 +299,9 @@ their licenses are in `crates/hatos-ui/assets/`.
 
 ## 🙏 Acknowledgements
 
-- [Linux](https://kernel.org) for the kernel
+- [Rust](https://www.rust-lang.org) and [smoltcp](https://github.com/smoltcp-rs/smoltcp) for the kernel and network stack
 - [Slint](https://slint.dev) for the UI toolkit and software renderer
-- [musl libc](https://musl.libc.org) for static linking
-- [QEMU](https://www.qemu.org) for the Raspberry Pi 3 B emulation
+- [musl libc](https://musl.libc.org) for static userspace linking
+- [QEMU](https://www.qemu.org) for Raspberry Pi 3 B emulation
+- [Linux](https://kernel.org) for the ABI reference and optional fallback kernel
 - [Wayland](https://wayland.freedesktop.org) for the display protocol

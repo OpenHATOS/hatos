@@ -33,7 +33,7 @@ fi
 guest_zig=${HATOS_ZIG:-$(python3 scripts/prepare-zig.py)}
 guest_packages=(
     -p hatos-init -p hatos-console -p hatosctl -p hatos-net
-    -p hatos-sshd -p hatos-shell
+    -p hatos-sshd -p hatos-shell -p hatos-fff
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
     guest_packages+=(-p hatos-compositor -p hatos-ui)
@@ -46,6 +46,10 @@ cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
 dir /etc/hatos 755 0 0
 dir /etc/hatos/units 755 0 0
+dir /etc/hatos/licenses 755 0 0
+file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
+file /etc/hatos/licenses/coreutils.txt $root/config/licenses/coreutils.txt 644 0 0
+file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
@@ -54,6 +58,7 @@ file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /tmp 1777 0 0
 dir /bin 755 0 0
+file /bin/fff $root/target/aarch64-unknown-linux-musl/release/fff 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
