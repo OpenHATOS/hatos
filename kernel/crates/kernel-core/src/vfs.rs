@@ -296,31 +296,70 @@ impl MemFs {
     /// # Errors
     /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL`.
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), i64> {
-        if old_norm == new_norm {
-            return Ok(());
-        }
         let (old_parent_path, old_name) = split_parent(old_norm).ok_or(-errno::EINVAL)?;
         let (new_parent_path, new_name) = split_parent(new_norm).ok_or(-errno::EINVAL)?;
         let old_parent_id = self.lookup(old_parent_path)?;
         let new_parent_id = self.lookup(new_parent_path)?;
-        let moved_id = {
-            let parent = self.inodes.get_mut(&old_parent_id).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &mut parent.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            children.remove(old_name).ok_or(-errno::ENOENT)?
+        let children = |id| match &self.inodes.get(&id).ok_or(-errno::ENOENT)?.kind {
+            InodeKind::Dir(children) => Ok(children),
+            _ => Err(-errno::ENOTDIR),
         };
-        let replaced = {
-            let parent = self.inodes.get_mut(&new_parent_id).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &mut parent.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            children.insert(new_name.to_string(), moved_id)
-        };
+        let moved_id = *children(old_parent_id)?
+            .get(old_name)
+            .ok_or(-errno::ENOENT)?;
+        let replaced = children(new_parent_id)?.get(new_name).copied();
+        if replaced == Some(moved_id) {
+            return Ok(());
+        }
+        let moved = self.inodes.get(&moved_id).ok_or(-errno::ENOENT)?;
+        let is_dir = matches!(moved.kind, InodeKind::Dir(_));
+        if is_dir {
+            let mut pending = alloc::vec![moved_id];
+            while let Some(id) = pending.pop() {
+                if id == new_parent_id {
+                    return Err(-errno::EINVAL);
+                }
+                if let Some(Inode {
+                    kind: InodeKind::Dir(entries),
+                    ..
+                }) = self.inodes.get(&id)
+                {
+                    pending.extend(entries.values().copied());
+                }
+            }
+        }
+        if let Some(id) = replaced {
+            let target = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+            match (&moved.kind, &target.kind) {
+                (InodeKind::Dir(_), InodeKind::Dir(entries)) if !entries.is_empty() => {
+                    return Err(-errno::ENOTEMPTY);
+                }
+                (InodeKind::Dir(_), InodeKind::Dir(_)) => {}
+                (InodeKind::Dir(_), _) => return Err(-errno::ENOTDIR),
+                (_, InodeKind::Dir(_)) => return Err(-errno::EISDIR),
+                _ => {}
+            }
+        }
+        if let InodeKind::Dir(entries) = &mut self
+            .inodes
+            .get_mut(&old_parent_id)
+            .ok_or(-errno::ENOENT)?
+            .kind
+        {
+            entries.remove(old_name);
+        }
+        if let InodeKind::Dir(entries) = &mut self
+            .inodes
+            .get_mut(&new_parent_id)
+            .ok_or(-errno::ENOENT)?
+            .kind
+        {
+            entries.insert(new_name.to_string(), moved_id);
+        }
         if let Some(old_id) = replaced {
             let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
-                inode.nlink = inode.nlink.saturating_sub(1);
-                inode.nlink == 0 && inode.open_count == 0
+                inode.nlink = 0;
+                inode.open_count == 0
             } else {
                 false
             };
@@ -799,6 +838,29 @@ mod tests {
 
         fs.release(ino);
         assert_eq!(fs.statfs().f_bfree, 2);
+    }
+
+    #[test]
+    fn rename_validates_before_mutating_and_releases_replacements() {
+        let mut fs = MemFs::new(1, 0, None);
+        fs.mkdir("/a", 0o755).unwrap();
+        fs.mkdir("/a/child", 0o755).unwrap();
+        fs.mkdir("/target", 0o755).unwrap();
+        fs.create_file("/target/file", 0o600, false).unwrap();
+        fs.create_file("/file", 0o600, false).unwrap();
+        assert_eq!(fs.rename("/a", "/a/child/moved"), Err(-errno::EINVAL));
+        assert_eq!(fs.rename("/a", "/target"), Err(-errno::ENOTEMPTY));
+        assert_eq!(fs.rename("/a", "/file"), Err(-errno::ENOTDIR));
+        assert_eq!(fs.rename("/file", "/a"), Err(-errno::EISDIR));
+        assert!(fs.lookup("/a/child").is_ok());
+        assert!(fs.lookup("/target/file").is_ok());
+        assert!(fs.lookup("/file").is_ok());
+        fs.mkdir("/empty", 0o755).unwrap();
+        let old = fs.lookup("/empty").unwrap();
+        fs.rename("/a", "/empty").unwrap();
+        assert!(fs.inode(old).is_none());
+        assert!(fs.lookup("/empty/child").is_ok());
+        assert_eq!(fs.rename("/missing", "/missing"), Err(-errno::ENOENT));
     }
 
     #[test]

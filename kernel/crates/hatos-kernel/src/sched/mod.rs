@@ -474,6 +474,7 @@ pub fn exec_current(
     let old_vm = with_current_mut(|task| {
         task.exe_path = abs_path.to_string();
         task.clear_child_tid = 0;
+        task.sig_frames.clear();
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {

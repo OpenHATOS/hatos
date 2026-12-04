@@ -164,6 +164,12 @@ include:
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
 
+  Signal returns accept only outstanding kernel-created frame addresses; duplicate
+  outstanding addresses are rejected, and exec invalidates old frames. Restored
+  state is limited to EL0t and user addresses. MemFs rename validates directory
+  types, empty replacement directories, and descendant moves before mutation.
+  These checks have host unit coverage; guest-level regression testing is pending.
+
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
   Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
   Property Mailbox (`0x48003..0x48009`, `0x40001`, `0x40008`), exposed via
