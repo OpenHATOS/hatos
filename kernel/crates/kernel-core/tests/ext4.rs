@@ -413,6 +413,31 @@ fn reads_the_legacy_direct_and_indirect_block_map() {
 }
 
 #[test]
+fn rejects_a_directory_with_duplicate_physical_blocks() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let at = inode_offset(&mount(&bytes).unwrap(), ROOT_INO);
+    let block = u32::from_le_bytes(bytes[at + 60..at + 64].try_into().unwrap());
+    field(&mut bytes, at + 32, 0);
+    bytes[at + 40..at + 100].fill(0);
+    field(&mut bytes, at + 40, block);
+    field(&mut bytes, at + 44, block);
+    field(&mut bytes, at + 4, u32::try_from(2 * BLOCK).unwrap());
+    field(
+        &mut bytes,
+        at + 28,
+        u32::try_from(2 * BLOCK / SECTOR_SIZE).unwrap(),
+    );
+    seal_inode(&mut bytes, at, ROOT_INO);
+    let mut fs = mount(&bytes).unwrap();
+    assert_eq!(
+        fs.readdir(ROOT_INO).unwrap_err(),
+        Error::Corrupt("duplicate directory block", u64::from(block))
+    );
+}
+
+#[test]
 fn validates_descriptor_geometry_even_with_a_valid_checksum() {
     let fixture = Fixture::new();
     fixture.mkfs("");

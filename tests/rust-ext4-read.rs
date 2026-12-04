@@ -5,6 +5,8 @@ use std::{
     ffi::{CString, c_char, c_int, c_ulong, c_void},
     fs,
     io::Read,
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::FileExt,
     process::Command,
 };
 
@@ -13,6 +15,9 @@ const ROOT: &str = "/tmp/ext4";
 const SECOND: &str = "/tmp/ext4-second";
 const RDONLY: c_ulong = 1;
 const DETACH: c_int = 2;
+const O_PATH: c_int = 0o10000000;
+const SYS_OPENAT: std::ffi::c_long = 56;
+const SYS_GETDENTS64: std::ffi::c_long = 61;
 
 unsafe extern "C" {
     fn mount(
@@ -24,6 +29,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn umount2(target: *const c_char, flags: c_int) -> c_int;
     fn setresuid(real: u32, effective: u32, saved: u32) -> c_int;
+    fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
 }
 
 fn check(result: c_int) -> std::io::Result<()> {
@@ -87,6 +93,39 @@ fn main() {
             fs::read_to_string(format!("{ROOT}/etc/marker")).unwrap(),
             "rust-ext4\n"
         );
+        let path_fd = |name| {
+            let path = CString::new(format!("{ROOT}/{name}")).unwrap();
+            // SAFETY: The pathname is a live C string. On success the
+            // syscall returns a new descriptor that this File owns.
+            unsafe {
+                let fd = syscall(SYS_OPENAT, -100i32, path.as_ptr(), O_PATH, 0u32);
+                assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+                fs::File::from_raw_fd(c_int::try_from(fd).unwrap())
+            }
+        };
+        let mut secret = path_fd("secret");
+        assert!(secret.metadata().unwrap().is_file());
+        let mut buffer = [0u8; 64];
+        assert_eq!(
+            secret.read(&mut buffer).unwrap_err().raw_os_error(),
+            Some(9)
+        );
+        assert_eq!(
+            secret.read_at(&mut buffer, 0).unwrap_err().raw_os_error(),
+            Some(9)
+        );
+        let dir = path_fd("private");
+        // SAFETY: The output buffer is valid for the provided byte count.
+        let result = unsafe {
+            syscall(
+                SYS_GETDENTS64,
+                dir.as_raw_fd(),
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            )
+        };
+        assert_eq!(result, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(9));
         return;
     }
 

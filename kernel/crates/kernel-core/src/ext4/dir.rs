@@ -1,6 +1,6 @@
 //! Linear directory lookup, including the leaves of indexed directories.
 
-use super::alloc::{string::String, vec, vec::Vec};
+use super::alloc::{collections::BTreeSet, string::String, vec, vec::Vec};
 use hatos_fsprobe::crc32c_raw;
 
 use super::{
@@ -14,6 +14,9 @@ use crate::{
     vfs::DirEntry,
 };
 
+// The VFS currently materializes a directory snapshot at open time.
+const MAX_DIRECTORY_BLOCKS: u64 = 65_536;
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 const ENTRY_HEADER: usize = 8;
 const LEAF_TAIL: usize = 12;
 const INDEX_ENTRY: usize = 8;
@@ -144,14 +147,25 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let block_size = u64::from(self.superblock().block_size);
         let checksum = self.superblock().ro_compat & features::METADATA_CSUM != 0;
         let indexed = inode.flags & INDEXED_DIR != 0;
+        let blocks = inode.size / block_size;
         if inode.size == 0 || inode.size % block_size != 0 {
             return Err(Error::Corrupt("directory size", u64::from(number)));
         }
+        if blocks > self.superblock().blocks || inode.size > inode.sectors * 512 {
+            return Err(Error::Corrupt("directory allocation", u64::from(number)));
+        }
+        if blocks > MAX_DIRECTORY_BLOCKS {
+            return Err(Error::Io(-errno::EFBIG));
+        }
+        let mut visited = BTreeSet::new();
         let mut bytes = vec![0; self.superblock().block_size as usize];
-        for logical in 0..inode.size / block_size {
+        for logical in 0..blocks {
             let physical = self
                 .map_block(&inode, logical)?
                 .ok_or(Error::Corrupt("directory hole", u64::from(number)))?;
+            if !visited.insert(physical) {
+                return Err(Error::Corrupt("duplicate directory block", physical));
+            }
             self.read_block(physical, &mut bytes)?;
             let is_root_index = indexed && logical == 0;
             let is_internal_index = indexed
@@ -202,12 +216,25 @@ impl<D: BlockDevice> Ext4Fs<D> {
     /// Returns an error for an invalid directory or a name HATOS cannot represent.
     pub fn readdir(&mut self, dir: u32) -> Result<Vec<DirEntry>, Error> {
         let mut entries = Vec::new();
+        let mut snapshot_bytes = 0;
         self.visit_dir(dir, |ino, kind, name| {
             let name = core::str::from_utf8(name)
                 .map_err(|_| Error::Unsupported("non-UTF-8 directory name"))?;
+            snapshot_bytes += size_of::<DirEntry>() + name.len();
+            if snapshot_bytes > MAX_SNAPSHOT_BYTES {
+                return Err(Error::Io(-errno::EFBIG));
+            }
+            entries
+                .try_reserve(1)
+                .map_err(|_| Error::Io(-errno::ENOMEM))?;
+            let mut owned = String::new();
+            owned
+                .try_reserve_exact(name.len())
+                .map_err(|_| Error::Io(-errno::ENOMEM))?;
+            owned.push_str(name);
             entries.push(DirEntry {
                 ino: u64::from(ino),
-                name: String::from(name),
+                name: owned,
                 kind,
             });
             Ok(false)

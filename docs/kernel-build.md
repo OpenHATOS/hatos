@@ -354,7 +354,12 @@ include:
   with `hatos-fsprobe`. Files can use extent trees or legacy block maps.
   Sparse holes and uninitialized extents read as zero. Directory lookup
   checks search permission, and opening and executing files checks the
-  corresponding access bits. Run `just smoke-rust-ext4-ro` to verify
+  corresponding access bits. An `O_PATH` descriptor supports metadata and
+  path resolution. Reading file data or directory entries through it returns
+  `EBADF`. Directory walks reject repeated physical blocks and are limited
+  to 65,536 blocks. Opening a directory materializes at most 4 MiB of
+  directory entries and names before returning `EFBIG`.
+  Run `just smoke-rust-ext4-ro` to verify
   the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
   root and checks the console after storage failure and failed root preflight.
   These boots use the full initramfs. The driver refuses recovery-required

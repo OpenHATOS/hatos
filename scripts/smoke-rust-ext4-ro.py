@@ -87,7 +87,8 @@ def boot(sdcard: Path, initrd: Path, name: str, extra: str = ""):
 
 
 def send(guest, command: bytes) -> None:
-    assert guest.stdin is not None
+    if guest.stdin is None:
+        raise RuntimeError("QEMU console input is unavailable")
     guest.stdin.write(command + b"\n")
     guest.stdin.flush()
 

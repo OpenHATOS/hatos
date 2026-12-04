@@ -2106,3 +2106,9 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Rust PID 1 re-executed from the read-only `/dev/mmcblk0p2` root in QEMU using the full initramfs. A deliberately wrong data label left the requested console usable. Selecting that data partition as root failed preflight and started the recovery console. These scenarios use the same bootable image fixture generator as the Linux smoke.
 - `just check` passed with 1,533 userspace tests, 114 kernel-core unit tests, eight ext4 integration tests, and 13 Python tests. The read-only backend rejects recovery-required volumes until JBD2 replay is implemented. Writable data mounts and Rust swap remain pending.
 - The full `just smoke-rust-ext4-ro` recipe passed, followed by the Rust boot, GUI, and legacy SD storage smokes. Ext4 directory binds passed. Regular-file binds involving ext4 return `EOPNOTSUPP` because a file inode alone cannot identify a particular hardlink name for the mount table.
+
+### 2026-12-04 — ext4 path descriptors and directory bounds
+
+- Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
+- Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
+- The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.

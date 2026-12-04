@@ -84,11 +84,16 @@ impl Ext4Volume {
         let ino = node_id(&node.vnode)?;
         let stat = self.stat(ino)?;
         let kind = stat.st_mode & file_mode::S_IFMT;
-        if flags & open_flags::O_PATH == 0 {
+        let path_only = flags & open_flags::O_PATH != 0;
+        if !path_only {
             access(&stat, true, false)?;
         }
         if kind == file_mode::S_IFDIR {
-            let entries = self.fs.lock().readdir(ino).map_err(Error::errno)?;
+            let entries = if path_only {
+                Vec::new()
+            } else {
+                self.fs.lock().readdir(ino).map_err(Error::errno)?
+            };
             return Ok(OpenFile::new(
                 FileObject::Dir {
                     entries,

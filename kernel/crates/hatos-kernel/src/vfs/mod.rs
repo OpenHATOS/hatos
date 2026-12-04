@@ -516,6 +516,11 @@ impl OpenFile {
         (self.status_flags.lock().get() & open_flags::O_NONBLOCK) != 0
     }
 
+    #[must_use]
+    pub fn is_path_only(&self) -> bool {
+        self.status_flags.lock().get() & open_flags::O_PATH != 0
+    }
+
     /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
     pub fn bump_io_seq(&self) {
         self.io_seq.fetch_add(1, Ordering::Relaxed);
@@ -1314,6 +1319,9 @@ pub fn chmod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EBADF`.
 pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
     let fat_path = {
         let guard = file.object.lock();
         if let FileObject::FatFile { rel_path, .. } = &*guard {
@@ -1797,6 +1805,9 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     enum FastRead {
         Inet(Arc<SpinLock<InetSocket>>),
         Fat(String, usize),
+    }
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
     }
     let fast = {
         let guard = file.object.lock();
