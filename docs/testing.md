@@ -741,3 +741,5 @@ The Iced surface selects softbuffer’s KMS backend at compile time, keeping the
 The experimental Iced state transitions can be tested with `cargo nextest run -p hatos-ui ui::state`. Tests cover launcher selection and navigation, note edit byte counts, role mapping, and browse effects. Launching, file searches, and serial output remain shell effects; the live guest UI still uses Slint.
 
 Run `cargo nextest run -p hatos-ui ui::view` to render all seven Iced roles headlessly and check the existing layout probes, launcher selection, Files clipping, and idle Notes damage. The scrollbar probe accepts antialiasing at the thumb edge and still checks the solid regions of the thumb and track.
+
+Run `cargo nextest run --locked -p hatos-ui -E 'test(input::) | test(terminal::)'` to check US-layout evdev translation, Wayland pointer events, VT byte sequences, and arrow-key capture by the focused Iced Files field.

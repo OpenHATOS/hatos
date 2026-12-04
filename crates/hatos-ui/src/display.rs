@@ -59,19 +59,7 @@ pub fn key_text(code: u16, shift: bool) -> Option<String> {
     if let Some(key) = special {
         return Some(char::from(key).to_string());
     }
-    let row = match code {
-        2..=13 => ("1234567890-=", "!@#$%^&*()_+", code - 2),
-        16..=27 => ("qwertyuiop[]", "QWERTYUIOP{}", code - 16),
-        30..=41 => ("asdfghjkl;'`", "ASDFGHJKL:\"~", code - 30),
-        44..=53 => ("zxcvbnm,./", "ZXCVBNM<>?", code - 44),
-        43 => return Some(if shift { "|" } else { "\\" }.into()),
-        57 => return Some(" ".into()),
-        _ => return None,
-    };
-    (if shift { row.1 } else { row.0 })
-        .chars()
-        .nth(usize::from(row.2))
-        .map(|c| c.to_string())
+    crate::input::key_text(code, shift)
 }
 
 #[cfg(test)]
@@ -110,43 +98,6 @@ mod tests {
             assert!(modifiers.update(29, true));
             assert!(!modifiers.update(30, true));
             assert!(modifiers.shift && modifiers.control);
-        }
-
-        #[test]
-        fn us_keyboard_maps_letters_symbols_and_ignores_unknown_keys() {
-            assert_eq!(key_text(30, false).as_deref(), Some("a"));
-            assert_eq!(key_text(30, true).as_deref(), Some("A"));
-            assert_eq!(key_text(2, true).as_deref(), Some("!"));
-            assert_eq!(key_text(57, false).as_deref(), Some(" "));
-            assert_eq!(key_text(0, false), None);
-        }
-
-        #[test]
-        fn key_table_is_complete() {
-            for code in (2..=13).chain(16..=27).chain(30..=41).chain(44..=53) {
-                let normal = key_text(code, false).unwrap();
-                let shifted = key_text(code, true).unwrap();
-                assert_eq!(normal.chars().count(), 1);
-                assert_eq!(shifted.chars().count(), 1);
-                assert!(normal.chars().all(|c| !c.is_control()));
-                assert!(shifted.chars().all(|c| !c.is_control()));
-                if normal.chars().all(|c| c.is_ascii_alphabetic()) {
-                    assert_ne!(normal, shifted);
-                }
-            }
-        }
-    }
-    mod robustness {
-        use super::key_text;
-        #[test]
-        fn key_text_never_panics_for_any_code() {
-            for code in 0..=u16::MAX {
-                for shift in [false, true] {
-                    if let Some(text) = key_text(code, shift) {
-                        assert!(!text.contains('\0'));
-                    }
-                }
-            }
         }
     }
 }

@@ -1426,3 +1426,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - Reviewed the Iced state and update commit independently. The merge retained both worklog histories, and `just check` passed on the merged tree.
 - Rendered all seven roles with Iced and ran the existing geometry and colour probes. The Iced scrollbar blends one scanline where its fractional thumb edge meets the track, so the probe allows the blended colour only near the transition. Solid regions still require the exact RGB565 colours.
 - The Notes editor produced no damage when the same layout drew a second time. The guest shell still needs to skip idle relayouts. The UI suite passed 147 tests, and the package passed Clippy with warnings denied.
+
+### 2026-12-04 — Iced input translation
+
+- Mapped evdev keys and Wayland pointer events to Iced and kept the Console's VT byte sequences on the same printable US key table.
+- Iced's single-line input consumes horizontal arrows but leaves vertical arrows unhandled. The Files wrapper captures both vertical arrows while focused. The UI test checks actual Iced event statuses for all four arrows, and the keyboard shortcut filter limits launcher navigation to launcher mode.

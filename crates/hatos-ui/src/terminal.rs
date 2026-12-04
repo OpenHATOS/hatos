@@ -218,7 +218,7 @@ pub(crate) fn key_bytes(
             }]
         }
         _ => {
-            let text = crate::display::key_text(code, shift)?;
+            let text = crate::input::key_text(code, shift)?;
             return if control {
                 match text.bytes().next().map(|byte| byte.to_ascii_lowercase()) {
                     Some(byte @ b'a'..=b'z') => Some(vec![byte - b'a' + 1]),

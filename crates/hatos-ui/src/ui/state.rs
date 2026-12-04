@@ -52,6 +52,7 @@ pub struct State {
     pub details: String,
     pub files_searching: bool,
     pub big_value: String,
+    #[cfg_attr(test, expect(dead_code, reason = "read by the Iced launcher shell"))]
     pub running_snapshot: String,
     pub launch_status: String,
     pub selected: usize,

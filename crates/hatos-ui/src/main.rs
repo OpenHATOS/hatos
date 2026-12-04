@@ -3,7 +3,7 @@ mod env;
 mod harness;
 #[cfg_attr(not(test), expect(dead_code, reason = "wired in by the Iced cut-over"))]
 mod render;
-#[expect(dead_code, reason = "wired in by the Iced cut-over")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in by the Iced cut-over"))]
 mod ui;
 use slint::{
     ComponentHandle,
@@ -24,6 +24,8 @@ slint::include_modules!();
 mod apps;
 mod display;
 mod files;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in by the Iced cut-over"))]
+mod input;
 mod terminal;
 mod wayland;
 struct FramebufferPlatform {

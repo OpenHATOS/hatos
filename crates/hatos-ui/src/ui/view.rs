@@ -290,10 +290,13 @@ fn field<'a>(
     if !state.files_searching {
         input = input.on_input(edit).on_submit(Message::Browse);
     }
-    row![text(label).width(92).size(16).color(style::MUTED), input]
-        .spacing(12)
-        .align_y(Vertical::Center)
-        .into()
+    row![
+        text(label).width(92).size(16).color(style::MUTED),
+        super::files_input::FilesInput(input)
+    ]
+    .spacing(12)
+    .align_y(Vertical::Center)
+    .into()
 }
 
 fn details(value: &str, files: bool) -> Element<'_, Message> {

@@ -228,7 +228,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
             event,
             wl_keyboard::Event::Enter { .. } | wl_keyboard::Event::Leave { .. }
         ) {
-            state.modifiers = crate::display::Modifiers::default();
+            crate::input::reset_modifiers(&mut state.modifiers);
         }
         if let wl_keyboard::Event::Key {
             key,
