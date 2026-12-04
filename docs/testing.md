@@ -733,4 +733,4 @@ committed.
 
 The experimental Iced surface can be tested separately with `cargo nextest run -p hatos-ui render::`. It covers RGB565 channel order, first-frame and incremental damage, and unchanged frames. It is not yet used by the guest UI.
 
-Workspace tests can unify Iced softbuffer’s system Wayland client feature with the compositor test client. That backend does not expose protocol error text; negative tests still verify the error object, interface, and code, and check the text whenever it is available.
+The Iced surface selects softbuffer’s KMS backend at compile time, keeping the guest Wayland client on its Rust backend. Check the joint static guest link with `cargo build --locked --release --target aarch64-unknown-linux-musl -p hatos-ui -p hatos-compositor`. The headless surface does not open a KMS device.

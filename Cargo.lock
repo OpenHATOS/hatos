@@ -3623,6 +3623,7 @@ dependencies = [
  "proptest",
  "slint",
  "slint-build",
+ "softbuffer",
  "tempfile",
  "tiny-skia 0.11.4",
  "vt100",
@@ -6716,12 +6717,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scoped-tls"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
-
-[[package]]
 name = "scoped-tls-hkt"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7136,9 +7131,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aac18da81ebbf05109ab275b157c22a653bb3c12cf884450179942f81bcbf6c3"
 dependencies = [
  "bytemuck",
- "fastrand",
+ "drm",
  "js-sys",
- "memmap2",
  "ndk",
  "objc2 0.6.5",
  "objc2-core-foundation",
@@ -7150,9 +7144,6 @@ dependencies = [
  "rustix 1.1.6",
  "tracing",
  "wasm-bindgen",
- "wayland-backend",
- "wayland-client",
- "wayland-sys",
  "web-sys",
  "windows-sys 0.61.2",
 ]
@@ -8213,7 +8204,6 @@ dependencies = [
  "cc",
  "downcast-rs",
  "rustix 1.1.6",
- "scoped-tls",
  "smallvec",
  "wayland-sys",
 ]
@@ -8273,9 +8263,6 @@ version = "0.31.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
- "dlib",
- "log",
- "once_cell",
  "pkg-config",
 ]
 

@@ -1377,3 +1377,11 @@ Added a headless Iced tiny-skia surface for the ongoing Slint migration, with bu
 The workspace-wide test build unifies softbuffer's `wayland-backend/client_system` feature with the compositor test client. Unlike the Rust backend, the libwayland backend returns an empty protocol error message (confirmed in `wayland-backend` 0.3.17). Adjusted the negative tests to verify message text when available while retaining object, interface, and error-code assertions for both backends.
 
 Verification: the six render tests passed, the release AArch64 musl binary built and `file` reported it statically linked, `just check-no-c` and `just check-licenses` passed, and `just check` passed after the workspace Wayland backend test adjustment. The surface is not yet connected to a guest launch path, so no new QEMU behavior was claimed.
+
+## 2026-12-04 — Correction: Iced backend and edge damage
+
+The earlier Iced render surface entry incorrectly concluded that softbuffer's Wayland feature and an empty libdl archive were safe. Review showed Cargo unifies `wayland-backend/client_system` into the live guest UI, which then tries to load libwayland at runtime and fails; the joint UI/compositor link also lacks the UI build script's stub. Replaced that feature with softbuffer 0.4.8's KMS feature, removed the stub, and restored the compositor's protocol-error text assertions. The headless renderer does not open a KMS device; the guest retains the Rust Wayland client. The previous note about accepting empty error messages no longer applies.
+
+The Iced damage grouping function drops subpixel rectangles before rounding. A quad clipped at x=1023.25 reproduced a stale rightmost pixel: the edge regression initially returned no damage. Intersecting and rounding outward before grouping makes it return the 1×10 edge rectangle and update the pixel.
+
+Verification: the guest feature tree has only `wayland-backend/default`, the joint UI/compositor release build linked both binaries statically, the combined UI/compositor suite passed 161 tests, `just check`, `just check-no-c`, and `just check-licenses` passed, and `just smoke-gui` passed in QEMU with Wayland launcher rendering (194 colors, 327 mint and 132 text sample pixels).

@@ -6,6 +6,8 @@ use iced_graphics::{Viewport, damage};
 use iced_runtime as _;
 use iced_tiny_skia::Layer;
 use iced_widget as _;
+// Enables a softbuffer backend without selecting the system Wayland client.
+use softbuffer as _;
 
 pub const WIDTH: u32 = 1024;
 pub const HEIGHT: u32 = 768;
@@ -79,6 +81,21 @@ impl Surface {
                     )
                 },
             );
+        // Group only after rounding: a subpixel intersection can cover a real pixel.
+        let regions = regions
+            .into_iter()
+            .filter_map(|r| r.intersection(&bounds))
+            .map(|r| {
+                let x = r.x.floor();
+                let y = r.y.floor();
+                Rectangle {
+                    x,
+                    y,
+                    width: (r.x + r.width).ceil() - x,
+                    height: (r.y + r.height).ceil() - y,
+                }
+            })
+            .collect();
         let regions = damage::group(regions, bounds);
         let rects: Vec<_> = regions
             .iter()
@@ -222,6 +239,44 @@ mod tests {
             surface.present(Color::BLACK),
             vec![hatos_graphics::Rect::FULL]
         );
+    }
+    #[test]
+    fn fractional_edge_quad_damages_last_column() {
+        use iced_core::Renderer as _;
+        let mut surface = Surface::new();
+        let bounds = Rectangle {
+            x: 1023.25,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        };
+        let draw_quad = |surface: &mut Surface, color| {
+            let renderer = surface.renderer();
+            renderer.reset(Rectangle::with_size(Size::new(WIDTH as f32, HEIGHT as f32)));
+            renderer.start_layer(bounds);
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    ..renderer::Quad::default()
+                },
+                color,
+            );
+            renderer.end_layer();
+        };
+        draw_quad(&mut surface, Color::WHITE);
+        surface.present(BG);
+        let before = surface.rgb565_pixels()[1023];
+        draw_quad(&mut surface, Color::from_rgb8(255, 0, 0));
+        assert_eq!(
+            surface.present(BG),
+            vec![hatos_graphics::Rect {
+                x: 1023,
+                y: 0,
+                width: 1,
+                height: 10
+            }]
+        );
+        assert_ne!(surface.rgb565_pixels()[1023], before);
     }
     #[test]
     fn mint_quad_reaches_rgb565_buffer() {
