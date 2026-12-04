@@ -27,7 +27,7 @@ current limits.
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
 | Measure or investigate responsiveness | [Performance](performance.md) |
 | Verify a change | [Testing](testing.md), [test classes and conventions](testing.md#test-classes-and-conventions) |
-| Review OS standards and certifications | [Standards, compliance, and certifications](compliance.md) |
+| Review OS standards and certifications | [Standards, compliance, and certifications](compliance.md), [Chromebook gap report](chromebook-gap-report.md) |
 | Diagnose a failure | [Troubleshooting](troubleshooting.md) |
 
 ## Reading paths

@@ -267,7 +267,8 @@ product domains, each domain imposes distinct regulatory profiles:
 - **Educational desktop / ChromeOS replacement:** Focuses on privacy, fleet
   management, and accessibility rather than functional safety—**FERPA**,
   **COPPA**, **CIPA** (district content filtering), **Section 508 / WCAG 2.1
-  AA**, **NIST SP 800-171**, verified boot, and immutable rootfs.
+  AA**, **NIST SP 800-171**, verified boot, and immutable rootfs. See the
+  detailed [Chromebook / ChromeOS gap-analysis report](chromebook-gap-report.md).
 - **Unmanned systems (UAV / USV / UGV):** Hard real-time determinism and
   hardware watchdogs—**FAA Part 107**, **Part 89** (Remote ID), proposed **FAA
   Part 108** BVLOS rules (§108.860 software dependability, §108.875

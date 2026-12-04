@@ -1281,3 +1281,16 @@ cross-domain OS certification details into `docs/compliance.md`:
   - AWS formally verified the Nitro Isolation Engine using **μRust +
     Isabelle/HOL** (not Verus; Verus is documented accurately as an SMT-based
     Rust formal verifier).
+
+
+---
+
+## 2026-12-04 11:42 EST — Chromebook / ChromeOS Gap-Analysis Report (`docs/chromebook-gap-report.md`)
+
+Added `docs/chromebook-gap-report.md` (linked from `docs/compliance.md` and
+`docs/README.md`) mapping HATOS's current repository posture against an initial
+Chromebook / ChromeOS replacement target (FERPA, COPPA, CIPA, Section 508 /
+WCAG 2.1 AA, NIST SP 800-171, NIAP OSPP, MDM, Verified Boot, and Tier 1 supply
+chain), including the planned GUI toolkit decision between **Iced** (`MIT`)
+and/or **egui** (`MIT OR Apache-2.0`) to remove the GPLv3 Slint dependency from
+userspace.
