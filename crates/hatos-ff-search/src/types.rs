@@ -90,7 +90,13 @@ fn open_confined_at(
         return Ok(file);
     }
     let root = if root_fd.is_none() {
-        Some(std::fs::File::open(base)?)
+        // HATOS: Reject non-directory roots without blocking on a FIFO.
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(base)?,
+        )
     } else {
         None
     };
@@ -112,7 +118,8 @@ fn open_confined_at(
             0
         };
         // SAFETY: directory is an open descriptor, and name is a valid C string.
-        let fd = unsafe {
+        #[allow(unused_mut)]
+        let mut fd = unsafe {
             libc::openat(
                 dir_fd,
                 name.as_ptr(),
@@ -123,6 +130,21 @@ fn open_confined_at(
                     | directory_flag,
             )
         };
+        // HATOS: Search-only directories need an O_PATH handle on Linux.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if fd < 0
+            && directory_flag != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES)
+        {
+            // SAFETY: dir_fd is open and name is a valid C string.
+            fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+        }
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -159,9 +181,21 @@ pub(crate) fn open_confined(
     let path = base.join(rel);
     if !follow {
         let root = base.canonicalize()?;
-        if !path.canonicalize()?.starts_with(root)
-            || std::fs::symlink_metadata(&path)?.file_type().is_symlink()
-        {
+        // HATOS: These separate pathname checks are best effort, not atomic.
+        let mut current = base.to_path_buf();
+        for component in rel.components() {
+            current.push(component.as_os_str());
+            if std::fs::symlink_metadata(&current)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "symlink component",
+                ));
+            }
+        }
+        if !path.canonicalize()?.starts_with(root) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "outside root or symlink",
@@ -1344,9 +1378,13 @@ mod content_cache_budget_tests {
     }
 
     // HATOS: Following links requires only search permission on parent directories.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn follow_open_accepts_search_only_parent() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -1355,9 +1393,12 @@ mod content_cache_budget_tests {
         std::fs::write(sub.join("file"), b"content").unwrap();
         let fd = std::fs::File::open(root.path()).unwrap();
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o111)).unwrap();
-        for root_fd in [None, Some(fd.as_raw_fd())] {
+        for (root_fd, follow) in [None, Some(fd.as_raw_fd())]
+            .into_iter()
+            .flat_map(|fd| [(fd, true), (fd, false)])
+        {
             let mut content = String::new();
-            open_confined_at(root.path(), Path::new("sub/file"), true, root_fd)
+            open_confined_at(root.path(), Path::new("sub/file"), follow, root_fd)
                 .unwrap()
                 .read_to_string(&mut content)
                 .unwrap();
@@ -1389,6 +1430,31 @@ mod content_cache_budget_tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("FIFO open blocked");
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    // HATOS: An unpinned FIFO root must fail promptly, even without a writer.
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_rejects_fifo_root_without_blocking() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(open_confined(&fifo, Path::new("file"), false).map(|_| ()));
+        });
+        assert!(
+            receive
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("root open blocked")
+                .is_err()
+        );
     }
 
     // HATOS: Non-UTF-8 root names remain valid OS paths.

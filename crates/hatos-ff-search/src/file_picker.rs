@@ -2040,6 +2040,19 @@ impl FilePicker {
         #[cfg(not(windows))]
         let path_for_index: &Path = path;
 
+        // HATOS: Every admitted item must have a relative path accepted by content opens.
+        if !path_for_index
+            .strip_prefix(&self.base_path)
+            .is_ok_and(|rel| {
+                !rel.as_os_str().is_empty()
+                    && rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+        {
+            return None;
+        }
+
         let (mut file_item, rel_path) =
             FileItem::new(path_for_index.to_path_buf(), &self.base_path, None);
         // HATOS: Keep the read policy with the file, including snapshot clones.
@@ -2876,6 +2889,27 @@ mod tests {
         assert_eq!(first.file_relative_path(item).as_deref(), Some("item.txt"));
         assert_eq!(second.file_relative_path(item), None);
         assert_eq!(first.file_relative_path(&item.clone()), None);
+    }
+
+    // HATOS: Following links does not admit lexical paths outside the picker root.
+    #[test]
+    fn following_picker_rejects_outside_additions() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = outside.path().join("file");
+        std::fs::write(&path, "outside").unwrap();
+        let inside = root.path().join("inside");
+        std::fs::write(&inside, "inside").unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            follow_symlinks: true,
+            watch: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        assert!(picker.add_new_file(&path).is_none());
+        assert!(picker.add_new_file(&inside).is_some());
     }
 
     // HATOS: A file replaced after admission must not expose the target via grep.

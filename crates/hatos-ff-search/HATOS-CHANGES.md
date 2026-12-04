@@ -42,3 +42,5 @@ Added: `git.rs` and `git_recency.rs` tests that build real repositories and comp
 - HATOS: Watcher confinement on Windows is best effort and not race-safe.
 - HATOS: Open followed pathnames nonblocking before rejecting non-regular files, so a FIFO without a writer cannot stall a search.
 - HATOS: Lexically reject empty, absolute and prefix item paths and any `..` or leading `.` component before every confined open, including followed opens, so a crafted path cannot name a location above the root (Aikido path-traversal finding on PR #18). Followed opens still honour symlinks whose targets lie outside the root, as before.
+
+- HATOS: Reject outside-root direct additions even when following links; reject non-directory unpinned roots, support search-only intermediate directories on Linux, and inspect every component in the non-Unix best-effort no-follow fallback.
