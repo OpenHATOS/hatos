@@ -2112,3 +2112,11 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
 - Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
 - The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.
+
+### 2026-12-04 — Rust replays a dirty ext4 root
+
+- Added 4 KiB internal JBD2 recovery for read-only mounts on writable devices. The three passes scan committed transactions, collect revokes and restore eligible home blocks. The SD partition stays claimed through the final flush. A replay failure keeps the journal available, and a pending orphan list still requires Linux to finish recovery.
+- The host tests replayed e2fsprogs plain and checksum-v3 journals, including an escaped block, a committed revoke, a lost commit header, and a committed header with a stale second sector. A corrupt descriptor prevented home writes. A corrupt data block was skipped while a subsequent valid block was replayed. Both ordinary recovered images passed `e2fsck -fn`.
+- `just check` passed. QEMU booted the Rust kernel with the full initramfs from a root containing a deliberately dirty checksum-v3 journal. PID 1 switched to `/dev/mmcblk0p2` read-only and the console read the replayed marker. A missing data label still left the console running, and a bad root selection still entered recovery.
+- Rust read/write ext4, orphan processing, swap, the minimal initramfs, and physical card flashing remain open.
+- In the combined branch, `just check` and the QEMU ext4 scenarios passed with the directory and path-descriptor review fixes. The final kernel check also covered simultaneous wrap of the journal ring and transaction IDs, and preserved the log start as the next head when no commit survived.

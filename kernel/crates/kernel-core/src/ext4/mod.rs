@@ -7,6 +7,7 @@ use hatos_fsprobe::Ext4Super;
 use crate::{
     abi::{StatFs, errno},
     block::{BlockDevice, SECTOR_SIZE, read_bytes},
+    jbd2::RecoveryError,
 };
 
 extern crate alloc;
@@ -16,6 +17,7 @@ mod csum;
 mod dir;
 mod features;
 mod inode;
+mod recovery;
 
 const MAGIC: u64 = 0xef53;
 const SUPER_OFFSET: u64 = 1024;
@@ -33,6 +35,8 @@ pub enum Error {
     Corrupt(&'static str, u64),
     Checksum(&'static str, u64),
     NeedsRecovery,
+    ReplayRequiresWrites,
+    Journal(RecoveryError),
     HasErrors,
     ReadOnly,
 }
@@ -46,7 +50,8 @@ impl Error {
             Self::Corrupt(..) | Self::Checksum(..) | Self::NeedsRecovery | Self::HasErrors => {
                 -errno::EUCLEAN
             }
-            Self::ReadOnly => -errno::EROFS,
+            Self::ReadOnly | Self::ReplayRequiresWrites => -errno::EROFS,
+            Self::Journal(err) => err.errno,
         }
     }
 }
@@ -63,6 +68,14 @@ impl fmt::Display for Error {
             }
             Self::Checksum(kind, id) => write!(f, "ext4 checksum mismatch in {kind} {id}"),
             Self::NeedsRecovery => f.write_str("ext4 needs journal recovery"),
+            Self::ReplayRequiresWrites => {
+                f.write_str("ext4 journal recovery needs write access; mount with norecovery")
+            }
+            Self::Journal(err) => write!(
+                f,
+                "ext4 journal {:?} failed for transaction {} at log block {} (errno {})",
+                err.phase, err.transaction, err.log_block, err.errno
+            ),
             Self::HasErrors => f.write_str("ext4 has recorded errors; run just sd-fsck"),
             Self::ReadOnly => f.write_str("ext4 read/write needs the journal driver"),
         }
@@ -205,19 +218,28 @@ impl<D: BlockDevice> Ext4Fs<D> {
     ///
     /// # Errors
     /// Returns an error on unreadable or invalid metadata, unsupported features,
-    /// pending recovery, or a read/write request.
+    /// journal recovery failure, or a read/write request.
     pub fn mount(mut device: D, options: MountOptions) -> Result<Self, Error> {
         let mut raw = [0; 1024];
         read_exact(&mut device, SUPER_OFFSET, &mut raw)?;
         let geometry = Geometry::read(&raw, device.sector_count(), options)?;
+        let recover =
+            geometry.superblock.incompat & features::INCOMPAT_RECOVER != 0 && !options.no_recovery;
+        if recover && device.read_only() {
+            return Err(Error::ReplayRequiresWrites);
+        }
         let seed = csum::fs_seed(&geometry.superblock.uuid);
         let groups = read_groups(&mut device, &geometry, seed)?;
-        Ok(Self {
+        let mut fs = Self {
             device,
             geometry,
             groups,
             seed,
-        })
+        };
+        if recover {
+            fs.recover(options)?;
+        }
+        Ok(fs)
     }
 
     #[must_use]

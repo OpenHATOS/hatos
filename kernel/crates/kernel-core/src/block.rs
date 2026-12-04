@@ -32,6 +32,11 @@ pub trait BlockDevice {
         Ok(())
     }
 
+    /// Whether the device can accept writes, including journal replay.
+    fn read_only(&self) -> bool {
+        false
+    }
+
     /// Total number of 512-byte sectors on the underlying device.
     fn sector_count(&self) -> u64;
 }
@@ -185,6 +190,10 @@ impl<D: BlockDevice> BlockDevice for PartitionDevice<D> {
         self.inner.flush()
     }
 
+    fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
     fn sector_count(&self) -> u64 {
         u64::from(self.sectors)
     }
@@ -255,6 +264,10 @@ impl<D: BlockDevice> BlockDevice for ReadCache<D> {
 
     fn flush(&mut self) -> Result<(), i64> {
         self.inner.flush()
+    }
+
+    fn read_only(&self) -> bool {
+        self.inner.read_only()
     }
 
     fn sector_count(&self) -> u64 {
@@ -339,6 +352,9 @@ impl<D: BlockDevice + ?Sized> BlockDevice for &mut D {
     }
     fn sector_count(&self) -> u64 {
         (**self).sector_count()
+    }
+    fn read_only(&self) -> bool {
+        (**self).read_only()
     }
 }
 
