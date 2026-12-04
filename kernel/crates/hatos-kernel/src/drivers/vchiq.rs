@@ -25,6 +25,7 @@ use core::{
 use kernel_core::vchiq_mmal::{
     VCHIQ_SLOT_MASK, VCHIQ_SLOT_SIZE, encode_contiguous_pagelist_entry, vchiq_calc_stride,
     vchiq_fourcc, vchiq_make_msg, vchiq_msg_dstport, vchiq_msg_srcport, vchiq_msg_type,
+    vchiq_rx_admit,
 };
 
 const VCHIQ_PA: u64 = 0x3f00_b840;
@@ -207,6 +208,9 @@ struct VchiqState {
     bulk_tx_last_actual: i32,
     /// Incoming `MSG_DATA` queue (`(dstport, payload)`).
     rx_messages: VecDeque<(u16, Vec<u8>)>,
+    rx_bytes: usize,
+    open_ports: Vec<u16>,
+    pending_port: Option<u16>,
     /// Counters for `/proc/vchiq`.
     tx_msgs: u64,
     rx_msgs: u64,
@@ -233,6 +237,9 @@ impl VchiqState {
             bulk_tx_done_seq: 0,
             bulk_tx_last_actual: 0,
             rx_messages: VecDeque::new(),
+            rx_bytes: 0,
+            open_ports: Vec::new(),
+            pending_port: None,
             tx_msgs: 0,
             rx_msgs: 0,
             bulk_tx_count: 0,
@@ -361,6 +368,37 @@ impl VchiqState {
         Ok(())
     }
 
+    fn close_rx_port(&mut self, dst: u16) {
+        self.closed_port = Some(dst);
+        self.open_ports.retain(|port| *port != dst);
+        self.rx_messages.retain(|(port, data)| {
+            if *port == dst {
+                self.rx_bytes -= data.len();
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn enqueue_rx(&mut self, dst: u16, data_ptr: *const u8, bounded: usize) {
+        if vchiq_rx_admit(
+            self.open_ports.contains(&dst),
+            self.rx_messages.len(),
+            self.rx_bytes,
+            bounded,
+        ) {
+            let mut buf = Vec::with_capacity(bounded);
+            for i in 0..bounded {
+                // SAFETY: The caller bounds the payload within the coherent RX slot.
+                buf.push(unsafe { read_volatile(data_ptr.add(i)) });
+            }
+            self.rx_bytes += bounded;
+            self.rx_messages.push_back((dst, buf));
+            self.rx_msgs = self.rx_msgs.wrapping_add(1);
+        }
+    }
+
     fn poll_rx(&mut self) -> bool {
         if !self.ready {
             return false;
@@ -413,20 +451,18 @@ impl VchiqState {
                     } else {
                         0
                     };
-                    self.openack_port = Some((dst, src, peer_ver));
+                    if self.pending_port == Some(dst) {
+                        self.open_ports.push(dst);
+                        self.pending_port = None;
+                        self.openack_port = Some((dst, src, peer_ver));
+                    }
                 }
                 MSG_CLOSE => {
-                    self.closed_port = Some(dst);
+                    self.close_rx_port(dst);
                 }
                 MSG_DATA => {
                     let bounded = size.min(VCHIQ_SLOT_SIZE.saturating_sub(offset + 8));
-                    let mut buf = Vec::with_capacity(bounded);
-                    for i in 0..bounded {
-                        // SAFETY: Bounded within the RX slot.
-                        buf.push(unsafe { read_volatile(data_ptr.add(i)) });
-                    }
-                    self.rx_messages.push_back((dst, buf));
-                    self.rx_msgs = self.rx_msgs.wrapping_add(1);
+                    self.enqueue_rx(dst, data_ptr, bounded);
                 }
                 MSG_BULK_TX_DONE => {
                     let actual = if size >= 4 {
@@ -675,6 +711,7 @@ pub fn open_service(
         st.next_local_port = st.next_local_port.wrapping_add(1).max(1);
         st.openack_port = None;
         st.closed_port = None;
+        st.pending_port = Some(port);
         port
     };
 
@@ -690,7 +727,10 @@ pub fn open_service(
     bytes[8..10].copy_from_slice(&payload.version.to_le_bytes());
     bytes[10..12].copy_from_slice(&payload.version_min.to_le_bytes());
 
-    send_msg_blocking(make_msg(MSG_OPEN, local_port, 0), &bytes, 2000)?;
+    if let Err(error) = send_msg_blocking(make_msg(MSG_OPEN, local_port, 0), &bytes, 2000) {
+        VCHIQ.lock().pending_port = None;
+        return Err(error);
+    }
 
     let start = now_ms();
     while now_ms().saturating_sub(start) < 2000 {
@@ -714,6 +754,7 @@ pub fn open_service(
         }
         delay_poll_step();
     }
+    VCHIQ.lock().pending_port = None;
     Err("vchiq OPENACK timeout")
 }
 
@@ -739,7 +780,9 @@ pub fn try_recv_data(svc: ServiceHandle) -> Option<Vec<u8>> {
         .iter()
         .position(|(dst, _)| *dst == svc.local_port)
     {
-        st.rx_messages.remove(pos).map(|(_, data)| data)
+        let (_, data) = st.rx_messages.remove(pos)?;
+        st.rx_bytes -= data.len();
+        Some(data)
     } else {
         None
     }

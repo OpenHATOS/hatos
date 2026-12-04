@@ -437,3 +437,9 @@ UART chainloader attached, run `just install-pi3-sd` (or pass
 `config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)
+
+The UART chainloader is a development loader for physically trusted setups. It
+accepts commands from anyone with access to UART0 and provides no authentication
+or signature verification; CRC32 detects accidental upload corruption only. Do
+not install it on deployed or untrusted devices. Uploads are limited to the
+validated RAM ranges below 0x3c000000 and cannot overwrite the relocated loader.

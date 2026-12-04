@@ -346,6 +346,9 @@ fn decode_csd_sectors(r3: u32, r2: u32, r1: u32) -> u64 {
 
 impl BlockDevice for SdHostDevice {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        if u64::from(lba) >= self.sectors || (!self.sdhc && lba.checked_mul(512).is_none()) {
+            return Err(-errno::EIO);
+        }
         let _ = Self::wait_cmd_done(50_000);
         Self::drain_fifo();
         write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
@@ -392,6 +395,9 @@ impl BlockDevice for SdHostDevice {
     }
 
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        if u64::from(lba) >= self.sectors || (!self.sdhc && lba.checked_mul(512).is_none()) {
+            return Err(-errno::EIO);
+        }
         let _ = Self::wait_cmd_done(50_000);
         Self::drain_fifo();
         write_reg(SDHSTS, SDHSTS_CLEAR_ALL);

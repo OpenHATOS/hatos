@@ -356,3 +356,26 @@ mod tests {
         assert_eq!(jpeg.frame_byte_size(), 1920 * 1080);
     }
 }
+
+/// Decide whether an incoming message fits the bounded receive queue.
+#[must_use]
+pub fn vchiq_rx_admit(registered: bool, entries: usize, bytes: usize, payload: usize) -> bool {
+    const MAX_ENTRIES: usize = 128;
+    const MAX_BYTES: usize = 256 * 1024;
+    registered
+        && entries < MAX_ENTRIES
+        && bytes.checked_add(payload).is_some_and(|n| n <= MAX_BYTES)
+}
+
+#[cfg(test)]
+mod rx_budget_tests {
+    use super::vchiq_rx_admit;
+    #[test]
+    fn enforces_port_entry_and_byte_limits() {
+        assert!(vchiq_rx_admit(true, 127, 256 * 1024 - 4, 4));
+        assert!(!vchiq_rx_admit(false, 0, 0, 1));
+        assert!(!vchiq_rx_admit(true, 128, 0, 0));
+        assert!(!vchiq_rx_admit(true, 0, 256 * 1024, 1));
+        assert!(!vchiq_rx_admit(true, 0, usize::MAX, 1));
+    }
+}
