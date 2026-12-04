@@ -27,6 +27,7 @@ the remaining ciphers, MACs, compression, and the client and server. Subsequent
 changes to those areas are listed below.
 
 - Reject channel data exceeding the remaining receive window before dispatch, and avoid reserving global reply slots for no-reply requests.
+- Reject server-side DATA and EXTENDED_DATA packets larger than the channel's advertised maximum before debiting its receive window.
 - Expose the canonical ML-KEM/X25519 combined secret to KEX callbacks and reuse it for transport derivation.
 - Limit agent connections to 32 and impose a 30-second deadline on each complete request frame.
 - Reject undersized transport packets and invalid padding before updating sequence or byte counters.
@@ -41,3 +42,5 @@ changes to those areas are listed below.
 - Deliver EOF and CLOSE in order using bounded per-channel tasks without blocking the session; duplicate EOF is ignored and request-flood rejection remains fail-fast.
 
 - Cancel deferred EOF and CLOSE delivery on session teardown, including sends detached by peer CLOSE; prune completed task handles.
+
+- Deliver requests, EOF and CLOSE through an ordered deferred chain when the application queue is full. Limit each channel to 16 pending requests plus EOF and CLOSE, and each session to 256 tasks including closed-channel tasks; abort them at teardown. DATA and EXTENDED_DATA wait for the chain and then the application queue, applying backpressure to packet reading.

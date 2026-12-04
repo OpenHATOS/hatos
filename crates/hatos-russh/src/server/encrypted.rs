@@ -32,14 +32,6 @@ use crate::helpers::{AlgorithmExt, NameList};
 use crate::map_err;
 use crate::parsing::{ChannelOpenConfirmation, ChannelType, OpenChannelMessage, ensure_end};
 
-// HATOS: A full queue is fatal; a dropped receiver remains harmless as upstream.
-fn request_queue_result(result: Result<(), tokio::sync::mpsc::error::TrySendError<ChannelMsg>>) -> Result<(), Error> {
-    match result {
-        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Err(Error::Inconsistent),
-        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => Ok(()),
-    }
-}
-
 impl Session {
     /// Returns false iff a request was rejected.
     pub(crate) async fn server_read_encrypted<H: Handler + Send>(
@@ -748,23 +740,137 @@ mod tests {
         );
     }
 
-    // HATOS: Request floods fail promptly without invoking the application callback.
+    // HATOS: Both inbound data formats obey the advertised channel packet size.
+    #[tokio::test]
+    async fn oversized_channel_data_is_rejected() {
+        for extended in [false, true] {
+            let mut session = test_authenticated_session();
+            let channel = insert_unconfirmed_server_open(&mut session);
+            let params = session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap();
+            params.confirmed = true;
+            params.sender_maximum_packet_size = 2;
+            let window = params.sender_window_size;
+            let mut packet = vec![if extended { msg::CHANNEL_EXTENDED_DATA } else { msg::CHANNEL_DATA }];
+            channel.encode(&mut packet).unwrap();
+            if extended { 1u32.encode(&mut packet).unwrap(); }
+            (&b"abc"[..]).encode(&mut packet).unwrap();
+            assert!(matches!(session.process_packet(&mut ChannelCallbackProbe::default(), &packet).await, Err(Error::Inconsistent)));
+            assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&channel].sender_window_size, window);
+        }
+    }
+
+    // HATOS: Exercise DATA and request ordering through packet processing.
+    #[tokio::test]
+    async fn data_waits_for_deferred_request() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut data = vec![msg::CHANNEL_DATA];
+        channel.encode(&mut data).unwrap();
+        (&b"first"[..]).encode(&mut data).unwrap();
+        let mut request = vec![msg::CHANNEL_REQUEST];
+        channel.encode(&mut request).unwrap();
+        "signal".encode(&mut request).unwrap();
+        0u8.encode(&mut request).unwrap();
+        "TERM".encode(&mut request).unwrap();
+        let mut later = vec![msg::CHANNEL_EXTENDED_DATA];
+        channel.encode(&mut later).unwrap();
+        1u32.encode(&mut later).unwrap();
+        (&b"later"[..]).encode(&mut later).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        session.process_packet(&mut handler, &data).await.unwrap();
+        session.process_packet(&mut handler, &request).await.unwrap();
+        let delivery = async { session.process_packet(&mut handler, &later).await.unwrap() };
+        let drain = async {
+            tokio::task::yield_now().await;
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { data }) if data == "first"));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Signal { .. })));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::ExtendedData { data, .. }) if data == "later"));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async { tokio::join!(delivery, drain); }).await.unwrap();
+    }
+
+    // HATOS: A compliant stream can exceed the old deferral limit without disconnecting.
+    #[tokio::test]
+    async fn data_backpressure_accepts_more_than_eighteen_packets() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let delivery = async {
+            let mut handler = ChannelCallbackProbe::default();
+            for n in 0..32u8 {
+                let mut packet = vec![if n % 2 == 0 { msg::CHANNEL_DATA } else { msg::CHANNEL_EXTENDED_DATA }];
+                channel.encode(&mut packet).unwrap();
+                if n % 2 != 0 { 1u32.encode(&mut packet).unwrap(); }
+                (&[n][..]).encode(&mut packet).unwrap();
+                session.process_packet(&mut handler, &packet).await.unwrap();
+            }
+        };
+        let drain = async {
+            tokio::task::yield_now().await;
+            for n in 0..32u8 {
+                let message = receiver.recv().await.unwrap();
+                match message {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => assert_eq!(&data[..], &[n]),
+                    _ => panic!("unexpected channel message"),
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async { tokio::join!(delivery, drain); }).await.unwrap();
+    }
+
+    // HATOS: Actual repeated requests exhaust the request quota, leaving terminal slots reserved.
     #[tokio::test]
     async fn full_request_queue_terminates_session() {
         let mut session = test_authenticated_session();
         let channel = insert_unconfirmed_server_open(&mut session);
         session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
-        sender.try_send(ChannelMsg::Eof).unwrap();
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
         session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
         let mut packet = vec![msg::CHANNEL_REQUEST];
         channel.encode(&mut packet).unwrap();
-        "exec".encode(&mut packet).unwrap();
+        "signal".encode(&mut packet).unwrap();
         0u8.encode(&mut packet).unwrap();
-        "true".encode(&mut packet).unwrap();
+        "TERM".encode(&mut packet).unwrap();
         let mut handler = ChannelCallbackProbe::default();
+        for _ in 0..16 { session.process_packet(&mut handler, &packet).await.unwrap(); }
         assert!(matches!(session.process_packet(&mut handler, &packet).await, Err(Error::Inconsistent)));
-        assert!(!handler.exec_called);
+        let mut eof = vec![msg::CHANNEL_EOF];
+        channel.encode(&mut eof).unwrap();
+        session.process_packet(&mut handler, &eof).await.unwrap();
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+    }
+
+    // HATOS: Closed channels retain their pending deliveries against the session limit.
+    #[tokio::test]
+    async fn closed_channels_count_against_session_limit() {
+        let mut session = test_authenticated_session();
+        let mut receivers = Vec::new();
+        for _ in 0..128 {
+            let channel = insert_unconfirmed_server_open(&mut session);
+            session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+            let (sender, receiver) = tokio::sync::mpsc::channel(1);
+            sender.try_send(ChannelMsg::Eof).unwrap();
+            session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+            session.deliver_channel(channel, ChannelMsg::Eof).unwrap();
+            session.deliver_channel(channel, ChannelMsg::Close).unwrap();
+            session.terminal_tasks.remove(&channel);
+            session.channels.remove(&channel);
+            receivers.push(receiver);
+        }
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Eof).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        assert!(matches!(session.deliver_channel(channel, ChannelMsg::Close), Err(Error::Inconsistent)));
+        drop(receivers);
     }
 
     // HATOS: Terminal messages wait behind data without rejecting the session.
@@ -808,7 +914,7 @@ mod tests {
         sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
         let weak = sender.downgrade();
         session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
-        session.deliver_terminal(channel, ChannelMsg::Eof);
+        session.deliver_channel(channel, ChannelMsg::Eof).unwrap();
         let mut close = vec![msg::CHANNEL_CLOSE];
         channel.encode(&mut close).unwrap();
         let mut handler = ChannelCallbackProbe::default();
@@ -830,7 +936,7 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
         session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
-        session.deliver_terminal(channel, ChannelMsg::Eof);
+        session.deliver_channel(channel, ChannelMsg::Eof).unwrap();
         let mut close = vec![msg::CHANNEL_CLOSE];
         channel.encode(&mut close).unwrap();
         session.process_packet(&mut ChannelCallbackProbe::default(), &close).await.unwrap();
@@ -1615,27 +1721,36 @@ async fn reply_userauth_info_response(
 }
 
 impl Session {
-    // HATOS: Queue at most EOF and CLOSE tasks per channel, preserving order.
-    fn deliver_terminal(&mut self, channel: ChannelId, message: ChannelMsg) {
-        self.terminal_abort.retain(|task| !task.is_finished());
-        let Some(sender) = self.channels.get(&channel).map(|c| (**c).clone()) else { return };
-        let previous = self.terminal_tasks.remove(&channel);
-        if previous.is_none() {
-            match sender.try_send(message) {
-                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
-                    self.terminal_tasks.insert(channel, tokio::spawn(async move { let _ = sender.send(message).await; }));
-                }
-            }
+    // HATOS: Bound ordered deferred deliveries even after channels close.
+    fn deliver_channel(&mut self, channel: ChannelId, message: ChannelMsg) -> Result<(), Error> {
+        const PER_CHANNEL: usize = 18;
+        const PER_SESSION: usize = 256;
+        self.terminal_abort.retain(|(_, _, task)| !task.is_finished());
+        self.terminal_tasks.retain(|_, task| !task.is_finished());
+        let Some(sender) = self.channels.get(&channel).map(|c| (**c).clone()) else { return Ok(()) };
+        let message = if self.terminal_tasks.contains_key(&channel) {
+            message
         } else {
-            self.terminal_tasks.insert(channel, tokio::spawn(async move {
-                if let Some(previous) = previous { let _ = previous.await; }
-                let _ = sender.send(message).await;
-            }));
+            match sender.try_send(message) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => message,
+            }
+        };
+        // HATOS: Reserve two channel slots for EOF and CLOSE.
+        let is_request = !matches!(message, ChannelMsg::Eof | ChannelMsg::Close);
+        if self.terminal_abort.len() >= PER_SESSION
+            || self.terminal_abort.iter().filter(|(id, _, _)| *id == channel).count() >= PER_CHANNEL
+            || (is_request && self.terminal_abort.iter().filter(|(id, request, _)| *id == channel && *request).count() >= 16) {
+            return Err(Error::Inconsistent);
         }
-        if let Some(task) = self.terminal_tasks.get(&channel) {
-            self.terminal_abort.push(task.abort_handle());
-        }
+        let previous = self.terminal_tasks.remove(&channel);
+        let task = tokio::spawn(async move {
+            if let Some(previous) = previous { let _ = previous.await; }
+            let _ = sender.send(message).await;
+        });
+        self.terminal_abort.push((channel, is_request, task.abort_handle()));
+        self.terminal_tasks.insert(channel, task);
+        Ok(())
     }
 
     async fn server_read_authenticated<H: Handler + Send, R: Reader>(
@@ -1660,7 +1775,7 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 // HATOS: Detach the final ordered delivery before invoking the close callback.
-                self.deliver_terminal(channel_num, ChannelMsg::Close);
+                self.deliver_channel(channel_num, ChannelMsg::Close)?;
                 self.terminal_tasks.remove(&channel_num);
                 self.terminal_eof.remove(&channel_num);
                 self.channels.remove(&channel_num);
@@ -1675,7 +1790,7 @@ impl Session {
                 }
                 // HATOS: Ignore duplicate EOF to bound queued terminal tasks.
                 if !self.terminal_eof.insert(channel_num) { return Ok(()); }
-                self.deliver_terminal(channel_num, ChannelMsg::Eof);
+                self.deliver_channel(channel_num, ChannelMsg::Eof)?;
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
             }
@@ -1693,6 +1808,12 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
+                // HATOS: Enforce the packet size advertised for this channel.
+                if self.common.encrypted.as_ref().and_then(|enc| enc.channels.get(&channel_num))
+                    .is_some_and(|channel| data.len() > channel.sender_maximum_packet_size as usize)
+                {
+                    return Err(Error::Inconsistent.into());
+                }
                 let target = self.target_window_size;
 
                 #[allow(clippy::collapsible_if)]
@@ -1705,22 +1826,20 @@ impl Session {
                     }
                 }
                 self.flush()?;
+                // HATOS: Preserve order, then apply backpressure in the packet loop.
+                if let Some(previous) = self.terminal_tasks.remove(&channel_num) {
+                    let _ = previous.await;
+                }
+                if let Some(sender) = self.channels.get(&channel_num) {
+                    let message = match ext {
+                        Some(ext) => ChannelMsg::ExtendedData { ext, data: data.clone() },
+                        None => ChannelMsg::Data { data: data.clone() },
+                    };
+                    let _ = sender.send(message).await;
+                }
                 if let Some(ext) = ext {
-                    if let Some(chan) = self.channels.get(&channel_num) {
-                        chan.send(ChannelMsg::ExtendedData {
-                            ext,
-                            data: data.clone(),
-                        })
-                        .await
-                        .unwrap_or(())
-                    }
                     handler.extended_data(channel_num, ext, &data, self).await
                 } else {
-                    if let Some(chan) = self.channels.get(&channel_num) {
-                        chan.send(ChannelMsg::Data { data: data.clone() })
-                            .await
-                            .unwrap_or(())
-                    }
                     handler.data(channel_num, &data, self).await
                 }
             }
@@ -1817,8 +1936,7 @@ impl Session {
                     // was denied): drop it without invoking any handler callback.
                     return Ok(());
                 }
-                // HATOS: A full application queue terminates the session instead of
-                // blocking network processing behind an authenticated request flood.
+                // HATOS: Defer transient backpressure; reject only bounded-queue floods.
                 match req_type.as_str() {
                     "pty-req" => {
                         let term = map_err!(String::decode(r))?;
@@ -1869,13 +1987,13 @@ impl Session {
                         }
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
+                        if self.channels.contains_key(&channel_num) {
                             // Only the first `i` entries were decoded from the
                             // request; the rest of `modes` is padding and must
                             // not be passed on as if the client had sent it.
                             #[allow(clippy::indexing_slicing)] // `i <= modes.len()` checked above
                             let terminal_modes = modes[..i].to_vec();
-                            request_queue_result(chan.try_send(ChannelMsg::RequestPty {
+                            self.deliver_channel(channel_num, ChannelMsg::RequestPty {
                                     want_reply: true,
                                     term: term.clone(),
                                     col_width,
@@ -1883,7 +2001,7 @@ impl Session {
                                     pix_width,
                                     pix_height,
                                     terminal_modes,
-                                }))?;
+                                })?;
                         }
 
                         debug!("handler.pty_request {channel_num:?}");
@@ -1908,14 +2026,14 @@ impl Session {
                         let x11_screen_number = map_err!(u32::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::RequestX11 {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::RequestX11 {
                                     want_reply: true,
                                     single_connection,
                                     x11_authentication_cookie: x11_auth_cookie.clone(),
                                     x11_authentication_protocol: x11_auth_protocol.clone(),
                                     x11_screen_number,
-                                }))?;
+                                })?;
                         }
                         debug!("handler.x11_request {channel_num:?}");
                         handler
@@ -1934,12 +2052,12 @@ impl Session {
                         let env_value = map_err!(String::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::SetEnv {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::SetEnv {
                                     want_reply: true,
                                     variable_name: env_variable.clone(),
                                     variable_value: env_value.clone(),
-                                }))?;
+                                })?;
                         }
 
                         debug!("handler.env_request {channel_num:?}");
@@ -1949,16 +2067,16 @@ impl Session {
                     }
                     "shell" => {
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::RequestShell { want_reply: true }))?;
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::RequestShell { want_reply: true })?;
                         }
                         debug!("handler.shell_request {channel_num:?}");
                         handler.shell_request(channel_num, self).await
                     }
                     "auth-agent-req@openssh.com" => {
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::AgentForward { want_reply: true }))?;
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::AgentForward { want_reply: true })?;
                         }
                         debug!("handler.agent_request {channel_num:?}");
 
@@ -1973,11 +2091,11 @@ impl Session {
                     "exec" => {
                         let req = map_err!(Bytes::decode(r))?;
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::Exec {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::Exec {
                                     want_reply: true,
                                     command: req.to_vec(),
-                                }))?;
+                                })?;
                         }
                         debug!("handler.exec_request {channel_num:?}");
                         handler.exec_request(channel_num, &req, self).await
@@ -1986,11 +2104,11 @@ impl Session {
                         let name = map_err!(String::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::RequestSubsystem {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::RequestSubsystem {
                                     want_reply: true,
                                     name: name.clone(),
-                                }))?;
+                                })?;
                         }
                         debug!("handler.subsystem_request {channel_num:?}");
                         handler.subsystem_request(channel_num, &name, self).await
@@ -2002,13 +2120,13 @@ impl Session {
                         let pix_height = map_err!(u32::decode(r))?;
                         map_err!(ensure_end(r))?;
 
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::WindowChange {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::WindowChange {
                                     col_width,
                                     row_height,
                                     pix_width,
                                     pix_height,
-                                }))?;
+                                })?;
                         }
 
                         debug!("handler.window_change {channel_num:?}");
@@ -2026,10 +2144,10 @@ impl Session {
                     "signal" => {
                         let signal = Sig::from_name(&map_err!(String::decode(r))?);
                         map_err!(ensure_end(r))?;
-                        if let Some(chan) = self.channels.get(&channel_num) {
-                            request_queue_result(chan.try_send(ChannelMsg::Signal {
+                        if self.channels.contains_key(&channel_num) {
+                            self.deliver_channel(channel_num, ChannelMsg::Signal {
                                 signal: signal.clone(),
-                            }))?
+                            })?
                         }
                         debug!("handler.signal {channel_num:?} {signal:?}");
                         handler.signal(channel_num, signal, self).await
