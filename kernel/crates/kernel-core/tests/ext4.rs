@@ -805,7 +805,12 @@ fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefi
     fixture.mkfs("");
     let original = fixture.load();
     let data = fixture.dir.join("replacement");
-    for (change_reserved, clear_recovery) in [(false, false), (true, false), (false, true)] {
+    for (change_reserved, clear_recovery, change_cluster) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         fs::write(&fixture.image, &original).unwrap();
         let mut primary = original[..BLOCK].to_vec();
         // Change a field that ext4's journal is allowed to update.
@@ -813,6 +818,9 @@ fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefi
             superblock[0x30..0x34].copy_from_slice(&100u32.to_le_bytes());
             if !clear_recovery {
                 superblock[0x60] |= 4;
+            }
+            if change_cluster {
+                superblock[0x24] ^= 1;
             }
         });
         if change_reserved {
@@ -827,12 +835,13 @@ fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefi
             writes: 0,
         };
         let result = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap());
-        if change_reserved || clear_recovery {
+        if change_reserved || clear_recovery || change_cluster {
             assert!(matches!(result, Err(Error::Journal(err)) if err.errno == -errno::EUCLEAN));
             assert_eq!(disk.writes, 0);
         } else {
             assert!(result.is_ok());
             assert_eq!(&disk.bytes[1024 + 0x30..1024 + 0x34], &100u32.to_le_bytes());
+            assert_eq!(disk.writes, 5);
         }
     }
 }
