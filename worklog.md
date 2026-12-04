@@ -1244,3 +1244,18 @@ Verification completed: `just check` passed (1,074 userspace tests passed, one
 skipped; 44 kernel-core tests passed). `just smoke-gui` passed on QEMU with a
 1024×768 RGB565 framebuffer and launcher rendering (194 colors, 327 mint and
 132 text pixels).
+
+### 2026-12-04 — Slint characterization harness
+
+Added a test-only toolkit-neutral UI harness with a mock-clock Slint software
+platform, fixture environment, RGB565 frames, snapshots, input and geometry
+helpers. Extracted the production telemetry tick so the harness and guest use
+one implementation. The two harness self-tests first failed to compile because
+the harness and fixture did not exist, then passed after implementation.
+`just check` passed after fixing two Clippy warnings in the first run. The
+harness runs under nextest's process isolation and does not replace guest smoke
+coverage.
+
+QEMU verification: `just smoke-gui` passed with a 1024×768 RGB565 framebuffer,
+Wayland SCM_RIGHTS and SO_PEERCRED checks, and launcher rendering (194 colors,
+327 mint pixels, 132 text pixels).

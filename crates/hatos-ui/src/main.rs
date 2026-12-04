@@ -1,4 +1,6 @@
 mod env;
+#[cfg(test)]
+mod harness;
 use slint::{
     ComponentHandle,
     platform::{
@@ -114,6 +116,53 @@ fn gauge_model(readings: [hatos_telemetry::Reading; 4]) -> slint::ModelRc<GaugeR
     Rc::new(slint::VecModel::from(values)).into()
 }
 
+pub struct TelemetryState {
+    role: String,
+    sampler: hatos_telemetry::Sampler,
+    update_count: u32,
+    activation: u64,
+    active: bool,
+}
+impl TelemetryState {
+    fn new(role: &str) -> Self {
+        Self {
+            role: role.into(),
+            sampler: hatos_telemetry::Sampler::default(),
+            update_count: 0,
+            activation: wayland::activation_epoch(),
+            active: true,
+        }
+    }
+}
+pub fn telemetry_tick(app: &App, env: &env::Env, state: &mut TelemetryState) {
+    if !state.active {
+        return;
+    }
+    apps::update(app, &state.role, env);
+    if state.role != "monitor" {
+        return;
+    }
+    let current = wayland::activation_epoch();
+    if current != state.activation {
+        state.sampler = hatos_telemetry::Sampler::default();
+        state.activation = current;
+    }
+    let readings = state.sampler.sample();
+    state.update_count += 1;
+    if state.update_count == 2 || state.update_count == 3 {
+        let report = readings
+            .iter()
+            .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
+            .collect::<Vec<_>>()
+            .join("; ");
+        env.serial_line(&format!(
+            "TELEMETRY UPDATE {}: {report}",
+            state.update_count
+        ));
+    }
+    app.set_readings(gauge_model(readings));
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("HATOS_UI_BACKEND").as_deref() == Ok("wayland") {
         wayland::install()?;
@@ -138,14 +187,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if role == "console" {
         terminal::install(&app, &env);
     }
-    let mut sampler = hatos_telemetry::Sampler::default();
+    let mut telemetry = TelemetryState::new(&role);
     if role == "monitor" {
-        app.set_readings(gauge_model(sampler.sample()));
+        app.set_readings(gauge_model(telemetry.sampler.sample()));
     }
     let telemetry_window = app.as_weak();
     let telemetry_timer = slint::Timer::default();
-    let mut update_count = 0;
-    let mut activation = wayland::activation_epoch();
     let telemetry_env = env.clone();
     if matches!(role.as_str(), "monitor" | "clock" | "launcher") {
         telemetry_timer.start(
@@ -153,30 +200,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Duration::from_secs(1),
             move || {
                 if let Some(window) = telemetry_window.upgrade() {
-                    if !wayland::is_active() {
-                        return;
-                    }
-                    apps::update(&window, &role, &telemetry_env);
-                    if role != "monitor" {
-                        return;
-                    }
-                    let current = wayland::activation_epoch();
-                    if current != activation {
-                        sampler = hatos_telemetry::Sampler::default();
-                        activation = current;
-                    }
-                    let readings = sampler.sample();
-                    update_count += 1;
-                    if update_count == 2 || update_count == 3 {
-                        let report = readings
-                            .iter()
-                            .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        telemetry_env
-                            .serial_line(&format!("TELEMETRY UPDATE {update_count}: {report}"));
-                    }
-                    window.set_readings(gauge_model(readings));
+                    telemetry.active = wayland::is_active();
+                    telemetry_tick(&window, &telemetry_env, &mut telemetry);
                 }
             },
         );

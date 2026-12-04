@@ -1,0 +1,102 @@
+#![allow(dead_code)] // Later characterization tasks consume the full interface.
+pub mod geometry;
+mod slint;
+use crate::env::Env;
+pub use slint::SlintHarness;
+use std::{cell::RefCell, fs, os::unix::net::UnixDatagram, path::Path, rc::Rc, time::Duration};
+
+pub struct Snapshot {
+    pub mode: String,
+    pub title: String,
+    pub entries: Vec<(String, Option<String>)>,
+    pub selected: usize,
+    pub launch_status: String,
+    pub details: String,
+    pub note: String,
+    pub big_value: String,
+    pub readings: Vec<(String, String, bool)>,
+    pub terminal_rows: Vec<String>,
+    pub terminal_status: String,
+    pub cursor: Option<(u16, u16)>,
+    pub files_searching: bool,
+}
+pub struct Frame {
+    pub pixels: Vec<u16>,
+    pub damaged: bool,
+}
+pub trait UiHarness {
+    fn start(role: &str, env: Env) -> Self
+    where
+        Self: Sized;
+    fn key(&mut self, evdev: u16, down: bool);
+    fn type_text(&mut self, text: &str);
+    fn click(&mut self, x: f32, y: f32);
+    fn scroll(&mut self, x: f32, y: f32, dy: f32);
+    fn set_active(&mut self, active: bool);
+    fn advance(&mut self, by: Duration);
+    fn frame(&mut self) -> Frame;
+    fn snapshot(&self) -> Snapshot;
+}
+pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
+    let run_dir = dir.join("run");
+    let proc_dir = dir.join("proc");
+    let files_root = dir.join("files");
+    for path in [&run_dir, &proc_dir, &files_root, &files_root.join("beta")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    fs::write(proc_dir.join("uptime"), "3661.42 100.00\n").unwrap();
+    fs::write(proc_dir.join("version"), "Linux version test\n").unwrap();
+    for file in ["alpha.txt", "beta/gamma.rs", "zeta.md"] {
+        fs::write(files_root.join(file), "").unwrap();
+    }
+    let serial = Rc::new(RefCell::new(Vec::new()));
+    (
+        Env {
+            run_dir,
+            proc_dir,
+            files_root,
+            shell: "/bin/sh".into(),
+            serial: serial.clone(),
+        },
+        serial,
+    )
+}
+pub fn unix_listener(dir: &Path) -> UnixDatagram {
+    let socket = UnixDatagram::bind(dir.join("run/launch")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socket
+}
+pub fn run_until(
+    h: &mut impl UiHarness,
+    limit: Duration,
+    done: impl Fn(&Snapshot) -> bool,
+) -> bool {
+    let mut elapsed = Duration::ZERO;
+    loop {
+        if done(&h.snapshot()) {
+            return true;
+        }
+        if elapsed >= limit {
+            return false;
+        }
+        let step = Duration::from_millis(16).min(limit.saturating_sub(elapsed));
+        h.advance(step);
+        elapsed += step;
+    }
+}
+#[test]
+fn slint_harness_renders_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _) = fixture_env(dir.path());
+    let mut harness = SlintHarness::start("launcher", env);
+    assert_eq!(harness.frame().pixels.len(), 1024 * 768);
+}
+#[test]
+fn snapshot_reports_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _) = fixture_env(dir.path());
+    let harness = SlintHarness::start("clock", env);
+    assert_eq!(harness.snapshot().mode, "clock");
+}

@@ -64,7 +64,11 @@ tests with `cargo-nextest`, doctests separately with `cargo test --doc`
 and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
 rustdoc with warnings denied. Install `cargo-nextest` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
-process-global state. Tests taking more than two minutes are terminated. Both
+process-global state. The `hatos-ui` test harness relies on this isolation: each
+Slint harness test installs one process-global software platform. Run its self-tests
+with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
+frame and exercise role snapshots using temporary fixture files. This is a host
+test, not a substitute for the QEMU GUI smoke test. Tests taking more than two minutes are terminated. Both
 workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
 
