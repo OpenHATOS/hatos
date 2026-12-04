@@ -743,7 +743,7 @@ Files host tests cover browse decisions, search-result formatting, and the root 
 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
 
-The UI harness runs a controlled `/bin/sh -i` fixture and waits for Console PTY readiness under a separate wall-clock watchdog while advancing virtual timers in fixed steps. Files parity tests hold and complete search requests deterministically. The harness mirrors activation and renderer damage semantics; its Notes serial marker comes from the guest shell effect.
+The UI harness runs a controlled `/bin/sh -i` fixture. The Console restart tests wait for the shell prompt under a wall-clock deadline while advancing virtual timers in fixed steps. Files parity tests hold and complete search requests deterministically. The harness mirrors activation and renderer damage semantics; its Notes serial marker comes from the guest shell effect.
 
 The generic UI parity suite probes RGB565 layout, including launcher tiles,
 scrollbar, gauge bars, fields, divider, terminal cursor, and panel edges. It
@@ -753,6 +753,7 @@ highlight must launch the expected app. Deterministic gauge scenarios cover
 partial, empty, full and unavailable readings. Solid colors remain exact;
 title glyphs and gauge and scrollbar transitions tolerate antialiasing. The probes cover the
 initial viewport and the selected scrolled tile, not every scroll position.
+The test-only PPM encoder writes to a stream opened by its fixture.
 Run `just ui-snapshots` to write optional P6 PPM images under
 `build/ui-snapshots/iced/` for visual comparison. Generated images are not
 committed.

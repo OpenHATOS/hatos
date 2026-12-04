@@ -123,6 +123,16 @@ pub fn run_until(
         h.wait_for_progress(remaining.min(Duration::from_millis(16)));
     }
 }
+fn wait_for_shell_prompt(harness: &mut impl UiHarness) {
+    assert!(
+        run_until(harness, Duration::from_secs(3), |snapshot| snapshot
+            .terminal_rows
+            .iter()
+            .any(|row| row.contains("hatos>"))),
+        "Console did not reach its fixture prompt: {:?}",
+        harness.snapshot().terminal_rows,
+    );
+}
 #[test]
 fn iced_harness_renders_a_frame() {
     let dir = tempfile::tempdir().unwrap();
@@ -176,6 +186,7 @@ fn shell_fixture_runs_and_restarts_interactively() {
     let (env, _) = fixture_env(dir.path());
     let mut h = IcedHarness::start("console", env);
     h.frame();
+    wait_for_shell_prompt(&mut h);
     h.type_text("echo $((40+2))");
     h.key(28, true);
     assert!(run_until(&mut h, Duration::from_secs(3), |s| s
@@ -188,6 +199,7 @@ fn shell_fixture_runs_and_restarts_interactively() {
         .terminal_status
         .contains("Press Enter")));
     h.key(28, true);
+    wait_for_shell_prompt(&mut h);
     h.type_text("echo restarted");
     h.key(28, true);
     assert!(run_until(&mut h, Duration::from_secs(3), |s| s

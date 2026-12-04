@@ -1732,3 +1732,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - UART-loaded the release's slim kernel and initramfs with CRC checks, booted to `sshd.service`, and activated `graphical.target` over pinned-key SSH.
 - `just smoke-pi3-gui` passed. The Flint 1920×1080 capture showed the Iced launcher with six app tiles and the selected Console border. The smoke measured 523 colours, 700 mint samples, and 283 light-text samples. `/dev/fb0` and the Wayland socket were present.
+
+### 2026-12-04 — Snapshot encoder review
+
+- Aikido flagged path traversal in the test-only RGB565 PPM helper. The existing destinations came from a test fixture and the built-in role catalog. The encoder now accepts an open writer, and its malformed-frame test checks that it writes zero bytes before returning an error.
+- The first SonarCloud coverage run timed out in the Console restart scenario after it sent a command before the new fixture shell reached its prompt. Both restart scenarios now wait for the prompt before sending input to each shell.

@@ -462,12 +462,14 @@ fn console_enter_restarts_after_exit<H: UiHarness>() {
     let (env, _) = fixture_env(d.path());
     let mut h = H::start("console", env);
     h.frame();
+    super::wait_for_shell_prompt(&mut h);
     h.type_text("exit");
     press(&mut h, 28);
     assert!(super::run_until(&mut h, Duration::from_secs(3), |s| s
         .terminal_status
         .contains("Press Enter")));
     press(&mut h, 28);
+    super::wait_for_shell_prompt(&mut h);
     h.type_text("echo restarted");
     press(&mut h, 28);
     assert!(super::run_until(&mut h, Duration::from_secs(3), |s| s
