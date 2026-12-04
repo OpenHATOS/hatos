@@ -168,6 +168,7 @@ impl Journal {
                     for tag in self.superblock.tags(raw) {
                         let log_block = cursor.take()?;
                         let seq = cursor.seq;
+                        self.check_tag_destination(&tag)?;
                         let tx = seq.wrapping_sub(self.superblock.sequence);
                         let newest = revokes.partition_point(|(block, _)| *block <= tag.home);
                         if newest != 0
@@ -177,9 +178,6 @@ impl Journal {
                             report.revoked += 1;
                             continue;
                         }
-                        if !self.valid_home(tag.home) {
-                            return Err(-errno::EUCLEAN);
-                        }
                         let result = self.read_log(dev, log_block, &mut data).and_then(|()| {
                             if !self.superblock.data_ok(&data, &tag, seq) {
                                 return Err(-errno::EBADMSG);
@@ -188,9 +186,12 @@ impl Journal {
                                 data[..4].copy_from_slice(&format::MAGIC.to_be_bytes());
                             }
                             if tag.home == 0 {
-                                validate_primary_block(dev, &data)?;
+                                replay_primary_superblock(dev, &data, &mut report.wrote_home_sector)
+                            } else {
+                                write_block(dev, tag.home, &data, || {
+                                    report.wrote_home_sector = true;
+                                })
                             }
-                            write_block(dev, tag.home, &data, || report.wrote_home_sector = true)
                         });
                         match result {
                             Ok(()) => report.blocks_replayed += 1,
@@ -290,9 +291,7 @@ impl Journal {
                 }
                 Record::Descriptor if phase == Phase::Revoke => {
                     for tag in self.superblock.tags(&raw) {
-                        if !tag.supported || !self.valid_home(tag.home) {
-                            return Err(err(-errno::EUCLEAN));
-                        }
+                        self.check_tag_destination(&tag).map_err(err)?;
                         cursor.take().map_err(err)?;
                     }
                 }
@@ -300,6 +299,15 @@ impl Journal {
                 _ => {}
             }
             visit(dev, record, &raw, &mut cursor).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    fn check_tag_destination(&self, tag: &format::Tag) -> Result<(), i64> {
+        // Deleted tags are outside the HATOS journal format. Refuse them
+        // before replay, rather than allowing the tagged block to be written.
+        if tag.deleted || tag.high != 0 || tag.unknown_flags || !self.valid_home(tag.home) {
+            return Err(-errno::EUCLEAN);
         }
         Ok(())
     }
@@ -423,7 +431,11 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn validate_primary_block(dev: &mut impl BlockDevice, new: &Block) -> Result<(), i64> {
+fn replay_primary_superblock(
+    dev: &mut impl BlockDevice,
+    new: &Block,
+    wrote_sector: &mut bool,
+) -> Result<(), i64> {
     // On HATOS volumes, block zero contains the primary superblock at bytes
     // 1024 to 2047. Replay may update its counters but must preserve the areas
     // outside that structure and the identity and geometry of the volume.
@@ -450,10 +462,20 @@ fn validate_primary_block(dev: &mut impl BlockDevice, new: &Block) -> Result<(),
         || before.ro_compat != after.ro_compat
         || before.incompat != after.incompat
         || before.journal_inum != after.journal_inum
-        || old_sb[..4] != new_sb[..4]
+        || old_sb[..12] != new_sb[..12]
+        || old_sb[0x14..0x2c] != new_sb[0x14..0x2c]
+        || old_sb[0x48..0x54] != new_sb[0x48..0x54]
+        || old_sb[0x54..0x5a] != new_sb[0x54..0x5a]
+        || old_sb[0xce..0xd0] != new_sb[0xce..0xd0]
     {
         return Err(-errno::EUCLEAN);
     }
+    // Block zero contains unrelated boot bytes. Checkpoint only the two
+    // sectors occupied by the ext4 primary superblock.
+    let sectors = new.as_chunks::<SECTOR_SIZE>().0;
+    dev.write_sector(2, &sectors[2])?;
+    *wrote_sector = true;
+    dev.write_sector(3, &sectors[3])?;
     Ok(())
 }
 

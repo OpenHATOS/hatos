@@ -372,7 +372,8 @@ include:
   blocks. It supports plain v2 journal records and checksum v3. Replaying the
   internal journal requires the volume UUID to match, and descriptor tags must
   use the 32-bit HATOS format. Primary superblock replay preserves the reserved
-  bytes around it and the volume geometry. A replay error preserves the journal
+  bytes around it and the volume geometry. It writes only the two superblock
+  sectors. A replay error preserves the journal
   for another recovery attempt. A read-only device
   requires `ro,norecovery` to mount a dirty volume without replay. A pending
   orphan list is reclaimed before the recovery flag is cleared, including on a
