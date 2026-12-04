@@ -740,6 +740,25 @@ mod tests {
         );
     }
 
+    // HATOS: Both inbound data formats obey the advertised channel packet size.
+    #[tokio::test]
+    async fn oversized_channel_data_is_rejected() {
+        for extended in [false, true] {
+            let mut session = test_authenticated_session();
+            let channel = insert_unconfirmed_server_open(&mut session);
+            let params = session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap();
+            params.confirmed = true;
+            params.sender_maximum_packet_size = 2;
+            let window = params.sender_window_size;
+            let mut packet = vec![if extended { msg::CHANNEL_EXTENDED_DATA } else { msg::CHANNEL_DATA }];
+            channel.encode(&mut packet).unwrap();
+            if extended { 1u32.encode(&mut packet).unwrap(); }
+            (&b"abc"[..]).encode(&mut packet).unwrap();
+            assert!(matches!(session.process_packet(&mut ChannelCallbackProbe::default(), &packet).await, Err(Error::Inconsistent)));
+            assert_eq!(session.common.encrypted.as_ref().unwrap().channels[&channel].sender_window_size, window);
+        }
+    }
+
     // HATOS: Backpressure preserves requests and rejects only sustained floods.
     #[tokio::test]
     async fn full_request_queue_terminates_session() {
@@ -1725,6 +1744,12 @@ impl Session {
                 trace!("handler.data {ext:?} {channel_num:?}");
                 let data = map_err!(Bytes::decode(r))?;
                 map_err!(ensure_end(r))?;
+                // HATOS: Enforce the packet size advertised for this channel.
+                if self.common.encrypted.as_ref().and_then(|enc| enc.channels.get(&channel_num))
+                    .is_some_and(|channel| data.len() > channel.sender_maximum_packet_size as usize)
+                {
+                    return Err(Error::Inconsistent.into());
+                }
                 let target = self.target_window_size;
 
                 #[allow(clippy::collapsible_if)]

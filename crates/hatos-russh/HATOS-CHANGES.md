@@ -27,6 +27,7 @@ the remaining ciphers, MACs, compression, and the client and server. Subsequent
 changes to those areas are listed below.
 
 - Reject channel data exceeding the remaining receive window before dispatch, and avoid reserving global reply slots for no-reply requests.
+- Reject server-side DATA and EXTENDED_DATA packets larger than the channel's advertised maximum before debiting its receive window.
 - Expose the canonical ML-KEM/X25519 combined secret to KEX callbacks and reuse it for transport derivation.
 - Limit agent connections to 32 and impose a 30-second deadline on each complete request frame.
 - Reject undersized transport packets and invalid padding before updating sequence or byte counters.
