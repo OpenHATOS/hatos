@@ -20,16 +20,66 @@ pub enum NetRetry {
     Initialize,
 }
 
+/// Linux getrandom flags.
+pub const GRND_NONBLOCK: u64 = 1;
+/// Request random bytes from the random source.
+pub const GRND_RANDOM: u64 = 2;
+/// Permit an uninitialized source (HATOS still uses hardware entropy).
+pub const GRND_INSECURE: u64 = 4;
+
+/// Whether a pending signal interrupts a wait.
+#[must_use]
+pub const fn signal_interrupts(
+    pending: bool,
+    masked: bool,
+    handler: u64,
+    default_ignored: bool,
+) -> bool {
+    pending && !masked && handler != 1 && (handler != 0 || !default_ignored)
+}
+
+/// Retry a fill without publishing partial data. The caller publishes only on success.
+///
+/// # Errors
+/// Returns the fill error for nonblocking exhaustion or interruption while waiting.
+pub fn fill_with_retry<E>(
+    buffer: &mut [u8],
+    flags: u64,
+    mut fill: impl FnMut(&mut [u8]) -> Result<(), E>,
+    mut wait: impl FnMut() -> bool,
+) -> Result<(), RandomFillError<E>> {
+    loop {
+        if let Err(error) = fill(buffer) {
+            if flags & GRND_NONBLOCK != 0 {
+                return Err(RandomFillError::Again(error));
+            }
+            if wait() {
+                return Err(RandomFillError::Interrupted);
+            }
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+/// A failed entropy request.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RandomFillError<E> {
+    Again(E),
+    Interrupted,
+}
+
 /// Linux getrandom flag validation.
 #[must_use]
 pub const fn valid_random_flags(flags: u64) -> bool {
-    flags & !7 == 0 && flags & 6 != 6
+    flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) == 0
+        && flags & (GRND_RANDOM | GRND_INSECURE) != (GRND_RANDOM | GRND_INSECURE)
 }
 
 /// Decision after a failed entropy fill.
 #[must_use]
 pub const fn random_retry(flags: u64, signal: bool) -> RandomRetry {
-    if flags & 1 != 0 {
+    if flags & GRND_NONBLOCK != 0 {
         RandomRetry::Again
     } else if signal {
         RandomRetry::Interrupted
@@ -59,11 +109,61 @@ mod tests {
     }
     #[test]
     fn entropy_decisions() {
-        assert!(valid_random_flags(4));
-        assert!(!valid_random_flags(6));
+        assert!(valid_random_flags(GRND_INSECURE));
+        assert!(!valid_random_flags(GRND_RANDOM | GRND_INSECURE));
         assert!(!valid_random_flags(8));
-        assert_eq!(random_retry(1, true), RandomRetry::Again);
+        assert_eq!(random_retry(GRND_NONBLOCK, true), RandomRetry::Again);
         assert_eq!(random_retry(0, true), RandomRetry::Interrupted);
-        assert_eq!(random_retry(4, false), RandomRetry::Wait);
+        assert_eq!(random_retry(GRND_INSECURE, false), RandomRetry::Wait);
+    }
+    #[test]
+    fn interrupt_dispositions() {
+        assert!(signal_interrupts(true, false, 2, false));
+        assert!(!signal_interrupts(true, true, 2, false));
+        assert!(!signal_interrupts(true, false, 1, false));
+        assert!(!signal_interrupts(true, false, 0, true));
+        assert!(signal_interrupts(true, false, 0, false));
+    }
+    #[test]
+    fn retry_publishes_only_success() {
+        let mut output = [9; 2];
+        let mut tmp = [0; 2];
+        let mut attempts = 0;
+        let result = fill_with_retry(
+            &mut tmp,
+            0,
+            |buf| {
+                attempts += 1;
+                buf[0] = 1;
+                if attempts == 1 {
+                    Err(())
+                } else {
+                    buf[1] = 2;
+                    Ok(())
+                }
+            },
+            || false,
+        );
+        if result.is_ok() {
+            output.copy_from_slice(&tmp);
+        }
+        assert_eq!(output, [1, 2]);
+        for flags in [GRND_NONBLOCK, 0] {
+            output = [9; 2];
+            let result = fill_with_retry(
+                &mut tmp,
+                flags,
+                |buf| {
+                    buf[0] = 3;
+                    Err(())
+                },
+                || true,
+            );
+            if result.is_ok() {
+                output.copy_from_slice(&tmp);
+            }
+            assert_eq!(output, [9; 2]);
+            assert!(result.is_err());
+        }
     }
 }

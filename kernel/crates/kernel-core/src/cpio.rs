@@ -80,7 +80,7 @@ pub fn prepare_boot_archive(
 ) -> Result<(crate::vfs::MemFs, usize), CpioError> {
     validate(bytes)?;
     let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, max_bytes);
-    let count = fs.unpack_cpio(bytes)?;
+    let count = fs.unpack_cpio_strict(bytes)?;
     let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
     if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
         fs.clear_byte_limit();
@@ -254,6 +254,29 @@ mod tests {
         while !out.len().is_multiple_of(4) {
             out.push(0);
         }
+    }
+
+    #[test]
+    fn rejected_download_falls_back_to_tolerant_local_archive() {
+        let mut download = Vec::new();
+        push_entry(&mut download, "init", 0o100_755, b"test");
+        push_entry(&mut download, TRAILER_NAME, 0, &[]);
+        let mut local = Vec::new();
+        push_entry(&mut local, "init", 0o100_755, b"local");
+        push_entry(&mut local, "bad-link", 0o120_777, &[0xff]);
+        push_entry(&mut local, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            prepare_boot_archive(&local, None).err(),
+            Some(CpioError::InvalidUtf8)
+        );
+        let prepared = prepare_boot_archive(&download, Some(3)).ok();
+        let (fs, _) = prepared.unwrap_or_else(|| {
+            let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, None);
+            let count = fs.unpack_cpio(&local).unwrap();
+            (fs, count)
+        });
+        assert!(fs.lookup("/init").is_ok());
+        assert!(fs.lookup_nofollow("/bad-link").is_err());
     }
 
     #[test]

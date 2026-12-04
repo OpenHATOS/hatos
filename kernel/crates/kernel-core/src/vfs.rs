@@ -179,8 +179,58 @@ impl MemFs {
     /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
     ///
     /// # Errors
-    /// Returns an error if the CPIO archive is malformed or extraction fails.
+    /// Returns an error if the CPIO archive is malformed.
     pub fn unpack_cpio(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
+        let mut count = 0usize;
+        for entry in cpio::iter(bytes) {
+            let entry = entry?;
+            let path = normalize_path("/", entry.path);
+            if path == "/" {
+                continue;
+            }
+            let file_type = entry.mode & file_mode::S_IFMT;
+            match file_type {
+                file_mode::S_IFDIR => {
+                    let _ = self.mkdir_all(&path, entry.mode & 0o7777);
+                }
+                file_mode::S_IFCHR => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        let _ = self.mkdir_all(parent, 0o755);
+                    }
+                    let _ = self.create_char_dev(
+                        &path,
+                        entry.mode & 0o7777,
+                        entry.rdev_major,
+                        entry.rdev_minor,
+                    );
+                }
+                file_mode::S_IFLNK => {
+                    if let Ok(target) = core::str::from_utf8(entry.data) {
+                        if let Some((parent, _)) = split_parent(&path) {
+                            let _ = self.mkdir_all(parent, 0o755);
+                        }
+                        let _ = self.create_symlink(&path, target);
+                    }
+                }
+                _ => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        let _ = self.mkdir_all(parent, 0o755);
+                    }
+                    if let Ok(ino) = self.create_file(&path, entry.mode & 0o7777, true) {
+                        let _ = self.write_at(ino, 0, entry.data);
+                    }
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
+    ///
+    /// # Errors
+    /// Returns an error if the CPIO archive is malformed or extraction fails.
+    pub fn unpack_cpio_strict(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
         let mut count = 0usize;
         for entry in cpio::iter(bytes) {
             let entry = entry?;

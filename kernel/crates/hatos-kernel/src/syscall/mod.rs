@@ -685,19 +685,25 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
 }
 
 fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
-    use kernel_core::retry::{RandomRetry, random_retry, valid_random_flags};
+    use kernel_core::retry::{RandomFillError, fill_with_retry, valid_random_flags};
     if !valid_random_flags(flags) {
         return -errno::EINVAL;
     }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
-    while let Err(e) = drivers::rng::fill_bytes(&mut tmp) {
+    let result = fill_with_retry(&mut tmp, flags, drivers::rng::fill_bytes, || {
         sched::check_pending_signals();
-        match random_retry(flags, sched::has_deliverable_signal()) {
-            RandomRetry::Again => return e,
-            RandomRetry::Interrupted => return -errno::EINTR,
-            RandomRetry::Wait => sched::sleep_ns(2_000_000),
+        if sched::has_interrupting_signal() {
+            true
+        } else {
+            sched::sleep_ns(2_000_000);
+            false
         }
+    });
+    match result {
+        Err(RandomFillError::Again(e)) => return e,
+        Err(RandomFillError::Interrupted) => return -errno::EINTR,
+        Ok(()) => {}
     }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))

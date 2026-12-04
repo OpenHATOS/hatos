@@ -174,13 +174,13 @@ include:
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded). `openat`
   observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
-  blocking `getrandom` retries with paced, signal-interruptible waits; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
+  blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
   initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
   and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
   once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
   initialization. Downloaded netboot archives
-  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
+  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Download extraction rejects entry errors; local initramfs extraction retains its tolerant handling of optional entries. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
   have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**

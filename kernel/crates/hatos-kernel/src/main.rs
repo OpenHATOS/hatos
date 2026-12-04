@@ -174,7 +174,9 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     });
     // Release the download before unpacking the local fallback.
     drop(net_initrd);
-    let initramfs_bytes = if !INITRAMFS.is_empty() {
+    let initramfs_bytes = if prepared.is_some() {
+        &[]
+    } else if !INITRAMFS.is_empty() {
         INITRAMFS
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
         kprintln!(

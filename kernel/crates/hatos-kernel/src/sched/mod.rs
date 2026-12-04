@@ -166,6 +166,24 @@ pub fn has_deliverable_signal() -> bool {
     with_current(has_fatal_signal).unwrap_or(false)
 }
 
+/// Return whether a pending signal has an interrupting disposition.
+#[must_use]
+pub fn has_interrupting_signal() -> bool {
+    with_current(|task| {
+        let actions = task.sig_actions.lock();
+        (1..=64).any(|sig| {
+            let bit = 1u64 << (sig - 1);
+            kernel_core::retry::signal_interrupts(
+                task.pending_signals & bit != 0,
+                task.sig_mask & bit != 0 && sig != proc::SIGKILL,
+                actions[(sig - 1) as usize].handler,
+                is_default_ignored(sig),
+            )
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// Format Linux `/proc/self/stat` including the controlling terminal device number (`tty_nr`).
 #[must_use]
 pub fn current_proc_stat() -> String {
