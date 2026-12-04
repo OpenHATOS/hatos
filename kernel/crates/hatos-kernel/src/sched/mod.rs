@@ -69,8 +69,9 @@ pub struct Task {
     pub sig_mask: u64,
     pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
     pub clear_child_tid: u64,
-    /// Set when another thread's `exit_group` killed this thread. Its own exit
-    /// must then end only this thread, so the group status stays fixed.
+    /// Set (under the scheduler lock) when another thread's group exit killed
+    /// this thread or published this leader's status. Its own exit then ends
+    /// only this thread and leaves the published group status in place.
     pub group_exit: bool,
 }
 
@@ -554,6 +555,11 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let mut notify_parent = None;
     let mut dropped_vms: Vec<Arc<IrqSpinLock<VmSpace>>> = Vec::new();
 
+    // Recheck under the lock that serializes teardown: a concurrent group exit
+    // may have marked this thread after the unlocked read above. Only the
+    // first group exit to take the lock publishes the leader's status.
+    let group_killed = sched.tasks.get(&pid).is_some_and(|t| t.group_exit);
+    let teardown_process = teardown_process && !group_killed;
     if teardown_process {
         for task in sched.tasks.values_mut() {
             if task.ppid == tgid {
@@ -564,6 +570,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
                     // Subthread called exit_group: convert process leader into Zombie.
                     notify_parent = Some(task.ppid);
                     task.state = TaskState::Zombie(wait_status);
+                    task.group_exit = true;
                     if let Some(vm) = task.vm.take() {
                         dropped_vms.push(vm);
                     }
@@ -586,6 +593,8 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
         }
         if is_subthread {
             task.state = TaskState::Dead;
+        } else if group_killed {
+            // A sibling's group exit already published this leader's status.
         } else {
             notify_parent = Some(task.ppid);
             task.state = TaskState::Zombie(wait_status);

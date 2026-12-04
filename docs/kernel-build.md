@@ -217,8 +217,10 @@ include:
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
   `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
-  full `exit_group` sibling-thread teardown (siblings killed by the group exit
-  end as single threads, so the first group exit status is kept) and
+  full `exit_group` sibling-thread teardown (threads killed by a group exit end
+  as single threads, checked under the scheduler lock, so a group-killed
+  sibling cannot replace the published status; races with a still-running
+  leader, `clone` and `exec` remain, see #39) and
   `TaskState::Dead` subthread reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
   holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
   `compositor.service` restart), VideoCore Mailbox ARM clock boost

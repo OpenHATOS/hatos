@@ -1389,3 +1389,23 @@ hatos-russh changes (see the entry above), but it is not one.
 - **Tooling note.** The smoke script only shows the last SSH result. Wrapping it to add
   `ssh -vv`, to read the serial console after the ready line, and to fetch
   `hatosctl logs` after a failure is what separated the two modes.
+
+## 2026-12-04 — correction: exit_group fix scope (follows the smoke-rust-ssh entry above)
+
+The entry above says that "the first group status stays fixed". That claim was broader than
+the first version of the fix. A Codex Sol review found that two threads could both read the
+unlocked `group_exit` flag before either took the scheduler lock, so a second group exit could
+still overwrite the status. The fix now rechecks the flag under the scheduler lock that
+serializes teardown. It also marks a leader whose status a sibling already published, so the
+leader's own exit keeps that status. With this version: 0 failures in 225 concurrent and 240
+sequential SSH sessions, and the rust-kernel, storage, video, gui and hid smokes pass. The
+smoke-hgit and smoke-services smokes (Linux kernel) pass too.
+
+The same review found older lifecycle races that this fix does not cover. A leader still
+executing on another CPU is published as `Zombie` (it can be reaped or stranded). `clone` and
+`exec` can race a group exit. Plain leader `exit` tears down the whole group, unlike Linux.
+Canceled syscall stacks are not unwound. All are filed as #39.
+
+Correction to the Aikido merge entry: the `docs/kernel-build.md` conflict in merge `50a1250`
+was between the kmm and kdrv additions at the end of the file. The ksys documentation arrived
+later in `18c0560`, and no content was lost.
