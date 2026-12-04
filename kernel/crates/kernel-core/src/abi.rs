@@ -218,6 +218,7 @@ pub mod open_flags {
     pub const O_NONBLOCK: u32 = 2048;
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
+    pub const O_PATH: u32 = 0x0020_0000;
 }
 
 /// POSIX file type mode bits (`S_IFMT` and friends).

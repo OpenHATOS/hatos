@@ -326,7 +326,7 @@ impl Drop for FileObject {
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
     pub object: IrqSpinLock<FileObject>,
-    pub status_flags: IrqSpinLock<u32>,
+    pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
 }
@@ -336,14 +336,14 @@ impl OpenFile {
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
             object: IrqSpinLock::new(object),
-            status_flags: IrqSpinLock::new(status_flags),
+            status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
         })
     }
 
     #[must_use]
     pub fn is_nonblocking(&self) -> bool {
-        (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+        (self.status_flags.lock().get() & open_flags::O_NONBLOCK) != 0
     }
 
     /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
@@ -573,7 +573,10 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
                     existing
                 }
                 Err(e) if e == -errno::ENOENT && create => {
-                    fs.create_file(sub, mode & 0o777, false)?
+                    let ino = fs.create_file(sub, mode & 0o777, false)?;
+                    let cred = sched::current_cred();
+                    fs.set_created_owner(ino, cred.euid, cred.egid);
+                    ino
                 }
                 Err(err) => return Err(err),
             };
@@ -1769,7 +1772,10 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.create_symlink(sub, target).map(|_| ())
+    let ino = fs.create_symlink(sub, target)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Rename/move an entry within the same mount (`renameat` / `renameat2`).
@@ -1840,7 +1846,10 @@ pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
         return Ok(());
     }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.mkdir(sub, mode).map(|_| ())
+    let ino = fs.mkdir(sub, mode)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Create a Unix socket node at normalized `abs_path`.
@@ -1853,7 +1862,11 @@ pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
     match fs.create_socket(sub, 0o700) {
-        Ok(_) => Ok(()),
+        Ok(ino) => {
+            let cred = sched::current_cred();
+            fs.set_created_owner(ino, cred.euid, cred.egid);
+            Ok(())
+        }
         Err(e) if e == -errno::EEXIST => Err(-errno::EADDRINUSE),
         Err(err) => Err(err),
     }
@@ -1878,6 +1891,26 @@ pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
     Ok(())
 }
 
+/// Update permissions of an open memory file using its inode identity.
+///
+/// # Errors
+/// Returns an error for unsupported file types or missing filesystem state.
+pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
+    let object = file.object.lock();
+    match &*object {
+        FileObject::MemFile { mount, ino, .. } => {
+            let mut guard = VFS.lock();
+            let fs = guard
+                .as_mut()
+                .and_then(|vfs| vfs.memfs_mut(*mount))
+                .ok_or(-errno::ENOENT)?;
+            fs.chmod(*ino, mode, &sched::current_cred())
+        }
+        FileObject::FatFile { .. } => Ok(()),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
 /// Update permissions on a normalized path (`fchmodat`).
 ///
 /// # Errors
@@ -1892,7 +1925,7 @@ pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     if let Some(fs) = vfs.memfs_mut(mount) {
         let ino = fs.lookup(sub)?;
-        fs.chmod(ino, mode);
+        fs.chmod(ino, mode, &sched::current_cred())?;
     }
     Ok(())
 }

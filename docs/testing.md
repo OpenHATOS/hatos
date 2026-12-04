@@ -505,7 +505,7 @@ XIAO RP2040 bridge, `just smoke-pi3` runs the same verification on real silicon.
 against QEMU (`--target qemu` over USB CDC-Ethernet `-device usb-net`) and
 `just smoke-pi3-ssh` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3`) to validate green `multi-user.target`/`console.target`, pinned
-Ed25519 key-only OpenSSH, exit codes, PTY vs non-PTY `/proc/self/stat`
+Ed25519 key-only OpenSSH, hgit executable restore and stat mode on the Rust kernel, exit codes, PTY vs non-PTY `/proc/self/stat`
 `tty_nr`, interactive PTY `cd`, pipelines, 128 KiB non-PTY binary stdin/stdout
 SHA-256 round-trips, 3 concurrent SSH sessions, rejected user/key auth, and
 outbound TCP/UDP round trips.
@@ -614,7 +614,7 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 The SSH and hgit smoke checks share QEMU, SSH and readiness setup in
 `scripts/smoke_common.py`. These entry points disable Python bytecode writes for
-their shared import. `just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
+their shared import. `just smoke-hgit` boots the Linux fallback guest and runs hgit restore (including executable mode on the guest memory filesystem), rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,

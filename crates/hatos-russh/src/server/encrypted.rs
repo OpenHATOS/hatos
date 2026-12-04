@@ -767,6 +767,78 @@ mod tests {
         assert!(!handler.exec_called);
     }
 
+    // HATOS: Terminal messages wait behind data without rejecting the session.
+    #[tokio::test]
+    async fn terminal_messages_follow_queued_data() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut eof = vec![msg::CHANNEL_EOF];
+        channel.encode(&mut eof).unwrap();
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        let other = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&other).unwrap().confirmed = true;
+        let mut other_eof = vec![msg::CHANNEL_EOF];
+        other.encode(&mut other_eof).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            session.process_packet(&mut handler, &eof).await.unwrap();
+            session.process_packet(&mut handler, &eof).await.unwrap();
+            session.process_packet(&mut handler, &close).await.unwrap();
+            session.process_packet(&mut handler, &other_eof).await.unwrap();
+        }).await.unwrap();
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Eof)));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Close)));
+        assert!(receiver.recv().await.is_none());
+        assert!(!session.common.is_established_channel(channel));
+    }
+
+    // HATOS: Dropping an undrained receiver releases deferred terminal sends.
+    #[tokio::test]
+    async fn dropped_terminal_receiver_ends_task() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        let weak = sender.downgrade();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        session.deliver_terminal(channel, ChannelMsg::Eof);
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(session.terminal_tasks.is_empty());
+        drop(receiver);
+        // The detached chain must release its sender after the receiver disappears.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+
+    // HATOS: A retained receiver cannot keep detached sends alive after teardown.
+    #[tokio::test]
+    async fn session_drop_cancels_detached_terminal_chain() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        session.deliver_terminal(channel, ChannelMsg::Eof);
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut ChannelCallbackProbe::default(), &close).await.unwrap();
+        drop(session);
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv()).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn peer_close_with_queued_output_ends_channel() {
         let mut session = test_authenticated_session();
@@ -959,6 +1031,10 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: std::collections::HashMap::new(),
+            // HATOS: Track deferred terminal sends through session teardown.
+            terminal_abort: Vec::new(),
+            terminal_tasks: std::collections::HashMap::new(),
+            terminal_eof: std::collections::HashSet::new(),
             open_global_requests: std::collections::VecDeque::new(),
             kex: SessionKexState::Idle,
         }
@@ -1539,6 +1615,29 @@ async fn reply_userauth_info_response(
 }
 
 impl Session {
+    // HATOS: Queue at most EOF and CLOSE tasks per channel, preserving order.
+    fn deliver_terminal(&mut self, channel: ChannelId, message: ChannelMsg) {
+        self.terminal_abort.retain(|task| !task.is_finished());
+        let Some(sender) = self.channels.get(&channel).map(|c| (**c).clone()) else { return };
+        let previous = self.terminal_tasks.remove(&channel);
+        if previous.is_none() {
+            match sender.try_send(message) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => {
+                    self.terminal_tasks.insert(channel, tokio::spawn(async move { let _ = sender.send(message).await; }));
+                }
+            }
+        } else {
+            self.terminal_tasks.insert(channel, tokio::spawn(async move {
+                if let Some(previous) = previous { let _ = previous.await; }
+                let _ = sender.send(message).await;
+            }));
+        }
+        if let Some(task) = self.terminal_tasks.get(&channel) {
+            self.terminal_abort.push(task.abort_handle());
+        }
+    }
+
     async fn server_read_authenticated<H: Handler + Send, R: Reader>(
         &mut self,
         handler: &mut H,
@@ -1560,10 +1659,10 @@ impl Session {
                 // Forward the close to the channel before removing it, so that
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
-                if let Some(chan) = self.channels.get(&channel_num) {
-                    // HATOS: A full request queue must not block channel close.
-                    request_queue_result(chan.try_send(ChannelMsg::Close))?
-                }
+                // HATOS: Detach the final ordered delivery before invoking the close callback.
+                self.deliver_terminal(channel_num, ChannelMsg::Close);
+                self.terminal_tasks.remove(&channel_num);
+                self.terminal_eof.remove(&channel_num);
                 self.channels.remove(&channel_num);
                 debug!("handler.channel_close {channel_num:?}");
                 handler.channel_close(channel_num, self).await
@@ -1574,10 +1673,9 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
-                if let Some(chan) = self.channels.get(&channel_num) {
-                    // HATOS: A full request queue must not block EOF handling.
-                    request_queue_result(chan.try_send(ChannelMsg::Eof))?
-                }
+                // HATOS: Ignore duplicate EOF to bound queued terminal tasks.
+                if !self.terminal_eof.insert(channel_num) { return Ok(()); }
+                self.deliver_terminal(channel_num, ChannelMsg::Eof);
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
             }

@@ -165,10 +165,10 @@ impl Worktree {
         use rustix::fs::{Mode, OFlags, mkdirat, openat};
         validate_tree_path(rel)?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut fds = vec![openat(&self.0, ".", flags, Mode::empty())?];
+        let mut fds = Vec::new();
         let parts: Vec<_> = rel.split('/').collect();
         for part in &parts[..parts.len() - 1] {
-            let parent = fds.last().unwrap();
+            let parent = fds.last().unwrap_or(&self.0);
             let fd = match openat(parent, *part, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(rustix::io::Errno::NOENT) if create => {
@@ -196,7 +196,7 @@ impl Worktree {
         let Some(fds) = self.parents(rel, false)? else {
             return Ok(Entry::Missing);
         };
-        let parent = fds.last().unwrap();
+        let parent = fds.last().unwrap_or(&self.0);
         let leaf = rel.rsplit('/').next().unwrap();
         let stat = match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => stat,
@@ -218,7 +218,7 @@ impl Worktree {
             .parents(rel, false)?
             .ok_or_else(|| Error::msg("missing directory"))?;
         let fd = openat(
-            fds.last().unwrap(),
+            fds.last().unwrap_or(&self.0),
             rel.rsplit('/').next().unwrap(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -238,7 +238,7 @@ impl Worktree {
             return Ok(false);
         };
         match statat(
-            fds.last().unwrap(),
+            fds.last().unwrap_or(&self.0),
             rel.rsplit('/').next().unwrap(),
             AtFlags::SYMLINK_NOFOLLOW,
         ) {
@@ -283,7 +283,7 @@ impl Worktree {
             validate_symlink(&blob.data)?;
         }
         let fds = self.parents(rel, true)?.unwrap();
-        let parent = fds.last().unwrap();
+        let parent = fds.last().unwrap_or(&self.0);
         let leaf = rel.rsplit('/').next().unwrap();
         // Stage replacements in the same directory so failed writes preserve the leaf.
         let temp = if replace {
@@ -374,9 +374,9 @@ impl Worktree {
             .parents(target, false)?
             .ok_or_else(|| Error::msg("destination directory does not exist"))?;
         rustix::fs::renameat(
-            from.last().unwrap(),
+            from.last().unwrap_or(&self.0),
             source.rsplit('/').next().unwrap(),
-            to.last().unwrap(),
+            to.last().unwrap_or(&self.0),
             target.rsplit('/').next().unwrap(),
         )?;
         Ok(())
@@ -389,15 +389,16 @@ impl Worktree {
         };
         let parts: Vec<_> = rel.split('/').collect();
         match unlinkat(
-            fds.last().unwrap(),
+            fds.last().unwrap_or(&self.0),
             parts[parts.len() - 1],
             AtFlags::empty(),
         ) {
             Ok(()) | Err(rustix::io::Errno::NOENT) => {}
             Err(e) => return Err(e.into()),
         }
-        for i in (0..fds.len() - 1).rev() {
-            if unlinkat(&fds[i], parts[i], AtFlags::REMOVEDIR).is_err() {
+        for i in (0..fds.len()).rev() {
+            let parent = if i == 0 { &self.0 } else { &fds[i - 1] };
+            if unlinkat(parent, parts[i], AtFlags::REMOVEDIR).is_err() {
                 break;
             }
         }
@@ -410,7 +411,7 @@ impl Worktree {
             return Ok(());
         };
         unlinkat(
-            fds.last().unwrap(),
+            fds.last().unwrap_or(&self.0),
             rel.rsplit('/').next().unwrap(),
             AtFlags::REMOVEDIR,
         )?;
@@ -587,6 +588,18 @@ mod tests {
             b"outside"
         );
         assert!(!root.path().join("target").exists());
+    }
+
+    #[test]
+    fn root_is_borrowed_and_nested_parents_are_opened_once() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        let tree = Worktree::open(root.path()).unwrap();
+        assert!(tree.parents("file", false).unwrap().unwrap().is_empty());
+        assert_eq!(tree.parents("a/b/file", false).unwrap().unwrap().len(), 2);
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        tree.remove_and_prune("file").unwrap();
+        assert!(!root.path().join("file").exists());
     }
 
     #[test]
