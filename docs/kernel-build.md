@@ -369,8 +369,11 @@ include:
 - **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
   volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
   committed transactions, collects revokes, then replays and flushes the home
-  blocks. It supports plain v2 journal records and checksum v3. A replay error
-  preserves the journal for another recovery attempt. A read-only device
+  blocks. It supports plain v2 journal records and checksum v3. Replaying the
+  internal journal requires the volume UUID to match, and descriptor tags must
+  use the 32-bit HATOS format. Primary superblock replay preserves the reserved
+  bytes around it and the volume geometry. A replay error preserves the journal
+  for another recovery attempt. A read-only device
   requires `ro,norecovery` to mount a dirty volume without replay. A pending
   orphan list requires Linux to finish recovery. The Rust driver currently
   rejects read/write mounts.

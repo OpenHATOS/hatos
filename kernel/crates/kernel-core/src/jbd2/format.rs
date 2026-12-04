@@ -12,6 +12,8 @@ const CSUM_V3: u32 = 0x10;
 const REVOKE_FEATURE: u32 = 1;
 const SUPER_CHECKSUM: usize = 252;
 const COMMIT_HEADER_SIZE: usize = 64;
+// The checksum array starts at byte 16 and contains eight 32-bit words.
+const COMMIT_SECONDS: usize = 16 + 8 * 4;
 const ZEROES: Block = [0; BLOCK_SIZE];
 
 pub(super) const DESCRIPTOR: u32 = 1;
@@ -26,6 +28,7 @@ pub(super) struct Super {
     pub start: u32,
     pub head: u32,
     checksummed: bool,
+    pub uuid: [u8; 16],
     seed: u32,
 }
 
@@ -74,6 +77,7 @@ impl Super {
                 first
             },
             checksummed,
+            uuid: raw[48..64].try_into().unwrap(),
             seed: crc32c_raw(!0, &raw[48..64]),
         })
     }
@@ -105,12 +109,14 @@ impl Super {
         core::iter::from_fn(move || {
             let record = remaining.get(..size)?;
             let flags = if size == 16 {
-                be32(record, 4) & 0xffff
+                be32(record, 4)
             } else {
                 u32::from(be16(record, 6))
             };
             let tag = Tag {
                 home: be32(record, 0),
+                // The accepted journal profile has no deleted tags or high addresses.
+                supported: flags & !(1 | 2 | 8) == 0 && (size != 16 || be32(record, 8) == 0),
                 escaped: flags & 1 != 0,
                 checksum: if size == 16 { be32(record, 12) } else { 0 },
             };
@@ -159,6 +165,7 @@ impl Super {
 
 pub(super) struct Tag {
     pub home: u32,
+    pub supported: bool,
     pub escaped: bool,
     checksum: u32,
 }
@@ -183,5 +190,22 @@ pub(super) fn be32(bytes: &[u8], at: usize) -> u32 {
 }
 
 pub(super) fn commit_time(bytes: &Block) -> u64 {
-    u64::from_be_bytes(bytes[48..56].try_into().unwrap())
+    u64::from_be_bytes(
+        bytes[COMMIT_SECONDS..COMMIT_SECONDS + 8]
+            .try_into()
+            .unwrap(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BLOCK_SIZE, commit_time};
+
+    #[test]
+    fn commit_time_follows_all_eight_checksum_words() {
+        let mut bytes = [0; BLOCK_SIZE];
+        bytes[40..48].fill(0xff);
+        bytes[48..56].copy_from_slice(&1_766_000_000u64.to_be_bytes());
+        assert_eq!(commit_time(&bytes), 1_766_000_000);
+    }
 }
