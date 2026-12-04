@@ -40,6 +40,7 @@ export component App inherits Window {
     in-out property <string> note: "";
     in property <string> details;
     in property <bool> files-searching;
+    in-out property <string> files-path: "/";
     in property <string> big-value;
     in-out property <string> running-snapshot;
     in-out property <string> launch-status: "Choose an app. Scroll down for more.";
@@ -166,7 +167,7 @@ export component App inherits Window {
                     path-input := TextInput {
                         init => { self.focus(); }
                         x: 12px; width: parent.width - 24px; height: parent.height;
-                        text: "/"; color: #e1eaf0; font-size: 18px;
+                        text <=> root.files-path; color: #e1eaf0; font-size: 18px;
                         single-line: true; vertical-alignment: center; read-only: root.files-searching;
                         accepted => { root.browse(self.text, query-input.text); }
                     }

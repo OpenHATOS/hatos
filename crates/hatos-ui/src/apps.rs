@@ -1,12 +1,9 @@
 //! Application roles and launcher control; display transport remains in the backend.
-use crate::{App, AppEntry};
+use crate::{App, AppEntry, env::Env};
 use slint::ComponentHandle;
-use std::{collections::BTreeMap, fs, io, os::unix::net::UnixDatagram, path::Path, rc::Rc};
+use std::{collections::BTreeMap, io, os::unix::net::UnixDatagram, path::Path, rc::Rc};
 
-pub fn request(id: &str) -> io::Result<()> {
-    request_to(Path::new("/run/hatos/launch"), id)
-}
-fn request_to(socket: &Path, id: &str) -> io::Result<()> {
+pub(crate) fn request_to(socket: &Path, id: &str) -> io::Result<()> {
     if id != "launcher" && hatos_apps::find(id).is_none() {
         return Err(io::Error::other("unknown app"));
     }
@@ -57,8 +54,8 @@ fn uptime_display(text: Option<&str>) -> String {
     text.and_then(parse_uptime)
         .map_or_else(|| "--:--:--".to_owned(), format_uptime)
 }
-pub fn entries() -> slint::ModelRc<AppEntry> {
-    let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
+pub fn entries(env: &Env) -> slint::ModelRc<AppEntry> {
+    let running = env.running();
     let values: Vec<_> = hatos_apps::APPS
         .iter()
         .map(|app| {
@@ -74,7 +71,7 @@ pub fn entries() -> slint::ModelRc<AppEntry> {
         .collect();
     Rc::new(slint::VecModel::from(values)).into()
 }
-pub fn install(app: &App, role: &str) {
+pub fn install(app: &App, role: &str, env: &Env) {
     app.set_mode(role.into());
     app.set_app_title(
         hatos_apps::find(role)
@@ -82,18 +79,20 @@ pub fn install(app: &App, role: &str) {
             .into(),
     );
     app.set_session_pid(std::process::id().to_string().into());
-    app.set_entries(entries());
+    app.set_entries(entries(env));
     let weak = app.as_weak();
+    let launch_socket = env.launch_socket();
     app.on_launch(move |id| {
         if let Some(app) = weak.upgrade() {
-            match request(&id) {
+            match request_to(&launch_socket, &id) {
                 Ok(()) => app.set_launch_status(format!("Opening {id}...").into()),
                 Err(e) => app.set_launch_status(e.to_string().into()),
             }
         }
     });
-    app.on_home(|| {
-        if let Err(e) = request("launcher") {
+    let home_socket = env.launch_socket();
+    app.on_home(move || {
+        if let Err(e) = request_to(&home_socket, "launcher") {
             eprintln!("launcher: {e}");
         }
     });
@@ -101,22 +100,22 @@ pub fn install(app: &App, role: &str) {
         app.set_details("Guest readings refresh once a second.\n\nTemperature is QEMU-emulated.\nCPU and RAM are guest resources.\n/run is a 64 MiB RAM-backed filesystem.\n\nOther apps keep running while you return to the launcher.".into());
     }
     if role == "about" {
-        app.set_details(format!("HATOS\n\nRust userspace from PID 1\nCustom Wayland compositor and Slint apps\nOne running instance per application\n\nKernel: {}\nGuest files and notes are temporary.\n\nUse Super to return without closing an app.", fs::read_to_string("/proc/version").unwrap_or_default()).into());
+        app.set_details(format!("HATOS\n\nRust userspace from PID 1\nCustom Wayland compositor and Slint apps\nOne running instance per application\n\nKernel: {}\nGuest files and notes are temporary.\n\nUse Super to return without closing an app.", env.kernel_version()).into());
     }
 }
-pub fn update(app: &App, role: &str) {
+pub fn update(app: &App, role: &str, env: &Env) {
     if role == "launcher" {
-        let snapshot = fs::read_to_string("/run/hatos/running").unwrap_or_default();
+        let snapshot = env.running();
         if app.get_running_snapshot().as_str() != snapshot {
-            app.set_entries(entries());
+            app.set_entries(entries(env));
             app.set_running_snapshot(snapshot.clone().into());
         }
-        let running = fs::read_to_string("/run/hatos/running").unwrap_or_default();
-        let rejected = fs::read_to_string("/run/hatos/rejected").unwrap_or_default();
+        let running = env.running();
+        let rejected = env.rejected();
         app.set_launch_status(launcher_status(&running, &rejected, &hatos_apps::APPS).into());
     }
     if role == "clock" {
-        let uptime = fs::read_to_string("/proc/uptime").ok();
+        let uptime = env.uptime();
         app.set_big_value(uptime_display(uptime.as_deref()).into());
     }
 }

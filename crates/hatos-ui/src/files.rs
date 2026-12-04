@@ -1,5 +1,5 @@
 //! Read-only directory browsing and background fuzzy file search.
-use crate::App;
+use crate::{App, env::Env};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::{
     error::Error,
@@ -56,8 +56,10 @@ fn search_text(result: Result<Vec<String>, Box<dyn Error>>) -> String {
     }
 }
 
-pub fn install(app: &App) {
-    app.set_details(directory("/").into());
+pub fn install(app: &App, env: &Env) {
+    let root = env.files_root.to_string_lossy();
+    app.set_files_path(root.as_ref().into());
+    app.set_details(directory(&root).into());
     let timer = Rc::new(Timer::default());
     let weak = app.as_weak();
     app.on_browse(move |path, query| {

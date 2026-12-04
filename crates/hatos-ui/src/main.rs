@@ -1,3 +1,4 @@
+mod env;
 use slint::{
     ComponentHandle,
     platform::{
@@ -126,15 +127,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             framebuffer: RefCell::new(OpenOptions::new().write(true).open("/dev/fb0")?),
         }))?;
     }
+    let env = env::Env::guest();
     let app = App::new().map_err(|e| io::Error::other(e.to_string()))?;
     let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
-    apps::install(&app, &role);
-    apps::update(&app, &role);
+    apps::install(&app, &role, &env);
+    apps::update(&app, &role, &env);
     if role == "files" {
-        files::install(&app);
+        files::install(&app, &env);
     }
     if role == "console" {
-        terminal::install(&app);
+        terminal::install(&app, &env);
     }
     let mut sampler = hatos_telemetry::Sampler::default();
     if role == "monitor" {
@@ -144,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry_timer = slint::Timer::default();
     let mut update_count = 0;
     let mut activation = wayland::activation_epoch();
+    let telemetry_env = env.clone();
     if matches!(role.as_str(), "monitor" | "clock" | "launcher") {
         telemetry_timer.start(
             slint::TimerMode::Repeated,
@@ -153,7 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !wayland::is_active() {
                         return;
                     }
-                    apps::update(&window, &role);
+                    apps::update(&window, &role, &telemetry_env);
                     if role != "monitor" {
                         return;
                     }
@@ -170,20 +173,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
                             .collect::<Vec<_>>()
                             .join("; ");
-                        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0")
-                        {
-                            let _ = writeln!(serial, "TELEMETRY UPDATE {update_count}: {report}");
-                        }
+                        telemetry_env
+                            .serial_line(&format!("TELEMETRY UPDATE {update_count}: {report}"));
                     }
                     window.set_readings(gauge_model(readings));
                 }
             },
         );
     }
-    app.on_note_edited(|text| {
-        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-            let _ = writeln!(serial, "NOTES EDIT: {} bytes", text.len());
-        }
+    app.on_note_edited(move |text| {
+        env.serial_line(&format!("NOTES EDIT: {} bytes", text.len()));
     });
     app.run().map_err(|e| io::Error::other(e.to_string()))?;
     Err(io::Error::other("GUI unexpectedly exited").into())

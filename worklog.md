@@ -1228,3 +1228,19 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+### 2026-12-04 — UI I/O seams
+
+Added an injectable UI environment for launcher state and socket paths, proc
+readings, the Files initial directory, the Console shell, and serial output.
+The guest retains its existing defaults; an unavailable serial device falls
+back to a sink. The Files text field now takes its initial path from the same
+environment as its listing, and Console retries keep the configured shell.
+The three new environment tests initially failed to compile because `Env` did
+not exist; after implementation all 59 `hatos-ui` tests passed. GUI smoke and
+full project verification were started to check the guest and workspace.
+
+Verification completed: `just check` passed (1,074 userspace tests passed, one
+skipped; 44 kernel-core tests passed). `just smoke-gui` passed on QEMU with a
+1024×768 RGB565 framebuffer and launcher rendering (194 colors, 327 mint and
+132 text pixels).

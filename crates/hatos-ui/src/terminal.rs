@@ -1,5 +1,5 @@
 //! Persistent local Brush session and VT screen for the graphical Console.
-use crate::App;
+use crate::{App, env::Env};
 use nix::{fcntl, libc, pty};
 use slint::ComponentHandle;
 use std::{
@@ -8,6 +8,7 @@ use std::{
     io::{self, Read, Write},
     num::NonZeroU16,
     os::{fd::AsFd, unix::process::CommandExt},
+    path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     rc::Rc,
     time::Duration,
@@ -24,6 +25,7 @@ thread_local! {
 struct Console {
     window: slint::Weak<App>,
     session: Option<Session>,
+    shell: PathBuf,
 }
 
 trait ShellProcess {
@@ -53,7 +55,7 @@ impl Session {
         unsafe_code,
         reason = "Acquire the controlling terminal in the forked child"
     )]
-    fn start() -> io::Result<Self> {
+    fn start(shell: &Path) -> io::Result<Self> {
         let size = pty::Winsize {
             ws_row: ROWS.get(),
             ws_col: COLS.get(),
@@ -69,14 +71,14 @@ impl Session {
             fcntl::FcntlArg::F_SETFL(fcntl::OFlag::O_NONBLOCK),
         )?;
         let slave = File::from(pty.slave);
-        let mut command = Command::new("/bin/brush");
+        let mut command = Command::new(shell);
         command
             .args(["--noprofile", "--norc", "--no-config", "--input-backend=vt"])
             .env("TERM", "vt100")
             .env("PATH", "/bin")
             .env("HOME", "/")
             .env("USER", "hatos")
-            .env("SHELL", "/bin/brush")
+            .env("SHELL", shell)
             .env("PS1", "hatos> ")
             .env("HISTFILE", "")
             .current_dir("/")
@@ -155,7 +157,7 @@ impl<M: Read + Write, C: ShellProcess> Drop for Session<M, C> {
 impl Console {
     fn start(&mut self, app: &App) {
         app.set_cursor_visible(false);
-        match Session::start() {
+        match Session::start(&self.shell) {
             Ok(session) => {
                 self.session = Some(session);
                 app.set_terminal_rows(slint::ModelRc::default());
@@ -275,11 +277,12 @@ fn read_screen(session: &mut Session, app: &App) -> io::Result<bool> {
     })
 }
 
-pub fn install(app: &App) {
+pub fn install(app: &App, env: &Env) {
     CONSOLE.with_borrow_mut(|slot| {
         let mut console = Console {
             window: app.as_weak(),
             session: None,
+            shell: env.shell.clone(),
         };
         console.start(app);
         *slot = Some(console);
