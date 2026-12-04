@@ -70,6 +70,24 @@ impl Journal {
     }
 }
 
+pub fn import_stage1(manager: &super::services::Manager, path: &std::path::Path) {
+    let records = match std::fs::read_to_string(path) {
+        Ok(records) => records,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!("HATOS stage-1 journal: {error}");
+            return;
+        }
+    };
+    if let Err(error) = std::fs::remove_file(path) {
+        eprintln!("HATOS stage-1 journal: {error}");
+        return;
+    }
+    for line in records.lines() {
+        manager.system_event(line);
+    }
+}
+
 pub struct Capture {
     reader: UnixStream,
     stream: &'static str,
@@ -191,4 +209,27 @@ mod tests {
         assert!(empty.entries.is_empty());
         assert_eq!(empty.cursor, empty.latest);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage_one_records_are_imported_once() {
+    let runtime = tempfile::tempdir().unwrap();
+    let path = runtime.path().join("stage1.log");
+    let manager = super::services::Manager::new(std::collections::BTreeMap::new(), runtime.path());
+    import_stage1(&manager, &path);
+    assert_eq!(manager.journal.lock().unwrap().latest(), 0);
+    std::fs::write(&path, "Root mounted\nPreflight passed\n").unwrap();
+    import_stage1(&manager, &path);
+    import_stage1(&manager, &path);
+    assert!(!path.exists());
+    let journal = manager.journal.lock().unwrap();
+    let entries = journal.page(0, None, 10).entries;
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>(),
+        ["Root mounted", "Preflight passed"]
+    );
 }

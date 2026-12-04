@@ -1,0 +1,6 @@
+description = "Interactive diagnostic console"
+[service]
+exec = ["/bin/hatos-console"]
+kind = "simple"
+restart = "always"
+console = true

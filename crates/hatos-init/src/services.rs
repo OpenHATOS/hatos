@@ -6,9 +6,9 @@ use crate::{
 use hatos_service::{Kind, Request, Response, Restart, Status, Unit};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io,
+    fs, io,
     os::unix::{net::UnixDatagram, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -53,6 +53,9 @@ pub struct Manager {
     pub journal: Arc<Mutex<Journal>>,
     shutting_down: bool,
     reboot_requested: bool,
+    degraded: BTreeMap<String, String>,
+    degraded_file: Option<PathBuf>,
+    degraded_dirty: bool,
 }
 impl Manager {
     pub fn new(definitions: BTreeMap<String, Unit>, runtime: &Path) -> Self {
@@ -88,8 +91,51 @@ impl Manager {
             journal: Arc::new(Mutex::new(Journal::default())),
             shutting_down: false,
             reboot_requested: false,
+            degraded: BTreeMap::new(),
+            degraded_file: None,
+            degraded_dirty: false,
         }
     }
+    pub fn publish_degraded_to(&mut self, path: &Path) {
+        self.degraded_file = Some(path.to_owned());
+        self.degraded_dirty = true;
+    }
+
+    fn update_degraded(&mut self) {
+        let Some(path) = &self.degraded_file else {
+            return;
+        };
+        let mut events = Vec::new();
+        self.degraded.retain(|name, _| {
+            let unit = &self.units[name];
+            if unit.state == State::Active {
+                events.push(format!("{name} recovered"));
+                self.degraded_dirty = true;
+                return false;
+            }
+            self.degraded_dirty |= !unit.desired;
+            unit.desired
+        });
+        for (name, unit) in &self.units {
+            if unit.desired && unit.state == State::Failed && !self.degraded.contains_key(name) {
+                self.degraded
+                    .insert(name.clone(), unit.detail.replace(['\r', '\n'], " "));
+                self.degraded_dirty = true;
+                events.push(format!("{name} failed; {} continues degraded", self.target));
+            }
+        }
+        for event in events {
+            self.system_event(&event);
+            eprintln!("HATOS {event}");
+        }
+        if self.degraded_dirty {
+            match write_degraded(path, &self.degraded) {
+                Ok(()) => self.degraded_dirty = false,
+                Err(error) => eprintln!("HATOS degraded status: {error}"),
+            }
+        }
+    }
+
     pub fn shutdown_complete(&self) -> bool {
         self.shutting_down && self.units.values().all(|runtime| runtime.pid.is_none())
     }
@@ -367,6 +413,7 @@ impl Manager {
                 }
             }
         }
+        self.update_degraded();
     }
     pub fn exited(&mut self, pid: u32, status: ExitStatus) {
         for (name, runtime) in &mut self.units {
@@ -411,6 +458,26 @@ impl Manager {
         }
     }
 }
+fn write_degraded(path: &Path, failed: &BTreeMap<String, String>) -> io::Result<()> {
+    use std::fmt::Write as _;
+    if failed.is_empty() {
+        return match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut contents = String::new();
+    for (unit, detail) in failed {
+        writeln!(contents, "{unit}: {detail}").expect("write to String");
+    }
+    let staging = path.with_extension("tmp");
+    fs::write(&staging, contents)?;
+    fs::rename(staging, path)
+}
+
 fn stop(runtime: &mut Runtime) {
     if runtime.state == State::Stopping {
         return;
@@ -605,6 +672,56 @@ mod tests {
             ),
         ])
     }
+    #[test]
+    fn lost_storage_settles_ordering_and_keeps_the_graphical_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hatos/degraded");
+        let mut manager = manager().unwrap();
+        manager.publish_degraded_to(&file);
+        manager.activate("graphical.target", true).unwrap();
+        manager.units.get_mut("network.service").unwrap().state = State::Active;
+        assert!(!manager.ordered("compositor.service"));
+        assert!(!manager.ordered("sshd.service"));
+
+        let storage = manager.units.get_mut("storage.service").unwrap();
+        storage.detail = "test storage failure\nnext line".into();
+        storage.state = State::Failed;
+        manager.update_degraded();
+        manager.update_degraded();
+        assert!(manager.ordered("compositor.service"));
+        assert!(manager.ordered("sshd.service"));
+        assert!(manager.required_active("compositor.service"));
+        assert!(manager.units["compositor.service"].desired);
+        assert!(!manager.required_active("multi-user.target"));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "storage.service: test storage failure next line\n"
+        );
+
+        assert!(request(&mut manager, "restart", Some("storage.service")).ok);
+        manager.update_degraded();
+        assert!(
+            file.exists(),
+            "the failure must stay visible until the retry succeeds"
+        );
+        manager.units.get_mut("storage.service").unwrap().state = State::Active;
+        manager.update_degraded();
+        assert!(!file.exists());
+        let journal = manager.journal.lock().unwrap().page(0, None, 20);
+        let messages: Vec<_> = journal
+            .entries
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "storage.service failed; graphical.target continues degraded",
+                "storage.service recovered",
+            ]
+        );
+    }
+
     mod positive {
         use super::*;
         #[test]
@@ -688,7 +805,7 @@ mod tests {
             m.activate("graphical.target", true).unwrap();
             let all = request(&mut m, "status", None);
             assert!(all.ok);
-            assert_eq!(all.units.len(), 7);
+            assert_eq!(all.units.len(), 8);
             assert!(all.message.contains("target=graphical.target"));
             let one = request(&mut m, "status", Some("sshd.service"));
             assert!(one.ok);

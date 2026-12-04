@@ -23,11 +23,12 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 
 | Unit | Role / requirements |
 | --- | --- |
+| `storage.service` | One-shot fstab mounts and swap activation |
 | `network.service` | One-shot static IPv4 configuration; remains active after success |
 | `sshd.service` | Ready-notifying Rust SSH daemon; requires successful network configuration |
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
-| `multi-user.target` | Network and SSH, without a local UI |
+| `multi-user.target` | Storage, network and SSH |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 
@@ -41,6 +42,54 @@ The explicit boot argument is `hatos.target=graphical.target`,
 `hatos.gui=1` selects `graphical.target`; absent that flag, the default
 is `console.target`. An explicit target takes precedence. The standard
 [host commands](commands.md) keep working.
+
+## SD root handoff and recovery
+
+PID 1 accepts `hatos.root=LABEL=hatos-root` or a `/dev/...` block path. It
+waits up to ten seconds for the device and mounts the ext4 root read-only at
+`/sysroot`. Before switching, it checks the boot directories, fstab, service
+definitions, and executable files required by the requested target and the
+console. Boot-critical symlinks in the image point to relative paths within the
+root.
+
+PID 1 moves `/dev`, `/proc`, `/sys`, and `/run` into the new root, then
+calls `pivot_root`. If a step fails before the pivot, PID 1 reverses completed
+moves, unmounts the new root, and activates `console.target` from the
+initramfs. If rollback or manager startup fails, PID 1 supervises a shell
+directly using the saved or inherited console descriptors. A full test
+initramfs carries `/etc/hatos/full-system`, so the regular test recipes still
+start the requested target when `hatos.root=` is absent.
+
+After a successful pivot, PID 1 detaches the old initramfs and re-executes
+`/sbin/init --switched-root`. The second stage reuses the virtual mounts and
+imports the early boot record into the service journal. If exec fails, the
+original PID 1 continues in place on the new root.
+
+`just smoke-linux-root-handoff` exercises this path with the Linux fallback and
+a disposable SD image. The normal boot recipes still load the full initramfs.
+
+### Persistent mounts and degraded sessions
+
+`storage.service` runs `hatos-mount` after the boot target is selected. On
+the SD root it mounts `/data`, binds the persistent directories, and starts
+swap. The full test initramfs has no fstab, so the service exits successfully
+without mounting anything. The minimal recovery unit set contains only the
+local console.
+
+The compositor, console, and SSH server wait for storage to finish or
+exhaust its retries. If storage fails, the session starts with the read-only
+root and temporary files under `/tmp`. The multi-user target reports its
+unmet storage dependency, and PID 1 publishes the failure in
+`/run/hatos/degraded`. The launcher displays the storage status. Use
+`hatosctl status storage.service` to inspect it and
+`hatosctl restart storage.service` to retry. The record clears after a
+successful retry.
+
+On an SD-root reboot or poweroff, PID 1 stops the services and reaps
+remaining guest processes. It deactivates swap, removes the data binds and
+other storage mounts, and syncs before asking the kernel to reboot or power
+off. It records the userspace teardown result before the shutdown-complete
+journal entry and keeps the shutdown moving if an individual operation fails.
 
 ## Manage services inside HATOS
 
