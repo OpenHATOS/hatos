@@ -227,6 +227,24 @@ leaving `linux/` untouched. Its current tested capabilities include:
   (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
   across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
 
+- **Onboard Wi-Fi Bringup (Phase 4 WIP — physical Raspberry Pi 3 B CYW43438 SDIO):**
+  Arasan SDHCI SDIO host controller (`drivers/sdio.rs`, `0x3f30_0000`,
+  `EXPGPIO_WL_ON = 129` power-on, GPIO34–39 `Alt3` `SD1_*`, 4-bit 25 MHz,
+  `CMD5`/`CMD3`/`CMD7`/`CMD52`/`CMD53`) and CYW43438 `FullMAC` driver
+  (`drivers/cyw43.rs`, backplane windowing, 512 KiB SOCSRAM Bank 3 wake,
+  firmware + NVRAM footer + `clmload` CLM blob download from
+  `/lib/firmware/brcm/`, SDPCM/CDC/BDC framing, `escan` & WPA2-PSK control via
+  `/dev/wifi`, `/proc/wifi`, and secondary `smoltcp` `wlan0` interface at
+  `/sys/class/net/wlan0` and `/proc/net/ip`). **Tested on Pi 3 B silicon so
+  far:** SDIO enumeration (`rca=0x1`, 4-bit 25 MHz), chip detection
+  (`0xa9a6` rev 1), full firmware + NVRAM + CLM download, Function 2 ready,
+  factory Wi-Fi MAC (`b8:27:eb:5a:0a:7b`) and firmware version readback
+  (`wl0: Mar 30 2021 01:12:21 version 7.45.98.118`), and `/proc/wifi` +
+  `/sys/class/net/wlan0` + `/proc/net/ip` exposure alongside `eth0` and
+  `/data`. **Next / remaining:** verify async `I_HMB_FRAME_IND` RX event
+  delivery for live 2.4 GHz `escan` results, WPA2-PSK association, and `wlan0`
+  DHCPv4/ping/SSH.
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).

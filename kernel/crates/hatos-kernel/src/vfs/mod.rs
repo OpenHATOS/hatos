@@ -214,6 +214,7 @@ pub enum FileObject {
         offset: usize,
     },
     Audio,
+    Wifi,
     Evdev {
         index: u8,
     },
@@ -291,6 +292,7 @@ impl Drop for FileObject {
             | Self::Tty1
             | Self::Framebuffer { .. }
             | Self::Audio
+            | Self::Wifi
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::FatFile { .. }
@@ -436,6 +438,18 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
     if abs_path == "/proc/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if abs_path == "/proc/wifi" {
+        let data = drivers::cyw43::status_text().into_bytes();
+        let stat = synthetic_stat(13, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -690,6 +704,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "storage".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 13,
+                name: "wifi".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -778,10 +797,15 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
 }
 
 fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
-    let net_entries: &[(&str, u8)] = if net::has_eth0() {
-        &[("lo", d_type::DT_DIR), ("eth0", d_type::DT_DIR)]
-    } else {
-        &[("lo", d_type::DT_DIR)]
+    let net_entries: &[(&str, u8)] = match (net::has_eth0(), net::has_wlan0()) {
+        (true, true) => &[
+            ("lo", d_type::DT_DIR),
+            ("eth0", d_type::DT_DIR),
+            ("wlan0", d_type::DT_DIR),
+        ],
+        (true, false) => &[("lo", d_type::DT_DIR), ("eth0", d_type::DT_DIR)],
+        (false, true) => &[("lo", d_type::DT_DIR), ("wlan0", d_type::DT_DIR)],
+        (false, false) => &[("lo", d_type::DT_DIR)],
     };
     let class_entries: &[(&str, u8)] = if drivers::hid::is_enabled() {
         &[
@@ -798,6 +822,7 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
         "/class/net" => Some(net_entries),
         "/class/net/lo" => Some(&[]),
         "/class/net/eth0" if net::has_eth0() => Some(&[]),
+        "/class/net/wlan0" if net::has_wlan0() => Some(&[]),
         "/class/input" if drivers::hid::is_enabled() => {
             Some(&[("event0", d_type::DT_DIR), ("event1", d_type::DT_DIR)])
         }
@@ -932,6 +957,13 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            if drivers::cyw43::is_ready() {
+                entries.push(DirEntry {
+                    ino: 11,
+                    name: "wifi".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
                     ino: 6,
@@ -990,6 +1022,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
             }
         }
         "/audio" if drivers::audio::is_ready() => Ok(OpenFile::new(FileObject::Audio, flags)),
+        "/wifi" if drivers::cyw43::is_ready() => Ok(OpenFile::new(FileObject::Wifi, flags)),
         "/input" => {
             let mut entries = Vec::from([
                 DirEntry {
@@ -1073,6 +1106,15 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
+    if abs_path == "/proc/wifi" {
+        let data = drivers::cyw43::status_text();
+        return Ok(synthetic_stat(
+            13,
+            3,
+            file_mode::S_IFREG | 0o444,
+            data.len(),
+        ));
+    }
     if let Some(rel) = strip_data_path(abs_path) {
         return drivers::sdhost::stat(rel);
     }
@@ -1135,6 +1177,9 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/class/net/eth0" if net::has_eth0() => {
                 Ok(synthetic_stat(2, 4, file_mode::S_IFDIR | 0o555, 0))
             }
+            "/class/net/wlan0" if net::has_wlan0() => {
+                Ok(synthetic_stat(4, 4, file_mode::S_IFDIR | 0o555, 0))
+            }
             "/class/input"
             | "/class/input/event0"
             | "/class/input/event1"
@@ -1177,6 +1222,11 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/audio" if drivers::audio::is_ready() => {
                 let mut st = synthetic_stat(10, 5, file_mode::S_IFCHR | 0o666, 0);
                 st.st_rdev = (14 << 8) | 4;
+                Ok(st)
+            }
+            "/wifi" if drivers::cyw43::is_ready() => {
+                let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
+                st.st_rdev = (10 << 8) | 0xc8;
                 Ok(st)
             }
             "/input/event0" if drivers::hid::is_enabled() => {
@@ -1555,6 +1605,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (14 << 8) | 4;
             Ok(st)
         }
+        FileObject::Wifi => {
+            let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
+            st.st_rdev = (10 << 8) | 0xc8;
+            Ok(st)
+        }
         FileObject::Evdev { index } => {
             let mut st = synthetic_stat(20 + u64::from(*index), 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
@@ -1634,6 +1689,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Tty1
         | FileObject::Framebuffer { .. }
         | FileObject::Audio
+        | FileObject::Wifi
         | FileObject::MemFile { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
@@ -1763,7 +1819,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 let n = drivers::pl011::read_rx(dst);
                 if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
-            FileObject::Null | FileObject::Tty1 | FileObject::Audio => Ok(0),
+            FileObject::Null | FileObject::Tty1 | FileObject::Audio | FileObject::Wifi => Ok(0),
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::read_at(*offset, dst);
                 *offset += n;
@@ -1820,6 +1876,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
     enum FastWrite {
         Console,
         Audio,
+        Wifi,
         Inet(Arc<SpinLock<InetSocket>>),
         Fat(String, usize),
     }
@@ -1828,6 +1885,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         match &*guard {
             FileObject::Console => Some(FastWrite::Console),
             FileObject::Audio => Some(FastWrite::Audio),
+            FileObject::Wifi => Some(FastWrite::Wifi),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
             FileObject::FatFile { rel_path, offset } => {
                 Some(FastWrite::Fat(rel_path.clone(), *offset))
@@ -1842,6 +1900,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(src.len())
             }
             FastWrite::Audio => drivers::audio::try_write_pcm(src),
+            FastWrite::Wifi => drivers::cyw43::write_control(src),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
             FastWrite::Fat(rel, off) => {
                 let n = drivers::sdhost::write_file(&rel, off, src)?;
@@ -1862,6 +1921,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         match &mut *obj {
             FileObject::Console
             | FileObject::Audio
+            | FileObject::Wifi
             | FileObject::InetSocket(_)
             | FileObject::FatFile { .. } => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),

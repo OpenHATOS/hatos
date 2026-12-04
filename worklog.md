@@ -874,3 +874,40 @@ Phase 4 onboard Wi-Fi:
     binary blob, executed a **real BCM2835 watchdog reboot** (confirming
     `bootcode.bin`/`start.elf`/`kernel8.img` booted cleanly untouched), and
     verified both files persisted intact after reboot!
+
+
+---
+
+## 2026-12-03 20:31 EST — Phase 4 WIP Checkpoint: CYW43438 SDIO Enumeration, Firmware/NVRAM/CLM Boot & `wlan0` Interface
+
+Committed checkpoint of Phase 4 onboard Raspberry Pi 3 B Wi-Fi bringup (running
+concurrently with BCM2835 SDHOST `/data`, PWM `/dev/audio`, USB Ethernet `eth0`,
+and Wayland GUI):
+
+- **Implemented (`drivers/sdio.rs`, `drivers/cyw43.rs`, `net/mod.rs`, `vfs/mod.rs`, `scripts/build-rust-kernel.sh`):**
+  - Arasan SDHCI (`0x3f30_0000`) SDIO host driver powering CYW43438 via
+    `EXPGPIO_WL_ON (129)` and muxing GPIO34–39 to `Alt3` (`SD1_*`, 4-bit 25 MHz),
+    implementing `CMD5`, `CMD3`, `CMD7`, `CMD52`, and `CMD53` byte/block I/O.
+  - CYW43438 (`BCM43430`, `0xA9A6`) FullMAC driver with 32 KiB backplane
+    windowing, ARM Cortex-M3 / SOCSRAM Bank 3 reset (`BANKX_IDX=3, BANKX_PDA=0`),
+    firmware (`brcmfmac43430-sdio.bin`, 419,798 B) + NVRAM footer
+    (`brcmfmac43430-sdio.txt`) download into 512 KiB SOCSRAM, CLM blob upload
+    (`clmload`), SDPCM/CDC IOCTL/IOVAR engine, active `escan`, FullMAC WPA2-PSK
+    `join` via `/dev/wifi`, `/proc/wifi` status, and BDC v2 Ethernet TX/RX wired
+    to a second `smoltcp` IPv4 + DHCPv4 stack (`wlan0`, `/sys/class/net/wlan0`,
+    `/proc/net/ip`).
+  - `scripts/build-rust-kernel.sh` optionally packs `build/firmware/brcm/*` into
+    `/lib/firmware/brcm/` when staged on the build host.
+- **Verified on physical Pi 3 B silicon:**
+  - `sdio: Arasan SDHCI v2 ready (base_clk=200 MHz rca=0x1 4-bit 25 MHz)`
+  - `cyw43: detected chip_id=0xa9a6 rev=1`
+  - `cyw43: wlan0 ready chip=0xa9a6 mac=b8:27:eb:5a:0a:7b fw="wl0: Mar 30 2021 01:12:21 version 7.45.98.118 (7d96287 CY) FWID 01-32059766"`
+  - Verified `/proc/wifi`, `/proc/net/ip`, and `/sys/class/net/{lo,eth0,wlan0}`
+    over SSH alongside active `eth0` and `/data`.
+- **In progress / next:**
+  - Initial `poll_rx` gated only on `CCCR_INT_PENDING & 0x04` missed Function 1's
+    `SDIO_INTSTATUS` `I_HMB_FRAME_IND` (bit 6), while removing the gate caused
+    `cmd53_read` on an empty F2 FIFO to stall `net::poll_periodic()`. Updated
+    `poll_rx()` to gate on `CCCR_INT_PENDING & 0x06` + `SDIO_INTSTATUS & (1<<6)`
+    before reading F2; next step is redeploying and verifying live 2.4 GHz
+    `escan` SSID results, WPA2-PSK association, and `wlan0` DHCP/ping/SSH.

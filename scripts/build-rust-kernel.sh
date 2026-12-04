@@ -88,6 +88,19 @@ file /etc/hatos/syslog/client.pem $tls/client.pem 600 0 0
 file /etc/hatos/syslog/client.key $tls/client.key 600 0 0
 LIST
 fi
+if [[ -f "$root/build/firmware/brcm/brcmfmac43430-sdio.bin" && -f "$root/build/firmware/brcm/brcmfmac43430-sdio.txt" ]]; then
+    cat >> "$root/build/initramfs.list" <<LIST
+dir /lib 755 0 0
+dir /lib/firmware 755 0 0
+dir /lib/firmware/brcm 755 0 0
+file /lib/firmware/brcm/brcmfmac43430-sdio.bin $root/build/firmware/brcm/brcmfmac43430-sdio.bin 644 0 0
+file /lib/firmware/brcm/brcmfmac43430-sdio.txt $root/build/firmware/brcm/brcmfmac43430-sdio.txt 644 0 0
+LIST
+    if [[ -f "$root/build/firmware/brcm/brcmfmac43430-sdio.clm_blob" ]]; then
+        printf 'file /lib/firmware/brcm/brcmfmac43430-sdio.clm_blob %s 644 0 0\n' \
+            "$root/build/firmware/brcm/brcmfmac43430-sdio.clm_blob" >> "$root/build/initramfs.list"
+    fi
+fi
 
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 

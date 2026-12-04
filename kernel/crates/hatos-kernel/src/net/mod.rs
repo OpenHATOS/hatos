@@ -26,6 +26,7 @@ const POLL_INTERVAL_NS: u64 = 5_000_000; // 5 ms background poll interval
 
 enum NetDevice {
     Smsc,
+    Wlan,
     Loopback(VecDeque<Vec<u8>>),
 }
 
@@ -53,6 +54,9 @@ impl TxToken for NetTxToken<'_> {
             NetDevice::Smsc => {
                 let _ = drivers::smsc95xx::send_frame(&buf);
             }
+            NetDevice::Wlan => {
+                let _ = drivers::cyw43::transmit_frame(&buf);
+            }
             NetDevice::Loopback(queue) => {
                 if queue.len() < 64 {
                     queue.push_back(buf);
@@ -70,6 +74,7 @@ impl Device for NetDevice {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = match self {
             Self::Smsc => drivers::smsc95xx::recv_frame()?,
+            Self::Wlan => drivers::cyw43::pop_rx_frame()?,
             Self::Loopback(queue) => queue.pop_front()?,
         };
         Some((NetRxToken(frame), NetTxToken(self)))
@@ -78,6 +83,7 @@ impl Device for NetDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         match self {
             Self::Smsc if !drivers::smsc95xx::is_present() => None,
+            Self::Wlan if !drivers::cyw43::is_link_up() => None,
             _ => Some(NetTxToken(self)),
         }
     }
@@ -107,7 +113,84 @@ struct NetStack {
 }
 
 static NET: SpinLock<Option<NetStack>> = SpinLock::new(None);
+static WLAN: SpinLock<Option<WlanStack>> = SpinLock::new(None);
 static LAST_POLL_NS: AtomicU64 = AtomicU64::new(0);
+
+struct WlanStack {
+    device: NetDevice,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp_handle: SocketHandle,
+    mac: [u8; 6],
+    was_link_up: bool,
+    ipv4_cidr: Option<Ipv4Cidr>,
+    gateway: Option<Ipv4Address>,
+    dns_server: Option<Ipv4Address>,
+}
+
+impl WlanStack {
+    fn poll_once(&mut self) {
+        drivers::cyw43::poll_rx();
+        let link_up = drivers::cyw43::is_link_up();
+        if link_up && !self.was_link_up {
+            self.sockets
+                .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
+                .reset();
+            kprintln!("net: wlan0 link up — starting DHCPv4");
+        } else if !link_up && self.was_link_up {
+            self.ipv4_cidr = None;
+            self.gateway = None;
+            self.dns_server = None;
+            self.iface.update_ip_addrs(|addrs| {
+                addrs.clear();
+            });
+            self.iface.routes_mut().remove_default_ipv4_route();
+            kprintln!("net: wlan0 link down");
+        }
+        self.was_link_up = link_up;
+        if !link_up {
+            return;
+        }
+        let ts = now_instant();
+        let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
+        if let Some(event) = self
+            .sockets
+            .get_mut::<dhcpv4::Socket>(self.dhcp_handle)
+            .poll()
+        {
+            match event {
+                dhcpv4::Event::Configured(cfg) => {
+                    self.ipv4_cidr = Some(cfg.address);
+                    self.gateway = cfg.router;
+                    self.dns_server = cfg.dns_servers.first().copied();
+                    self.iface.update_ip_addrs(|addrs| {
+                        addrs.clear();
+                        let _ = addrs.push(IpCidr::Ipv4(cfg.address));
+                    });
+                    if let Some(gw) = cfg.router {
+                        let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                    }
+                    kprintln!(
+                        "net: wlan0 dhcp ip={} gw={:?} dns={:?}",
+                        cfg.address,
+                        cfg.router,
+                        self.dns_server
+                    );
+                }
+                dhcpv4::Event::Deconfigured => {
+                    self.ipv4_cidr = None;
+                    self.gateway = None;
+                    self.dns_server = None;
+                    self.iface.update_ip_addrs(|addrs| {
+                        addrs.clear();
+                    });
+                    self.iface.routes_mut().remove_default_ipv4_route();
+                    kprintln!("net: wlan0 dhcp deconfigured");
+                }
+            }
+        }
+    }
+}
 
 fn now_instant() -> Instant {
     let ms = drivers::timer::uptime_ns() / 1_000_000;
@@ -146,7 +229,7 @@ impl NetStack {
         // Loopback transmits directly into its own RX queue; poll up to 3 times to drain local exchanges.
         let iters = match self.device {
             NetDevice::Loopback(_) => 3,
-            NetDevice::Smsc => 1,
+            NetDevice::Smsc | NetDevice::Wlan => 1,
         };
         for _ in 0..iters {
             let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
@@ -263,10 +346,44 @@ pub fn init() {
     }
 }
 
+/// Attach a `smoltcp` IPv4 + `DHCPv4` interface for onboard CYW43438 Wi-Fi (`wlan0`).
+pub fn attach_wlan0() {
+    let Some(mac) = drivers::cyw43::mac_address() else {
+        return;
+    };
+    let mut seed_bytes = [0u8; 8];
+    drivers::rng::fill_bytes(&mut seed_bytes);
+    let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+    cfg.random_seed = u64::from_le_bytes(seed_bytes);
+
+    let mut device = NetDevice::Wlan;
+    let iface = Interface::new(cfg, &mut device, now_instant());
+    let mut sockets = SocketSet::new(Vec::new());
+    let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+    *WLAN.lock() = Some(WlanStack {
+        device,
+        iface,
+        sockets,
+        dhcp_handle,
+        mac,
+        was_link_up: false,
+        ipv4_cidr: None,
+        gateway: None,
+        dns_server: None,
+    });
+    kprintln!("net: smoltcp IPv4 + DHCPv4 attached on wlan0");
+}
+
 /// Return whether `eth0` is active in the kernel network stack.
 #[must_use]
 pub fn has_eth0() -> bool {
     drivers::smsc95xx::is_present()
+}
+
+/// Return whether `wlan0` is active in the kernel network stack.
+#[must_use]
+pub fn has_wlan0() -> bool {
+    drivers::cyw43::is_ready()
 }
 
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
@@ -287,12 +404,20 @@ pub fn poll_periodic() {
     {
         stack.poll_once();
     }
+    if let Some(mut guard) = WLAN.try_lock()
+        && let Some(wlan) = guard.as_mut()
+    {
+        wlan.poll_once();
+    }
 }
 
 /// Immediately poll the network stack (used by `AF_INET` syscalls).
 pub fn poll_now() {
     if let Some(stack) = NET.lock().as_mut() {
         stack.poll_once();
+    }
+    if let Some(wlan) = WLAN.lock().as_mut() {
+        wlan.poll_once();
     }
 }
 
@@ -502,10 +627,35 @@ pub fn status_text() -> String {
     } else {
         "down"
     };
-    format!(
+    let mut out = format!(
         "eth0 ip={ip} gw={gw} dns={dns} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={link}\n",
         stack.mac[0], stack.mac[1], stack.mac[2], stack.mac[3], stack.mac[4], stack.mac[5]
-    )
+    );
+    drop(guard);
+    if let Some(wlan) = WLAN.lock().as_ref() {
+        let wip = wlan
+            .ipv4_cidr
+            .map_or_else(|| String::from("unassigned"), |c| format!("{c}"));
+        let wgw = wlan
+            .gateway
+            .map_or_else(|| String::from("none"), |g| format!("{g}"));
+        let wdns = wlan
+            .dns_server
+            .map_or_else(|| String::from("none"), |d| format!("{d}"));
+        let wlink = if drivers::cyw43::is_link_up() {
+            "up"
+        } else {
+            "down"
+        };
+        let _ = core::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "wlan0 ip={wip} gw={wgw} dns={wdns} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link={wlink}\n",
+                wlan.mac[0], wlan.mac[1], wlan.mac[2], wlan.mac[3], wlan.mac[4], wlan.mac[5]
+            ),
+        );
+    }
+    out
 }
 
 /// Handle `SIOCSIFADDR` for `eth0` (preserves DHCP lease against QEMU's hardcoded `10.0.2.15`).

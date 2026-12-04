@@ -52,10 +52,14 @@ pub struct FramebufferInfo {
 
 /// `VideoCore` power domain ID for the Synopsys DWC2 USB Host Controller.
 pub const POWER_DEVICE_USB_HCD: u32 = 3;
+/// `VideoCore` clock ID for the Arasan EMMC/SDIO controller (`0x3f30_0000`).
+pub const CLOCK_EMMC: u32 = 1;
 /// `VideoCore` clock ID for the ARM Cortex-A53 CPU cluster.
 pub const CLOCK_ARM: u32 = 3;
 /// `VideoCore` clock ID for the VPU core clock (feeds BCM2835 SDHOST).
 pub const CLOCK_CORE: u32 = 4;
+/// Virtual GPIO expander pin for CYW43438 Wi-Fi power (`WL_ON`).
+pub const EXPGPIO_WL_ON: u32 = 129;
 /// Virtual GPIO expander pin for the Pi 3 B green `ACT` LED.
 pub const EXPGPIO_ACT_LED: u32 = 130;
 
