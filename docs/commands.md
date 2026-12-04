@@ -14,7 +14,8 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts for the active kernel |
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
 | `just boot` | No | Starts serial shell using existing artifacts for the active kernel |
-| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, and `kernel/` checks (needs `cargo-nextest`; CI selects profile `ci`) |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
+| `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |

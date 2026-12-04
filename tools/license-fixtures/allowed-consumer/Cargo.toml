@@ -1,0 +1,10 @@
+[package]
+name = "license-fixture-allowed-consumer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpl2-only-dep = { path = "../gpl2-only-dep" }
+
+[workspace]

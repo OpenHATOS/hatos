@@ -1229,6 +1229,43 @@ silicon drivers:
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
 
+---
+
+## 2026-12-04 — Dependency licence gate
+
+Added a cargo-deny allow-list for the root, kernel, and two standalone tool
+workspaces, with temporary Slint exceptions pending migration. The baseline
+checkout still identifies HATOS itself as GPL-3.0-only; the planned separate
+relicensing is not present on this branch. Marked the previously publishable
+hatos-uartboot private to exempt the HATOS crate from the dependency policy.
+A publishable GPL-3.0-only fixture is rejected and a GPL-2.0-only fixture is
+accepted. The first full run exposed hatos-uartboot as expected; after the fix,
+all four workspace checks and both fixtures passed. Removing the slint exception
+produced a rejection naming slint 1.19.1; restored it afterward. Cargo-deny warns
+about exceptions that are absent from individual workspaces.
+
+Verification: `just check` passed for userspace, kernel, and the licence gate.
+The gate's failure paths also rejected simulated unexpected GPL-3 fixture
+success, unrelated fixture failure, and GPL-2 fixture failure. This CI-only
+change does not alter guest runtime behavior, so no QEMU smoke test was run.
+
+## 2026-12-04 — Licence gate review fixes
+
+The ESP32-S3 binary requires the `firmware` feature, but the licence gate had
+checked its default dependency graph. A Cargo stub recorded that omission and
+showed all six invocations lacked `--locked`. Another stub made an unrelated
+rejection and a separate fixture mention pass the old two-grep check. The
+command reference, first-run setup, and Limits section also omitted licence
+information. After the fix, the stub confirmed firmware feature coverage and
+locked mode on all six calls; the split JSON diagnostic was rejected and a
+matching rejection was accepted. The negative fixture now verifies the rejected
+crate and GPL-3.0-only licence in the same cargo-deny JSON error.
+
+Verification: `just check-licenses` and `just check` passed. Bash syntax and
+`git diff --check` passed. The documentation now describes feature coverage,
+prerequisites, the standalone command, and the temporary Slint exceptions. This
+changes host CI policy only; no guest runtime or QEMU smoke test was needed.
+
 ## 2026-12-04 — Aikido kernel security findings (critical + high)
 
 Fixed ten Aikido pentest findings in `kernel/`:
