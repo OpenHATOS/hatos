@@ -2031,3 +2031,8 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Set `persist-credentials: false` on `actions/checkout` in `.github/workflows/ci.yml` and `.github/workflows/sonarcloud.yml`.
 - Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
 - Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.
+
+### 2026-12-04 — Rust mount topology and vnode lookup
+
+- Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
+- `just check` passed with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests. The mount tests use MemFs and verify that retained directory references survive rename, move, and detach. `just smoke-rust-kernel` passed in QEMU. Live VFS integration and guest mount syscalls are still pending.
