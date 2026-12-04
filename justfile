@@ -307,4 +307,4 @@ ui-baseline: build-linux
 
 # Compare the current Linux-kernel QEMU UI with the Slint baseline.
 ui-compare: build-linux
-    python3 scripts/smoke-launcher.py --compare docs/baselines/qemu-ui-slint.json
+    python3 scripts/smoke-launcher.py --compare docs/baselines/qemu-ui-slint.json --metrics-out build/qemu-ui-current.json

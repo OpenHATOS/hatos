@@ -489,7 +489,8 @@ positions deliberately when changing geometry, and verify the actual screenshots
 
 Run `just ui-baseline` to build the Linux QEMU image, exercise the launcher,
 and save current metrics to `build/qemu-ui-current.json`. Run `just ui-compare`
-to compare each app with the pre-migration `docs/baselines/qemu-ui-slint.json`. The comparison
+to save the same metrics and compare each app with the pre-migration
+`docs/baselines/qemu-ui-slint.json`. The comparison
 requires mint and light-text pixel counts within 0.6–1.6 times the baseline
 and latency fails only when it exceeds both 1.5 times the baseline and the
 baseline plus 250 ms. Each value is the median of three independent QEMU runs.

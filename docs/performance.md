@@ -91,6 +91,27 @@ are deliberately not presented as a precise before/after latency comparison.
 The CPU-time sampling method remained the same. Reports are generated under
 `build/`; measurements are not a universal performance budget.
 
+## Iced migration measurements
+
+Measured on 2026-12-04 on Kudzu with QEMU's Raspberry Pi 3 B machine and the
+Linux fallback. Cold start uses the median of three boots and ends at the first
+launcher focus marker. The idle CPU and cached focus figures come from separate,
+sequential runs of the same benchmark with all six apps open. The Slint run used
+the saved pre-migration ARM64 image. Binary size is for the ARM64 musl executable
+after stripping symbols with `aarch64-linux-gnu-strip`.
+
+| Measurement | Slint | Iced |
+| --- | ---: | ---: |
+| Stripped `hatos-ui` executable | 6,558,560 B | 9,197,416 B |
+| Launcher cold start, median of three boots | 2,842.72 ms | 1,645.70 ms |
+| Idle QEMU host CPU over three seconds | 25.00% | 25.00% |
+| Cached Notes and launcher focus, median of eight transitions | 5.97 ms | 6.08 ms |
+| Cached Notes and launcher focus, slowest of eight transitions | 6.46 ms | 22.07 ms |
+
+`just ui-compare` passed the saved pixel and latency bounds for all seven roles.
+The cold-start result measures QEMU and guest startup together. Both idle
+samples measure the whole QEMU process.
+
 ## Measurement limits
 
 `idle_host_cpu_percent` is combined user/system CPU time of the entire QEMU

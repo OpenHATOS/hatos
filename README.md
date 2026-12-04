@@ -20,12 +20,12 @@ written in Rust from the bare-metal AArch64 kernel up through PID 1, a custom
 Wayland compositor, and a multi-app Iced GUI, with an optional Linux fallback.
 
 <p align="center">
-  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on Raspberry Pi 3 B" width="48%">
+  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on an emulated Raspberry Pi 3 B" width="48%">
   <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
 <p align="center"><sub>
-Pre-migration frames captured from the HATOS Wayland compositor.
+Iced frames captured from the HATOS Wayland compositor on QEMU.
 </sub></p>
 
 ## ✨ Features

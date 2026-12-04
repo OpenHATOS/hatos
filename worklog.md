@@ -1720,3 +1720,10 @@ Refines the round 3 entry above (not rewritten).
 - A self-parented root was mistaken both for its own stacked overmount and for
   an ancestor sibling of `/data`, hiding the reachable mount. Excluded the root
   from both comparisons and added a regression fixture for this mount tree.
+
+### 2026-12-04 — Iced verification on the updated main branch
+
+- Merged the SD-image and mount work from `origin/main` and retained all previous worklog entries. `just check` passed with 1,433 userspace tests, and `just check-no-c` passed for guest crates and tools.
+- `just ui-compare` passed across all seven roles after three Linux QEMU boots. Files' median mint coverage was 418 pixels versus 285 in the saved baseline. The Linux Wayland smoke completed a Console PTY, pipeline and four live Monitor gauges. Rust QEMU rendered the Iced launcher and its video smoke detected clean VCHIQ/MMAL degradation.
+- Side-by-side PPM review covered all roles. The snapshot exporter now waits for the Console prompt rather than the first cursor update, which can arrive separately. README screenshots come from the current QEMU guest.
+- Compared sequential Linux QEMU benchmark runs of Iced and the saved Slint image. Both idled at 25.00% host CPU. Median cached focus measured 6.08 ms on Iced and 5.97 ms on Slint. Iced's slowest sampled transition was 22.07 ms. The baseline launcher's median cold start was 2,842.72 ms, and Iced's was 1,645.70 ms. The stripped executable grew from 6,558,560 to 9,197,416 bytes.
