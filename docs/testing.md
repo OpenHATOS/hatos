@@ -510,14 +510,13 @@ Raspberry Pi 3 B with `uartboot.img` staged on SD and connected through the
 XIAO RP2040 bridge, `just smoke-pi3` runs the same verification on real silicon.
 
 `just smoke-rust-ssh` runs [scripts/smoke-rust-ssh.py](../scripts/smoke-rust-ssh.py)
-against QEMU (`--target qemu`), verifying `brush` + `coreutils` symlinked
-applets, `waitid`/`SIGCHLD` reaping, `uname`, `/proc/self/stat`, pipelines, and
-`hatos-sshd` startup on `epoll` + `eventfd2`. `just smoke-pi3-ssh` runs the
-same script against a live Raspberry Pi 3 B (`--target pi3`) to validate green
-`multi-user.target`/`console.target`, pinned Ed25519 key-only OpenSSH, exit
-codes, PTY vs non-PTY `/proc/self/stat` `tty_nr`, interactive PTY `cd`,
-pipelines, 3 concurrent SSH sessions, rejected user/key auth, and outbound
-TCP/UDP round trips.
+against QEMU (`--target qemu` over USB CDC-Ethernet `-device usb-net`) and
+`just smoke-pi3-ssh` runs the same script against a live Raspberry Pi 3 B
+(`--target pi3`) to validate green `multi-user.target`/`console.target`, pinned
+Ed25519 key-only OpenSSH, exit codes, PTY vs non-PTY `/proc/self/stat`
+`tty_nr`, interactive PTY `cd`, pipelines, 128 KiB non-PTY binary stdin/stdout
+SHA-256 round-trips, 3 concurrent SSH sessions, rejected user/key auth, and
+outbound TCP/UDP round trips.
 
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`

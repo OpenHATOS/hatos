@@ -166,6 +166,12 @@ pub struct UsbDeviceInfo {
     pub bulk_out_ep: u8,
     pub bulk_out_mps: u16,
     pub hid_interfaces: [Option<HidEndpointInfo>; 2],
+    pub has_msc: bool,
+    pub has_uac: bool,
+    pub uac_iface: u8,
+    pub uac_alt: u8,
+    pub uac_ep: u8,
+    pub uac_mps: u16,
 }
 
 /// Hotplug changes detected on downstream LAN9514 hub ports.
@@ -976,6 +982,130 @@ pub fn bulk_in_poll(
     }
 }
 
+const ASYNC_RX_LEN: usize = 2048;
+const ASYNC_RX_CHANNEL: usize = 4;
+
+#[repr(C, align(64))]
+struct AlignedRxBuf([u8; ASYNC_RX_LEN]);
+
+static ASYNC_RX_BUF: SpinLock<AlignedRxBuf> = SpinLock::new(AlignedRxBuf([0; ASYNC_RX_LEN]));
+
+fn async_rx_geom(mps: u16) -> (u32, usize) {
+    let mps_usize = usize::from(mps.max(1));
+    let pkt_cnt = (ASYNC_RX_LEN / mps_usize).max(1);
+    let dma_len = (pkt_cnt * mps_usize).min(ASYNC_RX_LEN);
+    (u32::try_from(pkt_cnt).unwrap_or(1), dma_len)
+}
+
+fn start_bulk_in_async_locked(
+    buf: &mut AlignedRxBuf,
+    dev_addr: u8,
+    ep_num: u8,
+    mps: u16,
+    speed: u8,
+    toggle_pid: u8,
+) -> Result<(), UsbError> {
+    if mps == 0 {
+        return Err(UsbError::InvalidSize);
+    }
+    let (pkt_cnt, dma_len) = async_rx_geom(mps);
+    let buf_va = buf.0.as_ptr() as usize;
+    let bus_addr = to_vc_bus(buf_va)?;
+    arch::cache::clean_invalidate_dcache_poc(buf_va, ASYNC_RX_LEN);
+
+    let hc = HC_BASE + ASYNC_RX_CHANNEL * HC_STRIDE;
+    write_u32(hc + HCINT, 0x7ff);
+    write_u32(hc + HCINTMSK, 0x7ff);
+    write_u32(hc + HCSPLT, 0);
+
+    let dma_len_u32 = u32::try_from(dma_len).map_err(|_| UsbError::InvalidSize)?;
+    let hctsiz =
+        (dma_len_u32 & 0x7_ffff) | ((pkt_cnt & 0x3ff) << 19) | (u32::from(toggle_pid & 3) << 29);
+    write_u32(hc + HCTSIZ, hctsiz);
+    write_u32(hc + HCDMA, bus_addr);
+
+    let mut hcchar = u32::from(mps & 0x7ff)
+        | (u32::from(ep_num & 0xf) << 11)
+        | HCCHAR_EPTYPE_BULK
+        | HCCHAR_MC_1
+        | (u32::from(dev_addr & 0x7f) << 22)
+        | HCCHAR_EPDIR_IN
+        | HCCHAR_CHENA;
+    if speed == 2 {
+        hcchar |= HCCHAR_LSPDDEV;
+    }
+    arch::dsb_sy();
+    write_u32(hc + HCCHAR, hcchar);
+    arch::dsb_sy();
+    Ok(())
+}
+
+/// Arm dedicated DWC2 Channel 4 with a persistent non-blocking Bulk IN DMA transfer.
+///
+/// # Errors
+/// Returns [`UsbError`] if DWC2 is uninitialized or parameters are invalid.
+pub fn start_bulk_in_async(
+    dev_addr: u8,
+    ep_num: u8,
+    mps: u16,
+    speed: u8,
+    toggle_pid: u8,
+) -> Result<(), UsbError> {
+    if dwc2_base() == 0 {
+        return Err(UsbError::NotReady);
+    }
+    let mut buf = ASYNC_RX_BUF.lock();
+    start_bulk_in_async_locked(&mut buf, dev_addr, ep_num, mps, speed, toggle_pid)
+}
+
+/// Poll dedicated DWC2 Channel 4 without halting on NAK, re-arming automatically on completion.
+///
+/// # Errors
+/// Returns [`UsbError`] on STALL or bus transfer errors.
+pub fn poll_bulk_in_async(
+    dev_addr: u8,
+    ep_num: u8,
+    mps: u16,
+    speed: u8,
+    toggle_pid: &mut u8,
+    dst: &mut [u8],
+) -> Result<usize, UsbError> {
+    if dwc2_base() == 0 {
+        return Err(UsbError::NotReady);
+    }
+    let mut buf = ASYNC_RX_BUF.lock();
+    let hc = HC_BASE + ASYNC_RX_CHANNEL * HC_STRIDE;
+    let int = read_u32(hc + HCINT);
+
+    if (int & HCINT_XFERCOMPL) != 0 {
+        let siz = read_u32(hc + HCTSIZ);
+        arch::cache::clean_invalidate_dcache_poc(buf.0.as_ptr() as usize, ASYNC_RX_LEN);
+        let (_, dma_len) = async_rx_geom(mps);
+        let rem = (siz & 0x7_ffff) as usize;
+        let actual = dma_len.saturating_sub(rem).min(dst.len());
+        *toggle_pid = ((siz >> 29) & 3) as u8;
+        dst[..actual].copy_from_slice(&buf.0[..actual]);
+        let _ = start_bulk_in_async_locked(&mut buf, dev_addr, ep_num, mps, speed, *toggle_pid);
+        return Ok(actual);
+    }
+
+    if (int & HCINT_STALL) != 0 {
+        write_u32(hc + HCINT, 0x7ff);
+        return Err(UsbError::Stall);
+    }
+
+    if (int & (HCINT_AHBERR | HCINT_XACTERR | HCINT_BBLERR | HCINT_DATATGLERR)) != 0 {
+        write_u32(hc + HCINT, 0x7ff);
+        let _ = start_bulk_in_async_locked(&mut buf, dev_addr, ep_num, mps, speed, *toggle_pid);
+        return Err(UsbError::TransferError(int));
+    }
+
+    if (read_u32(hc + HCCHAR) & HCCHAR_CHENA) == 0 {
+        let _ = start_bulk_in_async_locked(&mut buf, dev_addr, ep_num, mps, speed, *toggle_pid);
+    }
+    Ok(0)
+}
+
 /// Poll a USB Interrupt IN endpoint (direct or split transaction), returning `Ok(0)` on NAK.
 ///
 /// # Errors
@@ -1046,6 +1176,12 @@ struct ParsedConfig {
     bulk_out: u8,
     bulk_out_mps: u16,
     hid_interfaces: [Option<HidEndpointInfo>; 2],
+    has_msc: bool,
+    has_uac: bool,
+    uac_iface: u8,
+    uac_alt: u8,
+    uac_ep: u8,
+    uac_mps: u16,
 }
 
 fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
@@ -1055,8 +1191,14 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
         bulk_out: 0,
         bulk_out_mps: 0,
         hid_interfaces: [None, None],
+        has_msc: false,
+        has_uac: false,
+        uac_iface: 0,
+        uac_alt: 0,
+        uac_ep: 0,
+        uac_mps: 0,
     };
-    let mut cur_hid: Option<(u8, u8)> = None; // (iface_num, boot_protocol)
+    let mut cur_hid: Option<(u8, u8)> = None; // (iface_num, protocol: 0=generic, 1=kbd, 2=mouse)
     let mut hid_slot = 0usize;
     let mut i = 0usize;
     while i + 2 <= cfg.len() {
@@ -1071,7 +1213,13 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
             let iface_class = cfg[i + 5];
             let iface_sub = cfg[i + 6];
             let iface_proto = cfg[i + 7];
-            if iface_class == 0x03 && iface_sub == 0x01 && (iface_proto == 1 || iface_proto == 2) {
+            if iface_class == 0x08 && iface_sub == 0x06 && iface_proto == 0x50 {
+                out.has_msc = true;
+            }
+            if iface_class == 0x03
+                && ((iface_sub == 0x01 && (iface_proto == 1 || iface_proto == 2))
+                    || iface_proto == 0)
+            {
                 cur_hid = Some((iface_num, iface_proto));
             } else {
                 cur_hid = None;
@@ -1108,6 +1256,13 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
             }
         }
         i += len;
+    }
+    if let Some(uac) = kernel_core::usb_class::parse_uac1_config(cfg) {
+        out.has_uac = true;
+        out.uac_iface = uac.iface;
+        out.uac_alt = uac.alt;
+        out.uac_ep = uac.ep_out;
+        out.uac_mps = uac.mps;
     }
     out
 }
@@ -1237,21 +1392,23 @@ fn enumerate_device(
 
     // Put Boot HID interfaces into Boot Protocol (0) and idle duration 0 (report on change).
     for hid in parsed.hid_interfaces.into_iter().flatten() {
-        let _ = control_transfer_locked(
-            ws,
-            new_addr,
-            ep0_mps,
-            speed,
-            split,
-            SetupPacket {
-                request_type: 0x21,
-                request: 0x0b, // HID SET_PROTOCOL
-                value: 0,      // Boot protocol
-                index: u16::from(hid.iface_num),
-                length: 0,
-            },
-            None,
-        );
+        if hid.protocol == 1 || hid.protocol == 2 {
+            let _ = control_transfer_locked(
+                ws,
+                new_addr,
+                ep0_mps,
+                speed,
+                split,
+                SetupPacket {
+                    request_type: 0x21,
+                    request: 0x0b, // HID SET_PROTOCOL
+                    value: 0,      // Boot protocol
+                    index: u16::from(hid.iface_num),
+                    length: 0,
+                },
+                None,
+            );
+        }
         let _ = control_transfer_locked(
             ws,
             new_addr,
@@ -1282,6 +1439,12 @@ fn enumerate_device(
         bulk_out_ep: parsed.bulk_out,
         bulk_out_mps: parsed.bulk_out_mps,
         hid_interfaces: parsed.hid_interfaces,
+        has_msc: parsed.has_msc,
+        has_uac: parsed.has_uac,
+        uac_iface: parsed.uac_iface,
+        uac_alt: parsed.uac_alt,
+        uac_ep: parsed.uac_ep,
+        uac_mps: parsed.uac_mps,
     })
 }
 

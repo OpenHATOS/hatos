@@ -231,12 +231,19 @@ fn init_network_stack(board: &BoardInfo) {
             vc_mb
         );
     }
+    drivers::thermal::init();
     let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
     drivers::vchiq::init();
+    drivers::hdmi_audio::init();
     drivers::mmal::init();
+    drivers::camera::init();
+    drivers::v3d::init();
     drivers::audio::init();
+    drivers::bt_hci::init();
     drivers::sdhost::init();
+    drivers::i2c::init();
+    drivers::spi::init();
     let mac = drivers::mailbox::get_board_mac();
     let temp_mc = drivers::mailbox::get_temperature_millicelsius();
     let usb_pwr = drivers::mailbox::set_power_state(drivers::mailbox::POWER_DEVICE_USB_HCD, true);
@@ -262,6 +269,9 @@ fn init_network_stack(board: &BoardInfo) {
     drivers::dwc2::init(board.dwc2_base);
     drivers::hid::init();
     drivers::smsc95xx::init(mac);
+    drivers::cdc_ecm::init();
+    drivers::usb_storage::init();
+    drivers::usb_audio::init();
     net::init();
 }
 

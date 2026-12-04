@@ -187,7 +187,7 @@ def run_qemu_check() -> int:
                 b"cat /proc/storage",
                 b"mkdir /data/persist-dir",
                 b"echo 'HATOS_SD_PERSIST_OK_42' > /data/persist-dir/long-filename-test.txt",
-                b"dd if=/bin/hatosctl of=/data/persist-dir/chunk.bin bs=4096 count=4",
+                b"dd if=/bin/hatosctl of=/data/persist-dir/chunk.bin bs=4096 count=4 conv=fsync",
                 b"echo 'temp' > /data/ephemeral.tmp && mv /data/ephemeral.tmp /data/moved.tmp && rm /data/moved.tmp",
                 b"ls /data /data/persist-dir",
                 b"echo BOOT1_STORAGE_DONE",

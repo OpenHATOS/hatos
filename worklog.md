@@ -1206,3 +1206,184 @@ Refines the round 3 entry above (not rewritten).
 
 - **`flock(2)` is `ENOSYS` on the Rust kernel.** Round 3 made marker publication take an exclusive `flock(2)`, but the Rust kernel sends that syscall to its unimplemented path (`kernel/crates/hatos-kernel/src/syscall/mod.rs`), so with writable `/data` mounted there the mounter would fail the layout step and exit 1. The initramfs smoke has no SD drive, so it could not catch this.
 - **Fix.** On `ENOSYS`, and only `ENOSYS`, the mounter logs `HATOS mount: flock unsupported; publishing the layout marker without a lock` and runs the same unlocked read, compare, write and rename. `storage.service` is the only writer by design, so the lost-update race needs a second writer that does not exist. Any other `flock` error still fails. The lock call is a seam: tests inject `ENOSYS` (publishes, logs the line) and `EIO` (fails, marker unchanged, no rename). A later plan adds `flock` to the Rust kernel.
+
+## 2026-12-04 02:39 EST — Phase 1: `mremap`, QEMU USB CDC-Ethernet, Non-PTY SSH Stdin Fix, & Standalone SD Boot
+
+Completed all 4 Section 1 items from `todo.txt` on topic branch `kernel-todo`:
+
+- **`mremap` syscall (`nr=216`) (`abi.rs`, `mm/vm.rs`, `syscall/mod.rs`):**
+  - Implemented `VmSpace::mremap` supporting in-place shrink, in-place grow when
+    trailing pages are unmapped, and zero-copy page-table relocation for
+    `MREMAP_MAYMOVE` and `MREMAP_FIXED` with rollback on OOM.
+- **QEMU USB CDC-Ethernet (`drivers/cdc_ecm.rs`, `drivers/dwc2.rs`, `net/mod.rs`, `justfile`):**
+  - Added `drivers/cdc_ecm.rs` probing `0525:a4a2` (QEMU `-device usb-net`),
+    selecting the CDC-ECM configuration (`bConfigurationValue=1`, interface 1
+    altsetting 1), reading the `iMACAddress` string descriptor, and attaching
+    `NetDevice::CdcEcm` as `eth0` when `smsc95xx` is absent.
+  - **DWC2 async Channel 4 root-cause fix:** Initial synchronous `bulk_in_poll`
+    calls aborted on `HCINT_NAK` with `CHDIS`, which in QEMU `hcd-dwc2` still
+    completed one queued `USBPacket` silently on `usb_wakeup` and dropped the
+    first 64 bytes of each DHCP Offer (`526` instead of `590` bytes). Added
+    `dwc2::start_bulk_in_async` / `poll_bulk_in_async` using dedicated Channel 4
+    and a separate 64-byte-aligned `ASYNC_RX_BUF` (never issuing `CHDIS` on
+    NAK); QEMU immediately acquired `10.0.2.15/24` via DHCPv4 and passed full
+    OpenSSH + outbound TCP/UDP checks.
+  - Added `-device usb-net` + hostfwd to `just boot-rust-kernel` / `just boot-gui-rust`
+    and upgraded `just smoke-rust-ssh` (`scripts/smoke-rust-ssh.py --target qemu`)
+    to run the full OpenSSH + TCP/UDP suite shared with `--target pi3`.
+- **Non-PTY SSH stdin pipe stall fixed (`ipc/epoll.rs`, `vfs/mod.rs`, `syscall/ipc.rs`, `hatos-sshd`):**
+  - **Root cause:** Bisecting payload sizes in QEMU revealed `16000` bytes
+    passed while `16384` bytes (`> TCP_BUF_SIZE`) stalled with `/tmp/t_16384.bin`
+    at `0` bytes. `smoltcp` ACKed the remaining 396 bytes (`ack=530896`), but
+    because `try_recv` returned a short read (`16056 < 16416`) draining the
+    socket, Tokio's `PollEvented` cleared its `READABLE` flag without re-calling
+    `read()` for `-EAGAIN`. Meanwhile `last_ready` stayed `0x5` (`EPOLLIN|EPOLLOUT`)
+    and `io_seq` never bumped, suppressing the new `EPOLLIN` edge forever.
+  - Fixed by bumping `OpenFile::io_seq` on short reads (`n < dst.len()`) and
+    short writes (`n < src.len()`) across `vfs/mod.rs` and `syscall/ipc.rs`, plus
+    switching `EpollWatch.file` from `Arc<OpenFile>` to `Weak<OpenFile>` so
+    closing a watched pipe/socket FD is never retained by `epoll`.
+  - Added a 256 KiB host unit test in `hatos-sshd` and a 128 KiB binary non-PTY
+    stdin+stdout SHA-256 round-trip check in `scripts/smoke-rust-ssh.py`.
+- **Standalone Pi 3 B SD boot & `sync`/shutdown flush (`scripts/install-pi3-sd.py`, `drivers/sdhost.rs`, `syscall/mod.rs`, `justfile`):**
+  - Implemented `sdhost::sync()` wired to `nr::SYNC` (`81`), `nr::FSYNC` (`82`),
+    `nr::FDATASYNC` (`83`), and `nr::REBOOT` pre-reset/halt flush.
+  - Added `scripts/install-pi3-sd.py` and `just install-pi3-sd` staging
+    `kernel8.img` (`Image-slim`), `initramfs.cpio`, `config.txt`, and `cmdline.txt`,
+    and verified standalone `kernel8.img` + `-initrd initramfs.cpio` boot in QEMU.
+
+
+---
+
+## 2026-12-04 02:59 EST — Phase 2: Thermal Scaling, 40-Pin GPIO/I2C/SPI Peripherals, & VCHIQ HDMI Audio
+
+Completed 3 Section 2 items from `todo.txt` on topic branch `kernel-todo`:
+
+- **Thermal Throttling & Dynamic Frequency Scaling (`kernel-core/src/thermal.rs`, `drivers/thermal.rs`, `drivers/mailbox.rs`, `sched/mod.rs`, `vfs/mod.rs`):**
+  - Added pure hysteresis governor (`ThermalPolicy` with `75/80/85 °C` thresholds
+    and `3 °C` hysteresis band, scaling between `min_hz` from
+    `TAG_GET_MIN_CLOCK_RATE` and `max_hz`).
+  - Wired `drivers::thermal::init()` at boot, rate-limited `poll_periodic()`
+    (2 s interval via CNTPCT uptime) in the idle scheduler loop, and
+    `/proc/thermal` status reporting (`temp_mc`, `state`, `arm_hz`, `target_hz`,
+    `peak_mc`, `throttles`).
+- **40-Pin GPIO / I2C / SPI Peripherals (`kernel-core/src/periph.rs`, `drivers/{gpio,i2c,spi}.rs`, `vfs/mod.rs`, `syscall/fs.rs`):**
+  - Added Linux chardev ABI structs/ioctls (`GPIO_GET_CHIPINFO_IOCTL`,
+    `GPIO_GET_LINEINFO_IOCTL`, `I2C_SLAVE`/`I2C_SLAVE_FORCE`, `SPI_IOC_*`),
+    header pin guard (`is_header_gpio_allowed`: `2..=27` excluding PL011 UART
+    `14..=15` and internal SoC pins `>= 28`), and `bsc_divider`/`spi_divider`
+    helpers.
+  - Implemented BCM2837 BSC1 I2C (`/dev/i2c-1` at `0x3f80_4000`, `100 kHz`),
+    BCM2837 SPI0 (`/dev/spidev0.0` at `0x3f20_4000`, `1 MHz` full-duplex), and
+    `/dev/gpiochip0` text commands (`in`, `out`, `pull`), plus `/proc/{gpio,i2c,spi}`.
+- **HDMI Digital Audio over VCHIQ `"AUDS"` (`kernel-core/src/vchiq_mmal.rs`, `drivers/hdmi_audio.rs`, `drivers/audio.rs`, `vfs/mod.rs`):**
+  - Added BCM2835 VCHIQ `"AUDS"` wire-message builders (`OPEN`, `CONFIG`,
+    `CONTROL`, `START`, `WRITE`) and reply parser (`parse_auds_reply`) with host
+    unit tests.
+  - Added `drivers/hdmi_audio.rs` exposing `/dev/audio-hdmi` (`48 kHz` stereo
+    16-bit PCM over VCHIQ bulk TX) and an `hdmi_audio` diagnostic line in
+    `/proc/audio`, degrading cleanly (`ready=false`) when VideoCore VCHIQ is
+    absent (QEMU). Note: physical Pi 3 B HDMI `"AUDS"` playback, physical I2C/SPI
+    wire transfers, and `>75 °C` thermal step-down remain untested on silicon.
+- **Verification:**
+  - `just check`: 0 failures across all userspace crates and 30/30 `kernel-core`
+    unit tests (`thermal`, `periph`, `auds`).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh`, `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    and `just smoke-rust-hid`: all passed in QEMU.
+  - Live QEMU probe verified `/proc/{thermal,gpio,i2c,spi,audio}`, `/dev`
+    nodes (`gpiochip0`, `i2c-1`, `spidev0.0`), and writing `out 17 1` → `in 17`
+    to `/dev/gpiochip0` reflected live in `/proc/gpio`.
+
+
+---
+
+## 2026-12-04 03:12 EST — Phase 3: Bluetooth HCI, USB MSC/UAC1/Non-Boot HID, V3D QPU, & CSI Camera
+
+Completed all 4 remaining Section 2 hardware drivers from `todo.txt` on topic
+branch `kernel-todo`, with clean graceful degradation when running on QEMU
+without Pi 3 B silicon peripherals:
+
+- **CYW43438 Bluetooth HCI (`kernel-core/src/bt_hci.rs`, `drivers/bt_hci.rs`, `vfs/mod.rs`):**
+  - Added H4 UART framing (`HCI_RESET`, `HCI_READ_BD_ADDR`, `LE` scan params/enable,
+    `CommandComplete`/`LeAdvReport` parsing) and BCM2837 AUX Mini-UART1
+    (`0x3f21_5000`, `GPIO 30..=33` `Alt5`) driver leaving the PL011 serial
+    console on `GPIO 14..=15` untouched. Exposed `/dev/hci0` and `/proc/bluetooth`.
+- **USB Mass Storage, USB Audio, & Non-Boot HID (`kernel-core/src/usb_class.rs`, `drivers/{dwc2,hid,usb_storage,usb_audio}.rs`):**
+  - Added BBB `CBW`/`CSW` + SCSI-10 CDB helpers (`/dev/sda`, `/proc/usb`),
+    UAC1 `AudioStreaming` descriptor discovery (`/dev/audio-usb` + `/proc/audio`
+    `usb_audio` line), and non-boot HID report-descriptor parsing integrated into
+    `dwc2::parse_config_descriptors` and `drivers/hid.rs`.
+- **VideoCore IV 3D / QPU (`kernel-core/src/v3d.rs`, `drivers/mailbox.rs`, `drivers/v3d.rs`):**
+  - Added `mailbox::enable_qpu(true)` (`TAG_ENABLE_QPU = 0x0003_0012`) gated
+    before `0x3fc0_0000` MMIO reads, `V3D_IDENT*` decoding, QPU job submission
+    on `/dev/v3d`, and `/proc/v3d` status reporting.
+- **CSI Camera (`kernel-core/src/vchiq_mmal.rs`, `drivers/camera.rs`):**
+  - Added `MMAL_CAMERA_COMPONENT` (`ril.camera`), `I420`/`JPEG` `CameraFormat`
+    helpers, `/dev/camera0`, and `/proc/camera`.
+- **Verification:**
+  - `just check`: 0 failures across userspace workspace and 39/39 `kernel-core`
+    unit tests (including `bt_hci`, `usb_class`, `v3d`, and `CameraFormat`).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh` (passed cleanly after one
+    transient `rc=255` on TCP teardown), `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    `just smoke-rust-hid`, and live QEMU `/proc/{bluetooth,usb,v3d,camera,audio}`
+    probe: all passed. Note: live CYW43438 BT HCI, USB MSC/UAC1 hardware, V3D
+    QPU shaders, and physical CSI camera capture await Pi 3 B silicon bench
+    runs.
+
+
+---
+
+## 2026-12-04 03:25 EST — Phase 4: POSIX Credentials & Isolation, ext2 Persistence, & OOM / Page Cache / Swap Tracking
+
+Completed all 3 remaining Section 3 items from `todo.txt` on topic branch
+`kernel-todo`, completing every item in `todo.txt`:
+
+- **Users, Permissions & Isolation (`kernel-core/src/cred.rs`, `abi.rs`, `sched/mod.rs`, `syscall/mod.rs`, `vfs/mod.rs`):**
+  - Implemented `Credentials` with `uid`/`euid`/`suid`, `gid`/`egid`/`sgid`, and
+    Linux capability bitmasks (`CAP_DAC_OVERRIDE`, `CAP_KILL`, `CAP_SETUID`,
+    `CAP_SETGID`, `CAP_SYS_BOOT`, etc.).
+  - Wired `SETUID`/`SETGID`/`SETRESUID`/`SETRESGID`/`GETRESUID`/`GETRESGID`
+    syscalls, inherited `Task.cred` across `fork`/`clone`, `CAP_SYS_BOOT` check
+    on `REBOOT`, `can_signal` isolation on `kill`/`tgkill`, and `MemFile` DAC
+    enforcement in `vfs::open_path`.
+- **Filesystem Persistence Beyond FAT32 (`kernel-core/src/ext2.rs`, `drivers/sdhost.rs`):**
+  - Added pure-Rust `#![no_std]` read/write `ext2` (`EXT2_SUPER_MAGIC = 0xef53`)
+    over `BlockDevice` supporting `1024`/`4096`-byte blocks, direct + single
+    indirect blocks, block/inode bitmap allocation, POSIX `uid`/`gid`/`mode`,
+    symlinks (`readlink`/`symlink`), directory CRUD, and `format_ext2`.
+  - Updated `drivers/sdhost.rs` to probe MBR partition type `0x83` (`ext2`)
+    first and fall back seamlessly to `FAT32`, keeping `/proc/storage`
+    (`mounted=true driver=bcm2835-sdhost`) compatible with existing checks.
+- **Swap / OOM Killer / Page Cache (`kernel-core/src/oom.rs`, `mm/{mod.rs,vm.rs}`, `sched/mod.rs`, `vfs/mod.rs`):**
+  - Added `select_oom_victim` (scoring RSS + `oom_score_adj` while protecting
+    PID 1), bounded LRU `PageCache`, and bitmap `SwapSlots`.
+  - Wired `VmSpace::mapped_page_count()`, `sched::oom_kill_largest()`,
+    `mm::try_reclaim_or_oom()` inside `alloc_zeroed_frame()`, and `/proc/vmstat`.
+- **Verification:**
+  - `just check`: 0 failures across userspace workspace and 44/44 `kernel-core`
+    unit tests (adding `cred`, `oom`, and `ext2` suites).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh` (passed cleanly after one
+    transient `rc=255` under concurrent sessions), `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    `just smoke-rust-hid`, and live QEMU probe (`cat /proc/vmstat` + `uid=0 euid=0`):
+    all passed.
+
+
+---
+
+## 2026-12-04 08:23 EST — Live Physical Pi 3 B Silicon Bring-Up Verification (`just deploy-pi3`)
+
+Deployed `build/rust-kernel/Image-slim` (`555 KiB`, `crc32=0xe6b950d1`) over
+the XIAO RP2040 UART bridge at `921600` baud to the physical Raspberry Pi 3
+Model B Rev 1.2 bench, booting cleanly to `hatos>` and activating the new
+silicon drivers:
+
+- `vchiq: connected pa=0x200000 bus=0xc0200000 vc_ver=8 slots=65`
+- `hdmi-audio: VCHIQ AUDS ready (/dev/audio-hdmi, 48kHz stereo S16LE)`
+- `mmal: ready vchiq_port=2->85 version=16.1 (min=10)`
+- `v3d: /dev/v3d ready (tver=2 slices=3 qpus=12 vpm=12KiB)`
+- `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
+- `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
+- `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)

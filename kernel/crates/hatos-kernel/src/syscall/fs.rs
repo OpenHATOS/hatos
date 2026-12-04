@@ -8,6 +8,7 @@ use crate::{
 use alloc::{string::String, vec};
 use kernel_core::{
     abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
+    periph,
     vfs::normalize_path,
 };
 
@@ -550,6 +551,11 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
 }
 
 pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
+    enum PeriphIoctl {
+        Gpio,
+        I2c,
+        Spi,
+    }
     // Linux ioctl `cmd` is a 32-bit unsigned int; musl passes signed `int`, sign-extending bit 31 (e.g. TIOCGPTN).
     let req = req & 0xffff_ffff;
     let Ok(fd_i32) = i32::try_from(fd) else {
@@ -595,11 +601,180 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
     if let Some((is_master, pty)) = pty_target {
         return handle_pty_ioctl(is_master, &pty, req, arg);
     }
+    let periph_target = {
+        let obj = entry.file.object.lock();
+        match &*obj {
+            FileObject::GpioChip => Some(PeriphIoctl::Gpio),
+            FileObject::I2c { .. } => Some(PeriphIoctl::I2c),
+            FileObject::Spi { .. } => Some(PeriphIoctl::Spi),
+            _ => None,
+        }
+    };
+    if let Some(target) = periph_target {
+        return match target {
+            PeriphIoctl::Gpio => handle_gpio_ioctl(req, arg),
+            PeriphIoctl::I2c => handle_i2c_ioctl(&entry.file, req, arg),
+            PeriphIoctl::Spi => handle_spi_ioctl(&entry.file, req, arg),
+        };
+    }
     match &*entry.file.object.lock() {
         FileObject::Console => handle_console_ioctl(req, arg),
         FileObject::Framebuffer { .. } => handle_fb_ioctl(req, arg),
         // KDSETMODE (0x4b3a) and KDSKBMODE (0x4b45) used by hatos-console / hatos-compositor on /dev/tty1.
         FileObject::Tty1 if req == 0x4b3a || req == 0x4b45 => 0,
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn handle_gpio_ioctl(req: u64, arg: u64) -> i64 {
+    match req {
+        periph::GPIO_GET_CHIPINFO_IOCTL => {
+            let mut info = periph::GpioChipInfo {
+                name: [0; 32],
+                label: [0; 32],
+                lines: 54,
+            };
+            info.name[..9].copy_from_slice(b"gpiochip0");
+            info.label[..16].copy_from_slice(b"pinctrl-bcm2835\0");
+            uaccess::write_pod(arg, &info).map_or_else(|e| e, |()| 0)
+        }
+        periph::GPIO_GET_LINEINFO_IOCTL => {
+            let Ok(mut line) = uaccess::read_pod::<periph::GpioLineInfo>(arg) else {
+                return -errno::EFAULT;
+            };
+            if line.line_offset >= 54 {
+                return -errno::EINVAL;
+            }
+            let fsel = crate::drivers::gpio::get_function(line.line_offset);
+            line.flags = if fsel == 1 {
+                periph::GPIOLINE_FLAG_IS_OUT
+            } else {
+                0
+            };
+            line.name = [0; 32];
+            line.consumer = [0; 32];
+            let label = alloc::format!("GPIO{}", line.line_offset);
+            let n = label.len().min(31);
+            line.name[..n].copy_from_slice(&label.as_bytes()[..n]);
+            uaccess::write_pod(arg, &line).map_or_else(|e| e, |()| 0)
+        }
+        _ => -errno::ENOTTY,
+    }
+}
+
+fn handle_i2c_ioctl(file: &vfs::OpenFile, req: u64, arg: u64) -> i64 {
+    if req != periph::I2C_SLAVE && req != periph::I2C_SLAVE_FORCE {
+        return -errno::ENOTTY;
+    }
+    let Ok(raw_addr) = u16::try_from(arg) else {
+        return -errno::EINVAL;
+    };
+    if raw_addr > 0x7f {
+        return -errno::EINVAL;
+    }
+    if let FileObject::I2c { addr } = &mut *file.object.lock() {
+        *addr = raw_addr;
+    }
+    0
+}
+
+fn handle_spi_ioctl(file: &vfs::OpenFile, req: u64, arg: u64) -> i64 {
+    let (cur_mode, cur_speed, cur_bits) = {
+        let obj = file.object.lock();
+        let FileObject::Spi {
+            mode,
+            speed_hz,
+            bits,
+        } = &*obj
+        else {
+            return -errno::EBADF;
+        };
+        (*mode, *speed_hz, *bits)
+    };
+    match req {
+        periph::SPI_IOC_RD_MODE => {
+            uaccess::copy_to_user(arg, &[cur_mode]).map_or_else(|e| e, |()| 0)
+        }
+        periph::SPI_IOC_WR_MODE => {
+            let Ok(raw) = uaccess::read_user_bytes::<1>(arg) else {
+                return -errno::EFAULT;
+            };
+            if (raw[0] & !0x03) != 0 {
+                return -errno::EINVAL;
+            }
+            if let FileObject::Spi { mode, .. } = &mut *file.object.lock() {
+                *mode = raw[0];
+            }
+            0
+        }
+        periph::SPI_IOC_RD_BITS_PER_WORD => {
+            uaccess::copy_to_user(arg, &[cur_bits]).map_or_else(|e| e, |()| 0)
+        }
+        periph::SPI_IOC_WR_BITS_PER_WORD => {
+            let Ok(raw) = uaccess::read_user_bytes::<1>(arg) else {
+                return -errno::EFAULT;
+            };
+            if raw[0] != 0 && raw[0] != 8 {
+                return -errno::EINVAL;
+            }
+            if let FileObject::Spi { bits, .. } = &mut *file.object.lock() {
+                *bits = 8;
+            }
+            0
+        }
+        periph::SPI_IOC_RD_MAX_SPEED_HZ => {
+            uaccess::copy_to_user(arg, &cur_speed.to_le_bytes()).map_or_else(|e| e, |()| 0)
+        }
+        periph::SPI_IOC_WR_MAX_SPEED_HZ => {
+            let Ok(raw) = uaccess::read_user_bytes::<4>(arg) else {
+                return -errno::EFAULT;
+            };
+            let hz = u32::from_le_bytes(raw);
+            let next = if hz == 0 { 1_000_000 } else { hz };
+            if let FileObject::Spi { speed_hz, .. } = &mut *file.object.lock() {
+                *speed_hz = next;
+            }
+            0
+        }
+        periph::SPI_IOC_MESSAGE_1 => {
+            let Ok(xfer) = uaccess::read_pod::<periph::SpiIocTransfer>(arg) else {
+                return -errno::EFAULT;
+            };
+            if xfer.bits_per_word != 0 && xfer.bits_per_word != 8 {
+                return -errno::EINVAL;
+            }
+            let len = usize::try_from(xfer.len).unwrap_or(usize::MAX);
+            if len > 4096 {
+                return -errno::EINVAL;
+            }
+            let tx = if xfer.tx_buf != 0 && len > 0 {
+                let mut buf = vec![0u8; len];
+                if let Err(err) = uaccess::copy_from_user(&mut buf, xfer.tx_buf) {
+                    return err;
+                }
+                buf
+            } else {
+                vec![0u8; len]
+            };
+            let mut rx = vec![0u8; len];
+            let speed = if xfer.speed_hz == 0 {
+                cur_speed
+            } else {
+                xfer.speed_hz
+            };
+            match crate::drivers::spi::transfer(0, cur_mode, speed, &tx, &mut rx) {
+                Ok(n) => {
+                    if xfer.rx_buf != 0
+                        && n > 0
+                        && let Err(err) = uaccess::copy_to_user(xfer.rx_buf, &rx[..n])
+                    {
+                        return err;
+                    }
+                    i64::try_from(n).unwrap_or(i64::MAX)
+                }
+                Err(e) => e,
+            }
+        }
         _ => -errno::ENOTTY,
     }
 }

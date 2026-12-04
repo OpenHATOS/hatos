@@ -7,14 +7,16 @@
 pub mod vm;
 
 use crate::sync::IrqSpinLock;
+use alloc::{format, string::String};
 use core::{
     alloc::{GlobalAlloc, Layout},
     ptr::NonNull,
-    sync::atomic::{AtomicU16, Ordering},
+    sync::atomic::{AtomicU16, AtomicU64, Ordering},
 };
 use kernel_core::{
     dtb::PhysRange,
     frame::{FrameAllocator, PAGE_SIZE},
+    oom::{PageCache, SwapSlots},
 };
 use linked_list_allocator::Heap;
 
@@ -29,6 +31,9 @@ const MAX_REF_FRAMES: usize = 262_144;
 
 static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::new());
 static FRAME_REFS: [AtomicU16; MAX_REF_FRAMES] = [const { AtomicU16::new(0) }; MAX_REF_FRAMES];
+static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
+static SWAP_SLOTS: IrqSpinLock<SwapSlots> = IrqSpinLock::new(SwapSlots::new());
+static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
 
 struct KernelHeap(IrqSpinLock<Heap>);
 
@@ -94,7 +99,12 @@ pub fn init(memory: &[PhysRange], reserved: &[PhysRange]) {
 /// Allocate one 4 KiB physical frame with reference count `1` and zero its contents.
 #[must_use]
 pub fn alloc_zeroed_frame() -> Option<u64> {
-    let pa = FRAME_ALLOCATOR.lock().alloc_frame()?;
+    let pa = if let Some(p) = FRAME_ALLOCATOR.lock().alloc_frame() {
+        p
+    } else {
+        let _ = try_reclaim_or_oom();
+        FRAME_ALLOCATOR.lock().alloc_frame()?
+    };
     if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
         && idx < MAX_REF_FRAMES
     {
@@ -151,6 +161,40 @@ pub fn free_frame(pa: u64) {
 #[must_use]
 pub fn memory_bytes() -> (u64, u64) {
     FRAME_ALLOCATOR.lock().memory_bytes()
+}
+
+/// Reclaim clean [`PageCache`] entries or invoke the OOM killer on the largest eligible task.
+pub fn try_reclaim_or_oom() -> bool {
+    let evicted = PAGE_CACHE.lock().evict_clean(16);
+    if evicted > 0 {
+        return true;
+    }
+    if let Some(victim_pid) = crate::sched::oom_kill_largest() {
+        OOM_KILLS.fetch_add(1, Ordering::Relaxed);
+        crate::kprintln!("oom: killed pid={victim_pid} to reclaim physical frames");
+        return true;
+    }
+    false
+}
+
+/// Format `/proc/vmstat` reporting frame allocator, page cache, swap slots, and OOM kill counts.
+#[must_use]
+pub fn vmstat_text() -> String {
+    let (total_bytes, free_bytes) = memory_bytes();
+    let pg = PAGE_CACHE.lock().stats();
+    let swap = SWAP_SLOTS.lock();
+    format!(
+        "nr_total_frames {}\nnr_free_frames {}\npage_cache_pages {}\npage_cache_hits {}\npage_cache_misses {}\npage_cache_evictions {}\nswap_slots_used {}\nswap_slots_total {}\noom_kills {}\n",
+        total_bytes / PAGE_SIZE as u64,
+        free_bytes / PAGE_SIZE as u64,
+        pg.cached_pages,
+        pg.hits,
+        pg.misses,
+        pg.evictions,
+        swap.used(),
+        swap.total(),
+        OOM_KILLS.load(Ordering::Relaxed),
+    )
 }
 
 /// Allocate a 2 MiB-aligned, 2 MiB contiguous physical region and remap its `TTBR1_EL1`

@@ -255,6 +255,42 @@ include:
   full OpenSSH session directly over `wlan0` concurrently with `eth0`, `/data`,
   `/dev/audio`, USB HID, and Wayland GUI.
 
+- **40-pin GPIO, I2C, SPI, Thermal Scaling, & HDMI Audio:**
+  - `drivers/thermal.rs` + `kernel-core/src/thermal.rs` poll SoC temperature
+    every 2 s with `75/80/85 °C` (`3 °C` hysteresis) step-down scaling and
+    report status at `/proc/thermal`.
+  - Userspace header peripherals are exposed at `/dev/gpiochip0` (chip/line info
+    ioctls plus `in`/`out`/`pull` commands guarding UART `14..=15` and internal
+    SoC pins `>= 28`), `/dev/i2c-1` (BCM2837 BSC1 `0x3f80_4000`, `I2C_SLAVE`),
+    and `/dev/spidev0.0` (BCM2837 SPI0 `0x3f20_4000`, `SPI_IOC_*`), with
+    diagnostics at `/proc/{gpio,i2c,spi}`.
+  - `drivers/hdmi_audio.rs` exposes VCHIQ `"AUDS"` digital HDMI PCM output at
+    `/dev/audio-hdmi` and reports readiness in `/proc/audio` (degrading cleanly
+    on QEMU where VideoCore VCHIQ is absent; physical Pi 3 B HDMI `"AUDS"`,
+    real I2C/SPI devices, and `>75 °C` thermal throttling await hardware tests).
+- **Bluetooth HCI, USB MSC/UAC1/Non-Boot HID, V3D/QPU, & CSI Camera:**
+  - `drivers/bt_hci.rs` drives AUX Mini-UART1 (`0x3f21_5000`, `GPIO 30..=33`
+    `Alt5`, leaving PL011 console on GPIO 14–15 untouched) for `/dev/hci0` and
+    `/proc/bluetooth`.
+  - `drivers/usb_storage.rs`, `drivers/usb_audio.rs`, and `drivers/hid.rs`
+    (`kernel-core/src/usb_class.rs`) add BBB/SCSI mass storage (`/dev/sda`,
+    `/proc/usb`), UAC1 USB audio (`/dev/audio-usb` + `/proc/audio`), and
+    non-boot HID report-descriptor decoding.
+  - `drivers/v3d.rs` (`kernel-core/src/v3d.rs`) enables QPUs via
+    `TAG_ENABLE_QPU` (`0x0003_0012`) before probing `0x3fc0_0000` (`/dev/v3d`,
+    `/proc/v3d`), and `drivers/camera.rs` probes `ril.camera` over `VCHIQ`
+    (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
+    physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
+    hardware bench testing; QEMU verifies host unit tests and clean degradation.
+- **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
+  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
+    checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
+    signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
+  - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
+    automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
+  - `kernel-core/src/oom.rs` + `mm/mod.rs` add LRU `PageCache`, bitmap
+    `SwapSlots`, `oom_kill_largest()` on frame exhaustion, and `/proc/vmstat`.
+
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
   doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
@@ -292,20 +328,25 @@ hub using DWC2 split transactions and re-enumerates it automatically after each
 CH340 reset (`just smoke-pi3-hid`).
 
 Material limits of the current Rust kernel compared to Linux:
-- USB HID supports Boot Protocol keyboards and mice (`bInterfaceClass=0x03`,
-  `SubClass=0x01`, `Protocol=1/2`); non-boot HID report-descriptor parsing,
-  USB audio, and USB mass storage are not implemented yet.
-- QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
-  loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
-  hardware).
-- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` is active.
+- Hardware bring-up on physical silicon has been exercised end-to-end for HDMI
+  `/dev/fb0`, DWC2 USB HID + LAN9514, Ethernet, CYW43438 Wi-Fi, 3.5 mm PWM audio,
+  SDHOST FAT32, and MMAL 1080p H.264 decode; physical Bluetooth HCI, USB mass
+  storage/audio drives, V3D 3D shaders, I2C/SPI slaves, HDMI `"AUDS"` audio, and
+  CSI camera modules are implemented with host unit tests and clean QEMU
+  degradation, awaiting physical Pi 3 B bench runs.
+- Kernel POSIX credentials (`setuid`/`setgid`/`setresuid`/`setresgid`), DAC
+  permission checks, `ext2` (`0x83` partition) persistence alongside FAT32,
+  Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
+  `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
+  `config/units/` still spawn as `UID = 0`.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
-  keyboard/mouse `evdev`) + copper Ethernet + HTTP netboot + mutual-TLS syslog +
-  full OpenSSH (`graphical.target`, `compositor.service`, `multi-user.target`,
-  `sshd.service`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2
-  (HDMI verified via Flint capture card, HID verified via ESP32-S3 injector) and
-  on QEMU `-M raspi3b`.
+  keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM
+  on QEMU `-device usb-net`) + HTTP netboot + mutual-TLS syslog + full OpenSSH
+  (including large non-PTY binary stdin/stdout pipes, `graphical.target`,
+  `compositor.service`, `multi-user.target`, `sshd.service`) are verified on a
+  physical Raspberry Pi 3 Model B Rev 1.2 (HDMI verified via Flint capture card,
+  HID verified via ESP32-S3 injector) and on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
@@ -314,13 +355,14 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
-just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
+just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
 just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
 just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
+just install-pi3-sd         # stage standalone kernel8.img + initramfs.cpio + config.txt + cmdline.txt in build/pi3-sd/
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
@@ -374,6 +416,9 @@ the SD card:
 Physical HDMI framebuffer rendering (`just smoke-pi3-gui`), full OpenSSH
 (`just smoke-pi3-ssh`), and USB HID keyboard/mouse input via DWC2 split
 transactions and LAN9514 hotplug (`just smoke-pi3-hid`) are all verified on the
-physical Raspberry Pi 3 B bench.
+physical Raspberry Pi 3 B bench. For standalone self-booting SD cards without the
+UART chainloader attached, run `just install-pi3-sd` (or pass
+`boot_dir=/mnt/boot`) to stage `kernel8.img` (`Image-slim`), `initramfs.cpio`,
+`config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

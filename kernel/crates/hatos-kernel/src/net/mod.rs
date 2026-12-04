@@ -26,6 +26,7 @@ const POLL_INTERVAL_NS: u64 = 5_000_000; // 5 ms background poll interval
 
 enum NetDevice {
     Smsc,
+    CdcEcm,
     Wlan,
     Loopback(VecDeque<Vec<u8>>),
 }
@@ -54,6 +55,9 @@ impl TxToken for NetTxToken<'_> {
             NetDevice::Smsc => {
                 let _ = drivers::smsc95xx::send_frame(&buf);
             }
+            NetDevice::CdcEcm => {
+                let _ = drivers::cdc_ecm::send_frame(&buf);
+            }
             NetDevice::Wlan => {
                 let _ = drivers::cyw43::transmit_frame(&buf);
             }
@@ -74,6 +78,7 @@ impl Device for NetDevice {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let frame = match self {
             Self::Smsc => drivers::smsc95xx::recv_frame()?,
+            Self::CdcEcm => drivers::cdc_ecm::recv_frame()?,
             Self::Wlan => drivers::cyw43::pop_rx_frame()?,
             Self::Loopback(queue) => queue.pop_front()?,
         };
@@ -83,6 +88,7 @@ impl Device for NetDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         match self {
             Self::Smsc if !drivers::smsc95xx::is_present() => None,
+            Self::CdcEcm if !drivers::cdc_ecm::is_present() => None,
             Self::Wlan if !drivers::cyw43::is_link_up() => None,
             _ => Some(NetTxToken(self)),
         }
@@ -179,7 +185,7 @@ impl NetStack {
         // Loopback transmits directly into its own RX queue; poll up to 3 times to drain local exchanges.
         let iters = match self.device {
             NetDevice::Loopback(_) => 3,
-            NetDevice::Smsc | NetDevice::Wlan => 1,
+            NetDevice::Smsc | NetDevice::CdcEcm | NetDevice::Wlan => 1,
         };
         for _ in 0..iters {
             let _ = self.iface.poll(ts, &mut self.device, &mut self.sockets);
@@ -242,11 +248,16 @@ pub fn init() {
     let mut seed_bytes = [0u8; 8];
     drivers::rng::fill_bytes(&mut seed_bytes);
 
-    if let Some(mac) = drivers::smsc95xx::mac_address() {
+    let eth_iface = if let Some(mac) = drivers::smsc95xx::mac_address() {
+        Some((mac, NetDevice::Smsc))
+    } else {
+        drivers::cdc_ecm::mac_address().map(|mac| (mac, NetDevice::CdcEcm))
+    };
+
+    if let Some((mac, mut device)) = eth_iface {
         let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         cfg.random_seed = u64::from_le_bytes(seed_bytes);
 
-        let mut device = NetDevice::Smsc;
         let iface = Interface::new(cfg, &mut device, now_instant());
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp_handle = sockets.add(dhcpv4::Socket::new());
@@ -337,7 +348,7 @@ pub fn attach_wlan0() {
 /// Return whether `eth0` is active in the kernel network stack.
 #[must_use]
 pub fn has_eth0() -> bool {
-    drivers::smsc95xx::is_present()
+    drivers::smsc95xx::is_present() || drivers::cdc_ecm::is_present()
 }
 
 /// Return whether `wlan0` is active in the kernel network stack.
@@ -582,7 +593,7 @@ pub fn status_text() -> String {
     let dns = stack
         .dns_server
         .map_or_else(|| String::from("none"), |d| format!("{d}"));
-    let link = if drivers::smsc95xx::link_up() {
+    let link = if drivers::smsc95xx::link_up() || drivers::cdc_ecm::link_up() {
         "up"
     } else {
         "down"
