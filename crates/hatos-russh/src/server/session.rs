@@ -31,9 +31,19 @@ pub struct Session {
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
     // HATOS: Keep terminal delivery ordered without blocking the session.
     pub(crate) terminal_tasks: HashMap<ChannelId, tokio::task::JoinHandle<()>>,
+    pub(crate) terminal_abort: Vec<tokio::task::AbortHandle>,
     pub(crate) terminal_eof: std::collections::HashSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
+}
+
+// HATOS: Cancel even terminal tasks detached when their channel closed.
+impl Drop for Session {
+    fn drop(&mut self) {
+        for task in &self.terminal_abort {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1681,6 +1691,8 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: HashMap::new(),
+            // HATOS: Track deferred terminal sends through session teardown.
+            terminal_abort: Vec::new(),
             terminal_tasks: HashMap::new(),
             terminal_eof: std::collections::HashSet::new(),
             open_global_requests: VecDeque::new(),

@@ -570,7 +570,10 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
                     existing
                 }
                 Err(e) if e == -errno::ENOENT && create => {
-                    fs.create_file(sub, mode & 0o777, false)?
+                    let ino = fs.create_file(sub, mode & 0o777, false)?;
+                    let cred = sched::current_cred();
+                    fs.set_created_owner(ino, cred.euid, cred.egid);
+                    ino
                 }
                 Err(err) => return Err(err),
             };
@@ -1766,7 +1769,10 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.create_symlink(sub, target).map(|_| ())
+    let ino = fs.create_symlink(sub, target)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Rename/move an entry within the same mount (`renameat` / `renameat2`).
@@ -1837,7 +1843,10 @@ pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
         return Ok(());
     }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.mkdir(sub, mode).map(|_| ())
+    let ino = fs.mkdir(sub, mode)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Create a Unix socket node at normalized `abs_path`.
@@ -1850,7 +1859,11 @@ pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
     match fs.create_socket(sub, 0o700) {
-        Ok(_) => Ok(()),
+        Ok(ino) => {
+            let cred = sched::current_cred();
+            fs.set_created_owner(ino, cred.euid, cred.egid);
+            Ok(())
+        }
         Err(e) if e == -errno::EEXIST => Err(-errno::EADDRINUSE),
         Err(err) => Err(err),
     }

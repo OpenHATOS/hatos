@@ -821,6 +821,24 @@ mod tests {
         }).await.unwrap();
     }
 
+    // HATOS: A retained receiver cannot keep detached sends alive after teardown.
+    #[tokio::test]
+    async fn session_drop_cancels_detached_terminal_chain() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        session.deliver_terminal(channel, ChannelMsg::Eof);
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut ChannelCallbackProbe::default(), &close).await.unwrap();
+        drop(session);
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv()).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn peer_close_with_queued_output_ends_channel() {
         let mut session = test_authenticated_session();
@@ -1013,6 +1031,8 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: std::collections::HashMap::new(),
+            // HATOS: Track deferred terminal sends through session teardown.
+            terminal_abort: Vec::new(),
             terminal_tasks: std::collections::HashMap::new(),
             terminal_eof: std::collections::HashSet::new(),
             open_global_requests: std::collections::VecDeque::new(),
@@ -1597,6 +1617,7 @@ async fn reply_userauth_info_response(
 impl Session {
     // HATOS: Queue at most EOF and CLOSE tasks per channel, preserving order.
     fn deliver_terminal(&mut self, channel: ChannelId, message: ChannelMsg) {
+        self.terminal_abort.retain(|task| !task.is_finished());
         let Some(sender) = self.channels.get(&channel).map(|c| (**c).clone()) else { return };
         let previous = self.terminal_tasks.remove(&channel);
         if previous.is_none() {
@@ -1611,6 +1632,9 @@ impl Session {
                 if let Some(previous) = previous { let _ = previous.await; }
                 let _ = sender.send(message).await;
             }));
+        }
+        if let Some(task) = self.terminal_tasks.get(&channel) {
+            self.terminal_abort.push(task.abort_handle());
         }
     }
 

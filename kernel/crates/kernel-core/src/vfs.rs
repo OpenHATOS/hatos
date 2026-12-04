@@ -676,6 +676,14 @@ impl MemFs {
         Ok(())
     }
 
+    /// Assign ownership to a newly created inode before it becomes visible to other callers.
+    pub fn set_created_owner(&mut self, id: InodeId, uid: u32, gid: u32) {
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.uid = uid;
+            inode.gid = gid;
+        }
+    }
+
     /// Update permission bits on an inode (`fchmod`/`fchmodat`).
     ///
     /// # Errors
@@ -990,5 +998,58 @@ mod fchmod_fd_tests {
             Err(-errno::EBADF)
         );
         assert_eq!(validate_fchmod_fd(Some(0)), Ok(()));
+    }
+}
+
+/// Apply the Linux `F_SETFL` mutable status flags, retaining immutable open flags.
+#[must_use]
+pub const fn set_status_flags(old: u32, requested: u32) -> u32 {
+    const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o200_000 | 0o1_000_000;
+    (old & !MUTABLE) | (requested & MUTABLE)
+}
+
+#[cfg(test)]
+mod status_flag_tests {
+    use super::*;
+    #[test]
+    fn creator_owns_new_inodes_for_chmod() {
+        let mut fs = MemFs::new(1, 0, None);
+        let file = fs.create_file("/file", 0o600, false).unwrap();
+        let dir = fs.mkdir("/dir", 0o700).unwrap();
+        let mut creator = crate::cred::Credentials::root();
+        creator.euid = 1000;
+        creator.egid = 1001;
+        creator.caps_effective = 0;
+        for ino in [file, dir] {
+            fs.set_created_owner(ino, creator.euid, creator.egid);
+            assert_eq!(fs.stat(ino).unwrap().st_uid, 1000);
+            assert_eq!(fs.stat(ino).unwrap().st_gid, 1001);
+            assert_eq!(fs.chmod(ino, 0o755, &creator), Ok(()));
+            let mut stranger = creator;
+            stranger.euid = 2000;
+            assert_eq!(
+                fs.chmod(ino, 0o700, &stranger),
+                Err(-crate::abi::errno::EPERM)
+            );
+            assert_eq!(
+                fs.chmod(ino, 0o700, &crate::cred::Credentials::root()),
+                Ok(())
+            );
+            stranger.caps_effective = crate::cred::CAP_FOWNER;
+            assert_eq!(fs.chmod(ino, 0o755, &stranger), Ok(()));
+        }
+    }
+
+    #[test]
+    fn path_flag_survives_setfl() {
+        let path = crate::abi::open_flags::O_PATH;
+        let changed = set_status_flags(path, 0);
+        assert_eq!(
+            validate_fchmod_fd(Some(changed)),
+            Err(-crate::abi::errno::EBADF)
+        );
+        let ordinary = set_status_flags(0, path | crate::abi::open_flags::O_NONBLOCK);
+        assert_eq!(validate_fchmod_fd(Some(ordinary)), Ok(()));
+        assert_eq!(ordinary, crate::abi::open_flags::O_NONBLOCK);
     }
 }

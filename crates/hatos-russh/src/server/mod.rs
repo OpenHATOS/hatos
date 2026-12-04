@@ -1166,6 +1166,8 @@ where
         pending_reads: Vec::new(),
         pending_len: 0,
         channels: HashMap::new(),
+        // HATOS: Track deferred terminal sends through session teardown.
+        terminal_abort: Vec::new(),
         terminal_tasks: HashMap::new(),
         terminal_eof: std::collections::HashSet::new(),
         open_global_requests: VecDeque::new(),

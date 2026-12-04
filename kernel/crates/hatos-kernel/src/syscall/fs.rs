@@ -586,7 +586,8 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 reason = "Linux file status flags fit in u32"
             )]
             let new_flags = arg as u32;
-            *entry.file.status_flags.lock() = new_flags;
+            let mut flags = entry.file.status_flags.lock();
+            *flags = kernel_core::vfs::set_status_flags(*flags, new_flags);
             0
         }
         _ => 0,
