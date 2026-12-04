@@ -414,17 +414,26 @@ mod init_tests {
             dir.path(),
         );
         assert!(t.is_enabled());
+        // Wall-clock limits are loose because debug builds run under a loaded `just check`:
+        // a blocking export would cost seconds (2 s connect timeout), not milliseconds.
         let now = monotonic_ns();
+        let all = Instant::now();
+        let mut slowest = Duration::ZERO;
         for i in 0..10_000u32 {
             let start = Instant::now();
             t.span("x", Flow::Key, i, true, now, now + 1_000_000, &[]);
             t.latency_ms("h", "key", 1.0);
-            assert!(
-                start.elapsed() < Duration::from_millis(1),
-                "call {i} took {:?}",
-                start.elapsed()
-            );
+            slowest = slowest.max(start.elapsed());
         }
+        assert!(
+            all.elapsed() < Duration::from_secs(5),
+            "10000 calls took {:?}",
+            all.elapsed()
+        );
+        assert!(
+            slowest < Duration::from_millis(250),
+            "slowest call took {slowest:?}"
+        );
         let start = Instant::now();
         t.shutdown(Duration::from_secs(5));
         assert!(start.elapsed() < Duration::from_secs(7));

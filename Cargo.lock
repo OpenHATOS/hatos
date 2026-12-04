@@ -2765,6 +2765,7 @@ name = "hatos-otel-gateway"
 version = "0.1.0"
 dependencies = [
  "hatos-syslog",
+ "rustls-rustcrypto",
  "tempfile",
 ]
 
