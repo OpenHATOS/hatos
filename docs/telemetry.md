@@ -98,6 +98,33 @@ represent physical storage. There is no disk filesystem in the current VM.
 The FFI implementation isolates `statvfs` behind a safe helper. Its uninitialized
 structure is read only after a successful system call.
 
+## OpenTelemetry export to Kudzu
+
+Separate from the in-guest gauges above, development guests can export
+latency spans and metrics to OpenObserve on Kudzu (see
+[services](services.md#opentelemetry-store-on-kudzu-openobserve) for the host side).
+
+Implemented and tested:
+
+- `crates/hatos-otel` reads `/proc/cmdline`. Export starts only with
+  `hatos.otel=IP:PORT`; otherwise no thread starts and every call is a no-op.
+  A malformed value leaves telemetry off and prints one `HATOS otel:` line.
+  Other keys: `hatos.run=interactive|smoke|bench`, `hatos.board=qemu|pi3`,
+  `hatos.kernel=rust|linux`, `hatos.instance=NAME` (1-32 of `a-z0-9-`).
+- Transport is OTLP/HTTP protobuf over mutual TLS with the certificates in
+  `/etc/hatos/syslog`. The collector being down only drops data; calls never
+  block (bounded 512-span queue, 2 s connect and 5 s request timeouts).
+- Every reading carries `host.name` (instance), `service.name`,
+  `service.version` (git description), `service.instance.id`,
+  `hatos.session.id`, `hatos.run`, `hatos.board` and `hatos.kernel`.
+- Trace and root-span IDs derive from the session ID and a Wayland serial, so
+  the compositor and a client record parts of the same trace independently.
+- Privacy rule: no typed characters, note text, file names or file contents in
+  any span name, attribute or label. Only timings, serials and sizes.
+
+Not yet wired in: the compositor and UI do not record spans yet, and the Kudzu
+launch recipes do not add `hatos.otel=` yet.
+
 ## Extending the sampler
 
 Keep sensor discovery and parsing in the library, not in Iced views.

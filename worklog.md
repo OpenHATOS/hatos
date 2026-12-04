@@ -2031,3 +2031,10 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Set `persist-credentials: false` on `actions/checkout` in `.github/workflows/ci.yml` and `.github/workflows/sonarcloud.yml`.
 - Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
 - Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.
+
+## 2026-12-04 — OpenObserve and the telemetry gateway on Kudzu (phase 1, tasks 1-5)
+
+- Added `hatos-otel` (config, deterministic trace IDs, mutual-TLS OTLP transport on `ureq` + `rustls-rustcrypto`; `check-no-c` clean) and `hatos-otel-gateway` (mTLS front end adding OpenObserve credentials; 32-connection cap, 16 KiB/10 s head, 4 MiB body, no chunked).
+- A per-call `< 1 ms` assertion in `export_to_closed_port_does_not_block` failed once (1.7 ms) under a loaded `just check`; it now bounds the total (5 s for 10,000 calls) and the worst call (250 ms), because a real block costs seconds.
+- First OpenObserve start crashed: `ZO_ROOT_USER_PASSWORD is too weak` — v1.2.0 needs lower, upper, digit and a special character. The installer now generates one with `_`, which is safe in an EnvironmentFile and in Basic auth. Recreated the credentials and data directory (nothing had been ingested).
+- `just smoke-telemetry` posts an OTLP/JSON span through the gateway and finds it via the search API: PASS.

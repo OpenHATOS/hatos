@@ -24,6 +24,16 @@ for forwarding setup and retention.
   If ingestion is missing, check the listener with `ss -ltn 'sport = :6514'`,
   then inspect collector diagnostics and confirm that the guest opted into forwarding.
 
+## OpenObserve telemetry
+
+Latency telemetry goes to OpenObserve through `hatos-otel-gateway`. Check
+`systemctl --user is-active hatos-openobserve.service hatos-otel-gateway.service`
+and `ss -ltn 'sport = :5080 or sport = :4318'` (5080 must be loopback only).
+`just telemetry-install` installs or updates both; `just smoke-telemetry` proves
+ingest. Search traces with `POST /api/default/_search?type=traces` using the
+Basic credentials in `~/.config/hatos-openobserve/credentials.env` (never print
+them), for example SQL `select * from "default" where host_name = 'qemu-2222'`.
+
 ## Search forwarded records
 
 Use `sqlite3 -readonly` on

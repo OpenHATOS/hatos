@@ -273,6 +273,33 @@ seconds for the enabled forwarder to send the remaining entries before invoking
 Linux poweroff. SSH disconnects during service shutdown. Closing QEMU directly
 or replacing a graphical VM from the host skips this guest shutdown path.
 
+## OpenTelemetry store on Kudzu (OpenObserve)
+
+Kudzu runs [OpenObserve](https://openobserve.ai) (AGPL-3.0, host-only dev tool, never
+shipped in a guest image) in a pinned rootless Podman container
+(`hatos-openobserve.service`, a quadlet) and `hatos-otel-gateway.service`, the
+mutual-TLS front end that guests send OTLP/HTTP to. Both are systemd user units
+that start with the user manager (the installer enables lingering).
+
+```sh
+just journal-install    # once: creates the development CA and certificates
+just telemetry-install  # builds the gateway, writes credentials, starts both services
+HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install  # also listen on the LAN, for a Pi
+just smoke-telemetry    # posts a span through the gateway and finds it in OpenObserve
+```
+
+- The OpenObserve UI and API listen on `127.0.0.1:5080` only. The first
+  `just telemetry-install` pulls the image, which can take a few minutes.
+- Credentials live in `~/.config/hatos-openobserve/credentials.env` (mode 0600,
+  created once with a random password) and are used only by OpenObserve and the
+  gateway; guests never see them. Data is under `~/.local/state/hatos-openobserve`
+  with 14-day retention; OpenObserve's own usage reporting is off.
+- The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
+  so a guest needs the same client certificate as for journal forwarding.
+- Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`
+  and `journalctl --user -u hatos-otel-gateway.service`. See
+  [telemetry](telemetry.md#opentelemetry-export-to-kudzu) for what is recorded.
+
 ## Add a service
 
 Package a Rust executable using the [crate tutorial](creating-crates.md), then
