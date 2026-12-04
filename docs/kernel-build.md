@@ -334,7 +334,9 @@ include:
   until the last caller-held reference is released. The in-memory filesystem
   uses its existing inode IDs, which survive renames. Host tests exercise
   both parts through `just check-kernel`. The booted kernel still uses its
-  existing VFS routing and mount syscalls.
+  existing VFS routing and mount syscalls. The synthetic filesystem adapters
+  live in `vfs/proc.rs`, `vfs/sys.rs`, and `vfs/dev.rs`. SD block device and
+  partition metadata handlers remain in `vfs/sd.rs`.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC

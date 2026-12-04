@@ -2028,3 +2028,11 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
 - `just check` passed with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests. The mount tests use MemFs and verify that retained directory references survive rename, move, and detach. `just smoke-rust-kernel` passed in QEMU. Live VFS integration and guest mount syscalls are still pending.
+
+### 2026-12-04 — Rust VFS baseline and synthetic filesystem split
+
+- Before changing live VFS code, ran the Rust QEMU boot, GUI, HID, audio, video, SD storage, and UART boot smokes. All passed. The full SSH smoke timed out while reading the large stdin round-trip file, matching the existing QEMU transfer flake in #38.
+- Moved the procfs, sysfs, and device open and stat handlers into separate modules. Kept the existing synthetic entry names, modes, device numbers, and lock boundaries. The next VFS stage can resolve backend vnodes without moving hardware-facing handlers at the same time.
+- On the rebuilt kernel, the QEMU `ls -l /dev /proc` comparison matched modes, device numbers, and entry names. `head -n 1 /proc/vmstat` returned the same `nr_total_frames` value. The Rust boot, GUI, USB HID, audio, and video smokes passed again.
+- The rebuilt kernel also passed the Rust SD smoke with legacy FAT32 and ext2, bounded reads through the HATOS partition nodes, and the fixture's journaled ext4 preserved across boots.
+- `just check` passed after the split with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests.
