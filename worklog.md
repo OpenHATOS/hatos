@@ -1131,3 +1131,7 @@ The scoped re-review (codex gpt-6.2-sol) of `fc42382` left I4, I5 and I9 open an
 - **Fixed order.** p4 was probed in planning, before slot and list validation. `plan_locked` now only decides; `write_locked` validates every input and list, then probes p4 for an update. In `run_build` the lists and boot inputs are validated, and the three slot images built, before the probe (p4 is still never built before it).
 - **Tests.** One failing-first regression per finding: `own_pid_staging_held_by_another_description_is_not_removed`, `corrupt_for_test_refuses_a_p4_too_small_for_a_superblock`, `a_script_that_fails_one_command_then_edits_changes_nothing` (plus parser cases in `debugfs_exit_zero_does_not_hide_a_failed_command`), `fat_normalization_leaves_file_payload_clusters_alone`, `inputs_are_validated_before_p4_is_probed`. 116 tests pass.
 
+
+### 2026-12-04 — debugfs failure detection moved to stderr (corrects the I9 parser entry above)
+
+The stdout-pattern heuristic missed `Couldn't parse 'nope' for field uid.` and rejected valid `stat /` output (`crtime:` lines). On debugfs 1.47.4 command errors go to stderr and normal output to stdout; the only legitimate stderr line is the `debugfs 1.47.x (date)` banner. `run_debugfs` now fails on a nonzero exit or any other stderr line, for the ownership pass, verification and `corrupt-for-test`. Tests run real debugfs for both cases.

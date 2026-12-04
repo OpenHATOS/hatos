@@ -505,49 +505,42 @@ mod negative {
             "sif / uid 0\nsif /nonexistent mode 0100644\nbogus_command\n",
         )
         .unwrap();
-        let out = std::process::Command::new("debugfs")
-            .args(["-w", "-f"])
-            .arg(&script)
-            .arg(&image)
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        // Real debugfs: exit status or not, the command errors are on stderr.
+        let e = ext4::run_debugfs(&["-w", "-f"], &script, &image).unwrap_err();
+        assert!(e.to_string().contains("File not found"), "{e}");
+        // The stderr classifier: only the version banner is legitimate.
+        assert_eq!(
+            ext4::debugfs_script_failure("debugfs 1.47.4 (6-Mar-2025)\n"),
+            None
         );
-        // Whatever the exit status, the transcript names the first failure.
-        let line = ext4::debugfs_script_failure(&text).expect(&text);
-        assert!(line.contains("File not found"), "{line}");
-        assert!(
-            ext4::debugfs_script_failure("debugfs: sif / uid 0\ndebugfs: jo -c\nSetting csum v3\n")
-                .is_none()
-        );
-        assert!(
-            ext4::debugfs_script_failure(
-                "debugfs: jw\njw: No such file or directory while opening journal data file\n"
-            )
-            .is_some()
-        );
-        assert!(
-            ext4::debugfs_script_failure("debugfs: x\ndebugfs: Command not found x\n").is_none()
-        );
-        assert!(ext4::debugfs_script_failure("Command not found x\n").is_some());
-        // A command's own diagnostic, which has none of the markers above.
+        assert_eq!(ext4::debugfs_script_failure(""), None);
         assert_eq!(
             ext4::debugfs_script_failure(
-                "debugfs: sif / bogus 5\nsif: invalid field specifier: bogus\ndebugfs: sif / uid 0\n"
+                "debugfs 1.47.4 (6-Mar-2025)\nCouldn't parse 'nope' for field uid.\n"
             )
             .as_deref(),
-            Some("sif: invalid field specifier: bogus")
+            Some("Couldn't parse 'nope' for field uid.")
         );
-        // Ordinary output is not a diagnostic.
-        assert!(
-            ext4::debugfs_script_failure(
-                "debugfs: stat /a\nInode: 12   Type: regular    Mode:  0644\nFast link dest: \"x: y\"\n"
-            )
-            .is_none()
+        assert_eq!(
+            ext4::debugfs_script_failure("\ndebugfs: Command not found x\n").as_deref(),
+            Some("debugfs: Command not found x")
         );
+        assert!(ext4::debugfs_script_failure("/a: File not found by ext2_lookup\n").is_some());
+        // Not the banner: no version digit, or no date in parentheses.
+        assert!(ext4::debugfs_script_failure("debugfs: stat /\n").is_some());
+        assert!(ext4::debugfs_script_failure("debugfs 1.47.4\n").is_some());
+    }
+
+    #[test]
+    fn debugfs_stat_output_with_timestamps_is_not_a_failure() {
+        let dir = TestDir::new("debugfs-stat");
+        let image = dir.path("v.img");
+        ext4::make_ext4(&[], &image, 16 * MIB, "l", 4).unwrap();
+        let script = dir.path("s");
+        fs::write(&script, "stat /\nsif / uid 1234\n").unwrap();
+        let text = ext4::run_debugfs(&["-w", "-f"], &script, &image).unwrap();
+        assert!(text.contains("crtime:"), "{text}");
+        assert!(debugfs("stat /", &image).contains("User:  1234"));
     }
 
     #[test]
@@ -700,7 +693,7 @@ mod negative {
             ext4::verify_ext4(&missing, &image)
                 .unwrap_err()
                 .to_string()
-                .contains("missing")
+                .contains("/nope: File not found")
         );
         let links = parse_list("slink /l other 777 0 0\n").unwrap();
         assert!(

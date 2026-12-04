@@ -60,8 +60,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   smoke).
 - `corrupt-for-test` damages a fixture; it refuses any path outside
   `build/fixtures/`, and a p4 under 2048 bytes (the superblock edits reach byte
-  2047). A `--debugfs-script` fails on any command diagnostic in `debugfs`'s
-  transcript (`debugfs` exits 0 after a failed command) and writes nothing back.
+  2047). A `--debugfs-script` fails on a nonzero exit or any
+  `debugfs` stderr line except the version banner (`debugfs` exits 0 after a
+  failed command but reports it on stderr) and writes nothing back.
 
 `probe` and `extract` open the image read-only and take no lock; `build`,
 `fsck` (including `--check`), `lock` and `corrupt-for-test` lock.

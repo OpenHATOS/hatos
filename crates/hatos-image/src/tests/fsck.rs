@@ -533,12 +533,25 @@ mod positive {
         env.build().unwrap();
         let before = hash_of(env.image());
         let script = env.dir.path("partial.script");
-        // The first command fails (debugfs prints `sif: invalid field specifier: bogus`
-        // and still exits 0); the second is a valid edit that must not be copied back.
-        fs::write(&script, "sif / bogus 5\nsif / uid 1234\n").unwrap();
+        // The first command fails (debugfs prints `Couldn't parse 'nope' for field uid.`
+        // on stderr and still exits 0); the second is a valid edit that must not be copied back.
+        fs::write(&script, "sif / uid nope\nsif / uid 1234\n").unwrap();
         let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
-        assert!(e.to_string().contains("invalid field specifier"), "{e}");
+        assert!(e.to_string().contains("Couldn't parse 'nope'"), "{e}");
         assert_eq!(hash_of(env.image()), before);
+    }
+
+    #[test]
+    fn a_script_with_stat_output_then_an_edit_is_applied() {
+        let env = env("corrupt-stat-edit");
+        env.build().unwrap();
+        let before = hash_of(env.image());
+        let script = env.dir.path("stat.script");
+        // Normal `stat /` output (with `crtime:` lines) is not a failure.
+        fs::write(&script, "stat /\nsif / uid 1234\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        assert_ne!(hash_of(env.image()), before);
+        assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  1234"));
     }
 
     #[test]
@@ -973,11 +986,7 @@ mod positive {
                 .arg(&scratch)
                 .output()
                 .unwrap();
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let text = String::from_utf8_lossy(&out.stderr);
             assert!(
                 crate::ext4::debugfs_script_failure(&text).is_none(),
                 "{text}"

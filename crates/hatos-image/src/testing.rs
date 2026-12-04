@@ -11,13 +11,11 @@ use std::{
         unix::fs::{FileExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use hatos_fsprobe::{Ext4Super, seal_superblock};
 
 use crate::{
-    ext4::debugfs_script_failure,
     invalid,
     lock::{ImageLock, lock_image},
     mbr::{Partition, decode_mbr},
@@ -171,26 +169,7 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             // Exclusive creation: an existing name (or a link planted there) is an error.
             extract_range(file, &p4, &work)?;
             let result = (|| {
-                let output = Command::new("debugfs")
-                    .args(["-w", "-f"])
-                    .arg(script)
-                    .arg(&work)
-                    .output()?;
-                if !output.status.success() {
-                    return Err(io::Error::other(format!(
-                        "debugfs failed: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                // Exit status 0 does not mean every command worked.
-                let transcript = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                if let Some(line) = debugfs_script_failure(&transcript) {
-                    return Err(io::Error::other(format!("debugfs script failed: {line}")));
-                }
+                crate::ext4::run_debugfs(&["-w", "-f"], script, &work)?;
                 let edited = File::open(&work)?;
                 copy_range(&edited, 0, file, p4.offset(), p4.len(), ZeroMode::Punch)
             })();

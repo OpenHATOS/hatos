@@ -303,75 +303,58 @@ pub fn make_ext4_gated(
     }
     let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
     fs::write(&script_path, script)?;
-    let result = run_debugfs(&["-w", "-f"], &script_path, out).and_then(|text| {
-        debugfs_script_failure(&text).map_or(Ok(()), |line| {
-            Err(io::Error::other(format!(
-                "debugfs ownership pass failed: {line}"
-            )))
-        })
-    });
+    let result = run_debugfs(&["-w", "-f"], &script_path, out)
+        .map_err(|e| io::Error::other(format!("debugfs ownership pass failed: {e}")));
     let _ = fs::remove_file(&script_path);
     result?;
     verify_ext4(entries, out)
 }
 
-fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<String> {
+/// Run `debugfs <flags> <script> <image>` and return its stdout.
+///
+/// `debugfs` exits 0 even when a command fails, but it writes command errors to
+/// stderr, so a nonzero exit status or any stderr line besides the version
+/// banner is an error.
+///
+/// # Errors
+/// A missing `debugfs`, a nonzero exit status, or a command error on stderr.
+pub fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<String> {
     let mut cmd = Command::new("debugfs");
     cmd.args(flags).arg(script).arg(image);
     let output = run(cmd, "debugfs")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        return Err(io::Error::other(format!(
-            "debugfs failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        )));
+        return Err(io::Error::other(format!("debugfs failed: {stderr}")));
     }
-    Ok(format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
+    if let Some(line) = debugfs_script_failure(&stderr) {
+        return Err(io::Error::other(format!("debugfs script failed: {line}")));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The first line of a `debugfs -f` transcript that reports a failed command.
+/// The first line of `debugfs` stderr that reports a failed command.
 ///
 /// `debugfs` exits 0 (and sometimes 1 only for the last command) when a command
-/// in a script fails, so the transcript is the only reliable signal. A failing
-/// command prints a diagnostic right after its `debugfs: <command>` echo.
+/// in a script fails, but it writes every command error to stderr. The only
+/// legitimate stderr line is the version banner `debugfs 1.47.x (date)`.
 #[must_use]
-pub fn debugfs_script_failure(transcript: &str) -> Option<String> {
-    const MARKERS: [&str; 5] = [
-        "File not found",
-        "Command not found",
-        " while ",
-        "Usage:",
-        "No such file",
-    ];
-    transcript
+pub fn debugfs_script_failure(stderr: &str) -> Option<String> {
+    stderr
         .lines()
-        .find(|line| {
-            !line.starts_with("debugfs: ")
-                && (MARKERS.iter().any(|m| line.contains(m)) || is_command_diagnostic(line))
-        })
+        .map(str::trim_end)
+        .find(|line| !line.is_empty() && !is_debugfs_banner(line))
         .map(str::to_owned)
 }
 
-/// A diagnostic in `debugfs`'s own style: `<command>: <message>`, where the
-/// command is a lowercase name (for example `sif: invalid field specifier:
-/// bogus`). Normal output lines start with a capital or a symbol.
-fn is_command_diagnostic(line: &str) -> bool {
-    line.split_once(": ").is_some_and(|(cmd, message)| {
-        !message.is_empty()
-            && cmd.starts_with(|c: char| c.is_ascii_lowercase())
-            && cmd
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-    })
+fn is_debugfs_banner(line: &str) -> bool {
+    line.strip_prefix("debugfs ")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()) && rest.ends_with(')'))
 }
 
 /// Check every entry of `entries` in the ext4 volume at `image` with `debugfs
 /// stat`: type, owner, group, mode and (short) symlink target.
 ///
-/// `debugfs` exits 0 even when a command fails, so the combined output is parsed.
+/// `debugfs` exits 0 even when a command fails, so its stderr is checked too.
 ///
 /// # Errors
 /// The first mismatch, naming the path.
