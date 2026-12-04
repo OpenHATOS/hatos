@@ -82,7 +82,11 @@ checks the whole tree before any file changes. Checkout and restore walk parent
 directories using no-follow directory handles for worktree writes and removals;
 symbolic-link parents are refused, including when an ancestor is replaced before
 it is opened. An already-open directory can still be renamed elsewhere by a
-concurrent process; operations using its handle continue on that directory.
+concurrent process; operations using its handle continue on that directory. These
+commands therefore require worktree parent directories to remain under the
+worktree while they run. Pruning can also act on a replacement directory at an
+old name if another process renames directories concurrently. `hgit mv` uses
+no-follow directory handles for both rename endpoints.
 
 ```sh
 cd /tmp && hgit init demo && cd demo

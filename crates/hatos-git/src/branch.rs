@@ -131,8 +131,26 @@ fn require_clean(repo: &gix::Repository) -> Result<()> {
 /// Move the working tree from the `old` file set to `new`, byte for byte.
 fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Result<()> {
     let worktree = worktree::Worktree::open(root)?;
-    for path in new.keys() {
-        if !old.contains_key(path) && worktree.exists(path)? {
+    for (path, (id, _)) in new {
+        let mut parent = Path::new(path).parent();
+        let mut blocked = false;
+        while let Some(part) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            let name = part
+                .to_str()
+                .ok_or_else(|| Error::msg("invalid tree path"))?;
+            if new.contains_key(name) {
+                return Err(Error::msg(format!("'{name}' is in the way")));
+            }
+            if old.contains_key(name) && !new.contains_key(name) {
+                if !matches!(worktree.classify(name)?, worktree::Entry::File { .. }) {
+                    return Err(Error::msg(format!("'{name}' is in the way")));
+                }
+                blocked = true;
+            }
+            parent = part.parent();
+        }
+        repo.find_blob(*id)?;
+        if !old.contains_key(path) && !blocked && worktree.exists(path)? {
             return Err(Error::msg(format!(
                 "untracked file '{path}' would be overwritten by checkout"
             )));
@@ -155,11 +173,11 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
     Ok(())
 }
 
-/// Rebuild the index from `tree`; status will refresh its stat cache.
+/// Rebuild the index from `tree` with empty stat records.
 fn rebuild_index(repo: &gix::Repository, tree: gix::ObjectId) -> Result<()> {
     let mut index = repo.index_from_tree(&tree)?;
-    // Leave stat entries empty so the next status refreshes them without
-    // re-resolving worktree paths through potentially replaced ancestors.
+    // Empty stat entries avoid re-resolving paths through replaced ancestors.
+    // Status checks contents but does not persist refreshed stat records.
     crate::write_index(&mut index)?;
     Ok(())
 }

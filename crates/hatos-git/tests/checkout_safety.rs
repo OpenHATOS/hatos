@@ -125,6 +125,7 @@ fn symlink_ancestor_in_tree_is_not_followed() {
         out.stderr
     );
     assert!(!outside.path().join("payload").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a");
 }
 
 #[test]
@@ -155,4 +156,77 @@ fn checkout_refuses_untracked_symlink_ancestor() {
     assert!(!out.ok, "checkout must reject untracked symlink ancestors");
     assert!(!outside.path().join("payload").exists());
     assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a");
+}
+
+#[test]
+fn checkout_tracked_file_to_directory() {
+    let dir = setup(|p| {
+        let b = blob(p, "new");
+        let sub = tree(p, &[entry("100644", "child", &b)]);
+        tree(p, &[entry("40000", "a", &sub)])
+    });
+    let out = checkout_evil(dir.path());
+    assert!(out.ok, "{}", out.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a/child")).unwrap(),
+        "new"
+    );
+}
+
+#[test]
+fn checkout_missing_blob_preserves_old_files() {
+    let dir = setup(|p| {
+        tree(
+            p,
+            &[entry(
+                "100644",
+                "new",
+                "1234567890abcdef1234567890abcdef12345678",
+            )],
+        )
+    });
+    let out = checkout_evil(dir.path());
+    assert!(!out.ok);
+    assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a");
+}
+
+#[test]
+fn restore_failed_symlink_staging_preserves_original() {
+    let dir = setup(|p| tree(p, &[]));
+    let p = dir.path();
+    let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(b"bad\0target"));
+    git_ok(
+        p,
+        &["update-index", "--cacheinfo", "120000", &id, "a"],
+        None,
+    );
+    let out = run(p, env!("CARGO_BIN_EXE_hgit"), &["restore", "a"]);
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(p.join("a")).unwrap(), "a");
+    assert!(!fs::read_dir(p).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".hgit-tmp-")
+    }));
+}
+
+#[test]
+fn diff_errors_escape_index_names_on_stderr() {
+    let dir = setup(|p| tree(p, &[]));
+    let p = dir.path();
+    let id = git_ok(p, &["rev-parse", "HEAD"], None);
+    let name = "bad\x1b[31m";
+    git_ok(
+        p,
+        &["update-index", "--add", "--cacheinfo", "160000", &id, name],
+        None,
+    );
+    for args in [&["diff"][..], &["diff", "HEAD"][..]] {
+        let out = run(p, env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(!out.status.success());
+        assert!(!out.stderr.contains(&0x1b));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("\\u{001b}"));
+        assert!(!out.stdout.contains(&0x1b));
+    }
 }

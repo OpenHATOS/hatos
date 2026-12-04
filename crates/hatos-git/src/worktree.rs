@@ -220,38 +220,102 @@ impl Worktree {
         mode: gix::index::entry::Mode,
         replace: bool,
     ) -> Result<gix::index::entry::Stat> {
-        use rustix::fs::{AtFlags, Mode, OFlags, openat, symlinkat, unlinkat};
-        use std::{io::Write, os::unix::ffi::OsStrExt};
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, symlinkat, unlinkat};
+        use std::{
+            io::Write,
+            os::unix::ffi::OsStrExt,
+            sync::atomic::{AtomicU64, Ordering},
+        };
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let blob = repo.find_blob(id)?;
         let fds = self.parents(rel, true)?.unwrap();
         let parent = fds.last().unwrap();
         let leaf = rel.rsplit('/').next().unwrap();
-        if replace {
-            match unlinkat(parent, leaf, AtFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(e) => return Err(e.into()),
+        // Stage replacements in the same directory so failed writes preserve the leaf.
+        let temp = if replace {
+            loop {
+                let name = format!(
+                    ".hgit-tmp-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                );
+                let result = if mode == gix::index::entry::Mode::SYMLINK {
+                    symlinkat(
+                        std::ffi::OsStr::from_bytes(&blob.data),
+                        parent,
+                        name.as_str(),
+                    )
+                    .map(|()| None)
+                } else {
+                    openat(
+                        parent,
+                        name.as_str(),
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o600),
+                    )
+                    .map(Some)
+                };
+                match result {
+                    Ok(fd) => break (name, fd),
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
-        }
-        if mode == gix::index::entry::Mode::SYMLINK {
+        } else if mode == gix::index::entry::Mode::SYMLINK {
             symlinkat(std::ffi::OsStr::from_bytes(&blob.data), parent, leaf)?;
-            // No pathname-based stat: a zero stat forces the index to refresh.
-            Ok(gix::index::entry::Stat::default())
+            (leaf.to_owned(), None)
         } else {
-            let flags =
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let fd = openat(parent, leaf, flags, Mode::from_raw_mode(0o600))?;
-            let mut file = std::fs::File::from(fd);
-            file.write_all(&blob.data)?;
-            let bits = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
-                0o755
+            let fd = openat(
+                parent,
+                leaf,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            (leaf.to_owned(), Some(fd))
+        };
+        let result = (|| -> Result<_> {
+            let stat = if let Some(fd) = temp.1 {
+                let mut file = std::fs::File::from(fd);
+                file.write_all(&blob.data)?;
+                let bits = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
+                    0o755
+                } else {
+                    0o644
+                };
+                rustix::fs::fchmod(&file, Mode::from_raw_mode(bits))?;
+                gix::index::entry::Stat::from_fs(&gix::index::fs::Metadata::from_file(&file)?)?
             } else {
-                0o644
+                gix::index::entry::Stat::default()
             };
-            rustix::fs::fchmod(&file, Mode::from_raw_mode(bits))?;
-            Ok(gix::index::entry::Stat::from_fs(
-                &gix::index::fs::Metadata::from_file(&file)?,
-            )?)
+            if replace {
+                renameat(parent, temp.0.as_str(), parent, leaf)?;
+            }
+            Ok(stat)
+        })();
+        if result.is_err() {
+            let _ = unlinkat(parent, temp.0.as_str(), AtFlags::empty());
         }
+        result
+    }
+
+    pub(crate) fn rename(&self, source: &str, target: &str) -> Result<()> {
+        let from = self
+            .parents(source, false)?
+            .ok_or_else(|| Error::msg("source directory does not exist"))?;
+        let to = self
+            .parents(target, false)?
+            .ok_or_else(|| Error::msg("destination directory does not exist"))?;
+        rustix::fs::renameat(
+            from.last().unwrap(),
+            source.rsplit('/').next().unwrap(),
+            to.last().unwrap(),
+            target.rsplit('/').next().unwrap(),
+        )?;
+        Ok(())
     }
 
     pub(crate) fn remove_and_prune(&self, rel: &str) -> Result<()> {
@@ -383,6 +447,24 @@ mod tests {
         drop(fd);
         assert!(root.path().join("old/file").exists());
         assert!(!outside.path().join("file").exists());
+    }
+
+    #[test]
+    fn descriptor_rename_refuses_swapped_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("source")).unwrap();
+        std::fs::write(root.path().join("source/file"), b"inside").unwrap();
+        std::fs::write(outside.path().join("file"), b"outside").unwrap();
+        let tree = Worktree::open(root.path()).unwrap();
+        std::fs::rename(root.path().join("source"), root.path().join("old")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("source")).unwrap();
+        assert!(tree.rename("source/file", "target").is_err());
+        assert_eq!(
+            std::fs::read(outside.path().join("file")).unwrap(),
+            b"outside"
+        );
+        assert!(!root.path().join("target").exists());
     }
 
     #[test]

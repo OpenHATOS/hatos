@@ -48,7 +48,7 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 // Encode repository-controlled text before it reaches a terminal. Newlines in
 // diff hunks are structural; path newlines must never introduce output lines.
-fn terminal_safe(text: &str, preserve_newlines: bool) -> String {
+pub(crate) fn terminal_safe(text: &str, preserve_newlines: bool) -> String {
     use std::fmt::Write;
     let mut safe = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -204,14 +204,18 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
     if let Some(index) = &index {
         for entry in index.entries() {
             let path = entry.path(index);
-            let name = path
-                .to_str()
-                .map_err(|_| Error::msg(format!("'{path}' is not valid UTF-8")))?;
+            let name = path.to_str().map_err(|_| {
+                Error::msg(format!(
+                    "'{}' is not valid UTF-8",
+                    terminal_safe(&path.to_string(), false)
+                ))
+            })?;
             if entry.mode == gix::index::entry::Mode::COMMIT
                 && limits.iter().any(|limit| matches(limit, name))
             {
                 return Err(Error::msg(format!(
-                    "'{name}' is a submodule (not supported)"
+                    "'{}' is a submodule (not supported)",
+                    terminal_safe(name, false)
                 )));
             }
         }
@@ -260,7 +264,10 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
             (from_index(&entry.path)?, new)
         };
         if old.is_none() && new.is_none() {
-            return Err(Error::msg(format!("cannot read '{}'", entry.path)));
+            return Err(Error::msg(format!(
+                "cannot read '{}'",
+                terminal_safe(&entry.path, false)
+            )));
         }
         output.push_str(&render(&entry.path, old.as_ref(), new.as_ref())?);
     }
