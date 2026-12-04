@@ -14,7 +14,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y device-tree-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler e2fsprogs dosfstools
+          mke2fs -V
+          dpkg-query -W -f='${Package} ${Version}\n' e2fsprogs dosfstools
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

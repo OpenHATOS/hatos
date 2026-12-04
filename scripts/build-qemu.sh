@@ -8,7 +8,7 @@ mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 guest_tools="$root/build/guest-tools"
 source "$root/scripts/guest-tools.sh"
 install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
-cargo build --locked --release --target aarch64-unknown-linux-musl --workspace --exclude hatos-logd
+cargo build --locked --release --target aarch64-unknown-linux-musl --workspace --exclude hatos-logd --exclude hatos-image
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0

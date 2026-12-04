@@ -25,6 +25,10 @@ opt-level = "s"
 strip = true
 overflow-checks = true
 
+# Host tooling tests hash whole sparse images; keep the hasher fast in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Rendering and presentation prioritize latency over minimum executable size.
 [profile.release.package.hatos-ui]
 opt-level = 3
