@@ -253,6 +253,32 @@ by the designer, not the owner; the owner can overrule them.
   build. A commit whose image the current tooling cannot boot is reported as
   skipped.
 
+## Changes made while planning phase 1
+
+Found while reading the code for the phase 1 plan; they simplify the
+approved design without changing what it delivers.
+
+- **`hatos-init` is not changed.** `hatos-otel` reads `hatos.otel=` and the
+  run kind from `/proc/cmdline` itself (both kernels provide it). This
+  replaces "`hatos-init` reads it and passes the endpoint through the unit
+  environment", and avoids conflicts with open PR #55.
+- **Session ID instead of boot ID.** The syslog boot ID is generated in
+  memory inside `hatos-init` and is not shared. The compositor generates a
+  random 128-bit session ID at start and passes it to every app it spawns as
+  `HATOS_SESSION_ID`. Readings carry it as `hatos.session.id`.
+- **No new certificates.** Kudzu's existing collector certificate
+  (`~/.config/hatos-logd/tls/server.pem`) already names 127.0.0.1, 10.0.2.2
+  and 192.168.1.199. The telemetry gateway reuses it with
+  `hatos_syslog::server_config`, so the journal installer keeps deleting
+  `ca.key` and the "Certificates" decision above is superseded.
+- **The mutual-TLS front end** is a small workspace binary,
+  `hatos-otel-gateway`, following `hatos-logd`'s blocking-thread pattern. It
+  adds OpenObserve's credentials on Kudzu, so no OpenObserve password goes
+  into a guest image.
+- **Trace correlation without a protocol change.** Trace and root-span IDs
+  are derived from the session ID and the Wayland serial of the key event or
+  focus configure, which both the compositor and the client already see.
+
 ## Left to the builder
 
 - Which mutual-TLS front end to use on Kudzu (for example a small Rust proxy
