@@ -11,7 +11,7 @@ use crate::{
     ext4,
     install::{
         Inputs, Outcome, Plan, Slot, decide, decide_with, install_with, open_locked_with,
-        run_build, write_slots,
+        publish_new, run_build, write_slots,
     },
     lock::{lock_image, lock_image_with},
     mbr::{PartKind, Partition, decode_mbr, encode_mbr, layout},
@@ -715,6 +715,61 @@ mod negative {
             "the private image is removed: {:?}",
             names_in(&env.dir)
         );
+    }
+
+    /// Fails one publication step after the public link exists.
+    struct FailAfterLink(&'static str);
+
+    impl crate::repair::PublishFs for FailAfterLink {
+        fn fsync_file(&mut self, file: &File) -> std::io::Result<()> {
+            file.sync_all()
+        }
+        fn link(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+            fs::hard_link(from, to)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+            fs::rename(from, to)
+        }
+        fn unlink(&mut self, path: &Path) -> std::io::Result<()> {
+            if self.0 == "unlink" {
+                return Err(std::io::Error::other("injected unlink failure"));
+            }
+            fs::remove_file(path)
+        }
+        fn fsync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+            if self.0 == "fsync_dir" {
+                return Err(std::io::Error::other("injected sync failure"));
+            }
+            File::open(dir)?.sync_all()
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_public_link_says_the_image_is_published() {
+        for (op, says) in [
+            ("unlink", "could not be removed"),
+            ("fsync_dir", "durability is uncertain"),
+        ] {
+            let dir = TestDir::new(&format!("create-after-link-{op}"));
+            let path = dir.path("hatos-sd.img");
+            let (lock, publish_to) = open_locked_with(&path, || {}).unwrap();
+            fs::write(lock.path(), b"complete").unwrap();
+            let e = publish_new(
+                &lock,
+                publish_to.as_deref().unwrap(),
+                &mut FailAfterLink(op),
+            )
+            .unwrap_err();
+            let text = e.to_string();
+            assert!(text.contains("is published at"), "{op}: {text}");
+            assert!(text.contains(&path.display().to_string()), "{op}: {text}");
+            assert!(text.contains(says), "{op}: {text}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                b"complete",
+                "{op}: the image is in place"
+            );
+        }
     }
 
     #[test]

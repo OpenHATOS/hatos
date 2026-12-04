@@ -13,6 +13,7 @@ use crate::{
     mbr::{PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
     probe::{DATA_LABEL, check_data_identity_for, probe_data},
     read_layout, read_list,
+    repair::{PublishFs, RealFs},
     sparse::{ZeroMode, copy_range, punch},
     swap::swap_header,
 };
@@ -224,8 +225,16 @@ pub(crate) fn open_locked_with(
 
 /// Publish a completed private image at `image`; never replaces a file that
 /// appeared there meanwhile.
-fn publish_new(lock: &ImageLock, image: &Path) -> io::Result<()> {
-    match fs::hard_link(lock.path(), image) {
+///
+/// HATOS: once the public link exists the image is published and a retry
+/// takes the update path, so a later failure says so and tells a leftover
+/// private name apart from a directory sync whose durability is uncertain.
+pub(crate) fn publish_new(
+    lock: &ImageLock,
+    image: &Path,
+    ops: &mut impl PublishFs,
+) -> io::Result<()> {
+    match ops.link(lock.path(), image) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             return Err(io::Error::new(
@@ -238,12 +247,28 @@ fn publish_new(lock: &ImageLock, image: &Path) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     }
-    fs::remove_file(lock.path())?;
+    let published = format!("the new HATOS image is published at {}", image.display());
+    ops.unlink(lock.path()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{published}, but its private name {} could not be removed ({e})",
+                lock.path().display()
+            ),
+        )
+    })?;
     let parent = image
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    File::open(parent)?.sync_all()
+    ops.fsync_dir(parent).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{published}, but syncing the directory failed ({e}), so durability is uncertain"
+            ),
+        )
+    })
 }
 
 /// Run `body` on the locked image, then publish a new image or remove the
@@ -257,7 +282,7 @@ fn with_image(
     let result = body(&lock, publish_to.is_some()).and_then(|outcome| {
         if let Some(target) = &publish_to {
             before_publish();
-            publish_new(&lock, target)?;
+            publish_new(&lock, target, &mut RealFs)?;
         }
         Ok(outcome)
     });

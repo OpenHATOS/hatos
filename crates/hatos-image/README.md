@@ -132,7 +132,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   costs no `mke2fs` run either. A new image is built under a private exclusive
   name beside it (`.<image>.new-XXXXXX`), locked through the descriptor that
   created it, and published with `link(2)` only when it is complete, then the
-  private name is removed and the directory synced. No other builder can find
+  private name is removed and the directory synced. If removing the private
+  name or syncing fails after the link, the error says the image is published
+  (a new build then updates it) and which of the two failed. No other builder can find
   (or lock) a half-built or empty file at the public path; a build that fails
   removes only its own private file; and if another builder published an image
   meanwhile, the link fails, nothing is replaced, and the build reports
