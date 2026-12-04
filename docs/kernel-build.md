@@ -178,6 +178,7 @@ include:
   up to two seconds for hardware entropy before halting. Downloaded netboot archives
   must contain an executable regular `/init` after path normalization and replacement by later entries; invalid archives fall back locally. These changes
   have host unit coverage for shared validation logic, with guest verification pending.
+  Netboot validation rejects ambiguous `/init` aliases and falls back to the local archive.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
   Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore

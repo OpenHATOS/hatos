@@ -317,6 +317,13 @@ pub fn init() {
 
 /// Attach a `smoltcp` IPv4 + `DHCPv4` interface for onboard CYW43438 Wi-Fi (`wlan0`).
 pub fn attach_wlan0() {
+    attach_wlan0_locked(&mut WLAN.lock());
+}
+
+fn attach_wlan0_locked(wlan: &mut Option<NetStack>) {
+    if wlan.is_some() {
+        return;
+    }
     let Some(mac) = drivers::cyw43::mac_address() else {
         return;
     };
@@ -332,7 +339,7 @@ pub fn attach_wlan0() {
     let iface = Interface::new(cfg, &mut device, now_instant());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
-    *WLAN.lock() = Some(NetStack {
+    *wlan = Some(NetStack {
         device,
         iface,
         sockets,
@@ -368,9 +375,7 @@ pub fn retry_init() {
     if NET.lock().is_none() {
         init();
     }
-    if WLAN.lock().is_none() {
-        attach_wlan0();
-    }
+    attach_wlan0();
 }
 
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
@@ -386,16 +391,19 @@ pub fn poll_periodic() {
     {
         return;
     }
-    retry_init();
+    if NET.lock().is_none() {
+        init();
+    }
     if let Some(mut guard) = NET.try_lock()
         && let Some(stack) = guard.as_mut()
     {
         stack.poll_once();
     }
-    if let Some(mut guard) = WLAN.try_lock()
-        && let Some(wlan) = guard.as_mut()
-    {
-        wlan.poll_once();
+    if let Some(mut guard) = WLAN.try_lock() {
+        attach_wlan0_locked(&mut guard);
+        if let Some(wlan) = guard.as_mut() {
+            wlan.poll_once();
+        }
     }
 }
 
