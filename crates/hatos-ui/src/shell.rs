@@ -21,10 +21,33 @@ const VIEWPORT: Size = Size::new(1024.0, 768.0);
 const TICK: Duration = Duration::from_secs(1);
 const SEARCH_POLL: Duration = Duration::from_millis(16);
 
+#[derive(Default)]
+struct Clipboard {
+    standard: Option<String>,
+    primary: Option<String>,
+}
+
+impl clipboard::Clipboard for Clipboard {
+    fn read(&self, kind: clipboard::Kind) -> Option<String> {
+        match kind {
+            clipboard::Kind::Standard => self.standard.clone(),
+            clipboard::Kind::Primary => self.primary.clone(),
+        }
+    }
+
+    fn write(&mut self, kind: clipboard::Kind, contents: String) {
+        match kind {
+            clipboard::Kind::Standard => self.standard = Some(contents),
+            clipboard::Kind::Primary => self.primary = Some(contents),
+        }
+    }
+}
+
 pub struct Shell {
     pub(crate) state: State,
     surface: Surface,
     cache: Cache,
+    clipboard: Clipboard,
     cursor: mouse::Cursor,
     pending: Vec<Event>,
     terminal: Option<terminal::Console>,
@@ -61,6 +84,7 @@ impl Shell {
             state,
             surface: Surface::new(),
             cache: Cache::default(),
+            clipboard: Clipboard::default(),
             cursor: mouse::Cursor::Unavailable,
             pending: Vec::new(),
             terminal,
@@ -150,40 +174,33 @@ impl Shell {
         }
         self.dirty = false;
         let mode = self.state.mode;
-        let mut ui = UserInterface::build(
-            view::view(&self.state),
-            VIEWPORT,
-            std::mem::take(&mut self.cache),
-            self.surface.renderer(),
-        );
-        if std::mem::take(&mut self.first) {
-            let focus = match mode {
-                Mode::Files => Some(view::FILES_PATH),
-                Mode::Notes => Some(view::NOTES_EDITOR),
-                _ => None,
-            };
-            if let Some(id) = focus {
-                ui.operate(
-                    self.surface.renderer(),
-                    &mut operation::focusable::focus(id.into()),
-                );
-            }
+        let mut ui = build_ui(&self.state, &mut self.surface, &mut self.cache);
+        let focus = match (std::mem::take(&mut self.first), mode) {
+            (true, Mode::Files) => Some(view::FILES_PATH),
+            (true, Mode::Notes) => Some(view::NOTES_EDITOR),
+            _ => None,
+        };
+        if let Some(id) = focus {
+            ui.operate(
+                self.surface.renderer(),
+                &mut operation::focusable::focus(id.into()),
+            );
         }
 
         let mut messages = Vec::new();
-        for event in self.pending.drain(..) {
-            match &event {
+        for event in std::mem::take(&mut self.pending) {
+            self.cursor = match event {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    self.cursor = mouse::Cursor::Available(*position);
+                    mouse::Cursor::Available(position)
                 }
-                Event::Mouse(mouse::Event::CursorLeft) => self.cursor = mouse::Cursor::Unavailable,
-                _ => {}
-            }
+                Event::Mouse(mouse::Event::CursorLeft) => mouse::Cursor::Unavailable,
+                _ => self.cursor,
+            };
             let (_, statuses) = ui.update(
                 std::slice::from_ref(&event),
                 self.cursor,
                 self.surface.renderer(),
-                &mut clipboard::Null,
+                &mut self.clipboard,
                 &mut messages,
             );
             if statuses == [event::Status::Ignored] {
@@ -193,17 +210,18 @@ impl Shell {
                     tab(&mut ui, self.surface.renderer(), &event);
                 }
             }
+            // The editor reads selection and text from the model on the next event.
+            if mode == Mode::Notes && !messages.is_empty() {
+                self.cache = ui.into_cache();
+                self.apply(std::mem::take(&mut messages));
+                ui = build_ui(&self.state, &mut self.surface, &mut self.cache);
+            }
         }
 
         if !messages.is_empty() {
             self.cache = ui.into_cache();
             let scroll = self.apply(messages);
-            ui = UserInterface::build(
-                view::view(&self.state),
-                VIEWPORT,
-                std::mem::take(&mut self.cache),
-                self.surface.renderer(),
-            );
+            ui = build_ui(&self.state, &mut self.surface, &mut self.cache);
             if let Some(row) = scroll {
                 ui.operate(
                     self.surface.renderer(),
@@ -217,12 +235,13 @@ impl Shell {
                 );
             }
         }
-        let now = Instant::now();
         let (status, _) = ui.update(
-            &[Event::Window(window::Event::RedrawRequested(now))],
+            &[Event::Window(
+                window::Event::RedrawRequested(Instant::now()),
+            )],
             self.cursor,
             self.surface.renderer(),
-            &mut clipboard::Null,
+            &mut self.clipboard,
             &mut Vec::new(),
         );
         self.redraw_at = match status {
@@ -325,6 +344,19 @@ impl Shell {
     }
 }
 
+fn build_ui<'a>(
+    state: &'a State,
+    surface: &mut Surface,
+    cache: &mut Cache,
+) -> UserInterface<'a, Message, Theme, crate::render::Renderer> {
+    UserInterface::build(
+        view::view(state),
+        VIEWPORT,
+        std::mem::take(cache),
+        surface.renderer(),
+    )
+}
+
 fn tab(
     ui: &mut UserInterface<'_, Message, Theme, crate::render::Renderer>,
     renderer: &crate::render::Renderer,
@@ -388,6 +420,41 @@ mod tests {
         let mut received = [0; 64];
         let n = socket.recv(&mut received).unwrap();
         assert_eq!(&received[..n], hatos_apps::APPS[2].id.as_bytes());
+    }
+
+    #[test]
+    fn cut_and_paste_retains_notes_selection_across_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("notes", env);
+        shell.state.note = iced_widget::text_editor::Content::with_text("Retained text");
+        let mut modifiers = Modifiers::default();
+        // Select All and Cut can arrive together before the compositor releases its buffer.
+        for code in [29, 30, 45] {
+            shell.evdev_key(code, true, &mut modifiers);
+        }
+        shell.frame();
+        assert_eq!(shell.state.note.text(), "");
+        shell.evdev_key(47, true, &mut modifiers);
+        shell.frame();
+        assert_eq!(shell.state.note.text(), "Retained text");
+    }
+
+    #[test]
+    fn files_can_cut_and_paste_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("files", env);
+        let path = shell.state.path.clone();
+        let mut modifiers = Modifiers::default();
+        for code in [29, 30, 45] {
+            shell.evdev_key(code, true, &mut modifiers);
+        }
+        shell.frame();
+        assert_eq!(shell.state.path, "");
+        shell.evdev_key(47, true, &mut modifiers);
+        shell.frame();
+        assert_eq!(shell.state.path, path);
     }
 
     #[test]

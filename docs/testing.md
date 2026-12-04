@@ -770,3 +770,5 @@ Run `cargo nextest run -p hatos-ui ui::view` to render all seven Iced roles head
 Run `cargo nextest run --locked -p hatos-ui -E 'test(input::) | test(terminal::)'` to check US-layout evdev translation, Wayland pointer events, VT byte sequences, and arrow-key capture by the focused Iced Files field.
 
 The host Wayland integration test connects the Iced launcher to the real compositor over a socket pair. It checks the initial shared RGB565 frame and a keyboard-driven launch. Run it with `cargo nextest run --locked -p hatos-ui wayland::tests::launcher_presents`.
+
+The shell tests exercise cut and paste in Notes and Files, including selection and cutting queued in the same frame. A Files harness test completes a search while hidden and checks that the updated pixels appear on reactivation.

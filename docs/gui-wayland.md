@@ -97,8 +97,9 @@ Keyboard input uses `NoKeymap` and the client's basic US mapping. Only the
 foreground client receives normal input. Super is consumed by the compositor
 to focus the launcher. Keyboard and pointer focus enter/leave events accompany
 switching, and held keyboard keys are suppressed across transitions. XKB,
-international layouts, touch, complete modifier/repeat support, and clipboard
-protocols remain absent.
+international layouts, touch and complete modifier/repeat support remain
+outside the protocol. Notes and Files keep their clipboard in the app process
+for cut, copy and paste. Clipboard contents do not cross app processes.
 
 The compositor draws its own cursor on the framebuffer without changing the
 client's cached frame. Cursor movement restores only the old/new small rectangles. The text console stays in graphics mode with its keyboard

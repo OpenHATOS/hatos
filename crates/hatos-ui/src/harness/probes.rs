@@ -173,13 +173,13 @@ pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
     let mut errors = Vec::new();
     for p in probes {
         let r = p.rect;
+        let sample_fits = match p.expect {
+            Expect::Cursor | Expect::Divider | Expect::Scrollbar(_) => r.width > 0 && r.height > 0,
+            Expect::Panel(_) => r.width >= 9 && r.height >= 9,
+            _ => r.width > 6 && r.height > 6,
+        };
         let valid = frame.pixels.len() == 1024 * 768
-            && r.width > 0
-            && r.height > 0
-            && (matches!(
-                p.expect,
-                Expect::Cursor | Expect::Divider | Expect::Scrollbar(_)
-            ) || (r.width > 6 && r.height > 6))
+            && sample_fits
             && r.x.checked_add(r.width).is_some_and(|end| end <= 1024)
             && r.y < 768
             && r.y.checked_add(r.height).is_some_and(|end| {
@@ -354,7 +354,8 @@ fn border_matches(
             longest((y0..y1).map(|y| pixel(candidate, y) == color).collect()) * 5 >= (y1 - y0) * 4
         })
     };
-    row(r.y)
+    y1 > y0
+        && row(r.y)
         && (r.y + r.height > clip_bottom || row(r.y + r.height - 1))
         && col(r.x)
         && col(r.x + r.width - 1)
@@ -700,10 +701,9 @@ mod tests {
             check(&f, &[probe(0.0, true), probe(0.5, false)]),
             Vec::<String>::new()
         );
-        assert_ne!(
-            check(&f, &[probe(1.0, true), probe(f32::NAN, true)]),
-            Vec::<String>::new()
-        );
+        for fraction in [1.0, f32::NAN] {
+            assert_ne!(check(&f, &[probe(fraction, true)]), Vec::<String>::new());
+        }
         for y in 20..27 {
             for x in 20..223 {
                 f.pixels[y * 1024 + x] = MINT;
@@ -726,6 +726,25 @@ mod tests {
             Vec::<String>::new()
         );
     }
+    #[test]
+    fn probes_reject_shapes_without_room_for_samples() {
+        let mut frame = image();
+        frame.pixels.fill(MINT);
+        let probes = [
+            Probe {
+                name: "undersized panel",
+                rect: rect(0, 0, 7, 7),
+                expect: Expect::Panel(MINT),
+            },
+            Probe {
+                name: "overclipped border",
+                rect: rect(0, 766, 20, 20),
+                expect: Expect::BorderViewport(MINT, 768),
+            },
+        ];
+        assert_eq!(check(&frame, &probes).len(), probes.len());
+    }
+
     #[test]
     fn invalid_regions_and_short_frames_report_errors() {
         let mut f = image();

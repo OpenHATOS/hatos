@@ -11,11 +11,15 @@ pub struct IcedHarness {
     active: bool,
     epoch: u64,
     damaged: bool,
+    presented: bool,
 }
 
 impl IcedHarness {
     fn render(&mut self) {
-        self.damaged |= !self.shell.frame().is_empty();
+        if self.active || !self.presented {
+            self.damaged |= !self.shell.frame().is_empty();
+            self.presented = true;
+        }
     }
 
     fn event(&mut self, event: Event) {
@@ -39,6 +43,7 @@ impl UiHarness for IcedHarness {
             active: true,
             epoch: 0,
             damaged: false,
+            presented: false,
         }
     }
 
@@ -166,4 +171,34 @@ impl UiHarness for IcedHarness {
             files_query: state.query.clone(),
         }
     }
+}
+
+#[test]
+fn search_result_waits_for_activation_before_drawing() {
+    use super::{controlled_search, fixture_env, geometry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut env, _) = fixture_env(dir.path());
+    let control = controlled_search(&mut env);
+    let mut harness = IcedHarness::start("files", env);
+    harness.frame();
+    let field = geometry::query_input();
+    harness.click(
+        f32::from(u16::try_from(field.x + 30).unwrap()),
+        f32::from(u16::try_from(field.y + 20).unwrap()),
+    );
+    harness.type_text("gamma");
+    harness.key(28, true);
+    let searching_frame = harness.frame();
+    assert!(harness.snapshot().files_searching);
+
+    harness.set_active(false);
+    control.borrow_mut().complete("beta/gamma.rs");
+    let hidden_frame = harness.frame();
+    assert_eq!(harness.snapshot().details, "beta/gamma.rs");
+    assert!(!hidden_frame.damaged);
+    assert_eq!(hidden_frame.pixels, searching_frame.pixels);
+
+    harness.set_active(true);
+    assert!(harness.frame().damaged);
 }

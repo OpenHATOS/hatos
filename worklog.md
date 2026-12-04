@@ -1743,3 +1743,9 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - The workspace and coverage jobs passed, but the quality gate flagged CLI-selected JSON paths and two complex test functions. The launcher smoke now passes each sample over standard output and uses the documented paths for the current report and saved baseline.
 - Split the layout probe dispatcher into separate cursor, scrollbar, glyph, gauge and border checks. The existing pixel tolerances remain in the individual checks and the 67 harness and view tests passed.
 - The updated launcher runner passed the three-boot comparison. The scroll check resamples within a deadline so it can observe frames delayed by host load. It still requires the original minimum visible delta.
+
+### 2026-12-04 — Notes and Files clipboard review
+
+- CodeRabbit traced a text-loss path from Iced Cut to the null clipboard. Notes and Files now retain clipboard data inside their shell process. Notes also applies each pending editor action before handling the next event, so a batched Select All and Cut sees the actual selection. Tests cover cut followed by paste in both roles.
+- The host harness now defers drawing hidden apps after their initial frame. A controlled Files search test verifies hidden completion and visible redraw after activation. Invalid panel and clipped-border bounds return probe failures before sampling, and the full-gauge and NaN cases are checked independently. The previously deferred multi-row gauge and gauge-fixture assertions remain recorded in the migration ledger.
+- `just check` passed with 1,437 userspace tests. The Rust QEMU launcher and three-boot Linux QEMU parity comparison passed. A Linux QEMU keyboard exercise cut a 13-byte note to zero bytes and pasted it back through the guest's USB and Wayland input path.
