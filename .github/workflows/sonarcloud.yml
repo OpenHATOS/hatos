@@ -18,6 +18,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # Sonar needs full history for blame and new-code detection.
+          persist-credentials: false
       - name: Install host tools
         run: |
           sudo apt-get update

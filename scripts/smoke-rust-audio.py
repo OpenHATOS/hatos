@@ -19,7 +19,8 @@ AUDIO_RE = re.compile(
 
 def run_qemu_check() -> int:
     proc, buf = spawn_qemu_console()
-    assert proc.stdin is not None
+    if proc.stdin is None:
+        raise RuntimeError("QEMU stdin pipe unavailable")
     try:
         read_until(proc, buf, b"hatos> ", timeout=20.0)
         proc.stdin.write(b"/bin/brush --noprofile --norc --no-config\n")

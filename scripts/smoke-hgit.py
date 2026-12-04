@@ -107,39 +107,43 @@ try:
     run(ident + 'rm -rf /tmp/e && mkdir /tmp/e && cd /tmp/e && hgit init >/dev/null'
         ' && echo one > a.txt && echo keep > b.txt && echo dir > c.txt && echo script > executable && chmod +x executable && hgit add . && hgit commit -m first')
     prefix = ident + 'cd /tmp/e && '
+    def check_eq(actual: object, expected: object) -> None:
+        if actual != expected:
+            raise AssertionError(f"Expected {expected!r}, got {actual!r}")
+
     run(prefix + 'rm executable && hgit restore executable && test "$(stat -c %a executable)" = 755')
-    assert run(prefix + 'echo two > a.txt && hgit restore a.txt && cat a.txt') == 'one\n'
+    check_eq(run(prefix + 'echo two > a.txt && hgit restore a.txt && cat a.txt'), 'one\n')
     expect(run(prefix + 'hgit rm b.txt && hgit status'), 'D  b.txt')
     run(prefix + 'hgit mv c.txt d.txt')
-    assert run(prefix + 'cat d.txt') == 'dir\n'
+    check_eq(run(prefix + 'cat d.txt'), 'dir\n')
     run(prefix + 'test ! -e c.txt && hgit commit -m second && hgit tag v1 && hgit tag -a -m note v2')
-    assert set(run(prefix + 'hgit tag -l').splitlines()) == {'v1', 'v2'}
+    check_eq(set(run(prefix + 'hgit tag -l').splitlines()), {'v1', 'v2'})
     run(prefix + 'hgit commit --amend -m second-amended')
     expect(run(prefix + 'hgit log --oneline'), 'second-amended')
     expect(run(prefix + 'hgit diff HEAD~1'), 'diff --git', '-keep')
     expect(run(prefix + 'hgit show HEAD'), 'second-amended')
     expect(run(prefix + 'hgit show v2'), 'note')
     run(prefix + 'hgit tag -d v1')
-    assert run(prefix + 'hgit tag -l').splitlines() == ['v2']
-    assert run(prefix + 'hgit restore -s HEAD~1 b.txt && cat b.txt') == 'keep\n'
+    check_eq(run(prefix + 'hgit tag -l').splitlines(), ['v2'])
+    check_eq(run(prefix + 'hgit restore -s HEAD~1 b.txt && cat b.txt'), 'keep\n')
     expect(run(prefix + 'hgit diff HEAD~1 HEAD'), 'diff --git', '-keep')
     # Network commands against the host http-backend.
     url = f'http://10.0.2.2:{http_port}/repo.git'
     run(f'rm -rf /tmp/n && mkdir /tmp/n && cd /tmp/n && hgit clone {url} c 2>&1')
     network = 'cd /tmp/n/c && '
-    assert run(network + 'cat hello.txt') == 'hello from host\n'
+    check_eq(run(network + 'cat hello.txt'), 'hello from host\n')
     expect(run(network + 'hgit remote -v'), f'origin\t{url} (fetch)', f'origin\t{url} (push)')
     expect(run(network + 'hgit log --oneline'), 'host one')
-    assert run(network + 'hgit tag -l').splitlines() == ['v0']
+    check_eq(run(network + 'hgit tag -l').splitlines(), ['v0'])
     (src / 'hello.txt').write_text('hello again\n')
     git('commit', '-am', 'host two', cwd=src)
     git('tag', 'v1', cwd=src)
     git('push', str(root / 'repo.git'), 'main', 'v1', cwd=src)
     expect(run(network + 'hgit fetch 2>&1'), 'From origin', 'main -> origin/main', 'v1 -> v1')
     expect(run(network + 'hgit show origin/main'), 'host two')
-    assert set(run(network + 'hgit tag -l').splitlines()) == {'v0', 'v1'}
+    check_eq(set(run(network + 'hgit tag -l').splitlines()), {'v0', 'v1'})
     run(network + f'hgit remote add second {url}')
-    assert set(run(network + 'hgit remote').splitlines()) == {'origin', 'second'}
+    check_eq(set(run(network + 'hgit remote').splitlines()), {'origin', 'second'})
     expect(run(network + 'hgit fetch second 2>&1'), 'From second', 'main -> second/main')
     expect(run(network + 'hgit show second/main'), 'host two')
     print('PASS: hgit restore/rm/mv/tag/amend/revision diff/show, and clone/remote/fetch over host git http-backend at 10.0.2.2')

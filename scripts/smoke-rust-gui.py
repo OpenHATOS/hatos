@@ -224,7 +224,8 @@ def run_qemu(timeout_s: float) -> None:
         log_lines: list[str] = []
         t0 = time.monotonic()
         try:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise RuntimeError("QEMU stdout pipe unavailable")
             for line in proc.stdout:
                 log_lines.append(line.rstrip())
                 for marker in required:
