@@ -13,6 +13,7 @@ pub mod frame;
 pub mod hid;
 pub mod oom;
 pub mod periph;
+pub mod pmap;
 pub mod ring;
 pub mod sigframe;
 pub mod thermal;

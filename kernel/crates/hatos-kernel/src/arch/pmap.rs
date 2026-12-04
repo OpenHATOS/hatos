@@ -50,11 +50,24 @@ impl PageTable {
         let l3_idx = usize::try_from((va >> 12) & 0x1ff).ok()?;
 
         let l1 = table_mut(self.root_pa);
+        let new_l2 = (l1[l1_idx] & 0b11) != 0b11;
         let l2_pa = ensure_table(&mut l1[l1_idx])?;
         let l2 = table_mut(l2_pa);
-        let l3_pa = ensure_table(&mut l2[l2_idx])?;
+        let Some(l3_pa) = ensure_table(&mut l2[l2_idx]) else {
+            if new_l2 {
+                l1[l1_idx] = 0;
+                tlbi_all();
+                mm::free_frame(l2_pa);
+            }
+            return None;
+        };
         let l3 = table_mut(l3_pa);
 
+        // Break-before-make for a valid leaf replacement, including COW frame changes.
+        if l3[l3_idx] & 1 != 0 {
+            l3[l3_idx] = 0;
+            tlbi_all();
+        }
         l3[l3_idx] = (pa & ADDR_MASK) | leaf_attrs(flags);
         tlbi_all();
         Some(())
@@ -84,6 +97,25 @@ impl PageTable {
         Some(())
     }
 
+    /// Check the effective EL0 write permission in the installed leaf descriptor.
+    pub fn user_write_permitted(&self, va: u64) -> bool {
+        self.user_access_permitted(va, true, false)
+    }
+
+    /// Check the installed leaf for the requested EL0 access.
+    pub fn user_access_permitted(&self, va: u64, write: bool, execute: bool) -> bool {
+        let l1 = table_ref(self.root_pa)[((va >> 30) & 0x1ff) as usize];
+        if l1 & 3 != 3 {
+            return false;
+        }
+        let l2 = table_ref(l1 & ADDR_MASK)[((va >> 21) & 0x1ff) as usize];
+        if l2 & 3 != 3 {
+            return false;
+        }
+        let leaf = table_ref(l2 & ADDR_MASK)[((va >> 12) & 0x1ff) as usize];
+        kernel_core::pmap::leaf_permits_access(leaf, write, execute)
+    }
+
     /// Unmap one 4 KiB user virtual page `va` and return its physical address if mapped.
     pub fn unmap_page(&mut self, va: u64) -> Option<u64> {
         let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;
@@ -104,7 +136,26 @@ impl PageTable {
         }
         let pa = l3[l3_idx] & ADDR_MASK;
         l3[l3_idx] = 0;
+        let l3_empty = kernel_core::pmap::table_is_empty(l3);
+        let l2_pa = l1_entry & ADDR_MASK;
+        let l3_pa = l2_entry & ADDR_MASK;
+        let mut l2_empty = false;
+        if l3_empty {
+            let l2 = table_mut(l2_pa);
+            l2[l2_idx] = 0;
+            l2_empty = kernel_core::pmap::table_is_empty(l2);
+            if l2_empty {
+                table_mut(self.root_pa)[l1_idx] = 0;
+            }
+        }
+        // Complete the shootdown before reusing any detached table frame.
         tlbi_all();
+        if l3_empty {
+            mm::free_frame(l3_pa);
+            if l2_empty {
+                mm::free_frame(l2_pa);
+            }
+        }
         Some(pa)
     }
 
@@ -217,15 +268,11 @@ fn leaf_attrs(flags: MapFlags) -> u64 {
         desc |= 2 << 2;
     }
     // AP[2:1]: 0b01 = EL1/EL0 RW, 0b11 = EL1/EL0 RO, 0b00 = EL1 RW, 0b10 = EL1 RO.
-    let ap = match (
+    let ap = kernel_core::pmap::access_permissions(
         flags.contains(MapFlags::USER),
+        flags.contains(MapFlags::READ),
         flags.contains(MapFlags::WRITE),
-    ) {
-        (true, true) => 0b01u64,
-        (true, false) => 0b11u64,
-        (false, true) => 0b00u64,
-        (false, false) => 0b10u64,
-    };
+    );
     desc |= ap << 6;
     // Always PXN for user pages so EL1 never executes user memory.
     if flags.contains(MapFlags::USER) {

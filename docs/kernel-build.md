@@ -339,6 +339,11 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
+- During a moving `mremap`, destination leaves are staged in the reserved
+  destination range before the move commits. Sibling threads can observe those
+  leaves, and writes through copied leaves modify the same source frames even if
+  a later allocation fails and the move rolls back. Fixed destinations can
+  replace existing mappings during this staging interval.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM
@@ -437,3 +442,15 @@ UART chainloader attached, run `just install-pi3-sd` (or pass
 `config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)
+
+Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
+space and limits the sum of page-aligned segment sizes to 128 MiB per image.
+Overlapping segment pages count toward this limit more than once.
+ELF loading builds a separate address space and publishes it only after the
+entire image has loaded; the destination must initially have no mapped pages.
+Write-only user mapping requests are normalized to read-write; mappings without
+read or write permission deny EL0 data access. Shared owned frames remain
+hardware read-only until copy-on-write resolves a writable fault, and replacement
+uses break-before-make. Anonymous range allocation and remap staging roll back
+on allocation failure. TID bookkeeping writes require a logically writable mapping.
+Empty intermediate user page tables are reclaimed after TLB invalidation.
