@@ -744,6 +744,35 @@ impl FFFStringStorage for &FilePicker {
     }
 }
 
+// HATOS: Reject watcher paths outside the root and symlink components when
+// following links is disabled. Read-time descriptor checks are still needed
+// because filesystem entries can change after this admission check.
+fn watcher_path_allowed(root: &Path, path: &Path) -> bool {
+    let (Ok(root), Ok(resolved)) = (root.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    if !resolved.starts_with(&root) {
+        return false;
+    }
+    let Ok(relative) = path.strip_prefix(&root) else {
+        return false;
+    };
+    let mut current = root;
+    for component in relative.components() {
+        if !matches!(component, std::path::Component::Normal(_)) {
+            return false;
+        }
+        current.push(component.as_os_str());
+        let Ok(metadata) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
 impl FilePicker {
     pub fn base_path(&self) -> &Path {
         &self.base_path
@@ -1649,24 +1678,9 @@ impl FilePicker {
         Arc::clone(&self.scanned_files_count)
     }
 
-    /// Capture raw pointers to the picker's internal arrays for off-lock use.
-    ///
-    /// Sets `post_scan_indexing_active` and returns a snapshot that clears it
-    /// on drop. This is the ONLY approved way to escape the lock for
-    /// long-running parallel work (git status, warmup, bigram).
-    ///
-    /// Returns `None` if `post_scan_indexing_active` is already set — this
-    /// means another post-scan is in flight and we must not create a second
-    /// set of dangling pointers.
-    ///
-    /// # Safety
-    /// 1. `walk_filesystem` reserved `MAX_OVERFLOW_FILES` capacity on the
-    ///    files Vec at creation — watcher pushes cannot reallocate it.
-    /// 2. `post_scan_indexing_active` is set — prevents `commit_new_sync`
-    ///    from replacing the Vec (ScanJob::new checks this flag).
-    /// 3. Only `[..base_count]` is accessed — base files use the immutable
-    ///    base arena. Overflow files use a different arena.
-    pub(crate) unsafe fn post_scan_snapshot(&self) -> Option<PostScanUnsafeSnapshot> {
+    // HATOS: The copied file metadata and Arc-owned base arena form an
+    // independent snapshot. The flag excludes overlapping post-scan jobs.
+    pub(crate) fn post_scan_snapshot(&self) -> Option<PostScanSnapshot> {
         if self
             .signals
             .post_scan_indexing_active
@@ -1679,8 +1693,9 @@ impl FilePicker {
             return None;
         }
 
-        Some(PostScanUnsafeSnapshot {
-            files: self.sync_data.files.clone(),
+        Some(PostScanSnapshot {
+            // HATOS: Copy metadata under the picker lock for independent off-lock reads.
+            files: self.sync_data.files[..self.sync_data.base_count].to_vec(),
             arena: self.sync_data.chunked_paths.as_ref().map(Arc::clone),
             base_count: self.sync_data.base_count,
             indexable_count: self.sync_data.indexable_count,
@@ -1688,6 +1703,29 @@ impl FilePicker {
             post_scan_flag: Arc::clone(&self.signals.post_scan_indexing_active),
             _budget: Arc::clone(&self.cache_budget),
         })
+    }
+
+    // HATOS: Publish only classifications for unchanged, live base entries.
+    pub(crate) fn apply_snapshot_binary_flags(&self, snapshot: &PostScanSnapshot) {
+        // HATOS: The picker may have been replaced with another at the same path.
+        if !self
+            .sync_data
+            .chunked_paths
+            .as_ref()
+            .zip(snapshot.arena.as_ref())
+            .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
+        {
+            return;
+        }
+        for (live, old) in self.sync_data.files.iter().zip(&snapshot.files) {
+            if !live.is_deleted()
+                && old.is_binary()
+                && live.size == old.size
+                && live.modified == old.modified
+            {
+                live.set_binary(true);
+            }
+        }
     }
 
     pub(crate) fn unchanged_text_files(&self, previous: &FileSync) -> Vec<u64> {
@@ -1850,6 +1888,14 @@ impl FilePicker {
     pub fn handle_create_or_modify(&mut self, path: impl AsRef<Path> + Debug) -> Option<&FileItem> {
         let path = path.as_ref();
 
+        // HATOS: Never admit watcher events for links or paths outside the root.
+        if !self.follow_symlinks && !watcher_path_allowed(&self.base_path, path) {
+            if let Some(index) = self.sync_data.find_file_index(path, &self.base_path) {
+                self.tombstone_file(index);
+            }
+            return None;
+        }
+
         if let Some(idx) = self.sync_data.find_file_index(path, &self.base_path) {
             let slot = if idx < self.sync_data.base_count {
                 FileSlot::Base(idx)
@@ -1921,6 +1967,10 @@ impl FilePicker {
     /// which indicates that it's time to trigger a new sync
     #[tracing::instrument(skip(self))]
     pub fn add_new_file(&mut self, path: &Path) -> Option<&FileItem> {
+        // HATOS: Direct additions follow the same watcher admission policy.
+        if !self.follow_symlinks && !watcher_path_allowed(&self.base_path, path) {
+            return None;
+        }
         if self.get_overflow_files().len() >= MAX_OVERFLOW_FILES {
             return None;
         }
@@ -2210,19 +2260,10 @@ impl FileSlot {
     }
 }
 
-/// Snapshot of FilePicker state for off-lock post-scan work.
-///
-/// Each data field is an Arc-shared clone of the picker's backing
-/// allocation, so dropping the `FilePicker` (e.g. via
-/// `SharedFilePicker::write().take()`) cannot free memory this
-/// snapshot is still reading — UAF is impossible by construction.
-///
-/// Implements `Drop` to clear `post_scan_indexing_active`. Since only
-/// one snapshot can exist at a time (enforced by the flag check in
-/// `post_scan_snapshot`) and it is always created/dropped within
-/// `ScanJob::run`, `scan_job_running == false` implies no live snapshot.
-pub(crate) struct PostScanUnsafeSnapshot {
-    pub files: StableVec<FileItem>,
+// HATOS: Snapshot metadata is independently owned; the immutable arena is
+// retained by Arc until the snapshot is dropped.
+pub(crate) struct PostScanSnapshot {
+    pub files: Vec<FileItem>,
     pub arena: Option<Arc<crate::simd_path::ChunkedPathStore>>,
     // TODO figure this out
     pub _budget: Arc<crate::types::ContentCacheBudget>,
@@ -2232,17 +2273,11 @@ pub(crate) struct PostScanUnsafeSnapshot {
     post_scan_flag: Arc<AtomicBool>,
 }
 
-impl Drop for PostScanUnsafeSnapshot {
+impl Drop for PostScanSnapshot {
     fn drop(&mut self) {
         self.post_scan_flag.store(false, Ordering::Release);
     }
 }
-
-// SAFETY: every data field is Arc-shared and outlives the snapshot
-// via its own refcount. The mutable cast in `apply_git_status_and_frecency`
-// is consumed on the scan thread under the single-writer discipline.
-unsafe impl Send for PostScanUnsafeSnapshot {}
-unsafe impl Sync for PostScanUnsafeSnapshot {}
 
 /// A point-in-time snapshot of the file-scanning progress.
 ///
@@ -2724,6 +2759,23 @@ pub(crate) fn hint_allocator_collect() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // HATOS: Watcher admission rejects links and out-of-root targets.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_rejects_links_and_outside_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, "text").unwrap();
+        let external = outside.path().join("external");
+        std::fs::write(&external, "private").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        assert!(watcher_path_allowed(root.path(), &file));
+        assert!(!watcher_path_allowed(root.path(), &link));
+        assert!(!watcher_path_allowed(root.path(), &external));
+    }
 
     #[test]
     fn blueprint_text_is_searchable_while_blp_textures_stay_binary() {

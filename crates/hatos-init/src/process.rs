@@ -50,6 +50,98 @@ fn kill_group(group: i32, force: bool) -> io::Result<()> {
     Err(io::Error::last_os_error())
 }
 
+// A snapshot of descendants is best effort: /proc ancestry can change between
+// enumeration and signalling. Start times prevent signalling a reused PID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Descendant {
+    pid: u32,
+    parent: u32,
+    start: u64,
+}
+
+fn parse_stat(text: &str) -> Option<Descendant> {
+    let (pid, tail) = text.split_once(' ')?;
+    let tail = tail.rsplit_once(')')?.1;
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    Some(Descendant {
+        pid: pid.parse().ok()?,
+        parent: fields.get(1)?.parse().ok()?,
+        start: fields.get(19)?.parse().ok()?,
+    })
+}
+
+fn descendants(root: u32, table: &[Descendant]) -> Vec<Descendant> {
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for entry in table
+            .iter()
+            .filter(|entry| entry.parent == parent && entry.pid != root)
+        {
+            if !found.iter().any(|old: &Descendant| old.pid == entry.pid) {
+                found.push(*entry);
+                parents.push(entry.pid);
+            }
+        }
+    }
+    found
+}
+
+pub fn service_descendants(root: u32) -> io::Result<Vec<Descendant>> {
+    let mut table = Vec::new();
+    for entry in std::fs::read_dir("/proc")?.flatten() {
+        if entry.file_name().to_string_lossy().parse::<u32>().is_ok()
+            && let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+            && let Some(process) = parse_stat(&stat)
+        {
+            table.push(process);
+        }
+    }
+    Ok(descendants(root, &table))
+}
+
+#[expect(unsafe_code, reason = "Signal identified service descendants")]
+pub fn signal_descendants(processes: &[Descendant], force: bool) {
+    for process in processes {
+        let Ok(pid) = i32::try_from(process.pid) else {
+            continue;
+        };
+        if pid <= 1 {
+            continue;
+        }
+        // SAFETY: pidfd_open takes a positive PID and zero flags.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        let Ok(fd) = libc::c_int::try_from(fd) else {
+            continue;
+        };
+        if fd < 0 {
+            continue;
+        }
+        let path = format!("/proc/{}/stat", process.pid);
+        let matches = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| parse_stat(&s))
+            .is_some_and(|current| current.start == process.start);
+        if matches {
+            // SAFETY: fd is the owned pidfd returned above, signal is valid,
+            // and null siginfo with zero flags selects ordinary delivery.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd,
+                    if force { libc::SIGKILL } else { libc::SIGTERM },
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0u32,
+                );
+            }
+        }
+        // SAFETY: fd was returned by pidfd_open and is closed once.
+        unsafe {
+            libc::close(fd);
+        }
+    }
+}
+
 #[expect(unsafe_code, reason = "Seed a QEMU guest without a real-time clock")]
 pub fn seed_clock(seconds: i64) -> io::Result<()> {
     // SAFETY: time points to an initialized timespec for the realtime clock.
@@ -117,6 +209,26 @@ fn poweroff_with(sync: impl FnOnce(), reboot: impl FnOnce() -> io::Error) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn descendants_follow_ancestry_and_parse_command_spaces() {
+        let parse = |s| parse_stat(s).unwrap();
+        let row =
+            |pid, ppid| format!("{pid} (a ) name) S {ppid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 99");
+        let table = [
+            parse(&row(2, 1)),
+            parse(&row(8, 2)),
+            parse(&row(9, 8)),
+            parse(&row(10, 1)),
+        ];
+        assert_eq!(
+            descendants(2, &table)
+                .iter()
+                .map(|p| p.pid)
+                .collect::<Vec<_>>(),
+            vec![8, 9]
+        );
+        assert_eq!(table[0].start, 99);
+    }
     mod positive {
         use super::*;
         #[test]

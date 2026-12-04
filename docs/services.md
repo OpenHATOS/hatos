@@ -150,6 +150,11 @@ just run-forwarding
 just gui-forwarding
 ```
 
+The collector's state and archive directories must be owned by the collector
+user and must not be writable by other users; this deployment requirement is
+not yet enforced at startup. Archive staging uses exclusively created random
+temporary files in the archive directory.
+
 `hatos-logd.service` runs under the current user's systemd manager. By default
 it listens on `127.0.0.1:6514`. QEMU user networking exposes that host address
 to the guest as `10.0.2.2`. To also accept authenticated mutual-TLS logs from a
@@ -332,11 +337,13 @@ terminates the process and follows its restart policy.
 
 Each service starts in its own process group. Stops send SIGTERM and escalate to
 SIGKILL after two seconds. When a leader exits, PID 1 kills remaining members of
-that process group and reaps adopted children. This cleans up compositor-owned
-apps on restart. Process groups are not cgroup containment: descendants that
-create a new session/group can escape this cleanup. SSH PTY sessions create new
-sessions; closing their daemon also closes PTY masters, but arbitrary detached
-processes are not guaranteed to be contained.
+that process group and reaps adopted children. On Linux, the manager also
+snapshots service descendants from `/proc`, signals them using pidfds, and
+escalates on timeout or leader exit. This is best effort: processes can fork or
+be reparented during enumeration, and pidfd support is required. The Rust kernel
+does not expose the per-process `/proc/<pid>/stat` table, so it currently only
+cleans up the service process group. Process groups do not contain detached
+sessions; arbitrary detached processes are not guaranteed to be terminated.
 
 The private Unix datagram endpoint for service control and the journal is
 `/run/hatos-init/control.sock`, beneath a mode-0700 directory. It handles bounded

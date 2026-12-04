@@ -29,3 +29,5 @@ Added: `git.rs` and `git_recency.rs` tests that build real repositories and comp
 - HATOS: Use atomic bigram slab updates and checked file indices for concurrent safe insertions; cap each dense builder at 128 MiB to bound the standard pair to 256 MiB.
 - HATOS: Preserve non-UTF-8 operating-system path bytes when assembling absolute paths.
 - HATOS: Validate truncated UTF-8 path buffers and return the valid prefix.
+- HATOS: Replace shared mutable stable buffers with uniquely owned bounded vectors and copy metadata for off-lock snapshots.
+- HATOS: Reject watcher admissions through symlinks or outside the root when symlink following is disabled; this is not a substitute for race-safe read-time confinement.

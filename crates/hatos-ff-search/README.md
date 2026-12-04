@@ -54,3 +54,7 @@ hand.
 The content prefilter limits each dense bigram builder to 128 MiB; when either
 allocation would exceed that budget, indexing falls back to searching without
 the dense prefilter.
+
+With symlink following disabled, watcher admission rejects symlink components
+and paths outside the search root. File reads are not yet race-safe against
+replacement of path components.
