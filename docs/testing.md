@@ -65,7 +65,7 @@ and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
 rustdoc with warnings denied. Install `cargo-nextest` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
 process-global state. The `hatos-ui` test harness relies on this isolation: each
-Slint harness test installs one process-global software platform. Run its self-tests
+Slint harness test uses a thread-local software platform, reused when a scenario opens multiple roles. Run its self-tests
 with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
 frame and exercise role snapshots using temporary fixture files. This is a host
 test, not a substitute for the QEMU GUI smoke test. Tests taking more than two minutes are terminated. Both
@@ -686,3 +686,5 @@ The collector host test shows its acknowledgement decision for a timeout inside 
 Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
+
+The UI harness runs `/bin/sh -i` in its Console fixture, paces asynchronous waits in real time while preserving deterministic virtual timer advances, and mirrors activation and renderer damage semantics. Its Notes callback is shared with guest setup.

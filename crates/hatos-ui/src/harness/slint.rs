@@ -35,17 +35,25 @@ pub struct SlintHarness {
     _timer: slint::Timer,
     pixels: Vec<Rgb565Pixel>,
     modifiers: display::Modifiers,
+    active: Rc<Cell<bool>>,
+    epoch: Rc<Cell<u64>>,
+    initial: bool,
+    console: bool,
 }
 impl UiHarness for SlintHarness {
     fn start(role: &str, env: Env) -> Self {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        window.set_size(slint::PhysicalSize::new(1024, 768));
-        let clock = Rc::new(Cell::new(Duration::ZERO));
-        slint::platform::set_platform(Box::new(TestPlatform {
-            window: window.clone(),
-            clock: clock.clone(),
-        }))
-        .unwrap();
+        thread_local! {
+            static PLATFORM: (Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>) = {
+                let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+                window.set_size(slint::PhysicalSize::new(1024, 768));
+                let clock = Rc::new(Cell::new(Duration::ZERO));
+                slint::platform::set_platform(Box::new(TestPlatform {
+                    window: window.clone(), clock: clock.clone(),
+                })).unwrap();
+                (window, clock)
+            };
+        }
+        let (window, clock) = PLATFORM.with(|(window, clock)| (window.clone(), clock.clone()));
         let app = App::new().unwrap();
         apps::install(&app, role, &env);
         apps::update(&app, role, &env);
@@ -59,24 +67,25 @@ impl UiHarness for SlintHarness {
         if role == "monitor" {
             app.set_readings(gauge_model(telemetry.borrow_mut().sampler.sample()));
         }
+        let active = Rc::new(Cell::new(true));
+        let epoch = Rc::new(Cell::new(wayland_epoch()));
         let timer = slint::Timer::default();
         if matches!(role, "monitor" | "clock" | "launcher") {
             let weak = app.as_weak();
             let state = telemetry.clone();
             let env = env.clone();
+            let epoch = epoch.clone();
             timer.start(
                 slint::TimerMode::Repeated,
                 Duration::from_secs(1),
                 move || {
                     if let Some(app) = weak.upgrade() {
-                        telemetry_tick(&app, &env, &mut state.borrow_mut());
+                        telemetry_tick(&app, &env, &mut state.borrow_mut(), epoch.get());
                     }
                 },
             );
         }
-        app.on_note_edited(move |text| {
-            env.serial_line(&format!("NOTES EDIT: {} bytes", text.len()));
-        });
+        crate::install_notes_callback(&app, env);
         app.show().unwrap();
         Self {
             app,
@@ -86,6 +95,10 @@ impl UiHarness for SlintHarness {
             _timer: timer,
             pixels: vec![Rgb565Pixel::default(); 1024 * 768],
             modifiers: display::Modifiers::default(),
+            active,
+            epoch,
+            initial: true,
+            console: role == "console",
         }
     }
     fn key(&mut self, evdev: u16, down: bool) {
@@ -103,6 +116,10 @@ impl UiHarness for SlintHarness {
         }
     }
     fn type_text(&mut self, text: &str) {
+        if self.console {
+            terminal::type_text(text);
+            return;
+        }
         for c in text.chars() {
             let text = c.to_string().into();
             self.window.dispatch_event(WindowEvent::KeyPressed { text });
@@ -134,21 +151,34 @@ impl UiHarness for SlintHarness {
         });
     }
     fn set_active(&mut self, active: bool) {
+        if active && !self.active.get() {
+            self.epoch.set(self.epoch.get().wrapping_add(1));
+        }
+        self.active.set(active);
         self.telemetry.borrow_mut().active = active;
+        self.window
+            .dispatch_event(WindowEvent::WindowActiveChanged(active));
     }
     fn advance(&mut self, by: Duration) {
         self.clock.set(self.clock.get() + by);
-        slint::platform::update_timers_and_animations();
+        if self.active.get() || self.initial {
+            slint::platform::update_timers_and_animations();
+        }
         terminal::update();
     }
     fn frame(&mut self) -> Frame {
-        slint::platform::update_timers_and_animations();
+        if self.active.get() || self.initial {
+            slint::platform::update_timers_and_animations();
+        }
         terminal::update();
         let mut damaged = false;
         self.window.draw_if_needed(|renderer| {
-            damaged = true;
-            renderer.render(&mut self.pixels, 1024);
+            let region = renderer.render(&mut self.pixels, 1024);
+            damaged = region
+                .iter()
+                .any(|(_, size)| size.width > 0 && size.height > 0);
         });
+        self.initial = false;
         Frame {
             pixels: self.pixels.iter().map(|p| p.0).collect(),
             damaged,
@@ -183,6 +213,17 @@ impl UiHarness for SlintHarness {
                 )
             }),
             files_searching: self.app.get_files_searching(),
+        }
+    }
+}
+
+fn wayland_epoch() -> u64 {
+    crate::wayland::activation_epoch()
+}
+impl Drop for SlintHarness {
+    fn drop(&mut self) {
+        if self.console {
+            terminal::reset();
         }
     }
 }

@@ -32,6 +32,7 @@ pub struct Env {
     pub proc_dir: PathBuf,
     pub files_root: PathBuf,
     pub shell: PathBuf,
+    pub shell_args: Vec<String>,
     pub serial: Rc<RefCell<dyn Write>>,
 }
 
@@ -48,6 +49,10 @@ impl Env {
             proc_dir: "/proc".into(),
             files_root: "/".into(),
             shell: "/bin/brush".into(),
+            shell_args: ["--noprofile", "--norc", "--no-config", "--input-backend=vt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             serial: Rc::new(RefCell::new(serial)),
         }
     }
@@ -85,6 +90,10 @@ mod tests {
             proc_dir: proc.into(),
             files_root: "/".into(),
             shell: "/bin/brush".into(),
+            shell_args: ["--noprofile", "--norc", "--no-config", "--input-backend=vt"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
             serial: Rc::new(RefCell::new(Vec::<u8>::new())),
         }
     }
@@ -134,6 +143,7 @@ mod tests {
             proc_dir: "/tmp/proc".into(),
             files_root: "/tmp/files".into(),
             shell: "/bin/sh".into(),
+            shell_args: vec!["-i".into()],
             serial: Rc::new(RefCell::new(writer)),
         };
         env.serial_line("first");

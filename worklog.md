@@ -1278,3 +1278,7 @@ warnings were corrected.
 132 text pixels). The Linux callback smoke sequence stopped before boot: this
 worktree's `linux/` submodule is uninitialized, so `just smoke-wayland` could
 not find `allnoconfig`; `just smoke-launcher` consequently did not run.
+
+## 2026-12-04 — UI harness review corrections
+
+The Task 3 review found that the shell fixture used Brush arguments, Console text bypassed its PTY, asynchronous workers could be starved by virtual-time polling, reactivation omitted the epoch and active event, Notes registered a separate callback, and damage reported redraw requests rather than rendered regions. The harness now configures `/bin/sh -i`, routes Console text through the existing input queue, paces `run_until`, mirrors activation and inactive timer pumping, shares the guest Notes callback, and reports nonempty rendered damage. The Slint platform is reused per thread for multi-role scenarios. An interactive shell test exercises startup, computed output and restart; existing marker tests cover the shared callback. Guest Brush arguments and behavior remain unchanged.

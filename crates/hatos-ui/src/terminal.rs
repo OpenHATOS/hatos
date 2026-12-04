@@ -26,6 +26,7 @@ struct Console {
     window: slint::Weak<App>,
     session: Option<Session>,
     shell: PathBuf,
+    shell_args: Vec<String>,
 }
 
 trait ShellProcess {
@@ -55,7 +56,7 @@ impl Session {
         unsafe_code,
         reason = "Acquire the controlling terminal in the forked child"
     )]
-    fn start(shell: &Path) -> io::Result<Self> {
+    fn start(shell: &Path, shell_args: &[String]) -> io::Result<Self> {
         let size = pty::Winsize {
             ws_row: ROWS.get(),
             ws_col: COLS.get(),
@@ -73,7 +74,7 @@ impl Session {
         let slave = File::from(pty.slave);
         let mut command = Command::new(shell);
         command
-            .args(["--noprofile", "--norc", "--no-config", "--input-backend=vt"])
+            .args(shell_args)
             .env("TERM", "vt100")
             .env("PATH", "/bin")
             .env("HOME", "/")
@@ -157,7 +158,7 @@ impl<M: Read + Write, C: ShellProcess> Drop for Session<M, C> {
 impl Console {
     fn start(&mut self, app: &App) {
         app.set_cursor_visible(false);
-        match Session::start(&self.shell) {
+        match Session::start(&self.shell, &self.shell_args) {
             Ok(session) => {
                 self.session = Some(session);
                 app.set_terminal_rows(slint::ModelRc::default());
@@ -283,6 +284,7 @@ pub fn install(app: &App, env: &Env) {
             window: app.as_weak(),
             session: None,
             shell: env.shell.clone(),
+            shell_args: env.shell_args.clone(),
         };
         console.start(app);
         *slot = Some(console);
@@ -299,6 +301,20 @@ pub fn key(code: u16, shift: bool, control: bool, down: bool) -> bool {
         }
         false
     })
+}
+
+#[cfg(test)]
+pub fn type_text(text: &str) {
+    CONSOLE.with_borrow_mut(|slot| {
+        if let Some(session) = slot.as_mut().and_then(|console| console.session.as_mut()) {
+            queue_input(session, text.as_bytes());
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn reset() {
+    CONSOLE.with_borrow_mut(|slot| *slot = None);
 }
 
 pub fn update() {

@@ -56,6 +56,7 @@ pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
             proc_dir,
             files_root,
             shell: "/bin/sh".into(),
+            shell_args: vec!["-i".into()],
             serial: serial.clone(),
         },
         serial,
@@ -82,6 +83,7 @@ pub fn run_until(
             return false;
         }
         let step = Duration::from_millis(16).min(limit.saturating_sub(elapsed));
+        std::thread::sleep(step);
         h.advance(step);
         elapsed += step;
     }
@@ -131,4 +133,46 @@ fn telemetry_callback_writes_complete_second_and_third_markers() {
         writeln!(expected, "TELEMETRY UPDATE {count}: {report}").unwrap();
     }
     assert_eq!(&*serial.borrow(), expected.as_bytes());
+}
+
+#[test]
+fn shell_fixture_runs_and_restarts_interactively() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _) = fixture_env(dir.path());
+    let mut h = SlintHarness::start("console", env);
+    h.frame();
+    h.type_text("echo $((40+2))");
+    h.key(28, true);
+    assert!(run_until(&mut h, Duration::from_secs(3), |s| s
+        .terminal_rows
+        .iter()
+        .any(|r| r.trim() == "42")));
+    h.type_text("exit");
+    h.key(28, true);
+    assert!(run_until(&mut h, Duration::from_secs(3), |s| s
+        .terminal_status
+        .contains("Press Enter")));
+    h.key(28, true);
+    h.type_text("echo restarted");
+    h.key(28, true);
+    assert!(run_until(&mut h, Duration::from_secs(3), |s| s
+        .terminal_rows
+        .iter()
+        .any(|r| r.trim() == "restarted")));
+}
+
+#[test]
+fn inactive_timer_pumping_resumes_on_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, serial) = fixture_env(dir.path());
+    let mut h = SlintHarness::start("monitor", env);
+    h.frame();
+    h.set_active(false);
+    h.advance(Duration::from_secs(3));
+    assert!(serial.borrow().is_empty());
+    h.set_active(true);
+    h.advance(Duration::from_secs(1));
+    assert!(serial.borrow().is_empty());
+    h.advance(Duration::from_secs(1));
+    assert!(String::from_utf8_lossy(&serial.borrow()).starts_with("TELEMETRY UPDATE 2: "));
 }

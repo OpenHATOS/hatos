@@ -134,7 +134,7 @@ impl TelemetryState {
         }
     }
 }
-pub fn telemetry_tick(app: &App, env: &env::Env, state: &mut TelemetryState) {
+pub fn telemetry_tick(app: &App, env: &env::Env, state: &mut TelemetryState, current: u64) {
     if !state.active {
         return;
     }
@@ -142,7 +142,6 @@ pub fn telemetry_tick(app: &App, env: &env::Env, state: &mut TelemetryState) {
     if state.role != "monitor" {
         return;
     }
-    let current = wayland::activation_epoch();
     if current != state.activation {
         state.sampler = hatos_telemetry::Sampler::default();
         state.activation = current;
@@ -161,6 +160,12 @@ pub fn telemetry_tick(app: &App, env: &env::Env, state: &mut TelemetryState) {
         ));
     }
     app.set_readings(gauge_model(readings));
+}
+
+fn install_notes_callback(app: &App, env: env::Env) {
+    app.on_note_edited(move |text| {
+        env.serial_line(&format!("NOTES EDIT: {} bytes", text.len()));
+    });
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -201,14 +206,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             move || {
                 if let Some(window) = telemetry_window.upgrade() {
                     telemetry.active = wayland::is_active();
-                    telemetry_tick(&window, &telemetry_env, &mut telemetry);
+                    telemetry_tick(
+                        &window,
+                        &telemetry_env,
+                        &mut telemetry,
+                        wayland::activation_epoch(),
+                    );
                 }
             },
         );
     }
-    app.on_note_edited(move |text| {
-        env.serial_line(&format!("NOTES EDIT: {} bytes", text.len()));
-    });
+    install_notes_callback(&app, env);
     app.run().map_err(|e| io::Error::other(e.to_string()))?;
     Err(io::Error::other("GUI unexpectedly exited").into())
 }
