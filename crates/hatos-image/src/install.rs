@@ -264,6 +264,21 @@ pub(crate) fn publish_new(
     })
 }
 
+/// HATOS: an interrupted `sd-fsck` publication keeps the pre-repair image at
+/// `.pre-fsck.new-<pid>`, and the next fsck or rollback promotes it. Writing
+/// the image first would let that undo the build, so refuse (the caller holds
+/// the image lock, so no publication is running) and keep the retained image.
+fn refuse_pending_repair(image: &Path) -> io::Result<()> {
+    match crate::repair::pending_links(image)?.first() {
+        None => Ok(()),
+        Some(link) => Err(invalid(format!(
+            "HATOS image {} refused: an interrupted sd-fsck left the pre-repair image at {}; run just sd-fsck or just sd-fsck-rollback first",
+            image.display(),
+            link.display()
+        ))),
+    }
+}
+
 /// Run `body` on the locked image, then publish a new image or remove the
 /// private file of a failed create.
 fn with_image(
@@ -272,13 +287,15 @@ fn with_image(
     body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
 ) -> io::Result<Outcome> {
     let (lock, publish_to) = open_locked(image)?;
-    let result = body(&lock, publish_to.is_some()).and_then(|outcome| {
-        if let Some(target) = &publish_to {
-            before_publish();
-            publish_new(&lock, target, &mut RealFs)?;
-        }
-        Ok(outcome)
-    });
+    let result = refuse_pending_repair(image)
+        .and_then(|()| body(&lock, publish_to.is_some()))
+        .and_then(|outcome| {
+            if let Some(target) = &publish_to {
+                before_publish();
+                publish_new(&lock, target, &mut RealFs)?;
+            }
+            Ok(outcome)
+        });
     if result.is_err() && publish_to.is_some() {
         let _ = lock.unlink_if_still_named();
     }

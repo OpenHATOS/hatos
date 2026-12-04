@@ -139,7 +139,11 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   removes only its own private file; and if another builder published an image
   meanwhile, the link fails, nothing is replaced, and the build reports
   `created meanwhile`. An existing empty image is a truncated one and is
-  refused without `--reset`. `EAGAIN`/`EACCES` means a
+  refused without `--reset`. Under the lock, `build` (with or without
+  `--reset`) refuses while an interrupted `fsck` publication is pending
+  (a `<image>.pre-fsck.new-<pid>` link): the next `fsck` would promote that
+  pre-repair image and a rollback would restore it over the new build. Run
+  `just sd-fsck` or `just sd-fsck-rollback` first; the retained image is kept. `EAGAIN`/`EACCES` means a
   running VM (QEMU's raw-file locks conflict in both directions) or another
   `hatos-image`: `HATOS image <path> is in use by a running VM or another
   hatos-image; stop it first`. After locking, the path must still name the
@@ -259,5 +263,8 @@ that environment, so no test changes its own environment.
   FAT32 (`fatfs` lays it out as FAT12/16) is left as `fatfs` wrote it.
 - A build that is killed before it publishes leaves its private
   `.<image>.new-XXXXXX` file (sparse) beside the image; remove it by hand.
+- A finished `<image>.pre-fsck` is not tied to the image it was taken from:
+  `--rollback` after a later `build` or `--reset` restores the pre-repair image
+  over that build. Only a pending publication is refused (see Safety rules).
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.

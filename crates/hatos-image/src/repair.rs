@@ -330,7 +330,7 @@ fn remove_own_staging(image: &Path, staging: &mut Staging) -> io::Result<()> {
 /// it, so no other process can hold the image lock while a publication is in
 /// progress: every link found is abandoned, whatever its pid names (a pid may
 /// have been reused, or be this process's own earlier call).
-fn pending_links(image: &Path) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn pending_links(image: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(staged(image, ".pre-fsck.new-")?
         .into_iter()
         .filter(|(_, _, rest)| rest.is_empty())

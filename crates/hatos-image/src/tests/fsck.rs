@@ -1151,6 +1151,53 @@ mod positive {
     }
 
     #[test]
+    fn a_build_or_reset_refuses_an_interrupted_repair_publication() {
+        // A stop between the image rename and the rollback rename leaves the
+        // pre-repair image at `.pre-fsck.new-<pid>`. Rebuilding in place would
+        // let the next fsck promote it and a rollback restore it over the build.
+        for reset in [false, true] {
+            let env = fixture(&format!("fsck-pending-build-{reset}"));
+            let image = env.image().to_path_buf();
+            let tag = Cell::new(0);
+            let h0 = hash_of(&image);
+            let e = repair_with(&env, &mut Faulty::failing("rename", 2, Kind::Crash), &tag)
+                .unwrap_err();
+            assert!(
+                e.get_ref()
+                    .and_then(|i| i.downcast_ref::<SimulatedCrash>())
+                    .is_some()
+            );
+            let h1 = hash_of(&image);
+            let mut args = env.args.clone();
+            args.reset = reset;
+            let e =
+                crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+            assert!(
+                e.to_string().contains("interrupted sd-fsck"),
+                "{reset}: {e}"
+            );
+            assert!(e.to_string().contains("sd-fsck-rollback"), "{reset}: {e}");
+            assert_eq!(hash_of(&image), h1, "{reset}: the image is untouched");
+            assert!(
+                names(&env.dir).iter().any(|n| n.contains(".pre-fsck.new-")),
+                "{reset}: the retained original is kept"
+            );
+            // Rolling back finishes the publication; then the build runs.
+            let modes = std::cell::RefCell::new(Vec::new());
+            let out = fsck(
+                &image,
+                RepairMode::Rollback,
+                repairer(&tag, &modes),
+                &mut RealFs,
+            )
+            .unwrap();
+            assert_eq!(out, RepairOutcome::RolledBack, "{reset}");
+            assert_eq!(hash_of(&image), h0, "{reset}");
+            crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap();
+        }
+    }
+
+    #[test]
     fn a_pending_link_name_the_tool_never_generates_is_not_promoted() {
         let env = fixture("fsck-pid-spelling");
         let image = env.image().to_path_buf();
