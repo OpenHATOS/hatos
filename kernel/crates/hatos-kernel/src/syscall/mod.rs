@@ -8,10 +8,7 @@ use crate::{
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::{
-    abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc},
-    vfs::normalize_path,
-};
+use kernel_core::abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc};
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
 #[expect(
@@ -283,11 +280,10 @@ fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, ptid: u64, tls: u64, cti
 
 fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64, envp_va: u64) -> Result<(), i64> {
     let raw_path = uaccess::read_cstr(path_va, 4096)?;
-    let cwd = sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| "/".into());
-    let abs = normalize_path(&cwd, &raw_path);
+    let path = fs::current_path(raw_path);
     let argv = uaccess::read_cstr_array(argv_va, 64, 4096)?;
     let envp = uaccess::read_cstr_array(envp_va, 64, 4096)?;
-    sched::exec_current(frame, &abs, &argv, &envp)
+    sched::exec_current(frame, &path, &argv, &envp)
 }
 
 fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {

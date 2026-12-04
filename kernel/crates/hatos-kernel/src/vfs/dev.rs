@@ -1,8 +1,9 @@
 //! Synthetic device nodes and their metadata.
 
-use super::{DirBacking, FileObject, MountedFs, OpenFile, VfsState, sd, synthetic_stat};
+use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat};
 use crate::{drivers, ipc};
-use alloc::{format, string::ToString, sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
+use kernel_core::mount::Loc;
 use kernel_core::{
     abi::{Stat, d_type, errno, file_mode},
     vfs::DirEntry,
@@ -13,10 +14,10 @@ use kernel_core::{
     reason = "Flat synthetic /dev device-node dispatch table"
 )]
 pub(super) fn open(
-    vfs: &VfsState,
     sub: &str,
-    abs_path: &str,
+    location: &Loc,
     flags: u32,
+    devpts: bool,
 ) -> Result<Arc<OpenFile>, i64> {
     if let Some(minor) = sd::node_minor(sub) {
         return sd::open_device(minor, flags);
@@ -155,7 +156,7 @@ pub(super) fn open(
                     kind: d_type::DT_CHR,
                 });
             }
-            if vfs.mounted.contains(MountedFs::DEVPTS) {
+            if devpts {
                 entries.push(DirEntry {
                     ino: 6,
                     name: "pts".into(),
@@ -167,7 +168,7 @@ pub(super) fn open(
                     entries,
                     index: 0,
                     stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
+                    location: location.clone(),
                     backing: DirBacking::Synthetic,
                 },
                 flags,
@@ -198,7 +199,7 @@ pub(super) fn open(
                     entries,
                     index: 0,
                     stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
+                    location: location.clone(),
                     backing: DirBacking::Synthetic,
                 },
                 flags,
@@ -273,7 +274,7 @@ pub(super) fn open(
                     entries,
                     index: 0,
                     stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
+                    location: location.clone(),
                     backing: DirBacking::Synthetic,
                 },
                 flags,
@@ -397,5 +398,13 @@ pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
             }
             Err(-errno::ENOENT)
         }
+    }
+}
+
+pub(super) fn pts_path(path: &str) -> alloc::string::String {
+    if path == "/" {
+        "/pts".into()
+    } else {
+        format!("/pts{path}")
     }
 }

@@ -2,13 +2,14 @@
 
 use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat};
 use crate::{drivers, net};
-use alloc::{format, string::ToString, sync::Arc, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
+use kernel_core::mount::Loc;
 use kernel_core::{
     abi::{Stat, d_type, errno, file_mode},
     vfs::DirEntry,
 };
 
-pub(super) fn open(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+pub(super) fn open(sub: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>, i64> {
     let net_entries: &[(&str, u8)] = match (net::has_eth0(), net::has_wlan0()) {
         (true, true) => &[
             ("lo", d_type::DT_DIR),
@@ -74,7 +75,7 @@ pub(super) fn open(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile
                 entries,
                 index: 0,
                 stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
+                location: location.clone(),
                 backing: DirBacking::Synthetic,
             },
             flags,

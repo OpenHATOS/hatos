@@ -2044,3 +2044,10 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - On the rebuilt kernel, the QEMU `ls -l /dev /proc` comparison matched modes, device numbers, and entry names. `head -n 1 /proc/vmstat` returned the same `nr_total_frames` value. The Rust boot, GUI, USB HID, audio, and video smokes passed again.
 - The rebuilt kernel also passed the Rust SD smoke with legacy FAT32 and ext2, bounded reads through the HATOS partition nodes, and the fixture's journaled ext4 preserved across boots.
 - `just check` passed after the split with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests.
+
+### 2026-12-04 — Route live Rust VFS lookups through the mount tree
+
+- Replaced prefix routing with mount records for the in-memory filesystems, synthetic devices, and legacy SD data. Exec and firmware lookup now walk that tree. Tasks and directory descriptors carry a mount ID and vnode, and relative syscalls pass raw components to the walker. A QEMU guest test renamed its current directory and still opened a file both from that directory and through its pre-rename descriptor. It also traversed an absolute symlink across mounts before applying `..`.
+- The first storage regression run showed that SDHOST probed before the VFS existed. The namespace therefore lacked the legacy mount and wrote to RAM. Registration now follows VFS initialization. The full SD smoke then passed for FAT32 persistence across QEMU restarts, bounded ext2 writes, preservation of the journaled ext4 fixture, and the HATOS partition nodes.
+- `just check` passed with 1,511 userspace tests, 114 kernel-core tests, and 10 Python tests. QEMU boot, GUI, HID, audio, and video passed. The `/dev` and `/proc` names, modes, device numbers, and first `/proc/vmstat` value matched the baseline. The full SSH baseline and first live-tree run timed out during the large binary transfer from #38.
+- Open file operations still use their existing backend handles. Mount lifetime accounting, the new mount syscalls, and the Rust ext4 and swap backends remain to be integrated.

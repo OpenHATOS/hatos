@@ -9,23 +9,30 @@ use alloc::{string::String, vec};
 use kernel_core::{
     abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
     periph,
-    vfs::normalize_path,
 };
 
-fn current_cwd() -> String {
-    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
+pub(super) fn current_path(raw: String) -> vfs::PathRequest {
+    let (root, cwd) = sched::with_current(|task| (Some(task.root.clone()), Some(task.cwd.clone())))
+        .unwrap_or_default();
+    vfs::PathRequest { root, cwd, raw }
 }
 
-fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<String, i64> {
+fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<vfs::PathRequest, i64> {
     let raw = uaccess::read_cstr(path_va, 4096)?;
-    let fds = sched::current_fds().ok_or(-errno::EBADF)?;
-    let cwd = current_cwd();
+    if raw.is_empty() {
+        return Err(-errno::ENOENT);
+    }
+    let mut request = current_path(raw);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Linux dirfd is a 32-bit signed file descriptor passed in x0"
     )]
-    let dirfd_i32 = dirfd as i32;
-    vfs::resolve_at(&fds.lock(), &cwd, dirfd_i32, &raw)
+    let dirfd = dirfd as i32;
+    if !request.raw.starts_with('/') && dirfd != open_flags::AT_FDCWD {
+        let fds = sched::current_fds().ok_or(-errno::EBADF)?;
+        request.cwd = Some(vfs::fd_directory(&fds.lock(), dirfd)?);
+    }
+    Ok(request)
 }
 
 pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
@@ -307,7 +314,7 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
+    let abs = current_path(raw);
     match vfs::statfs_path(&abs) {
         Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
         Err(e) => e,
@@ -413,7 +420,14 @@ pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
 }
 
 pub fn sys_getcwd(buf_va: u64, size: u64) -> i64 {
-    let cwd = current_cwd();
+    let cwd = match current_path(String::new())
+        .cwd
+        .as_ref()
+        .map_or_else(|| Ok(String::from("/")), vfs::path_of)
+    {
+        Ok(cwd) => cwd,
+        Err(e) => return e,
+    };
     let bytes = cwd.as_bytes();
     let needed = bytes.len() + 1;
     if usize::try_from(size).unwrap_or(0) < needed {
@@ -428,16 +442,12 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
-    let stat = match vfs::stat_path(&abs) {
-        Ok(s) => s,
+    let abs = current_path(raw);
+    let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
         Err(e) => return e,
     };
-    if (stat.st_mode & kernel_core::abi::file_mode::S_IFMT) != kernel_core::abi::file_mode::S_IFDIR
-    {
-        return -errno::ENOTDIR;
-    }
-    sched::with_current_mut(|t| t.cwd = abs);
+    sched::with_current_mut(|task| task.cwd = directory);
     0
 }
 
@@ -446,13 +456,9 @@ pub fn sys_readlinkat(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
         Ok(p) => p,
         Err(e) => return e,
     };
-    let target = if abs == "/proc/self/exe" {
-        sched::with_current(|t| t.exe_path.clone()).unwrap_or_else(|| String::from("/init"))
-    } else {
-        match vfs::readlink_path(&abs) {
-            Ok(t) => t,
-            Err(e) => return e,
-        }
+    let target = match vfs::readlink_path(&abs) {
+        Ok(target) => target,
+        Err(e) => return e,
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(usize::try_from(bufsiz).unwrap_or(0));

@@ -14,17 +14,20 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use bitflags::bitflags;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::{
     abi::{Stat, StatFs, d_type, errno, file_mode, open_flags, poll, seek},
+    mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     vfs::{DirEntry, InodeId, InodeKind, MemFs, normalize_path},
 };
 
+mod backend;
 mod dev;
 mod proc;
 mod sd;
 mod sys;
+
+use backend::{Backend, Backends};
 
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const ROOTFS_MAGIC: u64 = 0x8584_58f6;
@@ -32,175 +35,227 @@ const PROC_MAGIC: u64 = 0x9fa0;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 const RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Which backing filesystem owns a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountPoint {
-    Root,
-    Run,
-    Proc,
-    Sys,
-    Dev,
-}
+const ROOT_FS: FsId = FsId(1);
+const RUN_FS: FsId = FsId(2);
+const PROC_FS: FsId = FsId(3);
+const SYS_FS: FsId = FsId(4);
+const DEV_FS: FsId = FsId(5);
+const DEVPTS_FS: FsId = FsId(6);
+const DATA_FS: FsId = FsId(7);
 
-bitflags! {
-    /// Bitmask of mounted kernel virtual filesystems.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct MountedFs: u8 {
-        const PROC   = 1 << 0;
-        const SYS    = 1 << 1;
-        const DEV    = 1 << 2;
-        const RUN    = 1 << 3;
-        const DEVPTS = 1 << 4;
-    }
-}
-
-/// Kernel-wide mounted filesystem state.
-pub struct VfsState {
-    pub root: MemFs,
-    pub run: MemFs,
-    pub bootargs: String,
-    pub mounted: MountedFs,
+struct VfsState {
+    filesystems: BTreeMap<FsId, Backend>,
+    mounts: MountTree,
+    bootargs: String,
 }
 
 impl VfsState {
-    fn new() -> Self {
+    fn new(root: MemFs, bootargs: &str) -> Self {
         Self {
-            root: MemFs::new(1, ROOTFS_MAGIC, None),
-            run: MemFs::new(2, TMPFS_MAGIC, Some(RUN_MAX_BYTES)),
-            bootargs: String::new(),
-            mounted: MountedFs::empty(),
+            filesystems: BTreeMap::from([(ROOT_FS, Backend::Mem(root))]),
+            mounts: MountTree::new(MountSpec {
+                fs: ROOT_FS,
+                root: VnodeKey::Ino(1),
+                flags: MountFlags::default(),
+                fstype: "rootfs".into(),
+                source: "rootfs".into(),
+                super_options: "rw".into(),
+            }),
+            bootargs: bootargs.into(),
         }
     }
 
-    fn classify<'a>(&self, abs_path: &'a str) -> (MountPoint, &'a str) {
-        if self.mounted.contains(MountedFs::RUN)
-            && (abs_path == "/run" || abs_path.starts_with("/run/"))
-        {
-            let sub = abs_path.strip_prefix("/run").unwrap_or("");
-            return (MountPoint::Run, if sub.is_empty() { "/" } else { sub });
+    fn query(&self) -> Backends<'_> {
+        Backends {
+            filesystems: &self.filesystems,
+            bootargs: &self.bootargs,
         }
-        if self.mounted.contains(MountedFs::PROC)
-            && (abs_path == "/proc" || abs_path.starts_with("/proc/"))
-        {
-            let sub = abs_path.strip_prefix("/proc").unwrap_or("");
-            return (MountPoint::Proc, if sub.is_empty() { "/" } else { sub });
-        }
-        if self.mounted.contains(MountedFs::SYS)
-            && (abs_path == "/sys" || abs_path.starts_with("/sys/"))
-        {
-            let sub = abs_path.strip_prefix("/sys").unwrap_or("");
-            return (MountPoint::Sys, if sub.is_empty() { "/" } else { sub });
-        }
-        if self.mounted.contains(MountedFs::DEV)
-            && (abs_path == "/dev" || abs_path.starts_with("/dev/"))
-        {
-            let sub = abs_path.strip_prefix("/dev").unwrap_or("");
-            return (MountPoint::Dev, if sub.is_empty() { "/" } else { sub });
-        }
-        (MountPoint::Root, abs_path)
     }
 
-    fn memfs_mut(&mut self, mount: MountPoint) -> Option<&mut MemFs> {
-        match mount {
-            MountPoint::Root => Some(&mut self.root),
-            MountPoint::Run => Some(&mut self.run),
+    fn resolve(&self, path: &PathRequest, follow: bool) -> Result<Loc, i64> {
+        self.resolve_from(path, &path.raw, follow)
+    }
+
+    fn resolve_from(&self, request: &PathRequest, path: &str, follow: bool) -> Result<Loc, i64> {
+        let namespace_root = self.mounts.root();
+        let root = request.root.as_ref().unwrap_or(&namespace_root);
+        let cwd = request.cwd.as_ref().unwrap_or(root);
+        walk(&self.mounts, root, cwd, path, follow, &mut self.query())
+    }
+
+    fn filesystem(&self, location: &Loc) -> Result<FsId, i64> {
+        self.mounts
+            .spec(location.mount)
+            .map(|spec| spec.fs)
+            .ok_or(-errno::ENOENT)
+    }
+
+    fn entry(&self, request: &PathRequest) -> Result<(Loc, FsId, String), i64> {
+        let trimmed = request.raw.trim_end_matches('/');
+        let (parent, name) = match trimmed.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some(pair) => pair,
+            None => (".", trimmed),
+        };
+        if matches!(name, "" | "." | "..") {
+            return Err(-errno::EINVAL);
+        }
+        let directory = self.resolve_from(request, parent, true)?;
+        let fs = self.filesystem(&directory)?;
+        let mut query = self.query();
+        if query.kind(fs, &directory.vnode)? != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        if let Ok(vnode) = query.lookup(fs, &directory.vnode, name)
+            && self
+                .mounts
+                .overmount(&Loc {
+                    mount: directory.mount,
+                    vnode,
+                })
+                .is_some()
+        {
+            return Err(-errno::EBUSY);
+        }
+        let parent_path = query.path(fs, &directory.vnode)?;
+        Ok((directory, fs, backend::child_path(&parent_path, name)))
+    }
+
+    fn memfs_mut(&mut self, fs: FsId) -> Option<&mut MemFs> {
+        match self.filesystems.get_mut(&fs)? {
+            Backend::Mem(fs) => Some(fs),
             _ => None,
         }
     }
 
-    fn memfs(&self, mount: MountPoint) -> Option<&MemFs> {
-        match mount {
-            MountPoint::Root => Some(&self.root),
-            MountPoint::Run => Some(&self.run),
+    fn memfs(&self, fs: FsId) -> Option<&MemFs> {
+        match self.filesystems.get(&fs)? {
+            Backend::Mem(fs) => Some(fs),
             _ => None,
         }
+    }
+
+    fn attach(
+        &mut self,
+        target: &str,
+        fs: FsId,
+        backend: Backend,
+        fstype: &str,
+    ) -> Result<(), i64> {
+        if self.filesystems.contains_key(&fs) {
+            return if fs == RUN_FS {
+                Err(-errno::EBUSY)
+            } else {
+                Ok(())
+            };
+        }
+        let location = self.resolve(&PathRequest::absolute(target), true)?;
+        if self
+            .query()
+            .kind(self.filesystem(&location)?, &location.vnode)?
+            != NodeKind::Directory
+        {
+            return Err(-errno::ENOTDIR);
+        }
+        let root = match backend {
+            Backend::Mem(_) => VnodeKey::Ino(1),
+            _ => VnodeKey::Path("/".into()),
+        };
+        self.mounts.attach(
+            location,
+            MountSpec {
+                fs,
+                root,
+                flags: MountFlags::default(),
+                fstype: fstype.into(),
+                source: fstype.into(),
+                super_options: "rw".into(),
+            },
+        )?;
+        self.filesystems.insert(fs, backend);
+        Ok(())
     }
 }
 
 static VFS: IrqSpinLock<Option<VfsState>> = IrqSpinLock::new(None);
 
 /// Unpack the embedded CPIO initramfs into the root RAM filesystem and record `bootargs`.
-///
 /// # Panics
 /// Panics if the embedded CPIO archive is corrupted.
 pub fn init(initramfs: &[u8], bootargs: &str, prepared: Option<(MemFs, usize)>) -> usize {
-    let mut state = VfsState::new();
-    state.bootargs = bootargs.to_string();
-    let count = if let Some((root, count)) = prepared {
-        state.root = root;
-        count
-    } else if initramfs.is_empty() {
-        0
+    let (mut root, count) = if let Some(prepared) = prepared {
+        prepared
     } else {
-        state
-            .root
-            .unpack_cpio(initramfs)
-            .expect("embedded initramfs CPIO must be valid")
+        let mut root = MemFs::new(1, ROOTFS_MAGIC, None);
+        let count = if initramfs.is_empty() {
+            0
+        } else {
+            root.unpack_cpio(initramfs)
+                .expect("embedded initramfs CPIO must be valid")
+        };
+        (root, count)
     };
-    let _ = state.root.mkdir("/data", 0o755);
-    *VFS.lock() = Some(state);
+    let _ = root.mkdir("/data", 0o755);
+    *VFS.lock() = Some(VfsState::new(root, bootargs));
     count
 }
 
-fn strip_data_path(abs_path: &str) -> Option<&str> {
-    if !drivers::sdhost::is_mounted() {
-        return None;
-    }
-    if abs_path == "/data" {
-        Some("/")
-    } else {
-        abs_path.strip_prefix("/data")
+/// Register the SD volume detected by the legacy probe, if present.
+pub fn register_legacy_data() {
+    if let Some(fstype) = drivers::sdhost::mounted_fstype()
+        && let Some(vfs) = VFS.lock().as_mut()
+        && let Err(error) = vfs.attach("/data", DATA_FS, Backend::LegacyData, fstype)
+    {
+        crate::kprintln!("vfs: cannot mount legacy storage at /data: {error}");
     }
 }
 
-/// Read an entire file from root/run `MemFs` (used by `execve` to load ELF64 executables).
-///
+/// Read an entire file using mount-aware resolution, for exec and firmware loading.
 /// # Errors
 /// Returns `-ENOENT` or `-EISDIR`.
 pub fn read_file_bytes(abs_path: &str) -> Result<Vec<u8>, i64> {
+    read_exec(&PathRequest::absolute(abs_path)).map(|(bytes, _)| bytes)
+}
+
+pub fn read_exec(path: &PathRequest) -> Result<(Vec<u8>, String), i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
-    let ino = fs.lookup(sub)?;
-    let inode = fs.inode(ino).ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, true)?;
+    let fs = vfs.memfs(vfs.filesystem(&node)?).ok_or(-errno::ENOENT)?;
+    let inode = fs
+        .inode(backend::inode(&node.vnode)?)
+        .ok_or(-errno::ENOENT)?;
     match &inode.kind {
-        InodeKind::File(data) => Ok(data.clone()),
+        InodeKind::File(data) => Ok((data.clone(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
         _ => Err(-errno::EISDIR),
     }
 }
 
-/// Handle Linux `mount(source, target, fstype, flags, data)`.
-///
-/// # Errors
-/// Returns `-ENOENT` or `-EINVAL`.
+/// Handle the virtual filesystem mounts used during boot.
 pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
-    let mut guard = VFS.lock();
-    let vfs = guard.as_mut().ok_or(-errno::EINVAL)?;
-    let norm = normalize_path("/", target);
-    match (fstype, norm.as_str()) {
-        ("proc", "/proc") => vfs.mounted.insert(MountedFs::PROC),
-        ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
-        ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
+    let target = normalize_path("/", target);
+    let (fs, backend) = match (fstype, target.as_str()) {
+        ("proc", "/proc") => (PROC_FS, Backend::Proc),
+        ("sysfs", "/sys") => (SYS_FS, Backend::Sys),
+        ("devtmpfs", "/dev") => (DEV_FS, Backend::Dev),
         ("tmpfs", "/run") => {
-            if vfs.mounted.contains(MountedFs::RUN) {
-                return Err(-errno::EBUSY);
-            }
             let cap =
                 kernel_core::vfs::parse_tmpfs_size(data, RUN_MAX_BYTES).unwrap_or(RUN_MAX_BYTES);
-            vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
-            vfs.mounted.insert(MountedFs::RUN);
+            (RUN_FS, Backend::Mem(MemFs::new(2, TMPFS_MAGIC, Some(cap))))
         }
-        ("devpts", "/dev/pts") => vfs.mounted.insert(MountedFs::DEVPTS),
+        ("devpts", "/dev/pts") => (DEVPTS_FS, Backend::DevPts),
         _ => return Err(-errno::EINVAL),
-    }
-    Ok(())
+    };
+    VFS.lock()
+        .as_mut()
+        .ok_or(-errno::EINVAL)?
+        .attach(&target, fs, backend, fstype)
 }
 
 /// Backing storage identity for an open directory descriptor.
 #[derive(Clone, Copy)]
 pub enum DirBacking {
-    MemFs(MountPoint, InodeId),
+    MemFs(FsId, InodeId),
     Data,
     Synthetic,
 }
@@ -241,7 +296,7 @@ pub enum FileObject {
         index: u8,
     },
     MemFile {
-        mount: MountPoint,
+        mount: FsId,
         ino: InodeId,
         offset: usize,
     },
@@ -258,7 +313,7 @@ pub enum FileObject {
         entries: Vec<DirEntry>,
         index: usize,
         stat: Stat,
-        abs_path: String,
+        location: Loc,
         backing: DirBacking,
     },
     PipeRead(Arc<IrqSpinLock<Pipe>>),
@@ -479,35 +534,133 @@ impl FdTable {
     }
 }
 
-/// Resolve a path relative to `dirfd` (or `cwd` if `AT_FDCWD`).
-///
-/// # Errors
-/// Returns `-EBADF` if `dirfd` is invalid.
-pub fn resolve_at(fds: &FdTable, cwd: &str, dirfd: i32, raw_path: &str) -> Result<String, i64> {
-    if raw_path.starts_with('/') {
-        return Ok(normalize_path("/", raw_path));
-    }
-    if dirfd == open_flags::AT_FDCWD {
-        return Ok(normalize_path(cwd, raw_path));
-    }
-    let entry = fds.get(dirfd).ok_or(-errno::EBADF)?;
-    let obj = entry.file.object.lock();
-    let FileObject::Dir { abs_path, .. } = &*obj else {
-        return Err(-errno::ENOTDIR);
-    };
-    Ok(normalize_path(abs_path, raw_path))
+/// A path together with the root and working directory used to interpret it.
+pub struct PathRequest {
+    pub root: Option<Loc>,
+    pub cwd: Option<Loc>,
+    pub raw: String,
 }
 
-/// Open a file, directory, or device at normalized `abs_path`.
+impl PathRequest {
+    pub fn absolute(raw: &str) -> Self {
+        Self {
+            root: None,
+            cwd: None,
+            raw: raw.into(),
+        }
+    }
+}
+
+pub fn root_location() -> Result<Loc, i64> {
+    Ok(VFS.lock().as_ref().ok_or(-errno::ENOENT)?.mounts.root())
+}
+
+pub fn path_of(location: &Loc) -> Result<String, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    vfs.mounts.path_of(location, &mut vfs.query())
+}
+
+pub fn directory_location(path: &PathRequest) -> Result<Loc, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let location = vfs.resolve(path, true)?;
+    if vfs
+        .query()
+        .kind(vfs.filesystem(&location)?, &location.vnode)?
+        != NodeKind::Directory
+    {
+        return Err(-errno::ENOTDIR);
+    }
+    Ok(location)
+}
+
+pub fn fd_directory(fds: &FdTable, dirfd: i32) -> Result<Loc, i64> {
+    let entry = fds.get(dirfd).ok_or(-errno::EBADF)?;
+    let object = entry.file.object.lock();
+    match &*object {
+        FileObject::Dir { location, .. } => Ok(location.clone()),
+        _ => Err(-errno::ENOTDIR),
+    }
+}
+
+/// Open a file, directory, or device by walking the requested path.
 ///
 /// # Errors
 /// Returns negated Linux errno on failure.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Direct lock-free dispatch for synthetic /proc and /dev nodes before VFS lock"
-)]
-pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
-    if abs_path == "/proc/self/stat" {
+pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
+    let create = flags & open_flags::O_CREAT != 0;
+    let exclusive = create && flags & open_flags::O_EXCL != 0;
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let location = match vfs.resolve(path, !exclusive) {
+        Ok(node) => node,
+        Err(err) if err == -errno::ENOENT && create && !path.raw.ends_with('/') => {
+            let (parent, fs, sub) = vfs.entry(path)?;
+            if fs == DATA_FS {
+                drop(guard);
+                let location = Loc {
+                    mount: parent.mount,
+                    vnode: VnodeKey::Path(sub.clone()),
+                };
+                return open_data(&sub, &location, flags);
+            }
+            let memory = vfs.memfs_mut(fs).ok_or(-errno::ENOENT)?;
+            let id = memory.create_file(&sub, mode & 0o777, false)?;
+            let cred = sched::current_cred();
+            memory.set_created_owner(id, cred.euid, cred.egid);
+            let location = Loc {
+                mount: parent.mount,
+                vnode: VnodeKey::Ino(id),
+            };
+            return open_mem(memory, fs, id, &location, flags);
+        }
+        Err(err) => return Err(err),
+    };
+    let fs = vfs.filesystem(&location)?;
+    if let Some(memory) = vfs.memfs_mut(fs) {
+        if exclusive {
+            return Err(-errno::EEXIST);
+        }
+        return open_mem(
+            memory,
+            fs,
+            backend::inode(&location.vnode)?,
+            &location,
+            flags,
+        );
+    }
+    let sub = backend::path(&location.vnode)?;
+    if fs == DATA_FS || is_live_device(fs, sub) {
+        drop(guard);
+        if fs == DATA_FS {
+            return open_data(sub, &location, flags);
+        }
+        return open_live_device(fs, sub, flags);
+    }
+
+    match fs {
+        PROC_FS => proc::open(&vfs.bootargs, sub, &location, flags),
+        SYS_FS if sd::is_sys_path(sub) => sd::open_sys(sub, &location, flags),
+        SYS_FS => sys::open(sub, &location, flags),
+        DEV_FS => dev::open(
+            sub,
+            &location,
+            flags,
+            vfs.filesystems.contains_key(&DEVPTS_FS),
+        ),
+        DEVPTS_FS => dev::open(&dev::pts_path(sub), &location, flags, true),
+        _ => Err(-errno::ENOENT),
+    }
+}
+
+fn is_live_device(fs: FsId, sub: &str) -> bool {
+    (fs == PROC_FS && matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video"))
+        || (fs == DEV_FS && sub == "/video0")
+}
+
+fn open_live_device(fs: FsId, sub: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if fs == PROC_FS && sub == "/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -519,7 +672,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/wifi" {
+    if fs == PROC_FS && sub == "/wifi" {
         let data = drivers::cyw43::status_text().into_bytes();
         let stat = synthetic_stat(13, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -531,7 +684,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/vchiq" {
+    if fs == PROC_FS && sub == "/vchiq" {
         let data = drivers::vchiq::proc_status().into_bytes();
         let stat = synthetic_stat(14, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -543,7 +696,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/video" {
+    if fs == PROC_FS && sub == "/video" {
         let data = drivers::mmal::proc_status().into_bytes();
         let stat = synthetic_stat(15, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -555,7 +708,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/dev/video0" {
+    if fs == DEV_FS && sub == "/video0" {
         if !drivers::mmal::is_ready() {
             return Err(-errno::ENOENT);
         }
@@ -568,100 +721,76 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
         })?;
         return Ok(OpenFile::new(FileObject::Video, flags));
     }
-    if let Some(rel) = strip_data_path(abs_path) {
-        return open_data(rel, abs_path, flags);
-    }
-    let mut guard = VFS.lock();
-    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-
-    match mount {
-        MountPoint::Proc => proc::open(vfs, sub, abs_path, flags),
-        MountPoint::Sys if sd::is_sys_path(sub) => sd::open_sys(sub, abs_path, flags),
-        MountPoint::Sys => sys::open(sub, abs_path, flags),
-        MountPoint::Dev => dev::open(vfs, sub, abs_path, flags),
-        MountPoint::Root | MountPoint::Run => {
-            let fs = vfs.memfs_mut(mount).ok_or(-errno::ENOENT)?;
-            let create = (flags & open_flags::O_CREAT) != 0;
-            let excl = (flags & open_flags::O_EXCL) != 0;
-            let trunc = (flags & open_flags::O_TRUNC) != 0;
-            let want_dir = (flags & open_flags::O_DIRECTORY) != 0;
-
-            let ino = match fs.lookup(sub) {
-                Ok(existing) => {
-                    if create && excl {
-                        return Err(-errno::EEXIST);
-                    }
-                    existing
-                }
-                Err(e) if e == -errno::ENOENT && create => {
-                    let ino = fs.create_file(sub, mode & 0o777, false)?;
-                    let cred = sched::current_cred();
-                    fs.set_created_owner(ino, cred.euid, cred.egid);
-                    ino
-                }
-                Err(err) => return Err(err),
-            };
-            let stat = fs.stat(ino)?;
-            let cred = sched::current_cred();
-            if cred.euid != 0 {
-                let acc = flags & open_flags::O_ACCMODE;
-                let want_read = acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR;
-                let want_write = acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR || trunc;
-                if !cred.can_access(
-                    stat.st_uid,
-                    stat.st_gid,
-                    stat.st_mode,
-                    want_read,
-                    want_write,
-                    false,
-                ) {
-                    return Err(-errno::EACCES);
-                }
-            }
-            let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
-            if want_dir && !kind_is_dir {
-                return Err(-errno::ENOTDIR);
-            }
-            if kind_is_dir {
-                let entries = fs.readdir(ino)?;
-                fs.retain(ino);
-                return Ok(OpenFile::new(
-                    FileObject::Dir {
-                        entries,
-                        index: 0,
-                        stat,
-                        abs_path: abs_path.to_string(),
-                        backing: DirBacking::MemFs(mount, ino),
-                    },
-                    flags,
-                ));
-            }
-            if let Some(InodeKind::CharDev { major, minor }) = fs.inode(ino).map(|i| &i.kind) {
-                return match (*major, *minor) {
-                    (5, 1) => Ok(OpenFile::new(FileObject::Console, flags)),
-                    (1, 3) => Ok(OpenFile::new(FileObject::Null, flags)),
-                    _ => Err(-errno::ENOENT),
-                };
-            }
-            if trunc {
-                fs.truncate(ino, 0)?;
-            }
-            let offset = if (flags & open_flags::O_APPEND) != 0 {
-                usize::try_from(fs.stat(ino)?.st_size.max(0)).unwrap_or(0)
-            } else {
-                0
-            };
-            fs.retain(ino);
-            Ok(OpenFile::new(
-                FileObject::MemFile { mount, ino, offset },
-                flags,
-            ))
-        }
-    }
+    Err(-errno::ENOENT)
 }
 
-fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+fn open_mem(
+    fs: &mut MemFs,
+    mount: FsId,
+    ino: InodeId,
+    location: &Loc,
+    flags: u32,
+) -> Result<Arc<OpenFile>, i64> {
+    let trunc = flags & open_flags::O_TRUNC != 0;
+    let want_dir = flags & open_flags::O_DIRECTORY != 0;
+    let stat = fs.stat(ino)?;
+    let cred = sched::current_cred();
+    if cred.euid != 0 {
+        let acc = flags & open_flags::O_ACCMODE;
+        let want_read = acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR;
+        let want_write = acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR || trunc;
+        if !cred.can_access(
+            stat.st_uid,
+            stat.st_gid,
+            stat.st_mode,
+            want_read,
+            want_write,
+            false,
+        ) {
+            return Err(-errno::EACCES);
+        }
+    }
+    let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
+    if want_dir && !kind_is_dir {
+        return Err(-errno::ENOTDIR);
+    }
+    if kind_is_dir {
+        let entries = fs.readdir(ino)?;
+        fs.retain(ino);
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat,
+                location: location.clone(),
+                backing: DirBacking::MemFs(mount, ino),
+            },
+            flags,
+        ));
+    }
+    if let Some(InodeKind::CharDev { major, minor }) = fs.inode(ino).map(|i| &i.kind) {
+        return match (*major, *minor) {
+            (5, 1) => Ok(OpenFile::new(FileObject::Console, flags)),
+            (1, 3) => Ok(OpenFile::new(FileObject::Null, flags)),
+            _ => Err(-errno::ENOENT),
+        };
+    }
+    if trunc {
+        fs.truncate(ino, 0)?;
+    }
+    let offset = if (flags & open_flags::O_APPEND) != 0 {
+        usize::try_from(fs.stat(ino)?.st_size.max(0)).unwrap_or(0)
+    } else {
+        0
+    };
+    fs.retain(ino);
+    Ok(OpenFile::new(
+        FileObject::MemFile { mount, ino, offset },
+        flags,
+    ))
+}
+
+fn open_data(rel_path: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>, i64> {
     let create = (flags & open_flags::O_CREAT) != 0;
     let excl = (flags & open_flags::O_EXCL) != 0;
     let trunc = (flags & open_flags::O_TRUNC) != 0;
@@ -698,7 +827,7 @@ fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>
                 entries,
                 index: 0,
                 stat,
-                abs_path: abs_path.to_string(),
+                location: location.clone(),
                 backing: DirBacking::Data,
             },
             flags,
@@ -737,16 +866,42 @@ fn synthetic_stat(ino: u64, dev: u64, mode: u32, size: usize) -> Stat {
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
-    stat_path_ex(abs_path, true)
+pub fn stat_path(path: &PathRequest) -> Result<Stat, i64> {
+    stat_path_ex(path, true)
 }
 
 /// Stat any normalized path with optional final-symlink following (`AT_SYMLINK_NOFOLLOW`).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
-    if abs_path == "/proc/self/stat" {
+pub fn stat_path_ex(path: &PathRequest, follow_links: bool) -> Result<Stat, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, follow_links)?;
+    let fs = vfs.filesystem(&node)?;
+    if let Some(memory) = vfs.memfs(fs) {
+        return memory.stat(backend::inode(&node.vnode)?);
+    }
+    let sub = backend::path(&node.vnode)?;
+    if fs == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::stat(sub);
+    }
+    if fs == PROC_FS && is_live_device(fs, sub) {
+        drop(guard);
+        return stat_live_proc(sub);
+    }
+    match fs {
+        PROC_FS => proc::stat(&vfs.bootargs, sub),
+        SYS_FS => sys::stat(sub),
+        DEV_FS => dev::stat(sub),
+        DEVPTS_FS => dev::stat(&dev::pts_path(sub)),
+        _ => Err(-errno::ENOENT),
+    }
+}
+
+fn stat_live_proc(sub: &str) -> Result<Stat, i64> {
+    if sub == "/self/stat" {
         let data = sched::current_proc_stat();
         return Ok(synthetic_stat(
             11,
@@ -755,7 +910,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/wifi" {
+    if sub == "/wifi" {
         let data = drivers::cyw43::status_text();
         return Ok(synthetic_stat(
             13,
@@ -764,7 +919,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/vchiq" {
+    if sub == "/vchiq" {
         let data = drivers::vchiq::proc_status();
         return Ok(synthetic_stat(
             14,
@@ -773,7 +928,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/video" {
+    if sub == "/video" {
         let data = drivers::mmal::proc_status();
         return Ok(synthetic_stat(
             15,
@@ -782,50 +937,30 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::stat(rel);
-    }
-    let guard = VFS.lock();
-    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    match mount {
-        MountPoint::Root | MountPoint::Run => {
-            let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
-            let ino = if follow_links {
-                fs.lookup(sub)?
-            } else {
-                fs.lookup_nofollow(sub)?
-            };
-            fs.stat(ino)
-        }
-        MountPoint::Proc => proc::stat(vfs, sub),
-        MountPoint::Sys => sys::stat(sub),
-        MountPoint::Dev => dev::stat(sub),
-    }
+    Err(-errno::ENOENT)
 }
 
 /// Read symbolic link target from rootfs or `/run`.
 ///
 /// # Errors
 /// Returns `-ENOENT` or `-EINVAL`.
-pub fn readlink_path(abs_path: &str) -> Result<String, i64> {
+pub fn readlink_path(path: &PathRequest) -> Result<String, i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    let fs = vfs.memfs(mount).ok_or(-errno::EINVAL)?;
-    fs.readlink(sub)
+    let node = vfs.resolve(path, false)?;
+    vfs.query().readlink(vfs.filesystem(&node)?, &node.vnode)
 }
 
-/// Create a symbolic link at normalized `abs_path`.
+/// Create a symbolic link at a requested path.
 ///
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
-pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
+pub fn symlink_path(path: &PathRequest, target: &str) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (_, mount, sub) = vfs.entry(path)?;
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    let ino = fs.create_symlink(sub, target)?;
+    let ino = fs.create_symlink(&sub, target)?;
     let cred = sched::current_cred();
     fs.set_created_owner(ino, cred.euid, cred.egid);
     Ok(())
@@ -835,86 +970,84 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
-pub fn rename_path(old_abs: &str, new_abs: &str, flags: u64) -> Result<(), i64> {
-    if let (Some(old_rel), Some(new_rel)) = (strip_data_path(old_abs), strip_data_path(new_abs)) {
-        return drivers::sdhost::rename(old_rel, new_rel, flags);
-    }
-    if strip_data_path(old_abs).is_some() || strip_data_path(new_abs).is_some() {
-        return Err(-errno::EINVAL);
-    }
+pub fn rename_path(old_path: &PathRequest, new_path: &PathRequest, flags: u64) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (old_m, old_sub) = vfs.classify(old_abs);
-    let (new_m, new_sub) = vfs.classify(new_abs);
-    if old_m != new_m {
+    let (_, old_mount, old_sub) = vfs.entry(old_path)?;
+    let (_, new_mount, new_sub) = vfs.entry(new_path)?;
+    if old_mount != new_mount {
         return Err(-errno::EINVAL);
     }
-    let fs = vfs.memfs_mut(old_m).ok_or(-errno::EACCES)?;
-    fs.rename_with_flags(old_sub, new_sub, flags)
+    if old_mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::rename(&old_sub, &new_sub, flags);
+    }
+    let fs = vfs.memfs_mut(old_mount).ok_or(-errno::EACCES)?;
+    fs.rename_with_flags(&old_sub, &new_sub, flags)
 }
 
 /// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the VFS is uninitialized.
-pub fn statfs_path(abs_path: &str) -> Result<StatFs, i64> {
-    if strip_data_path(abs_path).is_some() {
-        return Ok(drivers::sdhost::statfs());
-    }
+pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, _) = vfs.classify(abs_path);
-    match mount {
-        MountPoint::Run => Ok(vfs.run.statfs()),
-        MountPoint::Root => Ok(vfs.root.statfs()),
-        MountPoint::Proc => Ok(StatFs {
-            f_type: PROC_MAGIC,
-            f_bsize: 4096,
-            f_frsize: 4096,
-            f_namelen: 255,
-            ..StatFs::default()
-        }),
-        MountPoint::Sys | MountPoint::Dev => Ok(StatFs {
-            f_type: SYSFS_MAGIC,
-            f_bsize: 4096,
-            f_frsize: 4096,
-            f_namelen: 255,
-            ..StatFs::default()
-        }),
+    let node = vfs.resolve(path, true)?;
+    let mount = vfs.filesystem(&node)?;
+    if let Some(memory) = vfs.memfs(mount) {
+        return Ok(memory.statfs());
     }
+    if mount == DATA_FS {
+        drop(guard);
+        return Ok(drivers::sdhost::statfs());
+    }
+    Ok(StatFs {
+        f_type: if mount == PROC_FS {
+            PROC_MAGIC
+        } else {
+            SYSFS_MAGIC
+        },
+        f_bsize: 4096,
+        f_frsize: 4096,
+        f_namelen: 255,
+        ..StatFs::default()
+    })
 }
 
-/// Create a directory at normalized `abs_path`.
+/// Create a directory at a requested path.
 ///
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
-pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::mkdir(rel);
-    }
+pub fn mkdir_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    if mount == MountPoint::Dev && sub == "/pts" {
+    let (_, mount, sub) = vfs.entry(path)?;
+    if mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::mkdir(&sub);
+    }
+    if mount == DEV_FS && sub == "/pts" {
         return Ok(());
     }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    let ino = fs.mkdir(sub, mode)?;
+    let ino = fs.mkdir(&sub, mode)?;
     let cred = sched::current_cred();
     fs.set_created_owner(ino, cred.euid, cred.egid);
     Ok(())
 }
 
-/// Create a Unix socket node at normalized `abs_path`.
+/// Create a Unix socket node at a requested path.
 ///
 /// # Errors
 /// Returns `-EADDRINUSE`, `-ENOENT`, or `-EACCES`.
 pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
+    let path = &PathRequest::absolute(abs_path);
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (_, mount, sub) = vfs.entry(path)?;
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    match fs.create_socket(sub, 0o700) {
+    match fs.create_socket(&sub, 0o700) {
         Ok(ino) => {
             let cred = sched::current_cred();
             fs.set_created_owner(ino, cred.euid, cred.egid);
@@ -925,21 +1058,29 @@ pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
     }
 }
 
-/// Unlink a file, socket, or empty directory at normalized `abs_path`.
+/// Unlink a file, socket, or empty directory at a requested path.
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, or `-ENOTEMPTY`.
-pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::unlink(rel, rmdir);
-    }
+pub fn unlink_path(path: &PathRequest, rmdir: bool) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (parent, mount, sub) = vfs.entry(path)?;
+    if mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::unlink(&sub, rmdir);
+    }
+    let socket_path = if rmdir {
+        None
+    } else {
+        let name = sub.rsplit('/').next().ok_or(-errno::EINVAL)?;
+        let directory = vfs.mounts.path_of(&parent, &mut vfs.query())?;
+        Some(backend::child_path(&directory, name))
+    };
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.unlink(sub, rmdir)?;
-    if !rmdir {
-        ipc::unregister_unix_path(abs_path);
+    fs.unlink(&sub, rmdir)?;
+    if let Some(socket_path) = socket_path {
+        ipc::unregister_unix_path(&socket_path);
     }
     Ok(())
 }
@@ -973,17 +1114,13 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        let _ = drivers::sdhost::stat(rel)?;
-        return Ok(());
-    }
+pub fn chmod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let node = vfs.resolve(path, true)?;
+    let mount = vfs.filesystem(&node)?;
     if let Some(fs) = vfs.memfs_mut(mount) {
-        let ino = fs.lookup(sub)?;
-        fs.chmod(ino, mode, &sched::current_cred())?;
+        fs.chmod(backend::inode(&node.vnode)?, mode, &sched::current_cred())?;
     }
     Ok(())
 }

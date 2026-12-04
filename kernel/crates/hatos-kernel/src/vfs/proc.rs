@@ -1,22 +1,19 @@
 //! Synthetic procfs entries and their metadata.
 
-use super::{DirBacking, FileObject, OpenFile, VfsState, sd, synthetic_stat};
+use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat};
 use crate::{KERNEL_VERSION, arch, drivers, mm, net};
 use alloc::vec::Vec;
-use alloc::{
-    format,
-    string::{String, ToString},
-    sync::Arc,
-};
+use alloc::{format, string::String, sync::Arc};
 use core::{fmt::Write, sync::atomic::Ordering};
+use kernel_core::mount::Loc;
 use kernel_core::{
     abi::{Stat, d_type, errno, file_mode},
     vfs::DirEntry,
 };
 
-fn generate_proc_bytes(vfs: &VfsState, sub: &str) -> Option<Vec<u8>> {
+fn generate_proc_bytes(bootargs: &str, sub: &str) -> Option<Vec<u8>> {
     match sub {
-        "/cmdline" => Some(format!("{}\n", vfs.bootargs).into_bytes()),
+        "/cmdline" => Some(format!("{bootargs}\n").into_bytes()),
         "/version" => Some(format!("{KERNEL_VERSION}\n").into_bytes()),
         "/cpuinfo" => {
             let mut out = String::new();
@@ -60,9 +57,9 @@ fn generate_proc_bytes(vfs: &VfsState, sub: &str) -> Option<Vec<u8>> {
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn open(
-    vfs: &VfsState,
+    bootargs: &str,
     sub: &str,
-    abs_path: &str,
+    location: &Loc,
     flags: u32,
 ) -> Result<Arc<OpenFile>, i64> {
     if sub == "/" {
@@ -183,7 +180,7 @@ pub(super) fn open(
                 entries,
                 index: 0,
                 stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
+                location: location.clone(),
                 backing: DirBacking::Synthetic,
             },
             flags,
@@ -212,7 +209,7 @@ pub(super) fn open(
                 entries,
                 index: 0,
                 stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
+                location: location.clone(),
                 backing: DirBacking::Synthetic,
             },
             flags,
@@ -374,7 +371,7 @@ pub(super) fn open(
             flags,
         ));
     }
-    let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
+    let data = generate_proc_bytes(bootargs, sub).ok_or(-errno::ENOENT)?;
     let stat = synthetic_stat(10, 3, file_mode::S_IFREG | 0o444, data.len());
     Ok(OpenFile::new(
         FileObject::SyntheticFile {
@@ -387,7 +384,7 @@ pub(super) fn open(
 }
 
 #[expect(clippy::too_many_lines, reason = "Metadata for each procfs entry")]
-pub(super) fn stat(vfs: &VfsState, sub: &str) -> Result<Stat, i64> {
+pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
     if sub == "/" || sub == "/net" || sub == "/self" {
         Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
     } else if sub == "/self/exe" {
@@ -491,12 +488,19 @@ pub(super) fn stat(vfs: &VfsState, sub: &str) -> Result<Stat, i64> {
             data.len(),
         ))
     } else {
-        let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
+        let data = generate_proc_bytes(bootargs, sub).ok_or(-errno::ENOENT)?;
         Ok(synthetic_stat(
             10,
             3,
             file_mode::S_IFREG | 0o444,
             data.len(),
         ))
+    }
+}
+
+pub(super) fn kind_mode(bootargs: &str, sub: &str) -> Result<u32, i64> {
+    match sub {
+        "/self/stat" | "/wifi" | "/vchiq" | "/video" => Ok(file_mode::S_IFREG | 0o444),
+        _ => stat(bootargs, sub).map(|stat| stat.st_mode),
     }
 }

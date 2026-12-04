@@ -60,7 +60,8 @@ pub struct Task {
     _kernel_stack: Vec<u8>,
     pub vm: Option<Arc<IrqSpinLock<VmSpace>>>,
     pub fds: Arc<IrqSpinLock<FdTable>>,
-    pub cwd: String,
+    pub root: kernel_core::mount::Loc,
+    pub cwd: kernel_core::mount::Loc,
     pub exe_path: String,
     pub ctty: Option<u32>,
     pub pending_signals: u64,
@@ -309,6 +310,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     ctx.sp = frame_sp;
     ctx.gprs[11] = (child_ret_from_fork as *const () as usize) as u64;
 
+    let root = vfs::root_location().expect("PID 1 root mount");
     let mut sched = SCHEDULER.lock();
     let pid = sched.next_pid;
     sched.next_pid += 1;
@@ -324,7 +326,8 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         _kernel_stack: kernel_stack,
         vm: Some(Arc::new(IrqSpinLock::new(vm))),
         fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
-        cwd: String::from("/"),
+        cwd: root.clone(),
+        root,
         exe_path: path.to_string(),
         ctty: None,
         pending_signals: 0,
@@ -363,6 +366,7 @@ pub fn clone_current(
         inherited_group,
         inherited_session,
         parent_cred,
+        parent_root,
         parent_cwd,
         parent_exe,
         parent_ctty,
@@ -380,6 +384,7 @@ pub fn clone_current(
             parent.pgid,
             parent.sid,
             parent.cred,
+            parent.root.clone(),
             parent.cwd.clone(),
             parent.exe_path.clone(),
             parent.ctty,
@@ -455,6 +460,7 @@ pub fn clone_current(
         _kernel_stack: kernel_stack,
         vm: Some(child_vm),
         fds: child_fds,
+        root: parent_root,
         cwd: parent_cwd,
         exe_path: parent_exe,
         ctty: parent_ctty,
@@ -480,11 +486,11 @@ pub fn clone_current(
 /// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), or `-ENOMEM`.
 pub fn exec_current(
     frame: &mut TrapFrame,
-    abs_path: &str,
+    path: &vfs::PathRequest,
     argv: &[String],
     envp: &[String],
 ) -> Result<(), i64> {
-    let elf_bytes = vfs::read_file_bytes(abs_path)?;
+    let (elf_bytes, resolved_path) = vfs::read_exec(path)?;
     let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
     let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
     let mut random16 = [0u8; 16];
@@ -501,7 +507,7 @@ pub fn exec_current(
         fds.lock().close_cloexec();
     }
     let old_vm = with_current_mut(|task| {
-        task.exe_path = abs_path.to_string();
+        task.exe_path = resolved_path;
         task.clear_child_tid = 0;
         task.sig_frames.clear();
         let mut actions = task.sig_actions.lock();

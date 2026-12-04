@@ -327,16 +327,17 @@ include:
   The Rust kernel exposes the raw data read path. Journal replay,
   writable ext4, and SD-root switching are still pending.
 
-- **Mount tree in kernel-core:** `mount.rs` identifies a location by mount ID
-  and vnode. It walks paths across stacked mounts and symlinks, and models
-  bind, move, remount, lazy unmount, and the topology change for
-  `pivot_root(".", ".")`. A detached mount keeps its filesystem alive
-  until the last caller-held reference is released. The in-memory filesystem
-  uses its existing inode IDs, which survive renames. Host tests exercise
-  both parts through `just check-kernel`. The booted kernel still uses its
-  existing VFS routing and mount syscalls. The synthetic filesystem adapters
-  live in `vfs/proc.rs`, `vfs/sys.rs`, and `vfs/dev.rs`. SD block device and
-  partition metadata handlers remain in `vfs/sd.rs`.
+- **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
+  mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
+  `/sys`, `/dev`, `/dev/pts`, and the legacy `/data` mount when SDHOST finds
+  one. Tasks and directory descriptors carry a mount ID and vnode.
+  In-memory vnode identities survive renames, so relative lookup and
+  `getcwd` use the directory's current location. Exec and Wi-Fi firmware
+  loading also use the walker. The synthetic handlers live in `vfs/proc.rs`,
+  `vfs/sys.rs`, and `vfs/dev.rs`. Legacy FAT32 and ext2 keep their existing
+  path-based file handles. The core models bind, move, remount, lazy unmount,
+  and pivot topology. The guest mount syscall currently exposes the fixed
+  boot mounts.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
