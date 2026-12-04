@@ -122,8 +122,44 @@ Implemented and tested:
 - Privacy rule: no typed characters, note text, file names or file contents in
   any span name, attribute or label. Only timings, serials and sizes.
 
-Not yet wired in: the compositor and UI do not record spans yet, and the Kudzu
-launch recipes do not add `hatos.otel=` yet.
+Recorded (verified on QEMU, see the worklog):
+
+- `hatos-compositor` records one trace per key press (`input.key`, with children
+  `compositor.read`, `client`, `compositor.present`) and per Super-key app switch
+  (`app.switch`, same children), plus histogram `hatos.input.latency` (ms, `kind=key|switch`).
+- `hatos-ui` adds `ui.update_render` and `ui.transfer` (attribute `damage_px`) under the
+  same trace and histogram `hatos.ui.frame` (ms, `kind` = app id). Resource attribute `hatos.app`.
+- A key's trace finishes when its window commits and the compositor presents; a switch
+  finishes at the first present after the focus change, because the compositor shows the new
+  app's cached frame at once (the client stage is then zero). Entries older than 5 s are dropped.
+- Evdev timestamps use `CLOCK_MONOTONIC`; a timestamp more than 60 s from the read time
+  (the Linux fallback defaults to the realtime clock, and `EVIOCSCLOCKID` is attempted) is
+  replaced by the read time.
+
+Launching: `just gui`, `just boot-gui-rust`, `just boot-rust-kernel`, the Linux QEMU
+recipes (through `scripts/qemu-journal.sh`), `just deploy-pi3`, `just smoke-pi3` and
+`just install-pi3-sd` append the arguments printed by `scripts/otel-env.sh`:
+`hatos.otel=<Kudzu>:4318 hatos.instance=<name> hatos.clock_unix=<epoch> hatos.board=<qemu|pi3>
+hatos.kernel=<rust|linux>`. They are omitted when OpenObserve is not installed or
+`HATOS_OTEL=off`. The instance name is `qemu-<ssh port>`, `pi3-<UART bridge serial>`
+(`pi3-uart0` today), `pi3-sd` for an SD-staged Pi, or `HATOS_INSTANCE` (1-32 of `a-z0-9-`).
+`scripts/build-rust-kernel.sh` embeds the development client certificate in the image
+when OpenObserve is installed (development images only) and sets the build commit
+(`git describe --always --dirty --abbrev=12`) as `service.version`.
+
+In OpenObserve, span columns carry the resource attributes with a `service_` prefix
+(`service_host_name`, `service_service_version`, `service_hatos_app`); metric labels are
+plain (`host_name`, `service_version`, `kind`). The `HATOS latency` dashboard
+(`config/openobserve/dashboards/latency.json`, imported by `just telemetry-install`)
+shows p50/p95 input latency by `kind`, instance and commit and p95 frame time per app,
+with an instance filter.
+
+Limits: the physical Pi 3 B path (`just deploy-pi3`) builds and boots with the
+arguments, but its end-to-end export has not been verified: the bench Pi had no
+Ethernet link and `deploy-pi3` uploads the slim initramfs, which has no certificates.
+The `hatos.run=smoke|bench` kinds exist but no smoke script sets them yet.
+Compositor key and focus hooks have unit tests for the tracker only; the wiring is
+verified by the QEMU end-to-end run.
 
 ## Extending the sampler
 

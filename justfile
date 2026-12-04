@@ -28,7 +28,7 @@ boot-gui:
 
 # Replace the graphical QEMU VM using the Rust kernel artifacts.
 boot-gui-rust:
-    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target $(HATOS_KERNEL=rust bash scripts/otel-env.sh qemu {{ssh_port}})" -display gtk -serial none -monitor none -daemonize
 
 # Export host-rendered UI frames for side-by-side visual inspection.
 ui-snapshots:
@@ -175,9 +175,9 @@ build-rust-kernel:
     bash scripts/build-rust-kernel.sh
 
 # Fast kernel-only slim Image (~245 KiB, no embedded initramfs) for UART chainloader deploys.
-build-rust-kernel-slim:
+build-rust-kernel-slim extra="":
     mkdir -p build/rust-kernel
-    HATOS_INITRAMFS_CPIO="" cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
+    HATOS_EXTRA_CMDLINE="{{extra}}" HATOS_INITRAMFS_CPIO="" cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
     aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel build/rust-kernel/Image-slim
 
 # Build the self-relocating AArch64 UART chainloader (installed once as kernel8.img on Pi 3 B SD).
@@ -188,7 +188,7 @@ build-uartboot:
 
 # Boot the existing Rust kernel build artifacts with serial output. Exit: Ctrl+A, X.
 boot-rust-kernel:
-    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target $(HATOS_KERNEL=rust bash scripts/otel-env.sh qemu {{ssh_port}})" -display none -serial stdio -monitor none
 
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
@@ -200,7 +200,7 @@ smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
 
 # Stage standalone Pi 3 B SD-card boot files (kernel8.img + initramfs.cpio + config.txt + cmdline.txt).
 install-pi3-sd boot_dir="build/pi3-sd" target="graphical.target": build-rust-kernel build-rust-kernel-slim
-    python3 scripts/install-pi3-sd.py --boot-dir "{{boot_dir}}" --target "{{target}}"
+    extra="$(HATOS_KERNEL=rust bash scripts/otel-env.sh pi3 sd)"; python3 scripts/install-pi3-sd.py --boot-dir "{{boot_dir}}" --target "{{target}}" ${extra:+--cmdline-extra "$extra"}
 
 # Build and verify full OpenSSH (key auth, PTY, pipelines, concurrency, stdin pipe) in QEMU or on Pi 3 B.
 smoke-rust-ssh: build-rust-kernel
@@ -265,11 +265,11 @@ powercycle-pi3 relay="Office Work Light":
     hatchhome-cli set "{{relay}}" --power on
 
 # Build slim kernel, power-cycle Pi 3 B, upload over XIAO UART bridge, and boot to hatos>.
-deploy-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
+deploy-pi3 relay="Office Work Light" baud="921600": (build-rust-kernel-slim `HATOS_KERNEL=rust bash scripts/otel-env.sh pi3`)
     python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}"
 
 # Build slim kernel, power-cycle Pi 3 B, upload over UART, and run Milestone 1 + burst smoke check.
-smoke-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
+smoke-pi3 relay="Office Work Light" baud="921600": (build-rust-kernel-slim `HATOS_KERNEL=rust bash scripts/otel-env.sh pi3`)
     python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}" --smoke
 
 # Format and lint the Seeed XIAO RP2040 USB-to-UART bridge firmware.

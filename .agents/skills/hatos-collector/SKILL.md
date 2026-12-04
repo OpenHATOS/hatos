@@ -32,7 +32,7 @@ and `ss -ltn 'sport = :5080 or sport = :4318'` (5080 must be loopback only).
 `just telemetry-install` installs or updates both; `just smoke-telemetry` proves
 ingest. Search traces with `POST /api/default/_search?type=traces` using the
 Basic credentials in `~/.config/hatos-openobserve/credentials.env` (never print
-them), for example SQL `select * from "default" where host_name = 'qemu-2222'`.
+them), for example SQL `select * from "default" where service_host_name = 'qemu-2222'`.
 
 ## Search forwarded records
 

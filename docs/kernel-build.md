@@ -442,7 +442,9 @@ just ssh-pi3                # open an interactive OpenSSH session on the live Pi
 userspace binaries into `build/rust-kernel/initramfs.cpio` via
 [scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
 `kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
-writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
+writes `build/rust-kernel/Image`. When OpenObserve is installed on the host
+(`just telemetry-install`) it also embeds the development client certificate
+(skip with `HATOS_OTEL=off`) and records the build commit for telemetry. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
 `/etc/hatos/syslog/{ca.pem,client.pem,client.key}` into `initramfs.cpio`,
 `HATOS_RUST_KERNEL_HEADLESS=1` to omit the GUI binaries (`hatos-compositor`,
 `hatos-ui`) for faster UART initrd uploads (~4.8 MiB vs ~13 MiB), and

@@ -294,6 +294,10 @@ just smoke-telemetry    # posts a span through the gateway and finds it in OpenO
   created once with a random password) and are used only by OpenObserve and the
   gateway; guests never see them. Data is under `~/.local/state/hatos-openobserve`
   with 14-day retention; OpenObserve's own usage reporting is off.
+- `just telemetry-install` also imports `config/openobserve/dashboards/*.json`
+  (replacing dashboards of the same title). Launch recipes pass the telemetry
+  arguments to guests unless `HATOS_OTEL=off`; `HATOS_INSTANCE=name` overrides the
+  instance name (see [telemetry](telemetry.md#opentelemetry-export-to-kudzu)).
 - The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
   so a guest needs the same client certificate as for journal forwarding.
 - Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`

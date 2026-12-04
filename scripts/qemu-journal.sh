@@ -2,8 +2,13 @@
 set -euo pipefail
 
 address=${HATOS_JOURNAL_FORWARD:-}
-if [[ -z $address ]]; then
+# Linux guests also export telemetry when OpenObserve is installed (empty when off).
+otel=$(HATOS_KERNEL=linux bash "$(dirname "$0")/otel-env.sh" qemu "${HATOS_SSH_PORT:-2222}")
+if [[ -z $address && -z $otel ]]; then
     exec "$@"
+fi
+if [[ -n $address ]]; then
+    otel=$(sed -E 's/ ?hatos\.clock_unix=[0-9]+//' <<<"$otel")
 fi
 
 tls=${HATOS_JOURNAL_TLS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/hatos-logd/tls}
@@ -27,7 +32,10 @@ trap - EXIT
 args=("$@")
 for index in "${!args[@]}"; do
     if [[ ${args[index]} == -append ]]; then
-        args[index+1]+=" hatos.journal_forward=$address hatos.clock_unix=$(date +%s)"
+        if [[ -n $address ]]; then
+            args[index+1]+=" hatos.journal_forward=$address hatos.clock_unix=$(date +%s)"
+        fi
+        args[index+1]+=" $otel"
         exec "${args[@]}" -initrd "$tls/guest.cpio"
     fi
 done

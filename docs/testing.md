@@ -11,6 +11,7 @@
 | PID 1 or kernel configuration | Headless boot plus relevant graphical check |
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
+| OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry` (needs `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
 | Documentation only | Source/command review, working local links, valid examples |
 
 A host unit test does not establish ARM64 boot compatibility. A kernel log that

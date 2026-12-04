@@ -20,6 +20,9 @@ guest_packages=(
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
     guest_packages+=(-p hatos-compositor -p hatos-ui)
 fi
+# hatos-otel labels every reading with the build's git description.
+HATOS_BUILD_COMMIT=$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
+export HATOS_BUILD_COMMIT
 cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 
@@ -70,6 +73,13 @@ done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done
+# When OpenObserve is installed on this host, embed the development client certificate so the
+# guest can export telemetry (HATOS_OTEL=off skips it). Development images only.
+otel_config=${XDG_CONFIG_HOME:-$HOME/.config}
+if [[ -z ${HATOS_JOURNAL_TLS_DIR:-} && ${HATOS_OTEL:-on} != off \
+    && -f "$otel_config/hatos-openobserve/credentials.env" && -f "$otel_config/hatos-logd/tls/client.key" ]]; then
+    HATOS_JOURNAL_TLS_DIR="$otel_config/hatos-logd/tls"
+fi
 if [[ -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
     tls=$(realpath -e -- "$HATOS_JOURNAL_TLS_DIR")
     cat >> "$root/build/initramfs.list" <<LIST

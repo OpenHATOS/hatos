@@ -150,8 +150,12 @@ impl<W: PartialEq> Tracker<W> {
         self.advance(now_ns);
         let mut done = Vec::new();
         self.pending.retain(|entry| {
-            let Some(commit_ns) = entry.commit_ns else {
-                return true;
+            // A key needs the client's new frame. A switch is visible as soon as the compositor
+            // presents the new app's cached frame, even if the client never repaints.
+            let commit_ns = match (entry.commit_ns, entry.flow) {
+                (Some(commit_ns), _) => commit_ns,
+                (None, Flow::Switch) => now_ns.max(entry.read_ns),
+                (None, Flow::Key) => return true,
             };
             done.push(Finished {
                 flow: entry.flow,
@@ -277,6 +281,21 @@ mod tests {
         assert_eq!(
             (done[0].read_ns, done[0].commit_ns, done[0].present_ns),
             (101 * MS, 130 * MS, 135 * MS)
+        );
+    }
+
+    #[test]
+    fn switch_finishes_at_first_present_when_the_client_does_not_repaint() {
+        // The compositor shows the new app's cached frame at once; an idle client never commits.
+        let mut t = tracker();
+        t.super_pressed(100 * MS, 101 * MS);
+        t.switch_configured(6, 2);
+        let done = t.presented(110 * MS);
+        assert_eq!(done.len(), 1);
+        assert_eq!((done[0].flow, done[0].serial), (Flow::Switch, 6));
+        assert_eq!(
+            (done[0].commit_ns, done[0].present_ns),
+            (110 * MS, 110 * MS)
         );
     }
 

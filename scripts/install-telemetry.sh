@@ -54,3 +54,4 @@ fi
 systemctl --user daemon-reload
 systemctl --user restart hatos-openobserve.service hatos-otel-gateway.service
 systemctl --user is-active hatos-openobserve.service hatos-otel-gateway.service
+python3 scripts/import-dashboards.py
