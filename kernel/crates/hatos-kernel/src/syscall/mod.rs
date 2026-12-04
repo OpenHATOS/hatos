@@ -697,7 +697,7 @@ fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
             true
         } else {
             sched::sleep_ns(2_000_000);
-            false
+            sched::has_interrupting_signal()
         }
     });
     match result {

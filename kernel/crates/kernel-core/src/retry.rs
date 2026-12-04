@@ -125,6 +125,61 @@ mod tests {
         assert!(signal_interrupts(true, false, 0, false));
     }
     #[test]
+    fn ignored_signal_keeps_retry_paced_and_caught_signal_interrupts_wait() {
+        use core::cell::Cell;
+
+        for handler in [0, 1] {
+            let clock = Cell::new(0);
+            let attempts = Cell::new(0);
+            let mut tmp = [0];
+            let result = fill_with_retry(
+                &mut tmp,
+                0,
+                |_| {
+                    attempts.set(attempts.get() + 1);
+                    if attempts.get() == 1 {
+                        Err(())
+                    } else {
+                        assert_eq!(clock.get(), 2);
+                        Ok(())
+                    }
+                },
+                || {
+                    let deadline = clock.get() + 2;
+                    while clock.get() < deadline {
+                        clock.set(clock.get() + 1);
+                        if signal_interrupts(true, false, handler, true) {
+                            return true;
+                        }
+                    }
+                    false
+                },
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(attempts.get(), 2);
+        }
+
+        let mut output = [9];
+        let mut tmp = [0];
+        let mut attempts = 0;
+        let result = fill_with_retry(
+            &mut tmp,
+            0,
+            |buf| {
+                attempts += 1;
+                buf[0] = 3;
+                Err(())
+            },
+            || signal_interrupts(true, false, 2, false),
+        );
+        if result.is_ok() {
+            output.copy_from_slice(&tmp);
+        }
+        assert_eq!(result, Err(RandomFillError::Interrupted));
+        assert_eq!(attempts, 1);
+        assert_eq!(output, [9]);
+    }
+    #[test]
     fn retry_publishes_only_success() {
         let mut output = [9; 2];
         let mut tmp = [0; 2];
