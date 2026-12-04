@@ -13,9 +13,11 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
-// HATOS: Item paths are relative to the picker root. Reject empty, absolute,
-// prefix, `.` and `..` components before any open, so even followed opens
-// (`openat(root_fd, rel)` or `base.join(rel)`) cannot name a path outside it.
+// HATOS: Item paths are relative to the picker root. Lexically reject empty,
+// absolute and prefix paths and any `..` or leading `.` component before any
+// open, so `openat(root_fd, rel)` / `base.join(rel)` cannot name a path above
+// the root. Symlinks are still governed by `follow`: followed opens may reach
+// link targets outside the root, as before.
 fn require_relative(rel: &Path) -> std::io::Result<()> {
     let mut components = rel.components().peekable();
     if components.peek().is_none()

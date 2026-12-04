@@ -366,10 +366,12 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
-- During a moving `mremap`, destination leaves are staged in the reserved
-  destination range before the move commits. Sibling threads can observe those
-  leaves, and writes through copied leaves modify the same source frames even if
-  a later allocation fails and the move rolls back. Fixed destinations can
+- During a moving `mremap`, growth frames and the page tables for every
+  destination leaf are allocated first; a frame or table allocation failure
+  returns `ENOMEM` before any destination leaf is visible, freeing those frames
+  and any table the preflight left empty. Destination leaves are then staged
+  before the move commits: sibling threads can observe them, writes through
+  copied leaves modify the same source frames, and fixed destinations can
   replace existing mappings during this staging interval.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID

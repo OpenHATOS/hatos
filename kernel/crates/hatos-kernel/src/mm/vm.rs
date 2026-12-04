@@ -729,7 +729,7 @@ impl VmSpace {
         // Allocate every growth frame and destination page table before the
         // first destination leaf becomes visible: once a sibling thread can
         // write through a staged alias, nothing may fail and roll back.
-        let growth = self.reserve_remap(dst_base, new_len, growth_count)?;
+        let growth = self.reserve_remap(dst_base, old_addr, copied_len, new_len, growth_count)?;
         let mut growth = growth.into_iter();
         let mut off = 0;
         while off < new_len {
@@ -806,12 +806,16 @@ impl VmSpace {
         Ok(dst_base)
     }
 
-    /// Allocate `growth_count` zeroed frames and the page tables for
-    /// `dst_base..dst_base + len`, freeing the frames on failure.
+    /// Allocate `growth_count` zeroed frames and the page tables for every
+    /// destination page that will receive a leaf (copied pages present in the
+    /// source, and all growth pages). On failure, free the frames and any
+    /// tables this preflight left empty.
     fn reserve_remap(
         &mut self,
         dst_base: u64,
-        len: u64,
+        old_addr: u64,
+        copied_len: u64,
+        new_len: u64,
         growth_count: usize,
     ) -> Result<Vec<u64>, i64> {
         let page_sz = PAGE_SIZE as u64;
@@ -827,9 +831,21 @@ impl VmSpace {
             };
             growth.push(pa);
         }
+        let installs = |pages: &BTreeMap<u64, VmPage>, off: u64| {
+            off >= copied_len || pages.contains_key(&(old_addr + off))
+        };
         let mut off = 0;
-        while off < len {
-            if self.page_table.reserve_tables(dst_base + off).is_none() {
+        while off < new_len {
+            if installs(&self.pages, off)
+                && self.page_table.reserve_tables(dst_base + off).is_none()
+            {
+                let mut undo = 0;
+                while undo < off {
+                    if installs(&self.pages, undo) {
+                        self.page_table.release_empty_tables(dst_base + undo);
+                    }
+                    undo += page_sz;
+                }
                 release(&growth);
                 return Err(-errno::ENOMEM);
             }

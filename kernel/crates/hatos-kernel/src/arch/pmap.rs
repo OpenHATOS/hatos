@@ -93,6 +93,47 @@ impl PageTable {
         Some(())
     }
 
+    /// Detach and free the L3 table holding `va` (and then its L2 table) when
+    /// it has no valid entries, undoing `reserve_tables` after a failed
+    /// preflight. Tables that still hold any leaf are left untouched.
+    pub fn release_empty_tables(&mut self, va: u64) {
+        let (Ok(l1_idx), Ok(l2_idx)) = (
+            usize::try_from((va >> 30) & 0x1ff),
+            usize::try_from((va >> 21) & 0x1ff),
+        ) else {
+            return;
+        };
+        let l1_entry = table_ref(self.root_pa)[l1_idx];
+        if (l1_entry & 0b11) != 0b11 {
+            return;
+        }
+        let l2_pa = l1_entry & ADDR_MASK;
+        let l2 = table_mut(l2_pa);
+        let mut freed_l3 = None;
+        if (l2[l2_idx] & 0b11) == 0b11 {
+            let l3_pa = l2[l2_idx] & ADDR_MASK;
+            if kernel_core::pmap::table_is_empty(table_mut(l3_pa)) {
+                l2[l2_idx] = 0;
+                freed_l3 = Some(l3_pa);
+            }
+        }
+        let l2_empty = kernel_core::pmap::table_is_empty(l2);
+        if l2_empty {
+            table_mut(self.root_pa)[l1_idx] = 0;
+        }
+        if freed_l3.is_none() && !l2_empty {
+            return;
+        }
+        // Complete the shootdown before reusing any detached table frame.
+        tlbi_all();
+        if let Some(l3_pa) = freed_l3 {
+            mm::free_frame(l3_pa);
+        }
+        if l2_empty {
+            mm::free_frame(l2_pa);
+        }
+    }
+
     /// Update the permissions of an already-mapped 4 KiB page.
     pub fn update_flags(&mut self, va: u64, flags: MapFlags) -> Option<()> {
         let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;
