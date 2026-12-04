@@ -379,6 +379,23 @@ pub fn sys_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64 {
     vfs::unlink_path(&abs, rmdir).map_or_else(|e| e, |()| 0)
 }
 
+pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
+    let Ok(fd) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd) else {
+        return -errno::EBADF;
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "POSIX mode bits fit in u32"
+    )]
+    vfs::chmod_file(&entry.file, mode as u32).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
     let abs = match resolve_user_path(dirfd, path_va) {
         Ok(p) => p,

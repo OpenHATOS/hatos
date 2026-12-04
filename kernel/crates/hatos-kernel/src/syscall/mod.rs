@@ -62,6 +62,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::RENAMEAT => fs::sys_renameat(args[0], args[1], args[2], args[3], 0),
         nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3], args[4]),
         nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
+        nr::FCHMOD => fs::sys_fchmod(args[0], args[1]),
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
@@ -128,8 +129,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
         nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
-        nr::FCHMOD
-        | nr::FCHOWN
+        nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
         | nr::PRCTL

@@ -1875,6 +1875,27 @@ pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
     Ok(())
 }
 
+/// Update permissions of an open memory file using its inode identity.
+///
+/// # Errors
+/// Returns an error for unsupported file types or missing filesystem state.
+pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
+    let object = file.object.lock();
+    match &*object {
+        FileObject::MemFile { mount, ino, .. } => {
+            let mut guard = VFS.lock();
+            let fs = guard
+                .as_mut()
+                .and_then(|vfs| vfs.memfs_mut(*mount))
+                .ok_or(-errno::ENOENT)?;
+            fs.chmod(*ino, mode);
+            Ok(())
+        }
+        FileObject::FatFile { .. } => Ok(()),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
 /// Update permissions on a normalized path (`fchmodat`).
 ///
 /// # Errors
