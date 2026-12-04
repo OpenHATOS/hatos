@@ -83,6 +83,7 @@ pub fn prepare_boot_archive(
     let count = fs.unpack_cpio(bytes)?;
     let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
     if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
+        fs.clear_byte_limit();
         Ok((fs, count))
     } else {
         Err(CpioError::MissingExecutableInit)
@@ -282,7 +283,19 @@ mod tests {
             prepare_boot_archive(&good, Some(3)),
             Err(CpioError::ExtractionFailed)
         ));
-        assert!(prepare_boot_archive(&good, Some(4)).is_ok());
+        let (mut fs, _) = prepare_boot_archive(&good, Some(4)).unwrap();
+        let init = fs.lookup("/init").unwrap();
+        assert_eq!(fs.write_at(init, 4, b"more"), Ok(4));
+        for mode in [0o040_755, 0o120_777, 0o020_600] {
+            let mut bad = Vec::new();
+            push_entry(&mut bad, "init", 0o100_755, b"test");
+            push_entry(&mut bad, "init/child", mode, b"target");
+            push_entry(&mut bad, TRAILER_NAME, 0, &[]);
+            assert!(matches!(
+                prepare_boot_archive(&bad, Some(64)),
+                Err(CpioError::ExtractionFailed)
+            ));
+        }
         let mut alias = Vec::new();
         push_entry(&mut alias, "/./init", 0o100_755, b"test");
         push_entry(&mut alias, TRAILER_NAME, 0, &[]);

@@ -180,7 +180,7 @@ include:
   and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
   once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
   initialization. Downloaded netboot archives
-  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem, and its 64 MiB file-data limit remains in effect after boot. Filesystem metadata allocations are not included in that limit. These changes
+  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
   have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**

@@ -446,14 +446,20 @@ pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
     );
     let dhcp_deadline = drivers::timer::uptime_ns().saturating_add(15_000_000_000);
     loop {
-        if NET.lock().is_none() {
-            init();
-            if NET.lock().is_none() {
-                if drivers::timer::uptime_ns() >= dhcp_deadline {
-                    return None;
+        let stack_present = NET.lock().is_some();
+        match kernel_core::retry::net_retry(
+            stack_present,
+            drivers::timer::uptime_ns(),
+            dhcp_deadline,
+        ) {
+            kernel_core::retry::NetRetry::UseStack => {}
+            kernel_core::retry::NetRetry::Timeout => return None,
+            kernel_core::retry::NetRetry::Initialize => {
+                init();
+                if NET.lock().is_none() {
+                    drivers::timer::delay_us(1000);
+                    continue;
                 }
-                drivers::timer::delay_us(1000);
-                continue;
             }
         }
         let ready = {

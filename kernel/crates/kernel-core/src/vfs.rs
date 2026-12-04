@@ -171,10 +171,15 @@ impl MemFs {
         }
     }
 
+    /// Remove a temporary extraction limit after validation.
+    pub fn clear_byte_limit(&mut self) {
+        self.max_bytes = None;
+    }
+
     /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
     ///
     /// # Errors
-    /// Returns an error if the CPIO archive is malformed.
+    /// Returns an error if the CPIO archive is malformed or extraction fails.
     pub fn unpack_cpio(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
         let mut count = 0usize;
         for entry in cpio::iter(bytes) {
@@ -186,30 +191,33 @@ impl MemFs {
             let file_type = entry.mode & file_mode::S_IFMT;
             match file_type {
                 file_mode::S_IFDIR => {
-                    let _ = self.mkdir_all(&path, entry.mode & 0o7777);
+                    self.mkdir_all(&path, entry.mode & 0o7777)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                 }
                 file_mode::S_IFCHR => {
                     if let Some((parent, _)) = split_parent(&path) {
-                        let _ = self.mkdir_all(parent, 0o755);
+                        self.ensure_cpio_parent(parent)?;
                     }
-                    let _ = self.create_char_dev(
+                    self.create_char_dev(
                         &path,
                         entry.mode & 0o7777,
                         entry.rdev_major,
                         entry.rdev_minor,
-                    );
+                    )
+                    .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                 }
                 file_mode::S_IFLNK => {
-                    if let Ok(target) = core::str::from_utf8(entry.data) {
-                        if let Some((parent, _)) = split_parent(&path) {
-                            let _ = self.mkdir_all(parent, 0o755);
-                        }
-                        let _ = self.create_symlink(&path, target);
+                    let target = core::str::from_utf8(entry.data)
+                        .map_err(|_| cpio::CpioError::InvalidUtf8)?;
+                    if let Some((parent, _)) = split_parent(&path) {
+                        self.ensure_cpio_parent(parent)?;
                     }
+                    self.create_symlink(&path, target)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                 }
                 _ => {
                     if let Some((parent, _)) = split_parent(&path) {
-                        let _ = self.mkdir_all(parent, 0o755);
+                        self.ensure_cpio_parent(parent)?;
                     }
                     let ino = self
                         .create_file(&path, entry.mode & 0o7777, true)
@@ -221,6 +229,23 @@ impl MemFs {
             count += 1;
         }
         Ok(count)
+    }
+
+    fn ensure_cpio_parent(&mut self, path: &str) -> Result<(), cpio::CpioError> {
+        if self.mkdir_all(path, 0o755).is_ok() {
+            return Ok(());
+        }
+        let id = self
+            .lookup(path)
+            .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+        let stat = self
+            .stat(id)
+            .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+        if stat.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR {
+            Ok(())
+        } else {
+            Err(cpio::CpioError::ExtractionFailed)
+        }
     }
 
     /// Look up a normalized path, following symbolic links (up to 16 hops).

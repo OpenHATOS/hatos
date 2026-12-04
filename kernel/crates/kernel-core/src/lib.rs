@@ -16,6 +16,7 @@ pub mod limits;
 pub mod oom;
 pub mod periph;
 pub mod pmap;
+pub mod retry;
 pub mod ring;
 pub mod sigframe;
 pub mod thermal;
