@@ -2128,3 +2128,9 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - The host tests recovered a checksummed inode-table update to identical bytes through Rust and e2fsprogs. They also checked the full 256-block reservation across descriptor boundaries, recovery and upgrade of a plain journal, and ordered-data and commit-flush failures.
 - All 35 sector-cut positions for a single-block transaction recovered either the old or committed block, followed by a clean `e2fsck -fn`. The QEMU read-only ext4, dirty-root handoff, degraded storage and failed-root recovery scenarios passed. `just check` and the final kernel checks passed.
 - The journal writer is exercised in kernel-core fixtures. Ext4 mutation and VFS sync still need to call it before read/write SD mounts can be enabled.
+
+### 2026-12-04 — journal replay validates the volume and destinations
+
+- The read-only ext4 PR merged as `24c5418`, and the journal replay PR now targets `main`. Review prompted preflight checks for the internal journal UUID, unsupported tag flags and nonzero high destination words in the 32-bit journal format. The pinned Linux writer does not emit deleted tags. HATOS rejects them before replay.
+- Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
+- The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.

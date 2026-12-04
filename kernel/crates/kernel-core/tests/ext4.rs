@@ -741,3 +741,101 @@ fn journal_ring_and_transaction_ids_wrap_independently() {
 
 #[path = "ext4/journal_write.rs"]
 mod journal_write;
+
+#[test]
+fn refuses_unsupported_tags_in_a_committed_descriptor_before_replay() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("home"), [0x61; BLOCK]).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let data = fixture.dir.join("replacement");
+    fs::write(&data, [0x72; BLOCK]).unwrap();
+    fixture.debugfs(&format!("jo -c\njw -b {home} {}\njc\n", data.display()));
+    let journal = image_blocks(&fixture, "<8>");
+    let original = fixture.load();
+    let seed = hatos_fsprobe::crc32c_raw(
+        u32::MAX,
+        &original[journal[0] * BLOCK + 48..journal[0] * BLOCK + 64],
+    );
+    for (offset, bit) in [(19, 4), (23, 1)] {
+        let mut bytes = original.clone();
+        let descriptor = &mut bytes[journal[1] * BLOCK..(journal[1] + 1) * BLOCK];
+        descriptor[offset] |= bit;
+        descriptor[BLOCK - 4..].fill(0);
+        let checksum = hatos_fsprobe::crc32c_raw(seed, descriptor);
+        descriptor[BLOCK - 4..].copy_from_slice(&checksum.to_be_bytes());
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        assert!(matches!(
+            Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()),
+            Err(Error::Journal(error)) if error.errno == -errno::EUCLEAN && !error.replayed_before_failure
+        ));
+        assert_eq!(disk.writes, 0);
+    }
+}
+
+#[test]
+fn checks_the_uuid_before_replaying_the_internal_log() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("home"), [0x61; BLOCK]).unwrap();
+    fixture.mkfs("");
+    let home = image_blocks(&fixture, "/home")[0];
+    let data = fixture.dir.join("replacement");
+    fs::write(&data, [0x72; BLOCK]).unwrap();
+    // A plain journal has no checksum fields to change when substituting its UUID.
+    fixture.debugfs(&format!("jo\njw -b {home} {}\njc\n", data.display()));
+    let mut bytes = fixture.load();
+    let at = image_blocks(&fixture, "<8>")[0] * BLOCK;
+    bytes[at + 48] ^= 1;
+    let mut disk = JournalDisk {
+        bytes: &mut bytes,
+        flushes: 0,
+        writes: 0,
+    };
+    assert!(matches!(
+        Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap()),
+        Err(Error::Corrupt("internal journal UUID", 8))
+    ));
+    assert_eq!(disk.writes, 0);
+}
+
+#[test]
+fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefix() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let original = fixture.load();
+    let data = fixture.dir.join("replacement");
+    for (change_reserved, clear_recovery) in [(false, false), (true, false), (false, true)] {
+        fs::write(&fixture.image, &original).unwrap();
+        let mut primary = original[..BLOCK].to_vec();
+        // Change a field that ext4's journal is allowed to update.
+        edit_super(&mut primary, |superblock| {
+            superblock[0x30..0x34].copy_from_slice(&100u32.to_le_bytes());
+            if !clear_recovery {
+                superblock[0x60] |= 4;
+            }
+        });
+        if change_reserved {
+            primary[512] = 0x10;
+        }
+        fs::write(&data, primary).unwrap();
+        fixture.debugfs(&format!("jo -c\njw -b 0 {}\njc\n", data.display()));
+        let mut bytes = fixture.load();
+        let mut disk = JournalDisk {
+            bytes: &mut bytes,
+            flushes: 0,
+            writes: 0,
+        };
+        let result = Ext4Fs::mount(&mut disk, MountOptions::parse(true, "").unwrap());
+        if change_reserved || clear_recovery {
+            assert!(matches!(result, Err(Error::Journal(err)) if err.errno == -errno::EUCLEAN));
+            assert_eq!(disk.writes, 0);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(&disk.bytes[1024 + 0x30..1024 + 0x34], &100u32.to_le_bytes());
+        }
+    }
+}

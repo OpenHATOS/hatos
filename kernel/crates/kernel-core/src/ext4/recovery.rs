@@ -52,6 +52,12 @@ impl<D: BlockDevice> Ext4Fs<D> {
             blocks.push(u32::try_from(block).map_err(|_| invalid_inode)?);
         }
         let log = Journal::open(&mut self.device, blocks, fs_blocks).map_err(Error::Io)?;
+        if log.uuid() != self.superblock().uuid {
+            return Err(Error::Corrupt(
+                "internal journal UUID",
+                u64::from(JOURNAL_INODE),
+            ));
+        }
         let report = log.recover(&mut self.device).map_err(Error::Journal)?;
 
         // Replay may change the primary superblock and group descriptors.
