@@ -301,6 +301,11 @@ mod tests {
         // HATOS: The callback secret includes the post-quantum contribution.
         assert_eq!(client_kex.shared_secret_bytes(), server_kex.shared_secret_bytes());
         let callback_secret = client_kex.shared_secret_bytes().unwrap().to_vec();
+        // HATOS: Independently compute the complete unchanged-input digest.
+        let mut digest = sha2::Sha256::new();
+        digest.update(client_kex.k_pq.unwrap());
+        digest.update(client_kex.k_cl.unwrap().0);
+        assert_eq!(callback_secret.as_slice(), digest.finalize().as_slice());
         let mut other_pq = client_kex.k_pq.unwrap();
         other_pq[0] ^= 1;
         assert_ne!(callback_secret, hybrid_secret(&other_pq, &client_kex.k_cl.unwrap().0));

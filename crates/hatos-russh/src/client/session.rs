@@ -575,8 +575,17 @@ impl Session {
         self.agent_forwarding.remove(&channel);
         self.session_channels.remove(&channel);
         self.channel_replies.remove(&channel);
+        // HATOS: Drop inbound delivery state immediately, even if CLOSE is deferred.
+        if self.server_channels.contains(&channel) {
+            self.channels.remove(&channel);
+        }
         if let Some(ref mut enc) = self.common.encrypted {
-            enc.close(channel)
+            enc.close(channel)?;
+            // HATOS: Pending output retains its quota until the transport closes it.
+            if !enc.channels.contains_key(&channel) {
+                self.server_channels.remove(&channel);
+            }
+            Ok(())
         } else {
             unreachable!()
         }

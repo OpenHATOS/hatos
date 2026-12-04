@@ -35,6 +35,7 @@
 //! [Session]: client::Session
 
 use std::borrow::Cow;
+// HATOS: Track forwarding authorization and bounded inbound channels.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::num::Wrapping;
@@ -2127,6 +2128,7 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
+    // HATOS: Test forwarding and inbound quota state.
     use std::collections::{HashMap, HashSet, VecDeque};
     #[cfg(feature = "flate2")]
     use std::io::Write;
@@ -2315,6 +2317,7 @@ mod tests {
         session.process_packet(&mut handler, &open).await.unwrap();
         assert_eq!(handler.agent_calls, 1, "closing source revokes authority");
     }
+    // HATOS: Exercise pending and established inbound quotas.
     #[tokio::test]
     async fn inbound_limit_counts_pending_and_established_and_releases_slots() {
         let (mut session, _) = confirmed_client_session();
@@ -2375,6 +2378,61 @@ mod tests {
         session.close(inbound).unwrap();
         session.process_packet(&mut handler, &inbound_packet("session", 10)).await.unwrap();
         assert_eq!(handler.pending.len(), 1);
+    }
+
+    // HATOS: Repeated local closes release both maps even without peer CLOSE.
+    #[tokio::test]
+    async fn repeated_inbound_local_close_releases_all_state() {
+        let (mut session, original) = confirmed_client_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_server_channels = 1;
+        let mut handler = InboundProbe::default();
+        let baseline = session.channels.len();
+        for remote in 0..100 {
+            session.process_packet(&mut handler, &inbound_packet("session", remote)).await.unwrap();
+            handler.pending.pop().unwrap().accept().await;
+            let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+            let id = pending.sender_channel;
+            session.finalize_server_channel_open_reply(pending, result).unwrap();
+            session.close(id).unwrap();
+            assert!(!session.channels.contains_key(&id));
+            assert!(!session.common.encrypted.as_ref().unwrap().channels.contains_key(&id));
+            assert!(session.server_channels.is_empty());
+            assert_eq!(session.channels.len(), baseline);
+            assert_eq!(session.common.encrypted.as_ref().unwrap().channels.len(), 1);
+            if remote % 2 == 0 {
+                let mut close = vec![msg::CHANNEL_CLOSE];
+                id.encode(&mut close).unwrap();
+                session.process_packet(&mut handler, &close).await.unwrap();
+            }
+        }
+        assert!(session.common.encrypted.as_ref().unwrap().channels.contains_key(&original));
+    }
+
+    // HATOS: Deferred output stays charged until flush, without retaining a receiver.
+    #[tokio::test]
+    async fn deferred_inbound_close_keeps_quota_until_flush() {
+        let (mut session, _) = confirmed_client_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_server_channels = 1;
+        let mut handler = InboundProbe::default();
+        session.process_packet(&mut handler, &inbound_packet("session", 1)).await.unwrap();
+        handler.pending.pop().unwrap().accept().await;
+        let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+        let id = pending.sender_channel;
+        session.finalize_server_channel_open_reply(pending, result).unwrap();
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&id).unwrap().recipient_window_size = 0;
+        session.data(id, bytes::Bytes::from_static(b"pending")).unwrap();
+        session.close(id).unwrap();
+        assert!(!session.channels.contains_key(&id));
+        assert!(session.server_channels.contains(&id));
+        session.process_packet(&mut handler, &inbound_packet("session", 2)).await.unwrap();
+        assert!(handler.pending.is_empty());
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.channels.get_mut(&id).unwrap().recipient_window_size = 1024;
+        enc.flush_pending(id).unwrap();
+        assert!(!enc.channels.contains_key(&id));
+        session.process_packet(&mut handler, &inbound_packet("session", 3)).await.unwrap();
+        assert_eq!(handler.pending.len(), 1);
+        assert!(!session.server_channels.contains(&id));
     }
 
     // HATOS: No-reply requests must not consume later forwarding replies.

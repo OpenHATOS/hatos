@@ -152,9 +152,17 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, A: Agent + Send + Sync 
             // respond
             writebuf.clear();
             self.respond(&mut writebuf).await?;
-            self.s.write_all(&writebuf).await?;
-            self.s.flush().await?
+            self.write_response_with_timeout(&writebuf, AGENT_FRAME_TIMEOUT).await?
         }
+    }
+
+    // HATOS: One deadline covers both response writes and flushing.
+    async fn write_response_with_timeout(&mut self, response: &[u8], deadline: Duration) -> Result<(), Error> {
+        tokio::time::timeout(deadline, async {
+            self.s.write_all(response).await?;
+            self.s.flush().await
+        }).await.map_err(|_| Error::AgentProtocolError)??;
+        Ok(())
     }
 
     async fn respond(&mut self, writebuf: &mut Vec<u8>) -> Result<(), Error> {
@@ -432,6 +440,25 @@ mod tests {
             if body { client.write_all(&4u32.to_be_bytes()).await.unwrap(); }
             assert!(matches!(connection.read_frame_with_timeout(std::time::Duration::from_millis(10)).await, Err(Error::AgentProtocolError)));
         }
+    }
+
+    // HATOS: A stalled response releases the connection permit on timeout.
+    #[tokio::test]
+    async fn stalled_response_releases_permit() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let (server, _client) = tokio::io::duplex(1);
+        let mut connection = Connection {
+            lock: Lock(std::sync::Arc::new(std::sync::RwLock::new(crate::CryptoVec::new()))),
+            keys: KeyStore(std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()))),
+            agent: Some(()), s: server, buf: Vec::new(),
+        };
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            connection.write_response_with_timeout(&[0; 32], std::time::Duration::from_millis(10)).await
+        });
+        assert!(matches!(task.await.unwrap(), Err(Error::AgentProtocolError)));
+        assert_eq!(permits.available_permits(), 1);
     }
 
     // HATOS: Excess agent connections are dropped before a task is spawned.
