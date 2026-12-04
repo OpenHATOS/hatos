@@ -56,5 +56,11 @@ allocation would exceed that budget, indexing falls back to searching without
 the dense prefilter.
 
 With symlink following disabled, watcher admission rejects symlink components
-and paths outside the search root. File reads are not yet race-safe against
-replacement of path components.
+and paths outside the search root. Unix content reads open each path component relative to the previous
+directory descriptor with no-follow flags and require a regular file on Linux.
+The root directory itself is reopened by path for each read, so replacing the
+root can redirect subsequent reads even on Linux. The HATOS Rust kernel
+currently does not enforce `O_NOFOLLOW` or anchor
+descriptor-relative opens against replacement, so these reads are not yet
+race-safe there. On
+non-Unix platforms the canonical-path fallback does not prevent replacement races.

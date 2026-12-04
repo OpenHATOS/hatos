@@ -61,8 +61,14 @@ pub(crate) fn walk_collect_files(
                 }
 
                 let metadata = entry.metadata().ok();
-                let (file_item, rel_path) =
+                let (mut file_item, rel_path) =
                     FileItem::new_from_walk(path, &base_path, None, metadata.as_ref());
+                // HATOS: Keep symlink policy and ambiguous binary sniffing consistent.
+                file_item.follow_symlinks = follow_symlinks;
+                if follow_symlinks {
+                    file_item
+                        .set_binary(crate::file_picker::is_binary_file(path, &base_path, true));
+                }
 
                 collected.lock().0.push((file_item, rel_path));
                 counter.fetch_add(1, Ordering::Relaxed);

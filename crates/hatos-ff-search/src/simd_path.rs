@@ -8,23 +8,29 @@ pub(crate) const SIMD_CHUNK_BYTES: usize = 16;
 /// Read-only view of a path store: 16-byte chunk arena plus the flat table of
 /// per-path chunk indices. Both point into the owning store's Vecs.
 #[derive(Clone, Copy)]
-pub struct ArenaPtr {
+pub(crate) struct ArenaPtr {
     chunks: *const u8,
     indices: *const u32,
 }
 
-// SAFETY: The arena is a read-only immutable part of file sync
+// HATOS: Pointers are used only while their owning storage remains alive and
+// unchanged; callers must also pair paths with their originating arena.
+// SAFETY: Those invariants make concurrent reads valid for the copies.
 unsafe impl Send for ArenaPtr {}
 unsafe impl Sync for ArenaPtr {}
 
 impl ArenaPtr {
     #[inline]
-    pub fn new(chunks: *const u8, indices: *const u32) -> Self {
+    /// # Safety
+    /// Both pointers must remain valid and unmodified while any copy is used,
+    /// and each path must belong to this arena.
+    // HATOS: The raw-pointer lifetime and identity are a crate-internal contract.
+    pub(crate) unsafe fn new(chunks: *const u8, indices: *const u32) -> Self {
         Self { chunks, indices }
     }
 
     #[inline]
-    pub fn null() -> Self {
+    pub(crate) fn null() -> Self {
         Self {
             chunks: std::ptr::null(),
             indices: std::ptr::null(),
@@ -32,7 +38,8 @@ impl ArenaPtr {
     }
 
     #[inline]
-    pub fn as_ptr(self) -> *const u8 {
+    #[allow(dead_code)] // HATOS: retained for internal raw pointer consumers.
+    pub(crate) fn as_ptr(self) -> *const u8 {
         self.chunks
     }
 
@@ -83,7 +90,7 @@ pub(crate) struct ChunkedString {
 }
 
 impl ChunkedString {
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             index_offset: 0,
             byte_len: 0,
@@ -92,7 +99,7 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn new(index_offset: u32, byte_len: u16, filename_offset: u16) -> Self {
+    pub(crate) fn new(index_offset: u32, byte_len: u16, filename_offset: u16) -> Self {
         Self {
             index_offset,
             byte_len,
@@ -101,7 +108,7 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn chunk_count(&self) -> usize {
+    pub(crate) fn chunk_count(&self) -> usize {
         chunks_needed(self.byte_len as usize)
     }
 
@@ -173,7 +180,11 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn resolve_ptrs<'a>(&self, arena: ArenaPtr, buf: &'a mut [*const u8]) -> &'a [*const u8] {
+    pub(crate) fn resolve_ptrs<'a>(
+        &self,
+        arena: ArenaPtr,
+        buf: &'a mut [*const u8],
+    ) -> &'a [*const u8] {
         let indices = self.indices(arena);
         let count = indices.len().min(buf.len());
         for (slot, &idx) in buf.iter_mut().zip(&indices[..count]) {
@@ -203,7 +214,7 @@ impl ChunkedString {
 
     /// Borrow filenames contained in one chunk; copy filenames spanning chunks.
     #[inline]
-    pub fn filename_cow<'a>(&self, arena: ArenaPtr) -> Cow<'a, str> {
+    pub(crate) fn filename_cow<'a>(&self, arena: ArenaPtr) -> Cow<'a, str> {
         let fname_offset = self.filename_offset as usize;
         let fname_len = self.byte_len as usize - fname_offset;
         if fname_len == 0 {
@@ -234,7 +245,7 @@ impl ChunkedString {
 
     /// Truncates at `buf.len()` if exceeded -- use `[u8; PATH_BUF_SIZE]` to avoid.
     #[inline]
-    pub fn read_to_buf<'a>(&self, arena: ArenaPtr, buf: &'a mut [u8]) -> &'a str {
+    pub(crate) fn read_to_buf<'a>(&self, arena: ArenaPtr, buf: &'a mut [u8]) -> &'a str {
         let total = (self.byte_len as usize).min(buf.len());
         let indices = self.indices(arena);
         let chunks_to_copy = total.div_ceil(SIMD_CHUNK_BYTES).min(indices.len());
@@ -262,7 +273,7 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn write_dir_to(&self, arena: ArenaPtr, out: &mut String) {
+    pub(crate) fn write_dir_to(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
 
         let dir_len = self.filename_offset as usize;
@@ -279,7 +290,7 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn write_filename_to(&self, arena: ArenaPtr, out: &mut String) {
+    pub(crate) fn write_filename_to(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
 
         let fname_offset = self.filename_offset as usize;
@@ -299,7 +310,7 @@ impl ChunkedString {
     }
 
     #[inline]
-    pub fn write_to_string(&self, arena: ArenaPtr, out: &mut String) {
+    pub(crate) fn write_to_string(&self, arena: ArenaPtr, out: &mut String) {
         out.clear();
         self.append_to_string(arena, out);
     }
@@ -352,7 +363,7 @@ unsafe impl Send for ChunkedPathStore {}
 unsafe impl Sync for ChunkedPathStore {}
 
 impl ChunkedPathStore {
-    pub fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         self.arena.len() * SIMD_CHUNK_BYTES + self.indices.len() * std::mem::size_of::<u32>()
     }
 
@@ -362,8 +373,10 @@ impl ChunkedPathStore {
     }
 
     #[inline]
-    pub fn as_arena_ptr(&self) -> ArenaPtr {
-        ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr())
+    // HATOS: Copies must not outlive this store or any mutation of its buffers.
+    pub(crate) fn as_arena_ptr(&self) -> ArenaPtr {
+        // SAFETY: Call sites keep this store alive and unchanged while reading.
+        unsafe { ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr()) }
     }
 }
 
@@ -376,7 +389,7 @@ pub(crate) struct ChunkedPathStoreBuilder {
 }
 
 impl ChunkedPathStoreBuilder {
-    pub fn new(estimated_files: usize) -> Self {
+    pub(crate) fn new(estimated_files: usize) -> Self {
         // most paths fit into 64 bytes = 4 chunks; dedup keeps the arena well below that
         let est_indices = estimated_files * 4;
         Self {
@@ -386,7 +399,7 @@ impl ChunkedPathStoreBuilder {
         }
     }
 
-    pub fn finish(self) -> ChunkedPathStore {
+    pub(crate) fn finish(self) -> ChunkedPathStore {
         let Self {
             mut arena,
             mut indices,
@@ -397,17 +410,23 @@ impl ChunkedPathStoreBuilder {
         ChunkedPathStore { arena, indices }
     }
 
-    pub fn as_arena_ptr(&self) -> ArenaPtr {
-        ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr())
+    // HATOS: Copies must not outlive this store or any mutation of its buffers.
+    pub(crate) fn as_arena_ptr(&self) -> ArenaPtr {
+        // SAFETY: Call sites keep this store alive and unchanged while reading.
+        unsafe { ArenaPtr::new(self.arena.as_ptr() as *const u8, self.indices.as_ptr()) }
     }
 
     /// Like [`add_file_immediate`] but for directory paths where the entire
     /// string is the "directory" portion (filename_offset == byte_len).
-    pub fn add_dir_immediate(&mut self, dir_rel_path: &str) -> ChunkedString {
+    pub(crate) fn add_dir_immediate(&mut self, dir_rel_path: &str) -> ChunkedString {
         self.add_file_immediate(dir_rel_path, dir_rel_path.len() as u16)
     }
 
-    pub fn add_file_immediate(&mut self, rel_path: &str, filename_offset: u16) -> ChunkedString {
+    pub(crate) fn add_file_immediate(
+        &mut self,
+        rel_path: &str,
+        filename_offset: u16,
+    ) -> ChunkedString {
         let path_bytes = rel_path.as_bytes();
         let index_offset = self.indices.len() as u32;
 

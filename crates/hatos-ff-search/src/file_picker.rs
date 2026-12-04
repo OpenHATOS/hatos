@@ -506,7 +506,7 @@ impl FileItem {
             None => (0, 0),
         };
 
-        let is_binary = is_binary_file(&path);
+        let is_binary = is_binary_file(&path, base_path, false);
 
         let filename_start = relative_path
             .rfind(std::path::is_separator)
@@ -555,7 +555,7 @@ impl FileItem {
         size: u64,
         modified: u64,
     ) -> (Self, String) {
-        let is_binary = is_binary_file(path);
+        let is_binary = is_binary_file(path, base_path, false);
 
         let rel = pathdiff::diff_paths(path, base_path).unwrap_or_else(|| path.to_path_buf());
         // The index is '/'-canonical on every platform; fold native separators.
@@ -587,7 +587,12 @@ impl FileItem {
         size: u64,
         modified: u64,
     ) -> (Self, String) {
-        let is_binary = is_binary_file(path);
+        // HATOS: Without a root descriptor, defer ambiguous content sniffing.
+        let is_binary = is_known_binary_extension(path)
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_ambiguous_binary_name);
         // SAFETY-ish: paths on macOS/Linux are bytes; lossy conversion mirrors
         // the existing `to_string_lossy()` behavior on non-UTF8 names.
         let decoded = String::from_utf8_lossy(relative_path).into_owned();
@@ -774,6 +779,21 @@ fn watcher_path_allowed(root: &Path, path: &Path) -> bool {
 }
 
 impl FilePicker {
+    /// Resolve a file that belongs to this picker, rejecting foreign or stale items.
+    ///
+    /// Raw arena pointers are not part of the public API:
+    /// ```compile_fail
+    /// use hatos_ff_search::simd_path::ArenaPtr;
+    /// ```
+    // HATOS: Validate item identity before pairing it with this picker's arena.
+    pub fn file_relative_path(&self, file: &FileItem) -> Option<String> {
+        self.sync_data
+            .files
+            .iter()
+            .any(|item| std::ptr::eq(item, file))
+            .then(|| file.relative_path(self))
+    }
+
     pub fn base_path(&self) -> &Path {
         &self.base_path
     }
@@ -851,7 +871,8 @@ impl FilePicker {
         self.sync_data.bigram_overlay.as_deref()
     }
 
-    pub fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
+    #[allow(dead_code)] // HATOS: retained for internal mutable item consumers.
+    pub(crate) fn get_file_mut(&mut self, index: usize) -> Option<(ArenaPtr, &mut FileItem)> {
         self.sync_data.get_file_mut(index)
     }
 
@@ -1872,7 +1893,8 @@ impl FilePicker {
             .and_then(|index| self.sync_data.files().get(index))
     }
 
-    pub fn get_mut_file_by_path(
+    #[allow(dead_code)] // HATOS: retained for internal mutable item consumers.
+    pub(crate) fn get_mut_file_by_path(
         &mut self,
         path: impl AsRef<Path>,
     ) -> Option<(ArenaPtr, &mut FileItem)> {
@@ -1943,7 +1965,7 @@ impl FilePicker {
         // buffer). Already-binary files are left alone.
         if !file.is_binary() {
             let mut chunk = [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
-            file.detect_binary_per_byte(path, &mut chunk);
+            file.detect_binary_per_byte(path, &self.base_path, &mut chunk);
         }
 
         // Indexable base-region files feed fresh content to the bigram overlay.
@@ -1955,8 +1977,17 @@ impl FilePicker {
                 pos < guard.base_file_count()
             };
 
-            if in_indexable && let Ok(content) = std::fs::read(path) {
-                overlay.write().modify_file(pos, &content);
+            // HATOS: Overlay reads use the same confined open as grep.
+            if in_indexable
+                && let Ok(rel) = path.strip_prefix(&self.base_path)
+                && let Ok(mut input) =
+                    crate::types::open_confined(&self.base_path, rel, self.follow_symlinks)
+            {
+                use std::io::Read;
+                let mut content = Vec::new();
+                if input.read_to_end(&mut content).is_ok() {
+                    overlay.write().modify_file(pos, &content);
+                }
             }
         }
 
@@ -1995,11 +2026,18 @@ impl FilePicker {
 
         let (mut file_item, rel_path) =
             FileItem::new(path_for_index.to_path_buf(), &self.base_path, None);
+        // HATOS: Keep the read policy with the file, including snapshot clones.
+        file_item.follow_symlinks = self.follow_symlinks;
+        // HATOS: Preserve initial classification when following links is enabled.
+        if self.follow_symlinks {
+            file_item.set_binary(is_binary_file(path_for_index, &self.base_path, true));
+        }
 
         // we have to perform manual classification for every new file this will be
         // batched during the scan, this is the path when the file is ad-hoc added to the sync
         file_item.detect_binary_per_byte(
             path_for_index,
+            &self.base_path,
             // inline chunk buf
             &mut [0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE],
         );
@@ -2378,7 +2416,14 @@ impl FileSync {
         let dirs = populates_dirs_files_chunked_storage(&mut pairs, &walked_dirs, &mut builder);
         drop(walked_dirs);
 
-        let mut files: Vec<FileItem> = pairs.into_iter().map(|(file, _)| file).collect();
+        let mut files: Vec<FileItem> = pairs
+            .into_iter()
+            .map(|(mut file, _)| {
+                // HATOS: Preserve configured symlink policy through post-scan copies.
+                file.follow_symlinks = follow_symlinks;
+                file
+            })
+            .collect();
         let chunked_paths = builder.finish();
         let arena = chunked_paths.as_arena_ptr();
 
@@ -2599,13 +2644,13 @@ pub fn is_known_binary_extension(path: &Path) -> bool {
 }
 
 // Extension check, then a content sniff for extensions shared by text and binary formats.
-pub(crate) fn is_binary_file(path: &Path) -> bool {
+pub(crate) fn is_binary_file(path: &Path, base: &Path, follow: bool) -> bool {
     is_known_binary_extension(path)
         && (!path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(is_ambiguous_binary_name)
-            || starts_with_binary_content(path))
+            || starts_with_binary_content(path, base, follow))
 }
 
 // `.blp` names both GTK Blueprint text and a binary texture format.
@@ -2615,12 +2660,15 @@ pub(crate) fn is_ambiguous_binary_name(name: &str) -> bool {
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".blp")
 }
 
-pub(crate) fn starts_with_binary_content(path: &Path) -> bool {
+pub(crate) fn starts_with_binary_content(path: &Path, base: &Path, follow: bool) -> bool {
     use std::io::Read;
     let mut chunk = [0u8; 4096];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read(&mut chunk))
-        .is_ok_and(|read| crate::types::detect_binary_content(&chunk[..read]))
+    // HATOS: Initial sniffing cannot follow links before policy is installed.
+    path.strip_prefix(base)
+        .ok()
+        .and_then(|rel| crate::types::open_confined(base, rel, follow).ok())
+        .and_then(|mut file| file.read(&mut chunk).ok())
+        .is_some_and(|read| crate::types::detect_binary_content(&chunk[..read]))
 }
 
 /// Like [`is_known_binary_extension`] but takes a basename string directly,
@@ -2775,6 +2823,81 @@ mod tests {
         assert!(watcher_path_allowed(root.path(), &file));
         assert!(!watcher_path_allowed(root.path(), &link));
         assert!(!watcher_path_allowed(root.path(), &external));
+    }
+
+    // HATOS: Public path resolution rejects a foreign or cloned item.
+    #[test]
+    fn path_resolution_rejects_items_from_other_pickers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("item.txt");
+        std::fs::write(&path, "hello").unwrap();
+        let make = || {
+            let mut picker = FilePicker::new(FilePickerOptions {
+                base_path: root.path().to_string_lossy().into_owned(),
+                watch: false,
+                ..Default::default()
+            })
+            .unwrap();
+            picker.collect_files().unwrap();
+            picker
+        };
+        let first = make();
+        let second = make();
+        let item = first.get_file_by_path(&path).unwrap();
+        assert_eq!(first.file_relative_path(item).as_deref(), Some("item.txt"));
+        assert_eq!(second.file_relative_path(item), None);
+        assert_eq!(first.file_relative_path(&item.clone()), None);
+    }
+
+    // HATOS: A file replaced after admission must not expose the target via grep.
+    #[cfg(unix)]
+    #[test]
+    fn grep_rejects_symlink_replacement_after_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = root.path().join("item.txt");
+        std::fs::write(&path, "safe content").unwrap();
+        let target = outside.path().join("private");
+        std::fs::write(&target, "secret value").unwrap();
+        let mut picker = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            watch: false,
+            enable_mmap_cache: false,
+            enable_content_indexing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        picker.collect_files().unwrap();
+        let mut following = FilePicker::new(FilePickerOptions {
+            base_path: root.path().to_string_lossy().into_owned(),
+            follow_symlinks: true,
+            watch: false,
+            enable_mmap_cache: false,
+            enable_content_indexing: false,
+            ..Default::default()
+        })
+        .unwrap();
+        following.collect_files().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(target, &path).unwrap();
+        let query =
+            fff_query_parser::QueryParser::new(fff_query_parser::AiGrepConfig).parse("secret");
+        let result = picker.grep(
+            &query,
+            &crate::grep::GrepSearchOptions {
+                time_budget_ms: 0,
+                ..Default::default()
+            },
+        );
+        assert!(result.matches.is_empty());
+        let result = following.grep(
+            &query,
+            &crate::grep::GrepSearchOptions {
+                time_budget_ms: 0,
+                ..Default::default()
+            },
+        );
+        assert!(!result.matches.is_empty());
     }
 
     #[test]
