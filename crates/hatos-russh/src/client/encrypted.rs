@@ -563,6 +563,11 @@ impl Session {
                     let _ = chan.send(ChannelMsg::Close).await;
                 }
                 self.channels.remove(&channel_num);
+                // HATOS: Release inbound slots and forwarding authority on close.
+                self.server_channels.remove(&channel_num);
+                self.agent_forwarding.remove(&channel_num);
+                self.session_channels.remove(&channel_num);
+                self.channel_replies.remove(&channel_num);
                 client.channel_close(channel_num, self).await
             }
             Some((&msg::CHANNEL_EOF, mut r)) => {
@@ -591,6 +596,9 @@ impl Session {
                 if !self.common.is_pending_channel_open(channel_num) {
                     return Ok(());
                 }
+                // HATOS: Failed session opens cannot authorize forwarding.
+                self.session_channels.remove(&channel_num);
+                self.channel_replies.remove(&channel_num);
                 if let Some(ref mut enc) = self.common.encrypted {
                     enc.channels.remove(&channel_num);
                 }
@@ -838,6 +846,13 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
+                // HATOS: Only a successful reply to the matching forwarding request authorizes it.
+                if let Some(queue) = self.channel_replies.get_mut(&channel_num) {
+                    if queue.pop_front() == Some(true) && true && self.session_channels.contains(&channel_num) {
+                        self.agent_forwarding.insert(channel_num);
+                    }
+                    if queue.is_empty() { self.channel_replies.remove(&channel_num); }
+                }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Success).await;
                 }
@@ -849,6 +864,13 @@ impl Session {
                 if !self.common.is_established_channel(channel_num) {
                     return Ok(());
                 }
+                // HATOS: Only a successful reply to the matching forwarding request authorizes it.
+                if let Some(queue) = self.channel_replies.get_mut(&channel_num) {
+                    if queue.pop_front() == Some(true) && false && self.session_channels.contains(&channel_num) {
+                        self.agent_forwarding.insert(channel_num);
+                    }
+                    if queue.is_empty() { self.channel_replies.remove(&channel_num); }
+                }
                 if let Some(chan) = self.channels.get(&channel_num) {
                     let _ = chan.send(ChannelMsg::Failure).await;
                 }
@@ -856,6 +878,24 @@ impl Session {
             }
             Some((&msg::CHANNEL_OPEN, mut r)) => {
                 let msg = OpenChannelMessage::parse(&mut r)?;
+                // HATOS: Reject unsolicited agent opens and bound all server opens
+                // before allocating channel IDs, queues, or callback state.
+                if matches!(msg.typ, ChannelType::AgentForward) && self.agent_forwarding.is_empty() {
+                    if let Some(enc) = self.common.encrypted.as_mut() {
+                        msg.fail(&mut enc.write, msg::SSH_OPEN_ADMINISTRATIVELY_PROHIBITED, b"Agent forwarding not authorized")?;
+                    }
+                    return Ok(());
+                }
+                // HATOS: Retire locally closed channels after deferred output flushes.
+                if let Some(enc) = self.common.encrypted.as_ref() {
+                    self.server_channels.retain(|id| enc.channels.contains_key(id));
+                }
+                if self.server_channels.len() + self.pending_server_channels.len() >= self.common.config.max_server_channels {
+                    if let Some(enc) = self.common.encrypted.as_mut() {
+                        msg.fail(&mut enc.write, msg::SSH_OPEN_RESOURCE_SHORTAGE, b"Channel limit reached")?;
+                    }
+                    return Ok(());
+                }
 
                 let id = if let Some(ref mut enc) = self.common.encrypted {
                     enc.new_channel_id()
@@ -863,6 +903,8 @@ impl Session {
                     return Err(crate::Error::Inconsistent.into());
                 };
 
+                // HATOS: Reserve until rejection or established-channel close.
+                self.pending_server_channels.insert(id);
                 let channel_params = ChannelParams {
                     recipient_channel: msg.recipient_channel,
                     sender_channel: id,
@@ -977,9 +1019,9 @@ impl Session {
                                 .await?;
                         } else {
                             debug!("unknown channel type: {typ}");
-                            if let Some(ref mut enc) = self.common.encrypted {
-                                msg.unknown_type(&mut enc.write)?;
-                            }
+                            // HATOS: Resolve the pending reservation once, without
+                            // also triggering the handle's drop rejection.
+                            reply.reject(ChannelOpenFailure::UnknownChannelType).await;
                         }
                     }
                 };

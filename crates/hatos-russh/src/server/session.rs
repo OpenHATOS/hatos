@@ -19,6 +19,8 @@ use crate::{ChannelOpenFailure, map_err, msg};
 /// A connected server session. This type is unique to a client.
 #[derive(Debug)]
 pub struct Session {
+    // HATOS: Notify the admission wrapper after authentication.
+    pub(crate) auth_complete: Option<oneshot::Sender<()>>,
     pub(crate) common: CommonSession<Arc<Config>>,
     pub(crate) sender: Handle,
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
@@ -743,6 +745,10 @@ impl Session {
                             match reply(&mut self, &mut handler, &mut pkt).await {
                                 Ok(_) => {},
                                 Err(e) => return Err(e),
+                            }
+                            // HATOS: Release pre-auth admission after success, including delayed compression.
+                            if self.common.encrypted.as_ref().is_some_and(|enc| Self::automatic_rekey_eligible(&enc.state)) {
+                                if let Some(tx) = self.auth_complete.take() { let _ = tx.send(()); }
                             }
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
 
@@ -1628,6 +1634,8 @@ mod tests {
         };
 
         Session {
+            // HATOS: Unit-test sessions have no admission wrapper.
+            auth_complete: None,
             common: CommonSession {
                 auth_user: String::new(),
                 remote_sshid: b"SSH-2.0-test".to_vec(),

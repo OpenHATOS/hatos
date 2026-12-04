@@ -329,11 +329,12 @@ impl Encrypted {
                 "adjust_window_size, channel = {}, size = {},",
                 channel.sender_channel, target
             );
-            // Ignore extra data.
-            // https://tools.ietf.org/html/rfc4254#section-5.2
-            if data.len() as u32 <= channel.sender_window_size {
-                channel.sender_window_size -= data.len() as u32;
+            // HATOS: Reject window overruns before either peer dispatches data.
+            let len = u32::try_from(data.len()).map_err(|_| crate::Error::Inconsistent)?;
+            if len > channel.sender_window_size {
+                return Err(crate::Error::Inconsistent);
             }
+            channel.sender_window_size -= len;
             if channel.sender_window_size < target / 2 {
                 debug!(
                     "sender_window_size {:?}, target {:?}",
@@ -983,6 +984,23 @@ mod tests {
             pending_eof,
             pending_close,
         }
+    }
+
+    // HATOS: An overrun must not reach a channel consumer or replenish its window.
+    #[test]
+    fn receive_window_rejects_overruns_without_changing_state() {
+        let id = ChannelId(10);
+        let mut encrypted = test_encrypted();
+        let mut channel = test_ready_channel(id, 42);
+        channel.sender_window_size = 2;
+        encrypted.channels.insert(id, channel);
+        for _ in 0..2 {
+            assert!(matches!(encrypted.adjust_window_size(id, b"abc", 2), Err(crate::Error::Inconsistent)));
+            assert_eq!(encrypted.channels[&id].sender_window_size, 2);
+            assert!(encrypted.write.is_empty());
+        }
+        assert!(!encrypted.adjust_window_size(id, b"ab", 0).unwrap());
+        assert!(encrypted.adjust_window_size(id, b"a", 0).is_err());
     }
 
     // flush_pending (single-channel path)

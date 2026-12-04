@@ -152,6 +152,11 @@ pub struct SealingKey<C: BlockStreamCipher> {
 impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super::OpeningKey
     for OpeningKey<C>
 {
+    // HATOS: EtM aligns only the encrypted body; classic MAC aligns the header too.
+    fn packet_alignment(&self) -> (usize, usize) {
+        (C::iv_size().max(8), if self.mac.is_etm() { 0 } else { PACKET_LENGTH_LEN })
+    }
+
     fn packet_length_to_read_for_block_length(&self) -> usize {
         16
     }
@@ -343,13 +348,16 @@ mod tests {
         let bytes_read = runtime
             .block_on(async {
                 let (mut writer, mut reader) = tokio::io::duplex(64);
-                writer.write_all(&[0; 17]).await?;
+                // HATOS: Supply valid padding under the stricter frame checks.
+                let mut packet = [0; 17];
+                packet[4] = 4;
+                writer.write_all(&packet).await?;
                 drop(writer);
                 crate::cipher::read(&mut reader, &mut buffer, &mut opening).await
             })
             .map_err(std::io::Error::other)?;
 
-        assert_eq!(bytes_read, 16);
+        assert_eq!(bytes_read, 12);
         Ok(())
     }
 
