@@ -111,19 +111,22 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
 
 ### 1. SD card and boot
 
-**Image** `build/hatos-sd.img`, raw, 32 GiB (the owner's physical card size; a sparse file on the host, so only written blocks use space), MBR:
+**Image** `build/hatos-sd.img`, raw, 32 GiB (QEMU needs a power of two; a sparse file on the host), MBR. The partitions end by 29 GiB, so the same table also fits a retail 32 GB card:
 
 | # | Type | Size | Mount | Contents |
 | --- | --- | --- | --- | --- |
 | 1 | FAT32 (`HATOS-BOOT`) | 256 MiB | `/boot` | kernel `Image`, DTBs, cmdline (Pi firmware later) |
 | 2 | ext4 (`hatos-root`) | 8 GiB | `/` | system: `/usr`, `/etc`, `/opt/rust`, `/lib` |
-| 3 | ext4 (`hatos-data`) | rest | `/home`, `/var` | user data, cargo home, swap file |
+| 3 | swap (`hatos-swap`) | 1 GiB | — | swap |
+| 4 | ext4 (`hatos-data`) | to 29 GiB | `/data` → binds `/home`, `/var`, `/usr/local`, `/etc/local` | user data, cargo home |
 
-- The host builds the image with standard host tools: `sfdisk`, `mkfs.ext4 -d`,
-  and `mkfs.vfat` with `mtools`. Host-side C tools are fine; the ledger covers
-  only C/C++ that enters the guest.
-- **Data survives rebuilds.** `just build` recreates partitions 1 and 2 inside
-  the existing image. It creates partition 3 only when the image is new or
+*Revised after plan review (2026-12-04):* a swap partition replaces the swap file. A file would need full allocation inside the data filesystem; a partition keeps the host image sparse and needs no first-boot setup. PID 1 and fstab find partitions by **label** (`hatos.root=LABEL=hatos-root`), because Linux's `mmcblkN` numbering depends on which controller probes first.
+
+- The host builds the image with a Rust host tool (MBR, FAT32, swap header) plus
+  host `mke2fs -d` and `debugfs` for ext4. Host-side C tools are fine; the
+  ledger covers only C/C++ that enters the guest.
+- **Data survives rebuilds.** `just build` recreates partitions 1–3 inside
+  the existing image. It creates partition 4 only when the image is new or
   `just sd-reset` is run.
 - Kernel: a config fragment enables bcm2835 SD host/MMC, ext4, vfat, and swap.
   The Linux checkout stays clean.
@@ -131,7 +134,7 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
   comes from `-kernel` under QEMU, but the same `Image` is also copied to the
   boot partition.
 - **Early boot:** the embedded initramfs keeps `hatos-init`. When the command
-  line has `root=LABEL=hatos-root` (or a device path), PID 1 waits for the
+  line has `hatos.root=LABEL=hatos-root` (or a device path), PID 1 waits for the
   device, mounts it, moves `/dev`, `/proc`, `/sys`, and `/run` onto it, and calls
   `switch_root` in Rust. It then reloads units from the new root's
   `/etc/hatos/units` and continues as PID 1. Without `root=`, it behaves as
@@ -140,8 +143,8 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
 - `/etc/fstab`-style mounts for `/home`, `/var`, and `/boot` come from a new
   unit type or a small `mounts.service` running `hatos-mount`, with readiness.
   The builder chooses the exact mechanism; core-only stays inside PID 1.
-- **Swap:** a 1 GiB swap file on the data partition, enabled by a unit. Linking
-  rustc output on 1 GiB RAM needs it.
+- **Swap:** the 1 GiB swap partition (p3), enabled by the mount service.
+  Linking rustc output on 1 GiB RAM needs it.
 - Filesystem layout on root: `/bin` → `/usr/bin`, `/lib` (musl loader and
   ledger `.so` files), `/usr/share/hatos/apps`, `/usr/share/applications`,
   `/opt/rust`, `/etc/hatos`, `/tmp` (tmpfs), and `/root` → `/home/root`.
@@ -303,8 +306,10 @@ initramfs.
   partitions, so on-device edits to `/etc` and `/usr` are lost, like an
   immutable system image. Persistent local state goes to the data partition:
   `/usr/local` and `/etc/local` (bind-mounted from `/var/lib/hatos`), `~/.cargo`,
-  and `/home`. Units and cargo config read `/etc/local` overrides. A future
-  partition layout change must keep partition 3 or migrate it; `docs/storage.md`
+  and `/home`. Cargo config overrides in `/etc/local` belong to the toolchain plan. *Unit*
+  overrides from `/etc/local` are deferred: PID 1 loads units before the data
+  partition is mounted, so this needs a separate design. A future
+  partition layout change must keep partition 4 (data) or migrate it; `docs/storage.md`
   says this.
 - **Licensing:** HATOS is GPL-3.0, so GPLv3 gdb is compatible. Each ledger item
   ships its license in `config/licenses/` and `/usr/share/licenses`. SD images
