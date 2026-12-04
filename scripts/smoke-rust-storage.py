@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
-import select
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+
+from smoke_common import ssh_base, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -82,90 +83,64 @@ def create_mbr_fat32_image(path: Path, size_mib: int = 64) -> None:
             f.write(fat0)
 
 
-def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[bytes], marker: bytes) -> str:
-    proc = subprocess.Popen(
-        [
-            "qemu-system-aarch64",
-            "-M",
-            "raspi3b",
-            "-m",
-            "1G",
-            "-smp",
-            "4",
-            "-kernel",
-            str(image),
-            "-dtb",
-            str(dtb),
-            "-drive",
-            f"file={sd_img},if=sd,format=raw",
-            "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    buf = bytearray()
+def add_journaled_partition(sd_img: Path, ext_img: Path) -> int:
+    """Add a real journaled ext4 volume after FAT32 and return its byte offset."""
+    start = sd_img.stat().st_size
+    size = 32 * 1024 * 1024
+    with ext_img.open("wb") as volume:
+        volume.truncate(size)
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", str(ext_img)], check=True)
 
-    def read_until(target: bytes, timeout: float = 20.0) -> None:
-        deadline = time.monotonic() + timeout
-        while target not in buf:
-            if time.monotonic() > deadline:
-                raise RuntimeError(
-                    f"Timed out waiting for {target!r}; tail={buf[-600:].decode('utf-8', 'replace')!r}"
-                )
-            r, _, _ = select.select([proc.stdout], [], [], 0.2)
-            if r:
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError(
-                        f"QEMU exited early; tail={buf[-600:].decode('utf-8', 'replace')!r}"
-                    )
-                buf.extend(chunk)
+    with sd_img.open("r+b") as card, ext_img.open("rb") as volume:
+        card.truncate(2 * start)  # QEMU's SD controller requires a power-of-two card size.
+        card.seek(446 + 16 + 4)
+        card.write(struct.pack("<B3xII", 0x83, start // 512, size // 512))
+        card.seek(start)
+        shutil.copyfileobj(volume, card)
+    return start
 
-    try:
-        read_until(b"hatos> ", timeout=25.0)
-        proc.stdin.write(b"/bin/brush --noprofile --norc --no-config\n")
-        proc.stdin.flush()
-        read_until(b"brush-", timeout=10.0)
-        for idx, cmd in enumerate(commands):
-            step_tag = f"__S{idx}__".encode("utf-8")
-            full = cmd + b" && echo " + step_tag
-            for i in range(0, len(full), 12):
-                proc.stdin.write(full[i : i + 12])
-                proc.stdin.flush()
-                time.sleep(0.015)
-            proc.stdin.write(b"\n")
-            proc.stdin.flush()
-            read_until(step_tag + b"\r\n", timeout=20.0)
-            # Wait for brush reedline to redraw its prompt before typing the next command.
-            pos = len(buf)
-            deadline = time.monotonic() + 5.0
-            while b"brush-" not in buf[pos:] and time.monotonic() < deadline:
-                r, _, _ = select.select([proc.stdout], [], [], 0.1)
-                if r:
-                    chunk = os.read(proc.stdout.fileno(), 4096)
-                    if not chunk:
-                        break
-                    buf.extend(chunk)
-            time.sleep(0.1)
-        read_until(marker, timeout=10.0)
-        proc.stdin.write(b"exit\n")
-        proc.stdin.flush()
-        return buf.decode("utf-8", "replace")
-    finally:
-        proc.terminate()
+
+def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[str]) -> str:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    ssh_args = [*ssh_base(port, ROOT / "build/ssh"), "hatos@127.0.0.1"]
+
+    def ssh(command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*ssh_args, command], capture_output=True, text=True, timeout=20)
+
+    with tempfile.TemporaryFile() as serial:
+        proc = subprocess.Popen(
+            [
+                "qemu-system-aarch64", "-M", "raspi3b", "-m", "1G", "-smp", "4",
+                "-kernel", str(image), "-dtb", str(dtb),
+                "-drive", f"file={sd_img},if=sd,format=raw",
+                "-device", "usb-net,netdev=net0,mac=52:54:00:12:34:56",
+                "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
+                "-append", "console=ttyAMA0,115200 rdinit=/init hatos.target=multi-user.target",
+                "-display", "none", "-serial", "stdio", "-monitor", "none",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=serial,
+            stderr=subprocess.STDOUT,
+        )
+        outputs = []
         try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            wait_ready(proc, ssh)
+            for command in commands:
+                result = ssh(command)
+                if result.returncode:
+                    raise RuntimeError(f"Guest command {command!r} failed:\n{result.stderr}")
+                outputs.append(result.stdout)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        serial.seek(0)
+        return serial.read().decode("utf-8", "replace") + "".join(outputs)
 
 
 def run_qemu_check() -> int:
@@ -177,6 +152,8 @@ def run_qemu_check() -> int:
     with tempfile.TemporaryDirectory(prefix="hatos-sd-") as tmp:
         sd_img = Path(tmp) / "sdcard.img"
         create_mbr_fat32_image(sd_img, size_mib=64)
+        ext_img = Path(tmp) / "journaled.img"
+        ext_start = add_journaled_partition(sd_img, ext_img)
 
         # Boot 1: verify SDHOST mount, write LFN file + subdir + multi-cluster file, rename/delete.
         out1 = run_qemu_session(
@@ -184,18 +161,19 @@ def run_qemu_check() -> int:
             dtb,
             sd_img,
             [
-                b"cat /proc/storage",
-                b"mkdir /data/persist-dir",
-                b"echo 'HATOS_SD_PERSIST_OK_42' > /data/persist-dir/long-filename-test.txt",
-                b"dd if=/bin/hatosctl of=/data/persist-dir/chunk.bin bs=4096 count=4 conv=fsync",
-                b"echo 'temp' > /data/ephemeral.tmp && mv /data/ephemeral.tmp /data/moved.tmp && rm /data/moved.tmp",
-                b"ls /data /data/persist-dir",
-                b"echo BOOT1_STORAGE_DONE",
+                "cat /proc/storage",
+                "mkdir /data/persist-dir",
+                "echo 'HATOS_SD_PERSIST_OK_42' > /data/persist-dir/long-filename-test.txt",
+                "dd if=/bin/hatosctl of=/data/persist-dir/chunk.bin bs=4096 count=4 conv=fsync",
+                "echo 'temp' > /data/ephemeral.tmp && mv /data/ephemeral.tmp /data/moved.tmp && rm /data/moved.tmp",
+                "ls /data /data/persist-dir",
             ],
-            b"BOOT1_STORAGE_DONE",
         )
         if "mounted=true driver=bcm2835-sdhost" not in out1 or "boot_safe_subdir=true" not in out1:
             raise RuntimeError(f"Expected boot-safe SDHOST mount in /proc/storage:\n{out1[-800:]}")
+
+        if "sdhost: part2 is not a legacy ext2 volume (has_journal); trying FAT32" not in out1:
+            raise RuntimeError(f"Expected journaled ext4 refusal:\n{out1[-2500:]}")
 
         # Boot 2 (fresh QEMU on same SD image): verify files survived full power-off & reboot.
         out2 = run_qemu_session(
@@ -203,18 +181,22 @@ def run_qemu_check() -> int:
             dtb,
             sd_img,
             [
-                b"cat /proc/storage",
-                b"cat /data/persist-dir/long-filename-test.txt",
-                b"wc -c /data/persist-dir/chunk.bin",
-                b"ls /data",
-                b"echo BOOT2_STORAGE_DONE",
+                "cat /proc/storage",
+                "cat /data/persist-dir/long-filename-test.txt",
+                "wc -c /data/persist-dir/chunk.bin",
+                "ls /data",
             ],
-            b"BOOT2_STORAGE_DONE",
         )
         if "HATOS_SD_PERSIST_OK_42" not in out2:
             raise RuntimeError(f"Persisted file content missing after reboot:\n{out2[-800:]}")
         if "16384" not in out2:
             raise RuntimeError(f"Persisted 16 KiB multi-cluster file size mismatch:\n{out2[-800:]}")
+
+        with sd_img.open("rb") as card, ext_img.open("rb") as original:
+            card.seek(ext_start)
+            while chunk := original.read(1024 * 1024):
+                if card.read(len(chunk)) != chunk:
+                    raise RuntimeError("Guest modified the journaled ext4 partition")
 
         # Optional host fsck.vfat check on the partition if dosfstools is installed.
         fsck = shutil.which("fsck.vfat") or shutil.which("fsck.fat")
@@ -222,12 +204,19 @@ def run_qemu_check() -> int:
             part_img = Path(tmp) / "part1.img"
             with sd_img.open("rb") as src, part_img.open("wb") as dst:
                 src.seek(2048 * 512)
-                shutil.copyfileobj(src, dst)
+                remaining = ext_start - src.tell()
+                while remaining:
+                    chunk = src.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise RuntimeError("Truncated FAT32 partition")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
             res = subprocess.run([fsck, "-n", str(part_img)], capture_output=True, text=True, check=False)
             if res.returncode != 0:
                 raise RuntimeError(f"fsck.vfat reported issues:\n{res.stdout}\n{res.stderr}")
             print(f"[qemu-storage] fsck.vfat clean: {res.stdout.strip().splitlines()[-1]}")
 
+    print("PASS [qemu]: journaled ext4 untouched across both boots")
     print("PASS [qemu]: BCM2835 SDHOST + MBR/FAT32 /data persisted LFN + 16 KiB multi-cluster files across reboot")
     return 0
 
