@@ -70,6 +70,24 @@ impl Journal {
     }
 }
 
+pub fn import_stage1(manager: &super::services::Manager, path: &std::path::Path) {
+    let records = match std::fs::read_to_string(path) {
+        Ok(records) => records,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            eprintln!("HATOS stage-1 journal: {error}");
+            return;
+        }
+    };
+    if let Err(error) = std::fs::remove_file(path) {
+        eprintln!("HATOS stage-1 journal: {error}");
+        return;
+    }
+    for line in records.lines() {
+        manager.system_event(line);
+    }
+}
+
 pub struct Capture {
     reader: UnixStream,
     stream: &'static str,

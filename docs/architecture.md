@@ -30,7 +30,13 @@ flowchart TD
     Q[QEMU raspi3b / Pi 3 B] --> K[HATOS Rust Kernel Image or Linux fallback + DTB]
     K --> I[Embedded /init: hatos-init PID 1]
     I --> M[Mount procfs, sysfs, devtmpfs, /run tmpfs]
-    M --> T[Load unit graph and select target]
+    M --> RQ{SD root requested?}
+    RQ -->|No, full archive| T[Load unit graph and select target]
+    RQ -->|Yes| P[Mount and validate read-only SD root]
+    P -->|Success| V[Move virtual mounts and pivot root]
+    V --> T
+    RQ -->|No, boot archive| RC[Recovery console]
+    P -->|Failure| RC
     T --> N[network.service: one-shot IPv4]
     N --> D[sshd.service: SSH readiness]
     D --> X[Brush on SSH]
@@ -62,7 +68,7 @@ background worker reads the retained journal and sends syslog over TLS.
 `hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
 `graphical.target`; otherwise the default is `console.target`. SSH depends on
 successful one-shot network configuration. Daemons explicitly notify readiness.
-Mount or configuration failure keeps PID 1 alive without partial service startup.
+An unavailable or invalid SD root starts the recovery console. If the manager cannot start, PID 1 runs a recovery shell directly on the console.
 See [services and targets](services.md) for state transitions and limits.
 
 There is no account database, privilege separation, or cgroup containment yet. Applications inherit root privileges, including SSH

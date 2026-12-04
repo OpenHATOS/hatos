@@ -2683,6 +2683,7 @@ name = "hatos-init"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "hatos-mount",
  "hatos-service",
  "hatos-syslog",
  "libc",

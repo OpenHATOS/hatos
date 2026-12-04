@@ -1,7 +1,9 @@
 mod control;
 mod forward;
 mod journal;
+mod preflight;
 mod process;
+mod root;
 mod services;
 #[expect(
     unsafe_code,
@@ -9,18 +11,87 @@ mod services;
 )]
 mod platform {
     use std::{
-        ffi::{c_char, c_int, c_ulong, c_void},
-        io,
+        ffi::CString,
+        fs, io,
+        os::unix::{ffi::OsStrExt, process::CommandExt},
+        path::Path,
+        process::Command,
+        ptr,
     };
-    unsafe extern "C" {
-        fn mount(
-            source: *const c_char,
-            target: *const c_char,
-            kind: *const c_char,
-            flags: c_ulong,
-            data: *const c_void,
-        ) -> c_int;
+
+    use hatos_mount::{Entry, LinuxPlatform, Platform};
+
+    use super::root::{self, Step};
+
+    fn result(result: libc::c_long) -> io::Result<()> {
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
+
+    pub fn root_step(step: Step, device: &Path, spec: &str, target: &str) -> io::Result<()> {
+        match step {
+            Step::Mount => {
+                fs::create_dir_all(root::ROOT)?;
+                let mut platform = LinuxPlatform::new();
+                platform.check_ext4(device, spec.strip_prefix("LABEL="), true)?;
+                platform.mount(
+                    device,
+                    &Entry {
+                        spec: spec.to_owned(),
+                        target: root::ROOT.into(),
+                        fstype: "ext4".into(),
+                        flags: libc::MS_RDONLY | libc::MS_NOATIME,
+                        data: String::new(),
+                        nofail: false,
+                    },
+                )
+            }
+            Step::Preflight => super::preflight::check(Path::new(root::ROOT), target),
+            Step::Record => {
+                fs::create_dir_all("/run/hatos")?;
+                fs::write(
+                    root::STAGE_LOG,
+                    format!("Root {spec} mounted read-only; preflight passed\n"),
+                )
+            }
+            Step::Move(source, target) => {
+                let from = CString::new(Path::new(source).as_os_str().as_bytes())?;
+                let to = CString::new(Path::new(target).as_os_str().as_bytes())?;
+                // SAFETY: Both C strings outlive mount; MS_MOVE ignores type and data.
+                result(
+                    unsafe {
+                        libc::mount(
+                            from.as_ptr(),
+                            to.as_ptr(),
+                            ptr::null(),
+                            libc::MS_MOVE,
+                            ptr::null(),
+                        )
+                    }
+                    .into(),
+                )
+            }
+            Step::Chdir(path) => std::env::set_current_dir(path),
+            Step::Pivot => {
+                // SAFETY: The syscall reads two static, NUL-terminated pathnames.
+                result(unsafe { libc::syscall(libc::SYS_pivot_root, c".".as_ptr(), c".".as_ptr()) })
+            }
+            // SAFETY: Both unmount paths are static, NUL-terminated strings.
+            Step::Unmount => result(unsafe { libc::umount2(c"/sysroot".as_ptr(), 0) }.into()),
+            Step::Detach => {
+                // SAFETY: The static C string names the stacked old root after pivot.
+                result(unsafe { libc::umount2(c".".as_ptr(), libc::MNT_DETACH) }.into())
+            }
+        }
+    }
+
+    pub fn exec_switched_init() -> io::Error {
+        Command::new("/sbin/init").arg(root::SWITCHED_ARG).exec()
+    }
+
     pub fn mount_virtual_filesystems() -> io::Result<()> {
         for (kind, target) in [
             (c"proc", c"/proc"),
@@ -29,7 +100,7 @@ mod platform {
         ] {
             // SAFETY: All strings are static, NUL-terminated; flags and data are empty.
             if unsafe {
-                mount(
+                libc::mount(
                     kind.as_ptr(),
                     target.as_ptr(),
                     kind.as_ptr(),
@@ -44,7 +115,7 @@ mod platform {
         // Bound the RAM-backed runtime filesystem so usage has a meaningful capacity.
         // SAFETY: All arguments are static C strings; mount reads the size option.
         if unsafe {
-            mount(
+            libc::mount(
                 c"tmpfs".as_ptr(),
                 c"/run".as_ptr(),
                 c"tmpfs".as_ptr(),
@@ -58,7 +129,7 @@ mod platform {
         std::fs::create_dir_all("/dev/pts")?;
         // SAFETY: The devpts source, mount path, filesystem type, and option are static C strings.
         if unsafe {
-            mount(
+            libc::mount(
                 c"devpts".as_ptr(),
                 c"/dev/pts".as_ptr(),
                 c"devpts".as_ptr(),
@@ -144,20 +215,133 @@ fn finish_shutdown(
     poweroff()
 }
 
+fn rescue_console() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/console")
+        .ok()
+}
+
+fn recovery_console(reason: &str, saved_console: Option<std::fs::File>) -> ! {
+    use std::{
+        fs::File,
+        process::{Command, Stdio},
+        time::Duration,
+    };
+
+    fn spawn(console: Option<&File>, program: &str) -> std::io::Result<std::process::Child> {
+        let mut command = Command::new(program);
+        if let Some(file) = console {
+            command.stdin(Stdio::from(file.try_clone()?));
+            command.stdout(Stdio::from(file.try_clone()?));
+            command.stderr(Stdio::from(file.try_clone()?));
+        }
+        command.spawn()
+    }
+
+    let console = saved_console.or_else(rescue_console);
+    loop {
+        eprintln!("HATOS recovery: {reason}; starting the shell directly");
+        match spawn(console.as_ref(), "/bin/hatos-shell") {
+            Ok(mut child) => {
+                if let Err(error) = child.wait() {
+                    eprintln!("HATOS recovery shell: {error}");
+                }
+            }
+            Err(error) => eprintln!("HATOS could not start the recovery shell: {error}"),
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+fn select_root(spec: &str, target: &str) -> Result<(), root::Recovery> {
+    let device = root::root_device(spec).map_err(|error| root::Recovery {
+        error: error.to_string(),
+        undo_errors: Vec::new(),
+    })?;
+    let degraded = root::switch_root(|step| platform::root_step(step, &device, spec, target))?;
+    for error in degraded {
+        eprintln!("HATOS root: {error}; continuing");
+    }
+    // exec returns only on failure. In that case PID 1 can serve the new
+    // root in-process because the kernel has already committed the pivot.
+    eprintln!(
+        "HATOS root: /sbin/init exec failed: {}; continuing in-process",
+        platform::exec_switched_init()
+    );
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    platform::mount_virtual_filesystems()?;
+    let mut switched = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == root::SWITCHED_ARG);
+    if !switched {
+        platform::mount_virtual_filesystems()?;
+    }
+    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
+    let mut target = boot_target(&cmdline);
+    let mut recovery = false;
+    if !switched {
+        if let Some(generation) = boot_option(&cmdline, "hatos.generation=") {
+            eprintln!("HATOS generation {generation}");
+        }
+        let full_system = std::path::Path::new("/etc/hatos/full-system").is_file();
+        match root::boot_plan(&cmdline, full_system) {
+            root::BootPlan::Switch(spec) => {
+                let saved_console = rescue_console();
+                match select_root(spec, target) {
+                    Ok(()) => switched = true,
+                    Err(failure) => {
+                        eprintln!(
+                            "HATOS root {spec} unavailable: {}; starting recovery",
+                            failure.error
+                        );
+                        if !failure.undo_errors.is_empty() {
+                            recovery_console(&failure.undo_errors.join(", "), saved_console);
+                        }
+                        recovery = true;
+                    }
+                }
+            }
+            root::BootPlan::Recovery => {
+                eprintln!("HATOS no hatos.root= on a boot initramfs; starting recovery");
+                recovery = true;
+            }
+            root::BootPlan::Start(requested) => target = requested,
+        }
+    }
+    if switched {
+        eprintln!("HATOS PID 1 running from switched root");
+    }
+    if recovery {
+        target = root::CONSOLE;
+    }
     let directory = std::path::Path::new(hatos_service::RUNTIME);
     let socket = control::bind(directory)?;
     let definitions = hatos_service::load(std::path::Path::new("/etc/hatos/units"))?;
-    let cmdline = std::fs::read_to_string("/proc/cmdline")?;
     if let Some(error) = seed_clock_from(&cmdline, process::seed_clock) {
         eprintln!("HATOS clock: {error}");
     }
-    let target = boot_target(&cmdline);
     let mut manager = services::Manager::new(definitions, directory);
-    manager.activate(target, true)?;
+    if switched {
+        journal::import_stage1(&manager, std::path::Path::new(root::STAGE_LOG));
+    }
+    if let Err(error) = manager.activate(target, true) {
+        if !switched || target == root::CONSOLE {
+            return Err(error.into());
+        }
+        eprintln!("HATOS cannot activate {target}: {error}; starting console.target");
+        target = root::CONSOLE;
+        manager.activate(target, true)?;
+    }
     manager.system_event(&format!("System boot started (target={target})"));
-    let forwarding = start_forwarding(&cmdline, &manager, forward::start);
+    let forwarding = if recovery {
+        None
+    } else {
+        start_forwarding(&cmdline, &manager, forward::start)
+    };
     eprintln!("HATOS system manager PID 1 target={target}");
     loop {
         while let Some((pid, status)) = process::reap()? {
@@ -179,11 +363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 fn main() {
     if let Err(error) = run() {
-        eprintln!("HATOS PID 1 fatal boot error: {error}; refusing partial startup");
-        // PID 1 must never exit, including when configuration or mounts are invalid.
-        loop {
-            std::thread::park();
-        }
+        recovery_console(&format!("PID 1 could not start the manager: {error}"), None);
     }
 }
 #[cfg(test)]

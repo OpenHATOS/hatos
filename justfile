@@ -132,6 +132,10 @@ smoke-ssh-linux: build-linux
 smoke-linux-sd: build-linux
     python3 scripts/smoke-linux-sd.py
 
+# Verify PID 1 switching to a read-only SD root and recovering from an invalid root.
+smoke-linux-root-handoff: build-linux
+    python3 scripts/smoke-linux-sd.py --handoff
+
 # Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle (Linux QEMU).
 smoke-services: build-linux
     python3 scripts/smoke-services.py

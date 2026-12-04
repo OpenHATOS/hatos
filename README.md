@@ -199,6 +199,7 @@ just smoke-ssh       # QEMU Rust kernel full OpenSSH, 128 KiB stdin pipe, TCP/UD
 just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
 just smoke-storage   # QEMU Rust kernel SDHOST + FAT32 /data across 2 boots
 just smoke-linux-sd  # Linux QEMU mounts FAT32 and ext4, then activates swap
+just smoke-linux-root-handoff  # Linux QEMU switches root and tests console recovery
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
@@ -319,7 +320,7 @@ desktop distribution.
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
-- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. The Linux fallback can mount the SD image from its full initramfs. Switching to the SD root during boot remains pending for both kernels.
+- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. The Linux fallback can switch to the read-only SD root in QEMU and start a recovery console if preflight fails. The handoff test uses the full initramfs. The minimal boot archive, automatic persistent data mounts, and Rust-kernel SD-root boot remain pending.
 - The default Rust kernel ignores `O_NOFOLLOW` and resolves directory-relative opens by path string, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))
 - `hgit` checkout and restore are not transactional, and concurrent writers inside the worktree are outside their trust boundary ([#30](https://github.com/kerryhatcher/hatos/issues/30))
 - `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31)); `hatos-logd` does not enforce state directory ownership ([#32](https://github.com/kerryhatcher/hatos/issues/32))

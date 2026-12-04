@@ -42,6 +42,31 @@ The explicit boot argument is `hatos.target=graphical.target`,
 is `console.target`. An explicit target takes precedence. The standard
 [host commands](commands.md) keep working.
 
+## SD root handoff and recovery
+
+PID 1 accepts `hatos.root=LABEL=hatos-root` or a `/dev/...` block path. It
+waits up to ten seconds for the device and mounts the ext4 root read-only at
+`/sysroot`. Before switching, it checks the boot directories, fstab, service
+definitions, and executable files required by the requested target and the
+console. Boot-critical symlinks in the image point to relative paths within the
+root.
+
+PID 1 moves `/dev`, `/proc`, `/sys`, and `/run` into the new root, then
+calls `pivot_root`. If a step fails before the pivot, PID 1 reverses completed
+moves, unmounts the new root, and activates `console.target` from the
+initramfs. If rollback or manager startup fails, PID 1 supervises a shell
+directly using the saved or inherited console descriptors. A full test
+initramfs carries `/etc/hatos/full-system`, so the regular test recipes still
+start the requested target when `hatos.root=` is absent.
+
+After a successful pivot, PID 1 detaches the old initramfs and re-executes
+`/sbin/init --switched-root`. The second stage reuses the virtual mounts and
+imports the early boot record into the service journal. If exec fails, the
+original PID 1 continues in place on the new root.
+
+`just smoke-linux-root-handoff` exercises this path with the Linux fallback and
+a disposable SD image. The normal boot recipes still load the full initramfs.
+
 ## Manage services inside HATOS
 
 Run these in the Console app, a serial shell, or an [SSH session](networking-ssh.md):

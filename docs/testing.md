@@ -619,6 +619,15 @@ label, write to the data volume, and activate the swap partition. The
 test enters the guest over SSH and records Linux serial output in
 `build/linux-sd-smoke.log`.
 
+`just smoke-linux-root-handoff` boots the Linux fallback with
+`hatos.root=LABEL=hatos-root` and checks that PID 1 re-executes from the
+read-only ext4 root. It checks the selected mount in `/proc/1/mountinfo`,
+the root image's generation marker, and the one-time import of the
+stage-1 journal record. A second boot selects the ext4 data partition as
+root to verify preflight rollback and activation of the recovery console.
+The serial logs are `build/linux-root-handoff.log` and
+`build/linux-root-recovery.log`.
+
 `just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
 under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
 verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,

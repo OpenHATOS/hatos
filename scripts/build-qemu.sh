@@ -13,6 +13,7 @@ cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
 dir /etc/hatos 755 0 0
+file /etc/hatos/full-system $root/config/full-system 644 0 0
 dir /etc/hatos/units 755 0 0
 dir /etc/hatos/licenses 755 0 0
 file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
@@ -47,6 +48,7 @@ dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
 dir /proc 755 0 0
 dir /sys 755 0 0
+dir /sysroot 755 0 0
 file /init $root/build/rootfs/init 755 0 0
 LIST
 for applet in "${coreutils_applets[@]}"; do
