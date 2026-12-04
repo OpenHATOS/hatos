@@ -1014,6 +1014,30 @@ mod tests {
         assert!(matches!(receiver.recv().await, Some(ChannelMsg::Signal { signal: crate::Sig::INT })));
     }
 
+    // HATOS: Premature peer CLOSE before confirmation keeps pending protocol and ChannelRef paired.
+    #[tokio::test]
+    async fn peer_close_for_unconfirmed_server_open_preserves_channel_ref() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut handler = ChannelCallbackProbe::default();
+
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        assert!(session.common.is_pending_channel_open(channel));
+        assert!(session.channels.contains_key(&channel));
+
+        let mut confirmation = vec![msg::CHANNEL_OPEN_CONFIRMATION];
+        for x in [channel.0, 100, 1 << 20, 32768] {
+            x.encode(&mut confirmation).unwrap();
+        }
+        session.process_packet(&mut handler, &confirmation).await.unwrap();
+        assert!(session.common.is_established_channel(channel));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Open { .. })));
+    }
+
     #[derive(Default)]
     struct ChannelCallbackProbe {
         exec_called: bool,
@@ -1798,7 +1822,9 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
                 if !self.common.is_established_channel(channel_num) {
-                    self.cleanup_local_channel(channel_num);
+                    if !self.common.is_pending_channel_open(channel_num) {
+                        self.cleanup_local_channel(channel_num);
+                    }
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {

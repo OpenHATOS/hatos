@@ -1932,11 +1932,8 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
                 .ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
         }
-        FileObject::FatFile { .. }
-        | FileObject::Dir {
-            backing: DirBacking::Data,
-            ..
-        } => Ok(()),
+        FileObject::FatFile { .. } => Ok(()),
+        // FAT32 (/data) and synthetic directories have no mutable POSIX mode bits.
         _ => Err(-errno::EINVAL),
     }
 }
