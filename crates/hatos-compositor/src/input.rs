@@ -1,4 +1,5 @@
 //! QEMU USB tablet/keyboard input and compositor-owned Super shortcut.
+use super::latency::{event_time_ns, sanitize_event_ns};
 use super::{HEIGHT, State, WIDTH};
 use std::time::Duration;
 use wayland_server::protocol::{wl_keyboard, wl_pointer};
@@ -55,6 +56,8 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
             }
         }
     } else if kind == 1 && code < 256 {
+        let read_ns = hatos_otel::monotonic_ns();
+        let event_ns = sanitize_event_ns(event_time_ns(&event).unwrap_or(0), read_ns);
         if value == 0 {
             state.held.remove(&code);
         } else {
@@ -63,6 +66,7 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
         // Both Super keys are compositor shortcuts; apps never receive either edge.
         if code == 125 || code == 126 {
             if value == 1 {
+                state.latency.super_pressed(event_ns, read_ns);
                 state.pending_app = Some("launcher".into());
                 if state.focus_app("launcher") {
                     state.pending_app = None;
@@ -75,6 +79,17 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
                 state.suppressed.remove(&code);
             }
             return;
+        }
+        if value != 0
+            && let Some(id) = state.active.clone()
+            && state
+                .windows
+                .get(&id)
+                .is_some_and(|w| !w.keyboards.is_empty())
+        {
+            state
+                .latency
+                .key_delivered(state.serial, event_ns, read_ns, id);
         }
         if let Some(window) = state.active.as_ref().and_then(|id| state.windows.get(id)) {
             for keyboard in &window.keyboards {

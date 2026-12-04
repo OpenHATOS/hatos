@@ -25,6 +25,7 @@ use wayland_server::{
     },
 };
 
+pub mod latency;
 pub mod output;
 use hatos_graphics::{HEIGHT, Rect, WIDTH};
 #[derive(Clone)]
@@ -69,6 +70,8 @@ pub struct State {
     pub suppressed: HashSet<u16>,
     /// Reap passes since the launcher was lost; `Some` while it still needs respawning.
     pub launcher_retry: Option<u32>,
+    /// Pending key and app-switch latency measurements (see [`latency`]).
+    pub latency: latency::Tracker,
 }
 pub fn diagnostic(message: &str) {
     eprintln!("{message}");
@@ -126,6 +129,7 @@ impl State {
                 }
             }
             activate(window, true, self.serial);
+            self.latency.switch_configured(self.serial, next.clone());
             self.damage.push(Rect::FULL);
             diagnostic(&format!("APP FOCUS: {}", window.app));
         }
@@ -385,6 +389,7 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
                         Ok(()) => {
                             presented = true;
                             if state.active.as_ref() == Some(&id) {
+                                state.latency.committed(&id, hatos_otel::monotonic_ns());
                                 state.damage.push(rect);
                             }
                         }
@@ -617,6 +622,9 @@ fn configure_app_command(mut command: std::process::Command, app: &str) -> std::
         .env("HATOS_APP_ID", app)
         .env_remove("NOTIFY_SOCKET")
         .env_remove("HATOS_NOTIFY_SOCKET");
+    if let Some(session) = latency::session() {
+        command.env("HATOS_SESSION_ID", session);
+    }
     command
 }
 /// # Errors
@@ -827,6 +835,17 @@ mod app_id_tests {
         assert!(
             cmd.get_envs()
                 .any(|(k, v)| k == "HATOS_APP_ID" && v == Some(std::ffi::OsStr::new("notes")))
+        );
+    }
+
+    #[test]
+    fn app_command_passes_the_session_id_once_set() {
+        let id = "00112233445566778899aabbccddeeff";
+        crate::latency::set_session(id);
+        let cmd = super::app_command("notes");
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "HATOS_SESSION_ID" && v == Some(std::ffi::OsStr::new(id)))
         );
     }
 }

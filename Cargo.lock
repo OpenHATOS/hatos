@@ -2603,9 +2603,11 @@ version = "0.1.0"
 dependencies = [
  "hatos-apps",
  "hatos-graphics",
+ "hatos-otel",
  "hatos-service",
  "memmap2",
  "proptest",
+ "rustix 1.1.6",
  "tempfile",
  "wayland-client",
  "wayland-protocols",

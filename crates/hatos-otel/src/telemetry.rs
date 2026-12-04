@@ -56,7 +56,7 @@ impl IdGenerator for ForcedIds {
     }
 }
 
-fn rand_bytes<const N: usize>() -> [u8; N] {
+pub(crate) fn rand_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let _ = rustix::rand::getrandom(&mut out, rustix::rand::GetRandomFlags::empty());
     if out == [0; N] {
@@ -125,6 +125,13 @@ impl Telemetry {
     pub fn init_from_proc(service: &'static str) -> Self {
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         Self::init(service, &cmdline, crate::ids::session_from_env())
+    }
+
+    /// Like [`Telemetry::init_from_proc`] with an explicit session (the compositor makes its own).
+    #[must_use]
+    pub fn init_from_proc_with_session(service: &'static str, session: SessionId) -> Self {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        Self::init(service, &cmdline, Some(session))
     }
 
     /// Enable export when the command line has `hatos.otel=`; otherwise disabled.

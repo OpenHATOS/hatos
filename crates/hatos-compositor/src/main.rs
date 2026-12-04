@@ -20,6 +20,24 @@ use std::{
 use wayland_server::Display;
 mod console;
 mod framebuffer;
+/// `EVIOCSCLOCKID`: make evdev timestamps use the clock whose ID is passed.
+const EVIOCSCLOCKID: rustix::ioctl::Opcode = 0x4004_45a0;
+
+/// Ask a device for `CLOCK_MONOTONIC` timestamps (the Linux fallback defaults to realtime).
+/// Failure is fine: timestamps from another clock are replaced by the read time.
+#[expect(
+    unsafe_code,
+    reason = "EVIOCSCLOCKID takes a pointer to a C int; the call is bounded to this one ioctl"
+)]
+fn use_monotonic_timestamps(file: &File) {
+    let clock: std::ffi::c_int = 1;
+    // SAFETY: the opcode is EVIOCSCLOCKID and the argument is a c_int, matching the kernel ABI.
+    let _ = unsafe {
+        let request = rustix::ioctl::Setter::<EVIOCSCLOCKID, std::ffi::c_int>::new(clock);
+        rustix::ioctl::ioctl(file, request)
+    };
+}
+
 fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
     let Ok(entries) = std::fs::read_dir("/dev/input") else {
         return;
@@ -45,6 +63,7 @@ fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
                 name.trim(),
                 entry.path().display()
             ));
+            use_monotonic_timestamps(&file);
             slot.insert(file);
         }
     }
@@ -74,6 +93,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut display = Display::<State>::new()?;
     let handle = display.handle();
     register_globals(&handle);
+    let session = hatos_otel::new_session();
+    hatos_compositor::latency::set_session(&hatos_otel::session_to_hex(&session));
+    let telemetry = hatos_otel::Telemetry::init_from_proc_with_session("hatos-compositor", session);
     let mut state = State {
         pointer: (512.0, 384.0),
         pending_app: Some("launcher".into()),
@@ -133,6 +155,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 output::present(&mut fb.bytes, cache, &state.damage, state.pointer)?;
                 state.cursor_drawn = state.pointer;
+                // Always drain so pending entries do not pile up when export is off.
+                for finished in state.latency.presented(hatos_otel::monotonic_ns()) {
+                    finished.record(&telemetry);
+                }
             }
             state.damage.clear();
         }

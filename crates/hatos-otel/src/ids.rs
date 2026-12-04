@@ -30,6 +30,12 @@ pub(crate) fn parse_session(text: &str) -> Option<SessionId> {
     Some(id)
 }
 
+/// A fresh random session identifier.
+#[must_use]
+pub fn new_session() -> SessionId {
+    crate::telemetry::rand_bytes()
+}
+
 /// Read the session from `HATOS_SESSION_ID` (32 lowercase hex characters).
 #[must_use]
 pub fn session_from_env() -> Option<SessionId> {
@@ -97,6 +103,13 @@ mod tests {
             root_span_id(&s, Flow::Key, 5),
             opentelemetry::trace::SpanId::INVALID
         );
+    }
+
+    #[test]
+    fn new_sessions_differ_and_are_nonzero() {
+        let (a, b) = (new_session(), new_session());
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 16]);
     }
 
     #[test]

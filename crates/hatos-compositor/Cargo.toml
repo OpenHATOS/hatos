@@ -10,8 +10,10 @@ publish = false
 [dependencies]
 hatos-service = { path = "../hatos-service" }
 memmap2 = "0.9"
+rustix = "1"
 hatos-graphics = { path = "../hatos-graphics" }
 hatos-apps = { path = "../hatos-apps" }
+hatos-otel = { path = "../hatos-otel" }
 wayland-server = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["server"] }
 [lints]
