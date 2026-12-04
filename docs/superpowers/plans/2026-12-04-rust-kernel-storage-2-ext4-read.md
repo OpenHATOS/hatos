@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024, `no_std` + `alloc`; host e2fsprogs 1.47.x in tests; QEMU `raspi3b`.
 
-**Plan position:** Plan 1a.2 of 5, PR B2. Shared format and policy: `2026-12-04-rust-kernel-storage.md`. Requires B1. Next: 1a.3.
+**Plan position:** Plan 1a.2 of 5 (revision 5), PR B2. Shared format and policy: `2026-12-04-rust-kernel-storage.md`. Requires B1. Next: 1a.3.
 
 ## Global Constraints
 
@@ -16,6 +16,8 @@
 - A read/write `mount(2)` of ext4 gives `EROFS` in this plan (log `ext4: {label}: read/write needs the journal driver`); a volume with `recover` set gives `EUCLEAN` (`needs journal recovery`). Both change in 1a.3.
 - Every checksum the reader depends on is verified on read: superblock, group descriptor, inode (`i_checksum_lo/hi`), extent block tail, directory leaf tail (`det_checksum`), and the journal superblock when the journal is inspected. A mismatch gives `EUCLEAN` and the log line `ext4: {label}: checksum mismatch in {structure} {number}`; it never panics and never reads outside the partition.
 - The checksum seed is `crc32c(!0, s_uuid)` (`csum_seed` is not in the format).
+- A primary superblock whose checksum fails gives `EUCLEAN` and `ext4: {label}: primary superblock checksum mismatch; run just sd-fsck` (overview persistence contract, Shared Ruling 14). The Rust kernel does not fall back to a backup superblock by itself.
+- **Partition ownership (rev 5, finding C5):** an ext4 `mount` claims its partition in the 1a.1 `OwnerRegistry` (`Free → Fs(FsId)`) before reading anything else; a partition owned by swap or by another filesystem gives `EBUSY`. The claim is released when the filesystem is finalized (1a.4; in this plan, when its last mount and reference are gone).
 - Test fixtures come from the shared helper `kernel-core/tests/common/mod.rs::mkfs(dir, size, label)`, which runs the exact `mke2fs` command line from the overview with `-J size=4` and fails (never skips) when e2fsprogs 1.47.x is missing.
 
 ## Review Focus
@@ -51,7 +53,7 @@
 - `Ext4Fs<D: BlockDevice>::mount(dev, opts: MountOpts) -> Result<Self, i64>`; `label()`, `uuid()`, `statfs()` (`f_type = 0xEF53`); group descriptors (32 bytes; no `64bit`) read once, checksummed and bounds-checked.
 - `MountOpts::parse(data: &str)` accepts `ro`, `norecovery`, `noload`, `errors=remount-ro|continue|panic` (stored; behavior in 1a.3) and `commit=N` (stored), and gives `EINVAL` for anything else.
 
-- [ ] **Step 1: Write the failing tests:** `fixture_masks_match_the_shared_format` (compat `0x0C`, incompat `0x242`, ro_compat `0x46B`, journal incompat `0x10`); `mounts_image_built_with_the_shared_format`; `label_and_uuid_are_read`; `feature_policy_table` (a table of one image per case, made by `mke2fs` options or `debugfs -w -R "feature …"`/`ssv`: `64bit`, `meta_bg`, `inline_data`, `bigalloc`, `quota`, `fast_commit`, `orphan_file`, `gdt_csum` instead of `metadata_csum` → `EINVAL` naming the feature; `dir_index` and `resize_inode` → read-only `Ok`, read/write `EROFS`); `recover_flag_is_euclean_until_journal_support`; `error_state_allows_read_only_only`; `filesystem_larger_than_partition_is_euclean`; `descriptor_pointing_past_the_end_is_euclean`; `unknown_mount_option_is_einval`.
+- [ ] **Step 1: Write the failing tests:** `fixture_masks_match_the_shared_format` (compat `0x0C`, incompat `0x242`, ro_compat `0x46B`, fresh journal incompat `0x0`, overview finding I3); `mounts_image_built_with_the_shared_format`; `label_and_uuid_are_read`; `feature_policy_table` (a table of one image per case, made by `mke2fs` options or `debugfs -w -R "feature …"`/`ssv`: `64bit`, `meta_bg`, `inline_data`, `bigalloc`, `quota`, `fast_commit`, `orphan_file`, `gdt_csum` instead of `metadata_csum` → `EINVAL` naming the feature; `dir_index` and `resize_inode` → read-only `Ok`, read/write `EROFS`); `recover_flag_is_euclean_until_journal_support`; `error_state_allows_read_only_only`; `filesystem_larger_than_partition_is_euclean`; `primary_superblock_checksum_mismatch_is_euclean_with_fsck_hint` (one byte of sector 2 flipped, and separately sector 3 rewritten from an older superblock: `EUCLEAN` and the log line); `descriptor_pointing_past_the_end_is_euclean`; `unknown_mount_option_is_einval`.
 - [ ] **Step 2:** Run `just check-kernel`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `just check-kernel`. Expected: PASS. Linux fallback: `git diff --stat` as in Task 1.
@@ -74,24 +76,24 @@
 ### Task 4: Read-only ext4 backend, exec from any filesystem
 
 **Files:**
-- Modify: `kernel/crates/hatos-kernel/src/vfs/{backend.rs,mod.rs}` (`Backend::Ext4(SpinLock<Ext4Fs<SdPartition>>)`, `FileObject::Ext4File { pathref, ino, offset }`), `kernel/crates/hatos-kernel/src/syscall/fs.rs` (`mount` of `ext4`), `kernel/crates/hatos-kernel/src/sched/mod.rs` (exec through `read_file_bytes` on any backend), `docs/kernel-build.md`, `docs/architecture.md`, `worklog.md`
+- Modify: `kernel/crates/hatos-kernel/src/vfs/{backend.rs,mod.rs}` (`Backend::Ext4(SpinLock<Ext4Fs<SdPartition>>)`, `FileObject::Ext4File { pathref, ino, offset }`), `kernel/crates/hatos-kernel/src/syscall/fs.rs` (`mount` of `ext4`, ownership claim), `kernel/crates/hatos-kernel/src/sched/mod.rs` (exec through `read_file_bytes` on any backend), `crates/hatos-kcheck/{Cargo.toml,src/exec_check.rs,src/sha256.rs}` (dependency `sha2`, pure Rust), `Cargo.lock`, `README.md` (kernel feature list: read-only ext4 and exec from any filesystem; Limits: ext4 is read-only until 1a.3, finding M2), `docs/kernel-build.md`, `docs/architecture.md`, `worklog.md`
 
-**Interfaces (Produces):** `mount(source, target, "ext4", MS_RDONLY|…, data)`: the source must resolve to a `/dev/mmcblk0pN` block node (`ENOTBLK` otherwise); the same partition mounted twice gives `EBUSY`; without `MS_RDONLY` the result is `EROFS` in this plan. `statfs` per backend. `execve` and the Wi-Fi firmware loader read through any backend; `MS_NOEXEC` gives `EACCES`.
+**Interfaces (Produces):** `mount(source, target, "ext4", MS_RDONLY|…, data)`: the source must resolve to a `/dev/mmcblk0pN` block node (`ENOTBLK` otherwise); a partition already owned (the same partition mounted twice, or swap) gives `EBUSY` through the ownership registry; without `MS_RDONLY` the result is `EROFS` in this plan. `statfs` per backend. `execve` and the Wi-Fi firmware loader read through any backend; `MS_NOEXEC` gives `EACCES`.
 
-- [ ] **Step 1: Write the failing tests:** the logic is covered by Tasks 1–3; add `hatos-kcheck exec-check PATH` (host test `exec_check_reports_missing_and_non_elf` with a fake `Sys`), which `execve`s a given binary with `--version`-like arguments and reports the exit status.
-- [ ] **Step 2:** Run `cargo nextest run -p hatos-kcheck`. Expected: FAIL.
+- [ ] **Step 1: Write the failing tests:** the logic is covered by Tasks 1–3; add `hatos-kcheck exec-check PATH` (host test `exec_check_reports_missing_and_non_elf` with a fake `Sys`), which `execve`s a given binary with `--version`-like arguments and reports the exit status, and `hatos-kcheck sha256 PATH` (rev 5, finding I11: the guest has no `sha256sum` applet; host tests `sha256_matches_known_vectors` and `sha256_of_a_file_matches_the_host_sha256sum`), which prints the hex digest.
+- [ ] **Step 2:** Run `cargo nextest run --locked -p hatos-kcheck`. Expected: FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run `just check && just check-kernel && just build-rust-kernel && just smoke-rust-vfs`. Expected: PASS. Linux fallback: `just build-linux && just smoke-linux`.
-- [ ] **Step 5:** Document read-only ext4 mounts and exec from any filesystem in `docs/kernel-build.md` and the kernel row of `docs/architecture.md`; append a worklog entry. Commit: `feat(kernel): mount ext4 read-only and exec from any filesystem`.
+- [ ] **Step 5:** Document read-only ext4 mounts and exec from any filesystem in `docs/kernel-build.md`, the kernel row of `docs/architecture.md`, and the README feature list and Limits; append a worklog entry. Commit: `feat(kernel): mount ext4 read-only and exec from any filesystem`.
 
 ### Task 5: QEMU gate `smoke-rust-ext4-ro`, docs, PR B2
 
 **Files:**
 - Create: `scripts/smoke-rust-ext4-ro.py`
-- Modify: `justfile` (`smoke-rust-ext4-ro: build-rust-kernel` plus the `hatos-image` build), `docs/testing.md`, `docs/commands.md`, `README.md` (kernel feature list; Limits: ext4 read-only until 1a.3), `worklog.md`
+- Modify: `justfile` (`smoke-rust-ext4-ro: build-rust-kernel` plus the `hatos-image` build), `docs/testing.md`, `docs/commands.md`, `worklog.md`
 
-- [ ] **Step 1:** Write the smoke. Fixture root list: `dir /usr 755 0 0`, `dir /usr/bin 755 0 0`, `file /usr/bin/coreutils build/guest-tools/bin/coreutils 755 0 0`, `slink /bin usr/bin 777 0 0`, `file /etc/marker build/fixtures/marker 644 0 0`, and a 3 MiB `file /big build/fixtures/big 644 0 0` whose bytes are `i % 251`; data layout `version 1`, `dir /home 755`; `snapshot=True`. Checks with `GuestShell`: `printf 'LABEL=hatos-root /mnt/r ext4 ro 0 0\n' > /run/t.fstab; hatos-mount /run/t.fstab` rc 0 (brush does the redirection; there is no `mount` applet); `/proc/self/mountinfo` shows `179:2 / /mnt/r ro`; `/mnt/r/bin/coreutils echo exec-from-ext4` prints it; `sha256sum /mnt/r/big` equals the host value; `cat /mnt/r/etc/marker` matches; `touch /mnt/r/x` fails with `Read-only file system`; a read/write mount of p4 fails with `EROFS`; `hatos-kcheck exec-check /mnt/r/bin/coreutils` passes; remount of a tmpfs with `noexec` then exec gives `Permission denied`; `hatosctl poweroff` with `expect_guest_poweroff`. It prints `PASS [qemu]: read-only ext4, checksums, exec from ext4`.
+- [ ] **Step 1:** Write the smoke. Fixture root list: `dir /usr 755 0 0`, `dir /usr/bin 755 0 0`, `file /usr/bin/coreutils build/guest-tools/bin/coreutils 755 0 0`, `slink /bin usr/bin 777 0 0`, `file /etc/marker build/fixtures/marker 644 0 0`, and a 3 MiB `file /big build/fixtures/big 644 0 0` whose bytes are `i % 251`; data layout `version 1`, `dir /home 755`; `snapshot=True`. Checks with `GuestShell`: `printf 'LABEL=hatos-root /mnt/r ext4 ro 0 0\n' > /run/t.fstab; hatos-mount /run/t.fstab` rc 0 (brush does the redirection; there is no `mount` applet); `/proc/self/mountinfo` shows `179:2 / /mnt/r ro`; `/mnt/r/bin/coreutils echo exec-from-ext4` prints it; `hatos-kcheck sha256 /mnt/r/big` equals the host value; `cat /mnt/r/etc/marker` matches; `touch /mnt/r/x` fails with `Read-only file system`; a read/write mount of p4 fails with `EROFS`; `hatos-kcheck exec-check /mnt/r/bin/coreutils` passes; remount of a tmpfs with `noexec` then exec gives `Permission denied`; `hatosctl poweroff` with `expect_guest_poweroff(proc, qmp, serial=log, kernel="rust")`. It prints `PASS [qemu]: read-only ext4, checksums, exec from ext4`.
 - [ ] **Step 2:** Run `just smoke-rust-ext4-ro`. Expected: the PASS line.
 - [ ] **Step 3:** Run `just check && just check-no-c`, `just smoke-rust-vfs`, and the 1a.1 baseline list; Linux fallback `just build-linux && just smoke-linux`.
-- [ ] **Step 4:** Update `docs/testing.md`, `docs/commands.md`, `README.md`; append a worklog entry with the results. Commit: `test(kernel): add the QEMU read-only ext4 gate`.
-- [ ] **Step 5:** Push and open PR B2 "Rust kernel: read-only ext4 and exec from any filesystem". Merge once the required checks pass.
+- [ ] **Step 4:** Update `docs/testing.md` and `docs/commands.md` (the gate); append a worklog entry with the results. Commit: `test(kernel): add the QEMU read-only ext4 gate`.
+- [ ] **Step 5:** Push and open PR B2 "Rust kernel: read-only ext4 and exec from any filesystem". Merge once the required checks pass; quote the SonarCloud result from `gh pr checks`.

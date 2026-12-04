@@ -133,6 +133,8 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
 - The embedded initramfs is **minimal** again (D5): PID 1, the recovery console set and `hatos-mount`. A missing or failed `hatos.root=` starts recovery `console.target`. Initramfs-only workflows (QEMU smokes, the physical Pi bench over UART/netboot) boot a separate full **test initramfs** as an external initrd.
 - A physical card can be written with the guarded `just sd-flash` and checked with `just sd-verify` (D6).
 
+*Revised (2026-12-04, plan 1 rev 5, owner decision D7 and the second Sol review):* the physical card self-boots the HATOS kernel as `kernel8.img` (D7). `just sd-fsck` repairs a staged clone of the image and publishes it atomically; `sd-flash` checks and writes through the opened device fd against an identity token the owner approved. A storage failure after the switch keeps the requested session running without persistent storage, with a launcher banner, instead of isolating a text console; the initramfs recovery console is on `tty1` on Linux and on the serial console on the Rust kernel. `hatos-mount` refuses read/write mounts of volumes with recorded errors or bad superblock checksums on both kernels.
+
 - The host builds the image with a Rust host tool (MBR, FAT32, swap header) plus
   host `mke2fs -d` and `debugfs` for ext4. Host-side C tools are fine; the
   ledger covers only C/C++ that enters the guest.
@@ -153,7 +155,8 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
   Mounting the root is a core mount, so it fits AGENTS.md's PID 1 scope.
 - `/etc/fstab` mounts for `/data`, its binds, `/tmp`, swap and `/boot` come
   from `storage.service`, a oneshot running `hatos-mount`. If it fails for good,
-  PID 1 isolates `console.target`, so a GUI boot still ends at a usable console.
+  the session keeps running degraded (sessions only order after it) and the
+  launcher shows a banner, so a GUI boot never ends at a dead screen (rev 5).
   Core mounts stay inside PID 1.
 - **Swap:** the 1 GiB swap partition (p3), enabled by `storage.service` on
   both kernels. Linking rustc output on 1 GiB RAM needs it.
@@ -348,6 +351,9 @@ initramfs.
    devices and mount table · 1a.2 read-only ext4 · 1a.3 jbd2 journal and writable
    ext4 · 1a.4 storage teardown · 1a.5 swap, reclaim and OOM · 1c. SD-root boot on
    both kernels, physical card flashing (plan 1 Tasks 3–9, PR C).
+   *Revised (plan 1 rev 5):* PR C is split: C1 (plan 1 Tasks 3–5: Linux SD
+   support, switch root with recovery, degraded sessions), C2 (Tasks 6–8: SD-root
+   boot, smokes, documentation audit), D (Task 9: physical card flashing).
    **1d. Rust-kernel userland compatibility (prerequisite of step 3, D4):**
    dynamic loading (`PT_INTERP`, `/lib/ld-musl-aarch64.so.1`) and file-backed
    `mmap`. To be planned separately before step 3; not planned yet.
