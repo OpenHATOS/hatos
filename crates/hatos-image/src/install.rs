@@ -1,0 +1,740 @@
+//! Creating, updating and resetting the SD image under the image lock.
+
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::{FileExt, MetadataExt},
+    path::{Path, PathBuf},
+};
+
+use crate::{
+    EntryKind, check_root_entries, ext4, fat, invalid,
+    lock::{ImageLock, lock_image, lock_open_file},
+    mbr::{PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
+    probe::{DATA_LABEL, check_data_identity_for, probe_data},
+    read_layout, read_list,
+    repair::{PublishFs, RealFs},
+    sparse::{ZeroMode, copy_range, punch},
+    swap::swap_header,
+};
+
+/// What `install` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// A new image was written.
+    Created,
+    /// p1–p3 were rewritten and p4 was kept.
+    Updated,
+    /// The whole image was rebuilt, erasing p4.
+    Reset,
+}
+
+/// What `decide` chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// No image yet.
+    Create,
+    /// A matching image: rewrite p1–p3.
+    Update,
+    /// Rebuild everything.
+    Reset,
+    /// Stop with this message.
+    Refuse(String),
+}
+
+const SD_RESET_HINT: &str =
+    "run `just sd-reset` to rebuild it (this erases /home, /var, /usr/local and /etc/local)";
+
+/// Choose what to do with `existing` (its length and first sector) for an image of `size`.
+#[must_use]
+pub fn decide(existing: Option<(u64, [u8; 512])>, size: u64, reset: bool) -> Plan {
+    match layout(size) {
+        Ok(parts) => decide_with(&parts, existing, size, reset),
+        Err(e) => Plan::Refuse(e.to_string()),
+    }
+}
+
+/// [`decide`] against an explicit partition table (tests use small tables).
+#[must_use]
+pub fn decide_with(
+    parts: &[Partition; 4],
+    existing: Option<(u64, [u8; 512])>,
+    size: u64,
+    reset: bool,
+) -> Plan {
+    let Some((len, sector)) = existing else {
+        return Plan::Create;
+    };
+    if reset {
+        return Plan::Reset;
+    }
+    if decode_mbr(&sector).as_ref() != Some(parts) {
+        return Plan::Refuse(format!(
+            "the existing image's partition table is not the HATOS layout; {SD_RESET_HINT}"
+        ));
+    }
+    if len != size {
+        return Plan::Refuse(format!(
+            "the existing image is {len} bytes, not {size}; {SD_RESET_HINT}"
+        ));
+    }
+    Plan::Update
+}
+
+/// Everything `install` writes, already prepared.
+#[derive(Debug, Clone)]
+pub struct Inputs {
+    /// The `NAME=PATH` boot inputs; they must include `generation`.
+    pub boot_files: Vec<(String, PathBuf)>,
+    /// Prepared p1 (FAT32) image.
+    pub boot: PathBuf,
+    /// Prepared p2 (ext4) image.
+    pub root: PathBuf,
+    /// Prepared p3 (swap) image.
+    pub swap: PathBuf,
+    /// The root `gen_init_cpio` list, validated again here.
+    pub rootfs_list: PathBuf,
+    /// The data layout, validated again here.
+    pub data_layout: PathBuf,
+    /// The data partition's label (`hatos-data` unless a smoke needs another).
+    pub data_label: String,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0_u8; N];
+    let filled = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if filled.is_err() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = nanos.to_le_bytes()[i % 4] ^ u8::try_from(i & 0xff).unwrap_or(0);
+        }
+    }
+    bytes
+}
+
+/// A validated input: the open regular file and the length that was checked.
+/// The write loop reads exactly `len` bytes from this handle, so a file that is
+/// replaced or grows after validation cannot reach beyond its slot.
+#[derive(Debug)]
+pub(crate) struct Slot {
+    pub(crate) file: File,
+    pub(crate) len: u64,
+}
+
+fn open_slot(name: &str, path: &Path, slot: &Partition) -> io::Result<Slot> {
+    let file = File::open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{name} input {}: {e}", path.display())))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(invalid(format!(
+            "{name} input {} is not a regular file",
+            path.display()
+        )));
+    }
+    let len = meta.len();
+    if len > slot.len() {
+        return Err(invalid(format!(
+            "{name} input {} is {len} bytes but its partition holds {} bytes",
+            path.display(),
+            slot.len()
+        )));
+    }
+    Ok(Slot { file, len })
+}
+
+/// The validated boot, root and swap inputs.
+struct Slots {
+    boot: Slot,
+    root: Slot,
+    swap: Slot,
+}
+
+fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<Slots> {
+    if !inputs
+        .boot_files
+        .iter()
+        .any(|(name, _)| name == "generation")
+    {
+        return Err(invalid(
+            "boot inputs must include generation=PATH (the selected kernel's generation file)",
+        ));
+    }
+    fat::check_boot_inputs(&inputs.boot_files)?;
+    let slots = Slots {
+        boot: open_slot("boot", &inputs.boot, &parts[0])?,
+        root: open_slot("root", &inputs.root, &parts[1])?,
+        swap: open_slot("swap", &inputs.swap, &parts[2])?,
+    };
+    check_root_entries(&read_list(&inputs.rootfs_list)?)?;
+    read_layout(&inputs.data_layout)?;
+    Ok(slots)
+}
+
+/// Open and lock `image`. When it does not exist, create and lock a private
+/// file beside it instead; the second value is then the path to publish it at.
+///
+/// HATOS: a new image is built under a private exclusive name and published
+/// with `link(2)` only when it is complete, so no other builder can ever lock
+/// an empty file at the public path, and a failed build removes only its own
+/// private file.
+fn open_locked(image: &Path) -> io::Result<(ImageLock, Option<PathBuf>)> {
+    open_locked_with(image, || {})
+}
+
+/// [`open_locked`] with a hook after the private file is created (tests look
+/// at the public path there).
+pub(crate) fn open_locked_with(
+    image: &Path,
+    after_create: impl FnOnce(),
+) -> io::Result<(ImageLock, Option<PathBuf>)> {
+    match lock_image(image) {
+        Ok(lock) => return Ok((lock, None)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let parent = parent_dir(image);
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(image.file_name().unwrap_or_default());
+    prefix.push(".new-");
+    let (file, private) = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(parent)?
+        .keep()
+        .map_err(|e| e.error)?;
+    after_create();
+    match lock_open_file(file, &private) {
+        Ok(lock) => Ok((lock, Some(image.to_path_buf()))),
+        Err(e) => {
+            let _ = fs::remove_file(&private);
+            Err(e)
+        }
+    }
+}
+
+/// Publish a completed private image at `image`; never replaces a file that
+/// appeared there meanwhile.
+///
+/// HATOS: once the public link exists the image is published and a retry
+/// takes the update path, so a later failure says so and tells a leftover
+/// private name apart from a directory sync whose durability is uncertain.
+pub(crate) fn publish_new(
+    lock: &ImageLock,
+    image: &Path,
+    ops: &mut impl PublishFs,
+) -> io::Result<()> {
+    match ops.link(lock.path(), image) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
+                    image.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+    let published = format!("the new HATOS image is published at {}", image.display());
+    ops.unlink(lock.path()).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{published}, but its private name {} could not be removed ({e})",
+                lock.path().display()
+            ),
+        )
+    })?;
+    let parent = parent_dir(image);
+    ops.fsync_dir(parent).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{published}, but syncing the directory failed ({e}), so durability is uncertain"
+            ),
+        )
+    })
+}
+
+/// HATOS: an interrupted `sd-fsck` publication keeps the pre-repair image at
+/// `.pre-fsck.new-<pid>`, and the next fsck or rollback promotes it. Writing
+/// the image first would let that undo the build, so refuse (the caller holds
+/// the image lock, so no publication is running) and keep the retained image.
+///
+/// The sidecars are named after the image file's own name, so an existing
+/// image is looked up through its resolved path (a symlink operand takes the
+/// lock of its target), and an image with a second hard-linked name is
+/// refused: from that other name its sidecars cannot be found.
+fn refuse_pending_repair(image: &Path, lock: &ImageLock, created: bool) -> io::Result<()> {
+    let real = if created {
+        image.to_path_buf()
+    } else {
+        resolved_image(image, lock)?
+    };
+    let pending = crate::repair::pending_links(&real).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "HATOS image {} refused: its directory {} could not be listed to check for an interrupted sd-fsck ({e}); a build needs read permission there",
+                image.display(),
+                parent_dir(&real).display()
+            ),
+        )
+    })?;
+    if let Some(link) = pending.first() {
+        return Err(invalid(format!(
+            "HATOS image {} refused: an interrupted sd-fsck left the pre-repair image at {}; run just sd-fsck or just sd-fsck-rollback first",
+            image.display(),
+            link.display()
+        )));
+    }
+    let names = if created {
+        1
+    } else {
+        lock.file().metadata()?.nlink()
+    };
+    if names > 1 {
+        return Err(invalid(format!(
+            "HATOS image {} refused: the file has {names} names, so its sd-fsck files cannot be found by name; build through a path with one name",
+            image.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// The real path of the locked image: symlinks resolved, and still naming the
+/// locked inode (a symlink retargeted after the lock is refused).
+fn resolved_image(image: &Path, lock: &ImageLock) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(image)?;
+    let held = lock.file().metadata()?;
+    let now = fs::metadata(&real)?;
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(io::Error::other(format!(
+            "HATOS image {} changed while locking; retry",
+            image.display()
+        )));
+    }
+    Ok(real)
+}
+
+/// Run `body` on the locked image, then publish a new image or remove the
+/// private file of a failed create.
+fn with_image(
+    image: &Path,
+    before_publish: impl FnOnce(),
+    body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
+) -> io::Result<Outcome> {
+    let (lock, publish_to) = open_locked(image)?;
+    let result = refuse_pending_repair(image, &lock, publish_to.is_some())
+        .and_then(|()| body(&lock, publish_to.is_some()))
+        .and_then(|outcome| {
+            if let Some(target) = &publish_to {
+                before_publish();
+                publish_new(&lock, target, &mut RealFs)?;
+            }
+            Ok(outcome)
+        });
+    if result.is_err() && publish_to.is_some() {
+        let _ = lock.unlink_if_still_named();
+    }
+    result
+}
+
+/// Write `slots` (partition, source handle, validated length) into `file`; for
+/// an update each range is punched first so stale bytes are zeroed.
+pub(crate) fn write_slots(
+    file: &File,
+    slots: &[(Partition, &Slot)],
+    punch_first: bool,
+) -> io::Result<()> {
+    for (part, source) in slots {
+        // HATOS: `copy_range` reads past the end of a file as a hole, so an
+        // input that shrank after validation would write a short slot as success.
+        check_not_shrunk(source)?;
+        if punch_first {
+            punch(file, part.offset(), part.len())?;
+        }
+        copy_range(
+            &source.file,
+            0,
+            file,
+            part.offset(),
+            source.len,
+            ZeroMode::Skip,
+        )?;
+        check_not_shrunk(source)?;
+    }
+    Ok(())
+}
+
+fn check_not_shrunk(source: &Slot) -> io::Result<()> {
+    let now = source.file.metadata()?.len();
+    if now < source.len {
+        return Err(invalid(format!(
+            "a prepared input shrank from {} to {now} bytes while it was written",
+            source.len
+        )));
+    }
+    Ok(())
+}
+
+/// What the locked image allows (the fixed order's `decide` step; p4 is probed
+/// later, after every input is validated).
+fn plan_locked(
+    parts: &[Partition; 4],
+    lock: &ImageLock,
+    size: u64,
+    reset: bool,
+    created: bool,
+) -> io::Result<Plan> {
+    let file = lock.file();
+    let len = file.metadata()?.len();
+    // An existing empty image is a truncated one (refused without --reset); only
+    // a file this call created is a fresh create.
+    let existing = if created {
+        None
+    } else {
+        let mut sector = [0_u8; 512];
+        let n = usize::try_from(len.min(SECTOR)).unwrap_or(512);
+        file.read_exact_at(&mut sector[..n], 0)?;
+        Some((len, sector))
+    };
+    let plan = decide_with(parts, existing, size, reset);
+    if let Plan::Refuse(message) = &plan {
+        return Err(invalid(format!(
+            "HATOS image {} refused: {message}",
+            lock.path().display()
+        )));
+    }
+    Ok(plan)
+}
+
+/// For an update, probe and check p4 (refusal stops here; warnings print).
+fn probe_for_update(
+    parts: &[Partition; 4],
+    lock: &ImageLock,
+    plan: &Plan,
+    data_label: &str,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<()> {
+    if *plan != Plan::Update {
+        return Ok(());
+    }
+    let id = probe_data(lock.file(), &parts[3])?;
+    match check_data_identity_for(&id, &parts[3], data_label) {
+        Ok(Some(warning)) => warn(&warning.to_string()),
+        Ok(None) => {}
+        Err(refusal) => {
+            return Err(invalid(format!(
+                "HATOS image {} refused: {refusal}",
+                lock.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the inputs, probe p4 for an update (unless the caller did, with
+/// `probe` false), build p4 when the plan needs it, and write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lock, plan, inputs and warning sink all come from the caller"
+)]
+fn write_locked(
+    parts: &[Partition; 4],
+    lock: &ImageLock,
+    plan: &Plan,
+    probe: bool,
+    size: u64,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Outcome> {
+    let file = lock.file();
+    let slots = validate_inputs(parts, inputs)?;
+    if probe {
+        probe_for_update(parts, lock, plan, &inputs.data_label, warn)?;
+    }
+    match plan {
+        Plan::Update => {
+            // p4 is not in the list the write loop receives.
+            write_slots(
+                file,
+                &[
+                    (parts[0], &slots.boot),
+                    (parts[1], &slots.root),
+                    (parts[2], &slots.swap),
+                ],
+                true,
+            )?;
+            file.sync_all()?;
+            Ok(Outcome::Updated)
+        }
+        Plan::Create | Plan::Reset => {
+            let data_path = make_data()?;
+            let data = open_slot("data", &data_path, &parts[3])?;
+            file.set_len(0)?;
+            file.set_len(size)?;
+            file.write_all_at(&encode_mbr(parts, u32::from_le_bytes(random::<4>())), 0)?;
+            write_slots(
+                file,
+                &[
+                    (parts[0], &slots.boot),
+                    (parts[1], &slots.root),
+                    (parts[2], &slots.swap),
+                    (parts[3], &data),
+                ],
+                false,
+            )?;
+            file.sync_all()?;
+            Ok(if *plan == Plan::Reset {
+                Outcome::Reset
+            } else {
+                Outcome::Created
+            })
+        }
+        Plan::Refuse(_) => unreachable!("refusals return before the write"),
+    }
+}
+
+/// Install the prepared inputs into `image` as described in the module docs,
+/// against an explicit partition table, reporting warnings through `warn`.
+///
+/// Fixed order: lock → read the existing MBR and length → [`decide_with`] →
+/// validate every input and list → for an update, probe and check p4 → for a
+/// create or reset, build the data partition → write → for a new image,
+/// publish it at `image`. An update writes p1–p3 only: the write loop never
+/// receives p4.
+///
+/// # Errors
+/// A held lock, a refusal, an invalid input, or an I/O error.
+pub fn install_with(
+    parts: &[Partition; 4],
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Outcome> {
+    install_with_hook(parts, image, size, reset, inputs, make_data, warn, || {})
+}
+
+/// [`install_with`] with a hook just before a new image is published (tests
+/// create the public name there).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install_with's arguments plus the test hook"
+)]
+pub(crate) fn install_with_hook(
+    parts: &[Partition; 4],
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+    before_publish: impl FnOnce(),
+) -> io::Result<Outcome> {
+    check_label(&inputs.data_label)?;
+    with_image(image, before_publish, |lock, created| {
+        let plan = plan_locked(parts, lock, size, reset, created)?;
+        write_locked(parts, lock, &plan, true, size, inputs, make_data, warn)
+    })
+}
+
+/// The longest label ext4 stores (`s_volume_name`).
+const MAX_LABEL_BYTES: usize = 16;
+
+/// HATOS: mke2fs truncates a longer label, and the truncated volume would
+/// then fail the identity check on every update.
+fn check_label(label: &str) -> io::Result<()> {
+    if label.len() > MAX_LABEL_BYTES {
+        return Err(invalid(format!(
+            "data label {label:?} is {} bytes; an ext4 label holds at most {MAX_LABEL_BYTES} bytes",
+            label.len()
+        )));
+    }
+    Ok(())
+}
+
+/// [`install_with`] for the real 32 GiB layout, printing warnings to stderr.
+///
+/// # Errors
+/// As [`install_with`], plus an unsupported `size`.
+pub fn install(
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<Outcome> {
+    let parts = layout(size)?;
+    install_with(&parts, image, size, reset, inputs, make_data, &mut |w| {
+        eprintln!("HATOS warning: {w}");
+    })
+}
+
+/// The arguments of `hatos-image build`.
+#[derive(Debug, Clone)]
+pub struct BuildArgs {
+    /// The image to create or update.
+    pub image: PathBuf,
+    /// The root `gen_init_cpio` list.
+    pub rootfs_list: PathBuf,
+    /// The data layout file.
+    pub data_layout: PathBuf,
+    /// `NAME=PATH` boot inputs.
+    pub boot_files: Vec<(String, PathBuf)>,
+    /// Rebuild everything, erasing p4.
+    pub reset: bool,
+    /// The data partition's label.
+    pub data_label: String,
+}
+
+impl BuildArgs {
+    /// Defaults for everything except the three required paths.
+    #[must_use]
+    pub fn new(image: PathBuf, rootfs_list: PathBuf, data_layout: PathBuf) -> Self {
+        Self {
+            image,
+            rootfs_list,
+            data_layout,
+            boot_files: Vec::new(),
+            reset: false,
+            data_label: DATA_LABEL.to_owned(),
+        }
+    }
+}
+
+/// Build every slot image next to the image and install them.
+///
+/// The image lock is taken first and held to the end, so a refusal (a held
+/// lock, a foreign partition table or, for an update, a refused p4) costs no
+/// build; the lists and boot inputs are validated before p4 is probed. The slot
+/// images are temporary files beside the image, never in `/tmp`. A new image
+/// is built under a private name and published only when complete.
+///
+/// # Errors
+/// Missing `e2fsprogs`, an invalid input, a held lock, a refusal, or an I/O error.
+pub fn run_build(
+    args: &BuildArgs,
+    parts: &[Partition; 4],
+    size: u64,
+    journal_mib: u32,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Outcome> {
+    ext4::check_tools()?;
+    let work_dir = args
+        .image
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    check_label(&args.data_label)?;
+    fs::create_dir_all(work_dir)?;
+    with_image(
+        &args.image,
+        || {},
+        |lock, created| {
+            let plan = plan_locked(parts, lock, size, args.reset, created)?;
+            build_and_write(args, parts, size, journal_mib, work_dir, lock, &plan, warn)
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the lock, plan and warning sink all come from run_build"
+)]
+fn build_and_write(
+    args: &BuildArgs,
+    parts: &[Partition; 4],
+    size: u64,
+    journal_mib: u32,
+    work_dir: &Path,
+    lock: &ImageLock,
+    plan: &Plan,
+    warn: &mut dyn FnMut(&str),
+) -> io::Result<Outcome> {
+    let root_entries = read_list(&args.rootfs_list)?;
+    check_root_entries(&root_entries)?;
+    let data_layout = read_layout(&args.data_layout)?;
+    if !args.boot_files.iter().any(|(n, _)| n == "generation") {
+        return Err(invalid(
+            "boot inputs must include generation=PATH (the selected kernel's generation file)",
+        ));
+    }
+    // HATOS: boot names and sources are checked before p4 is probed, so a
+    // p4 warning or refusal never hides an input error.
+    fat::check_boot_inputs(&args.boot_files)?;
+    // HATOS: an update's p4 refusal comes before any slot image is built.
+    probe_for_update(parts, lock, plan, &args.data_label, warn)?;
+    note_slot_build();
+    let work = tempfile::Builder::new()
+        .prefix(".hatos-image-")
+        .tempdir_in(work_dir)?;
+    let boot = work.path().join("boot.img");
+    let root = work.path().join("root.img");
+    let swap = work.path().join("swap.img");
+    fat::write_fat32(&boot, parts[0].len(), "HATOS-BOOT", &args.boot_files)?;
+    ext4::make_ext4(
+        &root_entries,
+        &root,
+        parts[1].len(),
+        "hatos-root",
+        journal_mib,
+    )?;
+    {
+        let file = File::create(&swap)?;
+        file.set_len(parts[2].len())?;
+        debug_assert_eq!(parts[2].kind, PartKind::LinuxSwap);
+        file.write_all_at(
+            &swap_header(parts[2].len(), "hatos-swap", random::<16>()),
+            0,
+        )?;
+    }
+    let data_entries: Vec<_> = data_layout.dirs;
+    let inputs = Inputs {
+        boot_files: args.boot_files.clone(),
+        boot,
+        root,
+        swap,
+        rootfs_list: args.rootfs_list.clone(),
+        data_layout: args.data_layout.clone(),
+        data_label: args.data_label.clone(),
+    };
+    let data_path = work.path().join("data.img");
+    let label = args.data_label.clone();
+    let p4_len = parts[3].len();
+    let make_data = move || {
+        debug_assert!(data_entries.iter().all(|e| e.kind == EntryKind::Dir));
+        ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
+        Ok(data_path)
+    };
+    write_locked(parts, lock, plan, false, size, &inputs, make_data, warn)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SLOT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count slot-image builds on this thread (tests check refusals cost none).
+fn note_slot_build() {
+    #[cfg(test)]
+    SLOT_BUILDS.with(|n| n.set(n.get() + 1));
+}
+
+/// How many times this thread started building slot images.
+#[cfg(test)]
+pub(crate) fn slot_builds() -> u64 {
+    SLOT_BUILDS.with(std::cell::Cell::get)
+}

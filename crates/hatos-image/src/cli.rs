@@ -1,0 +1,320 @@
+//! The `hatos-image` command line, as a library so it is tested in process.
+
+use std::{
+    ffi::{OsStr, OsString},
+    fs::OpenOptions,
+    io::{self, Write},
+    os::unix::{ffi::OsStrExt, fs::FileExt},
+    path::PathBuf,
+    time::Duration,
+};
+
+use crate::{
+    ext4::JOURNAL_MIB,
+    install::{BuildArgs, Outcome, run_build},
+    lock::lock_image,
+    mbr::{IMAGE_BYTES, decode_mbr, layout},
+    probe::{probe_data, read_generation_of},
+    repair::{RepairMode, RepairOutcome, extract_partition, fsck_real},
+    testing::{CorruptOp, corrupt_for_test},
+};
+
+/// The usage text.
+pub const USAGE: &str = "usage:
+  hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
+  hatos-image fsck --image P [--check | --rollback]
+  hatos-image extract --image P --part N --out F
+  hatos-image probe --image P [--p1-only]
+  hatos-image lock --image P --hold-seconds N
+  hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
+
+/// The options that take a value; every other `--` word is a switch.
+const VALUE_OPTIONS: [&str; 9] = [
+    "--image",
+    "--rootfs-list",
+    "--data-layout",
+    "--boot",
+    "--data-label",
+    "--part",
+    "--out",
+    "--hold-seconds",
+    "--debugfs-script",
+];
+
+/// Command-line arguments, read in one pass: each option is paired with its
+/// value as it is met, so a value that looks like an option (`--out --part`)
+/// is never read as one. Operands stay OS strings (paths need not be UTF-8).
+pub struct Args {
+    /// `(option, value)` in command-line order; switches and stray words have no value.
+    items: Vec<(OsString, Option<OsString>)>,
+    /// The first option that ended without its value.
+    missing: Option<String>,
+}
+
+impl Args {
+    /// Read the arguments after the command name.
+    #[must_use]
+    pub fn new<I, S>(rest: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let mut items = Vec::new();
+        let mut missing = None;
+        let mut words = rest.into_iter().map(Into::into);
+        while let Some(word) = words.next() {
+            if VALUE_OPTIONS.iter().any(|o| word == *o) {
+                match words.next() {
+                    Some(value) => items.push((word, Some(value))),
+                    None => missing = missing.or(Some(word.to_string_lossy().into_owned())),
+                }
+            } else {
+                items.push((word, None));
+            }
+        }
+        Self { items, missing }
+    }
+
+    pub(crate) fn value_os(&mut self, flag: &str) -> io::Result<Option<OsString>> {
+        if self.missing.as_deref() == Some(flag) {
+            return Err(usage(&format!("{flag} needs a value")));
+        }
+        let Some(at) = self
+            .items
+            .iter()
+            .position(|(f, v)| v.is_some() && f == flag)
+        else {
+            return Ok(None);
+        };
+        Ok(self.items.remove(at).1)
+    }
+
+    pub(crate) fn value(&mut self, flag: &str) -> io::Result<Option<String>> {
+        self.value_os(flag)?
+            .map(|v| {
+                v.into_string()
+                    .map_err(|v| usage(&format!("{flag} {} is not valid UTF-8", v.display())))
+            })
+            .transpose()
+    }
+
+    fn values_os(&mut self, flag: &str) -> io::Result<Vec<OsString>> {
+        let mut all = Vec::new();
+        while let Some(v) = self.value_os(flag)? {
+            all.push(v);
+        }
+        Ok(all)
+    }
+
+    pub(crate) fn flag(&mut self, flag: &str) -> bool {
+        let before = self.items.len();
+        self.items.retain(|(f, v)| v.is_some() || f != flag);
+        self.items.len() != before
+    }
+
+    pub(crate) fn required(&mut self, flag: &str) -> io::Result<PathBuf> {
+        self.value_os(flag)?
+            .map(PathBuf::from)
+            .ok_or_else(|| usage(&format!("{flag} is required")))
+    }
+
+    pub(crate) fn number<T: std::str::FromStr>(&mut self, flag: &str) -> io::Result<T> {
+        self.value(flag)?
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| usage(&format!("{flag} N is required")))
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        if let Some(flag) = self.missing {
+            return Err(usage(&format!("{flag} needs a value")));
+        }
+        if self.items.is_empty() {
+            return Ok(());
+        }
+        let rest: Vec<String> = self
+            .items
+            .iter()
+            .flat_map(|(f, v)| std::iter::once(f).chain(v))
+            .map(|w| w.to_string_lossy().into_owned())
+            .collect();
+        Err(usage(&format!("unexpected arguments: {}", rest.join(" "))))
+    }
+}
+
+fn usage(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{message}\n{USAGE}"))
+}
+
+/// Run one command, writing its report to `out` and its warnings to `err`.
+///
+/// # Errors
+/// Any failure of the command; the caller prints it and exits non-zero.
+pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+    match command {
+        "build" => cmd_build(args, out, err),
+        "fsck" => cmd_fsck(args, out, err),
+        "extract" => cmd_extract(args),
+        "probe" => cmd_probe(args, out),
+        "lock" => cmd_lock(args, out),
+        "corrupt-for-test" => cmd_corrupt(args),
+        other => Err(usage(&format!("unknown command {other:?}"))),
+    }
+}
+
+fn cmd_build(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+    let mut build = BuildArgs::new(
+        args.required("--image")?,
+        args.required("--rootfs-list")?,
+        args.required("--data-layout")?,
+    );
+    for item in args.values_os("--boot")? {
+        // HATOS: split NAME=PATH as bytes, so PATH may be any OS string.
+        let bytes = item.as_bytes();
+        let at = bytes
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or_else(|| usage(&format!("--boot wants NAME=PATH, got {}", item.display())))?;
+        let name = std::str::from_utf8(&bytes[..at]).map_err(|_| {
+            usage(&format!(
+                "--boot name in {} is not valid UTF-8",
+                item.display()
+            ))
+        })?;
+        build.boot_files.push((
+            name.to_owned(),
+            PathBuf::from(OsStr::from_bytes(&bytes[at + 1..])),
+        ));
+    }
+    build.reset = args.flag("--reset");
+    if let Some(label) = args.value("--data-label")? {
+        build.data_label = label;
+    }
+    args.finish()?;
+    let parts = layout(IMAGE_BYTES)?;
+    let mut warnings = Vec::new();
+    let outcome = run_build(&build, &parts, IMAGE_BYTES, JOURNAL_MIB, &mut |w| {
+        warnings.push(w.to_owned());
+    })?;
+    for w in warnings {
+        writeln!(err, "HATOS warning: {w}")?;
+    }
+    writeln!(
+        out,
+        "{}",
+        match outcome {
+            Outcome::Created => "HATOS image created",
+            Outcome::Updated => "HATOS image updated (data partition kept)",
+            Outcome::Reset => "HATOS image reset (data partition erased)",
+        }
+    )
+}
+
+fn cmd_fsck(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+    let image = args.required("--image")?;
+    let check = args.flag("--check");
+    let rollback = args.flag("--rollback");
+    args.finish()?;
+    let mode = match (check, rollback) {
+        (false, false) => RepairMode::Repair,
+        (true, false) => RepairMode::Check,
+        (false, true) => RepairMode::Rollback,
+        (true, true) => return Err(usage("--check and --rollback exclude each other")),
+    };
+    match fsck_real(&image, mode)? {
+        RepairOutcome::Repaired { checker_exit } => writeln!(
+            out,
+            "HATOS image repaired (e2fsck exit {checker_exit}); the original is kept as {}.pre-fsck",
+            image.display()
+        ),
+        RepairOutcome::Checked {
+            checker_exit,
+            notice,
+        } => {
+            if let Some(notice) = notice {
+                writeln!(err, "HATOS {notice}")?;
+            }
+            writeln!(
+                out,
+                "HATOS data partition check finished (e2fsck exit {checker_exit})"
+            )?;
+            if checker_exit == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "e2fsck -fn exited {checker_exit}; run just sd-fsck to repair it"
+                )))
+            }
+        }
+        RepairOutcome::RolledBack => writeln!(
+            out,
+            "HATOS image restored from {}.pre-fsck",
+            image.display()
+        ),
+    }
+}
+
+fn cmd_extract(mut args: Args) -> io::Result<()> {
+    let image = args.required("--image")?;
+    let part: usize = args.number("--part")?;
+    let out = args.required("--out")?;
+    args.finish()?;
+    let file = OpenOptions::new().read(true).open(&image)?;
+    extract_partition(&file, part, &out)
+}
+
+fn cmd_probe(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let image = args.required("--image")?;
+    let p1_only = args.flag("--p1-only");
+    args.finish()?;
+    let file = OpenOptions::new().read(true).open(&image)?;
+    if p1_only {
+        return writeln!(out, "generation={}", read_generation_of(&file)?);
+    }
+    let mut sector = [0_u8; 512];
+    file.read_exact_at(&mut sector, 0)?;
+    let parts = decode_mbr(&sector)
+        .ok_or_else(|| io::Error::other("image has no HATOS partition table"))?;
+    let id = probe_data(&file, &parts[3])?;
+    writeln!(out, "label={}", id.label)?;
+    writeln!(out, "blocks={}", id.blocks)?;
+    writeln!(out, "block_size={}", id.block_size)?;
+    writeln!(out, "state={:?}", id.state)?;
+    writeln!(
+        out,
+        "compat=0x{:x} incompat=0x{:x} ro_compat=0x{:x}",
+        id.masks.compat, id.masks.incompat, id.masks.ro_compat
+    )?;
+    writeln!(out, "journal_incompat=0x{:x}", id.masks.journal_incompat)?;
+    writeln!(out, "generation={}", read_generation_of(&file)?)
+}
+
+fn cmd_lock(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let image = args.required("--image")?;
+    let seconds: u64 = args.number("--hold-seconds")?;
+    args.finish()?;
+    let _lock = lock_image(&image)?;
+    writeln!(out, "HATOS image locked")?;
+    out.flush()?;
+    std::thread::sleep(Duration::from_secs(seconds));
+    Ok(())
+}
+
+fn cmd_corrupt(mut args: Args) -> io::Result<()> {
+    let image = args.required("--image")?;
+    if args.value("--part")?.as_deref() != Some("4") {
+        return Err(usage("--part 4 is required"));
+    }
+    let op = if args.flag("--error-state") {
+        CorruptOp::ErrorState
+    } else if args.flag("--tear-superblock") {
+        CorruptOp::TearSuperblock
+    } else if args.flag("--grow-blocks") {
+        CorruptOp::GrowBlocks
+    } else if let Some(script) = args.value_os("--debugfs-script")? {
+        CorruptOp::DebugfsScript(PathBuf::from(script))
+    } else {
+        return Err(usage("one corruption option is required"));
+    };
+    args.finish()?;
+    corrupt_for_test(&image, &op)
+}
