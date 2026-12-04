@@ -1092,3 +1092,46 @@ Completed all 4 Section 1 items from `todo.txt` on topic branch `kernel-todo`:
   - Added `scripts/install-pi3-sd.py` and `just install-pi3-sd` staging
     `kernel8.img` (`Image-slim`), `initramfs.cpio`, `config.txt`, and `cmdline.txt`,
     and verified standalone `kernel8.img` + `-initrd initramfs.cpio` boot in QEMU.
+
+
+---
+
+## 2026-12-04 02:59 EST — Phase 2: Thermal Scaling, 40-Pin GPIO/I2C/SPI Peripherals, & VCHIQ HDMI Audio
+
+Completed 3 Section 2 items from `todo.txt` on topic branch `kernel-todo`:
+
+- **Thermal Throttling & Dynamic Frequency Scaling (`kernel-core/src/thermal.rs`, `drivers/thermal.rs`, `drivers/mailbox.rs`, `sched/mod.rs`, `vfs/mod.rs`):**
+  - Added pure hysteresis governor (`ThermalPolicy` with `75/80/85 °C` thresholds
+    and `3 °C` hysteresis band, scaling between `min_hz` from
+    `TAG_GET_MIN_CLOCK_RATE` and `max_hz`).
+  - Wired `drivers::thermal::init()` at boot, rate-limited `poll_periodic()`
+    (2 s interval via CNTPCT uptime) in the idle scheduler loop, and
+    `/proc/thermal` status reporting (`temp_mc`, `state`, `arm_hz`, `target_hz`,
+    `peak_mc`, `throttles`).
+- **40-Pin GPIO / I2C / SPI Peripherals (`kernel-core/src/periph.rs`, `drivers/{gpio,i2c,spi}.rs`, `vfs/mod.rs`, `syscall/fs.rs`):**
+  - Added Linux chardev ABI structs/ioctls (`GPIO_GET_CHIPINFO_IOCTL`,
+    `GPIO_GET_LINEINFO_IOCTL`, `I2C_SLAVE`/`I2C_SLAVE_FORCE`, `SPI_IOC_*`),
+    header pin guard (`is_header_gpio_allowed`: `2..=27` excluding PL011 UART
+    `14..=15` and internal SoC pins `>= 28`), and `bsc_divider`/`spi_divider`
+    helpers.
+  - Implemented BCM2837 BSC1 I2C (`/dev/i2c-1` at `0x3f80_4000`, `100 kHz`),
+    BCM2837 SPI0 (`/dev/spidev0.0` at `0x3f20_4000`, `1 MHz` full-duplex), and
+    `/dev/gpiochip0` text commands (`in`, `out`, `pull`), plus `/proc/{gpio,i2c,spi}`.
+- **HDMI Digital Audio over VCHIQ `"AUDS"` (`kernel-core/src/vchiq_mmal.rs`, `drivers/hdmi_audio.rs`, `drivers/audio.rs`, `vfs/mod.rs`):**
+  - Added BCM2835 VCHIQ `"AUDS"` wire-message builders (`OPEN`, `CONFIG`,
+    `CONTROL`, `START`, `WRITE`) and reply parser (`parse_auds_reply`) with host
+    unit tests.
+  - Added `drivers/hdmi_audio.rs` exposing `/dev/audio-hdmi` (`48 kHz` stereo
+    16-bit PCM over VCHIQ bulk TX) and an `hdmi_audio` diagnostic line in
+    `/proc/audio`, degrading cleanly (`ready=false`) when VideoCore VCHIQ is
+    absent (QEMU). Note: physical Pi 3 B HDMI `"AUDS"` playback, physical I2C/SPI
+    wire transfers, and `>75 °C` thermal step-down remain untested on silicon.
+- **Verification:**
+  - `just check`: 0 failures across all userspace crates and 30/30 `kernel-core`
+    unit tests (`thermal`, `periph`, `auds`).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh`, `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    and `just smoke-rust-hid`: all passed in QEMU.
+  - Live QEMU probe verified `/proc/{thermal,gpio,i2c,spi,audio}`, `/dev`
+    nodes (`gpiochip0`, `i2c-1`, `spidev0.0`), and writing `out 17 1` → `in 17`
+    to `/dev/gpiochip0` reflected live in `/proc/gpio`.

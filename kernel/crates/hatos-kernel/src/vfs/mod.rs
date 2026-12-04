@@ -214,8 +214,18 @@ pub enum FileObject {
         offset: usize,
     },
     Audio,
+    HdmiAudio,
     Wifi,
     Video,
+    GpioChip,
+    I2c {
+        addr: u16,
+    },
+    Spi {
+        mode: u8,
+        speed_hz: u32,
+        bits: u8,
+    },
     Evdev {
         index: u8,
     },
@@ -296,7 +306,11 @@ impl Drop for FileObject {
             | Self::Tty1
             | Self::Framebuffer { .. }
             | Self::Audio
+            | Self::HdmiAudio
             | Self::Wifi
+            | Self::GpioChip
+            | Self::I2c { .. }
+            | Self::Spi { .. }
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::FatFile { .. }
@@ -754,6 +768,26 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "wifi".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 16,
+                name: "thermal".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 17,
+                name: "gpio".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 18,
+                name: "i2c".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 19,
+                name: "spi".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -820,6 +854,54 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/storage" {
         let data = drivers::sdhost::status_text().into_bytes();
         let stat = synthetic_stat(12, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/thermal" {
+        let data = drivers::thermal::status_text().into_bytes();
+        let stat = synthetic_stat(16, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/gpio" {
+        let data = drivers::gpio::status_text().into_bytes();
+        let stat = synthetic_stat(17, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/i2c" {
+        let data = drivers::i2c::status_text().into_bytes();
+        let stat = synthetic_stat(18, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/spi" {
+        let data = drivers::spi::status_text().into_bytes();
+        let stat = synthetic_stat(19, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -1002,6 +1084,13 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            if drivers::hdmi_audio::is_ready() {
+                entries.push(DirEntry {
+                    ino: 16,
+                    name: "audio-hdmi".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if drivers::cyw43::is_ready() {
                 entries.push(DirEntry {
                     ino: 11,
@@ -1013,6 +1102,25 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                 entries.push(DirEntry {
                     ino: 12,
                     name: "video0".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            entries.push(DirEntry {
+                ino: 13,
+                name: "gpiochip0".into(),
+                kind: d_type::DT_CHR,
+            });
+            if drivers::i2c::is_ready() {
+                entries.push(DirEntry {
+                    ino: 14,
+                    name: "i2c-1".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            if drivers::spi::is_ready() {
+                entries.push(DirEntry {
+                    ino: 15,
+                    name: "spidev0.0".into(),
                     kind: d_type::DT_CHR,
                 });
             }
@@ -1077,7 +1185,22 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
             drivers::audio::reset_stream();
             Ok(OpenFile::new(FileObject::Audio, flags))
         }
+        "/audio-hdmi" if drivers::hdmi_audio::is_ready() => {
+            Ok(OpenFile::new(FileObject::HdmiAudio, flags))
+        }
         "/wifi" if drivers::cyw43::is_ready() => Ok(OpenFile::new(FileObject::Wifi, flags)),
+        "/gpiochip0" => Ok(OpenFile::new(FileObject::GpioChip, flags)),
+        "/i2c-1" if drivers::i2c::is_ready() => {
+            Ok(OpenFile::new(FileObject::I2c { addr: 0 }, flags))
+        }
+        "/spidev0.0" if drivers::spi::is_ready() => Ok(OpenFile::new(
+            FileObject::Spi {
+                mode: 0,
+                speed_hz: 1_000_000,
+                bits: 8,
+            },
+            flags,
+        )),
         "/input" => {
             let mut entries = Vec::from([
                 DirEntry {
@@ -1228,6 +1351,38 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                     file_mode::S_IFREG | 0o444,
                     data.len(),
                 ))
+            } else if sub == "/thermal" {
+                let data = drivers::thermal::status_text();
+                Ok(synthetic_stat(
+                    16,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/gpio" {
+                let data = drivers::gpio::status_text();
+                Ok(synthetic_stat(
+                    17,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/i2c" {
+                let data = drivers::i2c::status_text();
+                Ok(synthetic_stat(
+                    18,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/spi" {
+                let data = drivers::spi::status_text();
+                Ok(synthetic_stat(
+                    19,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
             } else {
                 let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
                 Ok(synthetic_stat(
@@ -1297,6 +1452,11 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                 st.st_rdev = (14 << 8) | 4;
                 Ok(st)
             }
+            "/audio-hdmi" if drivers::hdmi_audio::is_ready() => {
+                let mut st = synthetic_stat(16, 5, file_mode::S_IFCHR | 0o666, 0);
+                st.st_rdev = (14 << 8) | 5;
+                Ok(st)
+            }
             "/wifi" if drivers::cyw43::is_ready() => {
                 let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
                 st.st_rdev = (10 << 8) | 0xc8;
@@ -1305,6 +1465,21 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/video0" if drivers::mmal::is_ready() => {
                 let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
                 st.st_rdev = 81 << 8;
+                Ok(st)
+            }
+            "/gpiochip0" => {
+                let mut st = synthetic_stat(13, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = 254 << 8;
+                Ok(st)
+            }
+            "/i2c-1" if drivers::i2c::is_ready() => {
+                let mut st = synthetic_stat(14, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (89 << 8) | 1;
+                Ok(st)
+            }
+            "/spidev0.0" if drivers::spi::is_ready() => {
+                let mut st = synthetic_stat(15, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = 153 << 8;
                 Ok(st)
             }
             "/input/event0" if drivers::hid::is_enabled() => {
@@ -1683,6 +1858,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (14 << 8) | 4;
             Ok(st)
         }
+        FileObject::HdmiAudio => {
+            let mut st = synthetic_stat(16, 5, file_mode::S_IFCHR | 0o666, 0);
+            st.st_rdev = (14 << 8) | 5;
+            Ok(st)
+        }
         FileObject::Wifi => {
             let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
             st.st_rdev = (10 << 8) | 0xc8;
@@ -1691,6 +1871,21 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
         FileObject::Video => {
             let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = 81 << 8;
+            Ok(st)
+        }
+        FileObject::GpioChip => {
+            let mut st = synthetic_stat(13, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = 254 << 8;
+            Ok(st)
+        }
+        FileObject::I2c { .. } => {
+            let mut st = synthetic_stat(14, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = (89 << 8) | 1;
+            Ok(st)
+        }
+        FileObject::Spi { .. } => {
+            let mut st = synthetic_stat(15, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = 153 << 8;
             Ok(st)
         }
         FileObject::Evdev { index } => {
@@ -1772,8 +1967,12 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Tty1
         | FileObject::Framebuffer { .. }
         | FileObject::Audio
+        | FileObject::HdmiAudio
         | FileObject::Wifi
         | FileObject::Video
+        | FileObject::GpioChip
+        | FileObject::I2c { .. }
+        | FileObject::Spi { .. }
         | FileObject::MemFile { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
@@ -1862,6 +2061,10 @@ pub fn file_snd_timeout_ns(file: &OpenFile) -> Option<u64> {
 ///
 /// # Errors
 /// Returns `-EAGAIN`, `-EISDIR`, or `-EBADF`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat per-FileObject nonblocking read dispatch"
+)]
 pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     enum FastRead {
         Inet(Arc<SpinLock<InetSocket>>),
@@ -1906,8 +2109,20 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::Null
             | FileObject::Tty1
             | FileObject::Audio
+            | FileObject::HdmiAudio
             | FileObject::Wifi
-            | FileObject::Video => Ok(0),
+            | FileObject::Video
+            | FileObject::GpioChip => Ok(0),
+            FileObject::I2c { addr } => {
+                if *addr == 0 {
+                    Err(-errno::EINVAL)
+                } else {
+                    drivers::i2c::transfer_read(*addr, dst)
+                }
+            }
+            FileObject::Spi { mode, speed_hz, .. } => {
+                drivers::spi::transfer(0, *mode, *speed_hz, &[], dst)
+            }
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::read_at(*offset, dst);
                 *offset += n;
@@ -1960,10 +2175,15 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
 ///
 /// # Errors
 /// Returns `-EAGAIN`, `-EPIPE`, `-ENOSPC`, or `-EBADF`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat per-FileObject nonblocking write dispatch"
+)]
 pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
     enum FastWrite {
         Console,
         Audio,
+        HdmiAudio,
         Wifi,
         Video,
         Inet(Arc<SpinLock<InetSocket>>),
@@ -1974,6 +2194,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         match &*guard {
             FileObject::Console => Some(FastWrite::Console),
             FileObject::Audio => Some(FastWrite::Audio),
+            FileObject::HdmiAudio => Some(FastWrite::HdmiAudio),
             FileObject::Wifi => Some(FastWrite::Wifi),
             FileObject::Video => Some(FastWrite::Video),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
@@ -1990,6 +2211,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(src.len())
             }
             FastWrite::Audio => drivers::audio::try_write_pcm(src),
+            FastWrite::HdmiAudio => drivers::hdmi_audio::write_pcm(src),
             FastWrite::Wifi => drivers::cyw43::write_control(src),
             FastWrite::Video => drivers::mmal::write_h264(src).map_err(|_| -errno::EIO),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
@@ -2012,11 +2234,27 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         match &mut *obj {
             FileObject::Console
             | FileObject::Audio
+            | FileObject::HdmiAudio
             | FileObject::Wifi
             | FileObject::Video
             | FileObject::InetSocket(_)
             | FileObject::FatFile { .. } => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),
+            FileObject::GpioChip => {
+                let cmd = core::str::from_utf8(src).map_err(|_| -errno::EINVAL)?;
+                drivers::gpio::user_command(cmd)?;
+                Ok(src.len())
+            }
+            FileObject::I2c { addr } => {
+                if *addr == 0 {
+                    Err(-errno::EINVAL)
+                } else {
+                    drivers::i2c::transfer_write(*addr, src)
+                }
+            }
+            FileObject::Spi { mode, speed_hz, .. } => {
+                drivers::spi::transfer(0, *mode, *speed_hz, src, &mut [])
+            }
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::write_at(*offset, src);
                 *offset += n;

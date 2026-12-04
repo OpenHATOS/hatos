@@ -257,7 +257,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 
 | Component | Responsibility |
 | --- | --- |
-| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB + HID + SMSC9514/CDC-ECM Ethernet, CYW43438 Wi-Fi, PWM+DMA audio, SDHOST + FAT32 `/data`, VideoCore IV VCHIQ + MMAL H.264 decode |
+| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB + HID + SMSC9514/CDC-ECM Ethernet, CYW43438 Wi-Fi, PWM+DMA and VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST + FAT32 `/data`, VideoCore IV VCHIQ + MMAL H.264 decode |
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |

@@ -113,6 +113,81 @@ pub const fn is_h264_vcl_nal(nal_header: u8) -> bool {
     nal_type >= 1 && nal_type <= 5
 }
 
+/// VCHIQ `"AUDS"` digital audio service `FourCC`.
+pub const VC_AUDIO_SERVER_NAME: i32 = vchiq_fourcc(b'A', b'U', b'D', b'S');
+/// VCHIQ `"AUDS"` protocol version.
+pub const VC_AUDIO_VER: i16 = 2;
+/// Fixed wire size of `struct vc_audio_msg` in bytes.
+pub const VC_AUDIO_MSG_SIZE: usize = 40;
+/// `VC_AUDIO_MSG_RESULT` message type.
+pub const VC_AUDIO_MSG_RESULT: u32 = 0;
+/// `VC_AUDIO_MSG_COMPLETE` message type.
+pub const VC_AUDIO_MSG_COMPLETE: u32 = 1;
+/// `VC_AUDIO_MSG_CONFIG` message type.
+pub const VC_AUDIO_MSG_CONFIG: u32 = 2;
+/// `VC_AUDIO_MSG_CONTROL` message type.
+pub const VC_AUDIO_MSG_CONTROL: u32 = 3;
+/// `VC_AUDIO_MSG_OPEN` message type.
+pub const VC_AUDIO_MSG_OPEN: u32 = 4;
+/// `VC_AUDIO_MSG_CLOSE` message type.
+pub const VC_AUDIO_MSG_CLOSE: u32 = 5;
+/// `VC_AUDIO_MSG_START` message type.
+pub const VC_AUDIO_MSG_START: u32 = 6;
+/// `VC_AUDIO_MSG_STOP` message type.
+pub const VC_AUDIO_MSG_STOP: u32 = 7;
+/// `VC_AUDIO_MSG_WRITE` message type.
+pub const VC_AUDIO_MSG_WRITE: u32 = 8;
+/// `VC_AUDIO_DEST_HDMI` output destination identifier.
+pub const VC_AUDIO_DEST_HDMI: u32 = 2;
+
+/// Encode a parameterless VCHIQ `"AUDS"` message (`OPEN`, `CLOSE`, `START`, `STOP`).
+#[must_use]
+pub fn encode_auds_simple(msg_type: u32) -> [u8; VC_AUDIO_MSG_SIZE] {
+    let mut msg = [0u8; VC_AUDIO_MSG_SIZE];
+    msg[0..4].copy_from_slice(&msg_type.to_le_bytes());
+    msg
+}
+
+/// Encode a `VC_AUDIO_MSG_CONFIG` message (channels, sample rate, bits per sample).
+#[must_use]
+pub fn encode_auds_config(channels: u32, samplerate: u32, bps: u32) -> [u8; VC_AUDIO_MSG_SIZE] {
+    let mut msg = encode_auds_simple(VC_AUDIO_MSG_CONFIG);
+    msg[4..8].copy_from_slice(&channels.to_le_bytes());
+    msg[8..12].copy_from_slice(&samplerate.to_le_bytes());
+    msg[12..16].copy_from_slice(&bps.to_le_bytes());
+    msg
+}
+
+/// Encode a `VC_AUDIO_MSG_CONTROL` message (volume and destination).
+#[must_use]
+pub fn encode_auds_control(volume: u32, dest: u32) -> [u8; VC_AUDIO_MSG_SIZE] {
+    let mut msg = encode_auds_simple(VC_AUDIO_MSG_CONTROL);
+    msg[4..8].copy_from_slice(&volume.to_le_bytes());
+    msg[8..12].copy_from_slice(&dest.to_le_bytes());
+    msg
+}
+
+/// Encode a `VC_AUDIO_MSG_WRITE` message for a `VCHIQ` bulk PCM transfer.
+#[must_use]
+pub fn encode_auds_write(count: u32, max_packet: u16, latency: u16) -> [u8; VC_AUDIO_MSG_SIZE] {
+    let mut msg = encode_auds_simple(VC_AUDIO_MSG_WRITE);
+    msg[4..8].copy_from_slice(&count.to_le_bytes());
+    msg[20..22].copy_from_slice(&max_packet.to_le_bytes());
+    msg[22..24].copy_from_slice(&latency.to_le_bytes());
+    msg
+}
+
+/// Decode a `VideoCore` `"AUDS"` reply into `(msg_type, arg)`.
+#[must_use]
+pub fn parse_auds_reply(data: &[u8]) -> Option<(u32, i32)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let msg_type = u32::from_le_bytes(data[0..4].try_into().ok()?);
+    let arg = i32::from_le_bytes(data[4..8].try_into().ok()?);
+    Some((msg_type, arg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +264,48 @@ mod tests {
         assert_eq!(find_annexb_start_code(&stream, 10), Some((12, 4)));
         assert!(is_h264_vcl_nal(stream[16]));
         assert_eq!(find_annexb_start_code(&stream, 16), None);
+    }
+
+    #[test]
+    fn auds_messages_encode_and_parse_reply() {
+        assert_eq!(VC_AUDIO_SERVER_NAME, 0x4155_4453);
+
+        let cfg = encode_auds_config(2, 48_000, 16);
+        assert_eq!(cfg.len(), VC_AUDIO_MSG_SIZE);
+        assert_eq!(
+            u32::from_le_bytes(cfg[0..4].try_into().unwrap()),
+            VC_AUDIO_MSG_CONFIG
+        );
+        assert_eq!(u32::from_le_bytes(cfg[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(cfg[8..12].try_into().unwrap()), 48_000);
+        assert_eq!(u32::from_le_bytes(cfg[12..16].try_into().unwrap()), 16);
+
+        let ctl = encode_auds_control(0, VC_AUDIO_DEST_HDMI);
+        assert_eq!(
+            u32::from_le_bytes(ctl[0..4].try_into().unwrap()),
+            VC_AUDIO_MSG_CONTROL
+        );
+        assert_eq!(u32::from_le_bytes(ctl[4..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(ctl[8..12].try_into().unwrap()),
+            VC_AUDIO_DEST_HDMI
+        );
+
+        let wr = encode_auds_write(4096, 4000, 100);
+        assert_eq!(
+            u32::from_le_bytes(wr[0..4].try_into().unwrap()),
+            VC_AUDIO_MSG_WRITE
+        );
+        assert_eq!(u32::from_le_bytes(wr[4..8].try_into().unwrap()), 4096);
+        assert_eq!(u16::from_le_bytes(wr[20..22].try_into().unwrap()), 4000);
+        assert_eq!(u16::from_le_bytes(wr[22..24].try_into().unwrap()), 100);
+
+        let mut reply = encode_auds_simple(VC_AUDIO_MSG_COMPLETE);
+        reply[4..8].copy_from_slice(&(-128i32).to_le_bytes());
+        assert_eq!(
+            parse_auds_reply(&reply),
+            Some((VC_AUDIO_MSG_COMPLETE, -128))
+        );
+        assert_eq!(parse_auds_reply(&reply[..4]), None);
     }
 }

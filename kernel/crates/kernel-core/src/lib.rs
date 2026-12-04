@@ -8,6 +8,8 @@ pub mod elf;
 pub mod fat32;
 pub mod frame;
 pub mod hid;
+pub mod periph;
 pub mod ring;
+pub mod thermal;
 pub mod vchiq_mmal;
 pub mod vfs;

@@ -977,6 +977,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 crate::net::poll_periodic();
                 crate::drivers::hid::poll_periodic();
                 crate::drivers::audio::poll_periodic();
+                crate::drivers::thermal::poll_periodic();
             }
             arch::wfi();
         }

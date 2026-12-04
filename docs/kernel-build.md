@@ -255,6 +255,20 @@ include:
   full OpenSSH session directly over `wlan0` concurrently with `eth0`, `/data`,
   `/dev/audio`, USB HID, and Wayland GUI.
 
+- **40-pin GPIO, I2C, SPI, Thermal Scaling, & HDMI Audio:**
+  - `drivers/thermal.rs` + `kernel-core/src/thermal.rs` poll SoC temperature
+    every 2 s with `75/80/85 °C` (`3 °C` hysteresis) step-down scaling and
+    report status at `/proc/thermal`.
+  - Userspace header peripherals are exposed at `/dev/gpiochip0` (chip/line info
+    ioctls plus `in`/`out`/`pull` commands guarding UART `14..=15` and internal
+    SoC pins `>= 28`), `/dev/i2c-1` (BCM2837 BSC1 `0x3f80_4000`, `I2C_SLAVE`),
+    and `/dev/spidev0.0` (BCM2837 SPI0 `0x3f20_4000`, `SPI_IOC_*`), with
+    diagnostics at `/proc/{gpio,i2c,spi}`.
+  - `drivers/hdmi_audio.rs` exposes VCHIQ `"AUDS"` digital HDMI PCM output at
+    `/dev/audio-hdmi` and reports readiness in `/proc/audio` (degrading cleanly
+    on QEMU where VideoCore VCHIQ is absent; physical Pi 3 B HDMI `"AUDS"`,
+    real I2C/SPI devices, and `>75 °C` thermal throttling await hardware tests).
+
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
   doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`

@@ -28,6 +28,7 @@ const TAG_SET_POWER_STATE: u32 = 0x0002_8001;
 const TAG_GET_CLOCK_RATE: u32 = 0x0003_0002;
 const TAG_GET_MAX_CLOCK_RATE: u32 = 0x0003_0004;
 const TAG_GET_TEMPERATURE: u32 = 0x0003_0006;
+const TAG_GET_MIN_CLOCK_RATE: u32 = 0x0003_0007;
 const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
 const TAG_GET_DMA_CHANNELS: u32 = 0x0006_0001;
@@ -234,6 +235,16 @@ pub fn get_clock_rate(clock_id: u32) -> Option<u32> {
 #[must_use]
 pub fn get_max_clock_rate(clock_id: u32) -> Option<u32> {
     let mut msg = [8 * 4, 0, TAG_GET_MAX_CLOCK_RATE, 8, 4, clock_id, 0, 0];
+    if !call_property(&mut msg) {
+        return None;
+    }
+    (msg[6] > 0).then_some(msg[6])
+}
+
+/// Query the minimum supported clock rate in Hz for `clock_id`.
+#[must_use]
+pub fn get_min_clock_rate(clock_id: u32) -> Option<u32> {
+    let mut msg = [8 * 4, 0, TAG_GET_MIN_CLOCK_RATE, 8, 4, clock_id, 0, 0];
     if !call_property(&mut msg) {
         return None;
     }
