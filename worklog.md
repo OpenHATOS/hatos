@@ -1044,3 +1044,51 @@ from the upstream Linux submodule to the bare-metal AArch64 Rust kernel
 - **Verification:**
   - `just check`, `just build`, `just smoke`, `just smoke-gui`, `just smoke-hid`,
     and `just smoke-video` all passed cleanly using the new defaults.
+
+
+---
+
+## 2026-12-04 02:39 EST — Phase 1: `mremap`, QEMU USB CDC-Ethernet, Non-PTY SSH Stdin Fix, & Standalone SD Boot
+
+Completed all 4 Section 1 items from `todo.txt` on topic branch `kernel-todo`:
+
+- **`mremap` syscall (`nr=216`) (`abi.rs`, `mm/vm.rs`, `syscall/mod.rs`):**
+  - Implemented `VmSpace::mremap` supporting in-place shrink, in-place grow when
+    trailing pages are unmapped, and zero-copy page-table relocation for
+    `MREMAP_MAYMOVE` and `MREMAP_FIXED` with rollback on OOM.
+- **QEMU USB CDC-Ethernet (`drivers/cdc_ecm.rs`, `drivers/dwc2.rs`, `net/mod.rs`, `justfile`):**
+  - Added `drivers/cdc_ecm.rs` probing `0525:a4a2` (QEMU `-device usb-net`),
+    selecting the CDC-ECM configuration (`bConfigurationValue=1`, interface 1
+    altsetting 1), reading the `iMACAddress` string descriptor, and attaching
+    `NetDevice::CdcEcm` as `eth0` when `smsc95xx` is absent.
+  - **DWC2 async Channel 4 root-cause fix:** Initial synchronous `bulk_in_poll`
+    calls aborted on `HCINT_NAK` with `CHDIS`, which in QEMU `hcd-dwc2` still
+    completed one queued `USBPacket` silently on `usb_wakeup` and dropped the
+    first 64 bytes of each DHCP Offer (`526` instead of `590` bytes). Added
+    `dwc2::start_bulk_in_async` / `poll_bulk_in_async` using dedicated Channel 4
+    and a separate 64-byte-aligned `ASYNC_RX_BUF` (never issuing `CHDIS` on
+    NAK); QEMU immediately acquired `10.0.2.15/24` via DHCPv4 and passed full
+    OpenSSH + outbound TCP/UDP checks.
+  - Added `-device usb-net` + hostfwd to `just boot-rust-kernel` / `just boot-gui-rust`
+    and upgraded `just smoke-rust-ssh` (`scripts/smoke-rust-ssh.py --target qemu`)
+    to run the full OpenSSH + TCP/UDP suite shared with `--target pi3`.
+- **Non-PTY SSH stdin pipe stall fixed (`ipc/epoll.rs`, `vfs/mod.rs`, `syscall/ipc.rs`, `hatos-sshd`):**
+  - **Root cause:** Bisecting payload sizes in QEMU revealed `16000` bytes
+    passed while `16384` bytes (`> TCP_BUF_SIZE`) stalled with `/tmp/t_16384.bin`
+    at `0` bytes. `smoltcp` ACKed the remaining 396 bytes (`ack=530896`), but
+    because `try_recv` returned a short read (`16056 < 16416`) draining the
+    socket, Tokio's `PollEvented` cleared its `READABLE` flag without re-calling
+    `read()` for `-EAGAIN`. Meanwhile `last_ready` stayed `0x5` (`EPOLLIN|EPOLLOUT`)
+    and `io_seq` never bumped, suppressing the new `EPOLLIN` edge forever.
+  - Fixed by bumping `OpenFile::io_seq` on short reads (`n < dst.len()`) and
+    short writes (`n < src.len()`) across `vfs/mod.rs` and `syscall/ipc.rs`, plus
+    switching `EpollWatch.file` from `Arc<OpenFile>` to `Weak<OpenFile>` so
+    closing a watched pipe/socket FD is never retained by `epoll`.
+  - Added a 256 KiB host unit test in `hatos-sshd` and a 128 KiB binary non-PTY
+    stdin+stdout SHA-256 round-trip check in `scripts/smoke-rust-ssh.py`.
+- **Standalone Pi 3 B SD boot & `sync`/shutdown flush (`scripts/install-pi3-sd.py`, `drivers/sdhost.rs`, `syscall/mod.rs`, `justfile`):**
+  - Implemented `sdhost::sync()` wired to `nr::SYNC` (`81`), `nr::FSYNC` (`82`),
+    `nr::FDATASYNC` (`83`), and `nr::REBOOT` pre-reset/halt flush.
+  - Added `scripts/install-pi3-sd.py` and `just install-pi3-sd` staging
+    `kernel8.img` (`Image-slim`), `initramfs.cpio`, `config.txt`, and `cmdline.txt`,
+    and verified standalone `kernel8.img` + `-initrd initramfs.cpio` boot in QEMU.

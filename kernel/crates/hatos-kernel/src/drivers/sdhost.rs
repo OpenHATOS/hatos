@@ -602,3 +602,13 @@ pub fn rename(old_path: &str, new_path: &str) -> Result<(), i64> {
 pub fn statfs() -> StatFs {
     with_fs(|fs| Ok(fs.statfs())).unwrap_or_default()
 }
+
+/// Serialize pending storage operations and confirm the microSD card is idle (`sync`/`fsync`/shutdown).
+#[must_use]
+pub fn sync() -> i64 {
+    let guard = STORAGE.lock();
+    if let Some(m) = guard.as_ref() {
+        let _ = m.fs.device().wait_card_ready();
+    }
+    0
+}

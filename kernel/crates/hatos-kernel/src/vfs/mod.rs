@@ -1881,7 +1881,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         return match target {
             FastRead::Inet(sock) => {
                 let res = sock.lock().try_recv(dst).map(|(n, _)| n);
-                if res == Err(-errno::EAGAIN) {
+                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) {
                     file.bump_io_seq();
                 }
                 res
@@ -1950,7 +1950,7 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::InetSocket(_) | FileObject::FatFile { .. } => unreachable!(),
         }
     };
-    if res == Err(-errno::EAGAIN) {
+    if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) {
         file.bump_io_seq();
     }
     res
@@ -2001,7 +2001,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(n)
             }
         };
-        if res == Err(-errno::EAGAIN) {
+        if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
             file.bump_io_seq();
         }
         return res;
@@ -2053,7 +2053,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::PtySlave(pty) => pty.lock().slave_write(src),
         }
     };
-    if res == Err(-errno::EAGAIN) {
+    if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
         file.bump_io_seq();
     }
     res

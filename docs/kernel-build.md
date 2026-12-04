@@ -295,17 +295,16 @@ Material limits of the current Rust kernel compared to Linux:
 - USB HID supports Boot Protocol keyboards and mice (`bInterfaceClass=0x03`,
   `SubClass=0x01`, `Protocol=1/2`); non-boot HID report-descriptor parsing,
   USB audio, and USB mass storage are not implemented yet.
-- QEMU USB CDC-Ethernet is not yet wired (QEMU uses an in-kernel `127.0.0.1/8`
-  loopback fallback; real Ethernet and full OpenSSH are tested on physical Pi 3 B
-  hardware).
-- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` is active.
+- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` and
+  `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`) are active.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
-  keyboard/mouse `evdev`) + copper Ethernet + HTTP netboot + mutual-TLS syslog +
-  full OpenSSH (`graphical.target`, `compositor.service`, `multi-user.target`,
-  `sshd.service`) are verified on a physical Raspberry Pi 3 Model B Rev 1.2
-  (HDMI verified via Flint capture card, HID verified via ESP32-S3 injector) and
-  on QEMU `-M raspi3b`.
+  keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM
+  on QEMU `-device usb-net`) + HTTP netboot + mutual-TLS syslog + full OpenSSH
+  (including large non-PTY binary stdin/stdout pipes, `graphical.target`,
+  `compositor.service`, `multi-user.target`, `sshd.service`) are verified on a
+  physical Raspberry Pi 3 Model B Rev 1.2 (HDMI verified via Flint capture card,
+  HID verified via ESP32-S3 injector) and on QEMU `-M raspi3b`.
 
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
@@ -314,13 +313,14 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
-just smoke-rust-ssh         # verify brush/coreutils pipelines, signals, and hatos-sshd in QEMU
+just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
 just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
 just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
+just install-pi3-sd         # stage standalone kernel8.img + initramfs.cpio + config.txt + cmdline.txt in build/pi3-sd/
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
@@ -374,6 +374,9 @@ the SD card:
 Physical HDMI framebuffer rendering (`just smoke-pi3-gui`), full OpenSSH
 (`just smoke-pi3-ssh`), and USB HID keyboard/mouse input via DWC2 split
 transactions and LAN9514 hotplug (`just smoke-pi3-hid`) are all verified on the
-physical Raspberry Pi 3 B bench.
+physical Raspberry Pi 3 B bench. For standalone self-booting SD cards without the
+UART chainloader attached, run `just install-pi3-sd` (or pass
+`boot_dir=/mnt/boot`) to stage `kernel8.img` (`Image-slim`), `initramfs.cpio`,
+`config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)

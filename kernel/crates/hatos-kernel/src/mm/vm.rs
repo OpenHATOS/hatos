@@ -13,7 +13,7 @@ use crate::{
 };
 use alloc::{collections::BTreeMap, vec::Vec};
 use kernel_core::{
-    abi::{auxv, prot},
+    abi::{auxv, errno, mremap, prot},
     elf::{self, ElfError, ElfImage},
     frame::PAGE_SIZE,
 };
@@ -543,6 +543,153 @@ impl VmSpace {
                 );
             }
             page += PAGE_SIZE as u64;
+        }
+    }
+
+    /// Resize or relocate an existing virtual memory mapping (`mremap`).
+    ///
+    /// # Errors
+    /// Returns `-EINVAL`, `-EFAULT`, or `-ENOMEM`.
+    pub fn mremap(
+        &mut self,
+        old_addr: u64,
+        old_size: u64,
+        new_size: u64,
+        flags: u64,
+        new_addr: u64,
+    ) -> Result<u64, i64> {
+        let page_sz = PAGE_SIZE as u64;
+        if !old_addr.is_multiple_of(page_sz) || new_size == 0 {
+            return Err(-errno::EINVAL);
+        }
+        if (flags & !(mremap::MAYMOVE | mremap::FIXED | mremap::DONTUNMAP)) != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let fixed = (flags & mremap::FIXED) != 0;
+        let maymove = (flags & mremap::MAYMOVE) != 0;
+        if (fixed && !maymove) || (flags & mremap::DONTUNMAP) != 0 {
+            return Err(-errno::EINVAL);
+        }
+
+        let old_len = if old_size == 0 { 0 } else { align_up(old_size) };
+        let new_len = align_up(new_size);
+        let old_end = old_addr.checked_add(old_len).ok_or(-errno::EFAULT)?;
+        if new_len == 0 {
+            return Err(-errno::ENOMEM);
+        }
+
+        let first_page = self.pages.get(&old_addr).copied();
+        if old_len > 0 && first_page.is_none() {
+            return Err(-errno::EFAULT);
+        }
+        let grow_flags = first_page
+            .map_or(MapFlags::USER | MapFlags::READ | MapFlags::WRITE, |p| {
+                p.flags
+            });
+
+        if !fixed && new_len <= old_len {
+            self.unmap_range(old_addr + new_len, old_end);
+            return Ok(old_addr);
+        }
+
+        if !fixed && new_len > old_len {
+            let new_end = old_addr.checked_add(new_len).ok_or(-errno::ENOMEM)?;
+            if self.pages.range(old_end..new_end).next().is_none() {
+                self.map_zeroed_rollback(old_end, new_end, grow_flags)?;
+                if old_end == self.mmap_cursor {
+                    self.mmap_cursor = new_end;
+                }
+                return Ok(old_addr);
+            }
+            if !maymove {
+                return Err(-errno::ENOMEM);
+            }
+        }
+
+        self.mremap_move(old_addr, old_len, new_len, fixed, new_addr, grow_flags)
+    }
+
+    fn mremap_move(
+        &mut self,
+        old_addr: u64,
+        old_len: u64,
+        new_len: u64,
+        fixed: bool,
+        new_addr: u64,
+        grow_flags: MapFlags,
+    ) -> Result<u64, i64> {
+        let page_sz = PAGE_SIZE as u64;
+        let old_end = old_addr + old_len;
+        let dst_base = if fixed {
+            if !new_addr.is_multiple_of(page_sz) {
+                return Err(-errno::EINVAL);
+            }
+            let dst_end = new_addr.checked_add(new_len).ok_or(-errno::EINVAL)?;
+            if dst_end > old_addr && new_addr < old_end {
+                return Err(-errno::EINVAL);
+            }
+            self.munmap(new_addr, new_len);
+            new_addr
+        } else {
+            let start = self.mmap_cursor;
+            self.mmap_cursor = start.checked_add(new_len).ok_or(-errno::ENOMEM)?;
+            start
+        };
+
+        let copy_len = old_len.min(new_len);
+        let mut off = 0u64;
+        while off < copy_len {
+            let src_va = old_addr + off;
+            let dst_va = dst_base + off;
+            if let Some(page) = self.pages.remove(&src_va) {
+                let _ = self.page_table.unmap_page(src_va);
+                let hw_flags = if page.cow {
+                    page.flags - MapFlags::WRITE
+                } else {
+                    page.flags
+                };
+                if self
+                    .page_table
+                    .map_page(dst_va, page.pa, hw_flags)
+                    .is_none()
+                {
+                    if page.owned {
+                        mm::free_frame(page.pa);
+                    }
+                    return Err(-errno::ENOMEM);
+                }
+                self.pages.insert(dst_va, page);
+            }
+            off += page_sz;
+        }
+
+        if new_len < old_len {
+            self.unmap_range(old_addr + new_len, old_end);
+        } else if new_len > old_len {
+            self.map_zeroed_rollback(dst_base + old_len, dst_base + new_len, grow_flags)?;
+        }
+        Ok(dst_base)
+    }
+
+    fn map_zeroed_rollback(&mut self, start: u64, end: u64, flags: MapFlags) -> Result<(), i64> {
+        let page_sz = PAGE_SIZE as u64;
+        let mut page = start;
+        while page < end {
+            if self.ensure_page(page, flags).is_none() {
+                self.unmap_range(start, page);
+                return Err(-errno::ENOMEM);
+            }
+            page += page_sz;
+        }
+        Ok(())
+    }
+
+    fn unmap_range(&mut self, start: u64, end: u64) {
+        let page_sz = PAGE_SIZE as u64;
+        let mut page = start;
+        while page < end {
+            self.unmap_single(page);
+            page += page_sz;
         }
     }
 

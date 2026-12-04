@@ -262,6 +262,7 @@ fn init_network_stack(board: &BoardInfo) {
     drivers::dwc2::init(board.dwc2_base);
     drivers::hid::init();
     drivers::smsc95xx::init(mac);
+    drivers::cdc_ecm::init();
     net::init();
 }
 

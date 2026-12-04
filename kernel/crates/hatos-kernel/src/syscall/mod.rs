@@ -95,6 +95,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::BRK => sys_brk(args[0]),
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
+        nr::MREMAP => sys_mremap(args[0], args[1], args[2], args[3], args[4]),
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
         nr::CLONE => sys_clone(frame, args[0], args[1], args[2], args[3], args[4]),
         nr::WAIT4 => sys_wait4(args[0], args[1], args[2]),
@@ -125,11 +126,11 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
+        nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
         nr::FCHMOD
         | nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
-        | nr::SYNC
         | nr::PRCTL
         | nr::MADVISE
         | nr::MLOCK
@@ -159,6 +160,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::REBOOT => {
             const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
             const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
+            let _ = drivers::sdhost::sync();
             let cmd = args[2] & 0xffff_ffff;
             if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
                 kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
@@ -236,6 +238,15 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
         vm.lock().munmap(addr, len);
     }
     0
+}
+
+fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr: u64) -> i64 {
+    let Some(vm) = sched::current_vm() else {
+        return -errno::ENOMEM;
+    };
+    vm.lock()
+        .mremap(old_addr, old_size, new_size, flags, new_addr)
+        .map_or_else(|e| e, u64::cast_signed)
 }
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {

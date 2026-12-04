@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -19,49 +20,55 @@ sys.dont_write_bytecode = True
 from rust_smoke_common import ROOT, read_until, spawn_qemu_console
 
 
-def run_qemu_check() -> int:
-    proc, buf = spawn_qemu_console()
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        read_until(proc, buf, b"hatos> ", timeout=20.0)
-        # 1. Verify brush + coreutils + pipes + symlink resolution + SIGCHLD + waitid + uname + /proc/self/stat.
-        proc.stdin.write(b"/bin/brush --noprofile --norc --no-config\n")
-        proc.stdin.flush()
-        read_until(proc, buf, b"brush-", timeout=10.0)
-        proc.stdin.write(
-            b"uname -sr\n"
-            b"cat /proc/self/stat\n"
-            b"printf '%s\\n' 'two words' alpha | sort | tee '/tmp/qemu smoke' && cat < '/tmp/qemu smoke'\n"
-            b"echo QEMU_BRUSH_PIPELINE_OK\n"
-            b"exit\n"
-        )
-        proc.stdin.flush()
-        read_until(proc, buf, b"QEMU_BRUSH_PIPELINE_OK", timeout=15.0)
-        # Wait for brush to exit back to hatos> before launching hatos-sshd.
-        deadline_exit = time.monotonic() + 10.0
-        while buf.count(b"hatos> ") < 2:
-            if time.monotonic() > deadline_exit:
-                raise RuntimeError("Timed out waiting for brush exit back to hatos>")
-            r, _, _ = select.select([proc.stdout], [], [], 0.2)
-            if r:
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError("QEMU exited unexpectedly")
-                buf.extend(chunk)
-        text = buf.decode("utf-8", "replace")
-        if "HATOS 0.1.0-hatos-rust" not in text:
-            raise RuntimeError("Expected honest HATOS uname output")
-        if text.count("two words") < 2:
-            raise RuntimeError("Expected tee + redirected cat pipeline output")
-        if "syscall: unimplemented" in text:
-            raise RuntimeError("Unexpected unimplemented syscall during brush/coreutils run")
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
 
-        # 2. Verify hatos-sshd boots cleanly on epoll + eventfd2 + loopback TCP.
-        proc.stdin.write(b"/bin/hatos-sshd\n")
-        proc.stdin.flush()
-        read_until(proc, buf, b"SSH READY: 0.0.0.0:22", timeout=10.0)
-        print("PASS [qemu]: brush/coreutils pipelines, SIGCHLD/waitid, uname, /proc/self/stat, and hatos-sshd epoll startup verified!")
-        return 0
+
+def run_qemu_check() -> int:
+    image = ROOT / "build/rust-kernel/Image"
+    dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
+    if not image.is_file() or not dtb.is_file():
+        raise RuntimeError(
+            "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
+        )
+    port = _free_port()
+    proc = subprocess.Popen(
+        [
+            "qemu-system-aarch64",
+            "-M",
+            "raspi3b",
+            "-m",
+            "1G",
+            "-smp",
+            "4",
+            "-device",
+            "usb-net,netdev=net0,mac=52:54:00:12:34:56",
+            "-netdev",
+            f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
+            "-kernel",
+            str(image),
+            "-dtb",
+            str(dtb),
+            "-append",
+            "console=ttyAMA0,115200 rdinit=/init hatos.target=multi-user.target",
+            "-display",
+            "none",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    assert proc.stdout is not None
+    buf = bytearray()
+    try:
+        read_until(proc, buf, b"net: eth0 dhcp ip=10.0.2.15/24", timeout=25.0)
+        return run_ssh_suite("127.0.0.1", port, "10.0.2.2", label="qemu")
     finally:
         proc.terminate()
         try:
@@ -71,7 +78,7 @@ def run_qemu_check() -> int:
             proc.wait()
 
 
-def run_hardware_check(host: str, port: int, peer_host: str | None) -> int:
+def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
     keys = ROOT / "build/ssh"
     base = [
         "ssh",
@@ -169,6 +176,32 @@ def run_hardware_check(host: str, port: int, peer_host: str | None) -> int:
     if pipeline.splitlines() != ["alpha", "two words"] * 2:
         raise RuntimeError(f"Pipeline output mismatch: {pipeline!r}")
 
+    # 4b. Verify 128 KiB non-PTY binary stdin pipe + SHA-256 round-trip.
+    binary_payload = bytes(((idx * 37 + 13) & 0xFF) for idx in range(131072))
+    bin_up = subprocess.run(
+        [*base, f"hatos@{host}", "cat > /tmp/stdin_test.bin && wc -c /tmp/stdin_test.bin"],
+        input=binary_payload,
+        capture_output=True,
+        timeout=30,
+    )
+    if bin_up.returncode != 0 or b"131072 /tmp/stdin_test.bin" not in bin_up.stdout:
+        raise RuntimeError(
+            f"128 KiB non-PTY stdin pipe failed (rc={bin_up.returncode}): "
+            f"stdout={bin_up.stdout!r} stderr={bin_up.stderr!r}"
+        )
+    bin_down = subprocess.run(
+        [*base, f"hatos@{host}", "cat /tmp/stdin_test.bin && rm -f /tmp/stdin_test.bin"],
+        capture_output=True,
+        timeout=30,
+    )
+    if (
+        bin_down.returncode != 0
+        or hashlib.sha256(bin_down.stdout).digest() != hashlib.sha256(binary_payload).digest()
+    ):
+        raise RuntimeError(
+            f"128 KiB binary round-trip SHA-256 mismatch (rc={bin_down.returncode}, len={len(bin_down.stdout)})"
+        )
+
     # 5. Verify interactive PTY shell + persistent working directory.
     interactive = success(
         ssh(terminal=True, stdin="cd /proc\nprintf 'directory=%s\\n' \"$PWD\"\nexit\n")
@@ -235,8 +268,8 @@ def run_hardware_check(host: str, port: int, peer_host: str | None) -> int:
                 raise RuntimeError(f"Outbound probe failed: reply={reply!r} errors={errors!r}")
 
     print(
-        f"PASS [pi3 {host}:{port}]: green targets, key-only SSH, exit codes, PTY/non-PTY tty_nr, "
-        f"pipelines, interactive PTY cd, 3 concurrent sessions, auth rejection"
+        f"PASS [{label} {host}:{port}]: green targets, key-only SSH, exit codes, PTY/non-PTY tty_nr, "
+        f"pipelines, 128 KiB stdin/stdout binary pipe, interactive PTY cd, 3 concurrent sessions, auth rejection"
         + (", outbound TCP/UDP" if peer_host else "")
     )
     return 0
@@ -260,7 +293,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.target == "qemu":
         return run_qemu_check()
-    return run_hardware_check(args.host, args.port, args.peer_host)
+    return run_ssh_suite(args.host, args.port, args.peer_host, label="pi3")
 
 
 if __name__ == "__main__":

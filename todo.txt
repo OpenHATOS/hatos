@@ -2,21 +2,18 @@ HATOS Rust Kernel — Remaining Work
 ==================================
 
 1. Known Bugs & Syscall Gaps Observed During Testing
-- Non-PTY SSH stdin pipe stall: Piping large binary stdin into non-PTY SSH
-  (`ssh hatos@192.168.1.91 'cat > /tmp/file' < bigfile`) stalls at 0 bytes
-  (likely `epoll` / `PipeWrite` / `hatos-sshd` channel-EOF wakeup ordering).
-  Fixing this makes `ssh` file transfers and pipelines work natively.
-- `mremap` (syscall `nr=216`): Logged during `hatosctl play` when musl's
-  `mallocng` grew a large buffer (`nr=216 args=[0x10002bf000, 0x21000, 0x41000, 0x1]`).
-  Musl falls back to `mmap` + `memcpy`, so nothing breaks, but implementing
-  `mremap` (`MREMAP_MAYMOVE`) eliminates the overhead and UART noise.
-- QEMU USB CDC-Ethernet: QEMU currently falls back to `127.0.0.1/8` loopback
-  instead of talking to QEMU's `-device usb-net`, so full SSH/network smoke
-  tests only exercise TCP/UDP on physical Pi 3 B hardware today.
-- Standalone SD-card boot (no UART chainloader): Right now the Pi boots via
-  `hatos-uartboot` + HTTP netboot. Adding a `just install-pi3-sd` / direct
-  `kernel8.img` + `initramfs.cpio` boot path (plus a clean `sync`/shutdown
-  flush for `/data`) makes the Pi self-booting without Kudzu attached.
+- [DONE] Non-PTY SSH stdin pipe stall: Fixed `epoll` `EPOLLET` short-read/short-write
+  `io_seq` re-arming (`vfs/mod.rs`, `syscall/ipc.rs`) and `Weak<OpenFile>` watch pruning
+  (`ipc/epoll.rs`); verified 256 KiB host test (`hatos-sshd`) and 128 KiB non-PTY binary
+  stdin+stdout SHA-256 round-trip in QEMU (`just smoke-rust-ssh`).
+- [DONE] `mremap` (syscall `nr=216`): Implemented `sys_mremap` / `VmSpace::mremap`
+  (`MAYMOVE`, `MREMAP_FIXED`, shrink/grow in place, zero-copy page relocation).
+- [DONE] QEMU USB CDC-Ethernet: Implemented `drivers/cdc_ecm.rs` + DWC2 Channel 4 async
+  Bulk IN (`start_bulk_in_async`/`poll_bulk_in_async`), wired `NetDevice::CdcEcm` into
+  `net/mod.rs`, and enabled `-device usb-net` in `just boot*` and `just smoke-rust-ssh`.
+- [DONE] Standalone SD-card boot (no UART chainloader): Added `scripts/install-pi3-sd.py`
+  and `just install-pi3-sd` (`kernel8.img` + `initramfs.cpio` + `config.txt` + `cmdline.txt`)
+  plus `sdhost::sync()` wired to `sync`/`fsync`/`fdatasync` and `reboot` shutdown flush.
 
 2. Remaining Raspberry Pi 3 B Hardware Not Yet Implemented
 - HDMI Digital Audio (VCHIQ `AUDS`): Today audio goes out the 3.5 mm analog
@@ -51,5 +48,4 @@ HATOS Rust Kernel — Remaining Work
   (`ext4` or `littlefs` on a second partition would add those).
 - Swap / OOM Killer / Page Cache: Physical frames are tracked cleanly with CoW
   refcounts, but there is no OOM reaper if userspace exhausts RAM.
-- PR #16 Review & Merge: https://github.com/kerryhatcher/hatos/pull/16 is open
-  against `main` for review, `code-review`, or merge before starting the next item.
+- [DONE] PR #16 Review & Merge: https://github.com/kerryhatcher/hatos/pull/16 merged into `main`.

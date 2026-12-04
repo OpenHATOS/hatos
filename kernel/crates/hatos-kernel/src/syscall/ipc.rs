@@ -445,6 +445,9 @@ pub fn sys_recvfrom(
                 sched::check_pending_signals();
                 match u.lock().try_recv(&mut kbuf) {
                     Ok((n, sender)) => {
+                        if n < kbuf.len() {
+                            file.bump_io_seq();
+                        }
                         if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
                             return err;
                         }
@@ -479,6 +482,9 @@ pub fn sys_recvfrom(
                 sched::check_pending_signals();
                 match inet.lock().try_recv(&mut kbuf) {
                     Ok((n, peer)) => {
+                        if n < kbuf.len() {
+                            file.bump_io_seq();
+                        }
                         if let Err(err) = uaccess::copy_to_user(buf_va, &kbuf[..n]) {
                             return err;
                         }
@@ -684,7 +690,12 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             loop {
                 sched::check_pending_signals();
                 match u.lock().try_recv_with_fds(&mut kbuf, max_fds) {
-                    Ok(res) => break (res.bytes, res.fds),
+                    Ok(res) => {
+                        if res.bytes < kbuf.len() {
+                            file.bump_io_seq();
+                        }
+                        break (res.bytes, res.fds);
+                    }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
                         if file.is_nonblocking() || dontwait {
@@ -712,7 +723,12 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             loop {
                 sched::check_pending_signals();
                 match inet.lock().try_recv(&mut kbuf) {
-                    Ok((n, _peer)) => break (n, Vec::new()),
+                    Ok((n, _peer)) => {
+                        if n < kbuf.len() {
+                            file.bump_io_seq();
+                        }
+                        break (n, Vec::new());
+                    }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
                         if file.is_nonblocking() || dontwait {
