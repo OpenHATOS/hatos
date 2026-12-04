@@ -1385,3 +1385,9 @@ The earlier Iced render surface entry incorrectly concluded that softbuffer's Wa
 The Iced damage grouping function drops subpixel rectangles before rounding. A quad clipped at x=1023.25 reproduced a stale rightmost pixel: the edge regression initially returned no damage. Intersecting and rounding outward before grouping makes it return the 1×10 edge rectangle and update the pixel.
 
 Verification: the guest feature tree has only `wayland-backend/default`, the joint UI/compositor release build linked both binaries statically, the combined UI/compositor suite passed 161 tests, `just check`, `just check-no-c`, and `just check-licenses` passed, and `just smoke-gui` passed in QEMU with Wayland launcher rendering (194 colors, 327 mint and 132 text sample pixels).
+
+## 2026-12-04 — Iced state and update logic
+
+Added an independent Iced UI state model and pure message-to-effect transitions. Launcher entries come from the existing application catalog; navigation clamps to the actual entry count. Note edits report UTF-8 byte lengths, and browse requests preserve their input while rejecting a second request during a search. Launch, file browsing, and serial work remain outside the update function. The live guest still uses Slint; this state layer is not wired into its session yet.
+
+Verification: all 11 state tests failed against the initial placeholders and passed after implementation. `just check` passed, including the userspace and kernel checks. No new QEMU run was needed for this unwired state layer; the prior Task 7 QEMU GUI smoke covered the unchanged guest path.

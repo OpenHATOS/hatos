@@ -3,6 +3,8 @@ mod env;
 mod harness;
 #[expect(dead_code, reason = "wired in by the Iced cut-over")]
 mod render;
+#[expect(dead_code, reason = "wired in by the Iced cut-over")]
+mod ui;
 use slint::{
     ComponentHandle,
     platform::{
