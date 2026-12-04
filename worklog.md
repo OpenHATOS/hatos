@@ -1399,3 +1399,24 @@ final three UI test runs each passed 123 tests with one ignored snapshot export.
 - The Linux QEMU UI baseline counted one phase of a 4×4 sampling grid, so a two-pixel translation of thin accents or text could change counts enough to fail comparison. Baseline measurements now count the full frame; the existing Rust GUI smoke analyzer still defaults to its original four-pixel grid and thresholds.
 - Added Python regression cases for translated thin mint accents and antialiased light text, plus truncated metric payloads. Restricted the synthetic translation scenario to Slint and retained the unshifted layout probe in the shared parity suite. The ordinary launcher smoke retains its initial screenshot without loading or running the metrics analyzer.
 - Regenerated the three-run Linux QEMU baseline with `just ui-baseline`; two independent `just ui-compare` runs and plain `just smoke-launcher` passed. `cargo nextest run -p hatos-ui --retries 0`, `just check`, and the Python comparison tests passed. The `linux/` checkout remained clean.
+## 2026-12-04 — Iced render surface
+
+Added a headless Iced tiny-skia surface for the ongoing Slint migration, with bundled fonts, layer-based damage, and RGB565 conversion. Iced 0.14.1 swaps red and blue in its tiny-skia output for softbuffer, so the conversion reverses that swap. Frame tests preserve the Iced UI cache across draws. The guest still runs Slint; the new surface is not wired into the session yet. Musl linking needs an empty libdl archive because the enabled Wayland softbuffer backend adds -ldl while musl provides dlopen in libc.
+
+The workspace-wide test build unifies softbuffer's `wayland-backend/client_system` feature with the compositor test client. Unlike the Rust backend, the libwayland backend returns an empty protocol error message (confirmed in `wayland-backend` 0.3.17). Adjusted the negative tests to verify message text when available while retaining object, interface, and error-code assertions for both backends.
+
+Verification: the six render tests passed, the release AArch64 musl binary built and `file` reported it statically linked, `just check-no-c` and `just check-licenses` passed, and `just check` passed after the workspace Wayland backend test adjustment. The surface is not yet connected to a guest launch path, so no new QEMU behavior was claimed.
+
+## 2026-12-04 — Correction: Iced backend and edge damage
+
+The earlier Iced render surface entry incorrectly concluded that softbuffer's Wayland feature and an empty libdl archive were safe. Review showed Cargo unifies `wayland-backend/client_system` into the live guest UI, which then tries to load libwayland at runtime and fails; the joint UI/compositor link also lacks the UI build script's stub. Replaced that feature with softbuffer 0.4.8's KMS feature, removed the stub, and restored the compositor's protocol-error text assertions. The headless renderer does not open a KMS device; the guest retains the Rust Wayland client. The previous note about accepting empty error messages no longer applies.
+
+The Iced damage grouping function drops subpixel rectangles before rounding. A quad clipped at x=1023.25 reproduced a stale rightmost pixel: the edge regression initially returned no damage. Intersecting and rounding outward before grouping makes it return the 1×10 edge rectangle and update the pixel.
+
+Verification: the guest feature tree has only `wayland-backend/default`, the joint UI/compositor release build linked both binaries statically, the combined UI/compositor suite passed 161 tests, `just check`, `just check-no-c`, and `just check-licenses` passed, and `just smoke-gui` passed in QEMU with Wayland launcher rendering (194 colors, 327 mint and 132 text sample pixels).
+
+## 2026-12-04 — Iced state and update logic
+
+Added an independent Iced UI state model and pure message-to-effect transitions. Launcher entries come from the existing application catalog; navigation clamps to the actual entry count. Note edits report UTF-8 byte lengths, and browse requests preserve their input while rejecting a second request during a search. Launch, file browsing, and serial work remain outside the update function. The live guest still uses Slint; this state layer is not wired into its session yet.
+
+Verification: all 11 state tests failed against the initial placeholders and passed after implementation. `just check` passed, including the userspace and kernel checks. No new QEMU run was needed for this unwired state layer; the prior Task 7 QEMU GUI smoke covered the unchanged guest path.

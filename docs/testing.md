@@ -733,3 +733,9 @@ initial viewport and the selected scrolled tile, not every scroll position.
 Run `just ui-snapshots` to write optional P6 PPM images under
 `build/ui-snapshots/slint/` for visual comparison. Generated images are not
 committed.
+
+The experimental Iced surface can be tested separately with `cargo nextest run -p hatos-ui render::`. It covers RGB565 channel order, first-frame and incremental damage, and unchanged frames. It is not yet used by the guest UI.
+
+The Iced surface selects softbuffer’s KMS backend at compile time, keeping the guest Wayland client on its Rust backend. Check the joint static guest link with `cargo build --locked --release --target aarch64-unknown-linux-musl -p hatos-ui -p hatos-compositor`. The headless surface does not open a KMS device.
+
+The experimental Iced state transitions can be tested with `cargo nextest run -p hatos-ui ui::state`. Tests cover launcher selection and navigation, note edit byte counts, role mapping, and browse effects. Launching, file searches, and serial output remain shell effects; the live guest UI still uses Slint.

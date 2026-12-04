@@ -277,7 +277,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
-| `crates/hatos-ui` | Slint launcher and apps, software renderer |
+| `crates/hatos-ui` | Slint launcher and apps; experimental Iced tiny-skia render surface |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
@@ -310,6 +310,7 @@ desktop distribution.
 
 - The dependency licence gate temporarily permits GPL-3.0-only for the named Slint crates until the Slint-to-Iced migration removes them.
 - Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
+- The Iced tiny-skia surface and state/update logic are tested independently and are not yet wired into the running UI; Slint remains active. Its softbuffer KMS feature preserves the guest’s Rust Wayland client and does not open a KMS device.
 - One fullscreen 1024×768 RGB565 surface per app; Slint uses software rendering on `/dev/fb0` (while `/dev/v3d` exposes bare-metal QPU job submission)
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
@@ -388,6 +389,7 @@ their licenses are in `crates/hatos-ui/assets/`.
 
 - [Rust](https://www.rust-lang.org) and [smoltcp](https://github.com/smoltcp-rs/smoltcp) for the kernel and network stack
 - [Slint](https://slint.dev) for the UI toolkit and software renderer
+- [Iced](https://iced.rs) for the experimental tiny-skia render surface
 - [musl libc](https://musl.libc.org) for static userspace linking
 - [QEMU](https://www.qemu.org) for Raspberry Pi 3 B emulation
 - [Linux](https://kernel.org) for the ABI reference and optional fallback kernel
