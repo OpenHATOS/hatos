@@ -217,8 +217,9 @@ include:
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
   `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
-  full `exit_group` sibling-thread teardown and `TaskState::Dead` subthread
-  reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
+  full `exit_group` sibling-thread teardown (siblings killed by the group exit
+  end as single threads, so the first group exit status is kept) and
+  `TaskState::Dead` subthread reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
   holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
   `compositor.service` restart), VideoCore Mailbox ARM clock boost
   (`600 → 1200 MHz`) + virtual GPIO expander (`EXPGPIO_ACT_LED` lighting the Pi's

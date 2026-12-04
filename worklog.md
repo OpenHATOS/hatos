@@ -1359,3 +1359,33 @@ non-racing case, but a concurrent writer can win the check/use window. Tracked i
 - **Testing gaps:** guest tests for SMP abort retry, usercopy fixups, allocation-failure
   injection, signal return, RNG timeout and FD reservation are missing (#29).
 - **Checks:** `just check` and `just check-no-c` pass on the merged tree.
+
+## 2026-12-04 — smoke-rust-ssh flakiness: exit_group status race fixed, output stall filed (#38)
+
+The merged Aikido tree passed `smoke-rust-ssh` 1 time in 3, failing with `rc=255` after the
+command's output had arrived. This looked like an SSH channel-close regression from the
+hatos-russh changes (see the entry above), but it is not one.
+
+- **Two independent failure modes.** A probe that boots QEMU once and runs 75 concurrent
+  3-way `echo` sessions separated them: (1) `exit-status 255` sent by sshd with correct
+  output, and (2) the 128 KiB download stalling at a multiple of 16 KiB.
+- **Mode 1 bisect.** It reproduced at the same rate with the baseline kernel, with the
+  baseline `hatos-russh`, and with the whole `aikido` baseline tree (1 to 4 failures per 75
+  concurrent sessions), so it existed before these changes. A temporary `eprintln!` in
+  hatos-sshd showed `ExitStatus(unix_wait_status(9))`: the shell was reported killed by
+  SIGKILL after a clean exit.
+- **Root cause.** `exit_impl` gives running sibling threads a pending SIGKILL on
+  `exit_group`. A sibling that took that SIGKILL called `exit_group(9)` itself, and its
+  sibling loop overwrote the leader's unreaped `Zombie(0)` with `Zombie(9)` and sent SIGCHLD
+  again. brush has a tokio runtime, so the race appears whenever the parent reaps later than a
+  sibling thread dies, which happens most under concurrent sessions. Fix: threads killed by a
+  group exit are marked `group_exit` and end as single threads, so the first group status
+  stays fixed (as with Linux `group_exit_code`). After the fix: 1 failure in 225 concurrent
+  sessions, and that one was the stall mode.
+- **Mode 2 (not fixed).** The download stall happened 8 times in 30 on the baseline and 5 in
+  30 on the fixed tree, so it is also pre-existing. The client window is 2 MiB, and
+  `epoll_pwait` re-polls every 1 ms. Suspects are the pipe/`EPOLLET` re-arm or the russh
+  writer wakeup. Filed as #38; `smoke-rust-ssh` stays flaky until it is fixed.
+- **Tooling note.** The smoke script only shows the last SSH result. Wrapping it to add
+  `ssh -vv`, to read the serial console after the ready line, and to fetch
+  `hatosctl logs` after a failure is what separated the two modes.

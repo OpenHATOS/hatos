@@ -69,6 +69,9 @@ pub struct Task {
     pub sig_mask: u64,
     pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
     pub clear_child_tid: u64,
+    /// Set when another thread's `exit_group` killed this thread. Its own exit
+    /// must then end only this thread, so the group status stays fixed.
+    pub group_exit: bool,
 }
 
 impl Task {
@@ -310,6 +313,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         ctty: None,
         pending_signals: 0,
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
+        group_exit: false,
         sig_mask: 0,
         sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
         clear_child_tid: 0,
@@ -440,6 +444,7 @@ pub fn clone_current(
         ctty: parent_ctty,
         pending_signals: 0,
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
+        group_exit: false,
         sig_mask: parent_mask,
         sig_actions: child_actions,
         clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
@@ -514,8 +519,13 @@ pub fn exit_group(wait_status: i32) -> ! {
 
 fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let pid = current_pid();
-    let (tgid, is_subthread, clear_tid) =
-        with_current(|t| (t.tgid, t.pid != t.tgid, t.clear_child_tid)).unwrap_or((pid, false, 0));
+    let (tgid, is_subthread, clear_tid, group_killed) =
+        with_current(|t| (t.tgid, t.pid != t.tgid, t.clear_child_tid, t.group_exit))
+            .unwrap_or((pid, false, 0, false));
+    // A thread killed by a group exit ends alone. Its SIGKILL must not start a
+    // second group exit that replaces the leader's unreaped `Zombie(status)`
+    // with `Zombie(SIGKILL)` (as Linux keeps the first `group_exit_code`).
+    let whole_group = whole_group && !group_killed;
     if pid == 1 || (whole_group && tgid == 1) {
         kprintln!("HATOS-kernel: PID 1 attempted to exit (status={wait_status:#x}); halting");
         arch::halt_forever();
@@ -559,6 +569,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
                     }
                 } else if let TaskState::Running(_) = task.state {
                     task.pending_signals |= 1u64 << (proc::SIGKILL - 1);
+                    task.group_exit = true;
                 } else {
                     task.state = TaskState::Dead;
                     if let Some(vm) = task.vm.take() {
