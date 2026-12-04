@@ -112,11 +112,15 @@ Collector host tests cover RFC 5424 parsing, field limits, deduplication for a
 recognized host and sequence, and batch atomicity: one invalid frame rolls back
 the entire batch and its full-text index entries.
 
-The UI host tests inject an `Env` with temporary run and proc directories, a
-Files starting directory, a shell path, and an in-memory serial writer. Guest
-defaults use `/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`
-(with a sink if serial cannot be opened). The seams do not simulate a guest
-boot; use the GUI smoke test for that.
+UI host tests read distinct files through injected run and proc directories,
+check missing-file defaults and serial retry after an injected open failure, and
+capture complete Notes and Telemetry markers in memory. The Slint harness uses
+a temporary Files root and `/bin/sh`; its current self-tests do not establish a
+Console shell round trip or Files browsing behavior. Guest defaults are
+`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+for each marker and an open failure drops that marker silently. Host tests do
+not establish guest boot or UART behavior. `just smoke-wayland` checks guest
+Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
 
 For a focused iteration:
 

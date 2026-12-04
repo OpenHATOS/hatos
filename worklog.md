@@ -1259,3 +1259,22 @@ coverage.
 QEMU verification: `just smoke-gui` passed with a 1024×768 RGB565 framebuffer,
 Wayland SCM_RIGHTS and SO_PEERCRED checks, and launcher rendering (194 colors,
 327 mint pixels, 132 text pixels).
+
+### 2026-12-04 — Retry UI serial markers
+
+The Task 2 review found that opening the UART during environment creation made
+an early failure suppress all later markers. The guest writer now opens, writes
+and closes the UART for each complete marker, silently dropping a failed open.
+A deterministic injected opener failed its first marker and accepted the next;
+the test failed to compile before the writer was added and passed afterward.
+The isolated run/proc fixture test first failed on the missing run files and then
+passed with distinct values. Notes UTF-8 byte-count and full Telemetry marker
+characterization tests passed on their first run because those formats were
+already correct. Environment tests no longer open the host UART. `cargo nextest
+run -p hatos-ui` passed, and `just check` passed after two test-only Clippy
+warnings were corrected.
+
+`just smoke-gui` passed on the Rust-kernel QEMU launcher (194 colors, 327 mint,
+132 text pixels). The Linux callback smoke sequence stopped before boot: this
+worktree's `linux/` submodule is uninitialized, so `just smoke-wayland` could
+not find `allnoconfig`; `just smoke-launcher` consequently did not run.

@@ -100,3 +100,35 @@ fn snapshot_reports_role() {
     let harness = SlintHarness::start("clock", env);
     assert_eq!(harness.snapshot().mode, "clock");
 }
+
+#[test]
+fn notes_callback_reports_utf8_byte_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, serial) = fixture_env(dir.path());
+    let mut h = SlintHarness::start("notes", env);
+    h.frame();
+    h.type_text("héllo");
+    assert_eq!(&*serial.borrow(), b"NOTES EDIT: 1 bytes\nNOTES EDIT: 3 bytes\nNOTES EDIT: 4 bytes\nNOTES EDIT: 5 bytes\nNOTES EDIT: 6 bytes\n");
+}
+
+#[test]
+fn telemetry_callback_writes_complete_second_and_third_markers() {
+    use std::fmt::Write as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (env, serial) = fixture_env(dir.path());
+    let mut h = SlintHarness::start("monitor", env);
+    h.advance(Duration::from_secs(1));
+    let mut expected = String::new();
+    for count in 2..=3 {
+        h.advance(Duration::from_secs(1));
+        let report = h
+            .snapshot()
+            .readings
+            .iter()
+            .map(|(title, value, available)| format!("{title}={value} ({available})"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        writeln!(expected, "TELEMETRY UPDATE {count}: {report}").unwrap();
+    }
+    assert_eq!(&*serial.borrow(), expected.as_bytes());
+}
