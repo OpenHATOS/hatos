@@ -91,7 +91,9 @@ the worktree are outside the supported trust boundary, including changes to
 staging names between identity checks and rename or cleanup. Directory walks
 require read permission on each parent as well as search permission; the Rust
 kernel does not implement search-only `O_PATH` handles. Symlink targets must be
-nonempty UTF-8, contain no NUL, and be shorter than 4096 bytes. Staging uses
+nonempty UTF-8, contain no NUL, and be shorter than 4096 bytes.
+Checkout and worktree restore validate selected symlink targets before removing
+worktree paths. Staging uses
 random names when entropy is available and a process ID, counter, and time
 otherwise. Safety relies on exclusive creation and identity checks, not secrecy
 of the staging name.

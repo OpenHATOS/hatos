@@ -212,6 +212,48 @@ fn restore_failed_symlink_staging_preserves_original() {
 }
 
 #[test]
+fn restore_invalid_symlink_preserves_worktree_index_and_head() {
+    for target in [&b"bad\xfftarget"[..], &vec![b'x'; 4096][..]] {
+        for tree_backed in [false, true] {
+            let dir = setup(|p| {
+                let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(target));
+                tree(p, &[entry("120000", "z", &id)])
+            });
+            let p = dir.path();
+            if !tree_backed {
+                let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(target));
+                git_ok(
+                    p,
+                    &["update-index", "--add", "--cacheinfo", "120000", &id, "z"],
+                    None,
+                );
+            }
+            fs::create_dir(p.join("z")).unwrap();
+            let head = fs::read(p.join(".git/HEAD")).unwrap();
+            let index = fs::read(p.join(".git/index")).unwrap();
+            let args = if tree_backed {
+                vec![
+                    "restore",
+                    "--source",
+                    "evil",
+                    "--staged",
+                    "--worktree",
+                    "a",
+                    "z",
+                ]
+            } else {
+                vec!["restore", "a", "z"]
+            };
+            assert!(!run(p, env!("CARGO_BIN_EXE_hgit"), &args).status.success());
+            assert_eq!(fs::read(p.join("a")).unwrap(), b"a");
+            assert!(p.join("z").is_dir());
+            assert_eq!(fs::read(p.join(".git/HEAD")).unwrap(), head);
+            assert_eq!(fs::read(p.join(".git/index")).unwrap(), index);
+        }
+    }
+}
+
+#[test]
 fn diff_errors_escape_index_names_on_stderr() {
     let dir = setup(|p| tree(p, &[]));
     let p = dir.path();

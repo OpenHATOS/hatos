@@ -164,13 +164,16 @@ pub fn restore(
     }
     if work {
         for path in &selected {
-            let id = if tree_backed {
-                source.get(path).map(|(id, _)| *id)
+            let value = if tree_backed {
+                source.get(path).copied()
             } else {
-                original.get(path).map(|(id, _, _)| *id)
+                original.get(path).map(|(id, mode, _)| (*id, *mode))
             };
-            if let Some(id) = id {
-                repo.find_blob(id)?;
+            if let Some((id, mode)) = value {
+                let blob = repo.find_blob(id)?;
+                if mode == Mode::SYMLINK {
+                    worktree::validate_symlink(&blob.data)?;
+                }
             }
         }
     }
