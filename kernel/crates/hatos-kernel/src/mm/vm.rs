@@ -109,8 +109,8 @@ impl VmSpace {
             };
             if is_writable && !page.cow {
                 self.page_table.update_flags(page_va, hw_flags)?;
-                page.cow = true;
             }
+            page.cow = true;
             child.page_table.map_page(page_va, page.pa, hw_flags)?;
             mm::inc_frame_ref(page.pa);
             child.pages.insert(
@@ -119,7 +119,7 @@ impl VmSpace {
                     pa: page.pa,
                     flags: page.flags,
                     owned: true,
-                    cow: is_writable,
+                    cow: true,
                 },
             );
         }
@@ -135,13 +135,13 @@ impl VmSpace {
         let Some(&page) = self.pages.get(&page_va) else {
             return false;
         };
-        if !page.flags.contains(MapFlags::WRITE) {
+        if !user_write_permitted(page.flags, false) {
             return false;
         }
         if !page.cow {
             // A sibling thread sharing this `VmSpace` already resolved the CoW fault concurrently.
             arch::pmap::tlbi_all();
-            return true;
+            return self.page_table.user_write_permitted(page_va);
         }
         if mm::frame_ref_count(page.pa) <= 1 {
             if self.page_table.update_flags(page_va, page.flags).is_none() {
@@ -150,7 +150,7 @@ impl VmSpace {
             if let Some(entry) = self.pages.get_mut(&page_va) {
                 entry.cow = false;
             }
-            return true;
+            return self.page_table.user_write_permitted(page_va);
         }
         let Some(new_pa) = mm::alloc_zeroed_frame() else {
             return false;
@@ -178,36 +178,17 @@ impl VmSpace {
             entry.cow = false;
         }
         mm::free_frame(page.pa);
-        true
+        self.page_table.user_write_permitted(page_va)
     }
 
     /// Map one zeroed 4 KiB user page at `va_page` with `flags` (upgrading flags if already mapped).
     pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
         let aligned = align_down(va_page);
+        let flags = normalize_flags(flags);
         if let Some(&existing) = self.pages.get(&aligned) {
-            if existing.cow && flags.contains(MapFlags::WRITE) && !self.resolve_cow_fault(aligned) {
-                return None;
-            }
-            let current = *self.pages.get(&aligned)?;
-            let merged = current.flags | flags;
-            if merged != current.flags {
-                let hw_flags = if current.cow {
-                    merged - MapFlags::WRITE
-                } else {
-                    merged
-                };
-                self.page_table.update_flags(aligned, hw_flags)?;
-                self.pages.insert(
-                    aligned,
-                    VmPage {
-                        pa: current.pa,
-                        flags: merged,
-                        owned: current.owned,
-                        cow: current.cow,
-                    },
-                );
-            }
-            return Some(current.pa);
+            let merged = normalize_flags(existing.flags | flags);
+            self.set_page_flags(aligned, existing, merged)?;
+            return Some(existing.pa);
         }
         let pa = mm::alloc_zeroed_frame()?;
         if self.page_table.map_page(aligned, pa, flags).is_none() {
@@ -226,6 +207,26 @@ impl VmSpace {
         Some(pa)
     }
 
+    fn set_page_flags(&mut self, va: u64, existing: VmPage, flags: MapFlags) -> Option<()> {
+        let flags = normalize_flags(flags);
+        let cow = kernel_core::pmap::needs_cow(
+            existing.owned,
+            existing.owned && mm::frame_ref_count(existing.pa) > 1,
+            existing.cow,
+        );
+        let hw_flags = if cow { flags - MapFlags::WRITE } else { flags };
+        self.page_table.update_flags(va, hw_flags)?;
+        self.pages.insert(
+            va,
+            VmPage {
+                flags,
+                cow,
+                ..existing
+            },
+        );
+        Some(())
+    }
+
     /// Map a zeroed anonymous range `[start_va, start_va + len)`.
     pub fn map_zeroed_range(&mut self, start_va: u64, len: u64, flags: MapFlags) -> Option<()> {
         if len == 0 {
@@ -233,8 +234,26 @@ impl VmSpace {
         }
         let mut page = align_down(start_va);
         let end = align_up(start_va.checked_add(len)?);
+        let mut changed: Vec<(u64, Option<VmPage>)> = Vec::new();
         while page < end {
-            self.ensure_page(page, flags)?;
+            let previous = self.pages.get(&page).copied();
+            if self.ensure_page(page, flags).is_none() {
+                for (va, old) in changed.into_iter().rev() {
+                    if let Some(old) = old {
+                        let hw = if old.cow {
+                            old.flags - MapFlags::WRITE
+                        } else {
+                            old.flags
+                        };
+                        let _ = self.page_table.update_flags(va, hw);
+                        self.pages.insert(va, old);
+                    } else {
+                        self.unmap_single(va);
+                    }
+                }
+                return None;
+            }
+            changed.push((page, previous));
             page += PAGE_SIZE as u64;
         }
         Some(())
@@ -480,11 +499,13 @@ impl VmSpace {
         let base = if fixed && addr_hint != 0 {
             align_down(addr_hint)
         } else {
-            let start = self.mmap_cursor;
-            self.mmap_cursor = self.mmap_cursor.checked_add(aligned_len)?;
-            start
+            self.mmap_cursor
         };
+        let end = base.checked_add(aligned_len)?;
         self.map_zeroed_range(base, aligned_len, flags)?;
+        if !fixed || addr_hint == 0 {
+            self.mmap_cursor = end;
+        }
         Some(base)
     }
 
@@ -587,28 +608,8 @@ impl VmSpace {
             } else {
                 flags
             };
-            // A frame still shared after fork() must be privatized before it becomes writable.
-            let cow = existing.cow
-                || (existing.owned
-                    && next_flags.contains(MapFlags::WRITE)
-                    && mm::frame_ref_count(existing.pa) > 1);
-            let hw_flags = if cow {
-                next_flags - MapFlags::WRITE
-            } else {
-                next_flags
-            };
-            self.page_table
-                .update_flags(page, hw_flags)
+            self.set_page_flags(page, existing, next_flags)
                 .ok_or(-errno::ENOMEM)?;
-            self.pages.insert(
-                page,
-                VmPage {
-                    pa: existing.pa,
-                    flags: next_flags,
-                    owned: existing.owned,
-                    cow,
-                },
-            );
         }
         Ok(())
     }
@@ -691,51 +692,108 @@ impl VmSpace {
             if !new_addr.is_multiple_of(page_sz) {
                 return Err(-errno::EINVAL);
             }
-            let dst_end = new_addr.checked_add(new_len).ok_or(-errno::EINVAL)?;
-            if dst_end > old_addr && new_addr < old_end {
-                return Err(-errno::EINVAL);
-            }
-            let _ = self.munmap(new_addr, new_len);
             new_addr
         } else {
-            let start = self.mmap_cursor;
-            self.mmap_cursor = start.checked_add(new_len).ok_or(-errno::ENOMEM)?;
-            start
+            self.mmap_cursor
         };
+        let dst_end = dst_base.checked_add(new_len).ok_or(-errno::ENOMEM)?;
+        if dst_end > crate::arch::uaccess::USER_VA_LIMIT
+            || (dst_end > old_addr && dst_base < old_end)
+        {
+            return Err(-errno::EINVAL);
+        }
 
-        let copy_len = old_len.min(new_len);
-        let mut off = 0u64;
-        while off < copy_len {
-            let src_va = old_addr + off;
-            let dst_va = dst_base + off;
-            if let Some(page) = self.pages.remove(&src_va) {
-                let _ = self.page_table.unmap_page(src_va);
-                let hw_flags = if page.cow {
+        // Stage PTEs while retaining both sets of metadata and frame references.
+        let mut staged: Vec<(u64, Option<VmPage>, Option<VmPage>, bool)> = Vec::new();
+        let mut off = 0;
+        while off < new_len {
+            let dst = dst_base + off;
+            let previous = self.pages.get(&dst).copied();
+            let mut allocated = false;
+            let next = if off < old_len.min(new_len) {
+                self.pages.get(&(old_addr + off)).copied()
+            } else if let Some(pa) = mm::alloc_zeroed_frame() {
+                allocated = true;
+                Some(VmPage {
+                    pa,
+                    flags: normalize_flags(grow_flags),
+                    owned: true,
+                    cow: false,
+                })
+            } else {
+                self.rollback_remap(&staged);
+                return Err(-errno::ENOMEM);
+            };
+            if let Some(page) = next {
+                let hw = if page.cow {
                     page.flags - MapFlags::WRITE
                 } else {
                     page.flags
                 };
-                if self
-                    .page_table
-                    .map_page(dst_va, page.pa, hw_flags)
-                    .is_none()
-                {
-                    if page.owned {
+                if self.page_table.map_page(dst, page.pa, hw).is_none() {
+                    if allocated {
                         mm::free_frame(page.pa);
                     }
+                    self.rollback_remap(&staged);
                     return Err(-errno::ENOMEM);
                 }
-                self.pages.insert(dst_va, page);
+            } else if previous.is_some() {
+                // Defer holes until commit, keeping the old table available for rollback.
+            }
+            staged.push((dst, previous, next, allocated));
+            off += page_sz;
+        }
+        for (dst, previous, next, _) in staged {
+            if let Some(old) = previous {
+                self.pages.remove(&dst);
+                if next.is_none() {
+                    let _ = self.page_table.unmap_page(dst);
+                }
+                if old.owned {
+                    mm::free_frame(old.pa);
+                }
+            }
+            if let Some(page) = next {
+                self.pages.insert(dst, page);
+            }
+        }
+        // Transfer source references to the staged destination; do not free them.
+        let mut off = 0;
+        while off < old_len.min(new_len) {
+            let src = old_addr + off;
+            if self.pages.remove(&src).is_some() {
+                let _ = self.page_table.unmap_page(src);
             }
             off += page_sz;
         }
-
         if new_len < old_len {
             self.unmap_range(old_addr + new_len, old_end);
-        } else if new_len > old_len {
-            self.map_zeroed_rollback(dst_base + old_len, dst_base + new_len, grow_flags)?;
+        }
+        if !fixed {
+            self.mmap_cursor = dst_end;
         }
         Ok(dst_base)
+    }
+
+    fn rollback_remap(&mut self, staged: &[(u64, Option<VmPage>, Option<VmPage>, bool)]) {
+        for &(va, previous, next, allocated) in staged.iter().rev() {
+            if next.is_some() {
+                if let Some(old) = previous {
+                    let hw = if old.cow {
+                        old.flags - MapFlags::WRITE
+                    } else {
+                        old.flags
+                    };
+                    // The staged leaf keeps its page-table hierarchy allocated.
+                    let _ = self.page_table.map_page(va, old.pa, hw);
+                } else {
+                    let _ = self.page_table.unmap_page(va);
+                }
+            }
+            if allocated && let Some(page) = next {
+                mm::free_frame(page.pa);
+            }
+        }
     }
 
     fn map_zeroed_rollback(&mut self, start: u64, end: u64, flags: MapFlags) -> Result<(), i64> {
@@ -792,7 +850,27 @@ fn prot_to_flags(prot_bits: u64) -> MapFlags {
     if (prot_bits & prot::EXEC) != 0 {
         flags |= MapFlags::EXEC;
     }
+    normalize_flags(flags)
+}
+
+fn normalize_flags(mut flags: MapFlags) -> MapFlags {
+    let (read, _) = kernel_core::pmap::normalize_permissions(
+        flags.contains(MapFlags::READ),
+        flags.contains(MapFlags::WRITE),
+    );
+    if read {
+        flags |= MapFlags::READ;
+    }
     flags
+}
+
+fn user_write_permitted(flags: MapFlags, cow: bool) -> bool {
+    kernel_core::pmap::user_write_permitted(
+        flags.contains(MapFlags::USER),
+        flags.contains(MapFlags::READ),
+        flags.contains(MapFlags::WRITE),
+        cow,
+    )
 }
 
 const fn align_down(addr: u64) -> u64 {

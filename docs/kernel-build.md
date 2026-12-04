@@ -443,6 +443,9 @@ space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
 ELF loading builds a separate address space and publishes it only after the
 entire image has loaded; the destination must initially have no mapped pages.
-User mappings without read permission deny EL0 data access, including write-only
-requests. TID bookkeeping writes require a logically writable mapping.
+Write-only user mapping requests are normalized to read-write; mappings without
+read or write permission deny EL0 data access. Shared owned frames remain
+hardware read-only until copy-on-write resolves a writable fault, and replacement
+uses break-before-make. Anonymous range allocation and remap staging roll back
+on allocation failure. TID bookkeeping writes require a logically writable mapping.
 Empty intermediate user page tables are reclaimed after TLB invalidation.

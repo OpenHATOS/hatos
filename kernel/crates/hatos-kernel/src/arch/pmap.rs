@@ -63,6 +63,11 @@ impl PageTable {
         };
         let l3 = table_mut(l3_pa);
 
+        // Break-before-make for a valid leaf replacement, including COW frame changes.
+        if l3[l3_idx] & 1 != 0 {
+            l3[l3_idx] = 0;
+            tlbi_all();
+        }
         l3[l3_idx] = (pa & ADDR_MASK) | leaf_attrs(flags);
         tlbi_all();
         Some(())
@@ -90,6 +95,20 @@ impl PageTable {
         l3[l3_idx] = pa | leaf_attrs(flags);
         tlbi_all();
         Some(())
+    }
+
+    /// Check the effective EL0 write permission in the installed leaf descriptor.
+    pub fn user_write_permitted(&self, va: u64) -> bool {
+        let l1 = table_ref(self.root_pa)[((va >> 30) & 0x1ff) as usize];
+        if l1 & 3 != 3 {
+            return false;
+        }
+        let l2 = table_ref(l1 & ADDR_MASK)[((va >> 21) & 0x1ff) as usize];
+        if l2 & 3 != 3 {
+            return false;
+        }
+        let leaf = table_ref(l2 & ADDR_MASK)[((va >> 12) & 0x1ff) as usize];
+        leaf & 3 == 3 && (leaf >> 6) & 3 == 1
     }
 
     /// Unmap one 4 KiB user virtual page `va` and return its physical address if mapped.
