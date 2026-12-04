@@ -24,6 +24,7 @@ pub enum CpioError {
     BadHex,
     InvalidUtf8,
     MissingExecutableInit,
+    ExtractionFailed,
 }
 
 /// Iterator over entries in a `newc` CPIO byte slice.
@@ -66,12 +67,23 @@ pub fn validate(bytes: &[u8]) -> Result<(), CpioError> {
 /// # Errors
 /// Returns an error for malformed archives or a missing executable init.
 pub fn validate_boot_archive(bytes: &[u8]) -> Result<(), CpioError> {
+    prepare_boot_archive(bytes, None).map(|_| ())
+}
+
+/// Extract and validate a boot archive, returning the filesystem for reuse.
+///
+/// # Errors
+/// Returns an error if parsing, extraction, or the final init check fails.
+pub fn prepare_boot_archive(
+    bytes: &[u8],
+    max_bytes: Option<u64>,
+) -> Result<(crate::vfs::MemFs, usize), CpioError> {
     validate(bytes)?;
-    let mut fs = crate::vfs::MemFs::new(0, 0, None);
-    fs.unpack_cpio(bytes)?;
+    let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, max_bytes);
+    let count = fs.unpack_cpio(bytes)?;
     let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
     if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
-        Ok(())
+        Ok((fs, count))
     } else {
         Err(CpioError::MissingExecutableInit)
     }
@@ -266,6 +278,11 @@ mod tests {
         push_entry(&mut good, "./init", 0o100_755, b"test");
         push_entry(&mut good, TRAILER_NAME, 0, &[]);
         assert_eq!(validate_boot_archive(&good), Ok(()));
+        assert!(matches!(
+            prepare_boot_archive(&good, Some(3)),
+            Err(CpioError::ExtractionFailed)
+        ));
+        assert!(prepare_boot_archive(&good, Some(4)).is_ok());
         let mut alias = Vec::new();
         push_entry(&mut alias, "/./init", 0o100_755, b"test");
         push_entry(&mut alias, TRAILER_NAME, 0, &[]);

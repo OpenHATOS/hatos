@@ -685,16 +685,25 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
 }
 
 fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
-    if flags & !3 != 0 {
+    const GRND_NONBLOCK: u64 = 0x0001;
+    const GRND_RANDOM: u64 = 0x0002;
+    const GRND_INSECURE: u64 = 0x0004;
+    if flags & !(GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE) != 0
+        || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE)
+    {
         return -errno::EINVAL;
     }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
     while let Err(e) = drivers::rng::fill_bytes(&mut tmp) {
-        if flags & 1 != 0 {
+        if flags & GRND_NONBLOCK != 0 {
             return e;
         }
-        sched::yield_now();
+        sched::check_pending_signals();
+        if sched::has_deliverable_signal() {
+            return -errno::EINTR;
+        }
+        sched::sleep_ns(2_000_000);
     }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))

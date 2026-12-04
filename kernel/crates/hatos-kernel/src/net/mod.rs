@@ -447,11 +447,12 @@ pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
     let dhcp_deadline = drivers::timer::uptime_ns().saturating_add(15_000_000_000);
     loop {
         if NET.lock().is_none() {
-            retry_init();
+            init();
             if NET.lock().is_none() {
                 if drivers::timer::uptime_ns() >= dhcp_deadline {
                     return None;
                 }
+                drivers::timer::delay_us(1000);
                 continue;
             }
         }

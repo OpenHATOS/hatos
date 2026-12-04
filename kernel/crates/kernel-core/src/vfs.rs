@@ -211,9 +211,11 @@ impl MemFs {
                     if let Some((parent, _)) = split_parent(&path) {
                         let _ = self.mkdir_all(parent, 0o755);
                     }
-                    if let Ok(ino) = self.create_file(&path, entry.mode & 0o7777, true) {
-                        let _ = self.write_at(ino, 0, entry.data);
-                    }
+                    let ino = self
+                        .create_file(&path, entry.mode & 0o7777, true)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                    self.write_at(ino, 0, entry.data)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                 }
             }
             count += 1;

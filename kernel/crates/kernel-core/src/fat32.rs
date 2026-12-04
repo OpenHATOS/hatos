@@ -399,8 +399,12 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
         let mut chain = Vec::new();
         let mut cur = start_cluster;
-        // A chain longer than the volume must revisit a cluster.
+        // Brent cycle detection adds constant space and detects short cycles promptly.
+        let mut checkpoint = cur;
+        let mut power = 1u32;
+        let mut distance = 0u32;
         for _ in 0..self.total_clusters {
+            chain.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
             chain.push(cur);
             let next = self.read_fat_entry(cur)?;
             if next >= FAT32_EOC {
@@ -408,6 +412,15 @@ impl<D: BlockDevice> Fat32Fs<D> {
             }
             if next < 2 {
                 return Err(-errno::EIO);
+            }
+            distance += 1;
+            if next == checkpoint {
+                return Err(-errno::EIO);
+            }
+            if distance == power {
+                checkpoint = next;
+                power = power.saturating_mul(2);
+                distance = 0;
             }
             cur = next;
         }
@@ -1530,6 +1543,37 @@ mod tests {
         fs.unlink("/notes", true).expect("rmdir");
         assert_eq!(fs.stat("/notes").unwrap_err(), -errno::ENOENT);
     }
+    #[test]
+    fn short_cycle_on_large_volume_is_detected_without_scanning_volume() {
+        struct Counted {
+            disk: RamDisk,
+            reads: usize,
+        }
+        impl BlockDevice for Counted {
+            fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.reads += 1;
+                self.disk.read_sector(lba, buf)
+            }
+            fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+                self.disk.write_sector(lba, buf)
+            }
+            fn sector_count(&self) -> u64 {
+                self.disk.sector_count()
+            }
+        }
+        let disk = Counted {
+            disk: RamDisk::formatted_mbr_fat32(2),
+            reads: 0,
+        };
+        let mut fs = Fat32Fs::mount(disk).unwrap();
+        fs.write_fat_entry(2, 3).unwrap();
+        fs.write_fat_entry(3, 2).unwrap();
+        fs.total_clusters = 10_000_000;
+        fs.dev.reads = 0;
+        assert_eq!(fs.cluster_chain(2).unwrap_err(), -errno::EIO);
+        assert!(fs.dev.reads <= 4);
+    }
+
     #[test]
     fn rejects_invalid_geometry_and_fat_chains() {
         let mut disk = RamDisk::formatted_mbr_fat32(2);
