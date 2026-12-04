@@ -65,8 +65,13 @@ fn flatten(
         // or `.git/hooks` paths), so validate every one, directories included.
         let path = entry.filepath.to_string();
         worktree::validate_tree_path(&path)?;
-        if !entry.mode.is_tree() && !entry.mode.is_commit() {
-            files.insert(path, (entry.oid, entry.mode));
+        if !entry.mode.is_tree()
+            && !entry.mode.is_commit()
+            && files
+                .insert(path.clone(), (entry.oid, entry.mode))
+                .is_some()
+        {
+            return Err(Error::msg(format!("duplicate tree path '{path}'")));
         }
     }
     Ok(files)
@@ -131,7 +136,7 @@ fn require_clean(repo: &gix::Repository) -> Result<()> {
 /// Move the working tree from the `old` file set to `new`, byte for byte.
 fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Result<()> {
     let worktree = worktree::Worktree::open(root)?;
-    for (path, (id, _)) in new {
+    for (path, (id, mode)) in new {
         let mut parent = Path::new(path).parent();
         let mut blocked = false;
         while let Some(part) = parent.filter(|p| !p.as_os_str().is_empty()) {
@@ -149,7 +154,10 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
             }
             parent = part.parent();
         }
-        repo.find_blob(*id)?;
+        let blob = repo.find_blob(*id)?;
+        if gix::index::entry::Mode::from(*mode) == gix::index::entry::Mode::SYMLINK {
+            worktree::validate_symlink(&blob.data)?;
+        }
         if !old.contains_key(path) && !blocked && worktree.exists(path)? {
             return Err(Error::msg(format!(
                 "untracked file '{path}' would be overwritten by checkout"

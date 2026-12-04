@@ -230,3 +230,57 @@ fn diff_errors_escape_index_names_on_stderr() {
         assert!(!out.stdout.contains(&0x1b));
     }
 }
+
+#[test]
+fn checkout_invalid_symlink_preserves_checkout() {
+    let dir = setup(|p| {
+        let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(b"bad\0target"));
+        tree(p, &[entry("120000", "new", &id)])
+    });
+    let p = dir.path();
+    let head = fs::read(p.join(".git/HEAD")).unwrap();
+    let index = fs::read(p.join(".git/index")).unwrap();
+    assert!(!checkout_evil(p).ok);
+    assert_eq!(fs::read(p.join("a")).unwrap(), b"a");
+    assert_eq!(fs::read(p.join(".git/HEAD")).unwrap(), head);
+    assert_eq!(fs::read(p.join(".git/index")).unwrap(), index);
+}
+
+#[test]
+fn checkout_duplicate_leaves_preserves_checkout() {
+    let dir = setup(|p| {
+        let id = blob(p, "data");
+        tree(
+            p,
+            &[entry("100644", "new", &id), entry("100644", "new", &id)],
+        )
+    });
+    assert!(!checkout_evil(dir.path()).ok);
+    assert_eq!(fs::read(dir.path().join("a")).unwrap(), b"a");
+}
+
+#[test]
+fn diff_shared_errors_escape_tree_and_parent_names() {
+    let name = "bad\x1bname";
+    let dir = setup(|p| {
+        let id = git_ok(p, &["rev-parse", "HEAD"], None);
+        tree(p, &[entry("160000", name, &id)])
+    });
+    let p = dir.path();
+    let out = run(p, env!("CARGO_BIN_EXE_hgit"), &["diff", "evil"]);
+    assert!(!out.status.success());
+    assert!(!out.stderr.contains(&0x1b));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("\\u{001b}"));
+
+    fs::create_dir(p.join(name)).unwrap();
+    fs::write(p.join(name).join("file"), "x").unwrap();
+    git_ok(p, &["add", &format!("{name}/file")], None);
+    fs::remove_dir_all(p.join(name)).unwrap();
+    std::os::unix::fs::symlink("elsewhere", p.join(name)).unwrap();
+    for args in [&["diff"][..], &["diff", "HEAD"][..]] {
+        let out = run(p, env!("CARGO_BIN_EXE_hgit"), args);
+        assert!(!out.status.success());
+        assert!(!out.stderr.contains(&0x1b));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("\\u{001b}"));
+    }
+}

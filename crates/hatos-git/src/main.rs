@@ -196,7 +196,20 @@ fn main() -> ExitCode {
     match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("hgit: {error}");
+            let safe: String = error
+                .to_string()
+                .chars()
+                .flat_map(|ch| {
+                    if ch.is_control() {
+                        format!("\\u{{{:04x}}}", u32::from(ch))
+                    } else {
+                        ch.to_string()
+                    }
+                    .chars()
+                    .collect::<Vec<_>>()
+                })
+                .collect();
+            eprintln!("hgit: {safe}");
             ExitCode::FAILURE
         }
     }

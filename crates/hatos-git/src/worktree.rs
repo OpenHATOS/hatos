@@ -45,6 +45,13 @@ pub(crate) fn validate_tree_path(rel: &str) -> Result<()> {
     validate_path(rel)
 }
 
+pub(crate) fn validate_symlink(data: &[u8]) -> Result<()> {
+    if data.is_empty() || data.contains(&0) {
+        return Err(Error::msg("invalid symbolic link target"));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_parents(root: &Path, rel: &str) -> Result<()> {
     validate_path(rel)?;
     let mut path = root.to_path_buf();
@@ -89,6 +96,29 @@ pub(crate) fn missing_beneath_file(root: &Path, rel: &str) -> Result<bool> {
 
 pub(crate) fn classify(root: &Path, rel: &str) -> Result<Entry> {
     Worktree::open(root)?.classify(rel)
+}
+
+fn staging_name() -> Result<String> {
+    use std::fmt::Write;
+    let mut random = [0_u8; 16];
+    let mut filled = 0;
+    while filled < random.len() {
+        let count =
+            rustix::rand::getrandom(&mut random[filled..], rustix::rand::GetRandomFlags::empty())?;
+        if count == 0 {
+            return Err(Error::msg("random source returned no data"));
+        }
+        filled += count;
+    }
+    let mut name = String::from(".hgit-tmp-");
+    for byte in random {
+        write!(name, "{byte:02x}").unwrap();
+    }
+    Ok(name)
+}
+
+fn same_identity(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    a.st_dev == b.st_dev && a.st_ino == b.st_ino
 }
 
 /// Descriptor-relative access for mutation and metadata checks.
@@ -221,24 +251,18 @@ impl Worktree {
         replace: bool,
     ) -> Result<gix::index::entry::Stat> {
         use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, symlinkat, unlinkat};
-        use std::{
-            io::Write,
-            os::unix::ffi::OsStrExt,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        use std::{io::Write, os::unix::ffi::OsStrExt};
         let blob = repo.find_blob(id)?;
+        if mode == gix::index::entry::Mode::SYMLINK {
+            validate_symlink(&blob.data)?;
+        }
         let fds = self.parents(rel, true)?.unwrap();
         let parent = fds.last().unwrap();
         let leaf = rel.rsplit('/').next().unwrap();
         // Stage replacements in the same directory so failed writes preserve the leaf.
         let temp = if replace {
             loop {
-                let name = format!(
-                    ".hgit-tmp-{}-{}",
-                    std::process::id(),
-                    NEXT.fetch_add(1, Ordering::Relaxed)
-                );
+                let name = staging_name()?;
                 let result = if mode == gix::index::entry::Mode::SYMLINK {
                     symlinkat(
                         std::ffi::OsStr::from_bytes(&blob.data),
@@ -277,6 +301,11 @@ impl Worktree {
             )?;
             (leaf.to_owned(), Some(fd))
         };
+        let identity = if let Some(ref fd) = temp.1 {
+            rustix::fs::fstat(fd)?
+        } else {
+            rustix::fs::statat(parent, temp.0.as_str(), AtFlags::SYMLINK_NOFOLLOW)?
+        };
         let result = (|| -> Result<_> {
             let stat = if let Some(fd) = temp.1 {
                 let mut file = std::fs::File::from(fd);
@@ -292,11 +321,20 @@ impl Worktree {
                 gix::index::entry::Stat::default()
             };
             if replace {
+                let current =
+                    rustix::fs::statat(parent, temp.0.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+                if !same_identity(&current, &identity) {
+                    return Err(Error::msg("staged file was replaced"));
+                }
                 renameat(parent, temp.0.as_str(), parent, leaf)?;
             }
             Ok(stat)
         })();
-        if result.is_err() {
+        if result.is_err()
+            && let Ok(current) =
+                rustix::fs::statat(parent, temp.0.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+            && same_identity(&current, &identity)
+        {
             let _ = unlinkat(parent, temp.0.as_str(), AtFlags::empty());
         }
         result
@@ -422,6 +460,21 @@ pub(crate) fn tree_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_identity_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = dir.path().join("stage");
+        std::fs::write(&name, b"first").unwrap();
+        let file = std::fs::File::open(&name).unwrap();
+        let original = rustix::fs::fstat(&file).unwrap();
+        let current = rustix::fs::stat(&name).unwrap();
+        assert!(same_identity(&original, &current));
+        std::fs::remove_file(&name).unwrap();
+        std::fs::write(&name, b"replacement").unwrap();
+        let replacement = rustix::fs::stat(&name).unwrap();
+        assert!(!same_identity(&original, &replacement));
+    }
 
     #[test]
     fn descriptor_walk_rejects_swapped_symlink_and_preserves_open_handle() {

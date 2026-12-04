@@ -86,7 +86,13 @@ concurrent process; operations using its handle continue on that directory. Thes
 commands therefore require worktree parent directories to remain under the
 worktree while they run. Pruning can also act on a replacement directory at an
 old name if another process renames directories concurrently. `hgit mv` uses
-no-follow directory handles for both rename endpoints.
+no-follow directory handles for both rename endpoints. Concurrent writers inside
+the worktree are outside the supported trust boundary, including changes to
+staging names between identity checks and rename or cleanup. Directory walks
+require read permission on each parent as well as search permission; the Rust
+kernel does not implement search-only `O_PATH` handles. On the Rust kernel,
+random staging names rely on its hardware RNG, which can fall back to a counter
+when hardware entropy is unavailable.
 
 ```sh
 cd /tmp && hgit init demo && cd demo
