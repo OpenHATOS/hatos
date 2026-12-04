@@ -231,8 +231,10 @@ include:
   (`kernel-core/src/fat32.rs`, maintaining mirrored FAT1/FAT2 and FSInfo free
   counts). Mounted at `/data` (with `/proc/storage` diagnostics): automatically
   mounts a dedicated second FAT32 partition if present, or safely scopes inside
-  `part1:/DATA` when only the boot partition exists so Pi firmware/boot files
-  cannot be modified. Verified across two full QEMU boots + `fsck.vfat -n` clean
+  `part1:/DATA` when only the boot partition exists. The mount rejects a DATA
+  chain overlapping the boot root, and directory walks reject chains overlapping
+  the boot root or an ancestor. Other cross-linked files and directories on a
+  corrupt volume are not a general filesystem integrity check. Verified across two full QEMU boots + `fsck.vfat -n` clean
   (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
   across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
 
@@ -296,7 +298,10 @@ include:
   doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
   `Normal-NC` hardware-coherent block allocated via `mm::alloc_coherent_2m()`,
   65-slot TX/RX ring with immediate slot recycling, and contiguous
-  `PAGELIST_WRITE` `BULK_TX` transfers) paired with an `MMAL` client
+  `PAGELIST_WRITE` `BULK_TX` transfers). Invalid RX slot, length, or producer
+  metadata stops processing at the offending message until the metadata is
+  corrected; no malformed slot is recycled. Service opens are serialized and
+  the camera probe closes its temporary service. Paired with an `MMAL` client
   (`drivers/mmal.rs`, `"mmal"` VCHIQ service v16.1, `ril.video_decode` +
   `ril.video_render` connected via zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`)
   tunnel and fullscreen letterboxed `MMAL_PARAMETER_DISPLAYREGION` HDMI layer

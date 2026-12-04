@@ -25,7 +25,7 @@ use core::{
 use kernel_core::vchiq_mmal::{
     VCHIQ_SLOT_MASK, VCHIQ_SLOT_SIZE, encode_contiguous_pagelist_entry, vchiq_calc_stride,
     vchiq_fourcc, vchiq_make_msg, vchiq_msg_dstport, vchiq_msg_srcport, vchiq_msg_type,
-    vchiq_rx_admit,
+    vchiq_rx_admit, vchiq_rx_header, vchiq_rx_stride,
 };
 
 const VCHIQ_PA: u64 = 0x3f00_b840;
@@ -370,6 +370,12 @@ impl VchiqState {
 
     fn close_rx_port(&mut self, dst: u16) {
         self.closed_port = Some(dst);
+        if self.pending_port == Some(dst) {
+            self.pending_port = None;
+        }
+        if self.openack_port.is_some_and(|(port, _, _)| port == dst) {
+            self.openack_port = None;
+        }
         self.open_ports.retain(|port| *port != dst);
         self.rx_messages.retain(|(port, data)| {
             if *port == dst {
@@ -409,16 +415,17 @@ impl VchiqState {
         let sz = self.slot_zero();
         arch::dsb_sy();
         // SAFETY: Coherent read of `master.tx_pos`.
-        let remote_tx_pos =
-            unsafe { read_volatile(&raw const (*sz).master.tx_pos) }.max(0) as usize;
+        let remote_tx_pos = unsafe { read_volatile(&raw const (*sz).master.tx_pos) } as u32;
         let mut progressed = false;
 
-        while self.rx_pos != remote_tx_pos {
-            progressed = true;
+        while self.rx_pos as u32 != remote_tx_pos {
             let slot_q_idx = (self.rx_pos / VCHIQ_SLOT_SIZE) & VCHIQ_SLOT_QUEUE_MASK;
             // SAFETY: `slot_q_idx < 64` indexes coherent `master.slot_queue`.
-            let slot_idx =
-                unsafe { read_volatile(&raw const (*sz).master.slot_queue[slot_q_idx]) } as usize;
+            let raw_slot = unsafe { read_volatile(&raw const (*sz).master.slot_queue[slot_q_idx]) };
+            let Some(slot_idx) = vchiq_rx_header(raw_slot, self.rx_pos as u32, remote_tx_pos)
+            else {
+                break;
+            };
             let offset = self.rx_pos & VCHIQ_SLOT_MASK;
             let hdr_ptr = (self.slot_ptr(slot_idx) as usize + offset) as *const VchiqHeader;
             // SAFETY: `hdr_ptr` lies within VideoCore's populated RX slot.
@@ -429,6 +436,10 @@ impl VchiqState {
                 )
             };
 
+            let Some(stride) = vchiq_rx_stride(self.rx_pos as u32, remote_tx_pos, size) else {
+                break;
+            };
+            progressed = true;
             let data_ptr = (hdr_ptr as usize + size_of::<VchiqHeader>()) as *const u8;
             let mtype = msg_type(msgid);
             let src = msg_srcport(msgid);
@@ -453,7 +464,6 @@ impl VchiqState {
                     };
                     if self.pending_port == Some(dst) {
                         self.open_ports.push(dst);
-                        self.pending_port = None;
                         self.openack_port = Some((dst, src, peer_ver));
                     }
                 }
@@ -461,8 +471,7 @@ impl VchiqState {
                     self.close_rx_port(dst);
                 }
                 MSG_DATA => {
-                    let bounded = size.min(VCHIQ_SLOT_SIZE.saturating_sub(offset + 8));
-                    self.enqueue_rx(dst, data_ptr, bounded);
+                    self.enqueue_rx(dst, data_ptr, size);
                 }
                 MSG_BULK_TX_DONE => {
                     let actual = if size >= 4 {
@@ -491,7 +500,7 @@ impl VchiqState {
                 _ => {}
             }
 
-            self.rx_pos += calc_stride(size);
+            self.rx_pos = (self.rx_pos as u32).wrapping_add(stride as u32) as usize;
 
             if (self.rx_pos & VCHIQ_SLOT_MASK) == 0 {
                 // Recycle the completed RX slot back to VideoCore immediately.
@@ -501,7 +510,10 @@ impl VchiqState {
                     let idx = (rec as usize) & VCHIQ_SLOT_QUEUE_MASK;
                     write_volatile(&raw mut (*sz).master.slot_queue[idx], slot_idx as i32);
                     arch::dsb_sy();
-                    write_volatile(&raw mut (*sz).master.slot_queue_recycle, rec + 1);
+                    write_volatile(
+                        &raw mut (*sz).master.slot_queue_recycle,
+                        rec.wrapping_add(1),
+                    );
                     &raw mut (*sz).master.recycle
                 };
                 self.signal_remote_event(recycle_ptr);
@@ -707,6 +719,9 @@ pub fn open_service(
         if !st.ready || !st.connected {
             return Err("vchiq not connected");
         }
+        if st.pending_port.is_some() || st.openack_port.is_some() {
+            return Err("vchiq open already pending");
+        }
         let port = st.next_local_port;
         st.next_local_port = st.next_local_port.wrapping_add(1).max(1);
         st.openack_port = None;
@@ -728,7 +743,10 @@ pub fn open_service(
     bytes[10..12].copy_from_slice(&payload.version_min.to_le_bytes());
 
     if let Err(error) = send_msg_blocking(make_msg(MSG_OPEN, local_port, 0), &bytes, 2000) {
-        VCHIQ.lock().pending_port = None;
+        let mut st = VCHIQ.lock();
+        st.pending_port = None;
+        st.openack_port = None;
+        st.close_rx_port(local_port);
         return Err(error);
     }
 
@@ -741,6 +759,7 @@ pub fn open_service(
                 && dst == local_port
             {
                 st.openack_port = None;
+                st.pending_port = None;
                 return Ok(ServiceHandle {
                     local_port,
                     remote_port: remote,
@@ -749,13 +768,28 @@ pub fn open_service(
             }
             if st.closed_port == Some(local_port) {
                 st.closed_port = None;
+                st.pending_port = None;
+                st.openack_port = None;
                 return Err("vchiq service rejected (CLOSE)");
             }
         }
         delay_poll_step();
     }
-    VCHIQ.lock().pending_port = None;
+    let mut st = VCHIQ.lock();
+    st.pending_port = None;
+    st.openack_port = None;
+    st.close_rx_port(local_port);
     Err("vchiq OPENACK timeout")
+}
+
+/// Close a service and discard any queued messages for it.
+pub fn close_service(svc: ServiceHandle) {
+    VCHIQ.lock().close_rx_port(svc.local_port);
+    let _ = send_msg_blocking(
+        make_msg(MSG_CLOSE, svc.local_port, svc.remote_port),
+        &[],
+        2000,
+    );
 }
 
 /// Queue a `VCHIQ_MSG_DATA` message on an open service.

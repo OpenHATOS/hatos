@@ -61,6 +61,33 @@ pub const fn vchiq_calc_stride(payload_len: usize) -> usize {
     (total + VCHIQ_HEADER_SIZE - 1) & !(VCHIQ_HEADER_SIZE - 1)
 }
 
+/// Validate the RX slot and available header before dereferencing shared memory.
+#[must_use]
+pub fn vchiq_rx_header(slot: i32, pos: u32, producer: u32) -> Option<usize> {
+    let slot = usize::try_from(slot).ok()?;
+    let pending = producer.wrapping_sub(pos) as usize;
+    let offset = pos as usize & VCHIQ_SLOT_MASK;
+    if !(2..=32).contains(&slot)
+        || !(VCHIQ_HEADER_SIZE..=31 * VCHIQ_SLOT_SIZE).contains(&pending)
+        || !offset.is_multiple_of(VCHIQ_HEADER_SIZE)
+        || offset + VCHIQ_HEADER_SIZE > VCHIQ_SLOT_SIZE
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+/// Validate a message length against its slot and published producer position.
+#[must_use]
+pub fn vchiq_rx_stride(pos: u32, producer: u32, payload: usize) -> Option<usize> {
+    let stride = payload.checked_add(VCHIQ_HEADER_SIZE)?.checked_add(7)? & !7;
+    let offset = pos as usize & VCHIQ_SLOT_MASK;
+    if stride > VCHIQ_SLOT_SIZE - offset || stride > producer.wrapping_sub(pos) as usize {
+        return None;
+    }
+    Some(stride)
+}
+
 /// Encode a contiguous `VCHIQ` pagelist address entry (`bus_page_addr | (num_pages - 1)`).
 ///
 /// Returns `None` if `byte_len == 0`, `bus_addr` is not 4 KiB-aligned, or the span exceeds
@@ -222,6 +249,24 @@ pub fn parse_auds_reply(data: &[u8]) -> Option<(u32, i32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rx_bounds_reject_malformed_metadata() {
+        assert_eq!(vchiq_rx_header(2, 0, 16), Some(2));
+        for slot in [-1, 0, 1, 33, i32::MAX] {
+            assert_eq!(vchiq_rx_header(slot, 0, 16), None);
+        }
+        assert_eq!(vchiq_rx_header(2, 0, 7), None);
+        assert_eq!(vchiq_rx_header(2, 1, 16), None);
+        assert_eq!(vchiq_rx_header(2, 8, 0), None);
+        assert_eq!(vchiq_rx_header(2, 0, 32 * 4096), None);
+        assert_eq!(vchiq_rx_stride(0, 16, 8), Some(16));
+        assert_eq!(vchiq_rx_stride(0, 8, 1), None);
+        assert_eq!(vchiq_rx_stride(4088, 4104, 1), None);
+        assert_eq!(vchiq_rx_stride(0, 4096, usize::MAX), None);
+        assert_eq!(vchiq_rx_header(32, u32::MAX - 7, 8), Some(32));
+        assert_eq!(vchiq_rx_stride(u32::MAX - 7, 0, 0), Some(8));
+    }
 
     #[test]
     fn fourcc_endianness_matches_vchiq_vs_mmal_abi() {
