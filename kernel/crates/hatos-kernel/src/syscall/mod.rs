@@ -50,7 +50,9 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
-        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN => -errno::ENOSYS,
+        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN | nr::CHROOT => {
+            -errno::ENOSYS
+        }
         nr::STATFS => fs::sys_statfs(args[0], args[1]),
         nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
@@ -64,6 +66,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
         nr::READLINKAT => fs::sys_readlinkat(args[0], args[1], args[2], args[3]),
+        nr::UMOUNT2 => fs::sys_umount2(args[0], args[1]),
+        nr::PIVOT_ROOT => fs::sys_pivot_root(args[0], args[1]),
         nr::MOUNT => fs::sys_mount(args[0], args[1], args[2], args[3], args[4]),
         nr::DUP => fs::sys_dup(args[0]),
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),

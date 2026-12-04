@@ -17,6 +17,13 @@ A host unit test does not establish ARM64 boot compatibility. A kernel log that
 reaches `/init` does not establish that the GUI rendered or accepted input.
 Use the smallest set of checks that establishes the behavior you changed.
 
+Run `just smoke-rust-mounts` for the live Rust mount namespace. It packages an
+AArch64 fixture in a separate test initramfs and starts QEMU without a drive.
+The fixture verifies permission checks, tmpfs, bind, moves, read-only and noexec
+remounts, busy unmount, lazy detach, and the dot-to-dot root pivot. It requires
+the disposable guest marker before making any mount changes. The serial log
+is saved in `build/rust-mount-smoke.log`.
+
 ## Test classes and conventions
 
 Put tests in `positive`, `negative`, or `robustness` modules inside the existing

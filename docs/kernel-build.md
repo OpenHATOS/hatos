@@ -335,9 +335,23 @@ include:
   `getcwd` use the directory's current location. Exec and Wi-Fi firmware
   loading also use the walker. The synthetic handlers live in `vfs/proc.rs`,
   `vfs/sys.rs`, and `vfs/dev.rs`. Legacy FAT32 and ext2 keep their existing
-  path-based file handles. The core models bind, move, remount, lazy unmount,
-  and pivot topology. The guest mount syscall currently exposes the fixed
-  boot mounts.
+  path-based file handles. `mount` supports procfs, sysfs, devtmpfs, devpts,
+  tmpfs with `size=` and `mode=`, ordinary and recursive binds, moves, and
+  per-mount remounts. Read-only mounts refuse writes. `MS_NOEXEC` blocks
+  executable loading. Other recognized restriction bits appear in the mount
+  tables. `umount2` returns `EBUSY` for a mounted descendant or an open
+  reference. Lazy detach removes the mount from lookup immediately, and an
+  open file or working directory keeps the backend alive.
+
+- **Root pivot:** `mount`, `umount2`, and `pivot_root` require
+  `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
+  caller is at the root of an attached mount. It moves tasks referring to
+  the old namespace root to the new one, then the caller can detach the old
+  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
+  expose the live topology. `readlink /proc/<pid>/root` reports the task's
+  root. The QEMU mount smoke exercises the switch using tmpfs. SD-root boot
+  still needs the Rust ext4 backend.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC

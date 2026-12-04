@@ -46,6 +46,7 @@ fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
         String::from("/")
     } else {
         sched::with_current(|task| task.cwd.clone())
+            .flatten()
             .as_ref()
             .map_or_else(|| Ok(String::from("/")), vfs::path_of)?
     };

@@ -1,7 +1,7 @@
 //! Synthetic procfs entries and their metadata.
 
 use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat};
-use crate::{KERNEL_VERSION, arch, drivers, mm, net};
+use crate::{KERNEL_VERSION, arch, drivers, mm, net, sched};
 use alloc::vec::Vec;
 use alloc::{format, string::String, sync::Arc};
 use core::{fmt::Write, sync::atomic::Ordering};
@@ -383,11 +383,42 @@ pub(super) fn open(
     ))
 }
 
+pub(super) fn mount_table_kind(sub: &str) -> Option<bool> {
+    match sub {
+        "/mounts" | "/self/mounts" => Some(false),
+        "/self/mountinfo" => Some(true),
+        _ => {
+            let (pid, leaf) = sub.strip_prefix('/')?.split_once('/')?;
+            (leaf == "mountinfo" && pid.parse::<u32>().ok()? == sched::current_pid())
+                .then_some(true)
+        }
+    }
+}
+
+pub(super) fn root_link_pid(sub: &str) -> Option<u32> {
+    let (pid, leaf) = sub.strip_prefix('/')?.split_once('/')?;
+    if leaf != "root" {
+        return None;
+    }
+    if pid == "self" {
+        Some(sched::current_pid())
+    } else {
+        pid.parse().ok()
+    }
+}
+
+fn pid_directory(sub: &str) -> bool {
+    sub.strip_prefix('/')
+        .and_then(|pid| pid.parse().ok())
+        .and_then(sched::task_root)
+        .is_some()
+}
+
 #[expect(clippy::too_many_lines, reason = "Metadata for each procfs entry")]
 pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
-    if sub == "/" || sub == "/net" || sub == "/self" {
+    if sub == "/" || sub == "/net" || sub == "/self" || pid_directory(sub) {
         Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
-    } else if sub == "/self/exe" {
+    } else if sub == "/self/exe" || root_link_pid(sub).and_then(sched::task_root).is_some() {
         Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
     } else if sub == "/net/ip" {
         let data = net::status_text();
@@ -501,6 +532,7 @@ pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
 pub(super) fn kind_mode(bootargs: &str, sub: &str) -> Result<u32, i64> {
     match sub {
         "/self/stat" | "/wifi" | "/vchiq" | "/video" => Ok(file_mode::S_IFREG | 0o444),
+        _ if mount_table_kind(sub).is_some() => Ok(file_mode::S_IFREG | 0o444),
         _ => stat(bootargs, sub).map(|stat| stat.st_mode),
     }
 }
