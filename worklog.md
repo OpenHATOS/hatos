@@ -1294,3 +1294,16 @@ WCAG 2.1 AA, NIST SP 800-171, NIAP OSPP, MDM, Verified Boot, and Tier 1 supply
 chain), including the planned GUI toolkit decision between **Iced** (`MIT`)
 and/or **egui** (`MIT OR Apache-2.0`) to remove the GPLv3 Slint dependency from
 userspace.
+
+
+---
+
+## 2026-12-04 11:53 EST — Added Bessemer & `rusty-dev` Audit Findings to `docs/chromebook-gap-report.md`
+
+Ran `bessemer --target-level 3` against HATOS (Level 0: 14 passed, 24 failed)
+and incorporated the concrete `rusty-dev` gaps into Section G and Phase 1 of
+`docs/chromebook-gap-report.md` (SHA-pinned Actions, `persist-credentials:
+false`, `zizmor`, weekly audit schedule, `deny.toml`, `global-min-publish-age`,
+`dependabot.yml`, `CODEOWNERS`, `bessemer.toml` exemptions, `hatos-logd`/
+`hatos-syslog` descriptions, `cargo-fuzz`, `cargo-mutants`, and
+`docs/security/threat-model.md`).

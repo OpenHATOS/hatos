@@ -122,16 +122,30 @@ The single most important architectural decision is **how to host a modern web b
 ---
 
 ### G. CI, Supply Chain, Conformance Testing, and Licensing
-*Standards: `docs/compliance.md` Tier 1, SLSA v1.2, CISA 2026 SBOM, OpenSSF, POSIX.13 PSE54*
+*Standards: `docs/compliance.md` Tier 1, `rusty-dev` / Bessemer L1–L3, SLSA v1.2, CISA 2026 SBOM, OpenSSF, POSIX.13 PSE54*
 
-1. **CI Hardening (`.github/workflows/ci.yml`, `qemu-smoke.yml`, `sonarcloud.yml`):**
-   - Pin all GitHub Actions (`actions/checkout`, `dtolnay/rust-toolchain`, `taiki-e/install-action`, etc.) to **full 40-character commit SHAs**.
-   - Add `zizmor` workflow linting, `cargo-deny` (`deny.toml`), `cargo-audit`, and `cargo-vet` (with timed exemptions).
-   - Add automated **SPDX / CycloneDX SBOM** generation (`cargo-cyclonedx` or `syft`), `cargo-auditable`, and **SLSA build provenance** (`actions/attest-build-provenance`) on release builds.
-2. **Verification & Conformance (`justfile`, `kernel/crates/kernel-core`):**
+> **Bessemer baseline (`bessemer --target-level 3`):** Currently **Level 0** (14 passed, 24 failed — 8/13 L1, 6/15 L2, 0/10 L3).
+
+1. **CI & Workflow Hardening (`.github/workflows/ci.yml`, `qemu-smoke.yml`, `sonarcloud.yml`):**
+   - Pin all GitHub Actions (`actions/checkout`, `dtolnay/rust-toolchain`, `taiki-e/install-action`, `SonarSource/sonarqube-scan-action`) to **full 40-character commit SHAs** (keeping version tags in comments).
+   - Add `persist-credentials: false` to every `actions/checkout` step.
+   - Add **`zizmor`** workflow linting and a **weekly `schedule:`** trigger for dependency/advisory scans.
+   - Add `.github/CODEOWNERS` protecting `.github/workflows/`, `deny.toml`, `SECURITY.md`, and `kernel/`.
+2. **Supply-Chain Controls (`.cargo/config.toml`, `deny.toml`, `.github/dependabot.yml`):**
+   - Create **`deny.toml`** (`[advisories]`, `[licenses]`, `[bans]`, `[sources]`) and run **`cargo deny check`** + **`cargo audit`** in CI (and in `kernel/`, especially if `kernel/` adopts `GPL-2.0-only`).
+   - Set **`global-min-publish-age = "7 days"`** under `[registry]` in `.cargo/config.toml` and `kernel/.cargo/config.toml`.
+   - Add **`.github/dependabot.yml`** with grouped updates and `cooldown` for Cargo and GitHub Actions.
+   - Optionally adopt **`cargo-vet`** (`supply-chain/config.toml`) with peer audits for L3 rigor.
+   - Add release artifacts: **CISA 2026 SBOM** (`cargo cyclonedx`), **`cargo-auditable`** guest binaries, `SHA256SUMS`, and **SLSA build provenance** (`actions/attest-build-provenance`).
+3. **Metadata, Local Dev & Bessemer Configuration:**
+   - Add missing `description` fields in `crates/hatos-logd/Cargo.toml` and `crates/hatos-syslog/Cargo.toml`.
+   - Add a `ci` recipe in `justfile` (running `just check` + security checks) and a `bessemer.toml` with explicit exemptions for vendored crates (`hatos-ff-search`, `hatos-rg`, `hatos-russh`) and N/A rules (`cargo/license-dual`, `governance/license-files`, `release/trusted-publishing`, `release/release-plz`, `gui/code-signing`, `ci/msrv-job`).
+4. **Verification, Fuzzing & Conformance (`justfile`, `kernel/crates/kernel-core`, `docs/security/`):**
    - Add a `just miri` recipe running `cargo +nightly miri test` on `kernel-core` and pure-Rust parsers.
+   - Add **`cargo-fuzz`** targets for untrusted parsers (`dtb.rs`, `elf.rs`, `ext2.rs`, `fat32.rs`, `cpio.rs`, Wayland wire decoder, `hatos-sshd`) and **`cargo-mutants`** on security boundaries (`cred.rs`, `hatos-sshd`, `hatos-compositor`).
+   - Add a **`docs/security/threat-model.md`** documenting assets and trust boundaries.
    - Add a CI job running **musl `libc-test`** and a curated **LTP syscall subset** against both `HATOS_KERNEL=rust` and `HATOS_KERNEL=linux` to track POSIX/Linux-ABI parity.
-3. **Licensing Review (`Cargo.toml`, `kernel/Cargo.toml`, `LICENSE`):**
+5. **Licensing Review (`Cargo.toml`, `kernel/Cargo.toml`, `LICENSE`):**
    - HATOS is currently **`GPL-3.0-only`** across both workspaces. GPLv3 §6 ("anti-Tivoization") requires providing installation information so users can run modified versions on consumer devices.
    - Moving off **Slint** to **Iced** (`MIT`) and/or **egui** (`MIT OR Apache-2.0`) removes the GPLv3 requirement on `hatos-ui`, unlocking clean licensing options (e.g., `GPL-2.0-only` kernel + `MPL-2.0` or `MIT OR Apache-2.0` userspace, or keeping `GPL-3.0-only` with a ChromeOS-style Developer Mode unlock). Note that `GPL-2.0-only` is incompatible with `Apache-2.0`-only crates (such as `hatos-russh`), so any `GPL-2.0-only` scope should stay restricted to `kernel/` with a `cargo-deny` license check.
 
@@ -141,7 +155,7 @@ The single most important architectural decision is **how to host a modern web b
 
 | Phase | Goal | Key Repo Deliverables |
 | :--- | :--- | :--- |
-| **Phase 1: Repo & Security Baseline** | Close CI, supply-chain, and privilege-separation gaps immediately | Pin CI SHAs, `deny.toml`, `cargo-audit`, `zizmor`, SBOM, `just miri`, non-root `config/units/*.service`, disable default `sshd` in student target |
+| **Phase 1: Repo & Security Baseline** | Close CI, supply-chain, and privilege-separation gaps immediately | Pin CI SHAs + `persist-credentials: false`, `deny.toml`, `cargo-audit`, `zizmor`, `global-min-publish-age`, `dependabot.yml`, `CODEOWNERS`, `bessemer.toml`, SBOM, `just miri`, `threat-model.md`, non-root `config/units/*.service`, disable default `sshd` in student target |
 | **Phase 2: Platform & Verified Boot** | Move from Pi 3 B bring-up to a Chromebook-class target | UEFI + TPM 2.0 + `HATOS_KERNEL=linux` laptop/VM profile, read-only `dm-verity` rootfs, LUKS2 encrypted `/data`, A/B `hatos-updater` |
 | **Phase 3: Multi-User, Browser & Compositor** | Deliver the core ChromeOS user experience | `xdg-shell` + GPU DRM/KMS in `hatos-compositor`, migrate `hatos-ui` from Slint to **Iced** and/or **egui**, `hatos-auth` (RBAC + OIDC), sandboxed browser runtime, WPA2/3-Enterprise |
 | **Phase 4: School Compliance (FERPA/COPPA/CIPA/508)** | Meet K-12 legal & procurement requirements | Policy-locked CIPA DNS/proxy, `hatos-mdm` enrollment/wipe/kiosk, AccessKit + screen reader/magnifier (`hatos-a11y`), FERPA audit events |
