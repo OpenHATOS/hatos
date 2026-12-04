@@ -192,7 +192,6 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     // Initialize onboard CYW43438 Wi-Fi after VFS unpacks `/lib/firmware/brcm/*`.
     drivers::cyw43::init();
-    net::attach_wlan0();
 
     sched::init(empty_ttbr0);
     sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);

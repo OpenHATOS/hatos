@@ -317,19 +317,15 @@ pub fn init() {
 
 /// Attach a `smoltcp` IPv4 + `DHCPv4` interface for onboard CYW43438 Wi-Fi (`wlan0`).
 pub fn attach_wlan0() {
-    attach_wlan0_locked(&mut WLAN.lock());
-}
-
-fn attach_wlan0_locked(wlan: &mut Option<NetStack>) {
-    if wlan.is_some() {
-        return;
-    }
     let Some(mac) = drivers::cyw43::mac_address() else {
+        kprintln!("net: wlan0 attachment failed; Wi-Fi unavailable for this boot");
         return;
     };
     let mut seed_bytes = [0u8; 8];
     if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
-        kprintln!("net: hardware RNG unavailable; interface initialization deferred");
+        kprintln!(
+            "net: wlan0 attachment failed: hardware RNG unavailable; Wi-Fi unavailable for this boot"
+        );
         return;
     }
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
@@ -339,7 +335,7 @@ fn attach_wlan0_locked(wlan: &mut Option<NetStack>) {
     let iface = Interface::new(cfg, &mut device, now_instant());
     let mut sockets = SocketSet::new(Vec::new());
     let dhcp_handle = sockets.add(dhcpv4::Socket::new());
-    *wlan = Some(NetStack {
+    *WLAN.lock() = Some(NetStack {
         device,
         iface,
         sockets,
@@ -391,19 +387,15 @@ pub fn poll_periodic() {
     {
         return;
     }
-    if NET.lock().is_none() {
-        init();
-    }
     if let Some(mut guard) = NET.try_lock()
         && let Some(stack) = guard.as_mut()
     {
         stack.poll_once();
     }
-    if let Some(mut guard) = WLAN.try_lock() {
-        attach_wlan0_locked(&mut guard);
-        if let Some(wlan) = guard.as_mut() {
-            wlan.poll_once();
-        }
+    if let Some(mut guard) = WLAN.try_lock()
+        && let Some(wlan) = guard.as_mut()
+    {
+        wlan.poll_once();
     }
 }
 
