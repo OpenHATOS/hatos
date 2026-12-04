@@ -92,6 +92,9 @@ hanging the run) and refuses, with a
 - the features are outside the shared HATOS format plus `recover`, or
   `metadata_csum`/`extents`/`filetype`/`has_journal` are missing (a volume
   without a journal is refused);
+- the block size is not 4096, or the journal superblock (inode 8) cannot be
+  read or has incompat features outside the replay policy (any subset of
+  `revoke` `0x1` and `csum_v3` `0x10`, the same policy `hatos-image` applies);
 - `ERROR_FS` is set in `s_state` (`errors recorded; run just sd-fsck`). A
   read-only mount skips this refusal only.
 

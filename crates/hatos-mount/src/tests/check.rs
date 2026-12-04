@@ -133,3 +133,48 @@ fn rw_check_refuses_a_volume_without_a_journal() {
     assert!(m.contains("unsupported features"), "{m}");
     assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
 }
+
+/// The byte offset of the journal superblock (inode 8's first block).
+fn journal_offset(img: &std::path::Path) -> usize {
+    let out = std::process::Command::new("debugfs")
+        .args(["-R", "bmap <8> 0"])
+        .arg(img)
+        .output()
+        .unwrap();
+    let block: usize = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    block * 4096
+}
+
+#[test]
+fn a_block_size_other_than_4096_is_not_the_shared_format() {
+    let (_t, img) = image("hatos-data");
+    let mut bytes = fs::read(&img).unwrap();
+    let mut sb = [0_u8; 1024];
+    sb.copy_from_slice(&bytes[1024..2048]);
+    // s_log_block_size 0: 1024-byte blocks.
+    sb[0x18..0x1c].copy_from_slice(&0_u32.to_le_bytes());
+    hatos_fsprobe::seal_superblock(&mut sb);
+    bytes[1024..2048].copy_from_slice(&sb);
+    let m = msg(check_ext4_rw(&mut bytes, PART, Some("hatos-data")));
+    assert!(m.contains("block size 1024"), "{m}");
+    assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
+}
+
+#[test]
+fn a_journal_outside_the_replay_policy_is_refused() {
+    let (_t, img) = image("hatos-data");
+    let at = journal_offset(&img);
+    let mut bytes = fs::read(&img).unwrap();
+    // revoke and csum_v3 (Linux's own bits) pass.
+    bytes[at + 0x28..at + 0x2c].copy_from_slice(&0x11_u32.to_be_bytes());
+    let mut jsb = [0_u8; 1024];
+    jsb.copy_from_slice(&bytes[at..at + 1024]);
+    hatos_fsprobe::seal_journal_superblock(&mut jsb);
+    bytes[at..at + 1024].copy_from_slice(&jsb);
+    check_ext4_rw(&mut bytes.clone(), PART, Some("hatos-data")).unwrap();
+    // async_commit (0x4) is not in the policy.
+    bytes[at + 0x28..at + 0x2c].copy_from_slice(&0x4_u32.to_be_bytes());
+    let m = msg(check_ext4_rw(&mut bytes, PART, Some("hatos-data")));
+    assert!(m.contains("journal features 0x4"), "{m}");
+    assert!(check_ext4(&mut bytes, PART, Some("hatos-data"), true).is_err());
+}

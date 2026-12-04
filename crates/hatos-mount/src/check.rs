@@ -2,7 +2,7 @@
 
 use std::{fmt, io};
 
-use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt};
+use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt, ext4_journal_super};
 
 /// `s_state` bit 1: errors recorded.
 const STATE_ERROR: u16 = 2;
@@ -17,6 +17,11 @@ const INCOMPAT_RECOVER: u32 = 0x4;
 const RO_COMPAT_ALLOWED: u32 = 0x1 | 0x2 | 0x8 | 0x20 | 0x40 | 0x400;
 /// Without `metadata_csum` the superblock checksum is vacuously true.
 const RO_COMPAT_REQUIRED: u32 = 0x400;
+/// The shared format's block size.
+const BLOCK_SIZE: u32 = 4096;
+/// The journal replay policy (shared with `hatos-image`): any subset of
+/// `revoke` (0x1) and `csum_v3` (0x10).
+const JOURNAL_INCOMPAT_ALLOWED: u32 = 0x1 | 0x10;
 
 /// A volume the mounter refuses; the text is the message to show.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +63,8 @@ pub fn check_ext4_rw(
 /// Read the primary superblock from the block node (read-only) and refuse a
 /// volume that is not safe to mount: bad magic, a checksum mismatch, a label
 /// other than the `LABEL=` spec, a filesystem larger than its partition,
-/// features outside the shared format plus `recover`, or (unless `readonly`)
+/// features outside the shared format plus `recover`, a block size other than
+/// 4096, a journal outside the replay policy, or (unless `readonly`)
 /// recorded errors. `needs_recovery` is allowed: the kernel replays it.
 ///
 /// # Errors
@@ -114,6 +120,28 @@ pub fn check_ext4(
             &format!(
                 "unsupported features (compat {:#x}, incompat {:#x}, ro_compat {:#x}); not a HATOS volume",
                 sb.compat, sb.incompat, sb.ro_compat
+            ),
+        ));
+    }
+    // HATOS: the rest of the shared format: 4096-byte blocks and a journal
+    // within the replay policy.
+    if sb.block_size != BLOCK_SIZE {
+        return Err(refuse(
+            label,
+            &format!(
+                "block size {} is not the HATOS format's {BLOCK_SIZE}; not a HATOS volume",
+                sb.block_size
+            ),
+        ));
+    }
+    let journal = ext4_journal_super(dev, &sb)
+        .map_err(|e| refuse(label, &format!("cannot read the journal superblock: {e}")))?;
+    if journal.incompat & !JOURNAL_INCOMPAT_ALLOWED != 0 {
+        return Err(refuse(
+            label,
+            &format!(
+                "journal features {:#x} are outside the HATOS replay policy (revoke, csum_v3); not a HATOS volume",
+                journal.incompat
             ),
         ));
     }
