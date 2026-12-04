@@ -17,6 +17,9 @@ use crate::ParseError;
 /// The file under the data root that records the applied layout version.
 const VERSION_FILE: &str = ".hatos-layout";
 
+/// The largest marker accepted; a longer file is refused, never read in part.
+const MARKER_LIMIT: u64 = 4096;
+
 /// One directory of the layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutDir {
@@ -93,6 +96,18 @@ pub fn parse_layout(text: &str) -> Result<DataLayout, ParseError> {
                         format!("{name:?} must be an absolute path without `..`"),
                     ));
                 }
+                // HATOS: the marker, its lock and its temporary files live at
+                // the data root under this name; a directory there breaks them.
+                if path.components().nth(1).is_some_and(|c| {
+                    c.as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(VERSION_FILE.as_bytes())
+                }) {
+                    return Err(bad(
+                        line,
+                        format!("{name:?} is reserved for the layout marker ({VERSION_FILE}*)"),
+                    ));
+                }
                 if dirs.iter().any(|d| d.path == path) {
                     return Err(bad(line, format!("duplicate directory {name:?}")));
                 }
@@ -155,9 +170,9 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn mkdir(&mut self, p: &Path, mode: u32) -> io::Result<()> {
-        fs::DirBuilder::new().mode(mode).create(p)?;
-        // The umask may have stripped bits from the creation mode.
-        fs::set_permissions(p, fs::Permissions::from_mode(mode))
+        mkdir_with_mode(p, mode, |p, mode| {
+            fs::set_permissions(p, fs::Permissions::from_mode(mode))
+        })
     }
 
     fn read(&self, p: &Path) -> io::Result<Option<String>> {
@@ -178,14 +193,44 @@ impl LayoutFs for RealLayoutFs {
                 p.display()
             )));
         }
+        // HATOS: read one byte past the limit so an oversized marker is
+        // refused instead of being parsed from its first 4096 bytes.
         let mut text = String::new();
-        file.take(4096).read_to_string(&mut text)?;
+        file.take(MARKER_LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MARKER_LIMIT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} is too large for a layout marker (over {MARKER_LIMIT} bytes)",
+                    p.display()
+                ),
+            ));
+        }
         Ok(Some(text))
     }
 
     fn write(&mut self, p: &Path, text: &str) -> io::Result<()> {
         publish(p, text, flock_exclusive, &mut io::stdout(), || {})
     }
+}
+
+/// Create the directory `p` with `mode`; `set_mode` then sets the mode exactly
+/// (the umask may have stripped bits). When `set_mode` fails, the directory
+/// this call created is removed again, so a retry creates it with its mode
+/// instead of finding it with the wrong one. `set_mode` is a seam for tests.
+///
+/// # Errors
+/// The creation or `set_mode` error.
+pub(crate) fn mkdir_with_mode(
+    p: &Path,
+    mode: u32,
+    set_mode: impl FnOnce(&Path, u32) -> io::Result<()>,
+) -> io::Result<()> {
+    fs::DirBuilder::new().mode(mode).create(p)?;
+    set_mode(p, mode).inspect_err(|_| {
+        // HATOS: the new directory is still empty and ours; never publish it.
+        let _ = fs::remove_dir(p);
+    })
 }
 
 /// Publish `text` as the marker `p`: under an exclusive `flock(2)` on
@@ -208,12 +253,9 @@ pub(crate) fn publish(
 ) -> io::Result<()> {
     let _lock = lock_for(p, lock, log)?;
     let ours = recorded_version(text);
-    let current = RealLayoutFs
-        .read(p)
-        .ok()
-        .flatten()
-        .as_deref()
-        .and_then(recorded_version);
+    // HATOS: a read error is not "absent": stop before anything can replace
+    // a newer marker this run could not see.
+    let current = RealLayoutFs.read(p)?.as_deref().and_then(recorded_version);
     if ours.is_some() && current >= ours {
         return Ok(());
     }
@@ -312,7 +354,8 @@ fn create_unique_tmp(p: &Path) -> io::Result<(PathBuf, fs::File)> {
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o644)
+            // HATOS: only hatos-mount (root) reads the marker.
+            .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)
         {

@@ -18,7 +18,8 @@ boot wiring comes with the later SD-root tasks.
 hatos-mount [FSTAB]
 ```
 
-- `FSTAB` defaults to `/etc/fstab`. A missing **default** fstab prints
+- `FSTAB` defaults to `/etc/fstab`. A second operand is refused with the usage
+  text and exit status 2 before anything is mounted. A missing **default** fstab prints
   `HATOS mount: /etc/fstab not found; nothing to mount` and exits 0 (initramfs
   boots have none); a missing **explicit** path exits 1.
 - The data layout is read from `/usr/share/hatos/data-layout` when that file
@@ -34,15 +35,16 @@ ignored. Options: `defaults`/`rw` (nothing), `ro`, `noatime`, `nosuid`, `nodev`,
 `noexec`, `bind` (the matching `MS_*` flags), `nofail`; any other option is
 passed to `mount(2)` as filesystem data (`mode=1777,size=256m`). `LABEL=x` and
 `/dev/...` are block specs; `tmpfs` and directory sources are used literally;
-swap entries have target `none`. See `config/fstab` for the shipped file.
+swap entries have target `none`, and every other entry needs an absolute
+mount point. See `config/fstab` for the shipped file.
 
 Each entry is classified, then compared with what is already mounted at its
 target:
 
 | Entry | Existing mount matches when |
 | --- | --- |
-| block filesystem | same type and `major:minor` as the resolved device |
-| `tmpfs` | type `tmpfs` and every data option is among the mount's super options (`size=256m` equals `size=262144k`) |
+| block filesystem | same type and `major:minor` as the resolved device, and the mount's root is `/` (a bind of a subtree of that device conflicts) |
+| `tmpfs` | type `tmpfs` and every data option is among the mount's super options (`size=256m` equals `size=262144k`); a `mode=` Linux leaves out of mountinfo is its default `1777` |
 | `bind` | same backing device as the source path and the mount root equals the source's path within that filesystem |
 | swap | the resolved device is listed in `/proc/swaps` |
 
@@ -54,10 +56,25 @@ For block, tmpfs and bind mounts the per-mount flags `ro`, `nosuid`, `nodev`,
 logged as `HATOS mount: {target} skipped: ...` instead; what is mounted there
 stays. An entry whose own device is gone (its label is missing) is that
 entry's failure too (`nofail` applies); only an unreadable shared mount table
-stops the run (`ApplyReport::inspection_error`, exit 1). `tmpfs` `mode=` values
-compare as octal numbers (`01777` equals `1777`).
+stops the run (`ApplyReport::inspection_error`, exit 1). So does an unreadable
+`/proc/swaps` when a swap entry is checked, even for a `nofail` swap entry: the
+entries after it (the shipped `/tmp` comes before swap) are not attempted.
+`tmpfs` `mode=` values compare as octal numbers (`01777` equals `1777`).
+Linux prints a tmpfs `size=` only when it differs from half of RAM, so a
+requested size equal to that default shows as a conflict.
+
+The mount table is read as bytes, so a mount point that is not UTF-8 does not
+stop the run. A target or bind source is looked up by its resolved path (the
+kernel mounts on the directory a symlink names); a path that does not exist
+yet is looked up as written. Mounts hidden under another mount at the same
+mount point, and everything below them, are ignored, using the mount and
+parent IDs of each mountinfo line.
 
 ## Superblock check
+
+`LABEL=` lookup opens each `/sys/class/block/*/partition` candidate's `/dev`
+node non-blocking and reads it only when the opened node is a block device,
+so a FIFO or regular file at a device path is skipped without waiting.
 
 Before every ext4 `mount(2)` the mounter reads the primary superblock from the
 block node (read-only; allowed on both kernels; opened non-blocking and
@@ -89,7 +106,10 @@ lies below its target are skipped
 independent entries still run. With the shipped fstab a failed `/data` skips the
 four binds but still mounts `/tmp` and enables swap; the exit status is 1. A
 `nofail` failure only logs `HATOS mount: {target} skipped: {error}` (this is how
-the Rust kernel's `ENODEV` for vfat is handled). When every entry was already
+the Rust kernel's `ENODEV` for vfat is handled). A failed data layout step
+makes `/data` unavailable in the same way: the binds below it are skipped
+(their sources are never created by `mkdir`), and `/tmp` and swap still run.
+When every entry was already
 correct the run logs `HATOS mount: nothing to do`.
 
 ## Data layout
@@ -101,13 +121,18 @@ creates every missing directory with its mode, never changes an existing one,
 and writes `/data/.hatos-layout` (`version N`) only when the version grows. The
 marker must be a regular file (a link is refused, never followed) and is
 replaced atomically (a uniquely named temporary file in `/data`, synced,
-renamed), so an interrupted write keeps the old version and concurrent runs
-never share a temporary file. It is opened non-blocking, so a FIFO in its place
+renamed; mode 0600, as only `hatos-mount` reads it), so an interrupted write
+keeps the old version and concurrent runs never share a temporary file. A
+marker over 4096 bytes is refused, not read in part. A directory whose mode
+cannot be set after creation is removed again, so a retry recreates it with
+its mode. The manifest may not name `/.hatos-layout` or any other top-level
+name starting with `.hatos-layout` (the marker, its lock and temporary files). It is opened non-blocking, so a FIFO in its place
 is refused instead of hanging. The whole read, compare, write and rename runs
 under an exclusive `flock(2)` on `/data/.hatos-layout.lock` (a regular file,
 opened without following links), so a run holding an older version can never
 rename over a newer one; a run that finds a version at least as new under the
-lock drops its write. The lock file stays in place.
+lock drops its write, and a marker that cannot be read under the lock stops
+the step. The lock file stays in place.
 If the kernel has no `flock(2)` (`ENOSYS`; the Rust kernel for now, until a
 later plan adds it), the mounter logs `HATOS mount: flock unsupported;
 publishing the layout marker without a lock` and runs the same read, compare,

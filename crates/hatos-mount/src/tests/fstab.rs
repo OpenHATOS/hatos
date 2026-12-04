@@ -63,3 +63,28 @@ fn malformed_line_reports_its_number() {
     let err = parse("a b c d\n").unwrap_err();
     assert!(err.to_string().contains("absolute"), "{err}");
 }
+
+#[test]
+fn none_is_a_target_only_for_swap() {
+    let e = parse("LABEL=s none swap defaults 0 0\n").unwrap();
+    assert_eq!(e[0].target, Path::new("none"));
+    let err = parse("tmpfs none tmpfs defaults 0 0\n").unwrap_err();
+    assert_eq!(err.line, 1);
+    assert!(err.message.contains("absolute"), "{err}");
+    assert!(parse("/dev/x relative ext4 defaults 0 0\n").is_err());
+}
+
+#[test]
+fn the_command_line_takes_at_most_one_fstab() {
+    use crate::fstab_arg;
+    use std::ffi::OsString;
+    let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(fstab_arg(args(&[])).unwrap(), None);
+    assert_eq!(
+        fstab_arg(args(&["/etc/fstab.test"])).unwrap().as_deref(),
+        Some(Path::new("/etc/fstab.test"))
+    );
+    let err = fstab_arg(args(&["/a", "/b"])).unwrap_err();
+    assert!(err.contains("usage: hatos-mount [FSTAB]"), "{err}");
+    assert!(err.contains("/b"), "{err}");
+}

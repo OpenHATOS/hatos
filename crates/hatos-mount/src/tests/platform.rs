@@ -114,6 +114,81 @@ fn linux_platform_inspects_mountinfo() {
 }
 
 #[test]
+fn a_non_utf8_mount_point_does_not_stop_inspection() {
+    let t = tree("", "");
+    let mut bytes = b"22 1 179:2 / / ro - ext4 /dev/root ro\n".to_vec();
+    bytes.extend_from_slice(b"23 22 8:1 / /mnt/\xff\xfe rw - vfat /dev/sda1 rw\n");
+    bytes.extend_from_slice(b"30 22 179:4 / /data rw,noatime - ext4 /dev/mmcblk0p4 rw\n");
+    fs::write(t.root.join("mountinfo"), bytes).unwrap();
+    let data = t.p.mounted(Path::new("/data")).unwrap().unwrap();
+    assert_eq!(data.source_dev, (179, 4));
+    let odd =
+        Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/mnt/\xff\xfe"));
+    assert_eq!(t.p.mounted(odd).unwrap().unwrap().fstype, "vfat");
+}
+
+#[test]
+fn a_symlinked_target_finds_the_mount_on_its_real_directory() {
+    let t = tree("", "");
+    let real = fs::canonicalize(&t.root).unwrap().join("real");
+    fs::create_dir_all(real.join("sub")).unwrap();
+    let link = t.root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    fs::write(
+        t.root.join("mountinfo"),
+        format!(
+            "22 1 179:2 / / rw - ext4 /dev/root rw\n30 22 179:4 / {} rw - ext4 /dev/x rw\n",
+            real.display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        t.p.mounted(&link).unwrap().unwrap().source_dev,
+        (179, 4),
+        "Linux mounts on the resolved directory and lists that"
+    );
+    let b = t.p.path_backing(&link.join("sub")).unwrap();
+    assert_eq!((b.source_dev, b.root), ((179, 4), "/sub".into()));
+    // A target that does not exist yet is looked up as spelled.
+    assert!(t.p.mounted(&t.root.join("absent")).unwrap().is_none());
+}
+
+#[test]
+fn mounts_hidden_by_an_overmount_are_ignored() {
+    // A at /mnt, C at /mnt/sub on A, then B covers /mnt: C is no longer reachable.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 /dev/root rw\n\
+         30 22 179:4 / /mnt rw - ext4 a rw\n\
+         31 30 179:5 / /mnt/sub rw - ext4 c rw\n\
+         32 30 179:6 / /mnt rw - ext4 b rw\n",
+        "",
+    );
+    assert!(t.p.mounted(Path::new("/mnt/sub")).unwrap().is_none());
+    assert_eq!(
+        t.p.mounted(Path::new("/mnt")).unwrap().unwrap().source_dev,
+        (179, 6)
+    );
+    let b = t.p.path_backing(Path::new("/mnt/sub/x")).unwrap();
+    assert_eq!((b.source_dev, b.root), ((179, 6), "/sub/x".into()));
+    // A mount made on top of B at /mnt/sub is visible again.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 /dev/root rw\n\
+         30 22 179:4 / /mnt rw - ext4 a rw\n\
+         31 30 179:5 / /mnt/sub rw - ext4 c rw\n\
+         32 30 179:6 / /mnt rw - ext4 b rw\n\
+         33 32 179:7 / /mnt/sub rw - ext4 d rw\n",
+        "",
+    );
+    assert_eq!(
+        t.p.mounted(Path::new("/mnt/sub"))
+            .unwrap()
+            .unwrap()
+            .source_dev,
+        (179, 7)
+    );
+}
+
+#[test]
 fn linux_platform_swaps_rdev_and_resolve() {
     let t = tree(
         "",

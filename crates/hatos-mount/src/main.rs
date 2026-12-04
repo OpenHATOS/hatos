@@ -5,10 +5,17 @@ use std::{
     process::ExitCode,
 };
 
-use hatos_mount::{DEFAULT_FSTAB, DEFAULT_LAYOUT, LinuxPlatform, run};
+use hatos_mount::{DEFAULT_FSTAB, DEFAULT_LAYOUT, LinuxPlatform, fstab_arg, run};
 
 fn main() -> ExitCode {
-    let explicit = std::env::args_os().nth(1).map(PathBuf::from);
+    // HATOS: a second operand is refused before anything is mounted.
+    let explicit: Option<PathBuf> = match fstab_arg(std::env::args_os().skip(1)) {
+        Ok(path) => path,
+        Err(usage) => {
+            eprintln!("HATOS mount: {usage}");
+            return ExitCode::from(2);
+        }
+    };
     let code = run(
         explicit.as_deref(),
         Path::new(DEFAULT_FSTAB),

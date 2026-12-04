@@ -2,6 +2,7 @@
 
 use std::{
     fs, io,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -33,11 +34,28 @@ pub fn read_label(dev: &mut impl ReadAt) -> io::Result<Option<String>> {
 
 /// Resolve a block spec to a device node. `/dev/...` is returned as is;
 /// `LABEL=x` scans the partitions under `sys_block` and opens `dev/<name>`.
+/// A candidate is opened non-blocking and read only when the opened node is a
+/// block device, so a FIFO or other non-block node is skipped without waiting.
 ///
 /// # Errors
 /// `NotFound` when no partition has the label, `InvalidData` naming both
 /// devices when two do, `InvalidInput` for any other spec form.
 pub fn resolve_spec(spec: &str, sys_block: &Path, dev: &Path) -> io::Result<PathBuf> {
+    resolve_spec_with(spec, sys_block, dev, false)
+}
+
+/// [`resolve_spec`], also reading regular files as candidates when
+/// `allow_regular` is set (the test seam for trees that cannot hold device
+/// nodes, like `LinuxPlatform::with_regular_files`).
+///
+/// # Errors
+/// As [`resolve_spec`].
+pub fn resolve_spec_with(
+    spec: &str,
+    sys_block: &Path,
+    dev: &Path,
+    allow_regular: bool,
+) -> io::Result<PathBuf> {
     if spec.starts_with("/dev/") {
         return Ok(PathBuf::from(spec));
     }
@@ -65,11 +83,21 @@ pub fn resolve_spec(spec: &str, sys_block: &Path, dev: &Path) -> io::Result<Path
     let mut found: Vec<PathBuf> = Vec::new();
     for name in names {
         let node = dev.join(&name);
-        let mut file = match fs::File::open(&node) {
+        // HATOS: O_NONBLOCK so a FIFO cannot stall the scan; the opened
+        // descriptor's type decides whether it is read at all.
+        let mut file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&node)
+        {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", node.display()))),
         };
+        let kind = file.metadata()?.file_type();
+        if !(kind.is_block_device() || (allow_regular && kind.is_file())) {
+            continue;
+        }
         if read_label(&mut file)?.as_deref() == Some(wanted) {
             found.push(node);
         }

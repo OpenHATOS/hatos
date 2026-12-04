@@ -16,11 +16,13 @@ mod layout;
 mod platform;
 
 pub use check::{Ext4Check, Refusal, check_ext4, check_ext4_rw};
-pub use label::{read_label, resolve_spec};
+pub use label::{read_label, resolve_spec, resolve_spec_with};
 pub use layout::{
     DataLayout, LayoutDir, LayoutFs, LayoutReport, RealLayoutFs, ensure_layout, parse_layout,
 };
-pub use platform::{LinuxPlatform, MountRecord, parse_mountinfo, parse_swaps};
+pub use platform::{
+    LinuxPlatform, MountRecord, parse_mountinfo, parse_mountinfo_bytes, parse_swaps,
+};
 
 use std::{
     collections::BTreeSet,
@@ -134,11 +136,14 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, ParseError> {
             });
         }
         let target = fields[1];
-        if target != "none" && !target.starts_with('/') {
+        // HATOS: `none` is a target only for swap; any other entry needs an
+        // absolute mount point (a relative one would be made below the cwd).
+        let swap_none = target == "none" && fields[2] == "swap";
+        if !swap_none && !target.starts_with('/') {
             return Err(ParseError {
                 file: "fstab",
                 line,
-                message: format!("mount point {target:?} must be absolute or `none`"),
+                message: format!("mount point {target:?} must be absolute (`none` only for swap)"),
             });
         }
         let mut flags = 0;
@@ -272,9 +277,24 @@ fn mode_bits(value: &str) -> Option<u32> {
     u32::from_str_radix(value, 8).ok()
 }
 
+/// The tmpfs root mode Linux leaves out of mountinfo (`mm/shmem.c`
+/// `shmem_show_options` prints `mode=` only when it differs from this).
+const TMPFS_DEFAULT_MODE: u32 = 0o1777;
+
 /// Whether the mount's super options carry `option`, comparing sizes by value.
 fn has_super_option(state: &MountState, option: &str) -> bool {
     let (key, value) = option.split_once('=').unwrap_or((option, ""));
+    // HATOS: Linux omits a tmpfs `mode=` equal to its default; a missing mode
+    // is that default, never "any mode".
+    if key == "mode"
+        && state.fstype == "tmpfs"
+        && !state
+            .super_options
+            .iter()
+            .any(|o| o.split_once('=').is_some_and(|(k, _)| k == "mode"))
+    {
+        return mode_bits(value) == Some(TMPFS_DEFAULT_MODE);
+    }
     state.super_options.iter().any(|have| {
         let (hkey, hvalue) = have.split_once('=').unwrap_or((have, ""));
         hkey == key
@@ -348,8 +368,21 @@ pub fn matches(entry: &Entry, state: &MountState, p: &impl Platform) -> io::Resu
                 Ok(wanted) => wanted,
                 Err(e) => return Ok(Match::Unavailable(e.to_string())),
             };
-            if state.fstype != entry.fstype || state.source_dev != wanted {
-                return conflict(format!("{} from {}", entry.fstype, dev_text(wanted)));
+            // HATOS: a bind of a subtree of the right device has root != "/";
+            // the entry asks for the whole filesystem.
+            if state.fstype != entry.fstype
+                || state.source_dev != wanted
+                || state.root != Path::new("/")
+            {
+                let root = if state.root == Path::new("/") {
+                    String::new()
+                } else {
+                    format!(
+                        " at its root, not a subtree (root {})",
+                        state.root.display()
+                    )
+                };
+                return conflict(format!("{} from {}{root}", entry.fstype, dev_text(wanted)));
             }
         }
     }
@@ -572,6 +605,8 @@ pub fn apply(
                     report
                         .failures
                         .push((PathBuf::from("data layout"), e.to_string()));
+                    // HATOS: entries backed by /data wait for a complete layout.
+                    unavailable.insert(target.clone());
                 }
             }
         }
@@ -580,6 +615,25 @@ pub fn apply(
         note(log, format_args!("nothing to do"));
     }
     report
+}
+
+/// The optional `FSTAB` operand of `hatos-mount [FSTAB]` (the arguments after
+/// the program name).
+///
+/// # Errors
+/// More than one operand, as the usage text to print.
+pub fn fstab_arg(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Result<Option<PathBuf>, String> {
+    let mut args = args.into_iter();
+    let first = args.next().map(PathBuf::from);
+    if let Some(extra) = args.next() {
+        return Err(format!(
+            "unexpected argument {:?}\nusage: hatos-mount [FSTAB]",
+            extra.to_string_lossy()
+        ));
+    }
+    Ok(first)
 }
 
 /// The whole program: read the fstab (`fstab` if given, else `default_fstab`)

@@ -1,6 +1,6 @@
 use std::fs;
 
-use crate::{read_label, resolve_spec};
+use crate::{read_label, resolve_spec, resolve_spec_with};
 
 use super::{ext4_image, scratch};
 
@@ -77,7 +77,7 @@ fn label_resolves_through_sys_block() {
         ("mmcblk0p2", ext4_buf("hatos-root")),
     ]);
     assert_eq!(
-        resolve_spec("LABEL=hatos-root", &sys, &dev).unwrap(),
+        resolve_spec_with("LABEL=hatos-root", &sys, &dev, true).unwrap(),
         dev.join("mmcblk0p2")
     );
     assert_eq!(
@@ -93,12 +93,12 @@ fn label_resolves_through_sys_block() {
 #[test]
 fn missing_label_is_not_found() {
     let (_t, sys, dev) = fake_tree(&[("mmcblk0p1", fat_buf("HATOS-BOOT"))]);
-    let err = resolve_spec("LABEL=nope", &sys, &dev).unwrap_err();
+    let err = resolve_spec_with("LABEL=nope", &sys, &dev, true).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     // A listed partition whose node is missing is skipped, not fatal.
     fs::remove_file(dev.join("mmcblk0p1")).unwrap();
     assert_eq!(
-        resolve_spec("LABEL=HATOS-BOOT", &sys, &dev)
+        resolve_spec_with("LABEL=HATOS-BOOT", &sys, &dev, true)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::NotFound
@@ -118,7 +118,7 @@ fn duplicate_label_is_an_error() {
         ("mmcblk0p2", ext4_buf("hatos-data")),
         ("mmcblk0p4", ext4_buf("hatos-data")),
     ]);
-    let msg = resolve_spec("LABEL=hatos-data", &sys, &dev)
+    let msg = resolve_spec_with("LABEL=hatos-data", &sys, &dev, true)
         .unwrap_err()
         .to_string();
     assert!(
@@ -133,4 +133,42 @@ fn real_ext4_label_is_read() {
     let img = ext4_image(tmp.path(), "hatos-data");
     let mut f = fs::File::open(img).unwrap();
     assert_eq!(read_label(&mut f).unwrap().as_deref(), Some("hatos-data"));
+}
+
+#[test]
+fn only_block_nodes_are_label_candidates() {
+    let (_t, sys, dev) = fake_tree(&[("mmcblk0p2", ext4_buf("hatos-root"))]);
+    // Without the test seam a regular file is never read as a partition.
+    assert_eq!(
+        resolve_spec("LABEL=hatos-root", &sys, &dev)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_fifo_candidate_is_skipped_without_blocking() {
+    let (_t, sys, dev) = fake_tree(&[
+        ("mmcblk0p1", fat_buf("HATOS-BOOT")),
+        ("mmcblk0p2", ext4_buf("hatos-root")),
+    ]);
+    fs::remove_file(dev.join("mmcblk0p1")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(dev.join("mmcblk0p1"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = resolve_spec_with("LABEL=hatos-root", &sys, &dev, true);
+        tx.send(r.map(|p| p.file_name().unwrap().to_owned()))
+            .unwrap();
+    });
+    let found = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a FIFO without a writer must not block the scan");
+    assert_eq!(found.unwrap(), "mmcblk0p2");
 }

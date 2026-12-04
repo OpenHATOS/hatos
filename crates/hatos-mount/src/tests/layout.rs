@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     LayoutFs, RealLayoutFs, ensure_layout,
-    layout::{flock_exclusive, publish},
+    layout::{flock_exclusive, mkdir_with_mode, publish},
     parse_layout,
 };
 
@@ -37,6 +37,9 @@ fn malformed_layouts_are_refused() {
         ("version 1\nbogus\n", "expected"),
         ("# nothing\n", "version"),
         ("version 1\ndir / 755\n", "absolute"),
+        ("version 1\ndir /.hatos-layout 755\n", "reserved"),
+        ("version 1\ndir /.hatos-layout.lock 755\n", "reserved"),
+        ("version 1\ndir /.hatos-layout.tmp.1 755\n", "reserved"),
     ] {
         let err = parse_layout(text).unwrap_err();
         assert!(err.to_string().contains(why), "{text:?}: {err}");
@@ -399,4 +402,75 @@ fn any_other_flock_error_still_fails() {
     assert_eq!(String::from_utf8(log).unwrap(), "");
     assert_eq!(fs::read_to_string(&marker).unwrap(), "version 1\n");
     assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
+}
+
+#[test]
+fn a_marker_past_the_size_limit_is_refused_not_truncated() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    // The first 4096 bytes alone would read as version 1; the whole file says 9.
+    let text = format!("version 1{}9\n", " ".repeat(5000));
+    fs::write(&marker, &text).unwrap();
+    let err = RealLayoutFs.read(&marker).unwrap_err();
+    assert!(err.to_string().contains("too large"), "{err}");
+    let layout = parse_layout("version 2\n").unwrap();
+    assert!(ensure_layout(tmp.path(), &layout, &mut RealLayoutFs).is_err());
+    assert_eq!(fs::read_to_string(&marker).unwrap(), text, "never replaced");
+    // A complete marker at the limit is still read.
+    let at_limit = format!("{}version 3\n", " ".repeat(4096 - 10));
+    assert_eq!(at_limit.len(), 4096);
+    fs::write(&marker, &at_limit).unwrap();
+    assert_eq!(RealLayoutFs.read(&marker).unwrap().unwrap(), at_limit);
+}
+
+#[test]
+fn an_unreadable_marker_under_the_lock_stops_the_publication() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&marker)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let err = publish(
+        &marker,
+        "version 2\n",
+        |_| Ok(()),
+        &mut io::sink(),
+        || panic!("nothing may be renamed over a marker that could not be read"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("regular file"), "{err}");
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(
+        &fs::symlink_metadata(&marker).unwrap().file_type()
+    ));
+    assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
+}
+
+#[test]
+fn the_marker_is_private_to_root() {
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    RealLayoutFs.write(&marker, "version 1\n").unwrap();
+    assert_eq!(mode(&marker), 0o600);
+}
+
+#[test]
+fn a_directory_whose_mode_cannot_be_set_is_removed_again() {
+    let tmp = scratch();
+    let dir = tmp.path().join("var");
+    let err =
+        mkdir_with_mode(&dir, 0o755, |_, _| Err(io::Error::other("chmod failed"))).unwrap_err();
+    assert!(err.to_string().contains("chmod failed"), "{err}");
+    assert!(!dir.exists(), "a retry creates it again with its mode");
+    mkdir_with_mode(&dir, 0o750, |p, m| {
+        fs::set_permissions(p, fs::Permissions::from_mode(m))
+    })
+    .unwrap();
+    assert_eq!(mode(&dir), 0o750);
+    // An existing directory is never this attempt's to remove.
+    assert!(mkdir_with_mode(&dir, 0o755, |_, _| Ok(())).is_err());
+    assert!(dir.is_dir());
 }

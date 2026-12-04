@@ -14,12 +14,16 @@ use std::{
 
 use crate::{
     DataLayout, Entry, LayoutReport, MountState, Platform, RealLayoutFs, check_ext4, ensure_layout,
-    resolve_spec,
+    resolve_spec_with,
 };
 
 /// One line of `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountRecord {
+    /// Field 1: the mount ID.
+    pub id: u64,
+    /// Field 2: the parent mount's ID.
+    pub parent: u64,
     /// The mount as the kernel describes it.
     pub state: MountState,
     /// Field 5, unescaped.
@@ -28,7 +32,10 @@ pub struct MountRecord {
 
 /// Decode the `\040`-style octal escapes of mountinfo and swaps paths.
 fn unescape(field: &str) -> PathBuf {
-    let b = field.as_bytes();
+    unescape_bytes(field.as_bytes())
+}
+
+fn unescape_bytes(b: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -50,50 +57,118 @@ fn unescape(field: &str) -> PathBuf {
     PathBuf::from(std::ffi::OsStr::from_bytes(&out))
 }
 
-fn invalid(line: &str, why: &str) -> io::Error {
+fn invalid(line: &[u8], why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        format!("mountinfo: {why}: {line:?}"),
+        format!("mountinfo: {why}: {:?}", String::from_utf8_lossy(line)),
     )
 }
 
-fn commas(s: &str) -> Vec<String> {
-    s.split(',')
+fn commas(s: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(s)
+        .split(',')
         .filter(|o| !o.is_empty())
         .map(str::to_owned)
         .collect()
 }
 
+fn number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
 /// Parse `/proc/self/mountinfo`.
 ///
 /// # Errors
-/// A line without the fixed fields, the `-` separator, or a `major:minor`.
+/// As [`parse_mountinfo_bytes`].
 pub fn parse_mountinfo(text: &str) -> io::Result<Vec<MountRecord>> {
-    text.lines()
-        .filter(|l| !l.trim().is_empty())
+    parse_mountinfo_bytes(text.as_bytes())
+}
+
+/// Parse `/proc/self/mountinfo` as bytes: the kernel prints path bytes as they
+/// are (only blanks, `\\` and newlines are escaped), so a mount point need
+/// not be UTF-8. Paths become `OsStr`s; the other fields are text.
+///
+/// # Errors
+/// A line without the fixed fields, the `-` separator, numeric IDs or a
+/// `major:minor`.
+pub fn parse_mountinfo_bytes(text: &[u8]) -> io::Result<Vec<MountRecord>> {
+    text.split(|b| *b == b'\n')
+        .filter(|l| !l.trim_ascii().is_empty())
         .map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
+            let f: Vec<&[u8]> = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|t| !t.is_empty())
+                .collect();
             let dash = f
                 .iter()
-                .position(|t| *t == "-")
+                .position(|t| *t == b"-")
                 .filter(|d| *d >= 6 && f.len() >= d + 4)
                 .ok_or_else(|| invalid(line, "too few fields"))?;
-            let (major, minor) = f[2]
-                .split_once(':')
+            let (id, parent) = number(f[0])
+                .zip(number(f[1]))
+                .ok_or_else(|| invalid(line, "bad mount ID"))?;
+            let (major, minor) = std::str::from_utf8(f[2])
+                .ok()
+                .and_then(|t| t.split_once(':'))
                 .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
                 .ok_or_else(|| invalid(line, "bad major:minor"))?;
             Ok(MountRecord {
+                id,
+                parent,
                 state: MountState {
                     source_dev: (major, minor),
-                    root: unescape(f[3]),
-                    fstype: f[dash + 1].to_owned(),
+                    root: unescape_bytes(f[3]),
+                    fstype: String::from_utf8_lossy(f[dash + 1]).into_owned(),
                     mount_options: commas(f[5]),
                     super_options: commas(f[dash + 3]),
                 },
-                mount_point: unescape(f[4]),
+                mount_point: unescape_bytes(f[4]),
             })
         })
         .collect()
+}
+
+/// The records a path lookup can reach: a mount is hidden when another mount
+/// is stacked on it (same mount point, its ID as parent), and so is everything
+/// mounted below a hidden mount. When IDs are not unique the kernel's table
+/// is not trusted for this and every record is kept.
+fn visible(records: Vec<MountRecord>) -> Vec<MountRecord> {
+    let mut ids: Vec<u64> = records.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.len() != records.len() {
+        return records;
+    }
+    let by_id = |id: u64| records.iter().find(|r| r.id == id);
+    let covered = |r: &MountRecord| {
+        records
+            .iter()
+            .any(|o| o.parent == r.id && o.mount_point == r.mount_point)
+    };
+    // Whether the place `r` is mounted on is reachable; a stacked mount sits
+    // where its parent sits. Bounded by the record count against cycles.
+    let reachable = |start: &MountRecord| {
+        let mut r = start;
+        let mut check_cover = true;
+        for _ in 0..=records.len() {
+            if check_cover && covered(r) {
+                return false;
+            }
+            let Some(p) = by_id(r.parent).filter(|p| p.id != r.id) else {
+                return true;
+            };
+            check_cover = p.mount_point != r.mount_point;
+            r = p;
+        }
+        false
+    };
+    records.iter().filter(|r| reachable(r)).cloned().collect()
+}
+
+/// `path` with its symlinks resolved, as the kernel resolves a mount target;
+/// a path that does not exist (yet) is used as spelled.
+fn resolved(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Parse `/proc/swaps` into the active swap paths (the header is skipped).
@@ -160,8 +235,11 @@ impl LinuxPlatform {
         self
     }
 
+    /// The reachable mounts (see [`visible`]).
     fn records(&self) -> io::Result<Vec<MountRecord>> {
-        parse_mountinfo(&fs::read_to_string(&self.mountinfo)?)
+        // HATOS: bytes, not a String: one non-UTF-8 mount point must not stop
+        // every inspection.
+        parse_mountinfo_bytes(&fs::read(&self.mountinfo)?).map(visible)
     }
 }
 
@@ -338,6 +416,8 @@ fn sys_swapon(dev: &CString) -> io::Result<()> {
 
 impl Platform for LinuxPlatform {
     fn mounted(&self, target: &Path) -> io::Result<Option<MountState>> {
+        // HATOS: Linux mounts on the resolved directory and lists that.
+        let target = resolved(target);
         Ok(self
             .records()?
             .into_iter()
@@ -347,6 +427,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn path_backing(&self, path: &Path) -> io::Result<MountState> {
+        let path = &resolved(path);
         let records = self.records()?;
         // Later lines are mounted later; among equal depths the last wins.
         let best = records
@@ -398,7 +479,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn resolve(&self, spec: &str) -> io::Result<PathBuf> {
-        resolve_spec(spec, &self.sys_block, &self.dev)
+        resolve_spec_with(spec, &self.sys_block, &self.dev, self.allow_regular)
     }
 
     fn check_ext4(

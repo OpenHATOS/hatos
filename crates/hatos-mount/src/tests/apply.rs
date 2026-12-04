@@ -53,9 +53,45 @@ fn conflicting_existing_mount_is_an_error() {
         "{log}"
     );
     assert_eq!(r.failures.len(), 1);
-    assert_eq!(f.count("mount /data"), 0);
+    assert_eq!(mounts_at(&f, "/data"), 0, "{:?}", f.calls);
+    assert_eq!(
+        f.mounts[Path::new("/data")],
+        state((0, 45), "/", "tmpfs", &["rw"], &["rw"]),
+        "the conflicting mount is left as it was"
+    );
     // The independent entry still ran.
     assert_eq!(f.count("mount tmpfs /tmp"), 1);
+}
+
+/// `mount` calls whose target (the last word) is `target`.
+fn mounts_at(f: &Fake, target: &str) -> usize {
+    f.calls
+        .iter()
+        .filter(|c| c.starts_with("mount ") && c.rsplit(' ').next() == Some(target))
+        .count()
+}
+
+#[test]
+fn mount_counting_is_by_target() {
+    let mut f = Fake::booted();
+    f.calls.push("mount /dev/mmcblk0p4 /data".to_owned());
+    f.calls.push("mount /data/home /home".to_owned());
+    assert_eq!(mounts_at(&f, "/data"), 1);
+    assert_eq!(mounts_at(&f, "/home"), 1);
+}
+
+#[test]
+fn a_block_mount_of_a_subtree_is_a_conflict() {
+    let mut f = Fake::booted();
+    f.mounts.insert(
+        "/data".into(),
+        state(DATA_DEV, "/home", "ext4", &["rw", "noatime"], &["rw"]),
+    );
+    let e = entries("LABEL=hatos-data /data ext4 defaults,noatime 0 2\n");
+    let (r, log) = go(&mut f, &e);
+    assert_eq!(r.failures.len(), 1, "{log}");
+    assert!(log.contains("root /home"), "{log}");
+    assert_eq!(mounts_at(&f, "/data"), 0);
 }
 
 #[test]
@@ -383,19 +419,30 @@ fn layout_runs_before_binds() {
 }
 
 #[test]
-fn layout_failure_is_reported_and_binds_still_run() {
+fn layout_failure_is_reported_and_skips_the_data_backed_binds() {
     let mut f = Fake::booted();
     f.layout_error = true;
     let layout = parse_layout(SHIPPED_LAYOUT).unwrap();
     let mut log = Vec::new();
     let r = apply(&shipped(), Some(&layout), &mut f, &mut log);
-    assert_eq!(r.failures.len(), 1);
+    let log = String::from_utf8(log).unwrap();
+    assert_eq!(r.failures.len(), 1, "{log}");
     assert!(
-        String::from_utf8(log)
-            .unwrap()
-            .contains("data layout failed: layout write failed")
+        log.contains("data layout failed: layout write failed"),
+        "{log}"
     );
-    assert_eq!(f.count("mount /data/home /home"), 1);
+    assert!(
+        log.contains("HATOS mount: /home skipped: /data unavailable"),
+        "{log}"
+    );
+    for target in ["/home", "/var", "/usr/local", "/etc/local"] {
+        assert_eq!(mounts_at(&f, target), 0, "{target}: {:?}", f.calls);
+        assert!(r.skipped_dependents.contains(&PathBuf::from(target)));
+    }
+    assert_eq!(f.count("mkdir /data/home"), 0, "no source is made by mkdir");
+    // Independent entries still run.
+    assert_eq!(mounts_at(&f, "/tmp"), 1);
+    assert_eq!(f.count("swapon"), 1);
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -554,6 +601,34 @@ fn missing_label_for_a_mounted_target_is_that_entrys_failure() {
     assert_eq!(r.failures.len(), 1);
     assert_eq!(r.failures[0].0, Path::new("/data"));
     assert_eq!(f.count("mount tmpfs /tmp"), 1);
+}
+
+#[test]
+fn the_shipped_tmp_matches_when_linux_omits_its_default_mode() {
+    let f = Fake::booted();
+    let e = &entries("tmpfs /tmp tmpfs mode=1777,size=256m 0 0\n")[0];
+    // Linux prints `mode=` only when it is not 1777 (mm/shmem.c shmem_show_options).
+    let emitted = state(
+        (0, 45),
+        "/",
+        "tmpfs",
+        &["rw", "relatime"],
+        &["rw", "size=262144k", "inode64"],
+    );
+    assert_eq!(matches(e, &emitted, &f).unwrap(), Match::Same);
+    // A missing mode is the default 1777, never "any mode".
+    let strict = &entries("tmpfs /tmp tmpfs mode=0755 0 0\n")[0];
+    let default_mode = state((0, 45), "/", "tmpfs", &["rw"], &["rw", "inode64"]);
+    assert!(matches!(
+        matches(strict, &default_mode, &f).unwrap(),
+        Match::Conflict(m) if m.contains("mode=0755")
+    ));
+    // A missing size still conflicts with a requested one.
+    let no_size = state((0, 45), "/", "tmpfs", &["rw"], &["rw", "inode64"]);
+    assert!(matches!(
+        matches(e, &no_size, &f).unwrap(),
+        Match::Conflict(m) if m.contains("size=256m")
+    ));
 }
 
 #[test]
