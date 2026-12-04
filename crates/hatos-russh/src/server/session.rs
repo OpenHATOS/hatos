@@ -1166,8 +1166,26 @@ impl Session {
         Ok(())
     }
 
+    // HATOS: Cancel and remove all server-side delivery state for a locally closed channel.
+    pub(crate) fn cleanup_local_channel(&mut self, channel: ChannelId) {
+        self.terminal_abort.retain(|(id, _, task)| {
+            if *id == channel {
+                task.abort();
+                false
+            } else {
+                !task.is_finished()
+            }
+        });
+        if let Some(task) = self.terminal_tasks.remove(&channel) {
+            task.abort();
+        }
+        self.terminal_eof.remove(&channel);
+        self.channels.remove(&channel);
+    }
+
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
+        self.cleanup_local_channel(channel);
         if let Some(ref mut enc) = self.common.encrypted {
             enc.close(channel)
         } else {

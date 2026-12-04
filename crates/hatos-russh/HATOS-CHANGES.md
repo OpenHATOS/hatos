@@ -44,3 +44,4 @@ changes to those areas are listed below.
 - Cancel deferred EOF and CLOSE delivery on session teardown, including sends detached by peer CLOSE; prune completed task handles.
 
 - Deliver requests, EOF and CLOSE through an ordered deferred chain when the application queue is full. Limit each channel to 16 pending requests plus EOF and CLOSE, and each session to 256 tasks including closed-channel tasks; abort them at teardown. DATA and EXTENDED_DATA wait for the chain and then the application queue, applying backpressure to packet reading.
+- Cancel and remove deferred delivery tasks, `ChannelRef`, and EOF bookkeeping on local `Session::close` and on late peer `CHANNEL_CLOSE` after protocol removal so locally closed channels cannot hold senders or consume session task quota.

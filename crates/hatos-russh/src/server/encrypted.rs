@@ -981,6 +981,39 @@ mod tests {
         assert!(!handler.exec_called, "exec_request fired after channel_close");
     }
 
+    // HATOS: Local channel close cancels deferred deliveries and frees session quota.
+    #[tokio::test]
+    async fn local_close_cancels_deferred_tasks_and_releases_session_quota() {
+        let mut session = test_authenticated_session();
+        let mut handler = ChannelCallbackProbe::default();
+        for _ in 0..260 {
+            let channel = insert_unconfirmed_server_open(&mut session);
+            session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+            session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+            session.deliver_channel(channel, ChannelMsg::Signal { signal: crate::Sig::TERM }).unwrap();
+            session.close(channel).unwrap();
+            assert!(!session.channels.contains_key(&channel));
+            assert!(!session.terminal_tasks.contains_key(&channel));
+            assert!(!session.terminal_eof.contains(&channel));
+            assert!(session.terminal_abort.iter().all(|(id, _, _)| *id != channel));
+            let mut close = vec![msg::CHANNEL_CLOSE];
+            channel.encode(&mut close).unwrap();
+            session.process_packet(&mut handler, &close).await.unwrap();
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+            assert!(tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv()).await.unwrap().is_none());
+        }
+        let live = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&live).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        session.channels.insert(live, crate::channels::ChannelRef::new(sender));
+        session.deliver_channel(live, ChannelMsg::Signal { signal: crate::Sig::INT }).unwrap();
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Signal { signal: crate::Sig::INT })));
+    }
+
     #[derive(Default)]
     struct ChannelCallbackProbe {
         exec_called: bool,
@@ -1765,6 +1798,7 @@ impl Session {
                 let channel_num = map_err!(ChannelId::decode(r))?;
                 map_err!(ensure_end(r))?;
                 if !self.common.is_established_channel(channel_num) {
+                    self.cleanup_local_channel(channel_num);
                     return Ok(());
                 }
                 if let Some(ref mut enc) = self.common.encrypted {

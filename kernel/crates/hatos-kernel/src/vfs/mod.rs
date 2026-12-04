@@ -194,6 +194,14 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
     Ok(())
 }
 
+/// Backing storage identity for an open directory descriptor.
+#[derive(Clone, Copy)]
+pub enum DirBacking {
+    MemFs(MountPoint, InodeId),
+    Data,
+    Synthetic,
+}
+
 /// Underlying open object referenced by a file descriptor.
 pub enum FileObject {
     Console,
@@ -244,7 +252,7 @@ pub enum FileObject {
         index: usize,
         stat: Stat,
         abs_path: String,
-        memfs: Option<(MountPoint, InodeId)>,
+        backing: DirBacking,
     },
     PipeRead(Arc<IrqSpinLock<Pipe>>),
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
@@ -261,7 +269,7 @@ impl Drop for FileObject {
         match self {
             Self::MemFile { mount, ino, .. }
             | Self::Dir {
-                memfs: Some((mount, ino)),
+                backing: DirBacking::MemFs(mount, ino),
                 ..
             } => {
                 if let Some(vfs) = VFS.lock().as_mut()
@@ -615,7 +623,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
                         index: 0,
                         stat,
                         abs_path: abs_path.to_string(),
-                        memfs: Some((mount, ino)),
+                        backing: DirBacking::MemFs(mount, ino),
                     },
                     flags,
                 ));
@@ -682,7 +690,7 @@ fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>
                 index: 0,
                 stat,
                 abs_path: abs_path.to_string(),
-                memfs: None,
+                backing: DirBacking::Data,
             },
             flags,
         ));
@@ -876,7 +884,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
-                memfs: None,
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -905,7 +913,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
-                memfs: None,
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -1135,7 +1143,7 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
                 index: 0,
                 stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
-                memfs: None,
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -1316,7 +1324,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
-                    memfs: None,
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1347,7 +1355,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
-                    memfs: None,
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1422,7 +1430,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
-                    memfs: None,
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1914,7 +1922,7 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
     match &*object {
         FileObject::MemFile { mount, ino, .. }
         | FileObject::Dir {
-            memfs: Some((mount, ino)),
+            backing: DirBacking::MemFs(mount, ino),
             ..
         } => {
             let mut guard = VFS.lock();
@@ -1924,7 +1932,11 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
                 .ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
         }
-        FileObject::FatFile { .. } => Ok(()),
+        FileObject::FatFile { .. }
+        | FileObject::Dir {
+            backing: DirBacking::Data,
+            ..
+        } => Ok(()),
         _ => Err(-errno::EINVAL),
     }
 }
@@ -2221,7 +2233,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
         }
         FileObject::MemFile { mount, ino, .. }
         | FileObject::Dir {
-            memfs: Some((mount, ino)),
+            backing: DirBacking::MemFs(mount, ino),
             ..
         } => {
             let guard = VFS.lock();
