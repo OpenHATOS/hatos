@@ -2016,3 +2016,18 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - The SDHOST probe previously treated ext magic as enough to select a writable ext2 volume. The probe and ext2 mount now enforce the same feature policy. A clean journal still requires the journal-aware driver, so the legacy probe reports `has_journal` and proceeds to FAT32. Directory-entry writes check the inode's HTree flag before allocating or writing, including both parents of a rename.
 - `just check` passed with 1,510 userspace and 96 kernel-core tests. The ext2 fixture uses e2fsprogs 1.47.4 to build an actual HTree, compares the filesystem byte-for-byte after refused mutations, and passes `e2fsck -fn` after allowed writes.
 - The QEMU storage smoke initially stalled while opening Brush through the serial prompt. Running guest commands over the existing pinned-key SSH path let both boots complete. On a 128 MiB virtual card the test verified the journaled ext4 partition byte-for-byte, recovered FAT32 long-name and 16 KiB files after restarting QEMU, and passed `fsck.vfat -n`. Physical Pi verification remains pending.
+
+### 2026-12-04 — Rust SDHOST block nodes and bounded I/O
+
+- Registered a shared SDHOST controller behind a bounded clean-sector cache. Legacy storage and the read-only MMC block nodes use the same driver. Partition views translate requests to bounded card offsets, and legacy ext2 now receives a bounded view of its own partition. Invalid partition ranges or overlap suppress the legacy auto-mount.
+- Data commands check the card response before transfer and carry one 500 ms deadline through card readiness. Acknowledged writes require a ready card in Transfer state. The cache records only successful writes, and SD sync errors propagate to `fsync` and are logged during reboot.
+- `just smoke-rust-storage` passed. The HATOS fixture exposed the whole disk and all four partitions, returned the ext4 label through p2, stopped at the partition boundary, refused raw writes, and skipped the legacy mount. The mixed FAT32 and ext4 fixture persisted its files through two boots without changing ext4. A separate plain ext2 fixture wrote to the selected partition and passed host `e2fsck -fn`.
+- `just check` passed. These tests covered QEMU and host fixtures. Direct physical SDHOST timing and Rust ext4 mounts remain unverified.
+
+## 2026-12-04 — Local Aikido SAST cleanup (`ci.yml`, `sonarcloud.yml`, `hatos-compositor`, `scripts/`)
+
+Addressed the actionable findings from the full local `aikido_scan_paths` sweep on `998181b` (one commit per file):
+
+- Set `persist-credentials: false` on `actions/checkout` in `.github/workflows/ci.yml` and `.github/workflows/sonarcloud.yml`.
+- Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
+- Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.

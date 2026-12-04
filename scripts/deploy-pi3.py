@@ -417,7 +417,8 @@ def main() -> int:
             stderr=subprocess.STDOUT,
             bufsize=0,
         )
-        assert proc.stdin is not None and proc.stdout is not None
+        if proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("QEMU process pipes unavailable")
         try:
             io = Transport(proc.stdout.fileno(), proc.stdin.fileno(), is_tty=False)
             run_protocol(io, args.kernel, None, 115200, args.smoke)

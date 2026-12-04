@@ -44,7 +44,8 @@ def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("QEMU process pipes unavailable")
     return proc, bytearray()
 
 
@@ -55,7 +56,8 @@ def read_until(
     timeout: float = 15.0,
 ) -> None:
     """Read from `proc.stdout` into `buf` until `marker` appears or `timeout` elapses."""
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        raise RuntimeError("QEMU stdout pipe unavailable")
     deadline = time.monotonic() + timeout
     while marker not in buf:
         if time.monotonic() > deadline:
