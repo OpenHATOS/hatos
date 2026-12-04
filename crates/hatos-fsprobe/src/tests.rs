@@ -2,24 +2,61 @@ use super::*;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-fn fixture_path() -> PathBuf {
+/// A fixture file under `build/fsprobe-tests`, created exclusively (a stale
+/// name is an error, never reused) and removed when dropped, so a failing
+/// test leaves nothing behind.
+struct Fixture(PathBuf);
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for Fixture {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for Fixture {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+fn fixture_path() -> Fixture {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build/fsprobe-tests");
     fs::create_dir_all(&dir).unwrap();
-    dir.join(format!(
+    let path = dir.join(format!(
         "{}-{}.img",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    ));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("fixture {} must be new: {e}", path.display()));
+    Fixture(path)
 }
 
-fn ext4_fixture() -> PathBuf {
+fn ext4_fixture() -> Fixture {
     let path = fixture_path();
     File::create(&path)
         .unwrap()
@@ -47,7 +84,7 @@ fn ext4_fixture() -> PathBuf {
     path
 }
 
-fn superblock(path: &PathBuf) -> [u8; 1024] {
+fn superblock(path: &Path) -> [u8; 1024] {
     let mut f = File::open(path).unwrap();
     f.seek(SeekFrom::Start(1024)).unwrap();
     let mut bytes = [0; 1024];
@@ -85,7 +122,6 @@ mod positive {
         assert!(sb.desc_size == 32 || sb.desc_size == 64);
         assert!(sb.checksum_ok);
         assert_ne!(sb.uuid, [0; 16]);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -100,7 +136,6 @@ mod positive {
             (0, 0),
             "a fresh journal is empty"
         );
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -123,7 +158,6 @@ mod positive {
             ext4_journal_incompat(&mut bytes, &sb),
             Err(ProbeError::Checksum(_))
         ));
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -143,7 +177,6 @@ mod positive {
         let mut sector = [0_u8; 512];
         File::open(&fat).unwrap().read_exact(&mut sector).unwrap();
         assert_eq!(fat_label(&sector).unwrap(), "HATOS-BOOT");
-        fs::remove_file(&fat).unwrap();
 
         let swap = fixture_path();
         File::create(&swap).unwrap().set_len(1024 * 1024).unwrap();
@@ -157,7 +190,6 @@ mod positive {
         let mut page = [0_u8; 4096];
         File::open(&swap).unwrap().read_exact(&mut page).unwrap();
         assert_eq!(swap_label(&page).unwrap(), "hatos-swap");
-        fs::remove_file(swap).unwrap();
     }
 
     #[test]
@@ -170,7 +202,6 @@ mod positive {
         let sb = Ext4Super::parse(&bytes).unwrap();
         assert!(sb.checksum_ok);
         assert_eq!(sb.state & 2, 2);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -182,8 +213,6 @@ mod positive {
         assert_eq!(a, [10, 11, 12, 13]);
         let path = fixture_path();
         let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
             .write(true)
             .read(true)
             .open(&path)
@@ -193,7 +222,6 @@ mod positive {
         (&f).read_exact_at_offset(&mut b, 10).unwrap();
         f.read_exact_at_offset(&mut b, 10).unwrap();
         assert_eq!(a, b);
-        fs::remove_file(path).unwrap();
     }
 }
 
@@ -206,7 +234,6 @@ mod negative {
         let mut bytes = superblock(&path);
         bytes[0x30] ^= 1;
         assert!(!Ext4Super::parse(&bytes).unwrap().checksum_ok);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -229,7 +256,6 @@ mod negative {
         let sb = Ext4Super::parse(&torn).unwrap();
         assert_eq!(sb.label, "renamed");
         assert!(!sb.checksum_ok);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -278,7 +304,6 @@ mod negative {
             .unwrap_err()
             .to_string();
         assert!(message.contains("extents"), "{message}");
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -348,4 +373,20 @@ mod robustness {
             }
         }
     }
+}
+
+#[test]
+fn fixtures_are_exclusive_and_removed_on_drop() {
+    let fixture = fixture_path();
+    let path = fixture.to_path_buf();
+    assert!(path.exists());
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .is_err()
+    );
+    drop(fixture);
+    assert!(!path.exists());
 }
