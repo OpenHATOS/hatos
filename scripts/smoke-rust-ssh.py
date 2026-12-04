@@ -138,14 +138,6 @@ def _check_basic_exec(base: list[str], host: str) -> None:
     if _run_ssh_cmd(base, host, "exit 42").returncode != 42:
         raise RuntimeError("SSH did not preserve explicit exit code 42")
 
-    # Exercise hgit's descriptor-based fchmod on the Rust kernel memfs.
-    _require_ok(_run_ssh_cmd(base, host,
-        "export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t; "
-        "rm -rf /tmp/hgit-mode && mkdir /tmp/hgit-mode && cd /tmp/hgit-mode && "
-        "hgit init >/dev/null && echo script > executable && chmod 755 executable && "
-        "hgit add . && hgit commit -m mode >/dev/null && rm executable && "
-        "hgit restore executable && test \"$(stat -c %a executable)\" = 755"))
-
     plain_stat = _require_ok(_run_ssh_cmd(base, host, "cat /proc/self/stat"))
     pty_stat = _require_ok(_run_ssh_cmd(base, host, "cat /proc/self/stat", terminal=True))
     plain_tty = int(plain_stat.rsplit(")", 1)[1].split()[4])

@@ -1485,3 +1485,20 @@ took 2–6 rounds. The review rounds found real defects, not only style issues:
 Lesson: when a reviewer could only check a decision helper, the useful fix was to move the
 state itself into kernel-core (`OpenFlags`, `wait_until`) so the syscall calls the tested
 code directly. A second wrapper around raw words did not close the gap.
+
+## 2026-12-04 — correction: no Rust-kernel hgit smoke (follows the CR3–CR10 entry above)
+
+The entry above says the executable-mode check "also runs in `smoke-rust-ssh`". It does not.
+In QEMU that check failed with `An IO error occurred while opening the index`. gix-index
+maps `.git/index` with `mmap(PROT_READ, MAP_PRIVATE, fd)`, and the Rust kernel returns
+`ENOSYS` for every file-backed mapping. So `hgit status`, `commit` and `restore` have never
+worked on the Rust kernel; `init` and `add` do.
+
+A copy-in snapshot for private file mappings made the smoke pass, but the Codex Sol review
+found four high-severity problems: incomplete writable pages are visible to sibling threads
+while the mapping is populated, non-fixed placement can reuse occupied pages (`mmap_anon`
+has the same bug), frame allocation under the VM spinlock can enter the OOM path in the
+wrong lock order, and `PROT_EXEC` lacks I-cache maintenance. That is a feature of its own,
+so it stays out of PR #18 and is tracked in #47 with the review findings as requirements.
+The Rust smoke check was removed. Executable restore is covered by `smoke-hgit` on the
+Linux fallback and by kernel-core host tests for `fchmod`.
