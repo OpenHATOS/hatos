@@ -119,3 +119,78 @@ mod tests {
         assert!(!table_is_empty(&[1]));
     }
 }
+
+/// Return the end of an extent that fits within the address limit.
+#[must_use]
+pub fn extent_end(start: u64, len: u64, limit: u64) -> Option<u64> {
+    start.checked_add(len).filter(|&end| end <= limit)
+}
+
+/// Find the first vacant page-aligned extent at or after `start` in sorted page keys.
+#[must_use]
+pub fn find_vacant_range(
+    start: u64,
+    len: u64,
+    page_size: u64,
+    limit: u64,
+    pages: impl Iterator<Item = u64>,
+) -> Option<u64> {
+    let mut base = start;
+    for page in pages {
+        if page < base {
+            continue;
+        }
+        let end = base.checked_add(len)?;
+        if end > limit {
+            return None;
+        }
+        if page >= end {
+            return Some(base);
+        }
+        base = page.checked_add(page_size)?;
+    }
+    (base.checked_add(len)? <= limit).then_some(base)
+}
+
+#[cfg(test)]
+mod vacant_tests {
+    use super::{extent_end, find_vacant_range};
+
+    #[test]
+    fn extent_end_checks_limit_and_overflow() {
+        assert_eq!(extent_end(0x7000, 0x1000, 0x8000), Some(0x8000));
+        assert_eq!(extent_end(0x7000, 0x2000, 0x8000), None);
+        assert_eq!(extent_end(u64::MAX, 1, u64::MAX), None);
+    }
+
+    #[test]
+    fn vacancy_search_accepts_only_keys_at_or_above_start() {
+        let pages = [0x1000, 0x4000, 0x5000];
+        let start = 0x4000;
+        let keys = pages.into_iter().filter(|&page| page >= start);
+        assert_eq!(
+            find_vacant_range(start, 0x1000, 0x1000, 0x8000, keys),
+            Some(0x6000)
+        );
+    }
+    #[test]
+    fn skips_occupied_pages_and_obeys_limit() {
+        let pages = [0x1000, 0x3000, 0x4000];
+        assert_eq!(
+            find_vacant_range(0x1000, 0x2000, 0x1000, 0x8000, pages.into_iter()),
+            Some(0x5000)
+        );
+        assert_eq!(
+            find_vacant_range(0x1000, 0x2000, 0x1000, 0x6000, pages.into_iter()),
+            None
+        );
+        assert_eq!(
+            find_vacant_range(0x6000, 0x2000, 0x1000, 0x8000, pages.into_iter()),
+            Some(0x6000)
+        );
+        assert_eq!(
+            find_vacant_range(u64::MAX - 1, 4, 1, u64::MAX, [].into_iter()),
+            None
+        );
+    }
+}
