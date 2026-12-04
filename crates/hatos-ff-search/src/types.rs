@@ -35,6 +35,7 @@ fn open_confined_at(
 ) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
     // HATOS: Following links needs search permission, not read access to parents.
     if follow {
         let file = if let Some(root_fd) = root_fd {
@@ -55,7 +56,11 @@ fn open_confined_at(
             // SAFETY: openat returned a new owned descriptor.
             unsafe { std::fs::File::from_raw_fd(fd) }
         } else {
-            std::fs::File::open(base.join(rel))?
+            // HATOS: A replaced FIFO must not block before the regular-file check.
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(base.join(rel))?
         };
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::new(
@@ -1310,6 +1315,31 @@ mod content_cache_budget_tests {
             assert_eq!(content, "content");
         }
         std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // HATOS: A FIFO with no writer is rejected promptly on the pathname branch.
+    #[cfg(unix)]
+    #[test]
+    fn follow_pathname_rejects_fifo_without_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let fifo = root.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = root.path().to_owned();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            send.send(open_confined(&path, Path::new("fifo"), true).map(|_| ()))
+                .unwrap();
+        });
+        let result = receive
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("FIFO open blocked");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
     }
 
     // HATOS: Non-UTF-8 root names remain valid OS paths.
