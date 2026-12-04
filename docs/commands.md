@@ -78,8 +78,25 @@ over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `hgit checkout` treats tree entries as untrusted. It refuses a commit whose
 tree has an empty, absolute, `.`, `..` or backslash component, or a component
 that names `.git` (case-insensitive, so `.git/hooks` cannot be planted). It
-never writes or deletes through a symbolic-link parent. The check runs on the
-whole tree before any file changes.
+checks the whole tree before any file changes. Checkout and restore walk parent
+directories using no-follow directory handles for worktree writes and removals;
+symbolic-link parents are refused, including when an ancestor is replaced before
+it is opened. An already-open directory can still be renamed elsewhere by a
+concurrent process; operations using its handle continue on that directory. These
+commands therefore require worktree parent directories to remain under the
+worktree while they run. Pruning can also act on a replacement directory at an
+old name if another process renames directories concurrently. `hgit mv` uses
+no-follow directory handles for both rename endpoints. Concurrent writers inside
+the worktree are outside the supported trust boundary, including changes to
+staging names between identity checks and rename or cleanup. Directory walks
+require read permission on each parent as well as search permission; the Rust
+kernel does not implement search-only `O_PATH` handles. Symlink targets must be
+nonempty UTF-8, contain no NUL, and be shorter than 4096 bytes.
+Checkout and worktree restore validate selected symlink targets before removing
+worktree paths. Staging uses
+random names when entropy is available and a process ID, counter, and time
+otherwise. Safety relies on exclusive creation and identity checks, not secrecy
+of the staging name.
 
 ```sh
 cd /tmp && hgit init demo && cd demo

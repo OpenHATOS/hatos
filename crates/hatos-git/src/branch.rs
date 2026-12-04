@@ -1,7 +1,6 @@
 //! `hgit branch` and `checkout`.
 
 use crate::{Change, Error, Result, status, workdir, worktree};
-use gix::bstr::ByteSlice;
 use gix::refs::transaction::{Change as RefChange, LogChange, PreviousValue, RefEdit, RefLog};
 use std::{collections::BTreeMap, path::Path};
 
@@ -66,8 +65,13 @@ fn flatten(
         // or `.git/hooks` paths), so validate every one, directories included.
         let path = entry.filepath.to_string();
         worktree::validate_tree_path(&path)?;
-        if !entry.mode.is_tree() && !entry.mode.is_commit() {
-            files.insert(path, (entry.oid, entry.mode));
+        if !entry.mode.is_tree()
+            && !entry.mode.is_commit()
+            && files
+                .insert(path.clone(), (entry.oid, entry.mode))
+                .is_some()
+        {
+            return Err(Error::msg(format!("duplicate tree path '{path}'")));
         }
     }
     Ok(files)
@@ -131,73 +135,57 @@ fn require_clean(repo: &gix::Repository) -> Result<()> {
 
 /// Move the working tree from the `old` file set to `new`, byte for byte.
 fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    for path in new.keys() {
-        if !old.contains_key(path) && std::fs::symlink_metadata(root.join(path)).is_ok() {
+    let worktree = worktree::Worktree::open(root)?;
+    for (path, (id, mode)) in new {
+        let mut parent = Path::new(path).parent();
+        let mut blocked = false;
+        while let Some(part) = parent.filter(|p| !p.as_os_str().is_empty()) {
+            let name = part
+                .to_str()
+                .ok_or_else(|| Error::msg("invalid tree path"))?;
+            if new.contains_key(name) {
+                return Err(Error::msg(format!("'{name}' is in the way")));
+            }
+            if old.contains_key(name) && !new.contains_key(name) {
+                if !matches!(worktree.classify(name)?, worktree::Entry::File { .. }) {
+                    return Err(Error::msg(format!("'{name}' is in the way")));
+                }
+                blocked = true;
+            }
+            parent = part.parent();
+        }
+        let blob = repo.find_blob(*id)?;
+        if gix::index::entry::Mode::from(*mode) == gix::index::entry::Mode::SYMLINK {
+            worktree::validate_symlink(&blob.data)?;
+        }
+        if !old.contains_key(path) && !blocked && worktree.exists(path)? {
             return Err(Error::msg(format!(
                 "untracked file '{path}' would be overwritten by checkout"
             )));
         }
     }
     for path in old.keys().filter(|path| !new.contains_key(*path)) {
-        // Never delete through a symbolic-link ancestor.
-        if worktree::check_parents(root, path).is_err() {
-            continue;
-        }
-        let absolute = root.join(path);
-        let _ = std::fs::remove_file(&absolute);
-        let mut parent = absolute.parent();
-        while let Some(dir) = parent.filter(|dir| *dir != root) {
-            if std::fs::remove_dir(dir).is_err() {
-                break;
-            }
-            parent = dir.parent();
-        }
+        worktree.remove_and_prune(path)?;
     }
     for (path, (id, mode)) in new {
         if old.get(path) == Some(&(*id, *mode)) {
             continue;
         }
-        worktree::check_parents(root, path)?;
-        let absolute = root.join(path);
-        if let Some(parent) = absolute.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let blob = repo.find_blob(*id)?;
-        let _ = std::fs::remove_file(&absolute);
-        if mode.is_link() {
-            use std::os::unix::ffi::OsStrExt;
-            std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&blob.data), &absolute)?;
+        let mode = gix::index::entry::Mode::from(*mode);
+        if old.contains_key(path) {
+            worktree.write_blob(repo, path, *id, mode)?;
         } else {
-            std::fs::write(&absolute, &blob.data)?;
-            let bits = if mode.is_executable() { 0o755 } else { 0o644 };
-            std::fs::set_permissions(&absolute, std::fs::Permissions::from_mode(bits))?;
+            worktree.write_new_blob(repo, path, *id, mode)?;
         }
     }
     Ok(())
 }
 
-/// Rebuild the index from `tree`, recording the stat of every file on disk.
-fn rebuild_index(repo: &gix::Repository, root: &Path, tree: gix::ObjectId) -> Result<()> {
+/// Rebuild the index from `tree` with empty stat records.
+fn rebuild_index(repo: &gix::Repository, tree: gix::ObjectId) -> Result<()> {
     let mut index = repo.index_from_tree(&tree)?;
-    let paths: Vec<_> = index
-        .entries()
-        .iter()
-        .map(|entry| entry.path(&index).to_owned())
-        .collect();
-    for (entry, path) in index.entries_mut().iter_mut().zip(paths) {
-        let Ok(relative) = gix::path::from_bstr(path.as_slice().as_bstr()) else {
-            continue;
-        };
-        let metadata = gix::index::fs::Metadata::from_path_no_follow(&root.join(relative));
-        if let Ok(stat) = metadata
-            .map_err(|_| ())
-            .and_then(|m| gix::index::entry::Stat::from_fs(&m).map_err(|_| ()))
-        {
-            entry.stat = stat;
-        }
-    }
+    // Empty stat entries avoid re-resolving paths through replaced ancestors.
+    // Status checks contents but does not persist refreshed stat records.
     crate::write_index(&mut index)?;
     Ok(())
 }
@@ -233,7 +221,7 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
     // Validate the whole new tree before touching the working tree.
     let new = flatten(&new_tree)?;
     apply(repo, &root, &old, &new)?;
-    rebuild_index(repo, &root, new_tree.id)?;
+    rebuild_index(repo, new_tree.id)?;
 
     let (head, name) = match branch {
         Some(full) => (gix::refs::Target::Symbolic(full), target.to_owned()),

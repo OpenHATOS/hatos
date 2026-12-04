@@ -169,16 +169,23 @@ pub fn revision_diff(
     let index = commit::load_index(repo)?;
     for entry in index.entries() {
         let raw = entry.path(&index);
-        let path = raw
-            .to_str()
-            .map_err(|_| Error::msg(format!("'{raw}' is not valid UTF-8")))?;
+        let path = raw.to_str().map_err(|_| {
+            Error::msg(format!(
+                "'{}' is not valid UTF-8",
+                crate::diff::terminal_safe(&raw.to_string(), false)
+            ))
+        })?;
         worktree::validate_path(path)?;
         if entry.stage_raw() != 0 {
-            return Err(Error::msg(format!("path '{path}' is unmerged")));
+            return Err(Error::msg(format!(
+                "path '{}' is unmerged",
+                crate::diff::terminal_safe(path, false)
+            )));
         }
         if entry.mode == gix::index::entry::Mode::COMMIT {
             return Err(Error::msg(format!(
-                "'{path}' is a submodule (not supported)"
+                "'{}' is a submodule (not supported)",
+                crate::diff::terminal_safe(path, false)
             )));
         }
         if entry.stage_raw() == 0 {
