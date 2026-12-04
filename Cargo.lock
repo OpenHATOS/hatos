@@ -2730,6 +2730,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-mcp"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-mount"
 version = "0.1.0"
 dependencies = [
