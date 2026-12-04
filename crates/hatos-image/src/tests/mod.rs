@@ -3,6 +3,7 @@
 
 mod basic;
 mod cli;
+mod debugfs_script;
 mod fsck;
 mod install;
 mod support;

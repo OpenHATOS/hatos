@@ -16,6 +16,8 @@ use std::{
 use hatos_fsprobe::{Ext4Super, seal_superblock};
 
 use crate::{
+    debugfs_script::check_debugfs_script,
+    ext4::run_checked_debugfs_script,
     invalid,
     lock::{ImageLock, lock_image},
     mbr::{Partition, decode_mbr},
@@ -32,7 +34,8 @@ pub enum CorruptOp {
     TearSuperblock,
     /// Raise `s_blocks_count` past p4 (with a valid checksum).
     GrowBlocks,
-    /// Apply a `debugfs -w -f` script to a bounded copy of p4 and write it back.
+    /// Apply a `debugfs -w -f` script (checked against the allowlist in
+    /// [`crate::debugfs_script`]) to a bounded copy of p4 and write it back.
     DebugfsScript(PathBuf),
 }
 
@@ -162,6 +165,10 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             file.write_all_at(&backup[512..], p4.offset() + 1024 + 512)?;
         }
         CorruptOp::DebugfsScript(script) => {
+            // Read once and check against the allowlist before anything is
+            // copied; the checked text itself is what `debugfs` runs.
+            let text = fs::read_to_string(script)?;
+            check_debugfs_script(&text)?;
             let work = crate::repair::with_suffix_pub(
                 image,
                 &format!(".corrupt-{}.p4", std::process::id()),
@@ -169,7 +176,7 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             // Exclusive creation: an existing name (or a link planted there) is an error.
             extract_range(file, &p4, &work)?;
             let result = (|| {
-                crate::ext4::run_debugfs(&["-w", "-f"], script, &work)?;
+                run_checked_debugfs_script(&text, &work)?;
                 let edited = File::open(&work)?;
                 copy_range(&edited, 0, file, p4.offset(), p4.len(), ZeroMode::Punch)
             })();

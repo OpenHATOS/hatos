@@ -9,14 +9,16 @@ use std::{
     collections::HashSet,
     fmt::Write as _,
     fs::{self, File},
-    io,
+    io::{self, Write as _},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use crate::{
-    Entry, EntryKind, invalid,
+    Entry, EntryKind,
+    debugfs_script::{check_debugfs_script, usage_line},
+    invalid,
     probe::{Masks, PartReader},
 };
 use hatos_fsprobe::{Ext4Super, ReadAt, ext4_journal_incompat};
@@ -176,14 +178,15 @@ pub fn mke2fs_command(
 }
 
 fn run(mut cmd: Command, what: &str) -> io::Result<Output> {
-    let output = cmd.output().map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            invalid(format!("{what} not found; {REQUIREMENT}"))
-        } else {
-            e
-        }
-    })?;
-    Ok(output)
+    cmd.output().map_err(|e| tool_error(e, what))
+}
+
+fn tool_error(e: io::Error, what: &str) -> io::Error {
+    if e.kind() == io::ErrorKind::NotFound {
+        invalid(format!("{what} not found; {REQUIREMENT}"))
+    } else {
+        e
+    }
 }
 
 /// Copy `entries` into `dir`, refusing any path that passes through a staged symlink.
@@ -288,6 +291,23 @@ pub fn make_ext4_gated(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
+    let script = ownership_script(entries)?;
+    let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
+    fs::write(&script_path, script)?;
+    let result = run_debugfs(&["-w", "-f"], &script_path, out)
+        .map_err(|e| io::Error::other(format!("debugfs ownership pass failed: {e}")));
+    let _ = fs::remove_file(&script_path);
+    result?;
+    verify_ext4(entries, out)
+}
+
+/// The ownership pass: mode, owner and group of `/` and every entry, and the
+/// host's `security.selinux` label removed. Always passes
+/// [`check_debugfs_script`] (asserted in debug builds and by a test).
+///
+/// # Errors
+/// A path `debugfs` cannot take.
+pub fn ownership_script(entries: &[Entry]) -> io::Result<String> {
     let mut script =
         String::from("sif / mode 040755\nsif / uid 0\nsif / gid 0\nea_rm / security.selinux\n");
     for entry in entries {
@@ -301,27 +321,73 @@ pub fn make_ext4_gated(
         let _ = writeln!(script, "sif {path} gid {}", entry.gid);
         let _ = writeln!(script, "ea_rm {path} security.selinux");
     }
-    let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
-    fs::write(&script_path, script)?;
-    let result = run_debugfs(&["-w", "-f"], &script_path, out)
-        .map_err(|e| io::Error::other(format!("debugfs ownership pass failed: {e}")));
-    let _ = fs::remove_file(&script_path);
-    result?;
-    verify_ext4(entries, out)
+    debug_assert!(check_debugfs_script(&script).is_ok(), "{script}");
+    Ok(script)
+}
+
+/// The verification script: `stat` of every entry, with the paths in order.
+/// Always passes [`check_debugfs_script`] (asserted in debug builds and by a test).
+///
+/// # Errors
+/// A path `debugfs` cannot take.
+pub fn verify_script(entries: &[Entry]) -> io::Result<(String, Vec<String>)> {
+    let mut script = String::new();
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = debugfs_path(entry)?;
+        let _ = writeln!(script, "stat {path}");
+        paths.push(path);
+    }
+    debug_assert!(check_debugfs_script(&script).is_ok(), "{script}");
+    Ok((script, paths))
 }
 
 /// Run `debugfs <flags> <script> <image>` and return its stdout.
 ///
-/// `debugfs` exits 0 even when a command fails, but it writes command errors to
-/// stderr, so a nonzero exit status or any stderr line besides the version
-/// banner is an error.
+/// `debugfs` exits 0 even when a command fails. It writes most command errors
+/// to stderr, so a nonzero exit status or any stderr line besides the version
+/// banner is an error, and so is an allowlisted command's `Usage:` line on
+/// stdout. This is a second guard: scripts are first checked against the
+/// allowlist ([`check_debugfs_script`]), because some errors reach stdout only.
 ///
 /// # Errors
-/// A missing `debugfs`, a nonzero exit status, or a command error on stderr.
+/// A missing `debugfs`, a nonzero exit status, or a command error.
 pub fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<String> {
     let mut cmd = Command::new("debugfs");
     cmd.args(flags).arg(script).arg(image);
-    let output = run(cmd, "debugfs")?;
+    debugfs_result(&run(cmd, "debugfs")?)
+}
+
+/// Check `script` against the allowlist, then run it with `debugfs -w -f -`
+/// on `image`, passing the checked text on stdin (so the file cannot change
+/// between the check and the run). Returns stdout.
+///
+/// # Errors
+/// A refused line (before `debugfs` runs), or as [`run_debugfs`].
+///
+/// # Panics
+/// Never: the child's stdin is always piped.
+pub fn run_checked_debugfs_script(script: &str, image: &Path) -> io::Result<String> {
+    check_debugfs_script(script)?;
+    let mut child = Command::new("debugfs")
+        .args(["-w", "-f", "-"])
+        .arg(image)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| tool_error(e, "debugfs"))?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let text = script.to_owned();
+    let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+    let output = child.wait_with_output()?;
+    writer
+        .join()
+        .map_err(|_| io::Error::other("debugfs stdin writer panicked"))??;
+    debugfs_result(&output)
+}
+
+fn debugfs_result(output: &Output) -> io::Result<String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         return Err(io::Error::other(format!("debugfs failed: {stderr}")));
@@ -329,7 +395,11 @@ pub fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<St
     if let Some(line) = debugfs_script_failure(&stderr) {
         return Err(io::Error::other(format!("debugfs script failed: {line}")));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if let Some(line) = usage_line(&stdout) {
+        return Err(io::Error::other(format!("debugfs script failed: {line}")));
+    }
+    Ok(stdout)
 }
 
 /// The first line of `debugfs` stderr that reports a failed command.
@@ -359,13 +429,7 @@ fn is_debugfs_banner(line: &str) -> bool {
 /// # Errors
 /// The first mismatch, naming the path.
 pub fn verify_ext4(entries: &[Entry], image: &Path) -> io::Result<()> {
-    let mut script = String::new();
-    let mut paths = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let path = debugfs_path(entry)?;
-        let _ = writeln!(script, "stat {path}");
-        paths.push(path);
-    }
+    let (script, paths) = verify_script(entries)?;
     let script_path = image.with_extension(format!("verify-{}.script", std::process::id()));
     fs::write(&script_path, script)?;
     let text = run_debugfs(&["-f"], &script_path, image);

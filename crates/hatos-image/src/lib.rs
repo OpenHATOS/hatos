@@ -8,6 +8,7 @@
 //! `e2fsck`) and is excluded from guest builds.
 
 pub mod cli;
+pub mod debugfs_script;
 pub mod ext4;
 pub mod fat;
 pub mod install;

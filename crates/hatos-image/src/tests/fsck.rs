@@ -542,6 +542,38 @@ mod positive {
     }
 
     #[test]
+    fn scripts_outside_the_allowlist_are_refused_before_debugfs_runs() {
+        let env = env("corrupt-allowlist");
+        env.build().unwrap();
+        let before = hash_of(env.image());
+        let data = env.dir.path("d.bin");
+        fs::write(&data, vec![b'd'; 4096]).unwrap();
+        let d = data.display();
+        for (name, text, why) in [
+            // debugfs prints `ea_rm: Usage: ...` only on stdout, exits 0 and applies the `sif`.
+            ("ea-rm", "ea_rm\nsif / uid 1234\n".to_owned(), "line 1"),
+            ("unknown", "sif / uid 1234\nclri <2>\n".to_owned(), "line 2"),
+            ("jw-list", format!("jo -c\njw -b 12x {d}\njc\n"), "line 2"),
+            ("jw-file", "jo -c\njw -b 900\njc\n".to_owned(), "line 2"),
+            ("jw-no-jo", format!("jw -b 900 {d}\n"), "line 1"),
+            ("jw-open", format!("jo -c\njw -b 900 {d}\n"), "never closed"),
+        ] {
+            let script = env.dir.path(&format!("{name}.script"));
+            fs::write(&script, text).unwrap();
+            let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+            assert!(e.to_string().contains(why), "{name}: {e}");
+            assert_eq!(hash_of(env.image()), before, "{name}");
+        }
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.contains(".corrupt-"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
     fn a_script_with_stat_output_then_an_edit_is_applied() {
         let env = env("corrupt-stat-edit");
         env.build().unwrap();
@@ -1365,7 +1397,7 @@ mod negative {
         fs::write(&bad, "no_such_command\n").unwrap();
         let before = hash_of(env.image());
         let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(bad)).unwrap_err();
-        assert!(e.to_string().contains("Command not found"), "{e}");
+        assert!(e.to_string().contains("not an allowed command"), "{e}");
         // A command that fails while debugfs still exits 0 is an error too, and writes nothing back.
         let silent = env.dir.path("silent.script");
         fs::write(&silent, "sif / uid 0\nsif /no/such/path mode 0100644\n").unwrap();
