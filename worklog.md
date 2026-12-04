@@ -1424,3 +1424,20 @@ silicon drivers:
   untouched `mke2fs` volume verifies under our probe.
 - Sonar S2612 (`.mode(0o644)` on the layout marker temp file): the marker is
   only read by root, so it is now created `0600`; no suppression.
+
+## 2026-12-04 — PR #36 review round 3: names that hide sd-fsck state
+
+- **Aliases of the image.** The build lock follows a symlink, but the pending
+  `sd-fsck` link (`<image>.pre-fsck.new-<pid>`) is named after the image
+  file's own name. A build through a symlink or a second hard link took the
+  right lock and still missed the pending link, so a later rollback could
+  restore the pre-repair image over the build. A build now resolves the
+  operand to its real path (checking it still names the locked inode) and
+  refuses an existing image that has more than one hard link.
+- **Pid range.** Staging and pending names now match only pids 1..=2147483647
+  (a positive `pid_t`); `0` or `4294967295` can never come from the tool.
+- **FAT names before p4.** `fatfs` 0.3.6 `validate_long_name` rejects `:`,
+  `*`, names over 255 bytes and characters above U+FFFF, and `create_dir`
+  fails where a file of the same (case-folded) name exists. The pre-probe
+  check now mirrors those rules and opens every source, so a p4 refusal no
+  longer hides an input the writer would reject.

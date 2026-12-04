@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -194,10 +194,7 @@ pub(crate) fn open_locked_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let parent = image
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir(image);
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(image.file_name().unwrap_or_default());
     prefix.push(".new-");
@@ -250,10 +247,7 @@ pub(crate) fn publish_new(
             ),
         )
     })?;
-    let parent = image
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = parent_dir(image);
     ops.fsync_dir(parent).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -268,15 +262,67 @@ pub(crate) fn publish_new(
 /// `.pre-fsck.new-<pid>`, and the next fsck or rollback promotes it. Writing
 /// the image first would let that undo the build, so refuse (the caller holds
 /// the image lock, so no publication is running) and keep the retained image.
-fn refuse_pending_repair(image: &Path) -> io::Result<()> {
-    match crate::repair::pending_links(image)?.first() {
-        None => Ok(()),
-        Some(link) => Err(invalid(format!(
+///
+/// The sidecars are named after the image file's own name, so an existing
+/// image is looked up through its resolved path (a symlink operand takes the
+/// lock of its target), and an image with a second hard-linked name is
+/// refused: from that other name its sidecars cannot be found.
+fn refuse_pending_repair(image: &Path, lock: &ImageLock, created: bool) -> io::Result<()> {
+    let real = if created {
+        image.to_path_buf()
+    } else {
+        resolved_image(image, lock)?
+    };
+    let pending = crate::repair::pending_links(&real).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "HATOS image {} refused: its directory {} could not be listed to check for an interrupted sd-fsck ({e}); a build needs read permission there",
+                image.display(),
+                parent_dir(&real).display()
+            ),
+        )
+    })?;
+    if let Some(link) = pending.first() {
+        return Err(invalid(format!(
             "HATOS image {} refused: an interrupted sd-fsck left the pre-repair image at {}; run just sd-fsck or just sd-fsck-rollback first",
             image.display(),
             link.display()
-        ))),
+        )));
     }
+    let names = if created {
+        1
+    } else {
+        lock.file().metadata()?.nlink()
+    };
+    if names > 1 {
+        return Err(invalid(format!(
+            "HATOS image {} refused: the file has {names} names, so its sd-fsck files cannot be found by name; build through a path with one name",
+            image.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// The real path of the locked image: symlinks resolved, and still naming the
+/// locked inode (a symlink retargeted after the lock is refused).
+fn resolved_image(image: &Path, lock: &ImageLock) -> io::Result<PathBuf> {
+    let real = fs::canonicalize(image)?;
+    let held = lock.file().metadata()?;
+    let now = fs::metadata(&real)?;
+    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+        return Err(io::Error::other(format!(
+            "HATOS image {} changed while locking; retry",
+            image.display()
+        )));
+    }
+    Ok(real)
 }
 
 /// Run `body` on the locked image, then publish a new image or remove the
@@ -287,7 +333,7 @@ fn with_image(
     body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
 ) -> io::Result<Outcome> {
     let (lock, publish_to) = open_locked(image)?;
-    let result = refuse_pending_repair(image)
+    let result = refuse_pending_repair(image, &lock, publish_to.is_some())
         .and_then(|()| body(&lock, publish_to.is_some()))
         .and_then(|outcome| {
             if let Some(target) = &publish_to {

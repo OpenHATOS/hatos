@@ -127,7 +127,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   write lock over the whole file in one atomic call. `build` takes it before it
   builds anything, so a held lock or a refused table costs no `mke2fs` run and
   comes before any input error. Inputs and lists, including every boot file
-  name and source, are validated before p4 is probed, so a p4 warning or refusal never precedes an input error; for an
+  name and source, are validated before p4 is probed, so a p4 warning or refusal never precedes an input error. A boot
+  name must be a relative `/` path of components that the FAT writer (`fatfs` 0.3.6) accepts: at most 255 bytes of
+  ASCII letters, digits and ``$%'-_@~`!(){}. +,;=[]^#&``, or characters U+0080..U+FFFF. No name can be both a file and
+  (compared without case) a directory, and each source must be a regular file that the builder can open. For an
   update, `build` probes p4 before it builds any slot image, so a p4 refusal
   costs no `mke2fs` run either. A new image is built under a private exclusive
   name beside it (`.<image>.new-XXXXXX`), locked through the descriptor that
@@ -143,7 +146,12 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   `--reset`) refuses while an interrupted `fsck` publication is pending
   (a `<image>.pre-fsck.new-<pid>` link): the next `fsck` would promote that
   pre-repair image and a rollback would restore it over the new build. Run
-  `just sd-fsck` or `just sd-fsck-rollback` first; the retained image is kept. `EAGAIN`/`EACCES` means a
+  `just sd-fsck` or `just sd-fsck-rollback` first; the retained image is kept.
+  The link is named after the image file itself, so a symlink operand is
+  resolved to its target first, and an existing image with more than one hard
+  link is refused (from another name its links cannot be found). Updating an
+  existing image therefore needs read permission on the image's directory; a
+  directory that cannot be listed is refused with its name. `EAGAIN`/`EACCES` means a
   running VM (QEMU's raw-file locks conflict in both directions) or another
   `hatos-image`: `HATOS image <path> is in use by a running VM or another
   hatos-image; stop it first`. After locking, the path must still name the
@@ -214,7 +222,8 @@ is at `.pre-fsck.new-<pid>` (rollback pending), both are in place, or the image
 was restored by `--rollback`; and that durability is uncertain.
 The next run removes stale staging files (exactly `<image>.fsck-<pid>` and
 `<image>.fsck-<pid>.p4` of a process that is gone, with names compared as bytes
-and the pid spelled as the tool writes it, without leading zeros; any other
+and the pid spelled as the tool writes it, without leading zeros, from 1 to
+2147483647 (a positive `pid_t`); any other
 name is left alone, and a pending link must have the same canonical pid) and its own pid's leftovers (each is
 locked first and stays locked until it is unlinked; a leftover another open file
 description holds is an error and is never removed) and finishes an interrupted publication. A leftover

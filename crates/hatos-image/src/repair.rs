@@ -249,11 +249,12 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
         };
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         // HATOS: only the spelling `format!("{pid}")` produces (no leading
-        // zeros), so a name this tool never generates is never matched.
+        // zeros) of a pid Linux can give (positive, fits a signed pid_t), so
+        // a name this tool never generates is never matched.
         let Some(pid) = digits
             .parse::<u32>()
             .ok()
-            .filter(|p| p.to_string() == digits)
+            .filter(|p| p.to_string() == digits && *p > 0 && i32::try_from(*p).is_ok())
         else {
             continue;
         };

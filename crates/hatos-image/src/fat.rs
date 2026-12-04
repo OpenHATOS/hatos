@@ -78,34 +78,75 @@ fn bad_name(name: &str) -> io::Error {
     )
 }
 
-/// Check every boot input before any work: each name is a valid boot file
-/// name and each source is a regular file.
+/// Check every boot input before any work: each name is one the FAT writer
+/// accepts, no name is both a file and a directory, and each source is a
+/// regular file this process can open.
 ///
 /// # Errors
-/// The first bad name or missing (or non-regular) source.
+/// The first bad name, name conflict, or missing, non-regular or unreadable source.
 pub(crate) fn check_boot_inputs(files: &[(String, PathBuf)]) -> io::Result<()> {
+    let mut dirs = std::collections::BTreeSet::new();
     for (name, path) in files {
         check_boot_name(name)?;
-        if !path.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("boot input {name}={} is not a file", path.display()),
-            ));
+        let mut prefix = String::new();
+        for part in name.split('/').take(name.matches('/').count()) {
+            prefix.push_str(part);
+            dirs.insert(fat_key(&prefix));
+            prefix.push('/');
         }
+        // The type is checked before the open, which would block on a FIFO.
+        let why = match std::fs::metadata(path) {
+            Ok(m) if !m.is_file() => "not a regular file".to_owned(),
+            Ok(_) => match File::open(path) {
+                Ok(_) => continue,
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e.to_string(),
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("boot input {name}={} is not a file: {why}", path.display()),
+        ));
+    }
+    // HATOS: FAT names compare without case, and `fatfs` refuses to make a
+    // directory where a file is (or the reverse).
+    if let Some((name, _)) = files.iter().find(|(n, _)| dirs.contains(&fat_key(n))) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("boot file name {name:?} is both a file and a directory"),
+        ));
     }
     Ok(())
 }
 
-/// A boot file name is a relative `/` path without empty, `.` or `..` components.
+/// The case-folded form `fatfs` compares names in.
+fn fat_key(name: &str) -> String {
+    name.chars().flat_map(char::to_uppercase).collect()
+}
+
+/// A boot file name is a relative `/` path without empty, `.` or `..`
+/// components, each of which `fatfs` 0.3.6 accepts as a long name.
 fn check_boot_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name
             .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+            .any(|part| part.is_empty() || part == "." || part == ".." || !fat_long_name_ok(part))
     {
         return Err(bad_name(name));
     }
     Ok(())
+}
+
+/// HATOS: the rule of `fatfs` 0.3.6 `validate_long_name` (`src/dir.rs`): at
+/// most 255 bytes of ASCII letters, digits and ``$%'-_@~`!(){}. +,;=[]^#&``,
+/// or characters U+0080..=U+FFFF.
+fn fat_long_name_ok(part: &str) -> bool {
+    part.len() <= 255
+        && part.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || ('\u{80}'..='\u{FFFF}').contains(&c)
+                || "$%'-_@~`!(){}. +,;=[]^#&".contains(c)
+        })
 }
 
 /// HATOS: repair the `.` and `..` entries `fatfs` 0.3.6 writes.

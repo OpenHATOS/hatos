@@ -1198,6 +1198,90 @@ mod positive {
     }
 
     #[test]
+    fn a_build_through_an_alias_of_the_image_refuses_a_pending_repair() {
+        // The lock follows a symlink and a hard link names the same inode, but
+        // the pending link is named after the image's own name: both aliases
+        // must still find it (or refuse), never build over it.
+        for kind in ["symlink", "hardlink"] {
+            let env = fixture(&format!("fsck-pending-alias-{kind}"));
+            let image = env.image().to_path_buf();
+            let tag = Cell::new(0);
+            let _ = repair_with(&env, &mut Faulty::failing("rename", 2, Kind::Crash), &tag)
+                .unwrap_err();
+            let h1 = hash_of(&image);
+            let other = TestDir::new(&format!("fsck-pending-alias-dir-{kind}"));
+            let alias = other.path("alias.img");
+            if kind == "symlink" {
+                std::os::unix::fs::symlink(&image, &alias).unwrap();
+            } else {
+                fs::hard_link(&image, &alias).unwrap();
+            }
+            let mut args = env.args.clone();
+            args.image = alias.clone();
+            let e =
+                crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+            assert!(e.to_string().contains("refused"), "{kind}: {e}");
+            assert_eq!(hash_of(&image), h1, "{kind}: the image is untouched");
+            assert!(
+                names(&env.dir).iter().any(|n| n.contains(".pre-fsck.new-")),
+                "{kind}: the retained original is kept"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hard_linked_image_without_pending_repair_is_refused_by_name() {
+        // A second name of the image hides which sidecars belong to it.
+        let env = fixture("fsck-hardlink-build");
+        let other = TestDir::new("fsck-hardlink-build-dir");
+        let alias = other.path("alias.img");
+        fs::hard_link(env.image(), &alias).unwrap();
+        let mut args = env.args.clone();
+        args.image = alias;
+        let e = crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("2 names"), "{e}");
+    }
+
+    #[test]
+    fn a_symlinked_image_without_pending_repair_builds() {
+        let env = fixture("fsck-symlink-build");
+        let other = TestDir::new("fsck-symlink-build-dir");
+        let alias = other.path("alias.img");
+        std::os::unix::fs::symlink(env.image(), &alias).unwrap();
+        let mut args = env.args.clone();
+        args.image = alias;
+        crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap();
+    }
+
+    #[test]
+    fn names_outside_the_pid_range_are_not_repair_state() {
+        // Linux pids are positive and fit a signed 32-bit pid_t.
+        for pid in ["0", "2147483648", "4294967295"] {
+            let env = fixture(&format!("fsck-pid-range-{pid}"));
+            let image = env.image().to_path_buf();
+            let h0 = hash_of(&image);
+            let odd = with(&image, &format!(".pre-fsck.new-{pid}"));
+            fs::write(&odd, "keep").unwrap();
+            let staging = with(&image, &format!(".fsck-{pid}"));
+            fs::write(&staging, "keep").unwrap();
+            let tag = Cell::new(0);
+            let modes = std::cell::RefCell::new(Vec::new());
+            let _ = fsck(
+                &image,
+                RepairMode::Rollback,
+                repairer(&tag, &modes),
+                &mut RealFs,
+            );
+            assert_eq!(hash_of(&image), h0, "{pid}: the image is untouched");
+            assert!(!with(&image, ".pre-fsck").exists(), "{pid}");
+            assert_eq!(fs::read(&odd).unwrap(), b"keep", "{pid}");
+            assert_eq!(fs::read(&staging).unwrap(), b"keep", "{pid}");
+            crate::install::run_build(&env.args, &env.parts, env.size, 4, &mut |_| {})
+                .unwrap_or_else(|e| panic!("{pid}: {e}"));
+        }
+    }
+
+    #[test]
     fn a_pending_link_name_the_tool_never_generates_is_not_promoted() {
         let env = fixture("fsck-pid-spelling");
         let image = env.image().to_path_buf();

@@ -1,6 +1,7 @@
 use std::{
     fs::{self, File},
     io::ErrorKind,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -841,10 +842,39 @@ mod negative {
         edit_superblock(&env, |sb| sb[0x78..0x7e].copy_from_slice(b"other\0"));
         let before = env.hash();
         let source = env.args.boot_files[0].1.clone();
-        for (name, path, says) in [
-            ("../escape", source, "bad boot file name"),
-            ("extra.txt", env.dir.path("no-such-boot-file"), "extra.txt"),
-        ] {
+        let unreadable = env.dir.path("unreadable-boot-file");
+        fs::write(&unreadable, "x").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let root = fs::File::open(&unreadable).is_ok(); // root reads any file
+        let long = "a".repeat(256);
+        let mut cases = vec![
+            ("../escape".to_owned(), source.clone(), "bad boot file name"),
+            (
+                "extra.txt".to_owned(),
+                env.dir.path("no-such-boot-file"),
+                "extra.txt",
+            ),
+            // fatfs 0.3.6 rejects these characters and lengths in a long name.
+            ("bad:name".to_owned(), source.clone(), "bad boot file name"),
+            ("dir/a*b".to_owned(), source.clone(), "bad boot file name"),
+            (long, source.clone(), "bad boot file name"),
+            (
+                "emoji-\u{1F600}".to_owned(),
+                source.clone(),
+                "bad boot file name",
+            ),
+            // A name used both as a file and (case-insensitively) as a directory.
+            (
+                "GENERATION/x".to_owned(),
+                source.clone(),
+                "both a file and a directory",
+            ),
+        ];
+        if !root {
+            cases.push(("locked.txt".to_owned(), unreadable, "locked.txt"));
+        }
+        for (name, path, says) in cases {
+            let name = name.as_str();
             let mut args = env.args.clone();
             args.boot_files.push((name.to_owned(), path));
             let mut warnings = Vec::new();
@@ -859,6 +889,35 @@ mod negative {
             assert_eq!(crate::install::slot_builds(), builds, "{name}");
             assert_eq!(env.hash(), before, "{name}");
         }
+    }
+
+    #[test]
+    fn an_update_in_a_directory_that_cannot_be_listed_names_the_directory() {
+        let env = env("unlistable");
+        env.build().unwrap();
+        let dir = env.args.image.parent().unwrap().to_path_buf();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let listable = fs::read_dir(&dir).is_ok(); // root lists any directory
+        let result = env.build();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if listable {
+            return;
+        }
+        let e = result.unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("could not be listed"), "{text}");
+        assert!(text.contains(&dir.display().to_string()), "{text}");
+        assert!(text.contains("interrupted sd-fsck"), "{text}");
+    }
+
+    #[test]
+    fn a_boot_source_that_is_not_a_regular_file_is_refused() {
+        let env = env("boot-dir-source");
+        let mut args = env.args.clone();
+        args.boot_files
+            .push(("extra.txt".to_owned(), env.dir.path("")));
+        let e = run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+        assert!(e.to_string().contains("not a regular file"), "{e}");
     }
 
     #[test]
