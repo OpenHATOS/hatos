@@ -46,6 +46,23 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|b| *b == 0)
 }
 
+// Encode repository-controlled text before it reaches a terminal. Newlines in
+// diff hunks are structural; path newlines must never introduce output lines.
+fn terminal_safe(text: &str, preserve_newlines: bool) -> String {
+    use std::fmt::Write;
+    let mut safe = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\n' && preserve_newlines {
+            safe.push(ch);
+        } else if ch.is_control() {
+            let _ = write!(safe, "\\u{{{:04x}}}", u32::from(ch));
+        } else {
+            safe.push(ch);
+        }
+    }
+    safe
+}
+
 pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Result<String> {
     if let (Some(old), Some(new)) = (old, new)
         && old.id == new.id
@@ -53,6 +70,7 @@ pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Resu
     {
         return Ok(String::new());
     }
+    let path = terminal_safe(path, false);
     let mode = |side: &Side| if side.executable { "100755" } else { "100644" };
     let mut out = String::new();
     writeln!(out, "diff --git a/{path} b/{path}")?;
@@ -117,7 +135,10 @@ pub(crate) fn render(path: &str, old: Option<&Side>, new: Option<&Side>) -> Resu
         ContextSize::symmetrical(3),
     )
     .consume()?;
-    out.push_str(&shorten_hunk_headers(&hunks.to_str_lossy()));
+    out.push_str(&terminal_safe(
+        &shorten_hunk_headers(&hunks.to_str_lossy()),
+        true,
+    ));
     Ok(out)
 }
 
@@ -244,4 +265,34 @@ pub fn diff(repo: &gix::Repository, cached: bool, specs: &[PathBuf], cwd: &Path)
         output.push_str(&render(&entry.path, old.as_ref(), new.as_ref())?);
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn diff_escapes_controls_in_paths_and_content() {
+        let side = Side {
+            bytes: b"hello\x1b]0;title\x07\rworld\n".to_vec(),
+            executable: false,
+            id: gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
+        };
+        let rendered = render("evil\n\x1b[31m", None, Some(&side)).unwrap();
+        assert!(rendered.contains("evil\\u{000a}\\u{001b}[31m"));
+        assert!(rendered.contains("hello\\u{001b}]0;title\\u{0007}\\u{000d}world\n"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\r'));
+    }
+
+    #[test]
+    fn binary_diff_escapes_controlled_paths() {
+        let side = Side {
+            bytes: vec![0],
+            executable: false,
+            id: gix::ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
+        };
+        let rendered = render("x\x7f", None, Some(&side)).unwrap();
+        assert!(rendered.contains("Binary files /dev/null and b/x\\u{007f} differ"));
+    }
 }
