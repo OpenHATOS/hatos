@@ -834,6 +834,34 @@ mod negative {
     }
 
     #[test]
+    fn boot_input_errors_come_before_the_p4_probe() {
+        let env = env("boot-first");
+        env.build().unwrap();
+        // A foreign p4 would be refused if it were probed.
+        edit_superblock(&env, |sb| sb[0x78..0x7e].copy_from_slice(b"other\0"));
+        let before = env.hash();
+        let source = env.args.boot_files[0].1.clone();
+        for (name, path, says) in [
+            ("../escape", source, "bad boot file name"),
+            ("extra.txt", env.dir.path("no-such-boot-file"), "extra.txt"),
+        ] {
+            let mut args = env.args.clone();
+            args.boot_files.push((name.to_owned(), path));
+            let mut warnings = Vec::new();
+            let builds = crate::install::slot_builds();
+            let e = run_build(&args, &env.parts, env.size, 4, &mut |w| {
+                warnings.push(w.to_owned());
+            })
+            .unwrap_err();
+            assert!(e.to_string().contains(says), "{name}: {e}");
+            assert!(!e.to_string().contains("refused"), "{name}: {e}");
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
+            assert_eq!(crate::install::slot_builds(), builds, "{name}");
+            assert_eq!(env.hash(), before, "{name}");
+        }
+    }
+
+    #[test]
     fn slot_writes_are_bounded_by_the_validated_length() {
         let dir = TestDir::new("slot-bound");
         let image = dir.path("image");

@@ -78,6 +78,24 @@ fn bad_name(name: &str) -> io::Error {
     )
 }
 
+/// Check every boot input before any work: each name is a valid boot file
+/// name and each source is a regular file.
+///
+/// # Errors
+/// The first bad name or missing (or non-regular) source.
+pub(crate) fn check_boot_inputs(files: &[(String, PathBuf)]) -> io::Result<()> {
+    for (name, path) in files {
+        check_boot_name(name)?;
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("boot input {name}={} is not a file", path.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A boot file name is a relative `/` path without empty, `.` or `..` components.
 fn check_boot_name(name: &str) -> io::Result<()> {
     if name.is_empty()

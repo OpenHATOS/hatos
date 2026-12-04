@@ -161,14 +161,7 @@ fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<Slots>
             "boot inputs must include generation=PATH (the selected kernel's generation file)",
         ));
     }
-    for (name, path) in &inputs.boot_files {
-        if !path.is_file() {
-            return Err(invalid(format!(
-                "boot input {name}={} is not a file",
-                path.display()
-            )));
-        }
-    }
+    fat::check_boot_inputs(&inputs.boot_files)?;
     let slots = Slots {
         boot: open_slot("boot", &inputs.boot, &parts[0])?,
         root: open_slot("root", &inputs.root, &parts[1])?,
@@ -616,6 +609,9 @@ fn build_and_write(
             "boot inputs must include generation=PATH (the selected kernel's generation file)",
         ));
     }
+    // HATOS: boot names and sources are checked before p4 is probed, so a
+    // p4 warning or refusal never hides an input error.
+    fat::check_boot_inputs(&args.boot_files)?;
     // HATOS: an update's p4 refusal comes before any slot image is built.
     probe_for_update(parts, lock, plan, &args.data_label, warn)?;
     note_slot_build();

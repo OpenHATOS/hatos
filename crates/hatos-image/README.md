@@ -126,8 +126,8 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 - **One lock.** Every command that writes or repairs takes an `F_OFD_SETLK`
   write lock over the whole file in one atomic call. `build` takes it before it
   builds anything, so a held lock or a refused table costs no `mke2fs` run and
-  comes before any input error. Inputs and lists are validated before p4 is
-  probed, so a p4 warning or refusal never precedes an input error; for an
+  comes before any input error. Inputs and lists, including every boot file
+  name and source, are validated before p4 is probed, so a p4 warning or refusal never precedes an input error; for an
   update, `build` probes p4 before it builds any slot image, so a p4 refusal
   costs no `mke2fs` run either. A new image is built under a private exclusive
   name beside it (`.<image>.new-XXXXXX`), locked through the descriptor that
