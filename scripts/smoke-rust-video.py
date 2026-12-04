@@ -199,7 +199,8 @@ def run_qemu() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("QEMU process pipes unavailable")
     os.set_blocking(proc.stdout.fileno(), False)
 
     buf = bytearray()
@@ -227,18 +228,21 @@ def run_qemu() -> int:
 
     try:
         read_until(b"hatos> ", 25.0)
-        assert b"vchiq: unavailable" in buf, "expected clean vchiq: unavailable on QEMU"
+        if b"vchiq: unavailable" not in buf:
+            raise AssertionError("expected clean vchiq: unavailable on QEMU")
         send_paced("/bin/brush --noprofile --norc --no-config")
         read_until(b"brush-", 10.0)
         buf.clear()
         send_paced("cat /proc/vchiq && echo VCHIQ_END")
         out = read_until(b"VCHIQ_END\r\n", 10.0)
-        assert b"ready=false" in out and b"connected=false" in out, f"unexpected /proc/vchiq: {out!r}"
+        if b"ready=false" not in out or b"connected=false" not in out:
+            raise AssertionError(f"unexpected /proc/vchiq: {out!r}")
         read_until(b"brush-", 5.0)
         buf.clear()
         send_paced("cat /proc/video && test ! -e /dev/video0 && echo VIDEO_QEMU_OK")
         out = read_until(b"VIDEO_QEMU_OK\r\n", 10.0)
-        assert b"ready=false" in out, f"unexpected /proc/video: {out!r}"
+        if b"ready=false" not in out:
+            raise AssertionError(f"unexpected /proc/video: {out!r}")
         print("[smoke-video][qemu] PASS: VCHIQ/MMAL cleanly degrade on QEMU stub mailbox")
         return 0
     finally:
