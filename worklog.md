@@ -1290,3 +1290,72 @@ application id allowlist in `spawn_app`).
   in `sonar-project.properties`.
 - Bumped `rusqlite` 0.40 to 0.42 in `hatos-logd` (AIKIDO-2026-78633); no source
   changes were needed. Also moved `libsqlite3-sys` 0.40.0.
+
+## 2026-12-04 — Aikido medium findings: integrated kernel, SSH, hgit, ff-search and dependency fixes
+
+Seven parallel parts (deps, kmm, kdrv, ksys, ssh, git, ffs) were reviewed by separate
+agents and merged into `sheepdog/aikido-med`. The only textual conflict was
+`docs/kernel-build.md` (kmm/kdrv/ksys each appended a section); all sections were kept.
+Deferred work is tracked as GitHub issues #20-#35.
+
+**Important discovery: the default Rust kernel ignores `O_NOFOLLOW` and resolves
+dirfd-relative opens by reconstructing a path string** (`kernel/crates/kernel-core/src/abi.rs`,
+`kernel/crates/hatos-kernel/src/syscall/fs.rs`; it also has no `O_PATH`). The new
+descriptor-relative protections in `hgit` (checkout, restore, mv) and `hatos-ff-search`
+(content, cache, sniff and watcher-overlay opens) are therefore only race-safe on the Linux
+fallback kernel. On the Rust kernel they still reject hostile trees and symlinks in the
+non-racing case, but a concurrent writer can win the check/use window. Tracked in #20.
+
+- **deps:** pinned the SonarQube scan action to v6.0.0 by tag SHA (two command-injection
+  advisories). Upgrades for moxcms, weezl, quick-xml and string_cache are blocked by upstream
+  image/gif/wayland-scanner/lalrpop constraints; the paths are build-time here. Accepted
+  advisories are recorded (#34).
+- **kmm:** ELF loading bounds PT_LOAD to the 39-bit user range and 128 MiB per image and loads
+  into a separate address space. Write-only mappings are normalized to read-write; shared owned
+  frames stay COW across permission upgrades; leaf replacement is break-before-make with
+  broadcast invalidation; empty page tables are reclaimed after shootdown; remap and anonymous
+  range allocation roll back and reserve bookkeeping fallibly. Translation faults during BBM
+  synchronize on the VM lock and retry; UXN is checked independently of AP so execute-only
+  leaves work. Host-tested only. Not verified: SMP fault paths, allocation-failure injection.
+  Deferred: OOM lock inversion and fork/clone rollback (#21, #22), IRQ-off latency (#23).
+- **kdrv:** FAT32 validates geometry, DATA root and chain intersections with the boot root,
+  and checks chains before unlink/rename deletes records. Reserved-memory nodes are no longer
+  allocatable RAM. VCHIQ receive queue, slot/length, TX recycle window and misaligned
+  producers are bounded or rejected; open reservations are token-owned; busy opens leave the
+  port cursor unchanged. The UART chainloader is documented as an unauthenticated development
+  loader. Deferred: port rollover and best-effort peer CLOSE (#28), physical VideoCore
+  verification (#29).
+- **ksys:** signal-return frames reject duplicates and reset on exec; sigreturn keeps
+  kernel-owned ESR/FAR. MemFs rename validates before unlinking and checks ancestry via parent
+  links. Entropy is request-bounded hardware polling; PID 1 retries the RNG for 2 s with a
+  monotonic deadline and halts with a message on failure (fail-closed `getrandom`/exec stay
+  EAGAIN). NET retries after the entropy wait; WLAN gets exactly one attachment attempt from
+  PID 1 after it (a periodic retry spun on the WLAN lock). openat reserves its descriptor slot
+  first; HTTP netboot is capped and CPIO plus an executable `/init` are validated before
+  selecting it; `renameat2` NOREPLACE; fallible tmpfs growth. Deferred: PTY/RLIMIT_NOFILE
+  (#24), SCM_RIGHTS (#25), netboot staging/auth (#26), FAT32/ext2 rename (#27).
+- **ssh:** channel request queue, receive window, no-reply request slots, undersized packets
+  and padding, and cipher-specific block alignment are enforced. Agent connections are capped
+  at 32 with 30 s frame and response deadlines. Agent-forwarding opens need a correlated
+  request; server-initiated channels, and pre-auth connections (64) are bounded, with 10 s
+  identification and 30 s authentication deadlines. Local close drops the channel reference
+  immediately while deferred output keeps its quota slot. KEX callbacks now expose the combined
+  hybrid secret, with a test against an independent digest. Deferred: DATA stall and quota
+  held until peer window or CLOSE (#33).
+- **git:** `hgit` checkout and restore walk no-follow directory handles, validate symlink
+  blobs, duplicate leaves and tree paths before deleting anything, and stage replacements in
+  the parent directory under random exclusive names; mv renames via `renameat`; diff output
+  escapes control characters. Checkout is still not transactional and concurrent worktree
+  writers are outside the trust boundary (#30).
+- **ffs:** the search index uses atomic OR for bigram writes and a 256 MiB cap; `StableVec`
+  and ownerless `ArenaPtr` are no longer public (picker-owned checked resolver); content
+  opens are root-pinned, `openat`+`O_NOFOLLOW` component walks (see the discovery above);
+  watcher admission rejects links and outside-root paths. Log archives use random exclusive
+  temp files. A `/proc` ancestry sweep for service stop was withdrawn because stale parent
+  IDs could signal unrelated processes; stop stays process-group based (#31). logd does not
+  enforce state directory ownership (#32). Windows watcher confinement and lossy non-UTF-8
+  names remain (#35).
+- **Smoke tests:** the physical video smoke server uses a per-run capability and file allowlist.
+- **Testing gaps:** guest tests for SMP abort retry, usercopy fixups, allocation-failure
+  injection, signal return, RNG timeout and FD reservation are missing (#29).
+- **Checks:** `just check` and `just check-no-c` pass on the merged tree.
