@@ -9,7 +9,6 @@ from pathlib import Path
 import socket
 import subprocess
 import time
-import tempfile
 import sys
 
 def compare_metrics(actual, baseline):
@@ -22,19 +21,20 @@ def compare_metrics(actual, baseline):
     >>> bool(compare_metrics(changed, sample))
     True
     """
-    errors = []
     if not baseline['apps']:
-        errors.append('baseline has no apps')
+        return ['baseline has no apps']
+    errors = []
     for name, expected in baseline['apps'].items():
-        if name not in actual['apps']:
+        observed = actual['apps'].get(name)
+        if observed is None:
             errors.append(f'{name}: missing app')
             continue
-        observed = actual['apps'][name]
         for metric in ('mint_pixels', 'light_text'):
-            if metric not in observed or not 0.6 * expected[metric] <= observed[metric] <= 1.6 * expected[metric]:
+            if not 0.6 * expected[metric] <= observed.get(metric, -1) <= 1.6 * expected[metric]:
                 errors.append(f'{name}: {metric} outside baseline range')
         for metric in ('cold_start_ms', 'focus_ms'):
-            if metric not in observed or (observed[metric] > 1.5 * expected[metric] and observed[metric] > expected[metric] + 250):
+            limit = max(1.5 * expected[metric], expected[metric] + 250)
+            if observed.get(metric, float('inf')) > limit:
                 errors.append(f'{name}: {metric} exceeds baseline')
     return errors
 
@@ -58,34 +58,46 @@ def median_metrics(samples):
                      for name in samples[0]['apps']}}
 
 
+SAMPLE_PREFIX = 'HATOS UI METRICS '
+
+def collect_ui_sample():
+    child = subprocess.run([sys.executable, __file__, '--sample'], stdout=subprocess.PIPE, text=True)
+    sample = None
+    for line in child.stdout.splitlines():
+        if line.startswith(SAMPLE_PREFIX):
+            sample = json.loads(line.removeprefix(SAMPLE_PREFIX))
+        else:
+            print(line)
+    child.check_returncode()
+    if sample is None:
+        raise RuntimeError('QEMU run did not emit UI metrics')
+    return sample
+
+
 os.chdir(Path(__file__).resolve().parent.parent)
 build = Path('build').resolve()
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument('--metrics-out', type=Path, help='Write per-app UI metrics as JSON')
-parser.add_argument('--compare', type=Path, help='Compare UI metrics with a JSON baseline')
-parser.add_argument('--sample-out', type=Path, help=argparse.SUPPRESS)
+parser.add_argument('--record-ui', action='store_true', help='Record current UI metrics under build/')
+parser.add_argument('--compare', action='store_true', help='Compare with the saved Slint UI baseline')
+parser.add_argument('--sample', action='store_true', help=argparse.SUPPRESS)
 parser.add_argument('--benchmark', action='store_true', help='Measure idle emulator CPU and cached focus latency with all apps open')
 parser.add_argument('--report', type=Path, default=build / 'launcher-performance.json')
 options = parser.parse_args()
-if (options.metrics_out or options.compare) and not options.sample_out:
+if options.record_ui or options.compare:
     samples = []
-    with tempfile.TemporaryDirectory(prefix='hatos-ui-baseline-') as directory:
-        for index in range(3):
-            sample_path = Path(directory) / f'{index}.json'
-            print(f'UI sample {index + 1}/3', flush=True)
-            subprocess.run([sys.executable, __file__, '--sample-out', str(sample_path)], check=True)
-            samples.append(json.loads(sample_path.read_text()))
+    for index in range(3):
+        print(f'UI sample {index + 1}/3', flush=True)
+        samples.append(collect_ui_sample())
     result = median_metrics(samples)
-    if options.metrics_out:
-        options.metrics_out.parent.mkdir(parents=True, exist_ok=True)
-        options.metrics_out.write_text(json.dumps(result, indent=2) + '\n')
+    (build / 'qemu-ui-current.json').write_text(json.dumps(result, indent=2) + '\n')
     if options.compare:
-        errors = compare_metrics(result, json.loads(options.compare.read_text()))
+        baseline = Path('docs/baselines/qemu-ui-slint.json')
+        errors = compare_metrics(result, json.loads(baseline.read_text()))
         if errors:
             raise RuntimeError('UI baseline comparison failed: ' + '; '.join(errors))
         print('PASS: UI baseline comparison')
     sys.exit(0)
-if options.sample_out:
+if options.sample:
     spec = importlib.util.spec_from_file_location('smoke_rust_gui', Path('scripts/smoke-rust-gui.py'))
     ui_metrics = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ui_metrics)
@@ -129,7 +141,7 @@ try:
         while log_path.read_bytes().count(marker.encode()) < count:
             if process.poll() is not None or time.monotonic() > deadline:
                 raise RuntimeError('Timed out waiting for ' + marker)
-            time.sleep(0.005 if options.benchmark or options.sample_out else 0.05)
+            time.sleep(0.005 if options.benchmark or options.sample else 0.05)
     def key(code):
         command('human-monitor-command', {'command-line': f'sendkey {code} 40'})
         time.sleep(0.12)
@@ -151,7 +163,7 @@ try:
         move(x, y)
         button('left')
     def timed_click(x, y):
-        if not options.sample_out:
+        if not options.sample:
             click(x, y)
             return time.monotonic()
         move(x, y)
@@ -174,14 +186,14 @@ try:
     wait_for('QEMU USB Tablet')
     time.sleep(0.5)
     initial = capture('initial')
-    if options.sample_out:
+    if options.sample:
         measurements['apps']['launcher'] = measure_ui_pixels(1024, 768, initial)
         measurements['apps']['launcher']['cold_start_ms'] = round(launcher_start, 2)
     # Top-left Console; prove click-to-launch and command input first.
     start = timed_click(200, 220)
     wait_for('APP FOCUS: console')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-console')
         measurements['apps']['console'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['console']['cold_start_ms'] = round(cold, 2)
@@ -193,7 +205,7 @@ try:
     start = timed_click(200, 440)
     wait_for('APP FOCUS: notes')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-notes')
         measurements['apps']['notes'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['notes']['cold_start_ms'] = round(cold, 2)
@@ -205,7 +217,7 @@ try:
     start = timed_click(750, 220)
     wait_for('APP FOCUS: monitor')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-monitor')
         measurements['apps']['monitor'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['monitor']['cold_start_ms'] = round(cold, 2)
@@ -219,13 +231,16 @@ try:
     button('wheel-down')
     button('wheel-down')
     button('wheel-down')
+    scroll_deadline = time.monotonic() + 3
     scrolled = capture('scrolled')
-    if sum(a != b for a, b in zip(unscrolled, scrolled)) < 10000:
-        raise RuntimeError('Launcher grid did not visibly scroll')
+    while sum(a != b for a, b in zip(unscrolled, scrolled)) < 10000:
+        if time.monotonic() >= scroll_deadline:
+            raise RuntimeError('Launcher grid did not visibly scroll')
+        scrolled = capture('scrolled')
     start = timed_click(200, 600)
     wait_for('APP FOCUS: files')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-files')
         measurements['apps']['files'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['files']['cold_start_ms'] = round(cold, 2)
@@ -258,7 +273,7 @@ try:
     start = timed_click(750, 420)
     wait_for('APP FOCUS: clock')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-clock')
         measurements['apps']['clock'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['clock']['cold_start_ms'] = round(cold, 2)
@@ -267,7 +282,7 @@ try:
     start = timed_click(750, 600)
     wait_for('APP FOCUS: about')
     cold = (time.monotonic() - start) * 1000
-    if options.sample_out:
+    if options.sample:
         pixels = capture('baseline-about')
         measurements['apps']['about'] = measure_ui_pixels(1024, 768, pixels)
         measurements['apps']['about']['cold_start_ms'] = round(cold, 2)
@@ -285,7 +300,7 @@ try:
     if len({pid for _, pid in starts}) != len(starts):
         raise RuntimeError('Applications did not get separate processes')
     capture('final')
-    if options.sample_out:
+    if options.sample:
         # Return to the top row before measuring cached focus.
         move(700, 500)
         for _ in range(3):
@@ -310,7 +325,7 @@ try:
             command('human-monitor-command', {'command-line': 'sendkey meta_l 40'})
             wait_for('APP FOCUS: launcher', expected)
             measurements['apps']['launcher']['focus_ms'] = round((time.monotonic() - start) * 1000, 2)
-        options.sample_out.write_text(json.dumps(measurements, indent=2) + '\n')
+        print(SAMPLE_PREFIX + json.dumps(measurements))
     if options.benchmark:
         def host_ticks():
             fields = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()

@@ -303,8 +303,8 @@ flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": buil
 
 # Record the current Linux-kernel QEMU UI baseline.
 ui-baseline: build-linux
-    python3 scripts/smoke-launcher.py --metrics-out build/qemu-ui-current.json
+    python3 scripts/smoke-launcher.py --record-ui
 
 # Compare the current Linux-kernel QEMU UI with the Slint baseline.
 ui-compare: build-linux
-    python3 scripts/smoke-launcher.py --compare docs/baselines/qemu-ui-slint.json --metrics-out build/qemu-ui-current.json
+    python3 scripts/smoke-launcher.py --compare

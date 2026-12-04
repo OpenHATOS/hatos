@@ -169,10 +169,6 @@ fn bar_width(fraction: f32) -> usize {
     (fraction.clamp(0.0, 1.0) * 203.0).round() as usize
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The dispatcher keeps all shape checks together"
-)]
 pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
     let mut errors = Vec::new();
     for p in probes {
@@ -215,66 +211,9 @@ pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
                     })
                 })
             }
-            Expect::Scrollbar(thumb) => (r.x.saturating_sub(2)..=(r.x + 2).min(1024 - r.width))
-                .any(|x| {
-                    (r.y.saturating_sub(2)..=(r.y + 2).min(768 - r.height)).any(|y| {
-                        (0..r.height).all(|offset| {
-                            (x..x + r.width).all(|xx| {
-                                let color = pixel(xx, y + offset);
-                                if offset + 4 < thumb {
-                                    color == MINT
-                                } else if offset >= thumb + 4 {
-                                    color == TRACK
-                                } else {
-                                    scrollbar_transition(color)
-                                }
-                            })
-                        })
-                    })
-                }),
-            Expect::Glyphs => {
-                let mut runs = 0;
-                let mut in_run = false;
-                let mut pixels = 0;
-                let mut first = None;
-                for x in r.x..r.x + r.width {
-                    let column = (r.y..r.y + r.height)
-                        .filter(|&y| {
-                            let value = pixel(x, y);
-                            let red = (value >> 11) & 31;
-                            let green = (value >> 5) & 63;
-                            let blue = value & 31;
-                            green > red * 2 + 4 && green > blue + 3 && green > 14
-                        })
-                        .count();
-                    pixels += column;
-                    if column > 0 {
-                        first.get_or_insert(x);
-                    }
-                    if column > 0 && !in_run {
-                        runs += 1;
-                    }
-                    in_run = column > 0;
-                }
-                runs >= 3 && pixels >= 20 && first.is_some_and(|x| x <= r.x + 12)
-            }
-            Expect::Cursor => {
-                r.x >= 28
-                    && r.y >= 84
-                    && r.x + 9 <= 1008
-                    && r.y + 2 <= 752
-                    && (r.y.saturating_sub(2)..=(r.y + 2).min(765)).any(|y| {
-                        (r.x.saturating_sub(2)..=(r.x + 2).min(1014)).any(|x| {
-                            (y..y + 2).all(|yy| (x..x + 9).all(|xx| pixel(xx, yy) == MINT))
-                                && (x..x + 9).all(|xx| {
-                                    (y == 0 || pixel(xx, y - 1) != MINT) && pixel(xx, y + 2) != MINT
-                                })
-                                && (y..y + 2).all(|yy| {
-                                    (x == 0 || pixel(x - 1, yy) != MINT) && pixel(x + 9, yy) != MINT
-                                })
-                        })
-                    })
-            }
+            Expect::Scrollbar(thumb) => scrollbar_matches(r, pixel, thumb),
+            Expect::Glyphs => glyphs_match(r, pixel),
+            Expect::Cursor => cursor_matches(r, pixel),
             Expect::Divider => (r.y.saturating_sub(2)..=(r.y + 2).min(765)).any(|y| {
                 (r.x..r.x + r.width).all(|x| {
                     pixel(x, y) == BORDER
@@ -282,64 +221,10 @@ pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
                         && pixel(x, y + 1) != BORDER
                 })
             }),
-            Expect::Gauge(fraction, available) => {
-                if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
-                    false
-                } else {
-                    let width = if available { bar_width(fraction) } else { 0 };
-                    (r.y.saturating_sub(2)..=(r.y + 2)).any(|top| {
-                        (r.x.saturating_sub(2)..=(r.x + 2).min(1024 - r.width)).any(|left| {
-                            let y = top + 3;
-                            (3..r.width - 3).all(|offset| {
-                                let color = pixel(left + offset, y);
-                                if offset + 4 < width {
-                                    color == MINT
-                                } else if offset >= width + 4 {
-                                    color == BORDER
-                                } else {
-                                    true
-                                }
-                            })
-                        })
-                    })
-                }
-            }
-            Expect::Border(color) | Expect::BorderViewport(color, _) => {
-                let clip_bottom = match p.expect {
-                    Expect::BorderViewport(_, bottom) => bottom.min(768),
-                    _ => 768,
-                };
-                let longest = |values: Vec<bool>| {
-                    let mut run = 0;
-                    let mut best = 0;
-                    for value in values {
-                        run = if value { run + 1 } else { 0 };
-                        best = best.max(run);
-                    }
-                    best
-                };
-                let horizontal =
-                    |nominal: usize| nominal.saturating_sub(2)..=(nominal + 2).min(767);
-                let x0 = r.x + 3;
-                let x1 = r.x + r.width - 3;
-                let y0 = r.y + 3;
-                let y1 = (r.y + r.height - 3).min(clip_bottom);
-                let row = |y: usize| {
-                    horizontal(y).any(|candidate| {
-                        longest((x0..x1).map(|x| pixel(x, candidate) == color).collect()) * 5
-                            >= (x1 - x0) * 4
-                    })
-                };
-                let col = |x: usize| {
-                    (x.saturating_sub(2)..=(x + 2).min(1023)).any(|candidate| {
-                        longest((y0..y1).map(|y| pixel(candidate, y) == color).collect()) * 5
-                            >= (y1 - y0) * 4
-                    })
-                };
-                row(r.y)
-                    && (r.y + r.height > clip_bottom || row(r.y + r.height - 1))
-                    && col(r.x)
-                    && col(r.x + r.width - 1)
+            Expect::Gauge(fraction, available) => gauge_matches(r, pixel, fraction, available),
+            Expect::Border(color) => border_matches(r, pixel, color, 768),
+            Expect::BorderViewport(color, bottom) => {
+                border_matches(r, pixel, color, bottom.min(768))
             }
         };
         if !ok {
@@ -347,6 +232,132 @@ pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
         }
     }
     errors
+}
+
+fn scrollbar_matches(r: Rect, pixel: impl Fn(usize, usize) -> u16, thumb: usize) -> bool {
+    (r.x.saturating_sub(2)..=(r.x + 2).min(1024 - r.width)).any(|x| {
+        (r.y.saturating_sub(2)..=(r.y + 2).min(768 - r.height)).any(|y| {
+            (0..r.height).all(|offset| {
+                (x..x + r.width).all(|xx| {
+                    let color = pixel(xx, y + offset);
+                    if offset + 4 < thumb {
+                        color == MINT
+                    } else if offset >= thumb + 4 {
+                        color == TRACK
+                    } else {
+                        scrollbar_transition(color)
+                    }
+                })
+            })
+        })
+    })
+}
+
+fn glyphs_match(r: Rect, pixel: impl Fn(usize, usize) -> u16) -> bool {
+    let mut runs = 0;
+    let mut in_run = false;
+    let mut pixels = 0;
+    let mut first = None;
+    for x in r.x..r.x + r.width {
+        let column = (r.y..r.y + r.height)
+            .filter(|&y| {
+                let value = pixel(x, y);
+                let red = (value >> 11) & 31;
+                let green = (value >> 5) & 63;
+                let blue = value & 31;
+                green > red * 2 + 4 && green > blue + 3 && green > 14
+            })
+            .count();
+        pixels += column;
+        if column > 0 {
+            first.get_or_insert(x);
+        }
+        if column > 0 && !in_run {
+            runs += 1;
+        }
+        in_run = column > 0;
+    }
+    runs >= 3 && pixels >= 20 && first.is_some_and(|x| x <= r.x + 12)
+}
+
+fn cursor_matches(r: Rect, pixel: impl Fn(usize, usize) -> u16) -> bool {
+    r.x >= 28
+        && r.y >= 84
+        && r.x + 9 <= 1008
+        && r.y + 2 <= 752
+        && (r.y.saturating_sub(2)..=(r.y + 2).min(765)).any(|y| {
+            (r.x.saturating_sub(2)..=(r.x + 2).min(1014)).any(|x| {
+                (y..y + 2).all(|yy| (x..x + 9).all(|xx| pixel(xx, yy) == MINT))
+                    && (x..x + 9)
+                        .all(|xx| (y == 0 || pixel(xx, y - 1) != MINT) && pixel(xx, y + 2) != MINT)
+                    && (y..y + 2)
+                        .all(|yy| (x == 0 || pixel(x - 1, yy) != MINT) && pixel(x + 9, yy) != MINT)
+            })
+        })
+}
+
+fn gauge_matches(
+    r: Rect,
+    pixel: impl Fn(usize, usize) -> u16,
+    fraction: f32,
+    available: bool,
+) -> bool {
+    if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
+        false
+    } else {
+        let width = if available { bar_width(fraction) } else { 0 };
+        (r.y.saturating_sub(2)..=(r.y + 2)).any(|top| {
+            (r.x.saturating_sub(2)..=(r.x + 2).min(1024 - r.width)).any(|left| {
+                let y = top + 3;
+                (3..r.width - 3).all(|offset| {
+                    let color = pixel(left + offset, y);
+                    if offset + 4 < width {
+                        color == MINT
+                    } else if offset >= width + 4 {
+                        color == BORDER
+                    } else {
+                        true
+                    }
+                })
+            })
+        })
+    }
+}
+
+fn border_matches(
+    r: Rect,
+    pixel: impl Fn(usize, usize) -> u16,
+    color: u16,
+    clip_bottom: usize,
+) -> bool {
+    let longest = |values: Vec<bool>| {
+        let mut run = 0;
+        let mut best = 0;
+        for value in values {
+            run = if value { run + 1 } else { 0 };
+            best = best.max(run);
+        }
+        best
+    };
+    let horizontal = |nominal: usize| nominal.saturating_sub(2)..=(nominal + 2).min(767);
+    let x0 = r.x + 3;
+    let x1 = r.x + r.width - 3;
+    let y0 = r.y + 3;
+    let y1 = (r.y + r.height - 3).min(clip_bottom);
+    let row = |y: usize| {
+        horizontal(y).any(|candidate| {
+            longest((x0..x1).map(|x| pixel(x, candidate) == color).collect()) * 5 >= (x1 - x0) * 4
+        })
+    };
+    let col = |x: usize| {
+        (x.saturating_sub(2)..=(x + 2).min(1023)).any(|candidate| {
+            longest((y0..y1).map(|y| pixel(candidate, y) == color).collect()) * 5 >= (y1 - y0) * 4
+        })
+    };
+    row(r.y)
+        && (r.y + r.height > clip_bottom || row(r.y + r.height - 1))
+        && col(r.x)
+        && col(r.x + r.width - 1)
 }
 
 #[cfg(test)]

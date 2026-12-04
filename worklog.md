@@ -1737,3 +1737,9 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - Aikido flagged path traversal in the test-only RGB565 PPM helper. The existing destinations came from a test fixture and the built-in role catalog. The encoder now accepts an open writer, and its malformed-frame test checks that it writes zero bytes before returning an error.
 - The first SonarCloud coverage run timed out in the Console restart scenario after it sent a command before the new fixture shell reached its prompt. Both restart scenarios now wait for the prompt before sending input to each shell.
+
+### 2026-12-04 — SonarCloud review of launcher verification
+
+- The workspace and coverage jobs passed, but the quality gate flagged CLI-selected JSON paths and two complex test functions. The launcher smoke now passes each sample over standard output and uses the documented paths for the current report and saved baseline.
+- Split the layout probe dispatcher into separate cursor, scrollbar, glyph, gauge and border checks. The existing pixel tolerances remain in the individual checks and the 67 harness and view tests passed.
+- The updated launcher runner passed the three-boot comparison. The scroll check resamples within a deadline so it can observe frames delayed by host load. It still requires the original minimum visible delta.
