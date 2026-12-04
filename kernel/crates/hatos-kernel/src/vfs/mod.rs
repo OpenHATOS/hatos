@@ -323,7 +323,7 @@ impl Drop for FileObject {
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
     pub object: IrqSpinLock<FileObject>,
-    pub status_flags: IrqSpinLock<u32>,
+    pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
 }
@@ -333,14 +333,14 @@ impl OpenFile {
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
             object: IrqSpinLock::new(object),
-            status_flags: IrqSpinLock::new(status_flags),
+            status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
         })
     }
 
     #[must_use]
     pub fn is_nonblocking(&self) -> bool {
-        (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+        (self.status_flags.lock().get() & open_flags::O_NONBLOCK) != 0
     }
 
     /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.

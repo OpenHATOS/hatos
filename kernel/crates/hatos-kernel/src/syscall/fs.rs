@@ -389,7 +389,7 @@ pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd) else {
         return -errno::EBADF;
     };
-    if kernel_core::vfs::validate_fchmod_fd(Some(*entry.file.status_flags.lock())).is_err() {
+    if entry.file.status_flags.lock().fchmod_open_target().is_err() {
         return -errno::EBADF;
     }
     #[expect(
@@ -579,7 +579,7 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 .set_cloexec(fd_i32, cloexec)
                 .map_or_else(|e| e, |()| 0)
         }
-        fcntl::F_GETFL => i64::from(*entry.file.status_flags.lock()),
+        fcntl::F_GETFL => i64::from(entry.file.status_flags.lock().get()),
         fcntl::F_SETFL => {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -587,7 +587,7 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             )]
             let new_flags = arg as u32;
             let mut flags = entry.file.status_flags.lock();
-            *flags = kernel_core::vfs::set_status_flags(*flags, new_flags);
+            flags.set_status_flags(new_flags);
             0
         }
         _ => 0,
@@ -618,11 +618,13 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         };
         let nonblock = i32::from_le_bytes(raw) != 0;
         let mut flags = entry.file.status_flags.lock();
-        if nonblock {
-            *flags |= open_flags::O_NONBLOCK;
+        let current = flags.get();
+        let requested = if nonblock {
+            current | open_flags::O_NONBLOCK
         } else {
-            *flags &= !open_flags::O_NONBLOCK;
-        }
+            current & !open_flags::O_NONBLOCK
+        };
+        flags.set_status_flags(requested);
         return 0;
     }
     if req == 0x5451 || req == 0x5450 {

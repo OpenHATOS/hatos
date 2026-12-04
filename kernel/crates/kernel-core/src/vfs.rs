@@ -962,14 +962,37 @@ mod tests {
     }
 }
 
-/// Validate an open descriptor for `fchmod`.
-///
-/// # Errors
-/// Returns `-EBADF` for missing or path-only descriptors.
-pub const fn validate_fchmod_fd(flags: Option<u32>) -> Result<(), i64> {
-    match flags {
-        Some(flags) if flags & crate::abi::open_flags::O_PATH == 0 => Ok(()),
-        _ => Err(-errno::EBADF),
+/// Flags shared by an open file description. Open-time flags cannot be changed
+/// by descriptor operations.
+pub struct OpenFlags(u32);
+
+impl OpenFlags {
+    #[must_use]
+    pub const fn new(flags: u32) -> Self {
+        Self(flags)
+    }
+
+    #[must_use]
+    pub const fn get(&self) -> u32 {
+        self.0
+    }
+
+    /// Apply the flags mutable by `F_SETFL`.
+    pub const fn set_status_flags(&mut self, requested: u32) {
+        const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o200_000 | 0o1_000_000;
+        self.0 = (self.0 & !MUTABLE) | (requested & MUTABLE);
+    }
+
+    /// Validate this open description for `fchmod`.
+    ///
+    /// # Errors
+    /// Returns `-EBADF` for a path-only descriptor.
+    pub const fn fchmod_open_target(&self) -> Result<(), i64> {
+        if self.0 & crate::abi::open_flags::O_PATH == 0 {
+            Ok(())
+        } else {
+            Err(-errno::EBADF)
+        }
     }
 }
 
@@ -990,22 +1013,6 @@ mod fchmod_fd_tests {
         assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o755);
         assert_eq!(fs.chmod(u64::MAX, 0, &cred), Err(-errno::ENOENT));
     }
-    #[test]
-    fn rejects_closed_and_path_only_descriptors() {
-        assert_eq!(validate_fchmod_fd(None), Err(-errno::EBADF));
-        assert_eq!(
-            validate_fchmod_fd(Some(crate::abi::open_flags::O_PATH)),
-            Err(-errno::EBADF)
-        );
-        assert_eq!(validate_fchmod_fd(Some(0)), Ok(()));
-    }
-}
-
-/// Apply the Linux `F_SETFL` mutable status flags, retaining immutable open flags.
-#[must_use]
-pub const fn set_status_flags(old: u32, requested: u32) -> u32 {
-    const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o200_000 | 0o1_000_000;
-    (old & !MUTABLE) | (requested & MUTABLE)
 }
 
 #[cfg(test)]
@@ -1043,13 +1050,15 @@ mod status_flag_tests {
     #[test]
     fn path_flag_survives_setfl() {
         let path = crate::abi::open_flags::O_PATH;
-        let changed = set_status_flags(path, 0);
-        assert_eq!(
-            validate_fchmod_fd(Some(changed)),
-            Err(-crate::abi::errno::EBADF)
-        );
-        let ordinary = set_status_flags(0, path | crate::abi::open_flags::O_NONBLOCK);
-        assert_eq!(validate_fchmod_fd(Some(ordinary)), Ok(()));
-        assert_eq!(ordinary, crate::abi::open_flags::O_NONBLOCK);
+        let nonblock = crate::abi::open_flags::O_NONBLOCK;
+        let mut path_flags = OpenFlags::new(path);
+        path_flags.set_status_flags(0);
+        assert_eq!(path_flags.get() & path, path);
+        assert_eq!(path_flags.fchmod_open_target(), Err(-errno::EBADF));
+
+        let mut ordinary = OpenFlags::new(0);
+        ordinary.set_status_flags(nonblock | path);
+        assert_eq!(ordinary.get(), nonblock);
+        assert_eq!(ordinary.fchmod_open_target(), Ok(()));
     }
 }
