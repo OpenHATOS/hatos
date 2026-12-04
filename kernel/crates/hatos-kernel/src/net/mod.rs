@@ -363,10 +363,13 @@ pub fn has_wlan0() -> bool {
     drivers::cyw43::is_ready()
 }
 
-/// Retry a deferred initial interface once entropy becomes available.
+/// Retry deferred initial interfaces once entropy becomes available.
 pub fn retry_init() {
     if NET.lock().is_none() {
         init();
+    }
+    if WLAN.lock().is_none() {
+        attach_wlan0();
     }
 }
 

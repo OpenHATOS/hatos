@@ -70,7 +70,7 @@ pub fn validate_boot_archive(bytes: &[u8]) -> Result<(), CpioError> {
     let mut executable_init = false;
     for entry in entries.by_ref() {
         let entry = entry?;
-        if entry.path.trim_start_matches("./").trim_start_matches('/') == "init" {
+        if crate::vfs::normalize_path("/", entry.path) == "/init" {
             executable_init = entry.mode & 0o170_000 == 0o100_000 && entry.mode & 0o111 != 0;
         }
     }
@@ -272,6 +272,18 @@ mod tests {
         push_entry(&mut good, "./init", 0o100_755, b"test");
         push_entry(&mut good, TRAILER_NAME, 0, &[]);
         assert_eq!(validate_boot_archive(&good), Ok(()));
+        let mut alias = Vec::new();
+        push_entry(&mut alias, "/./init", 0o100_755, b"test");
+        push_entry(&mut alias, TRAILER_NAME, 0, &[]);
+        assert_eq!(validate_boot_archive(&alias), Ok(()));
+        let mut replaced = Vec::new();
+        push_entry(&mut replaced, "init", 0o100_755, b"test");
+        push_entry(&mut replaced, "/./init", 0o100_644, b"");
+        push_entry(&mut replaced, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            validate_boot_archive(&replaced),
+            Err(CpioError::MissingExecutableInit)
+        );
         assert!(validate_boot_archive(&good[..good.len() - 8]).is_err());
     }
 
