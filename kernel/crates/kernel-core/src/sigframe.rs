@@ -41,11 +41,11 @@ impl SigFrameStack {
     }
 
     /// Record a newly pushed frame, replacing any authorization at the same address.
-    /// Returns false when a distinct frame would exceed the limit.
+    /// Returns false when a distinct frame would exceed the limit or allocation fails.
     pub fn push(&mut self, sp: u64) -> bool {
         if let Some(pos) = self.frames.iter().position(|&frame| frame == sp) {
             self.frames.remove(pos);
-        } else if self.frames.len() >= MAX_SIGNAL_FRAMES {
+        } else if self.frames.len() >= MAX_SIGNAL_FRAMES || self.frames.try_reserve(1).is_err() {
             return false;
         }
         self.frames.push(sp);

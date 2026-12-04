@@ -287,15 +287,24 @@ impl VmSpace {
     }
 
     fn write_bytes(&mut self, mut va: u64, mut data: &[u8], image_init: bool) -> Option<()> {
+        if data.is_empty() {
+            return Some(());
+        }
+        let end = va.checked_add(u64::try_from(data.len()).ok()?)?;
+        let mut page = align_down(va);
+        while page < end {
+            let entry = self.pages.get(&page)?;
+            if !image_init && !entry.flags.contains(MapFlags::WRITE) {
+                return None;
+            }
+            if entry.cow && !self.resolve_cow_fault(page) {
+                return None;
+            }
+            page = page.checked_add(PAGE_SIZE as u64)?;
+        }
         while !data.is_empty() {
             let page_va = align_down(va);
-            if !image_init && !self.pages.get(&page_va)?.flags.contains(MapFlags::WRITE) {
-                return None;
-            }
             let page_off = usize::try_from(va & (PAGE_SIZE as u64 - 1)).ok()?;
-            if self.pages.get(&page_va)?.cow && !self.resolve_cow_fault(page_va) {
-                return None;
-            }
             let pa = self.pages.get(&page_va)?.pa;
             let chunk = data.len().min(PAGE_SIZE - page_off);
             let dst = (mm::phys_to_virt(pa) + page_off) as *mut u8;
@@ -511,14 +520,17 @@ impl VmSpace {
         prot_bits: u64,
         fixed: bool,
     ) -> Option<u64> {
-        let aligned_len = align_up(len.max(1));
+        let aligned_len = len.max(1).checked_next_multiple_of(PAGE_SIZE as u64)?;
         let flags = prot_to_flags(prot_bits);
         let base = if fixed && addr_hint != 0 {
             align_down(addr_hint)
         } else {
-            self.mmap_cursor
+            self.find_vacant(self.mmap_cursor, aligned_len)?
         };
         let end = base.checked_add(aligned_len)?;
+        if end > crate::arch::uaccess::USER_VA_LIMIT {
+            return None;
+        }
         self.map_zeroed_range(base, aligned_len, flags)?;
         if !fixed || addr_hint == 0 {
             self.mmap_cursor = end;
@@ -536,7 +548,7 @@ impl VmSpace {
         fixed: bool,
         nocache: bool,
     ) -> Option<u64> {
-        let aligned_len = align_up(len.max(1));
+        let aligned_len = len.max(1).checked_next_multiple_of(PAGE_SIZE as u64)?;
         let mut flags = prot_to_flags(prot_bits);
         if nocache {
             flags |= MapFlags::NOCACHE;
@@ -544,10 +556,15 @@ impl VmSpace {
         let base = if fixed && addr_hint != 0 {
             align_down(addr_hint)
         } else {
-            let start = self.mmap_cursor;
-            self.mmap_cursor = self.mmap_cursor.checked_add(aligned_len)?;
-            start
+            self.find_vacant(self.mmap_cursor, aligned_len)?
         };
+        let end = base.checked_add(aligned_len)?;
+        if end > crate::arch::uaccess::USER_VA_LIMIT {
+            return None;
+        }
+        if !fixed || addr_hint == 0 {
+            self.mmap_cursor = end;
+        }
         let mut offset = 0u64;
         while offset < aligned_len {
             let va = base.checked_add(offset)?;
@@ -566,6 +583,16 @@ impl VmSpace {
             offset += PAGE_SIZE as u64;
         }
         Some(base)
+    }
+
+    fn find_vacant(&self, start: u64, len: u64) -> Option<u64> {
+        kernel_core::pmap::find_vacant_range(
+            start,
+            len,
+            PAGE_SIZE as u64,
+            crate::arch::uaccess::USER_VA_LIMIT,
+            self.pages.keys().copied(),
+        )
     }
 
     /// Validate a user `[addr, addr + len)` range and return page-aligned `(start, end)`.
@@ -670,7 +697,10 @@ impl VmSpace {
         }
 
         if !fixed && new_len > old_len {
-            let new_end = old_addr.checked_add(new_len).ok_or(-errno::ENOMEM)?;
+            let new_end = old_addr
+                .checked_add(new_len)
+                .filter(|&end| end <= crate::arch::uaccess::USER_VA_LIMIT)
+                .ok_or(-errno::ENOMEM)?;
             if self.pages.range(old_end..new_end).next().is_none() {
                 self.map_zeroed_rollback(old_end, new_end, grow_flags)?;
                 if old_end == self.mmap_cursor {
@@ -703,7 +733,8 @@ impl VmSpace {
             }
             new_addr
         } else {
-            self.mmap_cursor
+            self.find_vacant(self.mmap_cursor, new_len)
+                .ok_or(-errno::ENOMEM)?
         };
         let dst_end = dst_base.checked_add(new_len).ok_or(-errno::ENOMEM)?;
         if dst_end > crate::arch::uaccess::USER_VA_LIMIT

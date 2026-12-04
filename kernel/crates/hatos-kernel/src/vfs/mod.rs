@@ -1906,6 +1906,14 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
                 .ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
         }
+        FileObject::Dir { abs_path, .. } => {
+            let mut guard = VFS.lock();
+            let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+            let (mount, sub) = vfs.classify(abs_path);
+            let fs = vfs.memfs_mut(mount).ok_or(-errno::EINVAL)?;
+            let ino = fs.lookup(sub)?;
+            fs.chmod(ino, mode, &sched::current_cred())
+        }
         FileObject::FatFile { .. } => Ok(()),
         _ => Err(-errno::EINVAL),
     }
