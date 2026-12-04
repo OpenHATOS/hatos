@@ -17,6 +17,12 @@ pub const PIE_LOAD_BASE: u64 = 0x0000_0000_4000_0000;
 /// Maximum number of `PT_LOAD` segments supported in a single static binary.
 pub const MAX_LOAD_SEGMENTS: usize = 16;
 
+/// Maximum eagerly backed `PT_LOAD` memory per image, including page alignment overhead.
+pub const MAX_LOAD_BYTES: u64 = 128 * 1024 * 1024;
+/// Exclusive upper bound of the 39-bit user address space.
+const USER_VA_LIMIT: u64 = 0x0000_0080_0000_0000;
+const PAGE_SIZE: u64 = 4096;
+
 /// A validated `PT_LOAD` segment ready to map into a user `VmSpace`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LoadSegment {
@@ -86,6 +92,27 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64, ElfError> {
     ]))
 }
 
+fn checked_load_bytes(start: u64, end: u64, memsz: usize, total: u64) -> Result<u64, ElfError> {
+    if end > USER_VA_LIMIT || start >= USER_VA_LIMIT {
+        return Err(ElfError::InvalidSegment);
+    }
+    if memsz == 0 {
+        return Ok(total);
+    }
+    // Overlapping segments are counted separately to conservatively bound work.
+    let aligned_start = start & !(PAGE_SIZE - 1);
+    let aligned_end = end
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(ElfError::InvalidSegment)?;
+    let total = total
+        .checked_add(aligned_end - aligned_start)
+        .ok_or(ElfError::InvalidSegment)?;
+    if total > MAX_LOAD_BYTES {
+        return Err(ElfError::InvalidSegment);
+    }
+    Ok(total)
+}
+
 /// Parse and validate a static `AArch64` ELF64 image from `bytes`.
 ///
 /// # Errors
@@ -120,6 +147,7 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     let mut segment_count = 0usize;
     let mut phdr_vaddr = 0u64;
     let mut highest_vaddr = 0u64;
+    let mut load_bytes = 0u64;
 
     for idx in 0..usize::from(e_phnum) {
         let ph_off = e_phoff
@@ -163,6 +191,7 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
         let seg_end = p_vaddr
             .checked_add(p_memsz as u64)
             .ok_or(ElfError::InvalidSegment)?;
+        load_bytes = checked_load_bytes(p_vaddr, seg_end, p_memsz, load_bytes)?;
         highest_vaddr = highest_vaddr.max(seg_end);
 
         segments[segment_count] = LoadSegment {
@@ -224,6 +253,29 @@ mod tests {
         assert_eq!(image.segments().len(), 1);
         assert!(image.segments()[0].exec);
         assert!(!image.segments()[0].write);
+    }
+
+    #[test]
+    fn rejects_oversized_and_out_of_range_loads() {
+        let mut buf = vec![0u8; 120];
+        buf[0..4].copy_from_slice(&ELF_MAGIC);
+        buf[4] = ELFCLASS64;
+        buf[5] = ELFDATA2LSB;
+        buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[104..112].copy_from_slice(&(MAX_LOAD_BYTES + 1).to_le_bytes());
+        assert_eq!(parse(&buf), Err(ElfError::InvalidSegment));
+        buf[80..88].copy_from_slice(&(USER_VA_LIMIT - 1).to_le_bytes());
+        buf[104..112].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(parse(&buf), Err(ElfError::InvalidSegment));
+        buf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        buf[104..112].copy_from_slice(&MAX_LOAD_BYTES.to_le_bytes());
+        assert!(parse(&buf).is_ok());
     }
 
     #[test]

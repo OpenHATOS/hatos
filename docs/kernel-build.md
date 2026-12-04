@@ -437,3 +437,7 @@ UART chainloader attached, run `just install-pi3-sd` (or pass
 `config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)
+
+Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
+space and limits the sum of page-aligned segment sizes to 128 MiB per image.
+Overlapping segment pages count toward this limit more than once.
