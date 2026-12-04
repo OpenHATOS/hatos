@@ -2098,3 +2098,17 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Rust SD-root boot still needs the ext4 and swap drivers. Advisory file locking and switched-root shutdown are still pending on the Rust kernel.
 - Integrated the merged Linux SD boot work and preserved its worklog as an exact prefix. `just check` passed on the combined tree with 1,533 userspace tests, 114 kernel-core tests, and 13 Python tests.
 - On the combined Linux and Rust tree, the Rust mount, boot, GUI, and SD storage smokes passed. The SD smoke verified legacy FAT32 persistence, bounded ext2 writes, read-only HATOS partition nodes, and an unchanged journaled ext4 fixture.
+
+### 2026-12-04 — Rust reads ext4 and switches to the SD root
+
+- Reused the host image probe's superblock parser and CRC-32C in the bare-metal kernel. The ext4 driver validates geometry, supported features, primary metadata, block mappings, and directory records before use. Eight e2fsprogs 1.47.4 fixtures verified these checks, including corrupted metadata, indexed directories, external extents, uninitialized blocks, and legacy indirect block maps.
+- Connected the reader to bounded SD partitions and the mount namespace. The device claim survives lazy detach and drops when the last open reference is closed. The QEMU fixture read 3 MiB from a detached volume, checked directory search and file read permissions, executed through an ext4 symlink, and rejected writes and duplicate mounts.
+- Rust PID 1 re-executed from the read-only `/dev/mmcblk0p2` root in QEMU using the full initramfs. A deliberately wrong data label left the requested console usable. Selecting that data partition as root failed preflight and started the recovery console. These scenarios use the same bootable image fixture generator as the Linux smoke.
+- `just check` passed with 1,533 userspace tests, 114 kernel-core unit tests, eight ext4 integration tests, and 13 Python tests. The read-only backend rejects recovery-required volumes until JBD2 replay is implemented. Writable data mounts and Rust swap remain pending.
+- The full `just smoke-rust-ext4-ro` recipe passed, followed by the Rust boot, GUI, and legacy SD storage smokes. Ext4 directory binds passed. Regular-file binds involving ext4 return `EOPNOTSUPP` because a file inode alone cannot identify a particular hardlink name for the mount table.
+
+### 2026-12-04 — ext4 path descriptors and directory bounds
+
+- Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
+- Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
+- The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.

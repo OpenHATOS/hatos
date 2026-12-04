@@ -10,6 +10,7 @@ pub mod dtb;
 pub mod elf;
 pub mod entropy;
 pub mod ext2;
+pub mod ext4;
 pub mod fat32;
 pub mod frame;
 pub mod hid;

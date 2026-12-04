@@ -14,6 +14,7 @@ def spawn_qemu_console(
     *,
     image: Path | None = None,
     initrd: Path | None = None,
+    sdcard: Path | None = None,
     extra_cmdline: str = "",
 ) -> tuple[subprocess.Popen[bytes], bytearray]:
     """Start headless QEMU raspi3b running the default Rust kernel into console.target."""
@@ -26,7 +27,9 @@ def spawn_qemu_console(
     bootargs = "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target"
     if extra_cmdline:
         bootargs += f" {extra_cmdline}"
-    initrd_args = ["-initrd", str(initrd)] if initrd is not None else []
+    fixture_args = ["-initrd", str(initrd)] if initrd is not None else []
+    if sdcard is not None:
+        fixture_args.extend(["-drive", f"if=sd,format=raw,snapshot=on,file={sdcard}"])
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",
@@ -40,7 +43,7 @@ def spawn_qemu_console(
             str(image),
             "-dtb",
             str(dtb),
-            *initrd_args,
+            *fixture_args,
             "-append",
             bootargs,
             "-display",

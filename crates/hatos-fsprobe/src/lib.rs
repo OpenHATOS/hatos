@@ -6,25 +6,36 @@
 //! image builder (`hatos-image`) and the guest mounter (`hatos-mount`) share it,
 //! so both agree on what a HATOS volume is.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 mod crc32c;
 mod ext4;
+#[cfg(feature = "std")]
 mod fat;
+#[cfg(feature = "std")]
 mod swap;
 
 pub use crc32c::{crc32c, crc32c_raw};
-pub use ext4::{
-    Ext4Super, Jbd2Super, ext4_journal_incompat, ext4_journal_super, seal_journal_superblock,
-    seal_superblock,
-};
+pub use ext4::{Ext4Super, seal_superblock};
+#[cfg(feature = "std")]
+pub use ext4::{Jbd2Super, ext4_journal_incompat, ext4_journal_super, seal_journal_superblock};
+#[cfg(feature = "std")]
 pub use fat::fat_label;
+#[cfg(feature = "std")]
 pub use swap::swap_label;
 
-use std::{fmt, fs::File, io, os::unix::fs::FileExt};
+use alloc::{borrow::ToOwned, string::String};
+use core::fmt;
+#[cfg(feature = "std")]
+use std::{fs::File, io, os::unix::fs::FileExt};
 
 /// Why a probe failed; each variant names the failed check.
 #[derive(Debug)]
 pub enum ProbeError {
     /// Reading the device failed.
+    #[cfg(feature = "std")]
     Io(io::Error),
     /// A magic number or signature is missing.
     BadSignature(&'static str),
@@ -39,6 +50,7 @@ pub enum ProbeError {
 impl fmt::Display for ProbeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "std")]
             Self::Io(e) => write!(f, "read failed: {e}"),
             Self::BadSignature(m) | Self::Checksum(m) | Self::Corrupt(m) | Self::Unsupported(m) => {
                 f.write_str(m)
@@ -47,8 +59,9 @@ impl fmt::Display for ProbeError {
     }
 }
 
-impl std::error::Error for ProbeError {}
+impl core::error::Error for ProbeError {}
 
+#[cfg(feature = "std")]
 impl From<io::Error> for ProbeError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
@@ -56,6 +69,7 @@ impl From<io::Error> for ProbeError {
 }
 
 /// Positioned reads, the only device access the probes need.
+#[cfg(feature = "std")]
 pub trait ReadAt {
     /// Fill `buf` from byte `offset`, or fail.
     ///
@@ -64,18 +78,21 @@ pub trait ReadAt {
     fn read_exact_at_offset(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()>;
 }
 
+#[cfg(feature = "std")]
 impl ReadAt for File {
     fn read_exact_at_offset(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.read_exact_at(buf, offset)
     }
 }
 
+#[cfg(feature = "std")]
 impl ReadAt for &File {
     fn read_exact_at_offset(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.read_exact_at(buf, offset)
     }
 }
 
+#[cfg(feature = "std")]
 impl ReadAt for &[u8] {
     fn read_exact_at_offset(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
@@ -87,6 +104,7 @@ impl ReadAt for &[u8] {
     }
 }
 
+#[cfg(feature = "std")]
 impl ReadAt for Vec<u8> {
     fn read_exact_at_offset(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         self.as_slice().read_exact_at_offset(buf, offset)
@@ -109,9 +127,10 @@ pub(crate) fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn be32(b: &[u8], at: usize) -> u32 {
     u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

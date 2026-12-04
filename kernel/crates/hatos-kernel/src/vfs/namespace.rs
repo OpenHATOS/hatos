@@ -3,7 +3,7 @@
 use super::PathRequest;
 use super::{
     Backend, Backends, DEV_FS, DEVPTS_FS, PROC_FS, RUN_MAX_BYTES, SYS_FS, TMPFS_MAGIC, VFS,
-    VfsState,
+    VfsState, backend, ext4::Ext4Volume, sd,
 };
 use crate::sched;
 use alloc::{string::String, sync::Arc};
@@ -28,9 +28,17 @@ pub fn mount(
     let restrictions = MountFlags::from_bits(flags);
     let operation = flags & (ms::MS_BIND | ms::MS_MOVE | ms::MS_REMOUNT | ms::MS_REC);
     match operation {
-        n if n == ms::MS_REMOUNT || n == (ms::MS_REMOUNT | ms::MS_BIND) => vfs
-            .mounts
-            .remount(mount_root(vfs, &location)?, restrictions),
+        n if n == ms::MS_REMOUNT || n == (ms::MS_REMOUNT | ms::MS_BIND) => {
+            if matches!(
+                vfs.filesystems.get(&vfs.filesystem(&location)?),
+                Some(Backend::Ext4(_))
+            ) && flags & ms::MS_RDONLY == 0
+            {
+                return Err(-errno::EROFS);
+            }
+            vfs.mounts
+                .remount(mount_root(vfs, &location)?, restrictions)
+        }
         ms::MS_MOVE => {
             let source = resolve_source(vfs, target, source)?;
             compatible_mountpoints(vfs, &source, &location)?;
@@ -60,6 +68,26 @@ pub fn mount(
                 "devtmpfs" => (DEV_FS, Backend::Dev),
                 "devpts" => (DEVPTS_FS, Backend::DevPts),
                 "tmpfs" => tmpfs(vfs, data)?,
+                "ext4" => {
+                    let node = resolve_source(vfs, target, source)?;
+                    if vfs.filesystem(&node)? != DEV_FS {
+                        return Err(-errno::ENOTBLK);
+                    }
+                    let minor = sd::node_minor(backend::path(&node.vnode)?)
+                        .filter(|minor| *minor != 0)
+                        .ok_or(-errno::ENOTBLK)?;
+                    vfs.require_directory(&location)?;
+                    let volume = Ext4Volume::mount(minor, flags & ms::MS_RDONLY != 0, data)?;
+                    let fs = vfs.allocate_fs()?;
+                    return vfs.attach(
+                        location,
+                        fs,
+                        Backend::Ext4(volume),
+                        fstype,
+                        source,
+                        MountFlags::from_bits(flags | ms::MS_RDONLY),
+                    );
+                }
                 _ => return Err(-errno::ENODEV),
             };
             vfs.attach(location, fs, backend, fstype, source, restrictions)
@@ -70,8 +98,7 @@ pub fn mount(
 
 fn tmpfs(vfs: &mut VfsState, data: &str) -> Result<(FsId, Backend), i64> {
     let size = parse_tmpfs_size(data, RUN_MAX_BYTES).unwrap_or(RUN_MAX_BYTES);
-    let fs = FsId(vfs.next_fs);
-    vfs.next_fs = vfs.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+    let fs = vfs.allocate_fs()?;
     let mut memory = MemFs::new(u64::from(fs.0), TMPFS_MAGIC, Some(size));
     if let Some(mode) = data
         .split(',')
@@ -89,10 +116,21 @@ fn resolve_source(vfs: &VfsState, request: &PathRequest, source: &str) -> Result
 
 fn compatible_mountpoints(vfs: &VfsState, source: &Loc, target: &Loc) -> Result<(), i64> {
     let mut query = vfs.query();
-    let source = query.kind(vfs.filesystem(source)?, &source.vnode)?;
-    let target = query.kind(vfs.filesystem(target)?, &target.vnode)?;
-    if (source == NodeKind::Directory) != (target == NodeKind::Directory) {
+    let from = vfs.filesystem(source)?;
+    let to = vfs.filesystem(target)?;
+    let from_dir = query.kind(from, &source.vnode)? == NodeKind::Directory;
+    let to_dir = query.kind(to, &target.vnode)? == NodeKind::Directory;
+    if from_dir != to_dir {
         return Err(-errno::ENOTDIR);
+    }
+    // Directory inodes have parent entries. A file inode can have several
+    // names, so it alone cannot identify an ext4 file mountpoint in mountinfo.
+    if !from_dir
+        && [from, to]
+            .into_iter()
+            .any(|id| matches!(vfs.filesystems.get(&id), Some(Backend::Ext4(_))))
+    {
+        return Err(-errno::EOPNOTSUPP);
     }
     Ok(())
 }
@@ -151,7 +189,13 @@ pub fn pivot_root(old: &str, path: &PathRequest) -> Result<(), i64> {
 pub(super) fn mount_table(vfs: &VfsState, detailed: bool) -> Result<String, i64> {
     let mut query = vfs.query();
     if detailed {
-        vfs.mounts.mountinfo(|fs| (0, fs.0), &mut query)
+        vfs.mounts.mountinfo(
+            |fs| match vfs.filesystems.get(&fs) {
+                Some(Backend::Ext4(volume)) => volume.device(),
+                _ => (0, fs.0),
+            },
+            &mut query,
+        )
     } else {
         vfs.mounts.mounts(&mut query)
     }

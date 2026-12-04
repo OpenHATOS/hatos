@@ -192,6 +192,67 @@ pub fn read_at(minor: u8, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
     read_bytes(&mut view, offset as u64, dst)
 }
 
+// Only one filesystem may own a physical partition. Every Ext4Device holds
+// this claim through probe, attached mounts, and retained detached mounts.
+static EXT4_PARTITIONS: SpinLock<u8> = SpinLock::new(0);
+
+pub struct Ext4Device {
+    view: PartitionDevice<Disk>,
+    bit: u8,
+}
+
+impl Drop for Ext4Device {
+    fn drop(&mut self) {
+        *EXT4_PARTITIONS.lock() &= !self.bit;
+    }
+}
+
+impl BlockDevice for Ext4Device {
+    fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.view.read_sector(lba, buf)
+    }
+
+    fn write_sector(&mut self, _lba: u32, _buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        Err(-errno::EROFS)
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.view.sector_count()
+    }
+}
+
+/// Claim a bounded SD partition for exclusive filesystem use.
+pub fn claim_ext4(minor: u8) -> Result<Ext4Device, i64> {
+    let (disk, part) = {
+        let card = CARD.lock();
+        let card = card.as_ref().ok_or(-errno::ENODEV)?;
+        let part = card
+            .parts
+            .iter()
+            .find(|part| part.index == minor)
+            .ok_or(-errno::ENODEV)?;
+        (card.disk, *part)
+    };
+    // Legacy storage is only installed at boot, before userspace can mount.
+    if let Some(storage) = STORAGE.lock().as_ref() {
+        let owned = match &storage.fs {
+            DataFs::Fat32 { info, .. } => info.partition_index,
+            DataFs::Ext2 { part_index, .. } => *part_index,
+        };
+        if owned == 0 || owned == minor {
+            return Err(-errno::EBUSY);
+        }
+    }
+    let view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
+    let bit = 1u8 << minor;
+    let mut claims = EXT4_PARTITIONS.lock();
+    if *claims & bit != 0 {
+        return Err(-errno::EBUSY);
+    }
+    *claims |= bit;
+    Ok(Ext4Device { view, bit })
+}
+
 fn base() -> usize {
     mm::phys_to_virt(SDHOST_PA)
 }

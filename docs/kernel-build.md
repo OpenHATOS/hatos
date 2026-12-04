@@ -342,8 +342,28 @@ include:
   before updating the cache. Data commands check the card's R1 status
   and use a single 500 ms deadline through transfer completion. A
   successful sector write requires a ready card in Transfer state.
-  The Rust kernel exposes the raw data read path. Journal replay,
-  writable ext4, and SD-root switching are still pending.
+  The Rust kernel exposes the raw data read path. Journal replay and
+  writable ext4 are still pending.
+
+- **Read-only ext4 on Rust:** The kernel accepts clean ext4 volumes on
+  `/dev/mmcblk0p1` through `p4` with the supported feature masks. The
+  partition stays claimed until its last mount and open reference are gone.
+  The reader checks primary superblocks, group descriptors, inodes, external
+  extent blocks, and directory blocks when the volume uses
+  `metadata_csum`. It shares the superblock parser and CRC-32C routines
+  with `hatos-fsprobe`. Files can use extent trees or legacy block maps.
+  Sparse holes and uninitialized extents read as zero. Directory lookup
+  checks search permission, and opening and executing files checks the
+  corresponding access bits. An `O_PATH` descriptor supports metadata and
+  path resolution. Reading file data or directory entries through it returns
+  `EBADF`. Directory walks reject repeated physical blocks and are limited
+  to 65,536 blocks. Opening a directory materializes at most 4 MiB of
+  directory entries and names before returning `EFBIG`.
+  Run `just smoke-rust-ext4-ro` to verify
+  the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
+  root and checks the console after storage failure and failed root preflight.
+  These boots use the full initramfs. The driver refuses recovery-required
+  volumes and writes. Ext4 bind mounts support directories.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
@@ -368,8 +388,8 @@ include:
   root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
   `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
   expose the live topology. `readlink /proc/<pid>/root` reports the task's
-  root. The QEMU mount smoke exercises the switch using tmpfs. SD-root boot
-  still needs the Rust ext4 backend.
+  root. The QEMU mount smoke exercises the switch using tmpfs, and the ext4
+  smoke exercises it with a read-only SD root.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
@@ -463,6 +483,7 @@ just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartbo
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
+just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU

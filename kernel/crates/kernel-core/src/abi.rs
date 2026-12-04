@@ -14,6 +14,7 @@ pub mod errno {
     pub const ENOMEM: i64 = 12;
     pub const EACCES: i64 = 13;
     pub const EFAULT: i64 = 14;
+    pub const ENOTBLK: i64 = 15;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
     pub const EXDEV: i64 = 18;
@@ -33,6 +34,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
     pub const ENOTSOCK: i64 = 88;
+    pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
@@ -43,6 +45,7 @@ pub mod errno {
     pub const ETIMEDOUT: i64 = 110;
     pub const ECONNREFUSED: i64 = 111;
     pub const EINPROGRESS: i64 = 115;
+    pub const EUCLEAN: i64 = 117;
 }
 
 /// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
@@ -255,6 +258,7 @@ pub mod file_mode {
 
 /// `getdents64` `d_type` constants.
 pub mod d_type {
+    pub const DT_UNKNOWN: u8 = 0;
     pub const DT_FIFO: u8 = 1;
     pub const DT_CHR: u8 = 2;
     pub const DT_DIR: u8 = 4;

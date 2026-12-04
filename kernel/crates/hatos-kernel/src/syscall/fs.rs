@@ -333,6 +333,9 @@ pub fn sys_getdents64(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd_i32) else {
         return -errno::EBADF;
     };
+    if entry.file.is_path_only() {
+        return -errno::EBADF;
+    }
     let max_len = usize::try_from(count).unwrap_or(0).min(64 * 1024);
     let mut out = vec![0u8; 0];
     let mut obj = entry.file.object.lock();
