@@ -1228,3 +1228,23 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+## 2026-12-04 — Aikido userspace findings: untrusted tree paths, argv hardening
+
+Triage of the Aikido critical/high userspace findings. Real bugs:
+`hgit checkout` flattened tree entries without validation and wrote
+`root.join(path)`, so a remote commit could carry `..`, absolute paths,
+`.git/hooks/*` or a symlink-then-file pair and write outside the worktree or
+plant a hook. Fix: `validate_tree_path` (also case-insensitive `.git`,
+trailing dot/space aliases, backslash, NUL, empty), applied to every flattened
+entry before any filesystem change, plus `check_parents` (no symlink
+ancestors) before each write and delete. `write_blob` (restore path) got the
+same guard. Tests: `crates/hatos-git/tests/checkout_safety.rs` builds hostile
+trees with `git hash-object --literally`.
+
+Reviewed, not changed in behaviour: `hatos-shell ls`, `hatos-sshd` key
+directory and `hgit clone DIR` take operator-typed paths (no privilege
+boundary), so they are intended behaviour and are commented in code. The
+`hatos-rg` preprocessor and compositor `Command` uses were already argv-style
+with no shell; hardened anyway (`./` prefix for dash-led relative paths,
+application id allowlist in `spawn_app`).

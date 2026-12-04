@@ -7,6 +7,8 @@ use std::{
     path::Path,
 };
 pub fn generate(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    // Reviewed (Aikido path traversal): `directory` is the operator-chosen key
+    // directory from the command line; every file name below is a constant.
     fs::create_dir_all(directory)?;
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
     for name in ["host_key", "id_ed25519"] {
