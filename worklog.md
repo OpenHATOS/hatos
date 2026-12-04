@@ -1135,3 +1135,40 @@ Completed 3 Section 2 items from `todo.txt` on topic branch `kernel-todo`:
   - Live QEMU probe verified `/proc/{thermal,gpio,i2c,spi,audio}`, `/dev`
     nodes (`gpiochip0`, `i2c-1`, `spidev0.0`), and writing `out 17 1` → `in 17`
     to `/dev/gpiochip0` reflected live in `/proc/gpio`.
+
+
+---
+
+## 2026-12-04 03:12 EST — Phase 3: Bluetooth HCI, USB MSC/UAC1/Non-Boot HID, V3D QPU, & CSI Camera
+
+Completed all 4 remaining Section 2 hardware drivers from `todo.txt` on topic
+branch `kernel-todo`, with clean graceful degradation when running on QEMU
+without Pi 3 B silicon peripherals:
+
+- **CYW43438 Bluetooth HCI (`kernel-core/src/bt_hci.rs`, `drivers/bt_hci.rs`, `vfs/mod.rs`):**
+  - Added H4 UART framing (`HCI_RESET`, `HCI_READ_BD_ADDR`, `LE` scan params/enable,
+    `CommandComplete`/`LeAdvReport` parsing) and BCM2837 AUX Mini-UART1
+    (`0x3f21_5000`, `GPIO 30..=33` `Alt5`) driver leaving the PL011 serial
+    console on `GPIO 14..=15` untouched. Exposed `/dev/hci0` and `/proc/bluetooth`.
+- **USB Mass Storage, USB Audio, & Non-Boot HID (`kernel-core/src/usb_class.rs`, `drivers/{dwc2,hid,usb_storage,usb_audio}.rs`):**
+  - Added BBB `CBW`/`CSW` + SCSI-10 CDB helpers (`/dev/sda`, `/proc/usb`),
+    UAC1 `AudioStreaming` descriptor discovery (`/dev/audio-usb` + `/proc/audio`
+    `usb_audio` line), and non-boot HID report-descriptor parsing integrated into
+    `dwc2::parse_config_descriptors` and `drivers/hid.rs`.
+- **VideoCore IV 3D / QPU (`kernel-core/src/v3d.rs`, `drivers/mailbox.rs`, `drivers/v3d.rs`):**
+  - Added `mailbox::enable_qpu(true)` (`TAG_ENABLE_QPU = 0x0003_0012`) gated
+    before `0x3fc0_0000` MMIO reads, `V3D_IDENT*` decoding, QPU job submission
+    on `/dev/v3d`, and `/proc/v3d` status reporting.
+- **CSI Camera (`kernel-core/src/vchiq_mmal.rs`, `drivers/camera.rs`):**
+  - Added `MMAL_CAMERA_COMPONENT` (`ril.camera`), `I420`/`JPEG` `CameraFormat`
+    helpers, `/dev/camera0`, and `/proc/camera`.
+- **Verification:**
+  - `just check`: 0 failures across userspace workspace and 39/39 `kernel-core`
+    unit tests (including `bt_hci`, `usb_class`, `v3d`, and `CameraFormat`).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh` (passed cleanly after one
+    transient `rc=255` on TCP teardown), `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    `just smoke-rust-hid`, and live QEMU `/proc/{bluetooth,usb,v3d,camera,audio}`
+    probe: all passed. Note: live CYW43438 BT HCI, USB MSC/UAC1 hardware, V3D
+    QPU shaders, and physical CSI camera capture await Pi 3 B silicon bench
+    runs.

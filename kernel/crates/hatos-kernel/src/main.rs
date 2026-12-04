@@ -237,7 +237,10 @@ fn init_network_stack(board: &BoardInfo) {
     drivers::vchiq::init();
     drivers::hdmi_audio::init();
     drivers::mmal::init();
+    drivers::camera::init();
+    drivers::v3d::init();
     drivers::audio::init();
+    drivers::bt_hci::init();
     drivers::sdhost::init();
     drivers::i2c::init();
     drivers::spi::init();
@@ -267,6 +270,8 @@ fn init_network_stack(board: &BoardInfo) {
     drivers::hid::init();
     drivers::smsc95xx::init(mac);
     drivers::cdc_ecm::init();
+    drivers::usb_storage::init();
+    drivers::usb_audio::init();
     net::init();
 }
 

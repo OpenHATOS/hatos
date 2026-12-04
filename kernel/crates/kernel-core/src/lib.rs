@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod abi;
+pub mod bt_hci;
 pub mod cpio;
 pub mod dtb;
 pub mod elf;
@@ -11,5 +12,7 @@ pub mod hid;
 pub mod periph;
 pub mod ring;
 pub mod thermal;
+pub mod usb_class;
+pub mod v3d;
 pub mod vchiq_mmal;
 pub mod vfs;

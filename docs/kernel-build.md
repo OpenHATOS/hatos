@@ -268,6 +268,20 @@ include:
     `/dev/audio-hdmi` and reports readiness in `/proc/audio` (degrading cleanly
     on QEMU where VideoCore VCHIQ is absent; physical Pi 3 B HDMI `"AUDS"`,
     real I2C/SPI devices, and `>75 °C` thermal throttling await hardware tests).
+- **Bluetooth HCI, USB MSC/UAC1/Non-Boot HID, V3D/QPU, & CSI Camera:**
+  - `drivers/bt_hci.rs` drives AUX Mini-UART1 (`0x3f21_5000`, `GPIO 30..=33`
+    `Alt5`, leaving PL011 console on GPIO 14–15 untouched) for `/dev/hci0` and
+    `/proc/bluetooth`.
+  - `drivers/usb_storage.rs`, `drivers/usb_audio.rs`, and `drivers/hid.rs`
+    (`kernel-core/src/usb_class.rs`) add BBB/SCSI mass storage (`/dev/sda`,
+    `/proc/usb`), UAC1 USB audio (`/dev/audio-usb` + `/proc/audio`), and
+    non-boot HID report-descriptor decoding.
+  - `drivers/v3d.rs` (`kernel-core/src/v3d.rs`) enables QPUs via
+    `TAG_ENABLE_QPU` (`0x0003_0012`) before probing `0x3fc0_0000` (`/dev/v3d`,
+    `/proc/v3d`), and `drivers/camera.rs` probes `ril.camera` over `VCHIQ`
+    (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
+    physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
+    hardware bench testing; QEMU verifies host unit tests and clean degradation.
 
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
@@ -306,9 +320,12 @@ hub using DWC2 split transactions and re-enumerates it automatically after each
 CH340 reset (`just smoke-pi3-hid`).
 
 Material limits of the current Rust kernel compared to Linux:
-- USB HID supports Boot Protocol keyboards and mice (`bInterfaceClass=0x03`,
-  `SubClass=0x01`, `Protocol=1/2`); non-boot HID report-descriptor parsing,
-  USB audio, and USB mass storage are not implemented yet.
+- Hardware bring-up on physical silicon has been exercised end-to-end for HDMI
+  `/dev/fb0`, DWC2 USB HID + LAN9514, Ethernet, CYW43438 Wi-Fi, 3.5 mm PWM audio,
+  SDHOST FAT32, and MMAL 1080p H.264 decode; physical Bluetooth HCI, USB mass
+  storage/audio drives, V3D 3D shaders, I2C/SPI slaves, HDMI `"AUDS"` audio, and
+  CSI camera modules are implemented with host unit tests and clean QEMU
+  degradation, awaiting physical Pi 3 B bench runs.
 - Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` and
   `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`) are active.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint

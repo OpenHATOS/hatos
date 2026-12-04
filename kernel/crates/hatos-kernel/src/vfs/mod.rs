@@ -215,8 +215,15 @@ pub enum FileObject {
     },
     Audio,
     HdmiAudio,
+    UsbAudio,
     Wifi,
+    BtHci,
     Video,
+    Camera,
+    V3d,
+    UsbBlock {
+        offset: usize,
+    },
     GpioChip,
     I2c {
         addr: u16,
@@ -307,7 +314,12 @@ impl Drop for FileObject {
             | Self::Framebuffer { .. }
             | Self::Audio
             | Self::HdmiAudio
+            | Self::UsbAudio
             | Self::Wifi
+            | Self::BtHci
+            | Self::Camera
+            | Self::V3d
+            | Self::UsbBlock { .. }
             | Self::GpioChip
             | Self::I2c { .. }
             | Self::Spi { .. }
@@ -788,6 +800,26 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "spi".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 20,
+                name: "bluetooth".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 21,
+                name: "usb".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 22,
+                name: "v3d".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 23,
+                name: "camera".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -902,6 +934,54 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/spi" {
         let data = drivers::spi::status_text().into_bytes();
         let stat = synthetic_stat(19, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/bluetooth" {
+        let data = drivers::bt_hci::status_text().into_bytes();
+        let stat = synthetic_stat(20, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/usb" {
+        let data = drivers::usb_storage::usb_status_text().into_bytes();
+        let stat = synthetic_stat(21, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/v3d" {
+        let data = drivers::v3d::status_text().into_bytes();
+        let stat = synthetic_stat(22, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/camera" {
+        let data = drivers::camera::status_text().into_bytes();
+        let stat = synthetic_stat(23, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -1124,6 +1204,41 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            if drivers::bt_hci::is_ready() {
+                entries.push(DirEntry {
+                    ino: 17,
+                    name: "hci0".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            if drivers::usb_storage::is_ready() {
+                entries.push(DirEntry {
+                    ino: 18,
+                    name: "sda".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            if drivers::usb_audio::is_ready() {
+                entries.push(DirEntry {
+                    ino: 19,
+                    name: "audio-usb".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            if drivers::v3d::is_ready() {
+                entries.push(DirEntry {
+                    ino: 22,
+                    name: "v3d".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
+            if drivers::camera::is_ready() {
+                entries.push(DirEntry {
+                    ino: 23,
+                    name: "camera0".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
                     ino: 6,
@@ -1188,7 +1303,16 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
         "/audio-hdmi" if drivers::hdmi_audio::is_ready() => {
             Ok(OpenFile::new(FileObject::HdmiAudio, flags))
         }
+        "/audio-usb" if drivers::usb_audio::is_ready() => {
+            Ok(OpenFile::new(FileObject::UsbAudio, flags))
+        }
         "/wifi" if drivers::cyw43::is_ready() => Ok(OpenFile::new(FileObject::Wifi, flags)),
+        "/hci0" if drivers::bt_hci::is_ready() => Ok(OpenFile::new(FileObject::BtHci, flags)),
+        "/sda" if drivers::usb_storage::is_ready() => {
+            Ok(OpenFile::new(FileObject::UsbBlock { offset: 0 }, flags))
+        }
+        "/v3d" if drivers::v3d::is_ready() => Ok(OpenFile::new(FileObject::V3d, flags)),
+        "/camera0" if drivers::camera::is_ready() => Ok(OpenFile::new(FileObject::Camera, flags)),
         "/gpiochip0" => Ok(OpenFile::new(FileObject::GpioChip, flags)),
         "/i2c-1" if drivers::i2c::is_ready() => {
             Ok(OpenFile::new(FileObject::I2c { addr: 0 }, flags))
@@ -1383,6 +1507,38 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                     file_mode::S_IFREG | 0o444,
                     data.len(),
                 ))
+            } else if sub == "/bluetooth" {
+                let data = drivers::bt_hci::status_text();
+                Ok(synthetic_stat(
+                    20,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/usb" {
+                let data = drivers::usb_storage::usb_status_text();
+                Ok(synthetic_stat(
+                    21,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/v3d" {
+                let data = drivers::v3d::status_text();
+                Ok(synthetic_stat(
+                    22,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/camera" {
+                let data = drivers::camera::status_text();
+                Ok(synthetic_stat(
+                    23,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
             } else {
                 let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
                 Ok(synthetic_stat(
@@ -1480,6 +1636,32 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/spidev0.0" if drivers::spi::is_ready() => {
                 let mut st = synthetic_stat(15, 5, file_mode::S_IFCHR | 0o660, 0);
                 st.st_rdev = 153 << 8;
+                Ok(st)
+            }
+            "/hci0" if drivers::bt_hci::is_ready() => {
+                let mut st = synthetic_stat(17, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (10 << 8) | 0xc9;
+                Ok(st)
+            }
+            "/sda" if drivers::usb_storage::is_ready() => {
+                let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
+                let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
+                st.st_rdev = 8 << 8;
+                Ok(st)
+            }
+            "/audio-usb" if drivers::usb_audio::is_ready() => {
+                let mut st = synthetic_stat(19, 5, file_mode::S_IFCHR | 0o666, 0);
+                st.st_rdev = (14 << 8) | 6;
+                Ok(st)
+            }
+            "/v3d" if drivers::v3d::is_ready() => {
+                let mut st = synthetic_stat(22, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = 226 << 8;
+                Ok(st)
+            }
+            "/camera0" if drivers::camera::is_ready() => {
+                let mut st = synthetic_stat(23, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = (81 << 8) | 1;
                 Ok(st)
             }
             "/input/event0" if drivers::hid::is_enabled() => {
@@ -1801,6 +1983,10 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
         FileObject::Framebuffer { offset: off } => {
             (*off, drivers::fb::info().map_or(0, |f| f.size))
         }
+        FileObject::UsbBlock { offset: off } => (
+            *off,
+            usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX),
+        ),
         FileObject::SyntheticFile {
             data, offset: off, ..
         } => (*off, data.len()),
@@ -1820,6 +2006,7 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
     match &mut *obj {
         FileObject::MemFile { offset: off, .. }
         | FileObject::SyntheticFile { offset: off, .. }
+        | FileObject::UsbBlock { offset: off }
         | FileObject::Framebuffer { offset: off } => {
             *off = next_usize;
         }
@@ -1832,6 +2019,10 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
 ///
 /// # Errors
 /// Returns `-EBADF` on failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat per-FileObject fstat metadata dispatch"
+)]
 pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
     let fat_path = {
         let guard = file.object.lock();
@@ -1863,14 +2054,40 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (14 << 8) | 5;
             Ok(st)
         }
+        FileObject::UsbAudio => {
+            let mut st = synthetic_stat(19, 5, file_mode::S_IFCHR | 0o666, 0);
+            st.st_rdev = (14 << 8) | 6;
+            Ok(st)
+        }
         FileObject::Wifi => {
             let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
             st.st_rdev = (10 << 8) | 0xc8;
             Ok(st)
         }
+        FileObject::BtHci => {
+            let mut st = synthetic_stat(17, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = (10 << 8) | 0xc9;
+            Ok(st)
+        }
         FileObject::Video => {
             let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = 81 << 8;
+            Ok(st)
+        }
+        FileObject::Camera => {
+            let mut st = synthetic_stat(23, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = (81 << 8) | 1;
+            Ok(st)
+        }
+        FileObject::V3d => {
+            let mut st = synthetic_stat(22, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = 226 << 8;
+            Ok(st)
+        }
+        FileObject::UsbBlock { .. } => {
+            let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
+            let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
+            st.st_rdev = 8 << 8;
             Ok(st)
         }
         FileObject::GpioChip => {
@@ -1968,8 +2185,13 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Framebuffer { .. }
         | FileObject::Audio
         | FileObject::HdmiAudio
+        | FileObject::UsbAudio
         | FileObject::Wifi
+        | FileObject::BtHci
         | FileObject::Video
+        | FileObject::Camera
+        | FileObject::V3d
+        | FileObject::UsbBlock { .. }
         | FileObject::GpioChip
         | FileObject::I2c { .. }
         | FileObject::Spi { .. }
@@ -2110,9 +2332,18 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             | FileObject::Tty1
             | FileObject::Audio
             | FileObject::HdmiAudio
+            | FileObject::UsbAudio
             | FileObject::Wifi
             | FileObject::Video
+            | FileObject::V3d
             | FileObject::GpioChip => Ok(0),
+            FileObject::BtHci => drivers::bt_hci::read_hci(dst),
+            FileObject::Camera => drivers::camera::read_frame(dst),
+            FileObject::UsbBlock { offset } => {
+                let n = drivers::usb_storage::read_at(*offset, dst)?;
+                *offset += n;
+                Ok(n)
+            }
             FileObject::I2c { addr } => {
                 if *addr == 0 {
                     Err(-errno::EINVAL)
@@ -2184,7 +2415,9 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         Console,
         Audio,
         HdmiAudio,
+        UsbAudio,
         Wifi,
+        BtHci,
         Video,
         Inet(Arc<SpinLock<InetSocket>>),
         Fat(String, usize),
@@ -2195,7 +2428,9 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::Console => Some(FastWrite::Console),
             FileObject::Audio => Some(FastWrite::Audio),
             FileObject::HdmiAudio => Some(FastWrite::HdmiAudio),
+            FileObject::UsbAudio => Some(FastWrite::UsbAudio),
             FileObject::Wifi => Some(FastWrite::Wifi),
+            FileObject::BtHci => Some(FastWrite::BtHci),
             FileObject::Video => Some(FastWrite::Video),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
             FileObject::FatFile { rel_path, offset } => {
@@ -2212,7 +2447,9 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             }
             FastWrite::Audio => drivers::audio::try_write_pcm(src),
             FastWrite::HdmiAudio => drivers::hdmi_audio::write_pcm(src),
+            FastWrite::UsbAudio => drivers::usb_audio::write_pcm(src),
             FastWrite::Wifi => drivers::cyw43::write_control(src),
+            FastWrite::BtHci => drivers::bt_hci::write_hci(src),
             FastWrite::Video => drivers::mmal::write_h264(src).map_err(|_| -errno::EIO),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
             FastWrite::Fat(rel, off) => {
@@ -2235,11 +2472,28 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::Console
             | FileObject::Audio
             | FileObject::HdmiAudio
+            | FileObject::UsbAudio
             | FileObject::Wifi
+            | FileObject::BtHci
             | FileObject::Video
             | FileObject::InetSocket(_)
             | FileObject::FatFile { .. } => unreachable!(),
-            FileObject::Null | FileObject::Tty1 => Ok(src.len()),
+            FileObject::Null | FileObject::Tty1 | FileObject::Camera => Ok(src.len()),
+            FileObject::V3d => {
+                if src.len() != 12 {
+                    return Err(-errno::EINVAL);
+                }
+                let code = u32::from_le_bytes(src[0..4].try_into().unwrap_or_default());
+                let unif = u32::from_le_bytes(src[4..8].try_into().unwrap_or_default());
+                let ulen = u32::from_le_bytes(src[8..12].try_into().unwrap_or_default());
+                let _ = drivers::v3d::submit_qpu(code, unif, ulen)?;
+                Ok(12)
+            }
+            FileObject::UsbBlock { offset } => {
+                let n = drivers::usb_storage::write_at(*offset, src)?;
+                *offset += n;
+                Ok(n)
+            }
             FileObject::GpioChip => {
                 let cmd = core::str::from_utf8(src).map_err(|_| -errno::EINVAL)?;
                 drivers::gpio::user_command(cmd)?;

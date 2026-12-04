@@ -14,6 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_core::{
     abi::errno,
     hid::{BootKeyboardState, BootMouseState, InputEvent},
+    usb_class::HidReportLayout,
 };
 
 const MAX_EVENT_QUEUE: usize = 256;
@@ -23,6 +24,7 @@ const HOTPLUG_POLL_INTERVAL_NS: u64 = 250_000_000; // 250 ms
 enum HidDecoder {
     Keyboard(BootKeyboardState),
     Mouse(BootMouseState),
+    Generic(HidReportLayout),
 }
 
 struct ActiveHidEndpoint {
@@ -63,12 +65,13 @@ impl HidManager {
             let decoder = match hid.protocol {
                 1 => HidDecoder::Keyboard(BootKeyboardState::new()),
                 2 => HidDecoder::Mouse(BootMouseState::new(fb_w, fb_h)),
+                0 => HidDecoder::Generic(HidReportLayout::default_gamepad()),
                 _ => continue,
             };
-            let kind = if hid.protocol == 1 {
-                "keyboard"
-            } else {
-                "mouse"
+            let kind = match hid.protocol {
+                1 => "keyboard",
+                2 => "mouse",
+                _ => "generic-hid",
             };
             let port = dev.split.map_or(0, |s| s.hub_port);
             kprintln!(
@@ -101,6 +104,7 @@ impl HidManager {
                 match &mut ep.decoder {
                     HidDecoder::Keyboard(k) => k.release_all(now_ns, |e| kbd_release.push(e)),
                     HidDecoder::Mouse(m) => m.release_buttons(now_ns, |e| mouse_release.push(e)),
+                    HidDecoder::Generic(_) => {}
                 }
             }
             !matches
@@ -246,6 +250,11 @@ pub fn poll_periodic() {
                         }
                         HidDecoder::Mouse(mouse) if n >= 3 => {
                             mouse.process_report(&report[..n], now, |e| mouse_events.push(e));
+                        }
+                        HidDecoder::Generic(layout) => {
+                            let mut evs = [InputEvent::default(); 16];
+                            let cnt = layout.decode_report(&report[..n], now, &mut evs);
+                            kbd_events.extend_from_slice(&evs[..cnt]);
                         }
                         _ => {}
                     }

@@ -21,25 +21,28 @@ HATOS Rust Kernel — Remaining Work
   `/dev/audio-hdmi` (`48 kHz` stereo s16le over `VCHIQ` bulk TX) and `/proc/audio`
   `hdmi_audio` diagnostics (with clean degradation on QEMU; physical Pi HDMI audio pending
   hardware test).
-- Bluetooth (CYW43438 HCI over UART): The same CYW43438 combo chip provides
-  Bluetooth 4.1 / BLE via UART (`GPIO30-33`), currently disabled by
-  `dtoverlay=disable-bt` so PL011 serves the serial console. Enabling it means
-  moving the console to mini-UART (`AUX` UART1) or routing BT over mini-UART
-  and adding an HCI driver.
+- [DONE] Bluetooth (CYW43438 HCI over UART): Added `kernel-core/src/bt_hci.rs`
+  (Mini-UART1 baud math, H4 command/event framing, LE scan helpers) and
+  `drivers/bt_hci.rs` (`AUX` Mini-UART1 `0x3f21_5000` on GPIO 30–33 `Alt5`, keeping PL011
+  console on GPIO 14–15 untouched), exposing `/dev/hci0` and `/proc/bluetooth` (verified
+  clean degradation in QEMU; CYW43438 BT silicon pending Pi 3 B hardware check).
 - [DONE] 40-pin GPIO Header Peripherals (Userspace GPIO / I2C / SPI): Added
   `kernel-core/src/periph.rs`, `/dev/gpiochip0` (`GPIO_GET_CHIPINFO_IOCTL`,
   `GPIO_GET_LINEINFO_IOCTL`, and `in`/`out`/`pull` writes guarding pins 14–15 and `>= 28`),
   BCM2837 BSC1 I2C (`/dev/i2c-1` at `0x3f80_4000`, `I2C_SLAVE`/`I2C_SLAVE_FORCE`),
   BCM2837 SPI0 (`/dev/spidev0.0` at `0x3f20_4000`, `SPI_IOC_*`), and `/proc/{gpio,i2c,spi}`.
-- USB Mass Storage, USB Audio & Non-Boot HID: `drivers/hid.rs` supports Boot
-  Protocol keyboards and mice (`SubClass=1, Protocol=1/2`). USB flash drives
-  (BBB mass storage + FAT32), USB audio, and HID report-descriptor parsing
-  (gamepads, media keys, touchscreens) are not implemented.
-- VideoCore IV 3D / QPU (`V3D` at `0x3fc0_0000`): Slint currently renders via
-  its software renderer onto `/dev/fb0`. Hardware 2D/3D acceleration
-  (DispmanX/V3D) is unimplemented.
-- CSI Camera (`ril.camera` over MMAL): VCHIQ + MMAL are already working, so
-  camera capture would reuse the same transport if a CSI camera module is attached.
+- [DONE] USB Mass Storage, USB Audio & Non-Boot HID: Added `kernel-core/src/usb_class.rs`
+  (BBB `CBW`/`CSW` + SCSI-10 CDBs, UAC1 descriptor parser, non-boot HID short-item report
+  descriptor parser), extended `dwc2.rs` + `hid.rs`, and added `drivers/usb_storage.rs`
+  (`/dev/sda` + `/proc/usb`) and `drivers/usb_audio.rs` (`/dev/audio-usb` + `/proc/audio`).
+- [DONE] VideoCore IV 3D / QPU (`V3D` at `0x3fc0_0000`): Added `kernel-core/src/v3d.rs`
+  (`V3D_IDENT*`, `QpuStatus`, control-list packet builders), `mailbox::enable_qpu`, and
+  `drivers/v3d.rs` exposing `/dev/v3d` (12-byte QPU job submit) and `/proc/v3d` (with clean
+  QEMU degradation; hardware V3D execution pending Pi 3 B check).
+- [DONE] CSI Camera (`ril.camera` over MMAL): Added `CameraFormat` + `MMAL_CAMERA_COMPONENT`
+  in `kernel-core/src/vchiq_mmal.rs` and `drivers/camera.rs` reusing `drivers::vchiq`,
+  exposing `/dev/camera0` and `/proc/camera` (cleanly degrading when VCHIQ or a CSI sensor
+  is absent).
 - [DONE] Thermal Throttling / Dynamic Frequency Scaling: Added `kernel-core/src/thermal.rs`
   (`75/80/85 °C` step-down with `3 °C` hysteresis), `drivers/thermal.rs`,
   `mailbox::get_min_clock_rate`, scheduler periodic polling (`poll_periodic()`), and

@@ -115,6 +115,37 @@ pub const fn is_h264_vcl_nal(nal_header: u8) -> bool {
 
 /// VCHIQ `"AUDS"` digital audio service `FourCC`.
 pub const VC_AUDIO_SERVER_NAME: i32 = vchiq_fourcc(b'A', b'U', b'D', b'S');
+/// `MMAL` CSI camera component name on `VideoCore` IV.
+pub const MMAL_CAMERA_COMPONENT: &str = "ril.camera";
+/// `MMAL` planar YUV 4:2:0 encoding (`I420`).
+pub const MMAL_ENCODING_I420: u32 = mmal_fourcc(b'I', b'4', b'2', b'0');
+/// `MMAL` JPEG still-capture encoding (`JPEG`).
+pub const MMAL_ENCODING_JPEG: u32 = mmal_fourcc(b'J', b'P', b'E', b'G');
+/// `MMAL_PARAMETER_CAMERA_NUM`.
+pub const MMAL_PARAMETER_CAMERA_NUM: u32 = (1 << 16) + 27;
+/// `MMAL_PARAMETER_CAPTURE`.
+pub const MMAL_PARAMETER_CAPTURE: u32 = (1 << 16) + 1;
+
+/// CSI camera output frame geometry and pixel format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraFormat {
+    pub width: u32,
+    pub height: u32,
+    pub encoding: u32,
+}
+
+impl CameraFormat {
+    /// Expected uncompressed or worst-case encoded frame buffer byte capacity.
+    #[must_use]
+    pub const fn frame_byte_size(self) -> usize {
+        let pixels = (self.width as usize).saturating_mul(self.height as usize);
+        if self.encoding == MMAL_ENCODING_I420 {
+            pixels.saturating_mul(3) / 2
+        } else {
+            pixels
+        }
+    }
+}
 /// VCHIQ `"AUDS"` protocol version.
 pub const VC_AUDIO_VER: i16 = 2;
 /// Fixed wire size of `struct vc_audio_msg` in bytes.
@@ -307,5 +338,21 @@ mod tests {
             Some((VC_AUDIO_MSG_COMPLETE, -128))
         );
         assert_eq!(parse_auds_reply(&reply[..4]), None);
+    }
+
+    #[test]
+    fn camera_format_calculates_i420_and_jpeg_capacities() {
+        let i420 = CameraFormat {
+            width: 640,
+            height: 480,
+            encoding: MMAL_ENCODING_I420,
+        };
+        assert_eq!(i420.frame_byte_size(), 640 * 480 * 3 / 2);
+        let jpeg = CameraFormat {
+            width: 1920,
+            height: 1080,
+            encoding: MMAL_ENCODING_JPEG,
+        };
+        assert_eq!(jpeg.frame_byte_size(), 1920 * 1080);
     }
 }

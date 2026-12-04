@@ -32,6 +32,7 @@ const TAG_GET_MIN_CLOCK_RATE: u32 = 0x0003_0007;
 const TAG_SET_CLOCK_RATE: u32 = 0x0003_8002;
 const TAG_SET_GPIO_STATE: u32 = 0x0003_8041;
 const TAG_GET_DMA_CHANNELS: u32 = 0x0006_0001;
+const TAG_ENABLE_QPU: u32 = 0x0003_0012;
 const TAG_FB_ALLOCATE: u32 = 0x0004_0001;
 const TAG_FB_GET_PITCH: u32 = 0x0004_0008;
 const TAG_FB_SET_PHYS_WH: u32 = 0x0004_8003;
@@ -294,6 +295,16 @@ pub fn get_dma_channels() -> Option<u32> {
 #[must_use]
 pub fn vchiq_init(slot_zero_bus_addr: u32) -> bool {
     let mut msg = [7 * 4, 0, TAG_VCHIQ_INIT, 4, 4, slot_zero_bus_addr, 0];
+    if !call_property(&mut msg) {
+        return false;
+    }
+    (msg[4] & 0x8000_0000) != 0 && msg[5] == 0
+}
+
+/// Enable or disable `VideoCore` IV QPUs (`TAG_ENABLE_QPU = 0x0003_0012`).
+#[must_use]
+pub fn enable_qpu(enable: bool) -> bool {
+    let mut msg = [7 * 4, 0, TAG_ENABLE_QPU, 4, 4, u32::from(enable), 0];
     if !call_property(&mut msg) {
         return false;
     }

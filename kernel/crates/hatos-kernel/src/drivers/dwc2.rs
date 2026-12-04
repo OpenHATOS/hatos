@@ -166,6 +166,12 @@ pub struct UsbDeviceInfo {
     pub bulk_out_ep: u8,
     pub bulk_out_mps: u16,
     pub hid_interfaces: [Option<HidEndpointInfo>; 2],
+    pub has_msc: bool,
+    pub has_uac: bool,
+    pub uac_iface: u8,
+    pub uac_alt: u8,
+    pub uac_ep: u8,
+    pub uac_mps: u16,
 }
 
 /// Hotplug changes detected on downstream LAN9514 hub ports.
@@ -1170,6 +1176,12 @@ struct ParsedConfig {
     bulk_out: u8,
     bulk_out_mps: u16,
     hid_interfaces: [Option<HidEndpointInfo>; 2],
+    has_msc: bool,
+    has_uac: bool,
+    uac_iface: u8,
+    uac_alt: u8,
+    uac_ep: u8,
+    uac_mps: u16,
 }
 
 fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
@@ -1179,8 +1191,14 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
         bulk_out: 0,
         bulk_out_mps: 0,
         hid_interfaces: [None, None],
+        has_msc: false,
+        has_uac: false,
+        uac_iface: 0,
+        uac_alt: 0,
+        uac_ep: 0,
+        uac_mps: 0,
     };
-    let mut cur_hid: Option<(u8, u8)> = None; // (iface_num, boot_protocol)
+    let mut cur_hid: Option<(u8, u8)> = None; // (iface_num, protocol: 0=generic, 1=kbd, 2=mouse)
     let mut hid_slot = 0usize;
     let mut i = 0usize;
     while i + 2 <= cfg.len() {
@@ -1195,7 +1213,13 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
             let iface_class = cfg[i + 5];
             let iface_sub = cfg[i + 6];
             let iface_proto = cfg[i + 7];
-            if iface_class == 0x03 && iface_sub == 0x01 && (iface_proto == 1 || iface_proto == 2) {
+            if iface_class == 0x08 && iface_sub == 0x06 && iface_proto == 0x50 {
+                out.has_msc = true;
+            }
+            if iface_class == 0x03
+                && ((iface_sub == 0x01 && (iface_proto == 1 || iface_proto == 2))
+                    || iface_proto == 0)
+            {
                 cur_hid = Some((iface_num, iface_proto));
             } else {
                 cur_hid = None;
@@ -1232,6 +1256,13 @@ fn parse_config_descriptors(cfg: &[u8]) -> ParsedConfig {
             }
         }
         i += len;
+    }
+    if let Some(uac) = kernel_core::usb_class::parse_uac1_config(cfg) {
+        out.has_uac = true;
+        out.uac_iface = uac.iface;
+        out.uac_alt = uac.alt;
+        out.uac_ep = uac.ep_out;
+        out.uac_mps = uac.mps;
     }
     out
 }
@@ -1361,21 +1392,23 @@ fn enumerate_device(
 
     // Put Boot HID interfaces into Boot Protocol (0) and idle duration 0 (report on change).
     for hid in parsed.hid_interfaces.into_iter().flatten() {
-        let _ = control_transfer_locked(
-            ws,
-            new_addr,
-            ep0_mps,
-            speed,
-            split,
-            SetupPacket {
-                request_type: 0x21,
-                request: 0x0b, // HID SET_PROTOCOL
-                value: 0,      // Boot protocol
-                index: u16::from(hid.iface_num),
-                length: 0,
-            },
-            None,
-        );
+        if hid.protocol == 1 || hid.protocol == 2 {
+            let _ = control_transfer_locked(
+                ws,
+                new_addr,
+                ep0_mps,
+                speed,
+                split,
+                SetupPacket {
+                    request_type: 0x21,
+                    request: 0x0b, // HID SET_PROTOCOL
+                    value: 0,      // Boot protocol
+                    index: u16::from(hid.iface_num),
+                    length: 0,
+                },
+                None,
+            );
+        }
         let _ = control_transfer_locked(
             ws,
             new_addr,
@@ -1406,6 +1439,12 @@ fn enumerate_device(
         bulk_out_ep: parsed.bulk_out,
         bulk_out_mps: parsed.bulk_out_mps,
         hid_interfaces: parsed.hid_interfaces,
+        has_msc: parsed.has_msc,
+        has_uac: parsed.has_uac,
+        uac_iface: parsed.uac_iface,
+        uac_alt: parsed.uac_alt,
+        uac_ep: parsed.uac_ep,
+        uac_mps: parsed.uac_mps,
     })
 }
 
