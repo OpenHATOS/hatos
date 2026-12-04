@@ -78,8 +78,11 @@ over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `hgit checkout` treats tree entries as untrusted. It refuses a commit whose
 tree has an empty, absolute, `.`, `..` or backslash component, or a component
 that names `.git` (case-insensitive, so `.git/hooks` cannot be planted). It
-never writes or deletes through a symbolic-link parent. The check runs on the
-whole tree before any file changes.
+checks the whole tree before any file changes. Checkout and restore walk parent
+directories using no-follow directory handles for worktree writes and removals;
+symbolic-link parents are refused, including when an ancestor is replaced before
+it is opened. An already-open directory can still be renamed elsewhere by a
+concurrent process; operations using its handle continue on that directory.
 
 ```sh
 cd /tmp && hgit init demo && cd demo

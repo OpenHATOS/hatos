@@ -88,26 +88,205 @@ pub(crate) fn missing_beneath_file(root: &Path, rel: &str) -> Result<bool> {
 }
 
 pub(crate) fn classify(root: &Path, rel: &str) -> Result<Entry> {
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-    check_parents(root, rel)?;
-    let path = root.join(rel);
-    match std::fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Ok(Entry::Symlink(
-            std::fs::read_link(path)?.as_os_str().as_bytes().to_vec(),
-        )),
-        Ok(metadata) if metadata.is_file() => Ok(Entry::File {
-            executable: metadata.permissions().mode() & 0o111 != 0,
-        }),
-        Ok(_) => Ok(Entry::Dir),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(Entry::Missing)
+    Worktree::open(root)?.classify(rel)
+}
+
+/// Descriptor-relative access for mutation and metadata checks.
+pub(crate) struct Worktree(std::os::fd::OwnedFd);
+
+impl Worktree {
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        use rustix::fs::{Mode, OFlags, open};
+        Ok(Self(open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?))
+    }
+
+    // Keep all ancestors open for relative pruning; never follow a symlink.
+    fn parents(&self, rel: &str, create: bool) -> Result<Option<Vec<std::os::fd::OwnedFd>>> {
+        use rustix::fs::{Mode, OFlags, mkdirat, openat};
+        validate_tree_path(rel)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut fds = vec![openat(&self.0, ".", flags, Mode::empty())?];
+        let parts: Vec<_> = rel.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            let parent = fds.last().unwrap();
+            let fd = match openat(parent, *part, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) if create => {
+                    match mkdirat(parent, *part, Mode::from_raw_mode(0o777)) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    openat(parent, *part, flags, Mode::empty())?
+                }
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                    return Err(Error::msg(format!(
+                        "'{rel}' is beyond a symbolic link or a parent is in the way"
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            fds.push(fd);
         }
-        Err(error) => Err(error.into()),
+        Ok(Some(fds))
+    }
+
+    pub(crate) fn classify(&self, rel: &str) -> Result<Entry> {
+        use rustix::fs::{AtFlags, FileType, readlinkat, statat};
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(Entry::Missing);
+        };
+        let parent = fds.last().unwrap();
+        let leaf = rel.rsplit('/').next().unwrap();
+        let stat = match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(Entry::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => Entry::Symlink(readlinkat(parent, leaf, Vec::new())?.into_bytes()),
+            FileType::RegularFile => Entry::File {
+                executable: stat.st_mode & 0o111 != 0,
+            },
+            _ => Entry::Dir,
+        })
+    }
+
+    pub(crate) fn dir_empty(&self, rel: &str) -> Result<bool> {
+        use rustix::fs::{Dir, Mode, OFlags, openat};
+        let fds = self
+            .parents(rel, false)?
+            .ok_or_else(|| Error::msg("missing directory"))?;
+        let fd = openat(
+            fds.last().unwrap(),
+            rel.rsplit('/').next().unwrap(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        for entry in Dir::read_from(&fd)? {
+            let entry = entry?;
+            if entry.file_name().to_bytes() != b"." && entry.file_name().to_bytes() != b".." {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn exists(&self, rel: &str) -> Result<bool> {
+        use rustix::fs::{AtFlags, statat};
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(false);
+        };
+        match statat(
+            fds.last().unwrap(),
+            rel.rsplit('/').next().unwrap(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn write_blob(
+        &self,
+        repo: &gix::Repository,
+        rel: &str,
+        id: gix::ObjectId,
+        mode: gix::index::entry::Mode,
+    ) -> Result<gix::index::entry::Stat> {
+        self.write_blob_inner(repo, rel, id, mode, true)
+    }
+
+    pub(crate) fn write_new_blob(
+        &self,
+        repo: &gix::Repository,
+        rel: &str,
+        id: gix::ObjectId,
+        mode: gix::index::entry::Mode,
+    ) -> Result<gix::index::entry::Stat> {
+        self.write_blob_inner(repo, rel, id, mode, false)
+    }
+
+    fn write_blob_inner(
+        &self,
+        repo: &gix::Repository,
+        rel: &str,
+        id: gix::ObjectId,
+        mode: gix::index::entry::Mode,
+        replace: bool,
+    ) -> Result<gix::index::entry::Stat> {
+        use rustix::fs::{AtFlags, Mode, OFlags, openat, symlinkat, unlinkat};
+        use std::{io::Write, os::unix::ffi::OsStrExt};
+        let blob = repo.find_blob(id)?;
+        let fds = self.parents(rel, true)?.unwrap();
+        let parent = fds.last().unwrap();
+        let leaf = rel.rsplit('/').next().unwrap();
+        if replace {
+            match unlinkat(parent, leaf, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if mode == gix::index::entry::Mode::SYMLINK {
+            symlinkat(std::ffi::OsStr::from_bytes(&blob.data), parent, leaf)?;
+            // No pathname-based stat: a zero stat forces the index to refresh.
+            Ok(gix::index::entry::Stat::default())
+        } else {
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = openat(parent, leaf, flags, Mode::from_raw_mode(0o600))?;
+            let mut file = std::fs::File::from(fd);
+            file.write_all(&blob.data)?;
+            let bits = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
+                0o755
+            } else {
+                0o644
+            };
+            rustix::fs::fchmod(&file, Mode::from_raw_mode(bits))?;
+            Ok(gix::index::entry::Stat::from_fs(
+                &gix::index::fs::Metadata::from_file(&file)?,
+            )?)
+        }
+    }
+
+    pub(crate) fn remove_and_prune(&self, rel: &str) -> Result<()> {
+        use rustix::fs::{AtFlags, unlinkat};
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(());
+        };
+        let parts: Vec<_> = rel.split('/').collect();
+        match unlinkat(
+            fds.last().unwrap(),
+            parts[parts.len() - 1],
+            AtFlags::empty(),
+        ) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        for i in (0..fds.len() - 1).rev() {
+            if unlinkat(&fds[i], parts[i], AtFlags::REMOVEDIR).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_dir(&self, rel: &str) -> Result<()> {
+        use rustix::fs::{AtFlags, unlinkat};
+        let Some(fds) = self.parents(rel, false)? else {
+            return Ok(());
+        };
+        unlinkat(
+            fds.last().unwrap(),
+            rel.rsplit('/').next().unwrap(),
+            AtFlags::REMOVEDIR,
+        )?;
+        Ok(())
     }
 }
 
@@ -145,57 +324,8 @@ impl IndexLock {
 }
 
 #[allow(dead_code)]
-pub(crate) fn write_blob(
-    repo: &gix::Repository,
-    root: &Path,
-    rel: &str,
-    id: gix::ObjectId,
-    mode: gix::index::entry::Mode,
-) -> Result<gix::index::entry::Stat> {
-    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-    validate_tree_path(rel)?;
-    check_parents(root, rel)?;
-    let path = root.join(rel);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if std::fs::symlink_metadata(&path).is_ok() {
-        std::fs::remove_file(&path)?;
-    }
-    let blob = repo.find_blob(id)?;
-    if mode == gix::index::entry::Mode::SYMLINK {
-        std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(&blob.data), &path)?;
-    } else {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        file.write_all(&blob.data)?;
-        let permissions = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
-            0o755
-        } else {
-            0o644
-        };
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(permissions))?;
-    }
-    Ok(gix::index::entry::Stat::from_fs(
-        &gix::index::fs::Metadata::from_path_no_follow(&path)?,
-    )?)
-}
-
-#[allow(dead_code)]
 pub(crate) fn remove_and_prune(root: &Path, rel: &str) -> Result<()> {
-    let path = root.join(rel);
-    std::fs::remove_file(&path)?;
-    let mut parent = path.parent();
-    while let Some(dir) = parent.filter(|dir| *dir != root) {
-        if std::fs::remove_dir(dir).is_err() {
-            break;
-        }
-        parent = dir.parent();
-    }
-    Ok(())
+    Worktree::open(root)?.remove_and_prune(rel)
 }
 
 #[allow(dead_code)]
@@ -228,6 +358,44 @@ pub(crate) fn tree_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptor_walk_rejects_swapped_symlink_and_preserves_open_handle() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        let tree = Worktree::open(root.path()).unwrap();
+        // Model an attacker swapping the ancestor after a path preflight.
+        assert!(!tree.exists("dir/file").unwrap());
+        let held = tree.parents("dir/file", false).unwrap().unwrap();
+        std::fs::rename(root.path().join("dir"), root.path().join("old")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("dir")).unwrap();
+        assert!(tree.parents("dir/file", false).is_err());
+        assert!(tree.exists("dir/file").is_err());
+        assert!(tree.remove_and_prune("dir/file").is_err());
+        let fd = rustix::fs::openat(
+            held.last().unwrap(),
+            "file",
+            rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE | rustix::fs::OFlags::EXCL,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .unwrap();
+        drop(fd);
+        assert!(root.path().join("old/file").exists());
+        assert!(!outside.path().join("file").exists());
+    }
+
+    #[test]
+    fn descriptor_pruning_stops_at_nonempty_parent() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("a/b")).unwrap();
+        std::fs::write(root.path().join("a/b/file"), b"x").unwrap();
+        std::fs::write(root.path().join("a/keep"), b"x").unwrap();
+        let tree = Worktree::open(root.path()).unwrap();
+        tree.remove_and_prune("a/b/file").unwrap();
+        assert!(!root.path().join("a/b").exists());
+        assert!(root.path().join("a/keep").exists());
+    }
 
     #[test]
     fn rejects_unsafe_tree_paths() {

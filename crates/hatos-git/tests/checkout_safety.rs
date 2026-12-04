@@ -141,3 +141,18 @@ fn ordinary_checkout_still_works() {
         "fine"
     );
 }
+
+#[test]
+fn checkout_refuses_untracked_symlink_ancestor() {
+    let outside = tempfile::tempdir().unwrap();
+    let dir = setup(|p| {
+        let payload = blob(p, "owned");
+        let sub = tree(p, &[entry("100644", "payload", &payload)]);
+        tree(p, &[entry("40000", "link", &sub)])
+    });
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    let out = checkout_evil(dir.path());
+    assert!(!out.ok, "checkout must reject untracked symlink ancestors");
+    assert!(!outside.path().join("payload").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("a")).unwrap(), "a");
+}
