@@ -36,3 +36,7 @@ Added: `git.rs` and `git_recency.rs` tests that build real repositories and comp
 
 - HATOS: Remove public raw arena pointers, storage traits, and arena-consuming path accessors; use `FilePicker::file_relative_path` for checked owned paths.
 - HATOS: Preserve pinned root descriptors throughout grep and index content walks, and rebase watcher events using the configured lexical root while checking canonical containment.
+
+- HATOS: The checked `FilePicker::file_relative_path` replaces public arena-based `FileItem::relative_path` and `FileItem::read_relative_path` for resolving item paths; the arena-based absolute-path accessors are also crate-internal. `FileItem::set_overflow`, `FilePicker::get_file_mut`, and `FilePicker::get_mut_file_by_path` are no longer public; the checked resolver does not replace these mutation APIs.
+- HATOS: With symlink following enabled, open the complete path relative to a pinned root descriptor when available, or by pathname otherwise, preserving search-only parent permissions.
+- HATOS: Watcher confinement on Windows is best effort and not race-safe.

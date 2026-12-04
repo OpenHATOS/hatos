@@ -13,7 +13,7 @@ use crate::query_tracker::QueryMatchEntry;
 use crate::simd_path::ArenaPtr;
 use fff_query_parser::{FFFQuery, FuzzyQuery, Location};
 
-// HATOS: Resolve every component relative to opened directory descriptors so
+// HATOS: With following disabled, resolve components relative to directory descriptors so
 // replacement with a symlink cannot escape the selected root on kernels
 // that implement openat directory anchoring and O_NOFOLLOW.
 #[cfg(unix)]
@@ -35,6 +35,36 @@ fn open_confined_at(
 ) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
+    // HATOS: Following links needs search permission, not read access to parents.
+    if follow {
+        let file = if let Some(root_fd) = root_fd {
+            let path = std::ffi::CString::new(rel.as_os_str().as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path")
+            })?;
+            // SAFETY: root_fd is borrowed from the caller and path is a valid C string.
+            let fd = unsafe {
+                libc::openat(
+                    root_fd,
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: openat returned a new owned descriptor.
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        } else {
+            std::fs::File::open(base.join(rel))?
+        };
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        return Ok(file);
+    }
     let root = if root_fd.is_none() {
         Some(std::fs::File::open(base)?)
     } else {
@@ -64,7 +94,7 @@ fn open_confined_at(
                 name.as_ptr(),
                 libc::O_RDONLY
                     | libc::O_CLOEXEC
-                    | if follow { 0 } else { libc::O_NOFOLLOW }
+                    | libc::O_NOFOLLOW
                     | libc::O_NONBLOCK
                     | directory_flag,
             )
@@ -1257,6 +1287,29 @@ mod content_cache_budget_tests {
                 .unwrap();
             assert_eq!(content, "original");
         }
+    }
+
+    // HATOS: Following links requires only search permission on parent directories.
+    #[cfg(unix)]
+    #[test]
+    fn follow_open_accepts_search_only_parent() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("file"), b"content").unwrap();
+        let fd = std::fs::File::open(root.path()).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o111)).unwrap();
+        for root_fd in [None, Some(fd.as_raw_fd())] {
+            let mut content = String::new();
+            open_confined_at(root.path(), Path::new("sub/file"), true, root_fd)
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "content");
+        }
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     // HATOS: Non-UTF-8 root names remain valid OS paths.

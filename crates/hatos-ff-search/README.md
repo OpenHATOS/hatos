@@ -64,3 +64,5 @@ currently does not enforce `O_NOFOLLOW` or anchor
 descriptor-relative opens against replacement, so these reads are not yet
 race-safe there. On
 non-Unix platforms the canonical-path fallback does not prevent replacement races.
+
+Watcher confinement on Windows is best effort and not race-safe.
