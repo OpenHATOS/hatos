@@ -101,7 +101,6 @@ impl VmSpace {
                 child.pages.insert(page_va, *page);
                 continue;
             }
-            mm::inc_frame_ref(page.pa);
             let is_writable = page.flags.contains(MapFlags::WRITE);
             let hw_flags = if is_writable {
                 page.flags - MapFlags::WRITE
@@ -113,6 +112,7 @@ impl VmSpace {
                 page.cow = true;
             }
             child.page_table.map_page(page_va, page.pa, hw_flags)?;
+            mm::inc_frame_ref(page.pa);
             child.pages.insert(
                 page_va,
                 VmPage {
@@ -185,8 +185,8 @@ impl VmSpace {
     pub fn ensure_page(&mut self, va_page: u64, flags: MapFlags) -> Option<u64> {
         let aligned = align_down(va_page);
         if let Some(&existing) = self.pages.get(&aligned) {
-            if existing.cow && flags.contains(MapFlags::WRITE) {
-                let _ = self.resolve_cow_fault(aligned);
+            if existing.cow && flags.contains(MapFlags::WRITE) && !self.resolve_cow_fault(aligned) {
+                return None;
             }
             let current = *self.pages.get(&aligned)?;
             let merged = current.flags | flags;
@@ -210,7 +210,10 @@ impl VmSpace {
             return Some(current.pa);
         }
         let pa = mm::alloc_zeroed_frame()?;
-        self.page_table.map_page(aligned, pa, flags)?;
+        if self.page_table.map_page(aligned, pa, flags).is_none() {
+            mm::free_frame(pa);
+            return None;
+        }
         self.pages.insert(
             aligned,
             VmPage {
@@ -238,9 +241,21 @@ impl VmSpace {
     }
 
     /// Write kernel bytes into already-mapped user virtual addresses via the direct `PhysMap`.
-    pub fn write_user_bytes(&mut self, mut va: u64, mut data: &[u8]) -> Option<()> {
+    pub fn write_user_bytes(&mut self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_bytes(va, data, false)
+    }
+
+    /// Initialize mapped image pages without requiring user write permission.
+    fn write_image_bytes(&mut self, va: u64, data: &[u8]) -> Option<()> {
+        self.write_bytes(va, data, true)
+    }
+
+    fn write_bytes(&mut self, mut va: u64, mut data: &[u8], image_init: bool) -> Option<()> {
         while !data.is_empty() {
             let page_va = align_down(va);
+            if !image_init && !self.pages.get(&page_va)?.flags.contains(MapFlags::WRITE) {
+                return None;
+            }
             let page_off = usize::try_from(va & (PAGE_SIZE as u64 - 1)).ok()?;
             if self.pages.get(&page_va)?.cow && !self.resolve_cow_fault(page_va) {
                 return None;
@@ -263,6 +278,17 @@ impl VmSpace {
     /// # Errors
     /// Returns [`ElfError`] if ELF parsing fails or memory allocation is exhausted.
     pub fn load_elf(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+        // Build in a separate address space so every failure drops all partial mappings.
+        if !self.pages.is_empty() {
+            return Err(ElfError::InvalidSegment);
+        }
+        let mut staged = Self::new().ok_or(ElfError::InvalidSegment)?;
+        let loaded = staged.load_elf_inner(elf_bytes)?;
+        *self = staged;
+        Ok(loaded)
+    }
+
+    fn load_elf_inner(&mut self, elf_bytes: &[u8]) -> Result<LoadedElf, ElfError> {
         let image: ElfImage = elf::parse(elf_bytes)?;
         for seg in image.segments() {
             let mut flags = MapFlags::USER | MapFlags::READ;
@@ -275,7 +301,7 @@ impl VmSpace {
             self.map_zeroed_range(seg.vaddr, seg.memsz as u64, flags)
                 .ok_or(ElfError::InvalidSegment)?;
             let src = &elf_bytes[seg.offset..seg.offset + seg.filesz];
-            self.write_user_bytes(seg.vaddr, src)
+            self.write_image_bytes(seg.vaddr, src)
                 .ok_or(ElfError::InvalidSegment)?;
 
             // Bare-metal Cortex-A53 requirement: clean PIPT D-cache to PoU for executable pages,
@@ -571,7 +597,9 @@ impl VmSpace {
             } else {
                 next_flags
             };
-            let _ = self.page_table.update_flags(page, hw_flags);
+            self.page_table
+                .update_flags(page, hw_flags)
+                .ok_or(-errno::ENOMEM)?;
             self.pages.insert(
                 page,
                 VmPage {

@@ -441,3 +441,8 @@ Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.
 Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
 space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
+ELF loading builds a separate address space and publishes it only after the
+entire image has loaded; the destination must initially have no mapped pages.
+User mappings without read permission deny EL0 data access, including write-only
+requests. TID bookkeeping writes require a logically writable mapping.
+Empty intermediate user page tables are reclaimed after TLB invalidation.
