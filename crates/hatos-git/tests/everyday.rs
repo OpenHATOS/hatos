@@ -309,6 +309,19 @@ fn commands_reject_a_symlinked_parent_without_touching_sentinel() {
 }
 
 #[test]
+fn move_file_into_worktree_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    support::ok(p, "git", &["init"]);
+    fs::create_dir(p.join("dir")).unwrap();
+    fs::write(p.join("dir/file"), "content").unwrap();
+    support::ok(p, "git", &["add", "."]);
+    support::ok(p, env!("CARGO_BIN_EXE_hgit"), &["mv", "dir/file", "."]);
+    assert_eq!(fs::read(p.join("file")).unwrap(), b"content");
+    assert_eq!(support::ok(p, "git", &["ls-files"]).stdout, b"file\n");
+}
+
+#[test]
 fn directory_move_keeps_untracked_contents() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

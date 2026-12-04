@@ -193,6 +193,10 @@ impl Worktree {
 
     pub(crate) fn classify(&self, rel: &str) -> Result<Entry> {
         use rustix::fs::{AtFlags, FileType, readlinkat, statat};
+        if rel.is_empty() {
+            rustix::fs::fstat(&self.0)?;
+            return Ok(Entry::Dir);
+        }
         let Some(fds) = self.parents(rel, false)? else {
             return Ok(Entry::Missing);
         };
@@ -595,6 +599,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("a/b")).unwrap();
         let tree = Worktree::open(root.path()).unwrap();
+        assert!(matches!(tree.classify("").unwrap(), Entry::Dir));
+        assert!(tree.parents("", false).is_err());
         assert!(tree.parents("file", false).unwrap().unwrap().is_empty());
         assert_eq!(tree.parents("a/b/file", false).unwrap().unwrap().len(), 2);
         std::fs::write(root.path().join("file"), b"x").unwrap();
