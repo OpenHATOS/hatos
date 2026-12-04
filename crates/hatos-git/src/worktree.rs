@@ -46,7 +46,11 @@ pub(crate) fn validate_tree_path(rel: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_symlink(data: &[u8]) -> Result<()> {
-    if data.is_empty() || data.contains(&0) {
+    if data.is_empty()
+        || data.len() >= 4096
+        || data.contains(&0)
+        || std::str::from_utf8(data).is_err()
+    {
         return Err(Error::msg("invalid symbolic link target"));
     }
     Ok(())
@@ -98,23 +102,45 @@ pub(crate) fn classify(root: &Path, rel: &str) -> Result<Entry> {
     Worktree::open(root)?.classify(rel)
 }
 
-fn staging_name() -> Result<String> {
-    use std::fmt::Write;
+#[cfg(test)]
+thread_local! {
+    static FAIL_ENTROPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn staging_name() -> String {
+    use std::{
+        fmt::Write,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut random = [0_u8; 16];
     let mut filled = 0;
     while filled < random.len() {
-        let count =
-            rustix::rand::getrandom(&mut random[filled..], rustix::rand::GetRandomFlags::empty())?;
-        if count == 0 {
-            return Err(Error::msg("random source returned no data"));
+        #[cfg(test)]
+        if FAIL_ENTROPY.get() {
+            break;
         }
-        filled += count;
+        match rustix::rand::getrandom(&mut random[filled..], rustix::rand::GetRandomFlags::empty())
+        {
+            Ok(0) | Err(_) => break,
+            Ok(count) => filled += count,
+        }
     }
     let mut name = String::from(".hgit-tmp-");
-    for byte in random {
-        write!(name, "{byte:02x}").unwrap();
+    if filled == random.len() {
+        for byte in random {
+            write!(name, "{byte:02x}").unwrap();
+        }
+    } else {
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        write!(name, "{}-{counter:x}-{time:x}", std::process::id()).unwrap();
     }
-    Ok(name)
+    name
 }
 
 fn same_identity(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
@@ -262,7 +288,7 @@ impl Worktree {
         // Stage replacements in the same directory so failed writes preserve the leaf.
         let temp = if replace {
             loop {
-                let name = staging_name()?;
+                let name = staging_name();
                 let result = if mode == gix::index::entry::Mode::SYMLINK {
                     symlinkat(
                         std::ffi::OsStr::from_bytes(&blob.data),
@@ -301,22 +327,22 @@ impl Worktree {
             )?;
             (leaf.to_owned(), Some(fd))
         };
-        let identity = if let Some(ref fd) = temp.1 {
+        let mut file = temp.1.map(std::fs::File::from);
+        let identity = if let Some(ref fd) = file {
             rustix::fs::fstat(fd)?
         } else {
             rustix::fs::statat(parent, temp.0.as_str(), AtFlags::SYMLINK_NOFOLLOW)?
         };
         let result = (|| -> Result<_> {
-            let stat = if let Some(fd) = temp.1 {
-                let mut file = std::fs::File::from(fd);
+            let stat = if let Some(ref mut file) = file {
                 file.write_all(&blob.data)?;
                 let bits = if mode == gix::index::entry::Mode::FILE_EXECUTABLE {
                     0o755
                 } else {
                     0o644
                 };
-                rustix::fs::fchmod(&file, Mode::from_raw_mode(bits))?;
-                gix::index::entry::Stat::from_fs(&gix::index::fs::Metadata::from_file(&file)?)?
+                rustix::fs::fchmod(&*file, Mode::from_raw_mode(bits))?;
+                gix::index::entry::Stat::from_fs(&gix::index::fs::Metadata::from_file(file)?)?
             } else {
                 gix::index::entry::Stat::default()
             };
@@ -460,6 +486,49 @@ pub(crate) fn tree_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkout_completes_when_entropy_fails() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "{}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+        git(&["init"]);
+        std::fs::write(dir.path().join("a"), "old").unwrap();
+        std::fs::write(dir.path().join("removed"), "old").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        git(&["checkout", "-b", "target"]);
+        std::fs::write(dir.path().join("a"), "new").unwrap();
+        std::fs::remove_file(dir.path().join("removed")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "target"]);
+        git(&["checkout", "-"]);
+        let repo = gix::open(dir.path()).unwrap();
+        FAIL_ENTROPY.set(true);
+        let result = crate::checkout(&repo, "target", false);
+        FAIL_ENTROPY.set(false);
+        result.unwrap();
+        assert_eq!(std::fs::read(dir.path().join("a")).unwrap(), b"new");
+        assert!(!dir.path().join("removed").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/HEAD")).unwrap(),
+            "ref: refs/heads/target\n"
+        );
+        git(&["diff", "--exit-code"]);
+        git(&["diff", "--cached", "--exit-code"]);
+    }
 
     #[test]
     fn staging_identity_detects_replacement() {

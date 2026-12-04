@@ -233,17 +233,23 @@ fn diff_errors_escape_index_names_on_stderr() {
 
 #[test]
 fn checkout_invalid_symlink_preserves_checkout() {
-    let dir = setup(|p| {
-        let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(b"bad\0target"));
-        tree(p, &[entry("120000", "new", &id)])
-    });
-    let p = dir.path();
-    let head = fs::read(p.join(".git/HEAD")).unwrap();
-    let index = fs::read(p.join(".git/index")).unwrap();
-    assert!(!checkout_evil(p).ok);
-    assert_eq!(fs::read(p.join("a")).unwrap(), b"a");
-    assert_eq!(fs::read(p.join(".git/HEAD")).unwrap(), head);
-    assert_eq!(fs::read(p.join(".git/index")).unwrap(), index);
+    for target in [
+        &b"bad\0target"[..],
+        &b"bad\xfftarget"[..],
+        &vec![b'x'; 4096][..],
+    ] {
+        let dir = setup(|p| {
+            let id = git_ok(p, &["hash-object", "-w", "--stdin"], Some(target));
+            tree(p, &[entry("120000", "new", &id)])
+        });
+        let p = dir.path();
+        let head = fs::read(p.join(".git/HEAD")).unwrap();
+        let index = fs::read(p.join(".git/index")).unwrap();
+        assert!(!checkout_evil(p).ok);
+        assert_eq!(fs::read(p.join("a")).unwrap(), b"a");
+        assert_eq!(fs::read(p.join(".git/HEAD")).unwrap(), head);
+        assert_eq!(fs::read(p.join(".git/index")).unwrap(), index);
+    }
 }
 
 #[test]
