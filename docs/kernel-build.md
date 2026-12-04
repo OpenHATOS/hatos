@@ -462,6 +462,7 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
