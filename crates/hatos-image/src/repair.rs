@@ -102,7 +102,9 @@ pub trait PublishFs {
     /// An I/O error.
     fn fsync_dir(&mut self, dir: &Path) -> io::Result<()>;
     /// Called after each of steps 1 to 5 completes; a test returns an error
-    /// (or [`SimulatedCrash`]) here to stop the run at that point.
+    /// (or [`SimulatedCrash`]) here to stop the run at that point. Step 7 is
+    /// called after the staging files are removed, while the image is still
+    /// locked; its result is ignored.
     ///
     /// # Errors
     /// Whatever the implementation injects.
@@ -349,6 +351,9 @@ fn finish_interrupted(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) ->
         return Ok(());
     }
     let current = fs::metadata(image)?;
+    // HATOS: a failed sync after the image rename may leave that rename not
+    // yet durable; make it durable before a link replaces the old rollback.
+    fs.fsync_dir(parent_of(image))?;
     for link in links {
         let held = fs::metadata(&link)?;
         if (held.dev(), held.ino()) == (current.dev(), current.ino()) {
@@ -509,7 +514,6 @@ pub fn fsck(
             image.display()
         )));
     }
-    let pre_fsck = with_suffix(image, ".pre-fsck");
     let pid = std::process::id();
     let lock = lock_image(image)?;
     let mut staging = Staging {
@@ -520,30 +524,38 @@ pub fn fsck(
         published: false,
         owned: false,
     };
+    // HATOS: the lock of the inode the image path names at the end (the
+    // published clone or the restored rollback); it is held until the staging
+    // names are removed, so another call cannot reuse them before then.
+    let mut held = None;
     let result = fsck_locked(
         image,
-        &pre_fsck,
         mode,
         &lock,
         &mut staging,
+        &mut held,
         &mut run_e2fsck,
         fs,
     );
     if !result.as_ref().is_err_and(is_crash) {
         staging.cleanup();
+        let _ = fs.step_done(7);
     }
+    drop(held);
+    drop(lock);
     result
 }
 
 fn fsck_locked(
     image: &Path,
-    pre_fsck: &Path,
     mode: RepairMode,
     lock: &ImageLock,
     staging: &mut Staging,
+    held: &mut Option<ImageLock>,
     run_e2fsck: &mut impl FnMut(&Path, CheckerMode) -> io::Result<i32>,
     fs: &mut impl PublishFs,
 ) -> io::Result<RepairOutcome> {
+    let pre_fsck = &with_suffix(image, ".pre-fsck");
     // Step 1: stale staging files, then (not for --check) an interrupted publication.
     remove_stale_staging(image)?;
     remove_own_staging(image, staging)?;
@@ -556,22 +568,23 @@ fn fsck_locked(
         finish_interrupted(image, pre_fsck, fs)?;
     }
     if mode == RepairMode::Rollback {
-        return rollback(image, pre_fsck, fs);
+        return rollback(image, pre_fsck, held, fs);
     }
     fs.step_done(1)?;
 
-    // Step 2: clone the image and lock the clone.
+    // Step 2: clone the image and lock the clone. HATOS: the clone is private
+    // while it is staged; the image's mode is set on it before publication
+    // (an explicit chmod, so the umask cannot narrow it).
     let original = lock.file();
-    let source_meta = original.metadata()?;
+    let source_mode = original.metadata()?.permissions().mode() & 0o777;
     let clone_file_handle = OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
-        .mode(source_meta.permissions().mode() & 0o777)
+        .mode(0o600)
         .open(&staging.clone)?;
     clone_file(original, &clone_file_handle)?;
-    let clone_lock = lock_image(&staging.clone)?;
-    let clone = clone_lock.file();
+    let clone = held.insert(lock_image(&staging.clone)?).file();
     fs.step_done(2)?;
 
     // Step 3: p4 as a plain file, checked or repaired there, so no offset or
@@ -623,8 +636,9 @@ fn fsck_locked(
     }
     fs.step_done(5)?;
 
+    clone.set_permissions(fs::Permissions::from_mode(source_mode))?;
     publish(image, pre_fsck, clone, staging, fs)?;
-    // Step 7: the locks drop with the handles; the caller removes the `.p4` copy.
+    // Step 7: the caller removes the `.p4` copy, then drops the locks.
     Ok(RepairOutcome::Repaired { checker_exit: exit })
 }
 
@@ -689,14 +703,19 @@ fn publish(
     Ok(())
 }
 
-fn rollback(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Result<RepairOutcome> {
+fn rollback(
+    image: &Path,
+    pre_fsck: &Path,
+    held: &mut Option<ImageLock>,
+    fs: &mut impl PublishFs,
+) -> io::Result<RepairOutcome> {
     if !pre_fsck.exists() {
         return Err(invalid(format!(
             "there is no rollback ({}); run just sd-fsck first",
             pre_fsck.display()
         )));
     }
-    let _kept = lock_image(pre_fsck)?;
+    *held = Some(lock_image(pre_fsck)?);
     fs.rename(pre_fsck, image)?;
     fs.fsync_dir(parent_of(image)).map_err(|e| {
         after_publish(

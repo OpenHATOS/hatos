@@ -46,7 +46,8 @@ fn lseek(file: &File, offset: u64, whence: libc::c_int) -> io::Result<Option<u64
 ///
 /// Filesystems without hole reporting return the whole range as one extent,
 /// and so does a filesystem that rejects `SEEK_DATA`/`SEEK_HOLE` (`EINVAL`,
-/// `EOPNOTSUPP`): the range is then scanned as dense.
+/// `EOPNOTSUPP`): the range is then scanned as dense, up to the end of the
+/// file (past it is a hole, as with extent seeking).
 ///
 /// # Errors
 /// An I/O error other than "no more data" or unsupported extent seeking.
@@ -66,6 +67,9 @@ pub fn data_extents_with(
 ) -> io::Result<Vec<(u64, u64)>> {
     let unsupported =
         |e: &io::Error| matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP));
+    // HATOS: the dense fallbacks stop at the end of the file, so a reader
+    // never reads past it.
+    let dense_end = || file.metadata().map(|m| m.len().min(to));
     let mut extents = Vec::new();
     let mut pos = from;
     while pos < to {
@@ -74,7 +78,10 @@ pub fn data_extents_with(
             Ok(None) => break,
             // HATOS: no extent seeking here; treat the rest of the range as data.
             Err(e) if unsupported(&e) => {
-                extents.push((pos, to));
+                let end = dense_end()?;
+                if pos < end {
+                    extents.push((pos, end));
+                }
                 break;
             }
             Err(e) => return Err(e),
@@ -84,9 +91,12 @@ pub fn data_extents_with(
         }
         let end = match seek(file, start, libc::SEEK_HOLE) {
             Ok(end) => end.unwrap_or(to).min(to),
-            Err(e) if unsupported(&e) => to,
+            Err(e) if unsupported(&e) => dense_end()?,
             Err(e) => return Err(e),
         };
+        if end <= start {
+            break;
+        }
         extents.push((start.max(from), end));
         pos = end;
     }
@@ -137,8 +147,10 @@ pub fn punch(file: &File, offset: u64, len: u64) -> io::Result<()> {
 /// hole in the destination, so the destination range reads back equal to the
 /// source. With [`ZeroMode::Skip`] only nonzero blocks are written.
 ///
+/// The part of the range past the end of `src` reads as a hole.
+///
 /// # Errors
-/// An I/O error, including a source shorter than the range.
+/// An I/O error.
 pub fn copy_range(
     src: &File,
     src_off: u64,
@@ -147,10 +159,26 @@ pub fn copy_range(
     len: u64,
     mode: ZeroMode,
 ) -> io::Result<()> {
+    copy_range_with(src, src_off, dst, dst_off, len, mode, lseek)
+}
+
+/// [`copy_range`] with an injected `lseek` (tests make extent seeking fail).
+///
+/// # Errors
+/// As [`copy_range`].
+pub fn copy_range_with(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+    mode: ZeroMode,
+    seek: impl Fn(&File, u64, libc::c_int) -> io::Result<Option<u64>>,
+) -> io::Result<()> {
     let end = src_off + len;
     let mut buf = vec![0_u8; BLOCK];
     let mut cursor = src_off;
-    let mut extents = data_extents(src, src_off, end)?;
+    let mut extents = data_extents_with(src, src_off, end, seek)?;
     extents.push((end, end));
     for (start, stop) in extents {
         if mode == ZeroMode::Punch && start > cursor {

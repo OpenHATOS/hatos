@@ -132,8 +132,8 @@ mod positive {
         assert_eq!(ext4_journal_incompat(&mut file, &sb).unwrap(), 0);
         let jsb = ext4_journal_super(&mut file, &sb).unwrap();
         assert_eq!(
-            (jsb.incompat, jsb.start),
-            (0, 0),
+            (jsb.compat, jsb.incompat, jsb.start),
+            (0, 0, 0),
             "a fresh journal is empty"
         );
     }
@@ -153,6 +153,11 @@ mod positive {
         seal_journal_superblock(jsb);
         assert_eq!(ext4_journal_incompat(&mut bytes, &sb).unwrap(), 0x10);
         assert_eq!(ext4_journal_super(&mut bytes, &sb).unwrap().start, 5);
+        // s_feature_compat (0x24) is read too: bit 0x1 is the v1 `checksum`.
+        bytes[start + 0x24..start + 0x28].copy_from_slice(&1_u32.to_be_bytes());
+        let jsb: &mut [u8; 1024] = (&mut bytes[start..start + 1024]).try_into().unwrap();
+        seal_journal_superblock(jsb);
+        assert_eq!(ext4_journal_super(&mut bytes, &sb).unwrap().compat, 1);
         bytes[start + 0x20] ^= 1;
         assert!(matches!(
             ext4_journal_incompat(&mut bytes, &sb),

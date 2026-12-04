@@ -113,6 +113,8 @@ pub fn seal_superblock(sb: &mut [u8; 1024]) {
 /// big-endian on disk).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Jbd2Super {
+    /// `s_feature_compat` (bit `0x1` is the v1 crc32 `checksum` feature).
+    pub compat: u32,
     /// `s_feature_incompat`.
     pub incompat: u32,
     /// `s_start`: the first block of the log, 0 when the journal is empty.
@@ -191,6 +193,7 @@ pub fn ext4_journal_super(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<Jbd2S
         }
     }
     Ok(Jbd2Super {
+        compat: be32(&jsb, 0x24),
         incompat,
         start: be32(&jsb, 0x1c),
     })

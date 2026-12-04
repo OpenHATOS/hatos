@@ -101,6 +101,7 @@ mod positive {
                 compat: 0x0c,
                 incompat: 0x242,
                 ro_compat: 0x46b,
+                journal_compat: 0,
                 journal_incompat: 0
             }
         );
@@ -314,6 +315,7 @@ mod positive {
                 compat: 0x0c,
                 incompat: 0x242,
                 ro_compat: 0x46b,
+                journal_compat: 0,
                 journal_incompat: 0x10,
             },
             state: VolumeState::Clean,
@@ -334,6 +336,10 @@ mod positive {
         refuse(&|id| id.masks.incompat &= !0x40, "extents");
         refuse(&|id| id.masks.ro_compat |= 0x200, "bigalloc");
         refuse(&|id| id.masks.ro_compat |= 0x4_0000, "0x40000");
+        refuse(
+            &|id| id.masks.journal_compat |= 1,
+            "journal compat feature checksum",
+        );
         let mut recover = good.clone();
         recover.masks.incompat |= 4;
         recover.state = VolumeState::NeedsRecovery;

@@ -2,7 +2,7 @@
 
 use std::{fmt, fs::File, io, os::unix::fs::FileExt};
 
-use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt, ext4_journal_incompat};
+use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt, ext4_journal_super};
 
 use crate::{
     fat::read_fat_file,
@@ -26,6 +26,8 @@ const RO_COMPAT_ALLOWED: u32 = 0x1 | 0x2 | 0x8 | 0x20 | 0x40 | 0x400;
 const RO_COMPAT_REQUIRED: u32 = 0x400;
 /// Journal incompat bits the replay policy accepts: `revoke` and `csum_v3`.
 const JOURNAL_ALLOWED: u32 = 0x1 | 0x10;
+/// Journal compat `checksum` (v1 crc32 commit checksums): refused, as in the shared replay policy.
+const JOURNAL_COMPAT_CHECKSUM: u32 = 0x1;
 
 /// What the volume says about its last unmount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,8 @@ pub struct Masks {
     pub incompat: u32,
     /// `s_feature_ro_compat`.
     pub ro_compat: u32,
+    /// The journal superblock's compat mask.
+    pub journal_compat: u32,
     /// The journal superblock's incompat mask.
     pub journal_incompat: u32,
 }
@@ -153,7 +157,7 @@ pub fn probe_data(image: &File, p4: &Partition) -> io::Result<DataIdentity> {
                 .to_owned(),
         ));
     }
-    let journal_incompat = ext4_journal_incompat(&mut dev, &sb).map_err(|e| match e {
+    let journal = ext4_journal_super(&mut dev, &sb).map_err(|e| match e {
         ProbeError::Io(e) => e,
         ProbeError::Checksum(m) => data_error(format!(
             "HATOS data partition: {m}; run `just sd-fsck` to repair it"
@@ -177,7 +181,8 @@ pub fn probe_data(image: &File, p4: &Partition) -> io::Result<DataIdentity> {
             compat: sb.compat,
             incompat: sb.incompat,
             ro_compat: sb.ro_compat,
-            journal_incompat,
+            journal_compat: journal.compat,
+            journal_incompat: journal.incompat,
         },
         state,
     })
@@ -249,8 +254,9 @@ const JOURNAL_NAMES: [(u32, &str); 4] = [
 ///
 /// # Errors
 /// A [`Refusal`] for a foreign label, a block size other than 4096, a volume
-/// larger than `p4`, a feature outside the shared format plus `recover`, or a
-/// journal incompat mask with a bit outside `revoke` and `csum_v3`.
+/// larger than `p4`, a feature outside the shared format plus `recover`, a
+/// journal incompat mask with a bit outside `revoke` and `csum_v3`, or the
+/// journal compat `checksum` feature.
 pub fn check_data_identity_for(
     id: &DataIdentity,
     p4: &Partition,
@@ -299,6 +305,11 @@ pub fn check_data_identity_for(
     if m.ro_compat & RO_COMPAT_REQUIRED != RO_COMPAT_REQUIRED {
         return Err(Refusal(format!(
             "HATOS data partition lacks metadata_csum, so its superblock checksum cannot be verified; {reset}"
+        )));
+    }
+    if m.journal_compat & JOURNAL_COMPAT_CHECKSUM != 0 {
+        return Err(Refusal(format!(
+            "HATOS data partition journal uses the journal compat feature checksum (v1), which is not replayed; {reset}"
         )));
     }
     if m.journal_incompat & !JOURNAL_ALLOWED != 0 {

@@ -350,7 +350,11 @@ mod positive {
                 "{}",
                 path.display()
             );
-            assert_eq!(m.journal_incompat, 0, "a fresh journal has incompat 0x0");
+            assert_eq!(
+                (m.journal_compat, m.journal_incompat),
+                (0, 0),
+                "a fresh journal has compat and incompat 0x0"
+            );
         };
         let small = dir.path("small.img");
         ext4::make_ext4(&[], &small, 16 * MIB, "hatos-test", 4).unwrap();
@@ -924,6 +928,47 @@ mod robustness {
             Err(std::io::Error::from_raw_os_error(libc::EIO))
         };
         assert!(data_extents_with(&file, 0, 100, eio).is_err());
+        // A dense fallback never reaches past the end of the file: the rest
+        // reads as a hole, as with extent seeking.
+        assert_eq!(
+            data_extents_with(&file, 0, 300, einval).unwrap(),
+            [(0, 100)]
+        );
+        assert_eq!(data_extents_with(&file, 150, 300, einval).unwrap(), []);
+        let hole_einval = |f: &File, pos: u64, whence: libc::c_int| {
+            if whence == libc::SEEK_HOLE {
+                Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+            } else {
+                Ok(Some(pos.min(f.metadata()?.len())))
+            }
+        };
+        assert_eq!(
+            data_extents_with(&file, 10, 300, hole_einval).unwrap(),
+            [(10, 100)]
+        );
+    }
+
+    #[test]
+    fn a_copy_past_the_source_end_completes_without_extent_seeking() {
+        use crate::sparse::{ZeroMode, copy_range_with};
+        let dir = TestDir::new("seek-einval-copy");
+        let (a, b) = (dir.path("a"), dir.path("b"));
+        fs::write(&a, [1_u8; 8192]).unwrap();
+        fs::write(&b, [7_u8; 16384]).unwrap();
+        let src = File::open(&a).unwrap();
+        let dst = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&b)
+            .unwrap();
+        let einval = |_: &File, _: u64, _: libc::c_int| -> std::io::Result<Option<u64>> {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        };
+        copy_range_with(&src, 0, &dst, 0, 16384, ZeroMode::Skip, einval).unwrap();
+        assert_eq!(peek(&b, 0, 8192), [1; 8192]);
+        assert_eq!(peek(&b, 8192, 8192), [7; 8192], "Skip keeps the tail");
+        copy_range_with(&src, 0, &dst, 0, 16384, ZeroMode::Punch, einval).unwrap();
+        assert_eq!(peek(&b, 8192, 8192), [0; 8192], "Punch clears the tail");
     }
 
     #[test]

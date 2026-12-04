@@ -340,6 +340,125 @@ mod positive {
     }
 
     #[test]
+    fn a_pending_image_rename_is_durable_before_the_rollback_is_replaced() {
+        let env = fixture("fsck-pending-sync");
+        let tag = Cell::new(0);
+        // fsync_dir #2 follows the image rename: the rename may not be durable.
+        repair_with(
+            &env,
+            &mut Faulty::failing("fsync_dir", 2, Kind::Error),
+            &tag,
+        )
+        .unwrap_err();
+        let mut next = Faulty::default();
+        repair_with(&env, &mut next, &tag).unwrap();
+        let pid = std::process::id();
+        let name = "hatos-sd.img";
+        let promote = format!("rename({name}.pre-fsck.new-{pid} -> {name}.pre-fsck)");
+        let at = next.ops.iter().position(|o| *o == promote).unwrap();
+        assert_eq!(
+            next.ops[..at],
+            ["fsync_dir".to_owned()],
+            "the directory is synced before the pending link replaces .pre-fsck: {:?}",
+            next.ops
+        );
+    }
+
+    #[expect(unsafe_code, reason = "umask(2) has no safe std wrapper")]
+    fn set_umask(mask: libc::mode_t) -> libc::mode_t {
+        // SAFETY: umask only swaps the process file-creation mask.
+        unsafe { libc::umask(mask) }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn a_repair_keeps_the_image_mode_and_stages_it_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let env = fixture("fsck-mode");
+        fs::set_permissions(env.image(), fs::Permissions::from_mode(0o664)).unwrap();
+        let clone = with(env.image(), &format!(".fsck-{}", std::process::id()));
+        let staged = Cell::new(None);
+        let (tag, modes) = (Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        let mut checker = repairer(&tag, &modes);
+        // A restrictive umask must not narrow the published image's mode.
+        let old = set_umask(0o077);
+        let result = fsck(
+            env.image(),
+            RepairMode::Repair,
+            |p, m| {
+                staged.set(Some(mode_of(&clone)));
+                checker(p, m)
+            },
+            &mut RealFs,
+        );
+        set_umask(old);
+        result.unwrap();
+        assert_eq!(
+            staged.get(),
+            Some(0o600),
+            "the clone is private while it is staged"
+        );
+        assert_eq!(mode_of(env.image()), 0o664);
+    }
+
+    /// Records, at step 7, whether the image is still locked and the staging names are gone.
+    struct Step7 {
+        image: PathBuf,
+        seen: Option<(bool, bool, bool)>,
+    }
+
+    impl PublishFs for Step7 {
+        fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+            RealFs.fsync_file(file)
+        }
+        fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            RealFs.link(from, to)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            RealFs.rename(from, to)
+        }
+        fn unlink(&mut self, path: &Path) -> io::Result<()> {
+            RealFs.unlink(path)
+        }
+        fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+            RealFs.fsync_dir(dir)
+        }
+        fn step_done(&mut self, step: u8) -> io::Result<()> {
+            if step == 7 {
+                let pid = std::process::id();
+                self.seen = Some((
+                    crate::lock::lock_image(&self.image).is_err(),
+                    with(&self.image, &format!(".fsck-{pid}")).exists(),
+                    with(&self.image, &format!(".fsck-{pid}.p4")).exists(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn staging_is_removed_while_the_published_image_is_still_locked() {
+        let env = fixture("fsck-cleanup-locked");
+        let (tag, modes) = (Cell::new(0), std::cell::RefCell::new(Vec::new()));
+        for mode in [RepairMode::Repair, RepairMode::Check, RepairMode::Rollback] {
+            let mut fs = Step7 {
+                image: env.image().to_path_buf(),
+                seen: None,
+            };
+            fsck(env.image(), mode, repairer(&tag, &modes), &mut fs).unwrap();
+            assert_eq!(
+                fs.seen,
+                Some((true, false, false)),
+                "{mode:?}: (image locked, clone left, .p4 left) after cleanup"
+            );
+        }
+    }
+
+    #[test]
     fn fsck_uses_the_documented_checker_commands() {
         assert_eq!(REPAIR_ARGS, ["-f", "-y"]);
         assert_eq!(CHECK_ARGS, ["-f", "-n"]);
@@ -516,6 +635,7 @@ mod positive {
     #[test]
     fn a_failed_sync_after_publication_says_what_is_in_place() {
         let env = fixture("fsck-sync-after");
+        let before = hash_of(env.image());
         let tag = Cell::new(0);
         // fsync_dir #2 follows the image rename; the rollback link is still pending.
         let mut fs2 = Faulty::failing("fsync_dir", 2, Kind::Error);
@@ -523,8 +643,18 @@ mod positive {
         assert!(e.contains("is published"), "{e}");
         assert!(e.contains("pre-fsck.new-"), "{e}");
         assert!(e.contains("durab"), "{e}");
-        // The next run finishes the rollback publication.
-        fsck(env.image(), RepairMode::Check, |_, _| Ok(0), &mut RealFs).unwrap();
+        // A check reports the pending publication and finishes nothing ...
+        let checked = fsck(env.image(), RepairMode::Check, |_, _| Ok(0), &mut RealFs).unwrap();
+        assert!(
+            matches!(checked, RepairOutcome::Checked { notice: Some(ref n), .. } if n.contains("pending")),
+            "{checked:?}"
+        );
+        assert!(!with(env.image(), ".pre-fsck").exists());
+        // ... and a rollback finishes it and restores the pre-repair image.
+        let out = fsck(env.image(), RepairMode::Rollback, |_, _| Ok(0), &mut RealFs).unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(hash_of(env.image()), before);
+        assert!(!names(&env.dir).iter().any(|n| n.contains(".new-")));
         let env = fixture("fsck-sync-last");
         // fsync_dir #3 follows the rollback rename: both are in place.
         let mut fs3 = Faulty::failing("fsync_dir", 3, Kind::Error);
@@ -674,6 +804,40 @@ mod positive {
         fs::write(&script, "sif / uid 1234\nsif <2> uid 4321\n").unwrap();
         corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
         assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  4321"));
+    }
+
+    #[test]
+    fn a_sif_target_is_resolved_when_its_command_runs() {
+        let env = env("corrupt-inode-at-command");
+        env.build().unwrap();
+        let p4 = extract_p4(&env);
+        let root_home = debugfs("stat /home/root", &p4);
+        let at = root_home.find("Inode: ").unwrap() + "Inode: ".len();
+        let ino: u64 = root_home[at..]
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let script = env.dir.path("path-change.script");
+        // The second edit makes `/home` a regular file, so `/home/root` no
+        // longer resolves afterwards; the first edit still took effect.
+        fs::write(&script, "sif /home/root uid 1234\nsif /home mode 0100644\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        let p4 = extract_p4(&env);
+        assert!(debugfs(&format!("stat <{ino}>"), &p4).contains("User:  1234"));
+        assert!(debugfs("stat /home", &p4).contains("Type: regular"));
+        no_corrupt_leftovers(&env);
+        // In the other order the first edit breaks the second's lookup: refused.
+        let env = super::env("corrupt-inode-gone");
+        env.build().unwrap();
+        let before = hash_of(env.image());
+        let script = env.dir.path("path-gone.script");
+        fs::write(&script, "sif /home mode 0100644\nsif /home/root uid 1234\n").unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+        assert!(e.to_string().contains("/home/root"), "{e}");
+        assert_eq!(hash_of(env.image()), before, "neither edit is kept");
+        no_corrupt_leftovers(&env);
     }
 
     #[test]

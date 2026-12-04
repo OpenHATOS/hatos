@@ -4,6 +4,7 @@
 //! the shared image or a card by mistake.
 
 use std::{
+    fmt::Write as _,
     fs::{self, File},
     io,
     os::{
@@ -239,51 +240,52 @@ fn committed_in_log(work: &Path) -> io::Result<usize> {
 /// transactions the script committed, with checksums when `jo -c` asked.
 /// `debugfs` reports some failures on stdout only and ignores some commands
 /// without a word, so its output alone is not trusted.
+///
+/// HATOS: each `sif` target is resolved by a `stat` run just before it, in
+/// the same run, so a later command that changes what the path names (for
+/// example a parent directory's mode) cannot move the check to another inode.
+/// The final values are then checked by inode number.
 fn apply_and_verify(parsed: &DebugfsScript, work: &Path) -> io::Result<()> {
     let before = if parsed.opens_journal() {
         committed_in_log(work)?
     } else {
         0
     };
-    run_debugfs_text(&["-w"], &parsed.emit(), work)?;
+    let probed = with_target_probes(parsed);
+    let output = run_debugfs_text(&["-w"], &probed.emit(), work)?;
     let fail = |why: String| {
         io::Error::other(format!(
             "debugfs script check failed: {why}; nothing was written back"
         ))
     };
-    let expectations = parsed.inode_expectations();
-    if !expectations.is_empty() {
+    // (inode, path, field, value): the last write of each (inode, field).
+    let mut finals: Vec<(Option<u64>, &str, InodeField, u64)> = Vec::new();
+    for (command, ino) in parsed.commands.iter().zip(probe_results(&probed, &output)) {
+        if let Command::SetInodeField {
+            path, field, value, ..
+        } = command
+        {
+            match finals
+                .iter_mut()
+                .find(|(i, _, f, _)| f == field && i.is_some() && *i == ino)
+            {
+                Some(slot) => slot.3 = *value,
+                None => finals.push((ino, path, *field, *value)),
+            }
+        }
+    }
+    if !finals.is_empty() {
         let mut script = String::new();
         let mut seen = std::collections::HashSet::new();
-        for (path, ..) in &expectations {
-            if seen.insert(path) {
-                script.push_str("stat ");
-                script.push_str(path);
-                script.push('\n');
+        for ino in finals.iter().filter_map(|f| f.0) {
+            if seen.insert(ino) {
+                let _ = writeln!(script, "stat <{ino}>");
             }
         }
         let text = run_debugfs_text(&[], &script, work)?;
-        // HATOS: two names of one inode (`/` and `<2>`) share their fields, so
-        // the final value of each (inode, field) is the script's last write.
-        let inode = |path: &str| stat_inode(stat_block(&text, path));
-        let mut finals: Vec<(Option<u64>, &str, InodeField, u64)> = Vec::new();
-        for command in &parsed.commands {
-            if let Command::SetInodeField {
-                path, field, value, ..
-            } = command
-            {
-                let ino = inode(path);
-                match finals
-                    .iter_mut()
-                    .find(|(i, p, f, _)| f == field && (*p == path || (i.is_some() && *i == ino)))
-                {
-                    Some(slot) => slot.3 = *value,
-                    None => finals.push((ino, path, *field, *value)),
-                }
-            }
-        }
-        for (_, path, field, value) in finals {
-            let block = stat_block(&text, path);
+        for (ino, path, field, value) in finals {
+            // A target that named no inode when its `sif` ran shows no field.
+            let block = ino.map_or("", |i| stat_block(&text, &format!("<{i}>")));
             check_stat(block, field, value).map_err(|why| fail(format!("{path}: {why}")))?;
         }
     }
@@ -296,6 +298,60 @@ fn apply_and_verify(parsed: &DebugfsScript, work: &Path) -> io::Result<()> {
             .map_err(fail)?;
     }
     Ok(())
+}
+
+/// `parsed` with a `stat PATH` before every `sif PATH ...`.
+fn with_target_probes(parsed: &DebugfsScript) -> DebugfsScript {
+    let mut commands = Vec::new();
+    for command in &parsed.commands {
+        if let Command::SetInodeField { path, .. } = command {
+            commands.push(Command::Stat { path: path.clone() });
+        }
+        commands.push(command.clone());
+    }
+    DebugfsScript { commands }
+}
+
+/// For each command of the original script, the inode its probe `stat`
+/// showed (`None` for a command without a probe, or a target that named no
+/// inode). `output` is the stdout of `probed`, which echoes each command as
+/// `debugfs: LINE`; the echoes are matched in order.
+fn probe_results(probed: &DebugfsScript, output: &str) -> Vec<Option<u64>> {
+    let emitted = probed.emit();
+    let lines: Vec<&str> = emitted.lines().collect();
+    let mut cursor = 0;
+    let mut echo_at = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let marker = format!("debugfs: {line}\n");
+        let at = output[cursor..]
+            .find(&marker)
+            .map(|i| cursor + i + marker.len());
+        echo_at.push(at);
+        if let Some(at) = at {
+            cursor = at;
+        }
+    }
+    let block = |i: usize| -> &str {
+        let Some(start) = echo_at[i] else { return "" };
+        let rest = &output[start..];
+        rest.find("debugfs: ").map_or(rest, |end| &rest[..end])
+    };
+    let mut results = Vec::new();
+    let mut i = 0;
+    while i < probed.commands.len() {
+        let probe = matches!(
+            probed.commands.get(i + 1),
+            Some(Command::SetInodeField { .. })
+        ) && matches!(probed.commands[i], Command::Stat { .. });
+        if probe {
+            results.push(stat_inode(block(i)));
+            i += 2;
+        } else {
+            results.push(None);
+            i += 1;
+        }
+    }
+    results
 }
 
 /// The inode number `debugfs stat` shows (`Inode: 12   Type: ...`).

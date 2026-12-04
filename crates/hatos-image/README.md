@@ -105,7 +105,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
      a `stat` of every `sif` target shows the last value the script set for
      that field of that **inode** (`/` and `<2>` name one inode, so the later
      write wins for both; `debugfs` silently ignores, for example,
-     `sif <0> uid 9`);
+     `sif <0> uid 9`). Each target's inode is taken from a `stat` that runs
+     just before its `sif` in the same run, and the final check reads the
+     inode by number, so a later edit that changes what the path names (for
+     example a parent directory's mode) does not move the check;
      and `logdump` lists exactly one more committed transaction per `jw`
      without `-c` than before, with `csum_v3` in the journal mask after
      `jo -c`. Any mismatch writes nothing back.
@@ -175,7 +178,8 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   block size 4096, `blocks × 4096` no larger than p4, features within the shared
   format plus `recover` and **including `metadata_csum`** (without it the
   superblock checksum cannot be verified, so an unchecked volume is refused), and a journal incompat mask within the replay policy
-  (any subset of `revoke` `0x1` and `csum_v3` `0x10`). A foreign or oversized
+  (any subset of `revoke` `0x1` and `csum_v3` `0x10`) without the journal
+  compat feature `checksum` `0x1` (v1 commit checksums are not replayed). A foreign or oversized
   volume refuses naming `just sd-reset`; a bad checksum refuses naming
   `just sd-fsck`. A primary superblock without the ext4 magic may be damaged
   rather than foreign, so that refusal names `just sd-fsck` (which can use a
@@ -193,7 +197,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 `fsck` refuses an image path that is a symbolic link (`link(2)` and
 `rename(2)` would act on the link, not the image); give the image file itself.
 It never writes the original inode. Under the image lock it clones the whole
-image to `<image>.fsck-<pid>` (`FICLONE`, else a sparse copy), copies p4's range
+image to `<image>.fsck-<pid>` (`FICLONE`, else a sparse copy; mode `0600` while
+staged, then the image's permission bits by an explicit `chmod` before
+publication, so the umask cannot narrow them), copies p4's range
 to a plain file `<image>.fsck-<pid>.p4`, runs `e2fsck -f -y` on that file (so no
 offset or geometry can reach outside p4; `-p` is not used because preen mode
 does not fall back to a backup superblock), writes every 64 KiB block back into
@@ -230,7 +236,12 @@ description holds is an error and is never removed) and finishes an interrupted 
 `.pre-fsck.new-*` link is treated as abandoned whatever pid its name carries:
 while a publication runs, its process holds the lock of the image path (the
 original inode before B, the clone after B), so a run that holds the image lock
-knows no publication is active.
+knows no publication is active. Before it renames such a link over
+`.pre-fsck`, it syncs the directory, so an image rename whose sync failed is
+durable before the older rollback is replaced. A run removes its own staging
+files before it releases the lock of the inode the image path names (the
+published clone, or the restored `.pre-fsck`), so another call cannot reuse
+those names first.
 There is no state file and no resume. An `e2fsck` exit of 4 or more publishes
 nothing. `--check` runs the same clone and `e2fsck -f -n` and publishes nothing;
 it never links, renames or unlinks the image, `.pre-fsck` or a staged link, and
@@ -241,7 +252,8 @@ locks (and refuses when there is none).
 
 A repair needs free space for the clone's used blocks when the host filesystem
 cannot reflink. On a filesystem that rejects `SEEK_DATA`/`SEEK_HOLE`, sparse
-copies and comparisons fall back to reading the range densely.
+copies and comparisons fall back to reading the range densely, up to the end
+of the source; a range past the end reads as a hole.
 
 ## Tests
 

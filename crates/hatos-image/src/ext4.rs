@@ -21,7 +21,7 @@ use crate::{
     invalid,
     probe::{Masks, PartReader},
 };
-use hatos_fsprobe::{Ext4Super, ReadAt, ext4_journal_incompat};
+use hatos_fsprobe::{Ext4Super, ReadAt, ext4_journal_super};
 
 /// The shared feature list, one comma-separated line.
 const FEATURES: &str = include_str!("../../../config/ext4-features.conf");
@@ -546,11 +546,12 @@ pub fn read_masks_at(file: &File, offset: u64, len: u64) -> io::Result<Masks> {
     let mut raw = [0_u8; 1024];
     dev.read_exact_at_offset(&mut raw, 1024)?;
     let sb = Ext4Super::parse(&raw).map_err(io::Error::other)?;
-    let journal_incompat = ext4_journal_incompat(&mut dev, &sb).map_err(io::Error::other)?;
+    let journal = ext4_journal_super(&mut dev, &sb).map_err(io::Error::other)?;
     Ok(Masks {
         compat: sb.compat,
         incompat: sb.incompat,
         ro_compat: sb.ro_compat,
-        journal_incompat,
+        journal_compat: journal.compat,
+        journal_incompat: journal.incompat,
     })
 }
