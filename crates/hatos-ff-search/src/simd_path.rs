@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 use ahash::AHashMap;
 use std::borrow::Cow;
 

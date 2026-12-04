@@ -1,3 +1,4 @@
+// HATOS: Internal visibility changes keep raw arena access out of the public API.
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
@@ -21,12 +22,26 @@ pub(crate) fn open_confined(
     rel: &Path,
     follow: bool,
 ) -> std::io::Result<std::fs::File> {
+    open_confined_at(base, rel, follow, None)
+}
+
+// HATOS: Reuse the operation's pinned directory descriptor when supplied.
+#[cfg(unix)]
+fn open_confined_at(
+    base: &Path,
+    rel: &Path,
+    follow: bool,
+    root_fd: Option<i32>,
+) -> std::io::Result<std::fs::File> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    if follow {
-        return std::fs::File::open(base.join(rel));
-    }
-    let mut directory = std::fs::File::open(base)?;
+    let root = if root_fd.is_none() {
+        Some(std::fs::File::open(base)?)
+    } else {
+        None
+    };
+    let mut directory = None;
+    let mut dir_fd = root_fd.unwrap_or_else(|| root.as_ref().unwrap().as_raw_fd());
     let mut components = rel.components().peekable();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
@@ -45,11 +60,11 @@ pub(crate) fn open_confined(
         // SAFETY: directory is an open descriptor, and name is a valid C string.
         let fd = unsafe {
             libc::openat(
-                directory.as_raw_fd(),
+                dir_fd,
                 name.as_ptr(),
                 libc::O_RDONLY
                     | libc::O_CLOEXEC
-                    | libc::O_NOFOLLOW
+                    | if follow { 0 } else { libc::O_NOFOLLOW }
                     | libc::O_NONBLOCK
                     | directory_flag,
             )
@@ -68,8 +83,10 @@ pub(crate) fn open_confined(
             }
             return Ok(file);
         }
-        directory = file;
+        dir_fd = file.as_raw_fd();
+        directory = Some(file);
     }
+    drop(directory);
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
         "empty path",
@@ -564,13 +581,27 @@ impl FileItem {
     // HATOS: The descriptor walk enforces the picker policy at read time.
     pub(crate) fn read_trimmed_into_buf(
         &self,
-        _base_fd: i32,
+        base_fd: i32,
         base_path: &Path,
         arena: ArenaPtr,
         _path_buf: &mut [u8; PATH_BUF_SIZE],
         buf: &mut [u8],
     ) -> usize {
-        let Some(mut file) = self.open_for_search(arena, base_path, None) else {
+        let mut path_buf = [0u8; PATH_BUF_SIZE];
+        let rel = self.path.read_to_buf(arena, &mut path_buf);
+        #[cfg(unix)]
+        let opened = open_confined_at(
+            base_path,
+            Path::new(rel),
+            self.follow_symlinks,
+            (base_fd >= 0).then_some(base_fd),
+        );
+        #[cfg(not(unix))]
+        let opened = {
+            let _ = base_fd;
+            open_confined(base_path, Path::new(rel), self.follow_symlinks)
+        };
+        let Ok(mut file) = opened else {
             return 0;
         };
         let mut filled = 0;
@@ -778,6 +809,7 @@ impl FileItem {
         &self,
         _arena: ArenaPtr,
         _base_path: &Path,
+        _base_dir: Option<&std::fs::File>,
         _budget: &ContentCacheBudget,
     ) -> Option<&[u8]> {
         None
@@ -791,6 +823,7 @@ impl FileItem {
         &self,
         arena: ArenaPtr,
         base_path: &Path,
+        base_dir: Option<&std::fs::File>,
         budget: &ContentCacheBudget,
     ) -> Option<&[u8]> {
         if let Some(content) = self.cached_content() {
@@ -811,7 +844,7 @@ impl FileItem {
         }
 
         // HATOS: Do not cache data read through a replaced symlink.
-        let file = self.open_for_search(arena, base_path, None)?;
+        let file = self.open_for_search(arena, base_path, base_dir)?;
         // SAFETY: the mmap is backed by the kernel page cache and reflects
         // file updates; the only risk is SIGBUS on a concurrent truncate,
         // which the watcher mitigates by invalidating on modification.
@@ -850,7 +883,7 @@ impl FileItem {
             // Fast path: persistent cache hit (zero-copy). Safe here because
             // grep callers hold the picker read lock for the lifetime of the
             // returned slice — see [`Self::get_cached_content`] safety note.
-            if let Some(cached) = self.get_cached_content(arena, base_path, budget) {
+            if let Some(cached) = self.get_cached_content(arena, base_path, base_dir, budget) {
                 return Some(cached);
             }
         }
@@ -883,11 +916,26 @@ impl FileItem {
         &self,
         arena: ArenaPtr,
         base_path: &Path,
-        _base_dir: Option<&std::fs::File>,
+        base_dir: Option<&std::fs::File>,
     ) -> Option<std::fs::File> {
         let mut path_buf = [0u8; PATH_BUF_SIZE];
         let rel = self.path.read_to_buf(arena, &mut path_buf);
-        open_confined(base_path, Path::new(rel), self.follow_symlinks).ok()
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            open_confined_at(
+                base_path,
+                Path::new(rel),
+                self.follow_symlinks,
+                base_dir.map(AsRawFd::as_raw_fd),
+            )
+            .ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = base_dir;
+            open_confined(base_path, Path::new(rel), self.follow_symlinks).ok()
+        }
     }
 }
 
@@ -1165,6 +1213,50 @@ mod content_cache_budget_tests {
         std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
         assert!(open_confined(root.path(), rel, false).is_err());
         assert!(open_confined(root.path(), Path::new("../file"), false).is_err());
+    }
+
+    // HATOS: An operation remains anchored after the configured path is replaced.
+    #[cfg(unix)]
+    #[test]
+    fn confined_open_uses_pinned_root() {
+        use std::os::fd::AsRawFd;
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"original").unwrap();
+        let fd = std::fs::File::open(&root).unwrap();
+        std::fs::rename(&root, parent.path().join("old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"replacement").unwrap();
+        let mut item = FileItem::new_raw(0, 8, 0, None, false);
+        let (store, strings) = crate::simd_path::build_chunked_path_store_from_strings(
+            &["file".to_string()],
+            std::slice::from_ref(&item),
+        );
+        item.set_path(strings.into_iter().next().unwrap());
+        let arena = store.as_arena_ptr();
+        let mut scratch = [0; PATH_BUF_SIZE];
+        let mut indexed = [0; 8];
+        assert_eq!(
+            item.read_trimmed_into_buf(fd.as_raw_fd(), &root, arena, &mut scratch, &mut indexed),
+            8
+        );
+        assert_eq!(&indexed, b"original");
+        let mut buf = Vec::new();
+        let mut mmap = MmapSlot::default();
+        let budget = ContentCacheBudget::with_max_files(0);
+        assert_eq!(
+            item.get_content_for_search(&mut buf, &mut mmap, arena, &root, &budget, Some(&fd)),
+            Some(&b"original"[..])
+        );
+        for follow in [false, true] {
+            let mut content = String::new();
+            open_confined_at(&root, Path::new("file"), follow, Some(fd.as_raw_fd()))
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "original");
+        }
     }
 
     // HATOS: Non-UTF-8 root names remain valid OS paths.

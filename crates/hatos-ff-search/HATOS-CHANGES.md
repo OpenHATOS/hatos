@@ -33,3 +33,6 @@ Added: `git.rs` and `git_recency.rs` tests that build real repositories and comp
 - HATOS: Reject watcher admissions through symlinks or outside the root when symlink following is disabled; this is not a substitute for race-safe read-time confinement.
 - HATOS: Restrict raw arena APIs to the crate and require a matching picker item for public path resolution.
 - HATOS: Confine content, overlay, and binary-sniff reads using no-follow descriptor walks for each path component when symlink following is disabled; keep the policy in file snapshots.
+
+- HATOS: Remove public raw arena pointers, storage traits, and arena-consuming path accessors; use `FilePicker::file_relative_path` for checked owned paths.
+- HATOS: Preserve pinned root descriptors throughout grep and index content walks, and rebase watcher events using the configured lexical root while checking canonical containment.

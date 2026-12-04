@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 use crate::constants::MAX_INDEXABLE_FILE_SIZE;
 use ahash::AHashMap;
 use rayon::iter::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};

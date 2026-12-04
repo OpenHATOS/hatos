@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 //! # hatos-ff-search — the HATOS build of the FFF search engine
 //!
 //! **This is not upstream FFF.** It is a modified copy of the `fff-search` crate

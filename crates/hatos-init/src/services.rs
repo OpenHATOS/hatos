@@ -45,7 +45,6 @@ struct Runtime {
     notify: Option<UnixDatagram>,
     notify_path: String,
     timed_out: bool,
-    descendants: Vec<process::Descendant>,
     output: Vec<Capture>,
 }
 pub struct Manager {
@@ -80,7 +79,6 @@ impl Manager {
                                 .to_string_lossy()
                                 .into_owned(),
                             timed_out: false,
-                            descendants: Vec::new(),
                             output: Vec::new(),
                         },
                     )
@@ -391,8 +389,6 @@ impl Manager {
             if let Err(error) = process::signal_group(pid, true) {
                 eprintln!("{name} cleanup: {error}");
             }
-            process::signal_descendants(&runtime.descendants, true);
-            runtime.descendants.clear();
             runtime.pid = None;
             runtime.notify = None;
             if runtime.state == State::Stopping && !runtime.timed_out {
@@ -420,8 +416,6 @@ fn stop(runtime: &mut Runtime) {
         return;
     }
     if let Some(pid) = runtime.pid {
-        runtime.descendants = process::service_descendants(pid).unwrap_or_default();
-        process::signal_descendants(&runtime.descendants, false);
         if let Err(error) = process::signal_group(pid, false) {
             eprintln!("stop: {error}");
         }
@@ -449,9 +443,6 @@ fn advance(runtime: &mut Runtime) {
             runtime.timed_out = true;
             runtime.detail = "startup timeout".into();
         }
-    }
-    if runtime.state == State::Stopping && Instant::now() >= runtime.deadline {
-        process::signal_descendants(&runtime.descendants, true);
     }
     if runtime.state == State::Stopping
         && Instant::now() >= runtime.deadline

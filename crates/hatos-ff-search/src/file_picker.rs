@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 //! Core file picker: filesystem indexing, background watching, and fuzzy search.
 //!
 //! [`FilePicker`] is the central component of fff-search. It:
@@ -753,16 +754,31 @@ impl FFFStringStorage for &FilePicker {
 // following links is disabled. Read-time descriptor checks are still needed
 // because filesystem entries can change after this admission check.
 fn watcher_path_allowed(root: &Path, path: &Path) -> bool {
-    let (Ok(root), Ok(resolved)) = (root.canonicalize(), path.canonicalize()) else {
+    let (Ok(canonical_root), Ok(resolved)) = (
+        crate::path_utils::canonicalize(root),
+        crate::path_utils::canonicalize(path),
+    ) else {
         return false;
     };
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(&canonical_root) {
         return false;
     }
-    let Ok(relative) = path.strip_prefix(&root) else {
+    // HATOS: Windows events may use a spelling that dunce normalizes to the
+    // picker's canonical base (for example a short name or verbatim prefix).
+    #[cfg(windows)]
+    let normalized = if path.starts_with(root) {
+        None
+    } else {
+        Some(resolved.clone())
+    };
+    #[cfg(windows)]
+    let event_path = normalized.as_deref().unwrap_or(path);
+    #[cfg(not(windows))]
+    let event_path = path;
+    let Ok(relative) = event_path.strip_prefix(root) else {
         return false;
     };
-    let mut current = root;
+    let mut current = root.to_path_buf();
     for component in relative.components() {
         if !matches!(component, std::path::Component::Normal(_)) {
             return false;
@@ -2538,7 +2554,7 @@ pub(crate) fn warmup_mmaps(
             continue;
         }
 
-        let _ = file.get_cached_content(arena, base_path, budget);
+        let _ = file.get_cached_content(arena, base_path, None, budget);
 
         if budget.is_exhausted() {
             break;
@@ -2823,6 +2839,19 @@ mod tests {
         assert!(watcher_path_allowed(root.path(), &file));
         assert!(!watcher_path_allowed(root.path(), &link));
         assert!(!watcher_path_allowed(root.path(), &external));
+    }
+
+    // HATOS: Events retain a symlinked root's lexical spelling.
+    #[cfg(unix)]
+    #[test]
+    fn watcher_accepts_aliased_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let real = parent.path().join("real");
+        let alias = parent.path().join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file"), "text").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(watcher_path_allowed(&alias, &alias.join("file")));
     }
 
     // HATOS: Public path resolution rejects a foreign or cloned item.

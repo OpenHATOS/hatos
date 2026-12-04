@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 use crate::file_picker::{
     FilePickerIgnoreOptions, is_ambiguous_binary_name, is_known_binary_extension_basename,
     starts_with_binary_content,

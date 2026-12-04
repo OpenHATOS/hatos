@@ -337,13 +337,9 @@ terminates the process and follows its restart policy.
 
 Each service starts in its own process group. Stops send SIGTERM and escalate to
 SIGKILL after two seconds. When a leader exits, PID 1 kills remaining members of
-that process group and reaps adopted children. On Linux, the manager also
-snapshots service descendants from `/proc`, signals them using pidfds, and
-escalates on timeout or leader exit. This is best effort: processes can fork or
-be reparented during enumeration, and pidfd support is required. The Rust kernel
-does not expose the per-process `/proc/<pid>/stat` table, so it currently only
-cleans up the service process group. Process groups do not contain detached
-sessions; arbitrary detached processes are not guaranteed to be terminated.
+that process group and reaps adopted children. Process groups do not contain
+detached sessions; arbitrary detached processes are not guaranteed to be
+terminated. Reliable descendant cleanup requires per-service containment.
 
 The private Unix datagram endpoint for service control and the journal is
 `/run/hatos-init/control.sock`, beneath a mode-0700 directory. It handles bounded
