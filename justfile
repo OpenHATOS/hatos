@@ -214,6 +214,10 @@ smoke-rust-kernel: build-rust-kernel
 smoke-rust-mounts: build-rust-kernel build-rust-kernel-slim
     python3 scripts/smoke-rust-mounts.py
 
+# Mount and execute from an ext4 HATOS SD image in a disposable QEMU guest.
+smoke-rust-ext4-ro: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-ext4-ro.py
+
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke

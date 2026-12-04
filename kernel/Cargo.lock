@@ -76,6 +76,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-fsprobe"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-kernel"
 version = "0.1.0"
 dependencies = [
@@ -102,6 +106,9 @@ dependencies = [
 [[package]]
 name = "kernel-core"
 version = "0.1.0"
+dependencies = [
+ "hatos-fsprobe",
+]
 
 [[package]]
 name = "linked_list_allocator"

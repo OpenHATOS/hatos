@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 
+from sd_smoke_common import DATA_MOUNTS, make_image
 from smoke_common import qemu_args, ssh_base, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,46 +16,7 @@ BUILD = ROOT / "build"
 
 
 MARKER = "linux-sd-smoke"
-DATA_MOUNTS = ("/data", "/home", "/var", "/usr/local", "/etc/local")
 MOUNTINFO = "cat /proc/1/mountinfo"
-
-
-def make_image(fixture: Path, bootable: bool, generation: str = MARKER, data_label=None) -> Path:
-    marker = fixture / "generation"
-    marker.write_text(f"{generation}\n")
-    manifest = fixture / "root.list"
-    lines = ["dir /etc 755 0 0"]
-    if bootable:
-        lines = ["dir /sbin 755 0 0"]
-        for line in (BUILD / "initramfs.list").read_text().splitlines():
-            if line.startswith("file /init "):
-                line = line.replace("file /init ", "file /sbin/init ", 1)
-            if line.startswith("file /etc/resolv.conf "):
-                line = "slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0"
-            lines.append(line)
-        lines.extend(
-            f"dir {path} 755 0 0"
-            for path in [
-                "/boot", "/usr", *DATA_MOUNTS, "/usr/share", "/usr/share/hatos",
-            ]
-        )
-        lines.extend([
-            "slink /root home/root 777 0 0",
-            f"file /etc/fstab {ROOT / 'config/fstab'} 644 0 0",
-            f"file /usr/share/hatos/data-layout {ROOT / 'config/data-layout'} 644 0 0",
-        ])
-    lines.append(f"file /etc/generation {marker} 644 0 0")
-    manifest.write_text("\n".join(lines) + "\n")
-    image = fixture / "card.img"
-    build_args = [
-        "cargo", "run", "--locked", "-p", "hatos-image", "--", "build",
-        "--image", image, "--rootfs-list", manifest, "--data-layout", "config/data-layout",
-        "--boot", f"generation={marker}",
-    ]
-    if data_label is not None:
-        build_args.extend(["--data-label", data_label])
-    subprocess.run(build_args, cwd=ROOT, check=True)
-    return image
 
 
 @contextmanager
@@ -212,7 +174,7 @@ def check_shutdown(log: Path, message: str, image: Path) -> None:
 
 
 def check_persistence(fixture: Path) -> None:
-    image = make_image(fixture, True)
+    image = make_image(fixture, True, MARKER)
     options = "hatos.root=LABEL=hatos-root hatos.target=multi-user.target"
     markers = ("/home/root/proof", "/var/proof", "/usr/local/proof", "/etc/local/proof")
     with boot_image(image, BUILD / "linux-sd-write.log", options, hard_stop=True) as guest:
@@ -250,7 +212,7 @@ def check_persistence(fixture: Path) -> None:
 
 
 def check_degraded(fixture: Path) -> None:
-    image = make_image(fixture, True, data_label="missing-data")
+    image = make_image(fixture, True, MARKER, data_label="missing-data")
     log = BUILD / "linux-sd-degraded.log"
     options = "hatos.root=LABEL=hatos-root hatos.target=graphical.target"
     with boot_image(image, log, options, display=True) as guest:
@@ -291,7 +253,7 @@ if __name__ == "__main__":
             failed.mkdir()
             check_degraded(failed)
         elif options.handoff:
-            check_handoff(make_image(fixture, True))
+            check_handoff(make_image(fixture, True, MARKER))
         else:
-            with boot_image(make_image(fixture, False), BUILD / "linux-sd-smoke.log") as guest:
+            with boot_image(make_image(fixture, False, MARKER), BUILD / "linux-sd-smoke.log") as guest:
                 check_controller(guest)

@@ -1,10 +1,15 @@
 //! Filesystem backends for the vnode path walker.
 
-use super::{dev, proc, sys};
+use super::{
+    dev,
+    ext4::{Ext4Volume, node_id},
+    proc, sys,
+};
 use crate::drivers;
-use alloc::{collections::BTreeMap, string::String};
+use alloc::{collections::BTreeMap, string::String, sync::Arc};
 use kernel_core::{
     abi::{errno, file_mode},
+    ext4::Error,
     mount::{FsId, FsQuery, NodeKind, VnodeKey},
     vfs::{InodeId, MemFs, split_parent},
 };
@@ -12,6 +17,7 @@ use kernel_core::{
 pub(super) enum Backend {
     Mem(MemFs),
     LegacyData,
+    Ext4(Arc<Ext4Volume>),
     Proc,
     Sys,
     Dev,
@@ -52,8 +58,14 @@ impl Backends<'_> {
 
 impl FsQuery for Backends<'_> {
     fn lookup(&mut self, fs: FsId, dir: &VnodeKey, name: &str) -> Result<VnodeKey, i64> {
-        if let Backend::Mem(fs) = self.get(fs)? {
-            return fs.lookup_child(inode(dir)?, name).map(VnodeKey::Ino);
+        match self.get(fs)? {
+            Backend::Mem(fs) => return fs.lookup_child(inode(dir)?, name).map(VnodeKey::Ino),
+            Backend::Ext4(fs) => {
+                return fs
+                    .lookup(node_id(dir)?, name)
+                    .map(|ino| VnodeKey::Ino(ino.into()));
+            }
+            _ => (),
         }
         let key = VnodeKey::Path(child_path(path(dir)?, name));
         // The caller applies the operation to the final vnode. Traversing any
@@ -65,6 +77,7 @@ impl FsQuery for Backends<'_> {
         let mode = match self.get(fs)? {
             Backend::Mem(fs) => return fs.node_kind(inode(vnode)?),
             Backend::LegacyData => drivers::sdhost::lookup_stat(path(vnode)?)?.st_mode,
+            Backend::Ext4(fs) => fs.stat(node_id(vnode)?)?.st_mode,
             Backend::Proc => proc::kind_mode(self.bootargs, path(vnode)?)?,
             Backend::Sys => sys::stat(path(vnode)?)?.st_mode,
             Backend::Dev => dev::stat(path(vnode)?)?.st_mode,
@@ -83,6 +96,7 @@ impl FsQuery for Backends<'_> {
         match self.get(fs)? {
             Backend::Mem(fs) => fs.readlink_node(inode(vnode)?),
             Backend::LegacyData => drivers::sdhost::readlink(path(vnode)?),
+            Backend::Ext4(fs) => fs.fs.lock().readlink(node_id(vnode)?).map_err(Error::errno),
             Backend::Proc if path(vnode)? == "/self/exe" => {
                 Ok(crate::sched::with_current(|task| task.exe_path.clone())
                     .unwrap_or_else(|| "/init".into()))
@@ -92,8 +106,17 @@ impl FsQuery for Backends<'_> {
     }
 
     fn parent(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<VnodeKey, i64> {
-        if let Backend::Mem(fs) = self.get(fs)? {
-            return fs.parent_node(inode(vnode)?).map(VnodeKey::Ino);
+        match self.get(fs)? {
+            Backend::Mem(fs) => return fs.parent_node(inode(vnode)?).map(VnodeKey::Ino),
+            Backend::Ext4(fs) => {
+                return fs
+                    .fs
+                    .lock()
+                    .parent(node_id(vnode)?)
+                    .map(|ino| VnodeKey::Ino(ino.into()))
+                    .map_err(Error::errno);
+            }
+            _ => (),
         }
         let path = path(vnode)?;
         Ok(VnodeKey::Path(String::from(
@@ -104,6 +127,7 @@ impl FsQuery for Backends<'_> {
     fn path(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
         match self.get(fs)? {
             Backend::Mem(fs) => fs.node_path(inode(vnode)?),
+            Backend::Ext4(fs) => fs.path(node_id(vnode)?),
             _ => path(vnode).map(String::from),
         }
     }
