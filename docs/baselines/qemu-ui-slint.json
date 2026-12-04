@@ -1,0 +1,81 @@
+{
+  "apps": {
+    "launcher": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 194,
+      "non_black": 49145,
+      "mint_pixels": 327,
+      "light_text": 132,
+      "cold_start_ms": 887.55,
+      "focus_ms": 5.62
+    },
+    "console": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 56,
+      "non_black": 49152,
+      "mint_pixels": 18,
+      "light_text": 16,
+      "cold_start_ms": 57.43,
+      "focus_ms": 6.45
+    },
+    "notes": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 99,
+      "non_black": 49150,
+      "mint_pixels": 33,
+      "light_text": 14,
+      "cold_start_ms": 37.28,
+      "focus_ms": 6.49
+    },
+    "monitor": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 245,
+      "non_black": 49150,
+      "mint_pixels": 116,
+      "light_text": 428,
+      "cold_start_ms": 57.33,
+      "focus_ms": 6.46
+    },
+    "files": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 110,
+      "non_black": 49152,
+      "mint_pixels": 16,
+      "light_text": 49,
+      "cold_start_ms": 37.11,
+      "focus_ms": 6.45
+    },
+    "clock": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 134,
+      "non_black": 49150,
+      "mint_pixels": 63,
+      "light_text": 482,
+      "cold_start_ms": 31.83,
+      "focus_ms": 6.45
+    },
+    "about": {
+      "width": 1024,
+      "height": 768,
+      "sampled": 49152,
+      "unique_rgb565": 177,
+      "non_black": 49150,
+      "mint_pixels": 62,
+      "light_text": 659,
+      "cold_start_ms": 32.08,
+      "focus_ms": 6.42
+    }
+  }
+}

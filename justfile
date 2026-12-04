@@ -35,7 +35,11 @@ ui-snapshots:
     cargo nextest run -p hatos-ui --run-ignored only snapshots
 
 # Check userspace, kernel, and dependency licences.
-check: check-userspace check-kernel check-licenses
+check: check-userspace check-kernel check-licenses check-python
+
+# Test host-side smoke-script comparison logic.
+check-python:
+    python3 -m unittest discover -s tests -p "test_*.py"
 
 # Check dependency licence policy and its positive and negative fixtures.
 check-licenses:
@@ -296,3 +300,11 @@ build-hid-injector:
 # Build and flash the ESP32-S3 HID injector over its UART bridge (the CH340 port).
 flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": build-hid-injector
     espflash flash --chip esp32s3 --port "{{port}}" tools/esp32s3-hid-injector/target/xtensa-esp32s3-none-elf/release/esp32s3-hid-injector
+
+# Record the current Linux-kernel QEMU UI baseline.
+ui-baseline: build-linux
+    python3 scripts/smoke-launcher.py --metrics-out docs/baselines/qemu-ui-slint.json
+
+# Compare the current Linux-kernel QEMU UI with the Slint baseline.
+ui-compare: build-linux
+    python3 scripts/smoke-launcher.py --compare docs/baselines/qemu-ui-slint.json

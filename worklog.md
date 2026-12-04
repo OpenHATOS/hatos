@@ -1339,3 +1339,33 @@ Mutation checks confirmed that the former wheel and keyboard scenarios still pas
 The old 200 ms `cat` delay was a scheduling assumption, not a readiness guarantee; removing it made the original test fail on this host. The replacement waits for a foreground command's output, interrupts it, and requires a new prompt before a follow-up command. The shell fixture clears startup hooks and fixes its prompt and locale. `run_until` now has a host-time watchdog independent of virtual timer steps and waits for PTY readiness; Files parity searches use controlled completion. Removing only the browse callback's busy guard did not make the strengthened UI scenario fail because Slint's read-only input consumes Enter while busy; the observable no-new-request behavior was unchanged in that mutation. Guest behavior is unchanged by the test seam and query observation property.
 
 Validation: five consecutive `cargo nextest run -p hatos-ui --retries 0` runs passed (106 tests each; one ignored snapshot test). `just check` and `just check-no-c` passed; the latter included `hatos-ui`, Brush and coreutils. `just smoke-rust-gui` passed on QEMU (194 colors, 327 mint and 132 light-text samples). `just smoke-launcher` could not build its Linux guest: the `linux` submodule is uninitialized and `make allnoconfig` had no target, so the Linux launcher/Files smoke did not run.
+
+## 2026-12-04 — Task 6 baseline attempt (incomplete)
+
+The Rust QEMU launcher reached its first frame, but the click-driven launcher
+smoke did not launch Console and repeatedly logged USB tablet transfer errors.
+The Linux QEMU launcher sequence completed with all seven roles; the recorded
+baseline uses that kernel, following the controller's subsequent update. A
+repeat comparison failed because Monitor cold-start latency exceeded 1.5 times
+its baseline, demonstrating that the timing gate needs further investigation.
+
+Host `cargo llvm-cov nextest -p hatos-ui --summary-only` ran 106 tests (one
+skipped) and reported line coverage below 70% in `harness/snapshots.rs`
+(69.81%), `main.rs` (31.48%), and `wayland.rs` (48.09%). The latter two include
+framebuffer and Wayland runtime/event-loop paths that the current host scenarios
+do not execute. Additional meaningful coverage is still required before Task 6
+can be committed; the UI comparison needs a repeatable latency method as well.
+
+## 2026-12-04 — Task 6 controller clarification
+
+The controller accepted Linux QEMU for the UI baseline and deferred the
+sub-70% `main.rs` and `wayland.rs` runtime loops to their Task 11 rewrite.
+The earlier single-sample latency comparison failure motivated three independent
+QEMU samples and median aggregation; a latency regression now requires both a
+1.5× increase and an absolute increase above 250 ms. Pixel limits are unchanged.
+
+The snapshot exporter was exercised against a temporary directory for all app
+roles: its line coverage increased from 69.81% to 93.75%. The refreshed host
+coverage run passed 107 tests (one skipped); overall line coverage was 82.50%.
+The three-sample Linux QEMU baseline was regenerated, two independent
+`just ui-compare` runs passed, and plain `just smoke-launcher` passed.

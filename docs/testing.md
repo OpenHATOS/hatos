@@ -467,6 +467,25 @@ is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
+## Slint UI baseline
+
+Run `just ui-baseline` to build the Linux QEMU image, exercise the launcher,
+and save `docs/baselines/qemu-ui-slint.json`. Run `just ui-compare` to repeat
+that exercise and compare each app with the saved baseline. The comparison
+requires mint and light-text pixel counts within 0.6–1.6 times the baseline
+and latency fails only when it exceeds both 1.5 times the baseline and the
+baseline plus 250 ms. Each value is the median of three independent QEMU runs.
+Pixel counts sample every fourth pixel in each direction. Latencies measure
+QMP input to the compositor's serial focus marker, not display presentation;
+the launcher cold start measures QEMU launch to its first focus marker. QEMU
+host scheduling and changing clock or monitor text can affect the results.
+The Rust kernel currently reports tablet transfer errors with this click-driven
+sequence, so these recipes use the Linux fallback. The baseline is specific to
+that QEMU setup and is not a physical Pi measurement.
+
+`docs/baselines/hatos-ui-coverage-slint.txt` records host line and region
+coverage from `cargo llvm-cov nextest -p hatos-ui --summary-only`.
+
 ## Visual verification
 
 Open `build/wayland-smoke.ppm` in an image viewer. If ImageMagick is installed,
