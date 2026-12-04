@@ -70,8 +70,11 @@ extended with other crates that serve the intent.
   build panes.
 - Multi-user accounts and privilege separation. Everything stays root, as it is
   today.
-- Physical Pi validation. The FAT boot partition is laid out for it, but
-  testing on real hardware comes later.
+- Full physical Pi validation. *Revised (2026-12-04, owner decision D6 in
+  plan 1 rev 4):* plan 1 adds a guarded `just sd-flash` that writes the image to
+  a physical card, host verification of that card, and an owner-gated boot on
+  the Pi 3 B bench. Everything beyond that check (the desktop and toolchain on
+  hardware) still comes later.
 
 ## Anti-goals (failure even if it "works")
 
@@ -122,12 +125,13 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
 
 *Revised after plan review (2026-12-04):* a swap partition replaces the swap file. A file would need full allocation inside the data filesystem; a partition keeps the host image sparse and needs no first-boot setup. PID 1 and fstab find partitions by **label** (`hatos.root=LABEL=hatos-root`), because Linux's `mmcblkN` numbering depends on which controller probes first.
 
-*Revised for the Rust-kernel default (2026-12-04, plan 1 rev 3):* PR #16 made the bare-metal Rust kernel the default and Linux a fallback. The SD root must work on both. The Rust kernel had only SDHOST, an MBR parser and a FAT32 `/data`, so a prerequisite plan (`plans/2026-12-04-rust-kernel-storage.md`, plan 1a) adds block devices, ext4, a mount table with bind/move/`pivot_root`, `/proc/self/mountinfo`, and a poweroff that ends QEMU. Pending owner decisions D1–D5 are listed in plan 1 rev 3; the bullets below state the plan's recommendations:
+*Revised for the Rust-kernel default (2026-12-04, plan 1 rev 3):* PR #16 made the bare-metal Rust kernel the default and Linux a fallback. The SD root must work on both. The Rust kernel had only SDHOST, an MBR parser and a FAT32 `/data`, so a prerequisite plan (`plans/2026-12-04-rust-kernel-storage.md`, plan 1a) adds block devices, ext4, a mount table with bind/move/`pivot_root`, `/proc/self/mountinfo`, and a poweroff that ends QEMU. *Revised again (2026-12-04, plan 1 rev 4, owner decisions D1–D6):* plan 1a is now five sub-plans (index `plans/2026-12-04-rust-kernel-storage.md`), each with its own PR and QEMU gate.
 
-- ext4 on p2 and p4 is built **without a journal or metadata checksums**, from one shared feature file (D1). Host `e2fsck -p` checks p4 on the next build after an unclean stop.
+- ext4 on p2 and p4 is **journaled, with `metadata_csum`**, on both kernels (D1), from one pinned `mke2fs` profile and positive feature list with exact feature masks. The Rust kernel replays and writes the jbd2 journal; an unclean shutdown is recovered by journal replay at the next mount on either kernel. A volume with recorded errors is repaired on the host with `just sd-fsck`.
 - The root (p2) is mounted **read-only** on both kernels (D2).
-- The Rust kernel has **no swap** yet (D3); p3 is used on Linux, and the `nofail` entry is skipped on the Rust kernel. `/boot` (vfat) is mounted on Linux only.
-- The initramfs keeps the **full userspace**; only a `hatos.root=` that fails forces recovery (D5). This replaces the minimal-initramfs call in §8.
+- **Swap works on both kernels** (D3): the Rust kernel gains swap on p3 with page reclaim and a minimal OOM killer (plan 1a.5). `/boot` (vfat) is mounted on Linux only.
+- The embedded initramfs is **minimal** again (D5): PID 1, the recovery console set and `hatos-mount`. A missing or failed `hatos.root=` starts recovery `console.target`. Initramfs-only workflows (QEMU smokes, the physical Pi bench over UART/netboot) boot a separate full **test initramfs** as an external initrd.
+- A physical card can be written with the guarded `just sd-flash` and checked with `just sd-verify` (D6).
 
 - The host builds the image with a Rust host tool (MBR, FAT32, swap header) plus
   host `mke2fs -d` and `debugfs` for ext4. Host-side C tools are fine; the
@@ -145,14 +149,14 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
   line has `hatos.root=LABEL=hatos-root` (or a device path), PID 1 waits for the
   device, mounts it, moves `/dev`, `/proc`, `/sys`, and `/run` onto it, and calls
   `switch_root` in Rust. It then reloads units from the new root's
-  `/etc/hatos/units` and continues as PID 1. If `hatos.root=` is given and the root is unavailable, it boots the recovery console (`console.target`) from the initramfs, regardless of `hatos.target=`. *Revised (rev 3, D5):* without `hatos.root=`, the initramfs boots as before, honoring `hatos.target=`, so initramfs-only boots keep working for tests, recovery, and the physical Pi's UART/netboot workflow.
+  `/etc/hatos/units` and continues as PID 1. If `hatos.root=` is missing or the root is unavailable, it boots the recovery console (`console.target`) from the initramfs, regardless of `hatos.target=`. *Revised (rev 4):* the switch commits at a successful `pivot_root`; a boot-critical manifest (init, units, console binaries, fstab) is validated before it, so every earlier failure returns to the initramfs console. The full test initramfs carries a `full-system` marker and keeps today's behavior without `hatos.root=`, so tests and the Pi bench keep working (rev 3's full boot initramfs is withdrawn).
   Mounting the root is a core mount, so it fits AGENTS.md's PID 1 scope.
-- `/etc/fstab`-style mounts for `/home`, `/var`, and `/boot` come from a new
-  unit type or a small `mounts.service` running `hatos-mount`, with readiness.
-  The builder chooses the exact mechanism; core-only stays inside PID 1.
-- **Swap:** the 1 GiB swap partition (p3), enabled by the mount service.
-  Linking rustc output on 1 GiB RAM needs it. On the Rust kernel this waits
-  for a kernel memory plan (D3); until then swap works on the Linux fallback only.
+- `/etc/fstab` mounts for `/data`, its binds, `/tmp`, swap and `/boot` come
+  from `storage.service`, a oneshot running `hatos-mount`. If it fails for good,
+  PID 1 isolates `console.target`, so a GUI boot still ends at a usable console.
+  Core mounts stay inside PID 1.
+- **Swap:** the 1 GiB swap partition (p3), enabled by `storage.service` on
+  both kernels. Linking rustc output on 1 GiB RAM needs it.
 - Filesystem layout on root: `/bin` → `/usr/bin`, `/lib` (musl loader and
   ledger `.so` files), `/usr/share/hatos/apps`, `/usr/share/applications`,
   `/opt/rust`, `/etc/hatos`, `/tmp` (tmpfs), and `/root` → `/home/root`.
@@ -294,28 +298,31 @@ initramfs.
   app appear in the launcher, toolkit support matrix), and `docs/c-dependencies.md`.
   Update README, architecture, launcher, gui-wayland, testing, commands, and
   troubleshooting.
-- New checks: `just smoke-sdroot` with `-rust` and `-linux` variants (data persists across rebuilds and hard stops, swap on Linux; `just smoke-storage` already names the Rust FAT32 `/data` smoke),
+- New checks: `just smoke-sdroot` with `-rust` and `-linux` variants (data persists across rebuilds, reboots and hard stops through journal replay, swap on both kernels, recovery and the console after a storage failure; `just smoke-storage` already names the Rust FAT32 `/data` smoke), `just smoke-sdroot-interchange` (each kernel replays the other's journal), `just smoke-image-lock`, `just smoke-forwarding-sdroot`, the five plan 1a kernel gates,
   `just smoke-toolchain` (on-device `cargo new && cargo run`, plus a proc-macro
   crate), `just smoke-desktop` (a prebuilt winit acceptance app shows through
   `.desktop` and through Console, and Super returns), `just smoke-editor`
-  (open/edit/save). Existing smokes move to SD boot where relevant. They keep
-  an initramfs-only mode where they don't need the disk.
+  (open/edit/save). *Revised (plan 1 rev 4):* no existing smoke moves to SD
+  boot in plan 1. They all boot the full test initramfs as an external initrd
+  and never touch the SD image; the SD root is covered by the new smokes above.
 - Prebuilt acceptance artifacts may be cross-built on the host to keep CI time
   sane. One smoke test still proves the on-device build.
 
 ### 8. Builder's calls (made while writing the design; the owner can override)
 
-- ~~**Initramfs becomes a minimal boot stage**~~ *Superseded by plan 1 rev 3
-  (D5):* the initramfs keeps the full userspace, because the physical Pi boots
-  over UART/netboot without a HATOS SD layout and the Rust hardware smokes are
-  initramfs-only. `just run` and `just gui` boot from the SD image by default;
-  hardware smokes stay initramfs-only, and `just smoke-sdroot` covers the SD
-  root. If `hatos.root=` is given but cannot be mounted, PID 1 starts a recovery
-  shell on the console instead of the GUI. The initramfs memory is freed after
-  the root switch.
+- **Initramfs becomes a minimal boot stage** (confirmed by the owner as D5,
+  after rev 3 had briefly withdrawn it): PID 1, the recovery console and shell,
+  coreutils applets and `hatos-mount`. The full system lives only on the SD
+  root. `just run` and `just gui` boot from the SD image; QEMU smokes and the
+  physical Pi bench boot a separate full test initramfs as an external initrd.
+  If `hatos.root=` is missing or cannot be mounted, PID 1 starts a recovery
+  shell on the console instead of the GUI. After the root switch the unpacked
+  initramfs files (its RAM-filesystem allocations) are freed; on the Rust kernel
+  the compressed archive linked into the kernel image stays in memory, which is
+  why the boot archive is kept small (plan 1 records both sizes).
 - **Rebuilds and on-device changes:** `just build` rewrites the boot and root
-  partitions, so on-device edits to `/etc` and `/usr` are lost, like an
-  immutable system image. Persistent local state goes to the data partition:
+  partitions, and the root is mounted read-only (D2), so `/etc` and `/usr` cannot
+  be edited on the device at all, like an immutable system image. Persistent local state goes to the data partition:
   `/usr/local` and `/etc/local` (bind-mounted from `/var/lib/hatos`), `~/.cargo`,
   and `/home`. Cargo config overrides in `/etc/local` belong to the toolchain plan. *Unit*
   overrides from `/etc/local` are deferred: PID 1 loads units before the data
@@ -335,10 +342,15 @@ initramfs.
 1. SD image + switch_root + mounts + swap (everything else depends on it).
    Revised for the Rust-kernel default: 1a. host image builder and fstab mounter
    (plan 1 Tasks 1–2) · 1b. Rust kernel block devices, ext4 and mount table
-   (plan 1a) · 1c. SD-root boot on both kernels (plan 1 Tasks 3–7). Before step 3,
-   the owner decides D3/D4: a Rust-kernel memory and userland-compatibility plan
-   (swap, dynamic loading, file `mmap`), or toolchain and desktop features on the
-   Linux fallback only.
+   (plan 1a) · 1c. SD-root boot on both kernels (plan 1 Tasks 3–7).
+   *Revised (plan 1 rev 4):* 1a. host image builder and fstab mounter (plan 1
+   Tasks 1–2, PR A) · 1b. Rust kernel storage in five PRs: 1a.1 poweroff, block
+   devices and mount table · 1a.2 read-only ext4 · 1a.3 jbd2 journal and writable
+   ext4 · 1a.4 storage teardown · 1a.5 swap, reclaim and OOM · 1c. SD-root boot on
+   both kernels, physical card flashing (plan 1 Tasks 3–9, PR C).
+   **1d. Rust-kernel userland compatibility (prerequisite of step 3, D4):**
+   dynamic loading (`PT_INTERP`, `/lib/ld-musl-aarch64.so.1`) and file-backed
+   `mmap`. To be planned separately before step 3; not planned yet.
 2. C ledger + allowlist check (before any C enters)
 3. On-device toolchain
 4. CLI/TUI tool suite + Console terminal upgrades
@@ -349,7 +361,7 @@ Each step lands as its own PR with docs and passing checks.
 
 ## Left to the builder
 
-- Exact mount mechanism after `switch_root` (PID 1 core vs a mount service)
+- ~~Exact mount mechanism after `switch_root`~~ decided in plan 1: `storage.service` running `hatos-mount`
 - Source of guest C libraries (Alpine packages vs cross-build), recorded in the ledger
 - Which Wayland globals beyond the listed core are needed, driven by the acceptance apps
 - Final tool list after no-C and size probing
