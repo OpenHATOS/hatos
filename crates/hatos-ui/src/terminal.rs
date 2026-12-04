@@ -1,16 +1,13 @@
 //! Persistent local Brush session and VT screen for the graphical Console.
-use crate::{App, env::Env};
+use crate::{env::Env, ui::TerminalView};
 use nix::{fcntl, libc, pty};
-use slint::ComponentHandle;
 use std::{
-    cell::RefCell,
     fs::File,
     io::{self, Read, Write},
     num::NonZeroU16,
     os::{fd::AsFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    rc::Rc,
     time::Duration,
 };
 
@@ -18,12 +15,7 @@ const ROWS: NonZeroU16 = NonZeroU16::new(36).unwrap();
 const COLS: NonZeroU16 = NonZeroU16::new(96).unwrap();
 const BUFFER_SIZE: usize = 4096;
 
-thread_local! {
-    static CONSOLE: RefCell<Option<Console>> = const { RefCell::new(None) };
-}
-
-struct Console {
-    window: slint::Weak<App>,
+pub struct Console {
     session: Option<Session>,
     shell: PathBuf,
     shell_args: Vec<String>,
@@ -156,28 +148,37 @@ impl<M: Read + Write, C: ShellProcess> Drop for Session<M, C> {
 }
 
 impl Console {
-    fn start(&mut self, app: &App) {
-        app.set_cursor_visible(false);
+    pub fn new(view: &mut TerminalView, env: &Env) -> Self {
+        let mut console = Self {
+            session: None,
+            shell: env.shell.clone(),
+            shell_args: env.shell_args.clone(),
+        };
+        console.start(view);
+        console
+    }
+
+    fn start(&mut self, view: &mut TerminalView) {
+        view.cursor = None;
         match Session::start(&self.shell, &self.shell_args) {
             Ok(session) => {
                 self.session = Some(session);
-                app.set_terminal_rows(slint::ModelRc::default());
-                app.set_terminal_status("".into());
+                view.rows.clear();
+                view.status.clear();
             }
-            Err(error) => app.set_terminal_status(
-                format!("Could not start Brush: {error}. Press Enter to retry.").into(),
-            ),
+            Err(error) => {
+                view.status = format!("Could not start Brush: {error}. Press Enter to retry.");
+            }
         }
     }
 
-    fn key(&mut self, code: u16, shift: bool, control: bool) {
+    pub fn key(&mut self, view: &mut TerminalView, code: u16, shift: bool, control: bool) -> bool {
         let Some(session) = &mut self.session else {
-            if code == 28
-                && let Some(app) = self.window.upgrade()
-            {
-                self.start(&app);
+            if code == 28 {
+                self.start(view);
+                return true;
             }
-            return;
+            return false;
         };
         if let Some(bytes) = key_bytes(
             code,
@@ -186,6 +187,62 @@ impl Console {
             session.screen.screen().application_cursor(),
         ) {
             queue_input(session, &bytes);
+        }
+        false
+    }
+
+    pub fn update(&mut self, view: &mut TerminalView) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        let mut changed = false;
+        let result = session.pump(|screen| {
+            let cursor = screen
+                .cursor_visible
+                .then_some((screen.cursor_row, screen.cursor_column));
+            if cursor != view.cursor || screen.rows != view.rows {
+                view.rows.clone_from(&screen.rows);
+                view.cursor = cursor;
+                changed = true;
+            }
+        });
+        let message = match result {
+            Ok(false) => return changed,
+            Ok(true) => "Session ended. Press Enter to start a new shell.".to_owned(),
+            Err(error) => format!("Terminal I/O: {error}. Press Enter to start a new shell."),
+        };
+        self.session = None;
+        view.cursor = None;
+        view.status = message;
+        true
+    }
+
+    #[cfg(test)]
+    pub fn type_text(&mut self, text: &str) {
+        if let Some(session) = &mut self.session {
+            queue_input(session, text.as_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_output(&self, timeout: Duration) {
+        if let Some(session) = &self.session {
+            let _ = hatos_graphics::wait_for_input(&[session.master.as_fd()], timeout);
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn wait_for_input(
+        &self,
+        wayland: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<()> {
+        if let Some(session) = &self.session {
+            let timeout = poll_timeout(!session.input.is_empty(), timeout);
+            hatos_graphics::wait_for_input(&[wayland, session.master.as_fd()], timeout)
+        } else {
+            hatos_graphics::wait_for_input(&[wayland], timeout)
         }
     }
 }
@@ -272,100 +329,43 @@ fn screen_view(screen: &vt100::Screen) -> ScreenView {
     }
 }
 
-fn read_screen(session: &mut Session, app: &App) -> io::Result<bool> {
-    session.pump(|view| {
-        let rows: Vec<slint::SharedString> =
-            view.rows.iter().map(|row| row.as_str().into()).collect();
-        app.set_terminal_rows(Rc::new(slint::VecModel::from(rows)).into());
-        app.set_cursor_row(i32::from(view.cursor_row));
-        app.set_cursor_column(i32::from(view.cursor_column));
-        app.set_cursor_visible(view.cursor_visible);
-    })
-}
-
-pub fn install(app: &App, env: &Env) {
-    CONSOLE.with_borrow_mut(|slot| {
-        let mut console = Console {
-            window: app.as_weak(),
-            session: None,
-            shell: env.shell.clone(),
-            shell_args: env.shell_args.clone(),
-        };
-        console.start(app);
-        *slot = Some(console);
-    });
-}
-
-pub fn key(code: u16, shift: bool, control: bool, down: bool) -> bool {
-    CONSOLE.with_borrow_mut(|slot| {
-        if let Some(console) = slot {
-            if down {
-                console.key(code, shift, control);
-            }
-            return true;
-        }
-        false
-    })
-}
-
-#[cfg(test)]
-pub fn type_text(text: &str) {
-    CONSOLE.with_borrow_mut(|slot| {
-        if let Some(session) = slot.as_mut().and_then(|console| console.session.as_mut()) {
-            queue_input(session, text.as_bytes());
-        }
-    });
-}
-
-#[cfg(test)]
-pub fn reset() {
-    CONSOLE.with_borrow_mut(|slot| *slot = None);
-}
-
-pub fn update() {
-    CONSOLE.with_borrow_mut(|slot| {
-        let Some(console) = slot else { return };
-        let (Some(app), Some(session)) = (console.window.upgrade(), &mut console.session) else {
-            return;
-        };
-        let message = match read_screen(session, &app) {
-            Ok(false) => return,
-            Ok(true) => "Session ended. Press Enter to start a new shell.".to_owned(),
-            Err(error) => format!("Terminal I/O: {error}. Press Enter to start a new shell."),
-        };
-        console.session = None;
-        app.set_cursor_visible(false);
-        app.set_terminal_status(message.into());
-    });
-}
-
-#[cfg(test)]
-pub fn wait_for_output(timeout: Duration) {
-    CONSOLE.with_borrow(|slot| {
-        if let Some(session) = slot.as_ref().and_then(|console| console.session.as_ref()) {
-            let _ = hatos_graphics::wait_for_input(&[session.master.as_fd()], timeout);
-        } else {
-            std::thread::yield_now();
-        }
-    });
-}
-
-pub fn wait_for_input(wayland: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
-    CONSOLE.with_borrow(|slot| {
-        if let Some(session) = slot.as_ref().and_then(|console| console.session.as_ref()) {
-            let timeout = poll_timeout(!session.input.is_empty(), timeout);
-            hatos_graphics::wait_for_input(&[wayland, session.master.as_fd()], timeout)
-        } else {
-            hatos_graphics::wait_for_input(&[wayland], timeout)
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::{cell::Cell, collections::VecDeque, os::unix::process::ExitStatusExt};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        os::unix::process::ExitStatusExt,
+        rc::Rc,
+    };
+
+    #[test]
+    fn console_waits_for_wayland_with_or_without_a_pty() {
+        use crate::{
+            harness::fixture_env,
+            ui::{Mode, State},
+        };
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut env, _) = fixture_env(dir.path());
+        let mut view = State::new(Mode::Console).terminal;
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        tx.write_all(b"ready").unwrap();
+        let console = Console::new(&mut view, &env);
+        console
+            .wait_for_input(rx.as_fd(), Duration::from_millis(50))
+            .unwrap();
+        drop(console);
+
+        env.shell = dir.path().join("missing-shell");
+        let console = Console::new(&mut view, &env);
+        assert!(view.status.contains("Press Enter to retry."));
+        console
+            .wait_for_input(rx.as_fd(), Duration::from_millis(50))
+            .unwrap();
+    }
 
     struct ScriptedMaster {
         reads: VecDeque<io::Result<Vec<u8>>>,

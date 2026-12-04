@@ -17,7 +17,7 @@ Super, use QEMU's input grab or the Apps control. Ctrl+Alt+G releases a QEMU gra
 
 A tile marked `Running / PID ...` resumes that existing process. Clicking it
 again never intentionally creates a second instance. Background apps retain
-their view, terminal session, and in-memory state. Hidden Slint timers and rendering
+their view, terminal session, and in-memory state. Hidden periodic updates and rendering
 are paused until the compositor activates the app again. Only the active app receives normal
 keyboard and pointer events. The launcher retains its own scroll position.
 
@@ -35,7 +35,7 @@ keyboard and pointer events. The launcher retains its own scroll position.
 Each role is a separate `/bin/hatos-ui` process with a different `HATOS_APP_ID`.
 They share one executable and renderer implementation; they are not tabs in a
 single process, and they are not yet separately packaged application crates.
-Each gets its own Wayland connection, surface, backing buffer, Slint state,
+Each gets its own Wayland connection, surface, backing buffer, Iced state,
 and PID. All current apps run with the same guest privileges.
 
 Notes are temporary. They survive switching apps, not app exit, compositor
@@ -115,8 +115,8 @@ See [telemetry](telemetry.md).
 ## Adding an app
 
 For another built-in role, update the shared catalog, add an SVG icon, implement
-the role in the Slint view and Rust app module, and update grid content height
-and keyboard selection bounds. The current layout is intentionally fixed to
+the role in the Iced view and Rust app module. Grid rows and keyboard bounds
+follow the catalog size. The current layout is intentionally fixed to
 six apps in two columns.
 
 For a separately compiled executable, follow [creating crates](creating-crates.md),
@@ -132,7 +132,7 @@ compositor protocol contract is extended and tested.
 just smoke-launcher
 ```
 
-The test uses actual QEMU USB tablet clicks and wheel events, not direct Slint
+The test uses actual QEMU USB tablet clicks and wheel events, not direct widget
 callback calls. It launches every role, switches with Super, checks the Apps
 control, verifies distinct PIDs and one launch per app, and compares the Notes
 editor before and after switching. It also checks that background Notes does

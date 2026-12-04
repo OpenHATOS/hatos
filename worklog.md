@@ -1431,3 +1431,10 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - Mapped evdev keys and Wayland pointer events to Iced and kept the Console's VT byte sequences on the same printable US key table.
 - Iced's single-line input consumes horizontal arrows but leaves vertical arrows unhandled. The Files wrapper captures both vertical arrows while focused. The UI test checks actual Iced event statuses for all four arrows, and the keyboard shortcut filter limits launcher navigation to launcher mode.
+
+### 2026-12-04 — Iced guest cutover
+
+- Both toolkits passed all shared scenarios before removal of the Slint dependency. The non-empty Notes scenario returned no damage on an immediate second frame. The split Iced shell now serves the Wayland and direct framebuffer paths, tracking widget redraw deadlines without laying out or drawing on idle passes.
+- The host Wayland integration test starts the actual compositor protocol implementation, checks a shared RGB565 presentation, and sends evdev navigation through the compositor to the launch socket. UI line coverage measured 96.10%, including 90.61% in Wayland. `just check-no-c` compiled no C.
+- The Rust QEMU GUI smoke passed. Linux QEMU completed all three launcher workloads, including Files and Notes resume, but the first comparison rejected excess mint title pixels in three roles. Reducing the non-Console title from 32 to 29 px brought the headless Files sample from 506 to 418 mint pixels versus 285 in the saved baseline. The header and existing thresholds kept their dimensions and values.
+- Iced removed the temporary GPL-3.0-only package exceptions. Its tiny-skia dependency uses softbuffer's KMS feature to keep the Rust Wayland backend available for static guest linking. Rendering uses application-owned memory and converts only damaged regions to RGB565.

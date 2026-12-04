@@ -2,10 +2,7 @@ use std::{borrow::Cow, sync::Once};
 
 use iced_core::{Color, Font, Pixels, Rectangle, Size};
 use iced_graphics::{Viewport, damage};
-// These APIs are consumed by the upcoming UI cut-over.
-use iced_runtime as _;
 use iced_tiny_skia::Layer;
-use iced_widget as _;
 // Enables a softbuffer backend without selecting the system Wayland client.
 use softbuffer as _;
 

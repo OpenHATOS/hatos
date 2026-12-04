@@ -44,41 +44,9 @@ impl Modifiers {
     }
 }
 
-pub fn key_text(code: u16, shift: bool) -> Option<String> {
-    use slint::platform::Key;
-    let special = match code {
-        14 => Some(Key::Backspace),
-        28 => Some(Key::Return),
-        15 => Some(Key::Tab),
-        103 => Some(Key::UpArrow),
-        108 => Some(Key::DownArrow),
-        105 => Some(Key::LeftArrow),
-        106 => Some(Key::RightArrow),
-        _ => None,
-    };
-    if let Some(key) = special {
-        return Some(char::from(key).to_string());
-    }
-    crate::input::key_text(code, shift)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::key_text;
     mod positive {
-        use super::key_text;
-        #[test]
-        fn special_keys_map_to_slint_key_characters() {
-            assert_eq!(key_text(14, false).as_deref(), Some("\u{8}"));
-            assert_eq!(key_text(15, false).as_deref(), Some("\t"));
-            assert_eq!(key_text(28, false).as_deref(), Some("\n"));
-            assert_eq!(key_text(103, false).as_deref(), Some("\u{f700}"));
-            assert_eq!(key_text(108, false).as_deref(), Some("\u{f701}"));
-            assert_eq!(key_text(105, false).as_deref(), Some("\u{f702}"));
-            assert_eq!(key_text(106, false).as_deref(), Some("\u{f703}"));
-            assert_eq!(key_text(43, false).as_deref(), Some("\\"));
-            assert_eq!(key_text(43, true).as_deref(), Some("|"));
-        }
         #[test]
         fn modifier_updates_report_consumption() {
             for code in [42, 54] {

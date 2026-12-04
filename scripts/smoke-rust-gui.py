@@ -3,7 +3,7 @@
 
 Targets:
   --target qemu : Boots build/rust-kernel/Image into graphical.target under QEMU raspi3b,
-                  verifies /dev/fb0 + Wayland SCM_RIGHTS + Slint launcher startup markers,
+                  verifies /dev/fb0 + Wayland SCM_RIGHTS + Iced launcher startup markers,
                   and checks a QEMU screendump PPM for non-blank rendered HATOS UI pixels.
   --target pi3  : Queries the live Pi 3 B over OpenSSH for active graphical.target and
                   compositor.service, captures physical HDMI via the Flint capture card

@@ -703,10 +703,10 @@ mod tests {
     }
     #[test]
     fn missing_gauge_fraction_fails_instead_of_skipping_the_bar() {
-        use crate::harness::{SlintHarness, UiHarness, fixture_env};
+        use crate::harness::{IcedHarness, UiHarness, fixture_env};
         let dir = tempfile::tempdir().unwrap();
         let (env, _) = fixture_env(dir.path());
-        let mut harness = SlintHarness::start("monitor", env);
+        let mut harness = IcedHarness::start("monitor", env);
         let frame = harness.frame();
         let mut snapshot = harness.snapshot();
         snapshot.reading_fractions.clear();

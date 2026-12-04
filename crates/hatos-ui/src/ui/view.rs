@@ -125,7 +125,7 @@ fn header(state: &State) -> Element<'_, Message> {
     };
     let mut header = row![
         text(title)
-            .size(if console { 18 } else { 32 })
+            .size(if console { 18 } else { 29 })
             .color(style::MINT),
         Space::new().width(Fill)
     ]
@@ -330,7 +330,7 @@ fn block(
 mod tests {
     use super::*;
     use crate::{
-        harness::{Frame, SlintHarness, UiHarness, fixture_env, probes},
+        harness::{Frame, IcedHarness, UiHarness, fixture_env, probes},
         render::Surface,
     };
     use iced_core::{Size, Theme, mouse, renderer};
@@ -428,11 +428,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for role in ROLES {
             let (env, _) = fixture_env(dir.path());
-            let mut slint = SlintHarness::start(role, env);
+            let mut harness = IcedHarness::start(role, env);
             if role == "monitor" {
-                slint.set_gauges([0.25, 0.5, 0.0, 1.0], [true, true, false, true]);
+                harness.set_gauges([0.25, 0.5, 0.0, 1.0], [true, true, false, true]);
             }
-            let snapshot = slint.snapshot();
+            let snapshot = harness.snapshot();
             let mut state = State::new(Mode::from_role(role));
             state.app_title.clone_from(&snapshot.title);
             state.selected = snapshot.selected;

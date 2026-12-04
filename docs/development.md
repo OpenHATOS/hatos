@@ -17,12 +17,11 @@ HATOS-owned crates must set `publish = false`.
 Run `just check-licenses` to check dependencies against [deny.toml](../deny.toml);
 it is also part of `just check` and requires `cargo-deny`. The allow-list covers
 GPLv2, MIT, Apache, BSD, and other listed permissive or weak-copyleft licences.
-The GPLv3 family is excluded by owner policy; current Slint dependencies have
-temporary exceptions until the planned migration removes them. Cargo-deny
-exempts private crates (`publish = false`), not publishable third-party crates.
+The licence policy excludes the GPLv3 family. Cargo-deny exempts private
+HATOS crates (`publish = false`).
 
 The release profile defaults to size optimization, LTO, one codegen unit, symbol
-stripping, overflow checks, and abort-on-panic. The UI, compositor, and Slint
+stripping, overflow checks, and abort-on-panic. The UI, compositor, and Iced tiny-skia
 software renderer override optimization to level 3 for latency. A guest panic is not a recovery
 strategy: report expected errors and preserve PID 1's ability to supervise.
 
@@ -50,7 +49,7 @@ the ARM64 guest build. Host workspace checks need SQLite development files and
 | New command | `hatos-shell`, or a standalone packaged binary |
 | Reusable Linux measurement | `hatos-telemetry` or another library crate |
 | Launcher entries and app IDs | `hatos-apps`, UI roles, compositor launch handling |
-| Layout or view properties | Slint declaration and `hatos-ui` callbacks |
+| Layout or view properties | Iced view in `hatos-ui/src/ui/view.rs` and state transitions in `ui/state.rs` |
 | Display/input transport | UI Wayland adapter and compositor |
 | Add a service or change boot grouping | `config/units/`; [services guide](services.md) |
 | System-manager policy or core mounts | `hatos-init` and `hatos-service` |
@@ -123,9 +122,8 @@ hatos-telemetry = { path = "../hatos-telemetry" }
 ```
 
 When changing dependencies, let Cargo update the lockfile intentionally, then
-return to `--locked` builds. Keep `slint` and `slint-build` versions aligned;
-they are currently pinned together. Do not accidentally enable a desktop backend
-or native font-discovery dependency when changing GUI features.
+return to `--locked` builds. Check the pinned Iced crates together, and keep
+the guest Wayland client on its Rust backend. The renderer loads embedded fonts.
 
 The CI workflow runs `just check` with `NEXTEST_PROFILE=ci` on pull requests
 and pushes to `main`. The separate `qemu-smoke` job is advisory. `just check` generates Rust API documentation under `target/doc/`. That API

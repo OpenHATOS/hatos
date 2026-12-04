@@ -1,0 +1,450 @@
+//! Shared Iced input, model, effects and software rendering loop.
+use crate::{
+    apps,
+    display::Modifiers,
+    env::Env,
+    files, input,
+    render::Surface,
+    terminal,
+    ui::{self, Effect, Gauge, Message, Mode, State, view},
+};
+use iced_core::{
+    Event, Size, Theme, clipboard, event, keyboard, mouse, renderer, widget::operation, window,
+};
+use iced_runtime::{UserInterface, user_interface::Cache};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const VIEWPORT: Size = Size::new(1024.0, 768.0);
+const TICK: Duration = Duration::from_secs(1);
+const SEARCH_POLL: Duration = Duration::from_millis(16);
+
+pub struct Shell {
+    pub(crate) state: State,
+    surface: Surface,
+    cache: Cache,
+    cursor: mouse::Cursor,
+    pending: Vec<Event>,
+    terminal: Option<terminal::Console>,
+    sampler: hatos_telemetry::Sampler,
+    next_tick: Option<Instant>,
+    redraw_at: Option<Instant>,
+    search: Option<mpsc::Receiver<String>>,
+    update_count: u32,
+    activation: u64,
+    env: Env,
+    dirty: bool,
+    first: bool,
+}
+
+impl Shell {
+    pub fn new(role: &str) -> Self {
+        Self::with_env(role, Env::guest())
+    }
+
+    pub fn with_env(role: &str, env: Env) -> Self {
+        let mut state = State::new(Mode::from_role(role));
+        apps::install(&mut state, &env);
+        apps::update(&mut state, &env);
+        let mut sampler = hatos_telemetry::Sampler::default();
+        if state.mode == Mode::Monitor {
+            state.readings = gauges(sampler.sample());
+        }
+        if state.mode == Mode::Files {
+            files::install(&mut state, &env);
+        }
+        let terminal = (state.mode == Mode::Console)
+            .then(|| terminal::Console::new(&mut state.terminal, &env));
+        Self {
+            state,
+            surface: Surface::new(),
+            cache: Cache::default(),
+            cursor: mouse::Cursor::Unavailable,
+            pending: Vec::new(),
+            terminal,
+            sampler,
+            next_tick: None,
+            redraw_at: None,
+            search: None,
+            update_count: 0,
+            activation: 0,
+            env,
+            dirty: true,
+            first: true,
+        }
+    }
+
+    pub fn push(&mut self, event: Event) {
+        self.pending.push(event);
+    }
+
+    pub fn evdev_key(&mut self, code: u16, down: bool, modifiers: &mut Modifiers) {
+        if modifiers.update(code, down) {
+            self.push(Event::Keyboard(keyboard::Event::ModifiersChanged(
+                input::modifiers(modifiers),
+            )));
+        } else if let Some(terminal) = &mut self.terminal {
+            if down {
+                self.dirty |= terminal.key(
+                    &mut self.state.terminal,
+                    code,
+                    modifiers.shift,
+                    modifiers.control,
+                );
+            }
+        } else if let Some(event) = input::keyboard_event(code, down, modifiers) {
+            self.push(event);
+        }
+    }
+
+    pub fn poll(&mut self, now: Instant, active: bool, activation: u64) {
+        if let Some(terminal) = &mut self.terminal {
+            self.dirty |= terminal.update(&mut self.state.terminal);
+        }
+        self.dirty |= files::poll(&mut self.state, &mut self.search);
+        if active && self.redraw_at.is_some_and(|deadline| now >= deadline) {
+            self.dirty = true;
+            self.redraw_at = None;
+        }
+        if !matches!(
+            self.state.mode,
+            Mode::Launcher | Mode::Clock | Mode::Monitor
+        ) {
+            return;
+        }
+        let deadline = self.next_tick.get_or_insert(now + TICK);
+        if active && now >= *deadline {
+            *deadline = now + TICK;
+            self.dirty |= apps::update(&mut self.state, &self.env);
+            if self.state.mode == Mode::Monitor {
+                self.sample(activation);
+            }
+        }
+    }
+
+    fn sample(&mut self, activation: u64) {
+        if activation != self.activation {
+            self.sampler = hatos_telemetry::Sampler::default();
+            self.activation = activation;
+        }
+        let readings = self.sampler.sample();
+        self.update_count = self.update_count.saturating_add(1);
+        if matches!(self.update_count, 2 | 3) {
+            let report = readings
+                .iter()
+                .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.env
+                .serial_line(&format!("TELEMETRY UPDATE {}: {report}", self.update_count));
+        }
+        self.state.readings = gauges(readings);
+        self.dirty = true;
+    }
+
+    pub fn frame(&mut self) -> Vec<hatos_graphics::Rect> {
+        if !self.dirty && self.pending.is_empty() {
+            return Vec::new();
+        }
+        self.dirty = false;
+        let mode = self.state.mode;
+        let mut ui = UserInterface::build(
+            view::view(&self.state),
+            VIEWPORT,
+            std::mem::take(&mut self.cache),
+            self.surface.renderer(),
+        );
+        if std::mem::take(&mut self.first) {
+            let focus = match mode {
+                Mode::Files => Some(view::FILES_PATH),
+                Mode::Notes => Some(view::NOTES_EDITOR),
+                _ => None,
+            };
+            if let Some(id) = focus {
+                ui.operate(
+                    self.surface.renderer(),
+                    &mut operation::focusable::focus(id.into()),
+                );
+            }
+        }
+
+        let mut messages = Vec::new();
+        for event in self.pending.drain(..) {
+            match &event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    self.cursor = mouse::Cursor::Available(*position);
+                }
+                Event::Mouse(mouse::Event::CursorLeft) => self.cursor = mouse::Cursor::Unavailable,
+                _ => {}
+            }
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(&event),
+                self.cursor,
+                self.surface.renderer(),
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            if statuses == [event::Status::Ignored] {
+                if let Some(message) = input::keyboard_message(mode, &event) {
+                    messages.push(message);
+                } else if mode == Mode::Files {
+                    tab(&mut ui, self.surface.renderer(), &event);
+                }
+            }
+        }
+
+        if !messages.is_empty() {
+            self.cache = ui.into_cache();
+            let scroll = self.apply(messages);
+            ui = UserInterface::build(
+                view::view(&self.state),
+                VIEWPORT,
+                std::mem::take(&mut self.cache),
+                self.surface.renderer(),
+            );
+            if let Some(row) = scroll {
+                ui.operate(
+                    self.surface.renderer(),
+                    &mut operation::scrollable::scroll_to(
+                        view::LAUNCHER_SCROLL.into(),
+                        operation::scrollable::AbsoluteOffset {
+                            x: None,
+                            y: Some(row * view::ROW_HEIGHT),
+                        },
+                    ),
+                );
+            }
+        }
+        let now = Instant::now();
+        let (status, _) = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            self.cursor,
+            self.surface.renderer(),
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        self.redraw_at = match status {
+            iced_runtime::user_interface::State::Updated {
+                redraw_request: window::RedrawRequest::At(deadline),
+                ..
+            } => Some(deadline),
+            _ => None,
+        };
+        ui.draw(
+            self.surface.renderer(),
+            &Theme::Dark,
+            &renderer::Style::default(),
+            self.cursor,
+        );
+        self.cache = ui.into_cache();
+        self.surface.present(ui::style::BG)
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the launcher has a fixed, small catalog"
+    )]
+    fn apply(&mut self, messages: Vec<Message>) -> Option<f32> {
+        let mut scroll = None;
+        for message in messages {
+            match ui::update(&mut self.state, message) {
+                Effect::None => {}
+                Effect::Launch(id) => {
+                    self.state.launch_status = apps::request_to(&self.env.launch_socket(), id)
+                        .map_or_else(|error| error.to_string(), |()| format!("Opening {id}..."));
+                }
+                Effect::Home => {
+                    if let Err(error) = apps::request_to(&self.env.launch_socket(), "launcher") {
+                        eprintln!("launcher: {error}");
+                    }
+                }
+                Effect::NoteEdited(bytes) => {
+                    self.env.serial_line(&format!("NOTES EDIT: {bytes} bytes"));
+                }
+                Effect::Browse { path, query } => {
+                    self.search = files::start_search(&mut self.state, &self.env, &path, &query);
+                }
+                Effect::ScrollToRow(row) => scroll = Some(row as f32),
+            }
+        }
+        scroll
+    }
+
+    pub fn pixels(&self) -> &[u16] {
+        self.surface.rgb565_pixels()
+    }
+
+    pub fn next_deadline(&self, now: Instant) -> Option<Duration> {
+        self.next_tick
+            .map(|tick| tick.saturating_duration_since(now))
+            .into_iter()
+            .chain(
+                self.redraw_at
+                    .map(|deadline| deadline.saturating_duration_since(now)),
+            )
+            .chain(self.search.as_ref().map(|_| SEARCH_POLL))
+            .min()
+    }
+
+    pub fn wait_for_input(
+        &self,
+        wayland: std::os::fd::BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> std::io::Result<()> {
+        if let Some(terminal) = &self.terminal {
+            terminal.wait_for_input(wayland, timeout)
+        } else {
+            hatos_graphics::wait_for_input(&[wayland], timeout)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn type_terminal(&mut self, text: &str) -> bool {
+        if let Some(terminal) = &mut self.terminal {
+            terminal.type_text(text);
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_progress(&self, timeout: Duration) {
+        if let Some(terminal) = &self.terminal {
+            terminal.wait_for_output(timeout);
+        } else {
+            std::thread::yield_now();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_gauges(&mut self, readings: [hatos_telemetry::Reading; 4]) {
+        self.state.readings = gauges(readings);
+        self.dirty = true;
+    }
+}
+
+fn tab(
+    ui: &mut UserInterface<'_, Message, Theme, crate::render::Renderer>,
+    renderer: &crate::render::Renderer,
+    event: &Event,
+) {
+    if let Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Tab),
+        modifiers,
+        ..
+    }) = event
+    {
+        let mut change: Box<dyn operation::Operation> = if modifiers.shift() {
+            Box::new(operation::focusable::focus_previous())
+        } else {
+            Box::new(operation::focusable::focus_next())
+        };
+        loop {
+            ui.operate(renderer, change.as_mut());
+            if let operation::Outcome::Chain(next) = change.finish() {
+                change = next;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "gauge fractions are within 0..=1"
+)]
+fn gauges(readings: [hatos_telemetry::Reading; 4]) -> Vec<Gauge> {
+    readings
+        .into_iter()
+        .map(|reading| Gauge {
+            title: reading.title,
+            value: reading.value,
+            detail: reading.detail,
+            fraction: reading.fraction as f32,
+            available: reading.available,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::{fixture_env, unix_listener};
+
+    #[test]
+    fn launcher_enter_requests_selected_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let socket = unix_listener(dir.path());
+        let mut shell = Shell::with_env("launcher", env);
+        let mut modifiers = Modifiers::default();
+        shell.evdev_key(108, true, &mut modifiers);
+        shell.frame();
+        shell.evdev_key(28, true, &mut modifiers);
+        shell.frame();
+        let mut received = [0; 64];
+        let n = socket.recv(&mut received).unwrap();
+        assert_eq!(&received[..n], hatos_apps::APPS[2].id.as_bytes());
+    }
+
+    #[test]
+    fn tab_moves_focus_from_path_to_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("files", env);
+        let mut modifiers = Modifiers::default();
+        shell.evdev_key(15, true, &mut modifiers);
+        shell.evdev_key(30, true, &mut modifiers);
+        shell.frame();
+        assert_eq!(shell.state.query, "a");
+    }
+
+    #[test]
+    fn idle_shell_produces_no_damage_after_first_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("notes", env);
+        shell.state.note = iced_widget::text_editor::Content::with_text("A non-empty note");
+        assert_eq!(shell.frame(), vec![hatos_graphics::Rect::FULL]);
+        assert_eq!(shell.frame(), Vec::<hatos_graphics::Rect>::new());
+    }
+
+    #[test]
+    fn telemetry_marker_on_second_and_third_tick() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, serial) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("monitor", env);
+        let start = Instant::now();
+        for offset in 0..=4 {
+            shell.poll(start + Duration::from_secs(offset), true, 0);
+        }
+        let output = String::from_utf8(serial.borrow().clone()).unwrap();
+        let markers: Vec<_> = output.lines().collect();
+        assert_eq!(markers.len(), 2);
+        assert!(markers[0].starts_with("TELEMETRY UPDATE 2: "));
+        assert!(markers[1].starts_with("TELEMETRY UPDATE 3: "));
+    }
+
+    #[test]
+    fn search_result_arrives_through_poll() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut shell = Shell::with_env("files", env);
+        shell.apply(vec![Message::QueryEdited("gamma".into()), Message::Browse]);
+        assert!(shell.state.files_searching);
+        let end = Instant::now() + Duration::from_secs(3);
+        while shell.state.files_searching && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            shell.poll(Instant::now(), true, 0);
+        }
+        assert!(!shell.state.files_searching);
+        assert!(
+            shell.state.details.contains("beta/gamma.rs"),
+            "{}",
+            shell.state.details
+        );
+    }
+}

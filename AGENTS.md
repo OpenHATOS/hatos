@@ -4,7 +4,7 @@
 
 HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
 AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
-Wayland compositor, and a multi-app Slint GUI. Open-source crates and statically
+Wayland compositor, and a multi-app Iced GUI. Open-source crates and statically
 linked native libraries (including musl) are acceptable. The bare-metal Rust
 kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
 (`linux/`) remains clean and ready to swap back in at any time via

@@ -62,8 +62,7 @@ See [docs/testing.md](docs/testing.md).
 - New HATOS crates must set `publish = false`; cargo-deny exempts these private
   crates from dependency licence checks. The allow-list in [deny.toml](deny.toml)
   permits GPLv2, MIT, Apache, BSD and other listed licences, and excludes the
-  GPLv3 family by owner policy. Existing Slint crates have temporary exceptions
-  pending their removal. Open-source crates and static native libraries are fine
+  GPLv3 family by owner policy. Open-source crates and static native libraries are fine
   when they satisfy this policy.
 
 ## Documentation goes with code

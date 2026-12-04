@@ -1,4 +1,4 @@
-use super::{SlintHarness, UiHarness};
+use super::UiHarness;
 use super::{fixture_env, geometry::tile_rect, unix_listener};
 use std::{fs, time::Duration};
 
@@ -559,7 +559,9 @@ fn idle_second_frame_is_not_damaged<H: UiHarness>() {
     let d = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(d.path());
     let mut h = H::start("notes", env);
-    h.frame();
+    h.type_text("A non-empty note");
+    assert_eq!(h.snapshot().note, "A non-empty note");
+    assert!(h.frame().damaged);
     assert!(!h.frame().damaged);
 }
 fn state_change_damages_frame<H: UiHarness>() {
@@ -644,13 +646,13 @@ macro_rules! parity_tests {
         parity_cases!($harness; deterministic_gauge_layouts, layout_probes_hold_in_every_mode, every_mode_has_mint_and_light_text, idle_second_frame_is_not_damaged, state_change_damages_frame, monitor_starts_with_four_readings, monitor_logs_telemetry_on_ticks_2_and_3_only, monitor_pauses_while_inactive, clock_formats_proc_uptime, clock_shows_placeholder_when_uptime_unreadable, notes_typing_updates_note_and_logs_bytes, notes_backspace_edits, files_starts_with_sorted_root_listing, files_enter_in_path_lists_that_directory, files_query_runs_search, files_inputs_ignore_typing_while_searching, files_arrows_in_input_do_not_change_anything_else, about_shows_kernel_version, console_echo_round_trip, console_cursor_tracks_input, console_exit_shows_restart_status, console_enter_restarts_after_exit, console_ctrl_c_sends_etx, app_title_comes_from_catalog, home_button_requests_launcher, launcher_lists_catalog_in_order, launcher_arrows_move_in_two_column_grid, launcher_enter_sends_selected_id, launcher_space_also_launches, launcher_click_tile_launches_and_selects, launcher_status_counts_running_and_rejected, launcher_entries_refresh_on_running_change, launcher_wheel_scroll_reveals_last_row, launcher_keyboard_selection_scrolls_into_view);
     };
 }
-mod slint_tests {
-    use super::*;
-    parity_tests!(SlintHarness);
+mod iced_tests {
+    use crate::harness::IcedHarness;
+    parity_tests!(IcedHarness);
 
     #[test]
     fn layout_probes_accept_translated_frames() {
-        super::layout_probes_accept_translated_frames::<SlintHarness>();
+        super::layout_probes_accept_translated_frames::<IcedHarness>();
     }
 }
 

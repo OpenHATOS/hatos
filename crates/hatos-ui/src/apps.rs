@@ -1,7 +1,9 @@
 //! Application roles and launcher control; display transport remains in the backend.
-use crate::{App, AppEntry, env::Env};
-use slint::ComponentHandle;
-use std::{collections::BTreeMap, io, os::unix::net::UnixDatagram, path::Path, rc::Rc};
+use crate::{
+    env::Env,
+    ui::{Mode, State},
+};
+use std::{collections::BTreeMap, io, os::unix::net::UnixDatagram, path::Path};
 
 pub(crate) fn request_to(socket: &Path, id: &str) -> io::Result<()> {
     if id != "launcher" && hatos_apps::find(id).is_none() {
@@ -54,72 +56,41 @@ fn uptime_display(text: Option<&str>) -> String {
     text.and_then(parse_uptime)
         .map_or_else(|| "--:--:--".to_owned(), format_uptime)
 }
-pub fn entries(env: &Env) -> slint::ModelRc<AppEntry> {
-    let running = env.running();
-    let values: Vec<_> = hatos_apps::APPS
-        .iter()
-        .map(|app| {
-            let pid = parse_running(&running).get(app.id).copied();
-            AppEntry {
-                id: app.id.into(),
-                name: app.name.into(),
-                description: app.description.into(),
-                running: pid.is_some(),
-                pid: pid.unwrap_or_default().into(),
-            }
-        })
-        .collect();
-    Rc::new(slint::VecModel::from(values)).into()
-}
-pub fn install(app: &App, role: &str, env: &Env) {
-    app.set_mode(role.into());
-    app.set_app_title(
-        hatos_apps::find(role)
-            .map_or("Applications", |a| a.name)
-            .into(),
-    );
-    app.set_session_pid(std::process::id().to_string().into());
-    app.set_entries(entries(env));
-    let weak = app.as_weak();
-    let launch_socket = env.launch_socket();
-    app.on_launch(move |id| {
-        if let Some(app) = weak.upgrade() {
-            match request_to(&launch_socket, &id) {
-                Ok(()) => app.set_launch_status(format!("Opening {id}...").into()),
-                Err(e) => app.set_launch_status(e.to_string().into()),
-            }
-        }
-    });
-    let home_socket = env.launch_socket();
-    app.on_home(move || {
-        if let Err(e) = request_to(&home_socket, "launcher") {
-            eprintln!("launcher: {e}");
-        }
-    });
-    if role == "monitor" {
-        app.set_details("Guest readings refresh once a second.\n\nTemperature is QEMU-emulated.\nCPU and RAM are guest resources.\n/run is a 64 MiB RAM-backed filesystem.\n\nOther apps keep running while you return to the launcher.".into());
-    }
-    if role == "about" {
-        app.set_details(format!("HATOS\n\nRust userspace from PID 1\nCustom Wayland compositor and Slint apps\nOne running instance per application\n\nKernel: {}\nGuest files and notes are temporary.\n\nUse Super to return without closing an app.", env.kernel_version()).into());
-    }
-}
-pub fn update(app: &App, role: &str, env: &Env) {
-    if role == "launcher" {
-        let snapshot = env.running();
-        if app.get_running_snapshot().as_str() != snapshot {
-            app.set_entries(entries(env));
-            app.set_running_snapshot(snapshot.clone().into());
-        }
-        let running = env.running();
-        let rejected = env.rejected();
-        app.set_launch_status(launcher_status(&running, &rejected, &hatos_apps::APPS).into());
-    }
-    if role == "clock" {
-        let uptime = env.uptime();
-        app.set_big_value(uptime_display(uptime.as_deref()).into());
+pub fn install(state: &mut State, env: &Env) {
+    state.session_pid = std::process::id().to_string();
+    match state.mode {
+        Mode::Monitor => state.details = "Guest readings refresh once a second.\n\nTemperature is QEMU-emulated.\nCPU and RAM are guest resources.\n/run is a 64 MiB RAM-backed filesystem.\n\nOther apps keep running while you return to the launcher.".into(),
+        Mode::About => state.details = format!("HATOS\n\nRust userspace from PID 1\nCustom Wayland compositor and Iced apps\nOne running instance per application\n\nKernel: {}\nGuest files and notes are temporary.\n\nUse Super to return without closing an app.", env.kernel_version()),
+        _ => {}
     }
 }
 
+pub fn update(state: &mut State, env: &Env) -> bool {
+    match state.mode {
+        Mode::Launcher => {
+            let running = env.running();
+            let changed = running != state.running_snapshot;
+            if changed {
+                let pids = parse_running(&running);
+                for entry in &mut state.entries {
+                    entry.pid = pids.get(entry.id).map(|pid| (*pid).to_owned());
+                }
+            }
+            let status = launcher_status(&running, &env.rejected(), &hatos_apps::APPS);
+            let status_changed = state.launch_status != status;
+            state.running_snapshot = running;
+            state.launch_status = status;
+            changed || status_changed
+        }
+        Mode::Clock => {
+            let uptime = uptime_display(env.uptime().as_deref());
+            let changed = uptime != state.big_value;
+            state.big_value = uptime;
+            changed
+        }
+        _ => false,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

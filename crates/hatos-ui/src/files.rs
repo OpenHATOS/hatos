@@ -1,18 +1,15 @@
 //! Read-only directory browsing and background fuzzy file search.
-use crate::{App, env::Env};
-use slint::{ComponentHandle, Timer, TimerMode};
+use crate::{env::Env, ui::State};
 use std::{
     error::Error,
     fs,
     path::Path,
-    rc::Rc,
     sync::mpsc::{self, TryRecvError},
-    time::Duration,
 };
 
 const VISIBLE_RESULTS: usize = 16;
 
-fn directory(path: &str) -> String {
+fn directory(path: &Path) -> String {
     match fs::read_dir(path) {
         Ok(entries) => {
             let mut paths: Vec<_> = entries
@@ -27,7 +24,7 @@ fn directory(path: &str) -> String {
                 paths.join("\n")
             }
         }
-        Err(error) => format!("{path}: {error}"),
+        Err(error) => format!("{}: {error}", path.display()),
     }
 }
 
@@ -39,7 +36,7 @@ enum Browse {
 
 fn browse(path: &str, query: &str) -> Browse {
     if query.trim().is_empty() {
-        Browse::List(directory(path))
+        Browse::List(directory(Path::new(path)))
     } else {
         Browse::Search {
             path: path.into(),
@@ -67,65 +64,62 @@ fn spawn_search(path: String, query: String) -> std::io::Result<mpsc::Receiver<S
     Ok(receiver)
 }
 
-pub fn install(app: &App, env: &Env) {
-    let root = env.files_root.to_string_lossy();
-    app.set_files_path(root.as_ref().into());
-    app.set_details(directory(&root).into());
-    let timer = Rc::new(Timer::default());
-    let weak = app.as_weak();
-    #[cfg(test)]
-    let control = env.search_control.clone();
-    app.on_browse(move |path, query| {
-        let Some(app) = weak.upgrade() else { return };
-        if app.get_files_searching() {
-            return;
-        }
-        let (path, query) = match browse(&path, &query) {
-            Browse::List(list) => {
-                app.set_details(list.into());
-                return;
-            }
-            Browse::Search { path, query } => (path, query),
-        };
-        #[cfg(test)]
-        let controlled = control.as_ref().map(|control| {
-            let (sender, receiver) = mpsc::channel();
-            let mut control = control.borrow_mut();
-            control.requests.push((path.clone(), query.clone()));
-            control.pending.push_back(sender);
-            receiver
-        });
-        #[cfg(test)]
-        let worker = controlled.map_or_else(|| spawn_search(path, query), Ok);
-        #[cfg(not(test))]
-        let worker = spawn_search(path, query);
-        let receiver = match worker {
-            Ok(receiver) => receiver,
-            Err(error) => {
-                app.set_details(format!("Could not start search: {error}").into());
-                return;
-            }
-        };
+pub fn install(state: &mut State, env: &Env) {
+    state.path = env.files_root.to_string_lossy().into_owned();
+    state.details = directory(&env.files_root);
+}
 
-        app.set_files_searching(true);
-        app.set_details("Searching…".into());
-        let weak_timer = Rc::downgrade(&timer);
-        let weak_app = app.as_weak();
-        timer.start(TimerMode::Repeated, Duration::from_millis(60), move || {
-            let result = match receiver.try_recv() {
-                Ok(result) => result,
-                Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => "Search ended unexpectedly.".into(),
-            };
-            if let Some(app) = weak_app.upgrade() {
-                app.set_details(result.into());
-                app.set_files_searching(false);
-            }
-            if let Some(timer) = weak_timer.upgrade() {
-                timer.stop();
-            }
-        });
+pub fn start_search(
+    state: &mut State,
+    env: &Env,
+    path: &str,
+    query: &str,
+) -> Option<mpsc::Receiver<String>> {
+    let (path, query) = match browse(path, query) {
+        Browse::List(list) => {
+            state.details = list;
+            return None;
+        }
+        Browse::Search { path, query } => (path, query),
+    };
+    #[cfg(test)]
+    let controlled = env.search_control.as_ref().map(|control| {
+        let (sender, receiver) = mpsc::channel();
+        let mut control = control.borrow_mut();
+        control.requests.push((path.clone(), query.clone()));
+        control.pending.push_back(sender);
+        receiver
     });
+    #[cfg(test)]
+    let worker = controlled.map_or_else(|| spawn_search(path, query), Ok);
+    #[cfg(not(test))]
+    let worker = {
+        let _ = env;
+        spawn_search(path, query)
+    };
+    match worker {
+        Ok(receiver) => {
+            state.files_searching = true;
+            state.details = "Searching…".into();
+            Some(receiver)
+        }
+        Err(error) => {
+            state.details = format!("Could not start search: {error}");
+            None
+        }
+    }
+}
+
+pub fn poll(state: &mut State, search: &mut Option<mpsc::Receiver<String>>) -> bool {
+    let Some(receiver) = search else { return false };
+    state.details = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return false,
+        Err(TryRecvError::Disconnected) => "Search ended unexpectedly.".into(),
+    };
+    state.files_searching = false;
+    *search = None;
+    true
 }
 
 #[cfg(test)]
@@ -171,7 +165,7 @@ mod tests {
                 .map(|i| format!("{i:02}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            assert_eq!(directory(dir.path().to_str().unwrap()), expected);
+            assert_eq!(directory(dir.path()), expected);
         }
     }
     mod negative {
@@ -189,7 +183,7 @@ mod tests {
             let file = dir.path().join("file");
             fs::write(&file, "").unwrap();
             for path in [dir.path().join("missing"), file] {
-                let text = directory(path.to_str().unwrap());
+                let text = directory(&path);
                 assert!(text.starts_with(&format!("{}: ", path.display())));
                 assert!(text.len() > path.display().to_string().len() + 2);
             }
@@ -205,10 +199,7 @@ mod tests {
         #[test]
         fn an_empty_directory_has_a_message_instead_of_a_blank_listing() {
             let dir = tempfile::tempdir().unwrap();
-            assert_eq!(
-                directory(dir.path().to_str().unwrap()),
-                "Directory is empty."
-            );
+            assert_eq!(directory(dir.path()), "Directory is empty.");
         }
     }
 }

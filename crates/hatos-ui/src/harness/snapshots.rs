@@ -42,17 +42,17 @@ fn ppm_encodes_rgb565_and_rejects_wrong_size() {
     assert!(write_ppm(&path, &frame).is_err());
 }
 fn export_snapshots(root: &Path) -> io::Result<()> {
-    use super::{SlintHarness, UiHarness, fixture_env};
+    use super::{IcedHarness, UiHarness, fixture_env};
     std::fs::create_dir_all(root)?;
     for role in std::iter::once("launcher").chain(hatos_apps::APPS.iter().map(|a| a.id)) {
         let dir = tempfile::tempdir()?;
         let (env, _) = fixture_env(dir.path());
-        let mut h = SlintHarness::start(role, env);
+        let mut h = IcedHarness::start(role, env);
         if role == "console" {
             assert!(super::run_until(
                 &mut h,
                 std::time::Duration::from_secs(3),
-                |s| s.cursor.is_some()
+                |s| s.terminal_rows.iter().any(|row| row.contains("hatos>"))
             ));
         }
         write_ppm(&root.join(format!("{role}.ppm")), &h.frame())?;
@@ -62,8 +62,8 @@ fn export_snapshots(root: &Path) -> io::Result<()> {
 
 #[test]
 #[ignore = "writes optional visual snapshots"]
-fn export_slint_snapshots() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/ui-snapshots/slint");
+fn export_iced_snapshots() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build/ui-snapshots/iced");
     export_snapshots(&root).unwrap();
 }
 

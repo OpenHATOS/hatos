@@ -6,7 +6,7 @@ Targets:
   --target pi3  : Stream an MP4 clip's H.264 Annex-B video + 48 kHz stereo PCM to a live
                   Raspberry Pi 3 B (`/dev/video0` + `/dev/audio`), capture HDMI frames via
                   Flint and room audio via the C920 mic, and verify animation, audio level,
-                  zero MMAL errors, and clean HDMI overlay teardown back to the Slint GUI.
+                  zero MMAL errors, and clean HDMI overlay teardown back to the Iced GUI.
 """
 
 from __future__ import annotations
@@ -346,7 +346,7 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
     if diff_mid1_mid2 < 0.02:
         raise RuntimeError(f"HDMI video appears frozen between captures (diff={diff_mid1_mid2:.3f})")
     if diff_before_after > 0.03:
-        raise RuntimeError(f"HDMI did not restore Slint launcher after close (diff={diff_before_after:.3f})")
+        raise RuntimeError(f"HDMI did not restore Iced launcher after close (diff={diff_before_after:.3f})")
     if audio_delta < 4.0:
         raise RuntimeError(
             f"C920 mic did not detect audible Crab Rave music (baseline={base_rms:.1f}, live={live_rms:.1f} dBFS)"

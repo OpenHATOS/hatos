@@ -108,7 +108,7 @@ try:
             raise RuntimeError('Missing guest reading: ' + name + ': ' + value)
     time.sleep(0.4)
     command('screendump', {'filename': str(build / 'wayland-monitor-smoke.ppm')})
-    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint terminal command roundtrip, four live System Monitor gauges')
+    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Iced terminal command roundtrip, four live System Monitor gauges')
 finally:
     if qmp is not None:
         qmp.close()

@@ -1,8 +1,8 @@
 #![allow(dead_code)] // Later characterization tasks consume the full interface.
 pub mod geometry;
-mod slint;
+mod iced;
 use crate::env::Env;
-pub use slint::SlintHarness;
+pub use iced::IcedHarness;
 use std::{cell::RefCell, fs, os::unix::net::UnixDatagram, path::Path, rc::Rc, time::Duration};
 
 pub struct Snapshot {
@@ -124,17 +124,17 @@ pub fn run_until(
     }
 }
 #[test]
-fn slint_harness_renders_a_frame() {
+fn iced_harness_renders_a_frame() {
     let dir = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(dir.path());
-    let mut harness = SlintHarness::start("launcher", env);
+    let mut harness = IcedHarness::start("launcher", env);
     assert_eq!(harness.frame().pixels.len(), 1024 * 768);
 }
 #[test]
 fn snapshot_reports_role() {
     let dir = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(dir.path());
-    let harness = SlintHarness::start("clock", env);
+    let harness = IcedHarness::start("clock", env);
     assert_eq!(harness.snapshot().mode, "clock");
 }
 
@@ -142,7 +142,7 @@ fn snapshot_reports_role() {
 fn notes_callback_reports_utf8_byte_count() {
     let dir = tempfile::tempdir().unwrap();
     let (env, serial) = fixture_env(dir.path());
-    let mut h = SlintHarness::start("notes", env);
+    let mut h = IcedHarness::start("notes", env);
     h.frame();
     h.type_text("héllo");
     assert_eq!(&*serial.borrow(), b"NOTES EDIT: 1 bytes\nNOTES EDIT: 3 bytes\nNOTES EDIT: 4 bytes\nNOTES EDIT: 5 bytes\nNOTES EDIT: 6 bytes\n");
@@ -153,7 +153,7 @@ fn telemetry_callback_writes_complete_second_and_third_markers() {
     use std::fmt::Write as _;
     let dir = tempfile::tempdir().unwrap();
     let (env, serial) = fixture_env(dir.path());
-    let mut h = SlintHarness::start("monitor", env);
+    let mut h = IcedHarness::start("monitor", env);
     h.advance(Duration::from_secs(1));
     let mut expected = String::new();
     for count in 2..=3 {
@@ -174,7 +174,7 @@ fn telemetry_callback_writes_complete_second_and_third_markers() {
 fn shell_fixture_runs_and_restarts_interactively() {
     let dir = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(dir.path());
-    let mut h = SlintHarness::start("console", env);
+    let mut h = IcedHarness::start("console", env);
     h.frame();
     h.type_text("echo $((40+2))");
     h.key(28, true);
@@ -200,7 +200,7 @@ fn shell_fixture_runs_and_restarts_interactively() {
 fn inactive_timer_pumping_resumes_on_activation() {
     let dir = tempfile::tempdir().unwrap();
     let (env, serial) = fixture_env(dir.path());
-    let mut h = SlintHarness::start("monitor", env);
+    let mut h = IcedHarness::start("monitor", env);
     h.frame();
     h.set_active(false);
     h.advance(Duration::from_secs(3));

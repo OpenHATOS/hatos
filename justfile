@@ -62,7 +62,7 @@ coverage:
     mkdir -p build/sonar
     cargo llvm-cov nextest --workspace --locked --lcov --output-path build/sonar/lcov.info
 
-# Build and verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU using the active kernel.
+# Build and verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU using the active kernel.
 smoke-gui:
     @if [ "{{kernel}}" = "linux" ]; then just smoke-wayland; else just smoke-rust-gui; fi
 
@@ -201,11 +201,11 @@ smoke-rust-ssh: build-rust-kernel
 smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
     python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"
 
-# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Slint launcher) in QEMU.
+# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Iced launcher) in QEMU.
 smoke-rust-gui: build-rust-kernel
     python3 scripts/smoke-rust-gui.py --target qemu
 
-# Verify graphical.target + Slint launcher on physical Pi 3 B HDMI via Flint capture card.
+# Verify graphical.target + Iced launcher on physical Pi 3 B HDMI via Flint capture card.
 smoke-pi3-gui host="192.168.1.91":
     python3 scripts/smoke-rust-gui.py --target pi3 --host "{{host}}" --boards
 
@@ -303,7 +303,7 @@ flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": buil
 
 # Record the current Linux-kernel QEMU UI baseline.
 ui-baseline: build-linux
-    python3 scripts/smoke-launcher.py --metrics-out docs/baselines/qemu-ui-slint.json
+    python3 scripts/smoke-launcher.py --metrics-out build/qemu-ui-current.json
 
 # Compare the current Linux-kernel QEMU UI with the Slint baseline.
 ui-compare: build-linux

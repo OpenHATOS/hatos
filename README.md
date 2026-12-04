@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Slint on Raspberry Pi 3 B" width="100%">
+    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Iced on Raspberry Pi 3 B" width="100%">
   </picture>
 </p>
 
@@ -17,7 +17,7 @@
 
 **HATOS** (the HATcher Operating System) is a Raspberry Pi 3 B operating system
 written in Rust from the bare-metal AArch64 kernel up through PID 1, a custom
-Wayland compositor, and a multi-app Slint GUI, with an optional Linux fallback.
+Wayland compositor, and a multi-app Iced GUI, with an optional Linux fallback.
 
 <p align="center">
   <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on Raspberry Pi 3 B" width="48%">
@@ -25,7 +25,7 @@ Wayland compositor, and a multi-app Slint GUI, with an optional Linux fallback.
 </p>
 
 <p align="center"><sub>
-Real frames captured from the HATOS Wayland compositor and Slint apps.
+Pre-migration frames captured from the HATOS Wayland compositor.
 </sub></p>
 
 ## ✨ Features
@@ -134,8 +134,7 @@ just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
-owner policy, with temporary exceptions for the existing Slint crates until
-the planned migration removes them. HATOS-owned crates are exempt when marked
+owner policy. HATOS-owned crates are exempt when marked
 `publish = false`; new HATOS crates must use that setting. The gate also checks
 that GPL-3.0-only is rejected and GPL-2.0-only is accepted.
 Host line coverage on main before merge commit `9b584e1` measured 84.52% on
@@ -171,7 +170,7 @@ HATOS_KERNEL=linux just run      # or: just run-linux
 HATOS_KERNEL=linux just smoke    # or: just smoke-linux
 just smoke-wayland               # Linux QEMU Wayland + keyboard smoke test
 just smoke-launcher              # Linux QEMU 6-app launcher + state smoke test
-just ui-baseline                 # Record the Linux QEMU Slint UI baseline
+just ui-baseline                 # Record the current Linux QEMU UI metrics
 just ui-compare                  # Compare Linux QEMU UI metrics with the baseline
 just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
 just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
@@ -189,7 +188,7 @@ just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```sh
 just check-no-c      # Verify guest crates and crates.io tools compile no C code
 just coverage        # Write LCOV host coverage to build/sonar/lcov.info
-just smoke-gui       # QEMU Rust kernel graphical.target + Slint screendump
+just smoke-gui       # QEMU Rust kernel graphical.target + Iced screendump
 just smoke-hid       # QEMU Rust kernel DWC2 USB HID keyboard -> compositor
 just smoke-ssh       # QEMU Rust kernel full OpenSSH, 128 KiB stdin pipe, TCP/UDP
 just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
@@ -199,7 +198,7 @@ just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
-just smoke-pi3-gui   # Pi 3 B HDMI Slint launcher via Flint capture card
+just smoke-pi3-gui   # Pi 3 B HDMI Iced launcher via Flint capture card
 just smoke-pi3-hid   # Pi 3 B ESP32-S3 USB HID + LAN9514 hotplug check
 just smoke-pi3-audio # Pi 3 B 3.5 mm PWM+DMA stereo audio via C920 mic
 just smoke-pi3-storage # Pi 3 B microSD /data persistence across real reboot
@@ -250,7 +249,7 @@ hatosctl play --video http://192.168.1.199:18082/clip.h264 --audio http://192.16
 ```
 
 When playback ends, `/dev/video0` closes its HDMI overlay cleanly and restores
-the Slint launcher underneath.
+the Iced launcher underneath.
 
 </details>
 
@@ -277,7 +276,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
-| `crates/hatos-ui` | Slint launcher and apps; experimental Iced tiny-skia renderer and views |
+| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
@@ -308,16 +307,14 @@ per app and sends input only to the foreground app. See the
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
-- The dependency licence gate temporarily permits GPL-3.0-only for the named Slint crates until the Slint-to-Iced migration removes them.
 - Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
-- The Iced tiny-skia surface, state transitions, and views are tested independently and are not yet wired into the running UI; Slint remains active. Its softbuffer KMS feature preserves the guest’s Rust Wayland client and does not open a KMS device.
-- One fullscreen 1024×768 RGB565 surface per app; Slint uses software rendering on `/dev/fb0` (while `/dev/v3d` exposes bare-metal QPU job submission)
+- One fullscreen 1024×768 RGB565 surface per app. Iced renders in software, and the compositor presents frames on `/dev/fb0`.
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
-- UI host fixtures do not verify guest boot, the physical UART, Console shell interaction, or Files browsing; use guest smoke tests for integration coverage
+- UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 
 ## Host test notes
-The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Slint harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Slint frames to `build/ui-snapshots/slint/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Iced harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Iced frames to `build/ui-snapshots/iced/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
 
 The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
 
@@ -388,8 +385,7 @@ their licenses are in `crates/hatos-ui/assets/`.
 ## 🙏 Acknowledgements
 
 - [Rust](https://www.rust-lang.org) and [smoltcp](https://github.com/smoltcp-rs/smoltcp) for the kernel and network stack
-- [Slint](https://slint.dev) for the UI toolkit and software renderer
-- [Iced](https://iced.rs) for the experimental tiny-skia render surface
+- [Iced](https://iced.rs) (MIT) for widgets, input, and tiny-skia software rendering
 - [musl libc](https://musl.libc.org) for static userspace linking
 - [QEMU](https://www.qemu.org) for Raspberry Pi 3 B emulation
 - [Linux](https://kernel.org) for the ABI reference and optional fallback kernel
