@@ -16,6 +16,7 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
+    pub const EXDEV: i64 = 18;
     pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
@@ -59,11 +60,14 @@ pub mod nr {
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
     pub const RENAMEAT: u64 = 38;
+    pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
+    pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
     pub const FTRUNCATE: u64 = 46;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
+    pub const CHROOT: u64 = 51;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
     pub const FCHOWNAT: u64 = 54;

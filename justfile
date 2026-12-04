@@ -197,6 +197,10 @@ boot-rust-kernel:
 smoke-rust-kernel: build-rust-kernel
     python3 scripts/smoke-rust-kernel.py
 
+# Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.
+smoke-rust-mounts: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-mounts.py
+
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke

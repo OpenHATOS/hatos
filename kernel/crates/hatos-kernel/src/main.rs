@@ -189,6 +189,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         &[]
     };
     let entries = vfs::init(initramfs_bytes, &full_cmdline, prepared);
+    vfs::register_legacy_data();
     kprintln!("vfs: unpacked {} initramfs entries", entries);
 
     // Initialize onboard CYW43438 Wi-Fi after VFS unpacks `/lib/firmware/brcm/*`.

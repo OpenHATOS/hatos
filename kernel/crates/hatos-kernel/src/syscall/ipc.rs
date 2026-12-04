@@ -22,10 +22,6 @@ enum AnySocket {
     Inet(Arc<SpinLock<InetSocket>>),
 }
 
-fn current_cwd() -> String {
-    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
-}
-
 fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
     let len = usize::try_from(addrlen).unwrap_or(0);
     if len <= 2 || len > 110 {
@@ -46,7 +42,15 @@ fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
     if text.is_empty() {
         return Err(-errno::EINVAL);
     }
-    Ok(normalize_path(&current_cwd(), text))
+    let directory = if text.starts_with('/') {
+        String::from("/")
+    } else {
+        sched::with_current(|task| task.cwd.clone())
+            .flatten()
+            .as_ref()
+            .map_or_else(|| Ok(String::from("/")), vfs::path_of)?
+    };
+    Ok(normalize_path(&directory, text))
 }
 
 fn write_sockaddr_un(addr_va: u64, addrlen_va: u64, path: Option<&str>) -> Result<(), i64> {
@@ -215,7 +219,7 @@ pub fn sys_bind(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
                 return err;
             }
             if let Err(err) = u.lock().bind(&path) {
-                let _ = vfs::unlink_path(&path, false);
+                let _ = vfs::unlink_path(&vfs::PathRequest::absolute(&path), false);
                 return err;
             }
             0

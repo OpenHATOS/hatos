@@ -8,10 +8,7 @@ use crate::{
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::{
-    abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc},
-    vfs::normalize_path,
-};
+use kernel_core::abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc};
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
 #[expect(
@@ -53,7 +50,9 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
-        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN => -errno::ENOSYS,
+        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN | nr::CHROOT => {
+            -errno::ENOSYS
+        }
         nr::STATFS => fs::sys_statfs(args[0], args[1]),
         nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
@@ -67,6 +66,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
         nr::READLINKAT => fs::sys_readlinkat(args[0], args[1], args[2], args[3]),
+        nr::UMOUNT2 => fs::sys_umount2(args[0], args[1]),
+        nr::PIVOT_ROOT => fs::sys_pivot_root(args[0], args[1]),
         nr::MOUNT => fs::sys_mount(args[0], args[1], args[2], args[3], args[4]),
         nr::DUP => fs::sys_dup(args[0]),
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
@@ -283,11 +284,10 @@ fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, ptid: u64, tls: u64, cti
 
 fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64, envp_va: u64) -> Result<(), i64> {
     let raw_path = uaccess::read_cstr(path_va, 4096)?;
-    let cwd = sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| "/".into());
-    let abs = normalize_path(&cwd, &raw_path);
+    let path = fs::current_path(raw_path);
     let argv = uaccess::read_cstr_array(argv_va, 64, 4096)?;
     let envp = uaccess::read_cstr_array(envp_va, 64, 4096)?;
-    sched::exec_current(frame, &abs, &argv, &envp)
+    sched::exec_current(frame, &path, &argv, &envp)
 }
 
 fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {

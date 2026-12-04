@@ -401,6 +401,11 @@ impl MountTree {
         Ok(())
     }
 
+    /// Mount IDs in the namespace, including retained detached mounts.
+    pub fn ids(&self) -> impl Iterator<Item = MountId> + '_ {
+        self.mounts.keys().copied()
+    }
+
     /// All live mount records on a filesystem, including retained detached ones.
     #[must_use]
     pub fn mounts_of(&self, fs: FsId) -> Vec<MountId> {

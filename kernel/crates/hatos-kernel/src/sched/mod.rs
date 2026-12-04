@@ -60,7 +60,8 @@ pub struct Task {
     _kernel_stack: Vec<u8>,
     pub vm: Option<Arc<IrqSpinLock<VmSpace>>>,
     pub fds: Arc<IrqSpinLock<FdTable>>,
-    pub cwd: String,
+    pub root: Option<vfs::PathRef>,
+    pub cwd: Option<vfs::PathRef>,
     pub exe_path: String,
     pub ctty: Option<u32>,
     pub pending_signals: u64,
@@ -268,6 +269,34 @@ pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> bool {
     vm.lock().retry_user_fault(fault_va, write, execute)
 }
 
+/// Replace task roots and working directories that pointed at the old namespace root.
+pub fn replace_root_paths(old_root: &kernel_core::mount::Loc, new_root: &vfs::PathRef) {
+    for task in SCHEDULER.lock().tasks.values_mut() {
+        if task
+            .root
+            .as_ref()
+            .is_some_and(|path| &path.location == old_root)
+        {
+            task.root = Some(new_root.clone());
+        }
+        if task
+            .cwd
+            .as_ref()
+            .is_some_and(|path| &path.location == old_root)
+        {
+            task.cwd = Some(new_root.clone());
+        }
+    }
+}
+
+pub fn task_root(pid: u32) -> Option<vfs::PathRef> {
+    SCHEDULER
+        .lock()
+        .tasks
+        .get(&pid)
+        .and_then(|task| task.root.clone())
+}
+
 /// Clone the current task's `FdTable` handle without holding the scheduler lock.
 #[must_use]
 pub fn current_fds() -> Option<Arc<IrqSpinLock<FdTable>>> {
@@ -309,6 +338,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     ctx.sp = frame_sp;
     ctx.gprs[11] = (child_ret_from_fork as *const () as usize) as u64;
 
+    let root = vfs::root_location().expect("PID 1 root mount");
     let mut sched = SCHEDULER.lock();
     let pid = sched.next_pid;
     sched.next_pid += 1;
@@ -324,7 +354,8 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         _kernel_stack: kernel_stack,
         vm: Some(Arc::new(IrqSpinLock::new(vm))),
         fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
-        cwd: String::from("/"),
+        cwd: Some(root.clone()),
+        root: Some(root),
         exe_path: path.to_string(),
         ctty: None,
         pending_signals: 0,
@@ -363,6 +394,7 @@ pub fn clone_current(
         inherited_group,
         inherited_session,
         parent_cred,
+        parent_root,
         parent_cwd,
         parent_exe,
         parent_ctty,
@@ -380,6 +412,7 @@ pub fn clone_current(
             parent.pgid,
             parent.sid,
             parent.cred,
+            parent.root.clone(),
             parent.cwd.clone(),
             parent.exe_path.clone(),
             parent.ctty,
@@ -455,6 +488,7 @@ pub fn clone_current(
         _kernel_stack: kernel_stack,
         vm: Some(child_vm),
         fds: child_fds,
+        root: parent_root,
         cwd: parent_cwd,
         exe_path: parent_exe,
         ctty: parent_ctty,
@@ -480,11 +514,11 @@ pub fn clone_current(
 /// Returns `-ENOENT`, `-ENOEXEC` (`-EINVAL`), or `-ENOMEM`.
 pub fn exec_current(
     frame: &mut TrapFrame,
-    abs_path: &str,
+    path: &vfs::PathRequest,
     argv: &[String],
     envp: &[String],
 ) -> Result<(), i64> {
-    let elf_bytes = vfs::read_file_bytes(abs_path)?;
+    let (elf_bytes, resolved_path) = vfs::read_exec(path)?;
     let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
     let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
     let mut random16 = [0u8; 16];
@@ -501,7 +535,7 @@ pub fn exec_current(
         fds.lock().close_cloexec();
     }
     let old_vm = with_current_mut(|task| {
-        task.exe_path = abs_path.to_string();
+        task.exe_path = resolved_path;
         task.clear_child_tid = 0;
         task.sig_frames.clear();
         let mut actions = task.sig_actions.lock();
@@ -585,6 +619,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
                     // Subthread called exit_group: convert process leader into Zombie.
                     notify_parent = Some(task.ppid);
                     task.state = TaskState::Zombie(wait_status);
+                    (task.root, task.cwd) = (None, None);
                     task.group_exit = true;
                     if let Some(vm) = task.vm.take() {
                         dropped_vms.push(vm);
@@ -594,6 +629,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
                     task.group_exit = true;
                 } else {
                     task.state = TaskState::Dead;
+                    (task.root, task.cwd) = (None, None);
                     if let Some(vm) = task.vm.take() {
                         dropped_vms.push(vm);
                     }
@@ -603,6 +639,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     }
 
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        (task.root, task.cwd) = (None, None);
         if let Some(vm) = task.vm.take() {
             dropped_vms.push(vm);
         }

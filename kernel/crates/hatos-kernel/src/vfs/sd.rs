@@ -5,6 +5,7 @@ use super::{
     open_flags, synthetic_stat,
 };
 use crate::{drivers::sdhost, sched};
+use kernel_core::mount::Loc;
 use kernel_core::procfs::{self, MMC_MAJOR, MMC_NAMES};
 
 const DEV_INO_BASE: u64 = 32;
@@ -112,7 +113,7 @@ pub(super) fn stat_sys(sub: &str) -> Result<Stat, i64> {
     Ok(sys_entry(sub)?.stat())
 }
 
-pub(super) fn open_sys(sub: &str, path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+pub(super) fn open_sys(sub: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>, i64> {
     let entry = sys_entry(sub)?;
     let stat = entry.stat();
     let file = match entry {
@@ -144,7 +145,7 @@ pub(super) fn open_sys(sub: &str, path: &str, flags: u32) -> Result<Arc<OpenFile
                 entries: listing,
                 index: 0,
                 stat,
-                abs_path: path.into(),
+                location: location.clone(),
                 backing: DirBacking::Synthetic,
             }
         }

@@ -345,14 +345,31 @@ include:
   The Rust kernel exposes the raw data read path. Journal replay,
   writable ext4, and SD-root switching are still pending.
 
-- **Mount tree in kernel-core:** `mount.rs` identifies a location by mount ID
-  and vnode. It walks paths across stacked mounts and symlinks, and models
-  bind, move, remount, lazy unmount, and the topology change for
-  `pivot_root(".", ".")`. A detached mount keeps its filesystem alive
-  until the last caller-held reference is released. The in-memory filesystem
-  uses its existing inode IDs, which survive renames. Host tests exercise
-  both parts through `just check-kernel`. The booted kernel still uses its
-  existing VFS routing and mount syscalls.
+- **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
+  mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
+  `/sys`, `/dev`, `/dev/pts`, and the legacy `/data` mount when SDHOST finds
+  one. Tasks and directory descriptors carry a mount ID and vnode.
+  In-memory vnode identities survive renames, so relative lookup and
+  `getcwd` use the directory's current location. Exec and Wi-Fi firmware
+  loading also use the walker. The synthetic handlers live in `vfs/proc.rs`,
+  `vfs/sys.rs`, and `vfs/dev.rs`. Legacy FAT32 and ext2 keep their existing
+  path-based file handles. `mount` supports procfs, sysfs, devtmpfs, devpts,
+  tmpfs with `size=` and `mode=`, ordinary and recursive binds, moves, and
+  per-mount remounts. Read-only mounts refuse writes. `MS_NOEXEC` blocks
+  executable loading. Other recognized restriction bits appear in the mount
+  tables. `umount2` returns `EBUSY` for a mounted descendant or an open
+  reference. Lazy detach removes the mount from lookup immediately, and an
+  open file or working directory keeps the backend alive.
+
+- **Root pivot:** `mount`, `umount2`, and `pivot_root` require
+  `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
+  caller is at the root of an attached mount. It moves tasks referring to
+  the old namespace root to the new one, then the caller can detach the old
+  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
+  expose the live topology. `readlink /proc/<pid>/root` reports the task's
+  root. The QEMU mount smoke exercises the switch using tmpfs. SD-root boot
+  still needs the Rust ext4 backend.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
@@ -445,6 +462,7 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
