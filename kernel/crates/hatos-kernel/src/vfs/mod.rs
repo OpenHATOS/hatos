@@ -183,6 +183,9 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
         ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
         ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
         ("tmpfs", "/run") => {
+            if vfs.mounted.contains(MountedFs::RUN) {
+                return Err(-errno::EBUSY);
+            }
             let cap =
                 kernel_core::vfs::parse_tmpfs_size(data, RUN_MAX_BYTES).unwrap_or(RUN_MAX_BYTES);
             vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
