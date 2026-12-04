@@ -73,6 +73,10 @@ customize it (for example to remove C dependencies), follow this pattern:
   device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
+- When committing, also run `git fetch origin` and check `git log HEAD..origin/main`
+  for changes on remote `main`. If there are any, merge them into the topic branch
+  (resolve conflicts, rerun the relevant checks) before pushing, and reassess plans
+  or work in progress that the new commits affect.
 
 - The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
