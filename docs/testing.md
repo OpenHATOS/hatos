@@ -139,7 +139,11 @@ runs the real `e2fsck -f -y` over a journaled directory edit (a rename in
 zeroed directory block and verifies the written-back clone with the real
 `e2fsck -fn`. The boot-partition test runs `fsck.fat -n` on a volume with
 nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
-`build/fixtures/` check to the locked file and refuses hard-link aliases.
+`build/fixtures/` check to the locked file and refuses hard-link aliases. Its
+`--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
+needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
+chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
+before p4 is written back.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes

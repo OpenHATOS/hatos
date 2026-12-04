@@ -13,14 +13,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use hatos_fsprobe::{Ext4Super, seal_superblock};
+use hatos_fsprobe::{Ext4Super, ext4_journal_super, seal_superblock};
 
 use crate::{
-    debugfs_script::check_debugfs_script,
-    ext4::run_checked_debugfs_script,
+    debugfs_script::{DebugfsScript, check_stat},
+    ext4::{debugfs_request, run_debugfs_text},
     invalid,
     lock::{ImageLock, lock_image},
     mbr::{Partition, decode_mbr},
+    probe::{PartReader, VolumeState, probe_data},
     repair::extract_range,
     sparse::{ZeroMode, copy_range},
 };
@@ -34,8 +35,9 @@ pub enum CorruptOp {
     TearSuperblock,
     /// Raise `s_blocks_count` past p4 (with a valid checksum).
     GrowBlocks,
-    /// Apply a `debugfs -w -f` script (checked against the allowlist in
-    /// [`crate::debugfs_script`]) to a bounded copy of p4 and write it back.
+    /// Apply a `debugfs -w` script (parsed against the allowlist in
+    /// [`crate::debugfs_script`] and run in normalized form) to a bounded copy
+    /// of p4, verify the copy, and only then write it back.
     DebugfsScript(PathBuf),
 }
 
@@ -165,10 +167,12 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             file.write_all_at(&backup[512..], p4.offset() + 1024 + 512)?;
         }
         CorruptOp::DebugfsScript(script) => {
-            // Read once and check against the allowlist before anything is
-            // copied; the checked text itself is what `debugfs` runs.
-            let text = fs::read_to_string(script)?;
-            check_debugfs_script(&text)?;
+            // Read once and parse against the allowlist before anything is
+            // copied; only the normalized form of the parsed commands runs.
+            let parsed = DebugfsScript::parse(&fs::read_to_string(script)?)?;
+            if parsed.opens_journal() {
+                check_journal_is_empty(file, &p4)?;
+            }
             let work = crate::repair::with_suffix_pub(
                 image,
                 &format!(".corrupt-{}.p4", std::process::id()),
@@ -176,7 +180,7 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
             // Exclusive creation: an existing name (or a link planted there) is an error.
             extract_range(file, &p4, &work)?;
             let result = (|| {
-                run_checked_debugfs_script(&text, &work)?;
+                apply_and_verify(&parsed, &work)?;
                 let edited = File::open(&work)?;
                 copy_range(&edited, 0, file, p4.offset(), p4.len(), ZeroMode::Punch)
             })();
@@ -185,4 +189,95 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
         }
     }
     file.sync_all()
+}
+
+/// The precondition of a script that opens the journal: `debugfs`'s journal
+/// writer appends to a clean, empty journal only. On a journal that needs
+/// recovery it prints `Journal needs recovery, will not add csums.` on stdout
+/// only, exits 0 and goes on.
+fn check_journal_is_empty(file: &File, p4: &Partition) -> io::Result<()> {
+    let refuse = |why: &str| {
+        invalid(format!(
+            "corrupt-for-test refuses a script with `jo`: {why}; rebuild the fixture first"
+        ))
+    };
+    if probe_data(file, p4)?.state == VolumeState::NeedsRecovery {
+        return Err(refuse(
+            "partition 4 needs recovery (a journal is outstanding or it was not unmounted)",
+        ));
+    }
+    if journal_of(file, p4.offset(), p4.len())?.start != 0 {
+        return Err(refuse("partition 4's journal is not empty"));
+    }
+    Ok(())
+}
+
+/// The journal superblock of the ext4 volume at `offset..offset + len` of `file`.
+fn journal_of(file: &File, offset: u64, len: u64) -> io::Result<hatos_fsprobe::Jbd2Super> {
+    let mut dev = PartReader { file, offset, len };
+    let mut raw = [0_u8; 1024];
+    hatos_fsprobe::ReadAt::read_exact_at_offset(&mut dev, &mut raw, 1024)?;
+    let sb = Ext4Super::parse(&raw).map_err(io::Error::other)?;
+    ext4_journal_super(&mut dev, &sb).map_err(io::Error::other)
+}
+
+/// The number of committed transactions `debugfs logdump` lists in `work`.
+fn committed_in_log(work: &Path) -> io::Result<usize> {
+    Ok(debugfs_request("logdump", work)?
+        .matches("type 2 (commit block)")
+        .count())
+}
+
+/// Run `parsed` on the plain p4 copy `work`, then check that it did what it
+/// says: every `sif` is shown by `stat`, and the journal holds exactly the
+/// transactions the script committed, with checksums when `jo -c` asked.
+/// `debugfs` reports some failures on stdout only and ignores some commands
+/// without a word, so its output alone is not trusted.
+fn apply_and_verify(parsed: &DebugfsScript, work: &Path) -> io::Result<()> {
+    let before = if parsed.opens_journal() {
+        committed_in_log(work)?
+    } else {
+        0
+    };
+    run_debugfs_text(&["-w"], &parsed.emit(), work)?;
+    let fail = |why: String| {
+        io::Error::other(format!(
+            "debugfs script check failed: {why}; nothing was written back"
+        ))
+    };
+    let expectations = parsed.inode_expectations();
+    if !expectations.is_empty() {
+        let mut script = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for (path, ..) in &expectations {
+            if seen.insert(path) {
+                script.push_str("stat ");
+                script.push_str(path);
+                script.push('\n');
+            }
+        }
+        let text = run_debugfs_text(&[], &script, work)?;
+        for (path, field, value) in &expectations {
+            let block = stat_block(&text, path);
+            check_stat(block, *field, *value).map_err(|why| fail(format!("{path}: {why}")))?;
+        }
+    }
+    if parsed.opens_journal() {
+        let after = committed_in_log(work)?;
+        let len = fs::metadata(work)?.len();
+        let journal = journal_of(&File::open(work)?, 0, len)?;
+        parsed
+            .check_journal(before, after, journal.incompat)
+            .map_err(fail)?;
+    }
+    Ok(())
+}
+
+/// The output of `stat <path>` in `text`, the stdout of a `stat` script.
+fn stat_block<'a>(text: &'a str, path: &str) -> &'a str {
+    let marker = format!("debugfs: stat {path}\n");
+    text.find(&marker).map_or("", |start| {
+        let block = &text[start + marker.len()..];
+        block.find("debugfs: ").map_or(block, |end| &block[..end])
+    })
 }

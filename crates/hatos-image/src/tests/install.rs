@@ -383,7 +383,7 @@ mod positive {
     }
 }
 
-fn journal_superblock_offset(env: &Env) -> u64 {
+pub(super) fn journal_superblock_offset(env: &Env) -> u64 {
     let p4 = env.parts[3];
     let off = p4.offset();
     let gd: [u8; 32] = peek(env.image(), off + 4096, 32).try_into().unwrap();

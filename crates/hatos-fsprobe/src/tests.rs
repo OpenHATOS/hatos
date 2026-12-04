@@ -94,6 +94,12 @@ mod positive {
         let sb = Ext4Super::parse(&superblock(&path)).unwrap();
         let mut file = File::open(&path).unwrap();
         assert_eq!(ext4_journal_incompat(&mut file, &sb).unwrap(), 0);
+        let jsb = ext4_journal_super(&mut file, &sb).unwrap();
+        assert_eq!(
+            (jsb.incompat, jsb.start),
+            (0, 0),
+            "a fresh journal is empty"
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -108,8 +114,10 @@ mod positive {
         let start = le32(iblock, 20) as usize * 4096;
         let jsb: &mut [u8; 1024] = (&mut bytes[start..start + 1024]).try_into().unwrap();
         jsb[0x28..0x2c].copy_from_slice(&0x10_u32.to_be_bytes());
+        jsb[0x1c..0x20].copy_from_slice(&5_u32.to_be_bytes());
         seal_journal_superblock(jsb);
         assert_eq!(ext4_journal_incompat(&mut bytes, &sb).unwrap(), 0x10);
+        assert_eq!(ext4_journal_super(&mut bytes, &sb).unwrap().start, 5);
         bytes[start + 0x20] ^= 1;
         assert!(matches!(
             ext4_journal_incompat(&mut bytes, &sb),

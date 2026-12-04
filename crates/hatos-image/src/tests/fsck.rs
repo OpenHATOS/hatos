@@ -533,11 +533,12 @@ mod positive {
         env.build().unwrap();
         let before = hash_of(env.image());
         let script = env.dir.path("partial.script");
-        // The first command fails (debugfs prints `Couldn't parse 'nope' for field uid.`
-        // on stderr and still exits 0); the second is a valid edit that must not be copied back.
-        fs::write(&script, "sif / uid nope\nsif / uid 1234\n").unwrap();
+        // The first command fails (debugfs prints `Value '4294967296' exceeds field uid
+        // maximum 4294967295.` on stderr and still exits 0); the second is a valid edit
+        // that must not be copied back.
+        fs::write(&script, "sif / uid 4294967296\nsif / uid 1234\n").unwrap();
         let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
-        assert!(e.to_string().contains("Couldn't parse 'nope'"), "{e}");
+        assert!(e.to_string().contains("exceeds field uid maximum"), "{e}");
         assert_eq!(hash_of(env.image()), before);
     }
 
@@ -584,6 +585,147 @@ mod positive {
         corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
         assert_ne!(hash_of(env.image()), before);
         assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  1234"));
+    }
+
+    fn no_corrupt_leftovers(env: &Env) {
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.contains(".corrupt-"))
+                .count(),
+            0
+        );
+    }
+
+    /// Append one committed transaction to the fixture's journal.
+    fn append_a_transaction(env: &Env) {
+        let data = env.dir.path("tx.bin");
+        fs::write(&data, vec![b't'; 4096]).unwrap();
+        let script = env.dir.path("tx.script");
+        fs::write(
+            &script,
+            format!("jo -c\njw -b 4000 {}\njc\n", data.display()),
+        )
+        .unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+    }
+
+    #[test]
+    fn a_journal_script_on_a_p4_needing_recovery_is_refused() {
+        // debugfs 1.47.4 prints `Journal needs recovery, will not add csums.` on
+        // stdout only for this script, exits 0, and applies the `sif`.
+        let env = env("corrupt-pending");
+        env.build().unwrap();
+        append_a_transaction(&env);
+        let file = File::open(env.image()).unwrap();
+        assert_eq!(
+            probe_data(&file, &env.parts[3]).unwrap().state,
+            VolumeState::NeedsRecovery
+        );
+        let before = hash_of(env.image());
+        let script = env.dir.path("pending.script");
+        fs::write(&script, "jo -c\njc\nsif / uid 1234\n").unwrap();
+        let e =
+            corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script.clone())).unwrap_err();
+        assert!(e.to_string().contains("needs recovery"), "{e}");
+        assert_eq!(hash_of(env.image()), before);
+        assert!(debugfs("stat /", &extract_p4(&env)).contains("User:     0"));
+        no_corrupt_leftovers(&env);
+        // Without `jo` the same edit has no journal precondition.
+        fs::write(&script, "sif / uid 1234\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        assert!(debugfs("stat /", &extract_p4(&env)).contains("User:  1234"));
+    }
+
+    #[test]
+    fn a_journal_script_on_a_journal_that_is_not_empty_is_refused() {
+        let env = env("corrupt-log-start");
+        env.build().unwrap();
+        // A clean volume whose journal superblock still names a log start.
+        let at = super::super::install::journal_superblock_offset(&env);
+        let mut jsb: [u8; 1024] = peek(env.image(), at, 1024).try_into().unwrap();
+        jsb[0x1c..0x20].copy_from_slice(&1_u32.to_be_bytes());
+        poke(env.image(), at, &jsb);
+        let before = hash_of(env.image());
+        let script = env.dir.path("log.script");
+        fs::write(&script, "jo\njc\n").unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+        assert!(e.to_string().contains("journal is not empty"), "{e}");
+        assert_eq!(hash_of(env.image()), before);
+        no_corrupt_leftovers(&env);
+    }
+
+    #[test]
+    fn a_comment_longer_than_the_debugfs_read_chunk_runs_nothing() {
+        let env = env("corrupt-long-comment");
+        env.build().unwrap();
+        // debugfs reads 8,191 bytes at a time: the comment's tail is the sentinel command.
+        let text = format!("#{}sif / uid 4321\nstat /\n", "x".repeat(8190));
+        // The sentinel does run when debugfs gets the text as written.
+        let scratch = env.dir.path("raw.p4");
+        fs::copy(extract_p4(&env), &scratch).unwrap();
+        let raw = env.dir.path("raw.script");
+        fs::write(&raw, &text).unwrap();
+        let _ = std::process::Command::new("debugfs")
+            .args(["-w", "-f"])
+            .arg(&raw)
+            .arg(&scratch)
+            .output()
+            .unwrap();
+        assert!(debugfs("stat /", &scratch).contains("User:  4321"));
+        // corrupt-for-test runs only the normalized script: `stat /`.
+        let before = hash_of(env.image());
+        let script = env.dir.path("long.script");
+        fs::write(&script, &text).unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        let stat = debugfs("stat /", &extract_p4(&env));
+        assert!(stat.contains("User:     0"), "{stat}");
+        assert_eq!(hash_of(env.image()), before, "`stat` changes nothing");
+        no_corrupt_leftovers(&env);
+    }
+
+    #[test]
+    fn a_sif_that_debugfs_silently_ignores_is_caught_after_the_run() {
+        // debugfs 1.47.4 prints nothing for `sif <0> uid 9` and changes nothing.
+        let env = env("corrupt-ignored");
+        env.build().unwrap();
+        let before = hash_of(env.image());
+        let script = env.dir.path("ignored.script");
+        fs::write(&script, "sif / uid 5\nsif <0> uid 9\n").unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap_err();
+        let e = e.to_string();
+        assert!(e.contains("<0>") && e.contains("shows no uid"), "{e}");
+        assert!(e.contains("nothing was written back"), "{e}");
+        assert_eq!(
+            hash_of(env.image()),
+            before,
+            "the valid `sif / uid 5` is not kept"
+        );
+        no_corrupt_leftovers(&env);
+    }
+
+    #[test]
+    fn verified_sif_edits_are_kept() {
+        let env = env("corrupt-sif");
+        env.build().unwrap();
+        let script = env.dir.path("sif.script");
+        fs::write(
+            &script,
+            "sif / uid 7\nsif / gid 0xffffffff\nsif / mode 040700\n\
+             sif / flags 0x80000\nsif /home links_count 4\nsif / uid 1234\n",
+        )
+        .unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        let stat = debugfs("stat /", &extract_p4(&env));
+        for want in [
+            "User:  1234",
+            "Group:    -1",
+            "Mode:  0700",
+            "Flags: 0x80000",
+        ] {
+            assert!(stat.contains(want), "{want}: {stat}");
+        }
+        assert!(debugfs("stat /home", &extract_p4(&env)).contains("Links: 4"));
     }
 
     #[test]

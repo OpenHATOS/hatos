@@ -109,14 +109,33 @@ pub fn seal_superblock(sb: &mut [u8; 1024]) {
     sb[0x3fc..].copy_from_slice(&sum.to_le_bytes());
 }
 
+/// The fields of the internal journal's superblock that HATOS reads (both
+/// big-endian on disk).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Jbd2Super {
+    /// `s_feature_incompat`.
+    pub incompat: u32,
+    /// `s_start`: the first block of the log, 0 when the journal is empty.
+    pub start: u32,
+}
+
 /// Read the internal journal's superblock `s_feature_incompat` (a big-endian
 /// field) by following inode 8's first extent from the group descriptor table.
+///
+/// # Errors
+/// As [`ext4_journal_super`].
+pub fn ext4_journal_incompat(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<u32, ProbeError> {
+    ext4_journal_super(dev, sb).map(|j| j.incompat)
+}
+
+/// Read the internal journal's superblock by following inode 8's first extent
+/// from the group descriptor table.
 ///
 /// # Errors
 /// Any [`ProbeError`]: unreadable device, a journal that is not inode 8, an
 /// extent tree deeper than one level, or a bad journal superblock magic or
 /// checksum.
-pub fn ext4_journal_incompat(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<u32, ProbeError> {
+pub fn ext4_journal_super(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<Jbd2Super, ProbeError> {
     if sb.journal_inum != JOURNAL_INODE {
         return Err(ProbeError::Unsupported(
             "ext4: journal is not the internal inode 8",
@@ -171,7 +190,10 @@ pub fn ext4_journal_incompat(dev: &mut impl ReadAt, sb: &Ext4Super) -> Result<u3
             ));
         }
     }
-    Ok(incompat)
+    Ok(Jbd2Super {
+        incompat,
+        start: be32(&jsb, 0x1c),
+    })
 }
 
 /// Recompute the checksum of a journal superblock (`csum_v2`/`csum_v3`) in place.

@@ -12,7 +12,10 @@ mod fat;
 mod swap;
 
 pub use crc32c::{crc32c, crc32c_raw};
-pub use ext4::{Ext4Super, ext4_journal_incompat, seal_journal_superblock, seal_superblock};
+pub use ext4::{
+    Ext4Super, Jbd2Super, ext4_journal_incompat, ext4_journal_super, seal_journal_superblock,
+    seal_superblock,
+};
 pub use fat::fat_label;
 pub use swap::swap_label;
 

@@ -17,7 +17,7 @@ use std::{
 
 use crate::{
     Entry, EntryKind,
-    debugfs_script::{check_debugfs_script, usage_line},
+    debugfs_script::{DebugfsScript, check_debugfs_script, usage_line},
     invalid,
     probe::{Masks, PartReader},
 };
@@ -230,7 +230,7 @@ fn debugfs_path(entry: &Entry) -> io::Result<String> {
     let text = format!("/{}", entry.path.display());
     if text
         .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '\0'))
     {
         return Err(invalid(format!(
             "path {text:?} contains characters debugfs cannot take"
@@ -358,19 +358,30 @@ pub fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<St
     debugfs_result(&run(cmd, "debugfs")?)
 }
 
-/// Check `script` against the allowlist, then run it with `debugfs -w -f -`
-/// on `image`, passing the checked text on stdin (so the file cannot change
-/// between the check and the run). Returns stdout.
+/// Parse `script` against the allowlist, then run its normalized form
+/// ([`DebugfsScript::emit`]) with `debugfs -w -f -` on `image`. The user's text
+/// never reaches `debugfs`: comments and blank lines are dropped and every
+/// line is rebuilt from the parsed command. Returns stdout.
 ///
 /// # Errors
 /// A refused line (before `debugfs` runs), or as [`run_debugfs`].
+pub fn run_checked_debugfs_script(script: &str, image: &Path) -> io::Result<String> {
+    let parsed = DebugfsScript::parse(script)?;
+    run_debugfs_text(&["-w"], &parsed.emit(), image)
+}
+
+/// Run `debugfs <flags> -f - <image>` with `text` on stdin (so no file can
+/// change between a check and the run). Returns stdout.
+///
+/// # Errors
+/// As [`run_debugfs`].
 ///
 /// # Panics
 /// Never: the child's stdin is always piped.
-pub fn run_checked_debugfs_script(script: &str, image: &Path) -> io::Result<String> {
-    check_debugfs_script(script)?;
+pub fn run_debugfs_text(flags: &[&str], text: &str, image: &Path) -> io::Result<String> {
     let mut child = Command::new("debugfs")
-        .args(["-w", "-f", "-"])
+        .args(flags)
+        .args(["-f", "-"])
         .arg(image)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -378,13 +389,24 @@ pub fn run_checked_debugfs_script(script: &str, image: &Path) -> io::Result<Stri
         .spawn()
         .map_err(|e| tool_error(e, "debugfs"))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let text = script.to_owned();
+    let text = text.to_owned();
     let writer = std::thread::spawn(move || stdin.write_all(text.as_bytes()));
     let output = child.wait_with_output()?;
     writer
         .join()
         .map_err(|_| io::Error::other("debugfs stdin writer panicked"))??;
     debugfs_result(&output)
+}
+
+/// Run the read-only request `debugfs -R <request> <image>` (for example
+/// `logdump`). Returns stdout.
+///
+/// # Errors
+/// As [`run_debugfs`].
+pub fn debugfs_request(request: &str, image: &Path) -> io::Result<String> {
+    let mut cmd = Command::new("debugfs");
+    cmd.args(["-R", request]).arg(image);
+    debugfs_result(&run(cmd, "debugfs")?)
 }
 
 fn debugfs_result(output: &Output) -> io::Result<String> {
