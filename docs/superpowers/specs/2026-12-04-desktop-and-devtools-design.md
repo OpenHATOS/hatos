@@ -137,8 +137,7 @@ C was rejected: real off-the-shelf winit apps load `libwayland-client` and
   line has `hatos.root=LABEL=hatos-root` (or a device path), PID 1 waits for the
   device, mounts it, moves `/dev`, `/proc`, `/sys`, and `/run` onto it, and calls
   `switch_root` in Rust. It then reloads units from the new root's
-  `/etc/hatos/units` and continues as PID 1. Without `hatos.root=`, or if the root is unavailable, it boots the recovery console (`console.target`) from the initramfs, regardless of `hatos.target=`; it no longer behaves as
-  today. This keeps initramfs-only boots working for tests and recovery.
+  `/etc/hatos/units` and continues as PID 1. Without `hatos.root=`, or if the root is unavailable, it boots the recovery console (`console.target`) from the initramfs, regardless of `hatos.target=`. This keeps initramfs-only boots working for tests and recovery.
   Mounting the root is a core mount, so it fits AGENTS.md's PID 1 scope.
 - `/etc/fstab`-style mounts for `/home`, `/var`, and `/boot` come from a new
   unit type or a small `mounts.service` running `hatos-mount`, with readiness.
