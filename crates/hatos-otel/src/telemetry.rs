@@ -79,6 +79,33 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct Telemetry(Option<Arc<Inner>>);
 
+fn resource_for(
+    service: &'static str,
+    app: Option<&str>,
+    config: &Config,
+    session: &SessionId,
+) -> Resource {
+    let mut attributes = vec![
+        KeyValue::new("host.name", config.instance.clone()),
+        KeyValue::new("service.name", service),
+        KeyValue::new("service.version", crate::COMMIT),
+        KeyValue::new(
+            "service.instance.id",
+            format!("{}/{}", config.instance, std::process::id()),
+        ),
+        KeyValue::new("hatos.session.id", session_to_hex(session)),
+        KeyValue::new("hatos.run", config.run.as_str()),
+        KeyValue::new("hatos.board", config.target.clone()),
+        KeyValue::new("hatos.kernel", config.kernel.clone()),
+    ];
+    if let Some(app) = app {
+        attributes.push(KeyValue::new("hatos.app", app.to_owned()));
+    }
+    Resource::builder_empty()
+        .with_attributes(attributes)
+        .build()
+}
+
 impl Telemetry {
     #[must_use]
     pub fn disabled() -> Self {
@@ -127,6 +154,19 @@ impl Telemetry {
         Self::init(service, &cmdline, crate::ids::session_from_env())
     }
 
+    /// Like [`Telemetry::init_from_proc`], tagging every reading with the app id (`hatos.app`).
+    #[must_use]
+    pub fn init_from_proc_for_app(service: &'static str, app: &str) -> Self {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        Self::init_with_tls_dir(
+            service,
+            Some(app),
+            &cmdline,
+            crate::ids::session_from_env(),
+            Path::new("/etc/hatos/syslog"),
+        )
+    }
+
     /// Like [`Telemetry::init_from_proc`] with an explicit session (the compositor makes its own).
     #[must_use]
     pub fn init_from_proc_with_session(service: &'static str, session: SessionId) -> Self {
@@ -138,11 +178,18 @@ impl Telemetry {
     /// Prints one `HATOS otel:` line to stderr when export cannot start.
     #[must_use]
     pub fn init(service: &'static str, cmdline: &str, session: Option<SessionId>) -> Self {
-        Self::init_with_tls_dir(service, cmdline, session, Path::new("/etc/hatos/syslog"))
+        Self::init_with_tls_dir(
+            service,
+            None,
+            cmdline,
+            session,
+            Path::new("/etc/hatos/syslog"),
+        )
     }
 
     pub(crate) fn init_with_tls_dir(
         service: &'static str,
+        app: Option<&str>,
         cmdline: &str,
         session: Option<SessionId>,
         tls_dir: &Path,
@@ -160,6 +207,7 @@ impl Telemetry {
         }
         match Self::build(
             service,
+            app,
             &config,
             session.unwrap_or_else(rand_bytes),
             tls_dir,
@@ -174,6 +222,7 @@ impl Telemetry {
 
     fn build(
         service: &'static str,
+        app: Option<&str>,
         config: &Config,
         session: SessionId,
         tls_dir: &Path,
@@ -195,21 +244,7 @@ impl Telemetry {
             .with_timeout(Duration::from_secs(5))
             .with_temporality(Temporality::Delta)
             .build()?;
-        let resource = Resource::builder_empty()
-            .with_attributes([
-                KeyValue::new("host.name", config.instance.clone()),
-                KeyValue::new("service.name", service),
-                KeyValue::new("service.version", crate::COMMIT),
-                KeyValue::new(
-                    "service.instance.id",
-                    format!("{}/{}", config.instance, std::process::id()),
-                ),
-                KeyValue::new("hatos.session.id", session_to_hex(&session)),
-                KeyValue::new("hatos.run", config.run.as_str()),
-                KeyValue::new("hatos.board", config.target.clone()),
-                KeyValue::new("hatos.kernel", config.kernel.clone()),
-            ])
-            .build();
+        let resource = resource_for(service, app, config, &session);
         let batch = BatchConfigBuilder::default()
             .with_max_queue_size(512)
             .with_max_export_batch_size(128)
@@ -391,6 +426,7 @@ mod init_tests {
     fn missing_tls_dir_disables() {
         let t = Telemetry::init_with_tls_dir(
             "svc",
+            None,
             "hatos.otel=127.0.0.1:4318 hatos.instance=t",
             Some([1u8; 16]),
             std::path::Path::new("/nonexistent/hatos-otel-test"),
@@ -399,9 +435,39 @@ mod init_tests {
     }
 
     #[test]
+    fn resource_carries_instance_session_and_app() {
+        let (config, _) = Config::from_cmdline(
+            "hatos.otel=1.2.3.4:4318 hatos.instance=pi3-uart0 hatos.board=pi3 hatos.run=bench",
+        )
+        .unwrap()
+        .unwrap();
+        let resource = resource_for("hatos-ui", Some("notes"), &config, &[0xab; 16]);
+        let get = |k: &'static str| {
+            resource
+                .get(&opentelemetry::Key::from_static_str(k))
+                .map(|v| v.to_string())
+        };
+        assert_eq!(get("host.name").as_deref(), Some("pi3-uart0"));
+        assert_eq!(get("service.name").as_deref(), Some("hatos-ui"));
+        assert_eq!(get("hatos.app").as_deref(), Some("notes"));
+        assert_eq!(get("hatos.board").as_deref(), Some("pi3"));
+        assert_eq!(get("hatos.run").as_deref(), Some("bench"));
+        assert_eq!(
+            get("hatos.session.id").as_deref(),
+            Some("abababababababababababababababab")
+        );
+        let without = resource_for("hatos-compositor", None, &config, &[0; 16]);
+        assert!(
+            without
+                .get(&opentelemetry::Key::from_static_str("hatos.app"))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn absent_option_disables_init() {
         let dir = tempfile::tempdir().unwrap();
-        let t = Telemetry::init_with_tls_dir("svc", "rdinit=/init", None, dir.path());
+        let t = Telemetry::init_with_tls_dir("svc", None, "rdinit=/init", None, dir.path());
         assert!(!t.is_enabled());
     }
 
@@ -416,6 +482,7 @@ mod init_tests {
             .port();
         let t = Telemetry::init_with_tls_dir(
             "svc",
+            None,
             &format!("hatos.otel=127.0.0.1:{port} hatos.instance=t"),
             Some([1u8; 16]),
             dir.path(),

@@ -5,6 +5,7 @@ mod files;
 #[cfg(test)]
 mod harness;
 mod input;
+mod latency;
 mod render;
 mod shell;
 mod terminal;

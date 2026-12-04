@@ -2919,6 +2919,7 @@ dependencies = [
  "hatos-compositor",
  "hatos-ff",
  "hatos-graphics",
+ "hatos-otel",
  "hatos-telemetry",
  "iced_core",
  "iced_graphics",

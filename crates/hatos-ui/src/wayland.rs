@@ -37,6 +37,12 @@ struct Client {
     frame: FrameState,
     modifiers: crate::display::Modifiers,
     pointer: Point,
+    telemetry: hatos_otel::Telemetry,
+    latency: crate::latency::ClientTracker,
+    /// Histogram label: the app id, leaked once at start-up.
+    app: &'static str,
+    /// The last toplevel configure activated this window; its xdg serial is a switch.
+    activating: bool,
 }
 impl Dispatch<wl_registry::WlRegistry, ()> for Client {
     fn event(
@@ -150,10 +156,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
                     )));
             }
             wl_keyboard::Event::Key {
+                serial,
                 key,
                 state: wayland_client::WEnum::Value(pressed),
                 ..
             } => {
+                if pressed == wl_keyboard::KeyState::Pressed {
+                    state.latency.key(serial, hatos_otel::monotonic_ns());
+                }
                 if let Ok(code) = u16::try_from(key) {
                     state.shell.evdev_key(
                         code,
@@ -207,6 +217,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
         if let xdg_surface::Event::Configure { serial } = event {
             surface.ack_configure(serial);
             state.configured = true;
+            if std::mem::take(&mut state.activating) {
+                state.latency.configured(serial, hatos_otel::monotonic_ns());
+            }
         }
     }
 }
@@ -224,6 +237,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
             if bump {
                 state.activation_epoch = state.activation_epoch.wrapping_add(1);
             }
+            state.activating = bump;
             if state.active != active {
                 state.shell.push(Event::Window(if active {
                     window::Event::Focused
@@ -276,15 +290,30 @@ fn run_loop(
         }
         queue.dispatch_pending(&mut state).map_err(wayland_error)?;
         let now = Instant::now();
+        let update_start_ns = hatos_otel::monotonic_ns();
         state.shell.poll(now, state.active, state.activation_epoch);
         if frame_ready(state.configured, state.frame, state.active)
             && let Some(surface) = &state.surface
         {
             let damage = state.shell.frame();
+            let render_end_ns = hatos_otel::monotonic_ns();
             if write_damage(memory, surface, state.shell.pixels(), &damage)? {
                 surface.attach(Some(buffer), 0, 0);
                 surface.commit();
                 state.frame = FrameState::InFlight;
+                let commit_ns = hatos_otel::monotonic_ns();
+                let answered = state
+                    .latency
+                    .frame(update_start_ns, render_end_ns, commit_ns);
+                crate::latency::record_frame(
+                    &state.telemetry,
+                    state.app,
+                    &answered,
+                    update_start_ns,
+                    render_end_ns,
+                    commit_ns,
+                    crate::latency::damage_pixels(&damage),
+                );
             }
         }
         connection.flush().map_err(wayland_error)?;
@@ -356,6 +385,10 @@ fn run_connected(
         frame: FrameState::Initial,
         modifiers: crate::display::Modifiers::default(),
         pointer: Point::default(),
+        telemetry: hatos_otel::Telemetry::init_from_proc_for_app("hatos-ui", app_id),
+        latency: crate::latency::ClientTracker::default(),
+        app: Box::leak(app_id.to_owned().into_boxed_str()),
+        activating: false,
     };
     queue.roundtrip(&mut state).map_err(wayland_error)?;
     let compositor = state
