@@ -24,7 +24,8 @@ import time
 import zlib
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+from rust_smoke_common import ROOT, ssh_run
 
 
 def read_ppm_rgb(path: Path) -> tuple[int, int, bytes]:
@@ -261,40 +262,6 @@ def run_qemu(timeout_s: float) -> None:
             f"launcher rendered ({metrics['unique_rgb565']} colors, "
             f"mint={metrics['mint_pixels']}, text={metrics['light_text']})"
         )
-
-
-def ssh_run(host: str, command: str) -> str:
-    key = ROOT / "build/ssh/id_ed25519"
-    known = ROOT / "build/ssh/known_hosts"
-    res = subprocess.run(
-        [
-            "ssh",
-            "-F",
-            "/dev/null",
-            "-i",
-            str(key),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "HostKeyAlias=hatos",
-            "-o",
-            f"UserKnownHostsFile={known}",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            f"hatos@{host}",
-            command,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"SSH command {command!r} failed (rc={res.returncode}): {res.stderr.strip()}")
-    return res.stdout
 
 
 def run_pi3(host: str, capture_boards: bool) -> None:

@@ -248,7 +248,7 @@ def run_qemu() -> int:
 
 
 def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: Path) -> int:
-    h264, pcm = ensure_demuxed(clip, Path("/tmp/hatos-crab"))
+    h264, pcm = ensure_demuxed(clip, ROOT / "build/crab-media")
     print(f"[smoke-video][pi3] media ready: {h264} ({h264.stat().st_size // 1024} KiB), {pcm} ({pcm.stat().st_size // 1024} KiB)")
 
     vchiq_kv = parse_kv(ssh_run(host, "cat /proc/vchiq"))
@@ -368,7 +368,7 @@ def main() -> int:
     parser.add_argument("--clip", type=Path, default=DEFAULT_CLIP)
     parser.add_argument("--seconds", type=int, default=14)
     parser.add_argument("--port", type=int, default=18082)
-    parser.add_argument("--out-dir", type=Path, default=Path("/tmp/hatos-bench/smoke-video"))
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "build/bench/smoke-video")
     args = parser.parse_args()
 
     if args.target == "qemu":

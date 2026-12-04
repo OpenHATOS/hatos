@@ -23,7 +23,8 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+from rust_smoke_common import ROOT, ssh_run
 
 
 def load_rgb(path: Path) -> tuple[int, int, bytes]:
@@ -163,40 +164,6 @@ def run_qemu(timeout_s: float) -> None:
         )
 
 
-def ssh_run(host: str, command: str) -> str:
-    key = ROOT / "build/ssh/id_ed25519"
-    known = ROOT / "build/ssh/known_hosts"
-    res = subprocess.run(
-        [
-            "ssh",
-            "-F",
-            "/dev/null",
-            "-i",
-            str(key),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "HostKeyAlias=hatos",
-            "-o",
-            f"UserKnownHostsFile={known}",
-            "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            "ConnectTimeout=10",
-            f"hatos@{host}",
-            command,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"SSH command {command!r} failed (rc={res.returncode}): {res.stderr.strip()}")
-    return res.stdout
-
-
 def hid_run(*commands: str) -> str:
     hid = ROOT / ".agents/skills/hatos-hid-injector/scripts/hid.py"
     if not hid.is_file():
@@ -234,7 +201,7 @@ def run_pi3(host: str) -> None:
     if "HATOS USB Keyboard" not in sysfs or "HATOS USB Pointer" not in sysfs:
         raise RuntimeError(f"unexpected Pi 3 B input devices:\n{sysfs}")
 
-    bench_dir = Path("/tmp/hatos-bench")
+    bench_dir = ROOT / "build/bench"
     bench_dir.mkdir(parents=True, exist_ok=True)
 
     # 2. Verify ESP32-S3 hotplug re-enumeration + return to launcher.

@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import os
 from pathlib import Path
 import re
-import select
 import subprocess
 import sys
-import time
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+from rust_smoke_common import ROOT, read_until, spawn_qemu_console
+
 AUDIO_RE = re.compile(
     r"rms=(?P<rms>-?\d+(?:\.\d+)?)\s+dBFS\s+peak=(?P<peak>-?\d+(?:\.\d+)?)\s+dBFS\s+"
     r"dominant=(?P<freq>\d+(?:\.\d+)?)\s+Hz\s+tonality=(?P<tonality>\d+)x"
@@ -19,59 +18,13 @@ AUDIO_RE = re.compile(
 
 
 def run_qemu_check() -> int:
-    image = ROOT / "build/rust-kernel/Image"
-    dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
-    if not image.is_file() or not dtb.is_file():
-        raise RuntimeError("Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first")
-
-    proc = subprocess.Popen(
-        [
-            "qemu-system-aarch64",
-            "-M",
-            "raspi3b",
-            "-m",
-            "1G",
-            "-smp",
-            "4",
-            "-kernel",
-            str(image),
-            "-dtb",
-            str(dtb),
-            "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    buf = bytearray()
-
-    def read_until(marker: bytes, timeout: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout
-        while marker not in buf:
-            if time.monotonic() > deadline:
-                raise RuntimeError(
-                    f"Timed out waiting for {marker!r}; tail={buf[-500:].decode('utf-8', 'replace')!r}"
-                )
-            r, _, _ = select.select([proc.stdout], [], [], 0.2)
-            if r:
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError("QEMU exited unexpectedly")
-                buf.extend(chunk)
-
+    proc, buf = spawn_qemu_console()
+    assert proc.stdin is not None
     try:
-        read_until(b"hatos> ", timeout=20.0)
+        read_until(proc, buf, b"hatos> ", timeout=20.0)
         proc.stdin.write(b"/bin/brush --noprofile --norc --no-config\n")
         proc.stdin.flush()
-        read_until(b"brush-", timeout=10.0)
+        read_until(proc, buf, b"brush-", timeout=10.0)
         proc.stdin.write(
             b"cat /proc/audio\n"
             b"dd if=/bin/hatosctl of=/dev/audio bs=4096 count=4\n"
@@ -79,7 +32,7 @@ def run_qemu_check() -> int:
             b"exit\n"
         )
         proc.stdin.flush()
-        read_until(b"QEMU_AUDIO_OK", timeout=15.0)
+        read_until(proc, buf, b"QEMU_AUDIO_OK", timeout=15.0)
         text = buf.decode("utf-8", "replace")
         if "ready=true" not in text:
             raise RuntimeError(f"Expected ready=true in /proc/audio output:\n{text[-600:]}")

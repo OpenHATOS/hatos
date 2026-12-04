@@ -15,64 +15,19 @@ import tempfile
 import threading
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+from rust_smoke_common import ROOT, read_until, spawn_qemu_console
 
 
 def run_qemu_check() -> int:
-    image = ROOT / "build/rust-kernel/Image"
-    dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
-    if not image.is_file() or not dtb.is_file():
-        raise RuntimeError("Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first")
-
-    proc = subprocess.Popen(
-        [
-            "qemu-system-aarch64",
-            "-M",
-            "raspi3b",
-            "-m",
-            "1G",
-            "-smp",
-            "4",
-            "-kernel",
-            str(image),
-            "-dtb",
-            str(dtb),
-            "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target",
-            "-display",
-            "none",
-            "-serial",
-            "stdio",
-            "-monitor",
-            "none",
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    proc, buf = spawn_qemu_console()
     assert proc.stdin is not None and proc.stdout is not None
-    buf = bytearray()
-
-    def read_until(marker: bytes, timeout: float = 15.0) -> None:
-        deadline = time.monotonic() + timeout
-        while marker not in buf:
-            if time.monotonic() > deadline:
-                raise RuntimeError(
-                    f"Timed out waiting for {marker!r}; tail={buf[-500:].decode('utf-8', 'replace')!r}"
-                )
-            r, _, _ = select.select([proc.stdout], [], [], 0.2)
-            if r:
-                chunk = os.read(proc.stdout.fileno(), 4096)
-                if not chunk:
-                    raise RuntimeError("QEMU exited unexpectedly")
-                buf.extend(chunk)
-
     try:
-        read_until(b"hatos> ", timeout=20.0)
+        read_until(proc, buf, b"hatos> ", timeout=20.0)
         # 1. Verify brush + coreutils + pipes + symlink resolution + SIGCHLD + waitid + uname + /proc/self/stat.
         proc.stdin.write(b"/bin/brush --noprofile --norc --no-config\n")
         proc.stdin.flush()
-        read_until(b"brush-", timeout=10.0)
+        read_until(proc, buf, b"brush-", timeout=10.0)
         proc.stdin.write(
             b"uname -sr\n"
             b"cat /proc/self/stat\n"
@@ -81,7 +36,7 @@ def run_qemu_check() -> int:
             b"exit\n"
         )
         proc.stdin.flush()
-        read_until(b"QEMU_BRUSH_PIPELINE_OK", timeout=15.0)
+        read_until(proc, buf, b"QEMU_BRUSH_PIPELINE_OK", timeout=15.0)
         # Wait for brush to exit back to hatos> before launching hatos-sshd.
         deadline_exit = time.monotonic() + 10.0
         while buf.count(b"hatos> ") < 2:
@@ -104,7 +59,7 @@ def run_qemu_check() -> int:
         # 2. Verify hatos-sshd boots cleanly on epoll + eventfd2 + loopback TCP.
         proc.stdin.write(b"/bin/hatos-sshd\n")
         proc.stdin.flush()
-        read_until(b"SSH READY: 0.0.0.0:22", timeout=10.0)
+        read_until(proc, buf, b"SSH READY: 0.0.0.0:22", timeout=10.0)
         print("PASS [qemu]: brush/coreutils pipelines, SIGCHLD/waitid, uname, /proc/self/stat, and hatos-sshd epoll startup verified!")
         return 0
     finally:

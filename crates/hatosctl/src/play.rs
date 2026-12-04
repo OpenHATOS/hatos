@@ -268,6 +268,45 @@ pub fn run_play_to(
     run_play_with_devices(args, Path::new("/dev/video0"), Path::new("/dev/audio"), out)
 }
 
+type AudioHandle = thread::JoinHandle<Result<u64, String>>;
+
+fn spawn_audio_thread(
+    audio_src: Option<MediaSource>,
+    audio_device: &Path,
+    barrier: &Arc<Barrier>,
+    max_seconds: Option<f64>,
+) -> Result<Option<AudioHandle>, Box<dyn std::error::Error>> {
+    let Some(src) = audio_src else {
+        return Ok(None);
+    };
+    let mut audio_reader = open_stream(&src)?;
+    let mut audio_dev = OpenOptions::new().write(true).open(audio_device)?;
+    let audio_barrier = Arc::clone(barrier);
+    Ok(Some(thread::spawn(move || -> Result<u64, String> {
+        let mut buf = vec![0u8; 16_384];
+        let mut total = 0u64;
+        audio_barrier.wait();
+        let start = Instant::now();
+        loop {
+            if let Some(limit) = max_seconds
+                && start.elapsed().as_secs_f64() >= limit
+            {
+                break;
+            }
+            let n = audio_reader.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            // Write every byte intact (never drop `n % 4` tail bytes after HTTP headers,
+            // which would byte-shift 16-bit s16le samples into static); `/dev/audio`
+            // reassembles 4-byte stereo frames across arbitrary write boundaries.
+            audio_dev.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            total += n as u64;
+        }
+        Ok(total)
+    })))
+}
+
 fn run_play_with_devices(
     args: impl Iterator<Item = String>,
     video_device: &Path,
@@ -285,36 +324,7 @@ fn run_play_with_devices(
     let mut video_dev = OpenOptions::new().write(true).open(video_device)?;
 
     let barrier = Arc::new(Barrier::new(if audio_src.is_some() { 2 } else { 1 }));
-    let audio_handle = if let Some(src) = audio_src {
-        let mut audio_reader = open_stream(&src)?;
-        let mut audio_dev = OpenOptions::new().write(true).open(audio_device)?;
-        let audio_barrier = Arc::clone(&barrier);
-        Some(thread::spawn(move || -> Result<u64, String> {
-            let mut buf = vec![0u8; 16_384];
-            let mut total = 0u64;
-            audio_barrier.wait();
-            let start = Instant::now();
-            loop {
-                if let Some(limit) = max_seconds
-                    && start.elapsed().as_secs_f64() >= limit
-                {
-                    break;
-                }
-                let n = audio_reader.read(&mut buf).map_err(|e| e.to_string())?;
-                if n == 0 {
-                    break;
-                }
-                // Write every byte intact (never drop `n % 4` tail bytes after HTTP headers,
-                // which would byte-shift 16-bit s16le samples into static); `/dev/audio`
-                // reassembles 4-byte stereo frames across arbitrary write boundaries.
-                audio_dev.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-                total += n as u64;
-            }
-            Ok(total)
-        }))
-    } else {
-        None
-    };
+    let audio_handle = spawn_audio_thread(audio_src, audio_device, &barrier, max_seconds)?;
 
     let mut splitter = AnnexBSplitter::default();
     let mut chunk = vec![0u8; 65_536];
