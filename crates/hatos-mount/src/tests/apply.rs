@@ -219,6 +219,36 @@ fn ext4_entries_run_the_superblock_check_first() {
 }
 
 #[test]
+fn a_fifo_ext4_source_fails_its_entry_and_later_entries_still_run() {
+    let tmp = super::scratch();
+    let fifo = tmp.path().join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let text = format!(
+        "{} /data ext4 defaults 0 0\ntmpfs /tmp tmpfs nosuid 0 0\n",
+        fifo.display()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut f = Fake::booted();
+        f.real_check = Some(crate::LinuxPlatform::new());
+        let (r, log) = go(&mut f, &entries(&text));
+        let _ = tx.send((r.failures.len(), log, f.count("mount tmpfs /tmp")));
+    });
+    let (failures, log, tmpfs_mounts) = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a FIFO source must not block the run");
+    assert_eq!(failures, 1, "{log}");
+    assert!(log.contains("not a block device"), "{log}");
+    assert_eq!(tmpfs_mounts, 1, "{log}");
+}
+
+#[test]
 fn inspection_error_propagates() {
     let mut f = Fake::booted();
     f.inspect_error = true;

@@ -4,7 +4,10 @@
 use std::{
     ffi::CString,
     fs, io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     ptr,
 };
@@ -109,7 +112,7 @@ pub struct LinuxPlatform {
     mountinfo: PathBuf,
     swaps: PathBuf,
     sys_block: PathBuf,
-    sys_dev_block: PathBuf,
+    allow_regular: bool,
     dev: PathBuf,
 }
 
@@ -144,21 +147,37 @@ impl LinuxPlatform {
             mountinfo,
             swaps,
             sys_block,
-            sys_dev_block: "/sys/dev/block".into(),
+            allow_regular: false,
             dev,
         }
     }
 
-    /// Another `/sys/dev/block` (the `MAJOR:MINOR` index), for tests.
+    /// Let [`Platform::check_ext4`] accept a regular file in place of a block
+    /// node (its `st_rdev` is `0:0`), for tests that cannot create devices.
     #[must_use]
-    pub fn with_sys_dev_block(mut self, sys_dev_block: PathBuf) -> Self {
-        self.sys_dev_block = sys_dev_block;
+    pub fn with_regular_files(mut self) -> Self {
+        self.allow_regular = true;
         self
     }
 
     fn records(&self) -> io::Result<Vec<MountRecord>> {
         parse_mountinfo(&fs::read_to_string(&self.mountinfo)?)
     }
+}
+
+/// The `sys_block/NAME` directory whose `dev` attribute reads `major:minor`.
+fn sysfs_entry(sys_block: &Path, major: u32, minor: u32) -> io::Result<PathBuf> {
+    let want = format!("{major}:{minor}");
+    for entry in fs::read_dir(sys_block)? {
+        let dir = entry?.path();
+        if fs::read_to_string(dir.join("dev")).is_ok_and(|d| d.trim() == want) {
+            return Ok(dir);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no {} entry has dev {want}", sys_block.display()),
+    ))
 }
 
 fn cstring(p: &[u8]) -> io::Result<CString> {
@@ -388,15 +407,27 @@ impl Platform for LinuxPlatform {
         expected_label: Option<&str>,
         readonly: bool,
     ) -> io::Result<()> {
-        // HATOS: identify the device by the opened node's st_rdev, through
-        // /sys/dev/block/MAJOR:MINOR, not by the node's file name.
-        let mut file = fs::File::open(dev)
+        // HATOS: open without blocking (a FIFO would wait for a writer), then
+        // require a block node before reading anything from it.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(dev)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dev.display())))?;
-        let rdev = file.metadata()?.rdev();
-        let size_file = self
-            .sys_dev_block
-            .join(format!("{}:{}", libc::major(rdev), libc::minor(rdev)))
-            .join("size");
+        let meta = file.metadata()?;
+        let kind = meta.file_type();
+        if !(kind.is_block_device() || (self.allow_regular && kind.is_file())) {
+            return Err(io::Error::other(format!(
+                "{} is not a block device",
+                dev.display()
+            )));
+        }
+        // HATOS: identify the device by the opened node's st_rdev, matched
+        // against /sys/class/block/*/dev (the interface both kernels expose),
+        // not by the node's file name.
+        let rdev = meta.rdev();
+        let size_file =
+            sysfs_entry(&self.sys_block, libc::major(rdev), libc::minor(rdev))?.join("size");
         let sectors: u64 = fs::read_to_string(&size_file)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", size_file.display())))?
             .trim()

@@ -60,15 +60,18 @@ compare as octal numbers (`01777` equals `1777`).
 ## Superblock check
 
 Before every ext4 `mount(2)` the mounter reads the primary superblock from the
-block node (read-only; allowed on both kernels) and refuses, with a
+block node (read-only; allowed on both kernels; opened non-blocking and
+refused unless it is a block device, so a FIFO source fails its entry without
+hanging the run) and refuses, with a
 `HATOS mount: {label}: ...` message, when:
 
 - the ext4 magic is missing;
 - the `metadata_csum` checksum does not match (`run just sd-fsck`);
 - the label differs from the `LABEL=` spec;
 - `s_blocks_count × block size` is larger than the partition (size from
-  `/sys/dev/block/{major}:{minor}/size`, from the `st_rdev` of the opened
-  node, so the node's file name does not matter);
+  the `/sys/class/block/NAME/size` whose `dev` equals the `st_rdev`
+  `major:minor` of the opened node, so neither the node's file name nor
+  `/sys/dev/block` matters);
 - the features are outside the shared HATOS format plus `recover`, or
   `metadata_csum`/`extents`/`filetype`/`has_journal` are missing (a volume
   without a journal is refused);
@@ -100,8 +103,11 @@ marker must be a regular file (a link is refused, never followed) and is
 replaced atomically (a uniquely named temporary file in `/data`, synced,
 renamed), so an interrupted write keeps the old version and concurrent runs
 never share a temporary file. It is opened non-blocking, so a FIFO in its place
-is refused instead of hanging. A run that finds a version at least as new just
-before renaming drops its own file. A crash can leave a
+is refused instead of hanging. The whole read, compare, write and rename runs
+under an exclusive `flock(2)` on `/data/.hatos-layout.lock` (a regular file,
+opened without following links), so a run holding an older version can never
+rename over a newer one; a run that finds a version at least as new under the
+lock drops its write. The lock file stays in place. A crash can leave a
 `.hatos-layout.tmp.*` file behind; it is harmless and never reused. The layout parser returns
 `ParseError` like the fstab parser. It
 logs `HATOS mount: data layout v{N} ({k} directories created)`. A layout change

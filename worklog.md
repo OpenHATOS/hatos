@@ -1191,3 +1191,11 @@ Re-review of the round 1 fixes found four open items (this refines the round 1 e
 - **Marker FIFO.** The marker is opened `O_NOFOLLOW|O_NONBLOCK`, so a FIFO in its place is refused instead of blocking PID-1-adjacent boot code. Tested with a real FIFO under a timeout.
 - **Marker publication.** The shared `.hatos-layout.tmp` let one run rename another's half-written file. Each run now creates `.hatos-layout.tmp.{pid}.{nanos}.{n}` exclusively, and re-reads the marker just before the rename, dropping its file when a version at least as new is already there. Tested with 8 writer threads, a failed rename (destination is a directory) and a newer concurrent marker. The recheck narrows the window, it is not a lock; a crash leaves a unique stale temp file.
 - **Device geometry.** `check_ext4` identifies the block device by the opened node's `st_rdev` through `/sys/dev/block/MAJOR:MINOR/size`, not by file name. The test uses a node whose name matches a decoy sysfs entry with the wrong size.
+
+### 2026-12-04 — `hatos-mount`: review round 3 fixes
+
+Refines the round 2 entry above (not rewritten).
+
+- **Marker lost update.** The round 2 recheck was not a lock: v2 could read v1, pause, let v3 publish, then rename over v3. The read, compare, write and rename now run under an exclusive `flock(2)` on `.hatos-layout.lock` (regular file, `O_NOFOLLOW|O_CLOEXEC`). A test seam pauses a v2 writer just before its rename while v3 starts; v3 waits for the lock and the final version is 3. With the lock disabled that test fails (checked).
+- **Geometry without `/sys/dev/block`.** The Rust-kernel storage plan exposes `/sys/class/block/NAME/{dev,size}`; `check_ext4` now scans those entries for the `dev` equal to the opened node's `st_rdev` and reads its `size`. The test uses a node and sysfs entry with different names plus a decoy.
+- **Non-block explicit source.** An explicit ext4 source is opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC`, `fstat`ed and must be a block device (regular files only through `LinuxPlatform::with_regular_files`, a test seam) before any read. A FIFO fails its entry and later fstab entries still run (tested with a bounded wait).

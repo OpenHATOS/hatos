@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{LayoutFs, RealLayoutFs, ensure_layout, parse_layout};
+use crate::{LayoutFs, RealLayoutFs, ensure_layout, layout::publish, parse_layout};
 
 use super::{SHIPPED_LAYOUT, scratch};
 
@@ -235,7 +235,7 @@ fn a_failed_rename_cleans_up_and_keeps_the_marker() {
     fs::create_dir(&marker).unwrap();
     fs::write(marker.join("keep"), "x").unwrap();
     assert!(RealLayoutFs.write(&marker, "version 2\n").is_err());
-    assert_eq!(names(root), [".hatos-layout"]);
+    assert_eq!(names(root), [".hatos-layout", ".hatos-layout.lock"]);
     assert!(marker.join("keep").exists());
     // A failure to even create the temporary file leaves nothing behind.
     assert!(
@@ -243,7 +243,7 @@ fn a_failed_rename_cleans_up_and_keeps_the_marker() {
             .write(&root.join("absent/.hatos-layout"), "version 2\n")
             .is_err()
     );
-    assert_eq!(names(root), [".hatos-layout"]);
+    assert_eq!(names(root), [".hatos-layout", ".hatos-layout.lock"]);
 }
 
 #[test]
@@ -259,7 +259,10 @@ fn publication_replaces_the_marker_with_no_leftovers() {
         fs::read_to_string(root.join(".hatos-layout")).unwrap(),
         "version 2\n"
     );
-    assert_eq!(names(root), [".hatos-layout", ".hatos-layout.tmp"]);
+    assert_eq!(
+        names(root),
+        [".hatos-layout", ".hatos-layout.lock", ".hatos-layout.tmp"]
+    );
 }
 
 #[test]
@@ -289,7 +292,7 @@ fn concurrent_publishers_never_share_a_temporary_file() {
         .and_then(|t| t.trim().parse().ok())
         .unwrap_or_else(|| panic!("torn marker {text:?}"));
     assert!((1..=8).contains(&v));
-    assert_eq!(names(&root), [".hatos-layout"]);
+    assert_eq!(names(&root), [".hatos-layout", ".hatos-layout.lock"]);
 }
 
 #[test]
@@ -300,5 +303,54 @@ fn a_concurrent_newer_marker_is_not_overwritten() {
     fs::write(&marker, "version 5\n").unwrap();
     RealLayoutFs.write(&marker, "version 3\n").unwrap();
     assert_eq!(fs::read_to_string(&marker).unwrap(), "version 5\n");
-    assert_eq!(names(tmp.path()), [".hatos-layout"]);
+    assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
+}
+
+#[test]
+fn a_paused_older_writer_cannot_rename_over_a_newer_one() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let tmp = scratch();
+    let marker = tmp.path().join(".hatos-layout");
+    fs::write(&marker, "version 1\n").unwrap();
+    let (paused_tx, paused_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel();
+    // v2 has read v1 and sits just before its rename, holding the lock.
+    let m2 = marker.clone();
+    let v2 = std::thread::spawn(move || {
+        publish(&m2, "version 2\n", || {
+            paused_tx.send(()).unwrap();
+            resume_rx.recv().unwrap();
+        })
+        .unwrap();
+    });
+    paused_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    // v3 starts while v2 is paused. It must wait for the lock.
+    let m3 = marker.clone();
+    let v3 = std::thread::spawn(move || {
+        RealLayoutFs.write(&m3, "version 3\n").unwrap();
+        done_tx.send(()).unwrap();
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "v3 must not publish while v2 holds the lock"
+    );
+    resume_tx.send(()).unwrap();
+    v2.join().unwrap();
+    v3.join().unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "version 3\n");
+    assert_eq!(names(tmp.path()), [".hatos-layout", ".hatos-layout.lock"]);
+}
+
+#[test]
+fn a_linked_lock_file_is_refused() {
+    let tmp = scratch();
+    let target = tmp.path().join("elsewhere");
+    fs::write(&target, "keep").unwrap();
+    std::os::unix::fs::symlink(&target, tmp.path().join(".hatos-layout.lock")).unwrap();
+    let marker = tmp.path().join(".hatos-layout");
+    assert!(RealLayoutFs.write(&marker, "version 1\n").is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    assert!(!marker.exists());
 }

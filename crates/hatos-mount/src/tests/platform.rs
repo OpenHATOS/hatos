@@ -66,7 +66,7 @@ fn tree(mountinfo: &str, swaps: &str) -> Tree {
         root.join("sys"),
         root.join("dev"),
     )
-    .with_sys_dev_block(root.join("sysdev"));
+    .with_regular_files();
     Tree { _tmp: tmp, p, root }
 }
 
@@ -168,8 +168,9 @@ fn linux_platform_checks_a_block_node() {
     let mut t = tree("", "");
     let img = ext4_image(&t.root, "hatos-data");
     // A regular file has st_rdev 0, so its sysfs entry is 0:0.
-    let size = t.root.join("sysdev/0:0/size");
+    let size = t.root.join("sys/mmcblk0p4/size");
     fs::create_dir_all(size.parent().unwrap()).unwrap();
+    fs::write(size.with_file_name("dev"), "0:0\n").unwrap();
     let node = t.root.join("dev/node");
     fs::copy(&img, &node).unwrap();
     fs::write(&size, "32768\n").unwrap(); // 16 MiB in sectors
@@ -405,22 +406,60 @@ fn shipped_fstab_mounts_match_on_the_second_run() {
 }
 
 #[test]
-fn check_ext4_identifies_the_device_by_rdev_not_by_name() {
+fn check_ext4_finds_geometry_by_dev_in_sys_class_block() {
     let mut t = tree("", "");
     let img = ext4_image(&t.root, "hatos-data");
-    // The node's name matches a decoy sysfs entry that is far too small; the
-    // real geometry is under the node's major:minor (0:0 for a regular file).
+    // The node's name matches a decoy sysfs entry (other dev, far too small);
+    // the real entry has another name and `dev` equal to the node's 0:0.
     fs::create_dir_all(t.root.join("sys/mmcblk0p9")).unwrap();
+    fs::write(t.root.join("sys/mmcblk0p9/dev"), "179:9\n").unwrap();
     fs::write(t.root.join("sys/mmcblk0p9/size"), "8\n").unwrap();
-    fs::create_dir_all(t.root.join("sysdev/0:0")).unwrap();
-    fs::write(t.root.join("sysdev/0:0/size"), "32768\n").unwrap();
+    fs::create_dir_all(t.root.join("sys/sdz1")).unwrap();
+    fs::write(t.root.join("sys/sdz1/dev"), "0:0\n").unwrap();
+    fs::write(t.root.join("sys/sdz1/size"), "32768\n").unwrap();
     let node = t.root.join("dev/some-other-name");
     fs::copy(&img, &node).unwrap();
     let alias = t.root.join("dev/mmcblk0p9");
     std::os::unix::fs::symlink(&node, &alias).unwrap();
     t.p.check_ext4(&node, Some("hatos-data"), false).unwrap();
     t.p.check_ext4(&alias, Some("hatos-data"), false).unwrap();
-    // No entry for the node's major:minor: refused, whatever its name.
-    fs::remove_dir_all(t.root.join("sysdev/0:0")).unwrap();
+    // No entry with the node's major:minor: refused, whatever its name.
+    fs::remove_dir_all(t.root.join("sys/sdz1")).unwrap();
     assert!(t.p.check_ext4(&alias, None, false).is_err());
+}
+
+#[test]
+fn check_ext4_refuses_non_block_nodes_without_blocking() {
+    let t = tree("", "");
+    let fifo = t.root.join("dev/fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut p = t.p.clone();
+    let path = fifo.clone();
+    // Without O_NONBLOCK the open would wait for a writer forever.
+    std::thread::spawn(move || {
+        let _ = tx.send(p.check_ext4(&path, None, false));
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a FIFO source must not block")
+        .unwrap_err();
+    assert!(err.to_string().contains("not a block device"), "{err}");
+    // A regular file is refused too unless the test seam allows it.
+    let plain = t.root.join("dev/plain");
+    fs::write(&plain, "x").unwrap();
+    let mut prod = LinuxPlatform::with_paths(
+        t.root.join("mountinfo"),
+        t.root.join("swaps"),
+        t.root.join("sys"),
+        t.root.join("dev"),
+    );
+    let err = prod.check_ext4(&plain, None, false).unwrap_err();
+    assert!(err.to_string().contains("not a block device"), "{err}");
 }

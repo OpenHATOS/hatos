@@ -26,6 +26,8 @@ pub struct Fake {
     pub refuse: BTreeSet<PathBuf>,
     pub inspect_error: bool,
     pub layout_error: bool,
+    /// When set, the superblock check is the real one on this platform.
+    pub real_check: Option<crate::LinuxPlatform>,
     pub calls: Vec<String>,
 }
 
@@ -194,7 +196,7 @@ impl Platform for Fake {
     }
 
     fn resolve(&self, spec: &str) -> io::Result<PathBuf> {
-        if spec.starts_with("/dev/") {
+        if spec.starts_with("/dev/") || (self.real_check.is_some() && spec.starts_with('/')) {
             return Ok(spec.into());
         }
         self.labels.get(spec).cloned().ok_or_else(|| {
@@ -208,6 +210,9 @@ impl Platform for Fake {
             dev.display(),
             label.unwrap_or("-")
         ));
+        if let Some(real) = &mut self.real_check {
+            return real.check_ext4(dev, label, readonly);
+        }
         if self.refuse.contains(dev) {
             return Err(io::Error::other("HATOS mount: refused"));
         }

@@ -3,7 +3,10 @@
 use std::{
     fs, io,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    },
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -181,38 +184,82 @@ impl LayoutFs for RealLayoutFs {
     }
 
     fn write(&mut self, p: &Path, text: &str) -> io::Result<()> {
-        // HATOS: publish atomically (a uniquely named temporary file in the
-        // same directory, synced, then renamed) so an interrupted write keeps
-        // the old marker and concurrent publishers never share a temporary.
-        let (tmp, mut file) = create_unique_tmp(p)?;
-        let published = file
-            .write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| {
-                // A concurrent run may have published a version at least as
-                // new while this one wrote; the version only ever grows.
-                let ours = recorded_version(text);
-                let current = self
-                    .read(p)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    .and_then(recorded_version);
-                if ours.is_some() && current >= ours {
-                    fs::remove_file(&tmp)
-                } else {
-                    fs::rename(&tmp, p)
-                }
-            });
-        if published.is_err() {
-            let _ = fs::remove_file(&tmp);
+        publish(p, text, || {})
+    }
+}
+
+/// Publish `text` as the marker `p`: under an exclusive `flock(2)` on
+/// `{p}.lock`, re-read the marker, drop the write when a version at least as
+/// new is there, else write a uniquely named temporary file in the same
+/// directory, sync it and rename it over `p`. `before_rename` runs after the
+/// recheck and before the rename, as a seam for tests.
+///
+/// HATOS: the lock serializes the whole read-compare-write-rename, so a slow
+/// writer holding an older version can never rename over a newer one.
+pub(crate) fn publish(p: &Path, text: &str, before_rename: impl FnOnce()) -> io::Result<()> {
+    let _lock = lock_for(p)?;
+    let ours = recorded_version(text);
+    let current = RealLayoutFs
+        .read(p)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(recorded_version);
+    if ours.is_some() && current >= ours {
+        return Ok(());
+    }
+    let (tmp, mut file) = create_unique_tmp(p)?;
+    let published = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            before_rename();
+            fs::rename(&tmp, p)
+        });
+    if published.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    published?;
+    if let Some(dir) = p.parent() {
+        // Best effort: make the rename itself durable.
+        let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+/// Take the exclusive lock for marker `p`; it is released when the returned
+/// file is dropped. The lock file is a regular file next to the marker, opened
+/// without following links.
+#[expect(unsafe_code, reason = "flock(2) has no safe std wrapper")]
+fn lock_for(p: &Path) -> io::Result<fs::File> {
+    let mut name = p.as_os_str().to_owned();
+    name.push(".lock");
+    let path = PathBuf::from(name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(|e| not_regular(&path, &e))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    loop {
+        // SAFETY: the descriptor is owned by `file`, which outlives the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
         }
-        published?;
-        if let Some(dir) = p.parent() {
-            // Best effort: make the rename itself durable.
-            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
         }
-        Ok(())
     }
 }
 
