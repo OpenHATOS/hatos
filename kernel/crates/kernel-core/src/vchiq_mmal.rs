@@ -61,6 +61,80 @@ pub const fn vchiq_calc_stride(payload_len: usize) -> usize {
     (total + VCHIQ_HEADER_SIZE - 1) & !(VCHIQ_HEADER_SIZE - 1)
 }
 
+/// Validate a VideoCore-provided TX slot in the configured ARM-owned range.
+#[must_use]
+pub fn vchiq_tx_slot(slot: i32) -> Option<usize> {
+    let slot = usize::try_from(slot).ok()?;
+    (34..=64).contains(&slot).then_some(slot)
+}
+
+/// Number of newly recycled slots, bounded by completed submitted slots.
+#[must_use]
+pub fn vchiq_tx_recycled(available: u32, submitted: u32, recycle: u32) -> Option<u32> {
+    let outstanding = submitted.wrapping_add(31).wrapping_sub(available);
+    let count = recycle.wrapping_sub(available);
+    (outstanding <= 31 && count <= outstanding).then_some(count)
+}
+
+/// A single open reservation remains owned until its caller consumes it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VchiqOpen {
+    next: u64,
+    pending: Option<PendingOpen>,
+}
+type PendingOpen = (u64, u16, Option<(u16, i16)>, bool);
+
+impl VchiqOpen {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            next: 0,
+            pending: None,
+        }
+    }
+    pub fn reserve(&mut self, port: u16) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.next = self.next.wrapping_add(1);
+        self.pending = Some((self.next, port, None, false));
+        Some(self.next)
+    }
+    pub fn ack(&mut self, port: u16, remote: u16, version: i16) -> bool {
+        if let Some((_, p, ack, closed)) = &mut self.pending
+            && *p == port
+            && ack.is_none()
+            && !*closed
+        {
+            *ack = Some((remote, version));
+            return true;
+        }
+        false
+    }
+    pub fn close(&mut self, port: u16) {
+        if let Some((_, p, _, closed)) = &mut self.pending
+            && *p == port
+        {
+            *closed = true;
+        }
+    }
+    pub fn result(&self, token: u64) -> Option<Result<(u16, i16), ()>> {
+        let (owner, _, ack, closed) = self.pending?;
+        if owner != token {
+            return None;
+        }
+        if closed { Some(Err(())) } else { ack.map(Ok) }
+    }
+    pub fn release(&mut self, token: u64) -> bool {
+        if self.pending.is_some_and(|p| p.0 == token) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Validate the RX slot and available header before dereferencing shared memory.
 #[must_use]
 pub fn vchiq_rx_header(slot: i32, pos: u32, producer: u32) -> Option<usize> {
@@ -69,6 +143,7 @@ pub fn vchiq_rx_header(slot: i32, pos: u32, producer: u32) -> Option<usize> {
     let offset = pos as usize & VCHIQ_SLOT_MASK;
     if !(2..=32).contains(&slot)
         || !(VCHIQ_HEADER_SIZE..=31 * VCHIQ_SLOT_SIZE).contains(&pending)
+        || !producer.is_multiple_of(8)
         || !offset.is_multiple_of(VCHIQ_HEADER_SIZE)
         || offset + VCHIQ_HEADER_SIZE > VCHIQ_SLOT_SIZE
     {
@@ -257,6 +332,7 @@ mod tests {
             assert_eq!(vchiq_rx_header(slot, 0, 16), None);
         }
         assert_eq!(vchiq_rx_header(2, 0, 7), None);
+        assert_eq!(vchiq_rx_header(2, 0, 17), None);
         assert_eq!(vchiq_rx_header(2, 1, 16), None);
         assert_eq!(vchiq_rx_header(2, 8, 0), None);
         assert_eq!(vchiq_rx_header(2, 0, 32 * 4096), None);
@@ -266,6 +342,31 @@ mod tests {
         assert_eq!(vchiq_rx_stride(0, 4096, usize::MAX), None);
         assert_eq!(vchiq_rx_header(32, u32::MAX - 7, 8), Some(32));
         assert_eq!(vchiq_rx_stride(u32::MAX - 7, 0, 0), Some(8));
+    }
+
+    #[test]
+    fn tx_metadata_and_open_ownership() {
+        assert_eq!(vchiq_tx_slot(34), Some(34));
+        assert_eq!(vchiq_tx_slot(64), Some(64));
+        for slot in [-1, 33, 65] {
+            assert_eq!(vchiq_tx_slot(slot), None);
+        }
+        assert_eq!(vchiq_tx_recycled(31, 2, 33), Some(2));
+        assert_eq!(vchiq_tx_recycled(31, 2, 34), None);
+        assert_eq!(vchiq_tx_recycled(31, 2, 30), None);
+        let mut open = VchiqOpen::new();
+        let a = open.reserve(1).unwrap();
+        assert!(open.ack(1, 2, 3));
+        assert!(!open.ack(1, 4, 5));
+        open.close(1);
+        assert!(open.reserve(2).is_none());
+        assert_eq!(open.result(a), Some(Err(())));
+        assert!(!open.release(a.wrapping_add(1)));
+        assert!(open.release(a));
+        let b = open.reserve(2).unwrap();
+        assert!(!open.release(a));
+        assert!(open.ack(2, 9, 1));
+        assert_eq!(open.result(b), Some(Ok((9, 1))));
     }
 
     #[test]

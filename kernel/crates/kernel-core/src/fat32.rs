@@ -282,7 +282,7 @@ impl<D: BlockDevice> Fat32Fs<D> {
             }
             let boot_chain = fs.cluster_chain(root_cluster)?;
             let data_chain = fs.cluster_chain(data_cluster)?;
-            if data_chain.iter().any(|c| boot_chain.contains(c)) {
+            if data_chain.last() == boot_chain.last() {
                 return Err(-errno::EIO);
             }
             fs.mount_root_cluster = data_cluster;
@@ -482,6 +482,10 @@ impl<D: BlockDevice> Fat32Fs<D> {
 
     fn free_chain(&mut self, start_cluster: u32) -> Result<(), i64> {
         let chain = self.cluster_chain(start_cluster)?;
+        self.free_validated_chain(chain)
+    }
+
+    fn free_validated_chain(&mut self, chain: Vec<u32>) -> Result<(), i64> {
         let freed = i32::try_from(chain.len()).unwrap_or(0);
         for c in chain {
             self.write_fat_entry(c, FAT32_FREE)?;
@@ -571,9 +575,12 @@ impl<D: BlockDevice> Fat32Fs<D> {
             .find(|r| r.name.eq_ignore_ascii_case(target)))
     }
 
-    fn resolve_dir(&mut self, components: &[&str]) -> Result<u32, i64> {
+    fn resolve_dir_with_ancestors(
+        &mut self,
+        components: &[&str],
+    ) -> Result<(u32, BTreeSet<u32>), i64> {
         let mut cur = self.mount_root_cluster;
-        let mut ancestors = self.cluster_chain(cur)?;
+        let mut ancestors: BTreeSet<u32> = self.cluster_chain(cur)?.into_iter().collect();
         if self.scoped_to_data_subdir {
             ancestors.extend(self.cluster_chain(self.root_cluster)?);
         }
@@ -595,7 +602,12 @@ impl<D: BlockDevice> Fat32Fs<D> {
             ancestors.extend(chain);
             cur = rec.first_cluster;
         }
-        Ok(cur)
+        Ok((cur, ancestors))
+    }
+
+    fn resolve_dir(&mut self, components: &[&str]) -> Result<u32, i64> {
+        self.resolve_dir_with_ancestors(components)
+            .map(|(dir, _)| dir)
     }
 
     fn resolve_parent<'a>(&mut self, rel_path: &'a str) -> Result<(u32, &'a str), i64> {
@@ -614,12 +626,18 @@ impl<D: BlockDevice> Fat32Fs<D> {
             return Ok(None);
         }
         let (&leaf, parent) = comps.split_last().ok_or(-errno::EINVAL)?;
-        let parent_cluster = self.resolve_dir(parent)?;
+        let (parent_cluster, ancestors) = self.resolve_dir_with_ancestors(parent)?;
         let rec = self
             .find_in_dir(parent_cluster, leaf)?
             .ok_or(-errno::ENOENT)?;
-        if rec.attr & ATTR_DIRECTORY != 0 {
-            self.resolve_dir(&comps)?;
+        if rec.attr & ATTR_DIRECTORY != 0
+            && (rec.first_cluster < 2
+                || self
+                    .cluster_chain(rec.first_cluster)?
+                    .iter()
+                    .any(|c| ancestors.contains(c)))
+        {
+            return Err(-errno::EIO);
         }
         Ok(Some((parent_cluster, rec)))
     }
@@ -1010,13 +1028,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
                 return Err(-errno::ENOTEMPTY);
             }
         }
-        if rec.first_cluster >= 2 {
-            self.cluster_chain(rec.first_cluster)?;
-        }
+        let chain = self.cluster_chain(rec.first_cluster)?;
         self.mark_record_deleted(&rec)?;
-        if rec.first_cluster >= 2 {
-            self.free_chain(rec.first_cluster)?;
-        }
+        self.free_validated_chain(chain)?;
         Ok(())
     }
 
@@ -1034,13 +1048,9 @@ impl<D: BlockDevice> Fat32Fs<D> {
             if (existing.attr & ATTR_DIRECTORY) != 0 {
                 return Err(-errno::EISDIR);
             }
-            if existing.first_cluster >= 2 {
-                self.cluster_chain(existing.first_cluster)?;
-            }
+            let chain = self.cluster_chain(existing.first_cluster)?;
             self.mark_record_deleted(&existing)?;
-            if existing.first_cluster >= 2 {
-                self.free_chain(existing.first_cluster)?;
-            }
+            self.free_validated_chain(chain)?;
         }
         self.insert_dir_entry(
             dst_parent,
