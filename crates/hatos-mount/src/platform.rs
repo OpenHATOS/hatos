@@ -408,7 +408,6 @@ pub(crate) fn mount_entry(sys: &mut impl MountSys, source: &Path, entry: &Entry)
     Ok(())
 }
 
-/// `umount2(2)` without flags.
 /// `MemTotal` from `/proc/meminfo` text, in kB.
 fn mem_total_kb(meminfo: &str) -> Option<u64> {
     meminfo.lines().find_map(|l| {
@@ -424,6 +423,7 @@ fn page_size() -> u64 {
     u64::try_from(size).unwrap_or(0)
 }
 
+/// `umount2(2)` without flags.
 #[expect(unsafe_code, reason = "umount2(2) has no safe std wrapper")]
 fn sys_umount(target: &CString) -> io::Result<()> {
     // SAFETY: `target` is a live NUL-terminated string for the duration of the call.
