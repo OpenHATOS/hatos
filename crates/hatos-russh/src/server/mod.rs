@@ -93,6 +93,12 @@ pub struct Config {
     pub max_auth_attempts: usize,
     /// Time after which the connection is garbage-collected.
     pub inactivity_timeout: Option<std::time::Duration>,
+    /// HATOS: Maximum concurrent connections awaiting authentication in `run_on_socket`.
+    pub max_unauthenticated_connections: usize,
+    /// HATOS: Deadline for the client's identification string.
+    pub identification_timeout: std::time::Duration,
+    /// HATOS: Total deadline from accept to successful authentication.
+    pub authentication_timeout: std::time::Duration,
     /// If nothing is received from the client for this amount of time, send a keepalive message.
     pub keepalive_interval: Option<std::time::Duration>,
     /// If this many keepalives have been sent without reply, close the connection.
@@ -123,6 +129,10 @@ impl Default for Config {
             preferred: Default::default(),
             max_auth_attempts: 10,
             inactivity_timeout: Some(std::time::Duration::from_secs(600)),
+            // HATOS: Bound pre-authentication resource use and handshake duration.
+            max_unauthenticated_connections: 64,
+            identification_timeout: std::time::Duration::from_secs(10),
+            authentication_timeout: std::time::Duration::from_secs(30),
             keepalive_interval: None,
             keepalive_max: 3,
             nodelay: false,
@@ -151,6 +161,10 @@ impl Debug for Config {
             .field("preferred", &self.preferred)
             .field("max_auth_attempts", &self.max_auth_attempts)
             .field("inactivity_timeout", &self.inactivity_timeout)
+            // HATOS: Expose admission settings in diagnostics.
+            .field("max_unauthenticated_connections", &self.max_unauthenticated_connections)
+            .field("identification_timeout", &self.identification_timeout)
+            .field("authentication_timeout", &self.authentication_timeout)
             .field("keepalive_interval", &self.keepalive_interval)
             .field("keepalive_max", &self.keepalive_max)
             .finish()
@@ -956,6 +970,8 @@ pub trait Server {
             }
 
             let (error_tx, mut error_rx) = mpsc::unbounded_channel();
+            // HATOS: Reserve pre-authentication capacity before spawning tasks.
+            let permits = Arc::new(tokio::sync::Semaphore::new(config.max_unauthenticated_connections));
 
             loop {
                 tokio::select! {
@@ -966,6 +982,9 @@ pub trait Server {
                     accept_result = socket.accept() => {
                         match accept_result {
                             Ok((socket, peer_addr)) => {
+                                // HATOS: Drop excess sockets immediately without creating a handler.
+                                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+                                let deadline = tokio::time::Instant::now() + config.authentication_timeout;
                                 let mut shutdown_rx = shutdown_tx2.subscribe();
 
                                 let config = config.clone();
@@ -981,9 +1000,11 @@ pub trait Server {
                                         }
                                     }
 
-                                    let session = match run_stream(config, socket, handler).await {
-                                        Ok(s) => s,
-                                        Err(e) => {
+                                    // HATOS: Include identification and setup in the auth deadline.
+                                    let session = match tokio::time::timeout_at(deadline, run_stream_with_admission(config, socket, handler, Some(permit), deadline)).await {
+                                        Ok(Ok(s)) => s,
+                                        Err(_) => return,
+                                        Ok(Err(e)) => {
                                             debug!("Connection setup failed");
                                             let _ = error_tx.send(e);
                                             return
@@ -1092,8 +1113,26 @@ impl<H: Handler> Future for RunningSession<H> {
 /// Start a single connection in the background.
 pub async fn run_stream<H, R>(
     config: Arc<Config>,
+    stream: R,
+    handler: H,
+) -> Result<RunningSession<H>, H::Error>
+where
+    H: Handler + Send + 'static,
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // HATOS: Direct callers also receive the total authentication deadline.
+    let deadline = tokio::time::Instant::now() + config.authentication_timeout;
+    tokio::time::timeout_at(deadline, run_stream_with_admission(config, stream, handler, None, deadline))
+        .await.map_err(|_| Error::ConnectionTimeout)?
+}
+
+// HATOS: Keep the permit until authentication succeeds or the session ends.
+async fn run_stream_with_admission<H, R>(
+    config: Arc<Config>,
     mut stream: R,
     handler: H,
+    admission: Option<tokio::sync::OwnedSemaphorePermit>,
+    deadline: tokio::time::Instant,
 ) -> Result<RunningSession<H>, H::Error>
 where
     H: Handler + Send + 'static,
@@ -1115,7 +1154,10 @@ where
     };
 
     let common = read_ssh_id(config, &mut stream).await?;
+    // HATOS: Signal authentication independently of session termination.
+    let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
     let mut session = Session {
+        auth_complete: Some(auth_tx),
         target_window_size: common.config.window_size,
         common,
         priority_receiver,
@@ -1130,7 +1172,21 @@ where
 
     session.begin_rekey()?;
 
-    let join = russh_util::runtime::spawn(session.run(stream, handler));
+    // HATOS: Race pre-authentication against its absolute deadline; dropping
+    // the future closes the stream even if a handler is stalled.
+    let join = russh_util::runtime::spawn(async move {
+        let run = session.run(stream, handler);
+        tokio::pin!(run);
+        tokio::select! {
+            result = &mut run => return result,
+            result = auth_rx => {
+                if result.is_err() { return Err(Error::Disconnect.into()); }
+                drop(admission);
+            }
+            _ = tokio::time::sleep_until(deadline) => return Err(Error::ConnectionTimeout.into()),
+        }
+        run.await
+    });
 
     Ok(RunningSession { handle, join })
 }
@@ -1139,11 +1195,8 @@ async fn read_ssh_id<R: AsyncRead + Unpin>(
     config: Arc<Config>,
     read: &mut SshRead<R>,
 ) -> Result<CommonSession<Arc<Config>>, Error> {
-    let sshid = if let Some(t) = config.inactivity_timeout {
-        tokio::time::timeout(t, read.read_client_ssh_id()).await??
-    } else {
-        read.read_client_ssh_id().await?
-    };
+    // HATOS: Identification has its own short deadline, even without inactivity timeout.
+    let sshid = tokio::time::timeout(config.identification_timeout, read.read_client_ssh_id()).await??;
 
     let session = CommonSession {
         packet_writer: PacketWriter::clear(),
@@ -1310,4 +1363,95 @@ async fn reply<H: Handler + Send>(
 
     // Handle key exchange/re-exchange.
     session.server_read_encrypted(handler, pkt).await
+}
+
+// HATOS: Exercise admission and both pre-authentication deadlines over TCP.
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Clone)]
+    struct Probe(Arc<AtomicUsize>);
+    impl Server for Probe {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            self.clone()
+        }
+    }
+    impl Handler for Probe {
+        type Error = Error;
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Error> { Ok(Auth::Accept) }
+    }
+    struct Client;
+    impl crate::client::Handler for Client {
+        type Error = Error;
+        async fn check_server_key(&mut self, _: &crate::cert::PublicKeyOrCertificate) -> Result<bool, Error> { Ok(true) }
+    }
+    async fn await_count(count: &AtomicUsize, expected: usize) {
+        timeout(Duration::from_secs(3), async {
+            while count.load(Ordering::SeqCst) < expected { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+    #[tokio::test]
+    async fn admission_rejects_excess_and_times_out_stalled_peers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut server = Probe(count.clone());
+        let mut config = Config::default();
+        config.max_unauthenticated_connections = 1;
+        config.identification_timeout = Duration::from_millis(200);
+        config.authentication_timeout = Duration::from_millis(500);
+        config.keys.push(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
+        let task = tokio::spawn(async move { server.run_on_socket(Arc::new(config), &listener).await });
+        let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        await_count(&count, 1).await;
+        let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0; 256];
+        assert_eq!(timeout(Duration::from_secs(1), excess.read(&mut buf)).await.unwrap().unwrap(), 0);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Identification deadline closes the first and releases its permit.
+        timeout(Duration::from_secs(1), async { while first.read(&mut buf).await.unwrap() != 0 {} }).await.unwrap();
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        await_count(&count, 2).await;
+        second.write_all(b"SSH-2.0-stalled\r\n").await.unwrap();
+        // A peer which supplied identification but never authenticates is also closed.
+        timeout(Duration::from_secs(2), async { while second.read(&mut buf).await.unwrap() != 0 {} }).await.unwrap();
+        let _third = tokio::net::TcpStream::connect(addr).await.unwrap();
+        await_count(&count, 3).await;
+        task.abort();
+    }
+    // HATOS: Direct run_stream callers also have a total authentication deadline.
+    #[tokio::test]
+    async fn direct_stream_times_out_after_identification_without_authentication() {
+        let (server_stream, mut peer) = tokio::io::duplex(4096);
+        peer.write_all(b"SSH-2.0-stalled\r\n").await.unwrap();
+        let mut config = Config::default();
+        config.authentication_timeout = Duration::from_millis(50);
+        let session = run_stream(Arc::new(config), server_stream, Probe(Arc::new(AtomicUsize::new(0)))).await.unwrap();
+        assert!(matches!(timeout(Duration::from_secs(1), session).await.unwrap(), Err(Error::ConnectionTimeout)));
+    }
+
+    #[tokio::test]
+    async fn authentication_releases_permit_while_session_stays_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut server = Probe(count.clone());
+        let mut config = Config::default();
+        config.max_unauthenticated_connections = 1;
+        config.authentication_timeout = Duration::from_secs(5);
+        config.auth_rejection_time = Duration::ZERO;
+        config.keys.push(PrivateKey::random(&mut rand::rng(), ssh_key::Algorithm::Ed25519).unwrap());
+        let task = tokio::spawn(async move { server.run_on_socket(Arc::new(config), &listener).await });
+        let mut client = crate::client::connect(Arc::new(crate::client::Config::default()), addr, Client).await.unwrap();
+        assert!(client.authenticate_password("user", "pass").await.unwrap().success());
+        let _next = tokio::net::TcpStream::connect(addr).await.unwrap();
+        await_count(&count, 2).await;
+        task.abort();
+    }
 }

@@ -934,6 +934,8 @@ mod tests {
         };
 
         Session {
+            // HATOS: Unit-test sessions have no admission wrapper.
+            auth_complete: None,
             target_window_size: config.window_size,
             common: CommonSession {
                 packet_writer: PacketWriter::clear(),

@@ -47,3 +47,16 @@ Copy the new release's `src/` over this one, re-apply the changes in
 [HATOS-CHANGES.md](HATOS-CHANGES.md) (the replaced files carry a `HATOS:`
 banner), and update the versions here, in `Cargo.toml` and in
 `config/licenses/russh.txt`.
+
+### HATOS connection limits
+
+`server::Config` defaults to at most 64 concurrent unauthenticated connections
+when using `Server::run_on_socket`, a 10-second client identification deadline,
+and a 30-second total authentication deadline. These settings are configurable;
+authenticated sessions no longer consume an admission slot. Direct `run_stream`
+callers must provide their own admission limit; both deadlines still apply.
+
+`client::Config::max_server_channels` defaults to 64 and counts pending and
+established server-initiated channels. Agent channel opens are denied unless an
+active client-opened session requested agent forwarding with a reply and that
+request succeeded. Closing that session revokes its authorization.

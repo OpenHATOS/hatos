@@ -35,7 +35,7 @@
 //! [Session]: client::Session
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::TryInto;
 use std::num::Wrapping;
 use std::pin::Pin;
@@ -105,6 +105,13 @@ pub struct Session {
     ext_info_count: u8,
     /// USERAUTH_REQUESTs sent and not yet answered with success or failure
     pending_auth_requests: usize,
+    // HATOS: Track ordered channel replies, authorized sessions, and inbound slots.
+    channel_replies: HashMap<ChannelId, VecDeque<bool>>,
+    session_channels: HashSet<ChannelId>,
+    agent_forwarding: HashSet<ChannelId>,
+    server_channels: HashSet<ChannelId>,
+    // HATOS: Pending callback decisions are counted separately from active channels.
+    pending_server_channels: HashSet<ChannelId>,
 }
 
 impl Drop for Session {
@@ -1337,6 +1344,12 @@ impl Session {
             server_sig_algs: None,
             ext_info_count: 0,
             pending_auth_requests: 0,
+            // HATOS: Default deny agent forwarding and start with no inbound slots.
+            channel_replies: HashMap::new(),
+            session_channels: HashSet::new(),
+            agent_forwarding: HashSet::new(),
+            server_channels: HashSet::new(),
+            pending_server_channels: HashSet::new(),
         }
     }
 
@@ -1842,9 +1855,12 @@ impl Session {
         pending: crate::PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), crate::Error> {
+        // HATOS: A callback decision releases the pending reservation.
+        self.pending_server_channels.remove(&pending.sender_channel);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
+                    self.server_channels.insert(pending.sender_channel);
                     push_packet!(enc.write, {
                         msg::CHANNEL_OPEN_CONFIRMATION.encode(&mut enc.write)?;
                         pending.recipient_channel.encode(&mut enc.write)?;
@@ -1858,6 +1874,7 @@ impl Session {
                         .insert(pending.sender_channel, pending.channel_ref);
                 }
                 Err(reason) => {
+                    // HATOS: Rejected and abandoned opens release their slot.
                     push_packet!(enc.write, {
                         msg::CHANNEL_OPEN_FAILURE.encode(&mut enc.write)?;
                         pending.recipient_channel.encode(&mut enc.write)?;
@@ -2110,7 +2127,7 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
@@ -2235,6 +2252,129 @@ mod tests {
         let mut packet = vec![crate::msg::REQUEST_SUCCESS];
         signature.encoded().unwrap().encode(&mut packet).unwrap();
         packet
+    }
+
+    // HATOS: Probe pending server opens and authorization without network timing.
+    #[derive(Default)]
+    struct InboundProbe { pending: Vec<ChannelOpenHandle>, agent_calls: usize }
+    impl Handler for InboundProbe {
+        type Error = Error;
+        async fn server_channel_open_agent_forward(&mut self, _: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Error> {
+            self.agent_calls += 1;
+            self.pending.push(reply);
+            Ok(())
+        }
+        async fn server_channel_open_session(&mut self, _: Channel<Msg>, reply: ChannelOpenHandle, _: &mut Session) -> Result<(), Error> {
+            self.pending.push(reply);
+            Ok(())
+        }
+    }
+    fn inbound_packet(typ: &str, remote_id: u32) -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_OPEN];
+        typ.encode(&mut packet).unwrap();
+        remote_id.encode(&mut packet).unwrap();
+        1024u32.encode(&mut packet).unwrap();
+        1024u32.encode(&mut packet).unwrap();
+        packet
+    }
+    fn confirmed_client_session() -> (Session, ChannelId) {
+        let (mut session, _, _) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let id = session.channel_open_session().unwrap();
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&id).unwrap().confirmed = true;
+        (session, id)
+    }
+    async fn client_channel_reply(session: &mut Session, handler: &mut InboundProbe, id: ChannelId, success: bool) {
+        let mut packet = vec![if success { msg::CHANNEL_SUCCESS } else { msg::CHANNEL_FAILURE }];
+        id.encode(&mut packet).unwrap();
+        session.process_packet(handler, &packet).await.unwrap();
+    }
+    #[tokio::test]
+    async fn agent_opens_require_the_matching_successful_session_request() {
+        let (mut session, id) = confirmed_client_session();
+        let mut handler = InboundProbe::default();
+        let open = inbound_packet("auth-agent@openssh.com", 11);
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.agent_calls, 0);
+        session.request_shell(true, id).unwrap();
+        session.agent_forward(id, true).unwrap();
+        client_channel_reply(&mut session, &mut handler, id, true).await;
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.agent_calls, 0, "unrelated success must not authorize");
+        client_channel_reply(&mut session, &mut handler, id, false).await;
+        session.agent_forward(id, false).unwrap();
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.agent_calls, 0, "rejected or no-reply request must not authorize");
+        session.agent_forward(id, true).unwrap();
+        client_channel_reply(&mut session, &mut handler, id, true).await;
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.agent_calls, 1);
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        id.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        session.process_packet(&mut handler, &open).await.unwrap();
+        assert_eq!(handler.agent_calls, 1, "closing source revokes authority");
+    }
+    #[tokio::test]
+    async fn inbound_limit_counts_pending_and_established_and_releases_slots() {
+        let (mut session, _) = confirmed_client_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_server_channels = 1;
+        let mut handler = InboundProbe::default();
+        session.process_packet(&mut handler, &inbound_packet("session", 1)).await.unwrap();
+        session.process_packet(&mut handler, &inbound_packet("session", 2)).await.unwrap();
+        assert_eq!(handler.pending.len(), 1);
+        assert_eq!(session.pending_server_channels.len(), 1);
+        let rejected = session.common.encrypted.as_ref().unwrap().write.clone();
+        assert!(rejected.windows(5).any(|w| w == [msg::CHANNEL_OPEN_FAILURE, 0, 0, 0, 2]));
+        handler.pending.pop().unwrap().accept().await;
+        let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+        let id = pending.sender_channel;
+        session.finalize_server_channel_open_reply(pending, result).unwrap();
+        session.process_packet(&mut handler, &inbound_packet("session", 3)).await.unwrap();
+        assert!(handler.pending.is_empty(), "established channel retains slot");
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        id.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
+        session.process_packet(&mut handler, &inbound_packet("session", 4)).await.unwrap();
+        assert_eq!(handler.pending.len(), 1);
+        drop(handler.pending.pop());
+        let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+        session.finalize_server_channel_open_reply(pending, result).unwrap();
+        assert!(session.server_channels.is_empty());
+    }
+
+    // HATOS: Unknown channel rejection resolves its reservation exactly once.
+    #[tokio::test]
+    async fn unknown_server_channel_releases_pending_slot_once() {
+        let (mut session, _) = confirmed_client_session();
+        let mut handler = InboundProbe::default();
+        session.process_packet(&mut handler, &inbound_packet("unknown@example.com", 7)).await.unwrap();
+        let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+        assert!(matches!(result, Err(ChannelOpenFailure::UnknownChannelType)));
+        session.finalize_server_channel_open_reply(pending, result).unwrap();
+        assert!(session.pending_server_channels.is_empty());
+        assert!(session.priority_receiver.try_recv().is_err());
+    }
+
+    // HATOS: Local closes revoke authorization and free inbound capacity.
+    #[tokio::test]
+    async fn local_close_revokes_authorization_and_releases_inbound_slot() {
+        let (mut session, id) = confirmed_client_session();
+        Arc::get_mut(&mut session.common.config).unwrap().max_server_channels = 1;
+        let mut handler = InboundProbe::default();
+        session.agent_forward(id, true).unwrap();
+        client_channel_reply(&mut session, &mut handler, id, true).await;
+        session.close(id).unwrap();
+        session.process_packet(&mut handler, &inbound_packet("auth-agent@openssh.com", 8)).await.unwrap();
+        assert_eq!(handler.agent_calls, 0);
+        session.process_packet(&mut handler, &inbound_packet("session", 9)).await.unwrap();
+        handler.pending.pop().unwrap().accept().await;
+        let Msg::ServerChannelOpenReply { pending, result } = session.priority_receiver.try_recv().unwrap() else { panic!() };
+        let inbound = pending.sender_channel;
+        session.finalize_server_channel_open_reply(pending, result).unwrap();
+        session.close(inbound).unwrap();
+        session.process_packet(&mut handler, &inbound_packet("session", 10)).await.unwrap();
+        assert_eq!(handler.pending.len(), 1);
     }
 
     // HATOS: No-reply requests must not consume later forwarding replies.
@@ -2791,6 +2931,8 @@ pub struct Config {
     pub maximum_packet_size: u32,
     /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
     pub channel_buffer_size: usize,
+    /// HATOS: Maximum pending and established server-initiated channels.
+    pub max_server_channels: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -2820,6 +2962,8 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            // HATOS: Bound server-initiated channel state per connection.
+            max_server_channels: 64,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,

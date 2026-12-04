@@ -152,6 +152,11 @@ pub struct SealingKey<C: BlockStreamCipher> {
 impl<C: BlockStreamCipher + PacketLengthProbe + KeySizeUser + IvSizeUser> super::OpeningKey
     for OpeningKey<C>
 {
+    // HATOS: EtM aligns only the encrypted body; classic MAC aligns the header too.
+    fn packet_alignment(&self) -> (usize, usize) {
+        (C::iv_size().max(8), if self.mac.is_etm() { 0 } else { PACKET_LENGTH_LEN })
+    }
+
     fn packet_length_to_read_for_block_length(&self) -> usize {
         16
     }

@@ -30,3 +30,6 @@ ciphers (AES-CTR/CBC, 3DES), MACs, compression and the client and server.
 - Limit agent connections to 32 and impose a 30-second deadline on each complete request frame.
 - Reject undersized transport packets and invalid padding before updating sequence or byte counters.
 - Close sessions when the application request queue is full instead of blocking packet processing on channel requests.
+- Gate agent channel opens on a successful, reply-correlated forwarding request from an active client session; bound pending and established server-initiated channels with `client::Config::max_server_channels` (default 64).
+- Bound concurrent pre-authentication TCP connections in `run_on_socket` with `server::Config::max_unauthenticated_connections` (default 64), a 10-second identification timeout and a 30-second total authentication timeout. Direct `run_stream` callers receive both deadlines but manage their own admission limit.
+- Validate transport block alignment before reading or decrypting packet bodies, including classic, encrypt-then-MAC, and AEAD conventions.

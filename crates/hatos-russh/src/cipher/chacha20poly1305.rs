@@ -114,6 +114,9 @@ pub struct OpeningKey(Keys);
 pub struct SealingKey(Keys);
 
 impl super::OpeningKey for OpeningKey {
+    // HATOS: AEAD aligns the encrypted body without the length field.
+    fn packet_alignment(&self) -> (usize, usize) { (8, 0) }
+
     fn decrypt_packet_length(
         &self,
         sequence_number: u32,
@@ -226,7 +229,7 @@ mod tests {
     // HATOS: Reject authenticated malformed transport frames before accounting.
     #[tokio::test]
     async fn read_rejects_short_frames_and_invalid_padding() {
-        for (len, padding) in [(1usize, 0u8), (5, 4), (12, 3), (12, 12)] {
+        for (len, padding) in [(1usize, 0u8), (5, 4), (16, 3), (16, 16)] {
             let k = key(9);
             let mut plain = (len as u32).to_be_bytes().to_vec();
             plain.resize(4 + len, 0);
