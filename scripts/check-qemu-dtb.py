@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Verify that a Linux QEMU DTB routes the removable card to SDHOST."""
-import argparse
 from pathlib import Path
 import subprocess
 
@@ -44,10 +43,8 @@ def check_dtb(path: Path) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dtbs", nargs="+", type=Path)
-    for dtb in parser.parse_args().dtbs:
-        check_dtb(dtb)
+    check_dtb(Path("build/qemu-pi3.dtb"))
+    check_dtb(Path("build/qemu-pi3-display.dtb"))
 
 
 if __name__ == "__main__":

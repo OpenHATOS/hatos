@@ -63,4 +63,4 @@ export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make -C linux O="$out" KCONFIG_ALLCONFIG="$out/seed.config" allnoconfig
 make -C linux O="$out" -j"${JOBS:-$(nproc)}" Image broadcom/bcm2837-rpi-3-b.dtb
 python3 scripts/prepare-display.py
-python3 scripts/check-qemu-dtb.py build/qemu-pi3.dtb build/qemu-pi3-display.dtb
+python3 scripts/check-qemu-dtb.py

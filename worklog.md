@@ -2047,3 +2047,8 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - SonarCloud reported 72.5% new coverage and flagged the caller-supplied DTB path flowing into a command argument. The checker now opens the file itself and invokes `fdtget` with a fixed-form descriptor path and an option terminator. A DTB named `-t` passed via that path.
 - Separated boot selection from PID 1's event loop and tested recovery decisions, stage-1 journal import, reaping, target fallback, and teardown with an unreadable mount table. `just check` passed with 1,532 userspace tests, and `just coverage` measured 951 of 1,182 added instrumented Rust lines locally (80.46%). The Linux QEMU root handoff and failed-preflight recovery smoke passed again. Hosted review checks must confirm the new results.
+
+### 2026-12-04 — Verify the generated Linux QEMU device trees by fixed path
+
+- SonarCloud accepted the new-code coverage at 80.5% but still flagged the command-line path passed to the DTB checker. The Linux build always produces the same two blobs. The checker opens those two paths from the repository root and uses their descriptors for property reads.
+- Both generated DTBs passed. A copied display DTB with its `mmc0` alias changed to the disabled SDHCI controller failed with the expected error. `bash -n scripts/build-qemu.sh` passed.
