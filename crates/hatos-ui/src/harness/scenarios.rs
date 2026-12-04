@@ -120,6 +120,7 @@ fn launcher_wheel_scroll_reveals_last_row<H: UiHarness>() {
 fn launcher_keyboard_selection_scrolls_into_view<H: UiHarness>() {
     let d = tempfile::tempdir().unwrap();
     let (env, _) = fixture_env(d.path());
+    let socket = unix_listener(d.path());
     let mut h = H::start("launcher", env);
     h.frame();
     for _ in 0..3 {
@@ -127,6 +128,20 @@ fn launcher_keyboard_selection_scrolls_into_view<H: UiHarness>() {
     }
     assert_eq!(h.snapshot().selected, 5);
     let frame = h.frame();
+    assert!(highlight_matches_app(
+        &frame,
+        |x, y| {
+            h.click(f32::from(x), f32::from(y));
+            receive(&socket)
+        },
+        hatos_apps::APPS[5].id
+    ));
+}
+fn highlight_matches_app(
+    frame: &super::Frame,
+    launch: impl FnOnce(u16, u16) -> String,
+    expected: &str,
+) -> bool {
     let tile = tile_rect(5);
     let rows: Vec<_> = (131..710)
         .filter(|&y| {
@@ -136,13 +151,35 @@ fn launcher_keyboard_selection_scrolls_into_view<H: UiHarness>() {
                 > 200
         })
         .collect();
-    assert!(
-        rows.iter().any(|&top| rows
-            .iter()
-            .any(|&bottom| (210..=216).contains(&bottom.saturating_sub(top)))),
-        "selected tile lacks visible top and bottom borders: {rows:?}"
+    let Some(&top) = rows.first() else {
+        return false;
+    };
+    if !rows
+        .iter()
+        .any(|&bottom| (210..=216).contains(&bottom.saturating_sub(top)))
+    {
+        return false;
+    }
+    let failures = super::probes::check(
+        frame,
+        &[super::probes::Probe {
+            name: "scrolled selected tile",
+            rect: hatos_graphics::Rect {
+                x: 518,
+                y: top,
+                width: 467,
+                height: 214,
+            },
+            expect: super::probes::Expect::Border(super::probes::mint()),
+        }],
     );
+    failures.is_empty()
+        && launch(
+            u16::try_from(tile.x + tile.width / 2).unwrap(),
+            u16::try_from(top + 107).unwrap(),
+        ) == expected
 }
+
 fn is_mint(pixel: u16) -> bool {
     let red = ((pixel >> 11) & 31) * 255 / 31;
     let green = ((pixel >> 5) & 63) * 255 / 63;
@@ -533,6 +570,59 @@ fn state_change_damages_frame<H: UiHarness>() {
     h.type_text("a");
     assert!(h.frame().damaged);
 }
+fn deterministic_gauge_layouts<H: UiHarness>() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _) = fixture_env(dir.path());
+    let mut h = H::start("monitor", env);
+    for (fractions, available) in [
+        ([0.25, 0.5, 0.75, 0.4], [true; 4]),
+        ([0.0; 4], [true; 4]),
+        ([1.0; 4], [true; 4]),
+        ([0.5; 4], [false; 4]),
+    ] {
+        h.set_gauges(fractions, available);
+        let frame = h.frame();
+        let failures =
+            super::probes::check(&frame, &super::probes::probes("monitor", &h.snapshot()));
+        assert!(
+            failures.is_empty(),
+            "{fractions:?} {available:?}: {failures:?}"
+        );
+    }
+}
+fn layout_probes_accept_translated_frames<H: UiHarness>() {
+    for role in std::iter::once("launcher").chain(hatos_apps::APPS.iter().map(|a| a.id)) {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut h = H::start(role, env);
+        if role == "console" {
+            assert!(super::run_until(&mut h, Duration::from_secs(3), |s| s
+                .cursor
+                .is_some()));
+        }
+        let frame = h.frame();
+        for delta in [-2isize, 2] {
+            let mut shifted = super::Frame {
+                pixels: vec![0; 1024 * 768],
+                damaged: true,
+            };
+            for y in 0..768usize {
+                for x in 0..1024usize {
+                    if let (Some(xx), Some(yy)) =
+                        (x.checked_add_signed(delta), y.checked_add_signed(delta))
+                        && xx < 1024
+                        && yy < 768
+                    {
+                        shifted.pixels[yy * 1024 + xx] = frame.pixels[y * 1024 + x];
+                    }
+                }
+            }
+            let failures =
+                super::probes::check(&shifted, &super::probes::probes(role, &h.snapshot()));
+            assert!(failures.is_empty(), "{role}, shift {delta}: {failures:?}");
+        }
+    }
+}
 fn layout_probes_hold_in_every_mode<H: UiHarness>() {
     for role in std::iter::once("launcher").chain(hatos_apps::APPS.iter().map(|a| a.id)) {
         let dir = tempfile::tempdir().unwrap();
@@ -551,10 +641,36 @@ fn layout_probes_hold_in_every_mode<H: UiHarness>() {
 macro_rules! parity_cases { ($harness:ty; $($name:ident),+ $(,)?) => { $(#[test] fn $name() { super::$name::<$harness>(); })+ }; }
 macro_rules! parity_tests {
     ($harness:ty) => {
-        parity_cases!($harness; layout_probes_hold_in_every_mode, every_mode_has_mint_and_light_text, idle_second_frame_is_not_damaged, state_change_damages_frame, monitor_starts_with_four_readings, monitor_logs_telemetry_on_ticks_2_and_3_only, monitor_pauses_while_inactive, clock_formats_proc_uptime, clock_shows_placeholder_when_uptime_unreadable, notes_typing_updates_note_and_logs_bytes, notes_backspace_edits, files_starts_with_sorted_root_listing, files_enter_in_path_lists_that_directory, files_query_runs_search, files_inputs_ignore_typing_while_searching, files_arrows_in_input_do_not_change_anything_else, about_shows_kernel_version, console_echo_round_trip, console_cursor_tracks_input, console_exit_shows_restart_status, console_enter_restarts_after_exit, console_ctrl_c_sends_etx, app_title_comes_from_catalog, home_button_requests_launcher, launcher_lists_catalog_in_order, launcher_arrows_move_in_two_column_grid, launcher_enter_sends_selected_id, launcher_space_also_launches, launcher_click_tile_launches_and_selects, launcher_status_counts_running_and_rejected, launcher_entries_refresh_on_running_change, launcher_wheel_scroll_reveals_last_row, launcher_keyboard_selection_scrolls_into_view);
+        parity_cases!($harness; layout_probes_accept_translated_frames, deterministic_gauge_layouts, layout_probes_hold_in_every_mode, every_mode_has_mint_and_light_text, idle_second_frame_is_not_damaged, state_change_damages_frame, monitor_starts_with_four_readings, monitor_logs_telemetry_on_ticks_2_and_3_only, monitor_pauses_while_inactive, clock_formats_proc_uptime, clock_shows_placeholder_when_uptime_unreadable, notes_typing_updates_note_and_logs_bytes, notes_backspace_edits, files_starts_with_sorted_root_listing, files_enter_in_path_lists_that_directory, files_query_runs_search, files_inputs_ignore_typing_while_searching, files_arrows_in_input_do_not_change_anything_else, about_shows_kernel_version, console_echo_round_trip, console_cursor_tracks_input, console_exit_shows_restart_status, console_enter_restarts_after_exit, console_ctrl_c_sends_etx, app_title_comes_from_catalog, home_button_requests_launcher, launcher_lists_catalog_in_order, launcher_arrows_move_in_two_column_grid, launcher_enter_sends_selected_id, launcher_space_also_launches, launcher_click_tile_launches_and_selects, launcher_status_counts_running_and_rejected, launcher_entries_refresh_on_running_change, launcher_wheel_scroll_reveals_last_row, launcher_keyboard_selection_scrolls_into_view);
     };
 }
 mod slint_tests {
     use super::*;
     parity_tests!(SlintHarness);
+}
+
+#[test]
+fn wrong_highlighted_tile_is_rejected() {
+    let mut frame = super::Frame {
+        pixels: vec![0; 1024 * 768],
+        damaged: true,
+    };
+    for x in 518..985 {
+        frame.pixels[200 * 1024 + x] = super::probes::mint();
+        frame.pixels[413 * 1024 + x] = super::probes::mint();
+    }
+    for y in 200..414 {
+        frame.pixels[y * 1024 + 518] = super::probes::mint();
+        frame.pixels[y * 1024 + 984] = super::probes::mint();
+    }
+    assert!(!highlight_matches_app(
+        &frame,
+        |_, _| "clock".into(),
+        "about"
+    ));
+    assert!(highlight_matches_app(
+        &frame,
+        |_, _| "about".into(),
+        "about"
+    ));
 }

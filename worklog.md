@@ -1369,3 +1369,27 @@ roles: its line coverage increased from 69.81% to 93.75%. The refreshed host
 coverage run passed 107 tests (one skipped); overall line coverage was 82.50%.
 The three-sample Linux QEMU baseline was regenerated, two independent
 `just ui-compare` runs passed, and plain `just smoke-launcher` passed.
+
+## 2026-12-04 — Task 5 layout probe review fixes
+
+Reworked the UI probes to check visible border edges, thin cursor and divider
+shapes, continuous gauge and scrollbar runs, panel/control edges, and title
+glyph clusters. Whole-frame tests exercise translations of −2 and +2 pixels;
+the gauge transition permits antialiased pixels. Deterministic monitor fixtures
+cover nonzero values on every gauge plus zero, full and unavailable states.
+After keyboard scrolling the suite checks the selected tile border and clicks
+it to verify the About launch. The shell fixture now invokes `/bin/sh` with the
+temporary script as an argument, so the temporary directory need not be
+executable. Review finding 6 was intentionally left unchanged by controller
+instruction. The changed checker tests were observed failing before their fixes;
+three `cargo nextest run -p hatos-ui --retries 0` runs passed afterward.
+
+Correction to the preceding entry: the new checker variants, translated frames,
+invalid cursor, excluded divider, and wrong-tile tests were observed failing
+before their fixes. The additional zero/full gauge and misplaced-shape checks
+were added after those checker implementations and passed on their first run.
+
+An additional title-alignment test exposed that separated mint clusters could
+appear too far to the right and still pass. The checker now requires the first
+cluster near the expected left edge; the test failed before this change. The
+final three UI test runs each passed 123 tests with one ignored snapshot export.

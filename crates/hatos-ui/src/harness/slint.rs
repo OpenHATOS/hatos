@@ -156,6 +156,16 @@ impl UiHarness for SlintHarness {
             delta_y: dy,
         });
     }
+    fn set_gauges(&mut self, fractions: [f32; 4], available: [bool; 4]) {
+        let readings = std::array::from_fn(|index| hatos_telemetry::Reading {
+            title: format!("Gauge {index}"),
+            value: "42".into(),
+            detail: "Test reading".into(),
+            fraction: f64::from(fractions[index]),
+            available: available[index],
+        });
+        self.app.set_readings(gauge_model(readings));
+    }
     fn set_active(&mut self, active: bool) {
         if active && !self.active.get() {
             self.epoch.set(self.epoch.get().wrapping_add(1));

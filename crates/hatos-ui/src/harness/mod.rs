@@ -3,7 +3,6 @@ pub mod geometry;
 mod slint;
 use crate::env::Env;
 pub use slint::SlintHarness;
-use std::os::unix::fs::PermissionsExt as _;
 use std::{cell::RefCell, fs, os::unix::net::UnixDatagram, path::Path, rc::Rc, time::Duration};
 
 pub struct Snapshot {
@@ -37,6 +36,7 @@ pub trait UiHarness {
     fn click(&mut self, x: f32, y: f32);
     fn scroll(&mut self, x: f32, y: f32, dy: f32);
     fn set_active(&mut self, active: bool);
+    fn set_gauges(&mut self, fractions: [f32; 4], available: [bool; 4]);
     fn advance(&mut self, by: Duration);
     fn wait_for_progress(&mut self, timeout: Duration);
     fn frame(&mut self) -> Frame;
@@ -60,15 +60,14 @@ pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
         "#!/bin/sh\nunset ENV BASH_ENV\nexport LC_ALL=C\nexport PS1='hatos> '\nexec /bin/sh -i\n",
     )
     .unwrap();
-    fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
     let serial = Rc::new(RefCell::new(Vec::new()));
     (
         Env {
             run_dir,
             proc_dir,
             files_root,
-            shell,
-            shell_args: vec![],
+            shell: "/bin/sh".into(),
+            shell_args: vec![shell.to_string_lossy().into_owned()],
             serial: serial.clone(),
             search_control: None,
         },
@@ -218,3 +217,14 @@ mod scenarios;
 
 mod probes;
 mod snapshots;
+
+#[test]
+fn fixture_shell_uses_system_interpreter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _) = fixture_env(dir.path());
+    assert_eq!(env.shell, Path::new("/bin/sh"));
+    assert_eq!(
+        Path::new(&env.shell_args[0]),
+        dir.path().join("fixture-shell")
+    );
+}
