@@ -819,6 +819,16 @@ mod app_id_tests {
         let error = super::spawn_app("../evil").err().expect("must fail");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
+
+    #[test]
+    fn app_command_targets_hatos_ui_and_sets_app_env() {
+        let cmd = super::app_command("notes");
+        assert_eq!(cmd.get_program(), "/bin/hatos-ui");
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "HATOS_APP_ID" && v == Some(std::ffi::OsStr::new("notes")))
+        );
+    }
 }
 
 #[cfg(test)]
