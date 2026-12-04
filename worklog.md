@@ -2156,3 +2156,92 @@ This change also motivates the planned cargo-deny gate, which rejects
 GPLv3-family dependencies and allows GPLv2, LGPL-2.x, MPL and permissive
 licences, and the Slint→Iced migration (Slint is `GPL-3.0-only OR` proprietary).
 See `docs/superpowers/plans/2026-12-04-slint-to-iced.md`.
+
+## 2026-12-04 — Licence split: kernel GPL-2.0-or-later, userspace MIT OR Apache-2.0
+
+Follow-up to "Relicense: GPL-3.0-only → GPL-2.0-or-later" above, which set
+every package to `GPL-2.0-or-later`. The owner then chose to license by
+component: the kernel stays `GPL-2.0-or-later`, and the userspace crates become
+`MIT OR Apache-2.0`, the usual Rust convention.
+
+Changes:
+- Workspace `Cargo.toml` `license = "MIT OR Apache-2.0"`. Crates that inherit the
+  workspace licence follow it. `kernel/Cargo.toml` and `tools/` stay
+  `GPL-2.0-or-later`.
+- New `LICENSE-MIT` (Kerry Hatcher, 2026). `LICENSE-APACHE` is copied from
+  `crates/hatos-russh/LICENSE-APACHE`. Root `LICENSE` remains the GPLv2 text.
+- Vendored forks keep their upstream licences: `hatos-russh` Apache-2.0,
+  `hatos-ff-search` MIT, `hatos-rg` Unlicense OR MIT.
+- `scripts/build-rust-kernel.sh` and `scripts/build-qemu.sh` install
+  `/etc/hatos/licenses/HATOS-GPL-2.0.txt`, `HATOS-MIT.txt` and
+  `HATOS-Apache-2.0.txt` in the guest image.
+- README badge, License section and Limits bullet rewritten. `docs/development.md`
+  states which workspace carries which licence.
+
+Why the "or later" rationale changed: the earlier entry chose "or later" because
+Apache-2.0-only crates (`russh`, `gix`, `unicode-linebreak`) were linked into
+GPL guest binaries. Userspace is now permissive, so those crates no longer
+constrain the licence. The kernel links none of them. Its dependencies are
+MIT/Apache-2.0 or 0BSD, so `GPL-2.0-only` remains possible. Issue #40 still
+tracks that choice.
+
+Verification: `cargo metadata --no-deps` reports `MIT OR Apache-2.0` for the
+userspace workspace and `GPL-2.0-or-later` for `kernel/`. Not yet done:
+`just check`, the image build with the new licence files, and any QEMU/Pi
+smoke run.
+
+Open items:
+- `deny.toml` and `just check-licenses` are still planned, not built.
+- `docs/superpowers/plans/2026-12-03-esp32s3-hid-injector.md` still says
+  `GPL-3.0-only` for the injector crate, which is now `GPL-2.0-or-later`. It is a
+  historical plan, so it is not edited here.
+- brush-shell and coreutils (installed from crates.io by `scripts/guest-tools.sh`)
+  have not had their dependency licences checked.
+
+## 2026-12-04 — Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-licenses`
+
+Correction to "Licence split: kernel GPL-2.0-or-later, userspace MIT OR
+Apache-2.0" above, which kept `tools/` on `GPL-2.0-or-later`. The owner says the
+two firmware tools (`tools/esp32s3-hid-injector`, `tools/xiao-uart-bridge`) are
+firmware for the bench's debug hardware, so they are now `MIT OR Apache-2.0` too.
+Only `kernel/` stays `GPL-2.0-or-later`.
+
+Changes:
+- Both tool `Cargo.toml` files: `license = "MIT OR Apache-2.0"`. The README and
+  `docs/development.md` licence text is updated to match.
+- `deny.toml` added at the repository root. It sets the licence allow-list:
+  permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unicode, Unlicense,
+  CC0, BSL, CDLA-Permissive-2.0), MPL-2.0, and the GPLv2 and LGPLv2.1 families.
+  GPL-3.0, LGPL-3.0 and AGPL-3.0 are not listed, so they fail. Anything unlisted
+  also fails.
+- `just check-licenses` runs `cargo deny check licenses` against `deny.toml` for
+  the userspace, kernel, `xiao-uart-bridge` and `esp32s3-hid-injector` lockfiles.
+  It is not in `just check` yet.
+- The ESP32-S3 HID injector implementation plan
+  (`docs/superpowers/plans/2026-12-03-esp32s3-hid-injector.md`) is deleted. It
+  stays in git history. Its design spec,
+  `docs/superpowers/specs/2026-12-03-esp32s3-hid-injector-design.md`, is kept.
+
+Result of `just check-licenses` (cargo-deny 0.20.2):
+- `kernel/`, `tools/xiao-uart-bridge` and `tools/esp32s3-hid-injector`: licenses ok.
+- Userspace: fails on Slint. `hatos-ui` depends on `slint`, `slint-build` and
+  `slint-macros` 1.19.1, licensed `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0
+  OR LicenseRef-Slint-Software-3.0`. The GPLv3 option is rejected by policy. The two
+  LicenseRef options are not SPDX identifiers and are not on the allow-list. No
+  other userspace dependency fails.
+- The check is deliberately left strict. Adding an exception for Slint's
+  royalty-free option would need an owner decision. Until the Slint→Iced migration
+  removes Slint, the check fails and is not part of `just check`.
+
+Not covered: the brush-shell and coreutils guest tools installed from crates.io,
+which are outside the workspace graph.
+
+## 2026-12-04 — Correction: rebased onto main; Slint failure and duplicate gate
+
+This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-licenses`" and "Licence split" above. The entry above reported that the userspace licence gate failed on Slint. That result came from the stale base `ebca3bc`, which predates the Iced cutover.
+
+`main` (998181b, PR #51) already has the Iced migration, with Slint removed from the lockfile. `main` also has its own licence gate: `deny.toml`, `scripts/check-licenses.sh` with fixtures, and `check-licenses` in `just check`. The `deny.toml`, `just check-licenses` recipe, command-table row, README Slint limit and development-doc sentence that I added on the stale base are dropped in favour of `main`'s versions.
+
+The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
+
+Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.

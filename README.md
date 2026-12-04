@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg"></a>
+  <a href="#-license"><img alt="License: kernel GPL-2.0-or-later, userspace MIT OR Apache-2.0" src="https://img.shields.io/badge/license-kernel%20GPL--2.0--or--later%20%7C%20userspace%20MIT%20OR%20Apache--2.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
   <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
   <img alt="Hardware: QEMU + Pi 3 B verified" src="https://img.shields.io/badge/hardware-QEMU%20%2B%20Pi%203%20B-brightgreen.svg">
@@ -329,7 +329,7 @@ desktop distribution.
 - `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31)); `hatos-logd` does not enforce state directory ownership ([#32](https://github.com/kerryhatcher/hatos/issues/32))
 - The Rust kernel has known open gaps in OOM lock ordering, fork rollback, IRQ-off latency, PTY and descriptor limits, SCM_RIGHTS, netboot (HTTP netboot is unauthenticated and opt-in), FAT32/ext2 rename and VCHIQ port reuse ([#21](https://github.com/kerryhatcher/hatos/issues/21)-[#28](https://github.com/kerryhatcher/hatos/issues/28)); the new hardening is host-tested but lacks guest and hardware tests ([#29](https://github.com/kerryhatcher/hatos/issues/29))
 - SSH DATA delivery can stall on a full application queue, and a locally closed channel with deferred output holds its quota slot until the peer grants window or closes ([#33](https://github.com/kerryhatcher/hatos/issues/33)); some build-time dependency advisories are accepted ([#34](https://github.com/kerryhatcher/hatos/issues/34)); Windows watcher confinement in `hatos-ff-search` is best effort ([#35](https://github.com/kerryhatcher/hatos/issues/35)); under QEMU, non-PTY SSH output can stall after 16–80 KiB, so `smoke-rust-ssh` is flaky ([#38](https://github.com/kerryhatcher/hatos/issues/38)); signal handlers that leave through `siglongjmp` at 64 distinct stack addresses exhaust the signal-frame record bound, and the next delivery raises SIGSEGV ([#46](https://github.com/kerryhatcher/hatos/issues/46)); netboot metadata allocation is infallible, so heap exhaustion while validating a downloaded initramfs panics instead of falling back ([#26](https://github.com/kerryhatcher/hatos/issues/26)); the Rust kernel has no file-backed `mmap`, so `hgit status`, `commit` and `restore` fail there ([#47](https://github.com/kerryhatcher/hatos/issues/47)); VM page-map metadata allocation and OOM reclaim under the VM lock can panic or deadlock the Rust kernel ([#50](https://github.com/kerryhatcher/hatos/issues/50))
-- Licensed `GPL-2.0-or-later`, not `GPL-2.0-only`: some guest binaries link Apache-2.0-only crates (`ring`, `russh`, `gix`), which only the GPLv3 option permits ([#40](https://github.com/kerryhatcher/hatos/issues/40))
+- The kernel is licensed `GPL-2.0-or-later`, not `GPL-2.0-only`; the kernel's dependencies are all permissive, so `GPL-2.0-only` remains possible, and the choice is tracked in [#40](https://github.com/kerryhatcher/hatos/issues/40)
 
 ## Host test notes
 The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap superblock probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. `just smoke-linux-sd` exercises the builder and mounter together. See [hatos-image](crates/hatos-image/README.md) for the builder commands.
@@ -399,17 +399,26 @@ and rules live in [AGENTS.md](AGENTS.md).
 
 ## 📄 License
 
-HATOS is licensed under the [GNU GPL v2.0 or later](LICENSE)
-(`GPL-2.0-or-later`). Bundled fonts and their licenses are in
-`crates/hatos-ui/assets/`. Vendored and crates.io components keep their own
-licenses (see `config/licenses/`).
+HATOS is licensed by component:
 
-Some guest binaries (for example `hatos-sshd` through `ring` and `russh`, and
-`hgit` through `gix`) link crates that are licensed Apache-2.0 only.
-Apache-2.0 is not compatible with GPL-2.0-only, so those combined binaries rely
-on the GPLv3 terms that the "or later" option allows. Moving to GPL-2.0-only
-would mean replacing those dependencies; see
-[#40](https://github.com/kerryhatcher/hatos/issues/40).
+- The kernel (`kernel/`) is licensed under the [GNU GPL v2.0 or later](LICENSE)
+  (`GPL-2.0-or-later`).
+- The userspace crates (`crates/`) and the device firmware tools (`tools/`) are
+  licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
+  at your option (`MIT OR Apache-2.0`).
+
+Dependency licences are checked against [`deny.toml`](deny.toml) by
+`just check-licenses`.
+
+Userspace programs are separate ELF files in the guest initramfs; they are not
+linked into the kernel. The image installs all three licence texts under
+`/etc/hatos/licenses/` (`HATOS-GPL-2.0.txt`, `HATOS-MIT.txt`,
+`HATOS-Apache-2.0.txt`).
+
+Bundled fonts and their licenses are in `crates/hatos-ui/assets/`. Vendored and
+crates.io components keep their own licenses (see `config/licenses/`).
+`hatos-russh` stays Apache-2.0 because it is a modified fork of an Apache-2.0
+upstream.
 
 ## 🙏 Acknowledgements
 
