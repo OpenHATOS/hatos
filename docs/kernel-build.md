@@ -24,7 +24,8 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 4. Copy the maintained kernel fragment and append its absolute manifest path.
 5. Resolve that fragment through Linux's `allnoconfig` mechanism.
 6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.
-7. Generate a separate DTB describing QEMU's initialized framebuffer.
+7. Generate QEMU-only DTBs. Both route the SD card through SDHOST and
+   the display variant describes QEMU's initialized framebuffer.
 
 | Host path | Meaning |
 | --- | --- |
@@ -37,15 +38,32 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `build/linux-qemu/.config` | Fully resolved Linux configuration |
 | `build/linux-qemu/arch/arm64/boot/Image` | Bootable uncompressed kernel with initramfs |
 | `build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb` | Upstream board DTB |
-| `build/qemu-pi3-display.dtb` | Generated QEMU display DTB |
+| `build/qemu-pi3.dtb` | Generated Linux QEMU DTB with SDHOST as `mmc0` |
+| `build/qemu-pi3-display.dtb` | Linux QEMU SDHOST DTB plus framebuffer description |
 
 All Linux build commands use `O=build/linux-qemu` with an absolute path. Source
 files and generated objects remain separate. There is no post-boot installation
 step and no guest package database.
 
+The Linux fallback enables MBR, BCM2835 SDHOST with DMA, VFAT, ext4
+with JBD2, and swap in the kernel. The generated QEMU DTBs disable the
+secondary SDHCI controller and set `/aliases/mmc0` to
+`/soc/mmc@7e202000`, which uses GPIO 48–53 in SDHOST mode. The build
+checks `build/qemu-pi3.dtb` and `build/qemu-pi3-display.dtb` with
+`python3 scripts/check-qemu-dtb.py` from the repository root. The checker opens
+each DTB once and passes its descriptor to `fdtget` for each property read.
+The upstream board blob is kept for physical boot.
+
+Run `just smoke-linux-sd` to attach a disposable HATOS image to a Linux
+QEMU guest. The guest's `/bin/check-mmc-driver` resolves the platform
+controller behind `mmcblk0` and verifies its device-tree alias. Linux
+reports the card's block device as `removable 0` because it creates and
+removes the block device when the card appears and disappears. The
+smoke then checks FAT32, both ext4 volumes, and swap from the initramfs.
+
 ## Changing configuration
 
-Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build`.
+Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build-linux`.
 Do not edit only the generated `.config`: the next build regenerates it from
 the maintained fragment. Kconfig may disable a requested symbol if its
 prerequisites are missing. Always inspect the resolved config after adding a
@@ -327,6 +345,32 @@ include:
   The Rust kernel exposes the raw data read path. Journal replay,
   writable ext4, and SD-root switching are still pending.
 
+- **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
+  mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
+  `/sys`, `/dev`, `/dev/pts`, and the legacy `/data` mount when SDHOST finds
+  one. Tasks and directory descriptors carry a mount ID and vnode.
+  In-memory vnode identities survive renames, so relative lookup and
+  `getcwd` use the directory's current location. Exec and Wi-Fi firmware
+  loading also use the walker. The synthetic handlers live in `vfs/proc.rs`,
+  `vfs/sys.rs`, and `vfs/dev.rs`. Legacy FAT32 and ext2 keep their existing
+  path-based file handles. `mount` supports procfs, sysfs, devtmpfs, devpts,
+  tmpfs with `size=` and `mode=`, ordinary and recursive binds, moves, and
+  per-mount remounts. Read-only mounts refuse writes. `MS_NOEXEC` blocks
+  executable loading. Other recognized restriction bits appear in the mount
+  tables. `umount2` returns `EBUSY` for a mounted descendant or an open
+  reference. Lazy detach removes the mount from lookup immediately, and an
+  open file or working directory keeps the backend alive.
+
+- **Root pivot:** `mount`, `umount2`, and `pivot_root` require
+  `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
+  caller is at the root of an attached mount. It moves tasks referring to
+  the old namespace root to the new one, then the caller can detach the old
+  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
+  expose the live topology. `readlink /proc/<pid>/root` reports the task's
+  root. The QEMU mount smoke exercises the switch using tmpfs. SD-root boot
+  still needs the Rust ext4 backend.
+
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
     checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
@@ -418,6 +462,7 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU

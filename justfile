@@ -94,7 +94,7 @@ run-linux: build-linux
 
 # Boot existing Linux kernel artifacts in headless QEMU.
 boot-linux:
-    bash scripts/qemu-journal.sh qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    bash scripts/qemu-journal.sh qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
 
 # Build and replace the graphical QEMU VM using the Linux kernel.
 gui-linux: build-linux
@@ -127,6 +127,18 @@ ssh:
 # Build and verify SSH authentication, remote exec, PTY shell, and outbound TCP/UDP (Linux QEMU).
 smoke-ssh-linux: build-linux
     python3 scripts/smoke-ssh.py
+
+# Attach a disposable HATOS SD image and verify Linux SDHOST, filesystems, and swap.
+smoke-linux-sd: build-linux
+    python3 scripts/smoke-linux-sd.py
+
+# Verify PID 1 switching to a read-only SD root and recovering from an invalid root.
+smoke-linux-root-handoff: build-linux
+    python3 scripts/smoke-linux-sd.py --handoff
+
+# Verify persistent binds after a hard stop and keep a graphical session on data failure.
+smoke-linux-sd-persistence: build-linux
+    python3 scripts/smoke-linux-sd.py --persistence
 
 # Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle (Linux QEMU).
 smoke-services: build-linux
@@ -193,6 +205,10 @@ boot-rust-kernel:
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
     python3 scripts/smoke-rust-kernel.py
+
+# Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.
+smoke-rust-mounts: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-mounts.py
 
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot

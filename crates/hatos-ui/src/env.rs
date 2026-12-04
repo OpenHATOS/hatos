@@ -66,6 +66,12 @@ impl Env {
     pub fn running(&self) -> String {
         fs::read_to_string(self.run_dir.join("running")).unwrap_or_default()
     }
+    pub fn storage_unavailable(&self) -> bool {
+        fs::read_to_string(self.run_dir.join("degraded")).is_ok_and(|text| {
+            text.lines()
+                .any(|line| line.starts_with("storage.service: "))
+        })
+    }
     pub fn rejected(&self) -> String {
         fs::read_to_string(self.run_dir.join("rejected")).unwrap_or_default()
     }

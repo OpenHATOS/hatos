@@ -2050,3 +2050,70 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - The Pi 3 B was not measured. `just deploy-pi3` built the slim kernel with the arguments and booted it (`console.target`), but the Pi's Ethernet link was down (UART bridge only), the slim initramfs has no GUI or certificates, and 192.168.1.91 answers with a different SSH host key (left alone; strict checking stays on). This needs a cabled Pi and a full-initramfs upload; the gateway was returned to loopback-only after the attempt.
 - The dashboard was created through OpenObserve's dashboard API (not hand-built in the UI) and exported to `config/openobserve/dashboards/latency.json`; `scripts/import-dashboards.py` replaces by title. The panels were not viewed in a browser.
 - `just ui-compare` could not run: it builds the Linux kernel and the `linux/` submodule is not checked out in this worktree.
+
+### 2026-12-04 — Rust mount topology and vnode lookup
+
+- Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
+- `just check` passed with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests. The mount tests use MemFs and verify that retained directory references survive rename, move, and detach. `just smoke-rust-kernel` passed in QEMU. Live VFS integration and guest mount syscalls are still pending.
+
+### 2026-12-04 — Linux fallback SDHOST bring-up
+
+- Built an isolated Linux kernel with MBR, BCM2835 SDHOST DMA, VFAT, ext4/JBD2, and swap. With the stock board tree's secondary controller disabled and `mmc0` pointed at SDHOST, QEMU booted to the console and reported `sdhost-bcm2835 3f202000.mmc: loaded - DMA enabled (>1)` and `mmcblk0: mmc0:7048 QEMU! 64.0 MiB`. The preferred controller works, so this configuration does not need the SDHCI fallback.
+- The pinned Linux tree deliberately leaves `GENHD_FL_REMOVABLE` clear for MMC block devices because hotplug creates and deletes the device itself. The controller checker records the kernel's `removable` value and identifies the controller by its platform-driver and device-tree links. The DTB checker separately checks the absence of `non-removable`.
+- The normal Linux build generated and checked both QEMU DTBs without changing the upstream blob. The four-partition HATOS image smoke found one SDHOST card, verified FAT32 and read-only ext4 root contents, wrote to journaled ext4 data, and confirmed `/dev/mmcblk0p3` active in `/proc/swaps`. Linux console, SSH, and Wayland smokes passed against the same kernel build. `just check` passed with 1,510 userspace, 96 kernel-core, and 10 Python tests.
+
+### 2026-12-04 — PID 1 switches to a read-only SD root on Linux
+
+- Added `hatos.root=` selection with a ten-second wait, shared ext4 validation, root-contained preflight, and a rollback path for each virtual-mount move. The pinned Linux tree mounts initramfs on top of nullfs, so `pivot_root(".", ".")` can commit the handoff and the old mount can be detached. PID 1 re-execs with `--switched-root` and imports the stage-1 journal record once.
+- The first QEMU boot exposed a mismatch between the manager's runtime directory and the stage-1 log directory. The record step now creates its own parent in the movable `/run` tmpfs. The Linux handoff smoke proved that PID 1 re-executed from read-only `/dev/mmcblk0p2` and that the old root no longer appeared in its mount table. Selecting p4 as root then proved that failed preflight unmounted it and started `console.target` on the initramfs.
+- The Linux SD and Wayland regression smokes, Rust initramfs boot smoke, and `just check-no-c` passed. These tests use the existing full boot archives. Automatic persistent mounts, the minimal archive, and Rust SD-root support are still required.
+
+### 2026-12-04 — Persistent mounts and a graphical session without data
+
+- Added the fstab oneshot and ordered Console, SSH, and the compositor after storage. Storage has bounded retries. Its final failure remains visible through the service journal and the launcher's status until a retry succeeds. DNS now writes into the runtime filesystem, and the SSH and GUI shells use the persistent home when it resolves.
+- In Linux QEMU, verified all four bind mounts came from p4 and p3 was active as swap. Synced one file through each bind, sent SIGKILL to QEMU, and confirmed `NeedsRecovery` on p4. Rebuilt the image without writing p4. The next boot reported ext4 recovery complete and returned every marker from the new boot and root generation.
+- Booted a separate image whose data partition had the wrong label. After five storage attempts, PID 1 recorded the failure, started the compositor and sshd, and the launcher reported the storage banner. SSH remained usable, with a writable `/tmp` and no data binds.
+- `just check` passed with 1,522 userspace, 96 kernel-core, and 10 Python tests, and `just check-no-c` passed. Linux service lifecycle and the normal Rust boot and graphical smokes passed.
+
+### 2026-12-04 — Clean reboot and poweroff from the SD root
+
+- After services stop, switched-root PID 1 drains the remaining guest processes, skips kernel and runtime mounts, disables swap, unmounts the fstab targets and any remaining storage mounts, and syncs. It records each failure and the teardown result before the final shutdown journal entry. The host test verifies that the broadcast and mount operations cannot run outside PID 1.
+- The first guest reboot closed its SSH transport before the command response. The QEMU check now uses the emulator exit, kernel reboot or poweroff line, preceding clean teardown line, and the ext4 state as the completion evidence.
+- Linux QEMU recovered the journal after the hard stop, read all four markers after rebuilding, and then executed a guest reboot and poweroff. Both shutdowns unmounted p4 and left it clean. A host `hatos-image fsck --check` on the powered-off image passed with e2fsck 1.47.4. The degraded graphical boot passed again.
+- `just check` passed with 1,526 userspace, 96 kernel-core, and 10 Python tests. `just coverage` generated LCOV. A local intersection of the patch and instrumented Rust lines estimated 72.5% line coverage, with the runtime PID 1 paths accounting for most uncovered lines. The Rust full SSH smoke timed out during its large transfer, which matches the known limit in #38.
+
+### 2026-12-04 — Linux SD draft gate follow-up
+
+- SonarCloud reported 72.5% new coverage and flagged the caller-supplied DTB path flowing into a command argument. The checker now opens the file itself and invokes `fdtget` with a fixed-form descriptor path and an option terminator. A DTB named `-t` passed via that path.
+- Separated boot selection from PID 1's event loop and tested recovery decisions, stage-1 journal import, reaping, target fallback, and teardown with an unreadable mount table. `just check` passed with 1,532 userspace tests, and `just coverage` measured 951 of 1,182 added instrumented Rust lines locally (80.46%). The Linux QEMU root handoff and failed-preflight recovery smoke passed again. Hosted review checks must confirm the new results.
+
+### 2026-12-04 — Verify the generated Linux QEMU device trees by fixed path
+
+- SonarCloud accepted the new-code coverage at 80.5% but still flagged the command-line path passed to the DTB checker. The Linux build always produces the same two blobs. The checker opens those two paths from the repository root and uses their descriptors for property reads.
+- Both generated DTBs passed. A copied display DTB with its `mmc0` alias changed to the disabled SDHCI controller failed with the expected error. `bash -n scripts/build-qemu.sh` passed.
+- Merged the Rust SDHOST block-node update from `origin/main` and kept its worklog entries as an exact prefix. `just check` passed on the combined tree with 1,532 userspace, 104 kernel-core, and 10 Python tests.
+
+### 2026-12-04 — Rust VFS baseline and synthetic filesystem split
+
+- Before changing live VFS code, ran the Rust QEMU boot, GUI, HID, audio, video, SD storage, and UART boot smokes. All passed. The full SSH smoke timed out while reading the large stdin round-trip file, matching the existing QEMU transfer flake in #38.
+- Moved the procfs, sysfs, and device open and stat handlers into separate modules. Kept the existing synthetic entry names, modes, device numbers, and lock boundaries. The next VFS stage can resolve backend vnodes without moving hardware-facing handlers at the same time.
+- On the rebuilt kernel, the QEMU `ls -l /dev /proc` comparison matched modes, device numbers, and entry names. `head -n 1 /proc/vmstat` returned the same `nr_total_frames` value. The Rust boot, GUI, USB HID, audio, and video smokes passed again.
+- The rebuilt kernel also passed the Rust SD smoke with legacy FAT32 and ext2, bounded reads through the HATOS partition nodes, and the fixture's journaled ext4 preserved across boots.
+- `just check` passed after the split with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests.
+
+### 2026-12-04 — Route live Rust VFS lookups through the mount tree
+
+- Replaced prefix routing with mount records for the in-memory filesystems, synthetic devices, and legacy SD data. Exec and firmware lookup now walk that tree. Tasks and directory descriptors carry a mount ID and vnode, and relative syscalls pass raw components to the walker. A QEMU guest test renamed its current directory and still opened a file both from that directory and through its pre-rename descriptor. It also traversed an absolute symlink across mounts before applying `..`.
+- The first storage regression run showed that SDHOST probed before the VFS existed. The namespace therefore lacked the legacy mount and wrote to RAM. Registration now follows VFS initialization. The full SD smoke then passed for FAT32 persistence across QEMU restarts, bounded ext2 writes, preservation of the journaled ext4 fixture, and the HATOS partition nodes.
+- `just check` passed with 1,511 userspace tests, 114 kernel-core tests, and 10 Python tests. QEMU boot, GUI, HID, audio, and video passed. The `/dev` and `/proc` names, modes, device numbers, and first `/proc/vmstat` value matched the baseline. The full SSH baseline and first live-tree run timed out during the large binary transfer from #38.
+- Open file operations still use their existing backend handles. Mount lifetime accounting, the new mount syscalls, and the Rust ext4 and swap backends remain to be integrated.
+- The UART chainloader loaded the slim kernel and its external test archive. The first full status probe returned `EAGAIN` and the retry passed the UART boot and interrupt-burst smoke. A later full SSH run timed out during its initial `hatosctl status` probe. SSH commands used by the SD persistence smoke completed successfully.
+
+### 2026-12-04 — Live Rust mount syscalls and root pivot
+
+- Added privileged tmpfs, bind and recursive bind, mount moves, per-mount remounts, ordinary and lazy unmount, and the dot-to-dot root pivot. Open descriptions and task paths hold mount references. A detached mount stays available to an existing directory descriptor, and its backend is reclaimed after the final reference is released and the namespace reaps it.
+- Added live mount tables and task-root links in procfs. Writes through read-only mounts fail, including writes through regular files opened before a tmpfs remount. Executable loading checks noexec on the resolved mount.
+- `just check` and `just smoke-rust-mounts` passed. The disposable QEMU fixture checked privilege, recursive bind, move, read-only writes, noexec, normal unmount with open descriptors or a cwd, and relative lookup through a detached directory. It moved the four virtual mounts, pivoted to tmpfs, detached the old root, read `/proc/1/root` as `/`, and re-executed from the new root. The initial fixture's 1 MiB tmpfs was too small for the executable used in the noexec check, so its verified fixture size is 8 MiB.
+- Rust SD-root boot still needs the ext4 and swap drivers. Advisory file locking and switched-root shutdown are still pending on the Rust kernel.
+- Integrated the merged Linux SD boot work and preserved its worklog as an exact prefix. `just check` passed on the combined tree with 1,533 userspace tests, 114 kernel-core tests, and 13 Python tests.
+- On the combined Linux and Rust tree, the Rust mount, boot, GUI, and SD storage smokes passed. The SD smoke verified legacy FAT32 persistence, bounded ext2 writes, read-only HATOS partition nodes, and an unchanged journaled ext4 fixture.

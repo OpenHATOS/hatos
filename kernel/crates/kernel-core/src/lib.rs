@@ -14,6 +14,7 @@ pub mod fat32;
 pub mod frame;
 pub mod hid;
 pub mod limits;
+pub mod mount;
 pub mod oom;
 pub mod periph;
 pub mod pmap;

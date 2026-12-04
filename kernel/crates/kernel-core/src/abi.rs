@@ -16,6 +16,7 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
+    pub const EXDEV: i64 = 18;
     pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
@@ -59,11 +60,14 @@ pub mod nr {
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
     pub const RENAMEAT: u64 = 38;
+    pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
+    pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
     pub const FTRUNCATE: u64 = 46;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
+    pub const CHROOT: u64 = 51;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
     pub const FCHOWNAT: u64 = 54;
@@ -220,6 +224,21 @@ pub mod open_flags {
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
     pub const O_PATH: u32 = 0x0020_0000;
+}
+
+/// Linux mount and unmount flags.
+pub mod mount_flags {
+    pub const MS_RDONLY: u64 = 1;
+    pub const MS_NOSUID: u64 = 2;
+    pub const MS_NODEV: u64 = 4;
+    pub const MS_NOEXEC: u64 = 8;
+    pub const MS_REMOUNT: u64 = 32;
+    pub const MS_NOATIME: u64 = 1024;
+    pub const MS_BIND: u64 = 4096;
+    pub const MS_MOVE: u64 = 8192;
+    pub const MS_REC: u64 = 16384;
+    pub const MNT_FORCE: u64 = 1;
+    pub const MNT_DETACH: u64 = 2;
 }
 
 /// POSIX file type mode bits (`S_IFMT` and friends).

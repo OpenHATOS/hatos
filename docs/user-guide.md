@@ -85,11 +85,22 @@ shows up to sixteen matches, relative to the selected directory.
 
 ## Files and persistence
 
-Everything inside the current VM is temporary. `/bin` and `/init` come from the
-embedded image. `/proc`, `/sys`, and `/dev` are kernel interfaces; `/run` is a
-bounded temporary filesystem. Stopping the VM loses guest changes, and the
-next boot starts again from the built image. Guest paths are not shared with
-the host checkout.
+With the SD root and working storage, files under `/home`, `/var`,
+`/usr/local`, and `/etc/local` live on the journaled data partition. Your
+shell uses `/root`, which resolves to `/home/root`. Rebuilding the boot and
+root partitions preserves the data partition. The Linux QEMU persistence
+smoke exercises this with an abrupt VM stop, a guest reboot, and a clean
+poweroff.
+
+The regular initramfs VM still starts with temporary guest files. `/run`
+and `/tmp` are runtime storage. Guest paths are separate from the host
+checkout.
+
+If the launcher reports **Storage unavailable**, open Console and run
+`hatosctl status storage.service`. The session stays available and
+`/tmp` remains writable. `hatosctl restart storage.service` retries the
+mounts. Files written while persistent storage is unavailable should be
+copied to a persistent directory after it recovers.
 
 To add a lasting application, change the repository and rebuild it using the
 [crate tutorial](creating-crates.md), rather than trying to install it through

@@ -10,14 +10,23 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
+def spawn_qemu_console(
+    *,
+    image: Path | None = None,
+    initrd: Path | None = None,
+    extra_cmdline: str = "",
+) -> tuple[subprocess.Popen[bytes], bytearray]:
     """Start headless QEMU raspi3b running the default Rust kernel into console.target."""
-    image = ROOT / "build/rust-kernel/Image"
+    image = image or ROOT / "build/rust-kernel/Image"
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
         raise RuntimeError(
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
+    bootargs = "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target"
+    if extra_cmdline:
+        bootargs += f" {extra_cmdline}"
+    initrd_args = ["-initrd", str(initrd)] if initrd is not None else []
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",
@@ -31,8 +40,9 @@ def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
             str(image),
             "-dtb",
             str(dtb),
+            *initrd_args,
             "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target",
+            bootargs,
             "-display",
             "none",
             "-serial",

@@ -19,7 +19,7 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write as _,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use kernel_core::{
     abi::{Stat, StatFs, errno},
@@ -88,7 +88,6 @@ const SDEDM_FIFO_THRESHOLD: u32 = 4;
 
 const DEFAULT_CORE_CLK_HZ: u32 = 250_000_000;
 
-static SD_MOUNTED: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
@@ -614,7 +613,6 @@ pub fn init() {
                         bus_width,
                         clock_hz,
                     });
-                    SD_MOUNTED.store(true, Ordering::Release);
                 }
                 Err(err) => {
                     kprintln!("sdhost: ext2 probe failed: {err}");
@@ -656,7 +654,6 @@ pub fn init() {
                 bus_width,
                 clock_hz,
             });
-            SD_MOUNTED.store(true, Ordering::Release);
         }
         Err(err) => {
             kprintln!(
@@ -667,10 +664,30 @@ pub fn init() {
     }
 }
 
-/// Return `true` if the persistent microSD volume (`/data`) is mounted.
-#[must_use]
-pub fn is_mounted() -> bool {
-    SD_MOUNTED.load(Ordering::Acquire)
+/// Filesystem detected by the legacy storage probe.
+pub fn mounted_fstype() -> Option<&'static str> {
+    Some(match &STORAGE.lock().as_ref()?.fs {
+        DataFs::Fat32 { .. } => "vfat",
+        DataFs::Ext2 { .. } => "ext2",
+    })
+}
+
+/// Read path metadata during VFS traversal without toggling the activity LED.
+pub fn lookup_stat(rel_path: &str) -> Result<Stat, i64> {
+    let mut storage = STORAGE.lock();
+    let mounted = storage.as_mut().ok_or(-errno::ENODEV)?;
+    match &mut mounted.fs {
+        DataFs::Fat32 { fs, .. } => fs.stat(rel_path),
+        DataFs::Ext2 { fs, .. } => fs.stat(rel_path),
+    }
+}
+
+pub fn readlink(rel_path: &str) -> Result<String, i64> {
+    let mut storage = STORAGE.lock();
+    match &mut storage.as_mut().ok_or(-errno::ENODEV)?.fs {
+        DataFs::Fat32 { .. } => Err(-errno::EINVAL),
+        DataFs::Ext2 { fs, .. } => fs.readlink(rel_path),
+    }
 }
 
 /// Format `/proc/storage` diagnostic text.

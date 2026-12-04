@@ -20,7 +20,14 @@ fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio:
         .env("SHELL", "/bin/brush")
         .env("PS1", "hatos> ")
         .env("HISTFILE", "")
-        .env("HOME", "/")
+        .env(
+            "HOME",
+            if std::path::Path::new("/root").is_dir() {
+                "/root"
+            } else {
+                "/"
+            },
+        )
         .env("USER", "hatos")
         .current_dir("/");
     if let Some(command) = command {
@@ -192,7 +199,12 @@ mod tests {
             );
             let env = plain.as_std().get_envs().collect::<Vec<_>>();
             assert!(env.contains(&("PATH".as_ref(), Some("/bin".as_ref()))));
-            assert!(env.contains(&("HOME".as_ref(), Some("/".as_ref()))));
+            let home = if Path::new("/root").is_dir() {
+                "/root"
+            } else {
+                "/"
+            };
+            assert!(env.contains(&("HOME".as_ref(), Some(home.as_ref()))));
             assert!(env.contains(&("USER".as_ref(), Some("hatos".as_ref()))));
             assert!(env.contains(&("HISTFILE".as_ref(), Some("".as_ref()))));
             assert_eq!(plain.as_std().get_current_dir(), Some(Path::new("/")));

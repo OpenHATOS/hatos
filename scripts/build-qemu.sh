@@ -15,6 +15,7 @@ cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
 dir /etc/hatos 755 0 0
+file /etc/hatos/full-system $root/config/full-system 644 0 0
 dir /etc/hatos/units 755 0 0
 dir /etc/hatos/licenses 755 0 0
 file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
@@ -26,7 +27,7 @@ file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
-file /etc/resolv.conf $root/config/resolv.conf 644 0 0
+slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /bin 755 0 0
@@ -35,8 +36,10 @@ file /bin/hff $root/target/aarch64-unknown-linux-musl/release/hff 755 0 0
 file /bin/hgit $root/target/aarch64-unknown-linux-musl/release/hgit 755 0 0
 file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
+file /bin/check-mmc-driver $root/scripts/check-mmc-driver.sh 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
+file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
@@ -47,6 +50,7 @@ dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
 dir /proc 755 0 0
 dir /sys 755 0 0
+dir /sysroot 755 0 0
 file /init $root/build/rootfs/init 755 0 0
 LIST
 for applet in "${coreutils_applets[@]}"; do
@@ -61,3 +65,4 @@ export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make -C linux O="$out" KCONFIG_ALLCONFIG="$out/seed.config" allnoconfig
 make -C linux O="$out" -j"${JOBS:-$(nproc)}" Image broadcom/bcm2837-rpi-3-b.dtb
 python3 scripts/prepare-display.py
+python3 scripts/check-qemu-dtb.py

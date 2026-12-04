@@ -238,8 +238,35 @@ mod tests {
                     .contains(&"network.service".into())
             );
             assert!(u["sshd.service"].after.contains(&"network.service".into()));
+            let required_by: Vec<_> = u
+                .iter()
+                .filter(|(_, unit)| unit.requires.iter().any(|name| name == "storage.service"))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(required_by, ["multi-user.target"]);
+            for name in ["sshd.service", "compositor.service", "console.service"] {
+                assert!(u[name].after.iter().any(|unit| unit == "storage.service"));
+            }
+            let storage = u["storage.service"].service.as_ref().unwrap();
+            assert_eq!(storage.exec, ["/bin/hatos-mount"]);
+            assert_eq!(
+                (storage.kind, storage.restart),
+                (Kind::Oneshot, Restart::OnFailure)
+            );
             let s = u["network.service"].service.as_ref().unwrap();
             assert_eq!((s.kind, s.restart), (Kind::Oneshot, Restart::OnFailure));
+        }
+        #[test]
+        fn recovery_units_only_start_the_local_console() {
+            let units =
+                load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/units-initramfs"))
+                    .unwrap();
+            assert_eq!(
+                units.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["console.service", "console.target"]
+            );
+            assert_eq!(units["console.target"].requires, ["console.service"]);
+            assert!(units["console.service"].service.as_ref().unwrap().console);
         }
         #[test]
         fn every_shipped_exec_names_a_workspace_crate() {

@@ -1,0 +1,402 @@
+use super::*;
+use crate::vfs::{InodeId, MemFs};
+
+struct Filesystems(BTreeMap<FsId, MemFs>);
+
+impl Filesystems {
+    fn fs(&self, id: FsId) -> Result<&MemFs, i64> {
+        self.0.get(&id).ok_or(-errno::ENOENT)
+    }
+
+    fn fs_mut(&mut self, id: u32) -> &mut MemFs {
+        self.0.get_mut(&FsId(id)).unwrap()
+    }
+}
+
+fn ino(vnode: &VnodeKey) -> Result<InodeId, i64> {
+    match vnode {
+        VnodeKey::Ino(id) => Ok(*id),
+        VnodeKey::Path(_) => Err(-errno::EINVAL),
+    }
+}
+
+impl FsQuery for Filesystems {
+    fn lookup(&mut self, fs: FsId, dir: &VnodeKey, name: &str) -> Result<VnodeKey, i64> {
+        self.fs(fs)?
+            .lookup_child(ino(dir)?, name)
+            .map(VnodeKey::Ino)
+    }
+
+    fn kind(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<NodeKind, i64> {
+        self.fs(fs)?.node_kind(ino(vnode)?)
+    }
+
+    fn readlink(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        self.fs(fs)?.readlink_node(ino(vnode)?)
+    }
+
+    fn parent(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<VnodeKey, i64> {
+        self.fs(fs)?.parent_node(ino(vnode)?).map(VnodeKey::Ino)
+    }
+
+    fn path(&mut self, fs: FsId, vnode: &VnodeKey) -> Result<String, i64> {
+        self.fs(fs)?.node_path(ino(vnode)?)
+    }
+}
+
+struct Namespace {
+    tree: MountTree,
+    filesystems: Filesystems,
+}
+
+fn spec(fs: u32) -> MountSpec {
+    MountSpec {
+        fs: FsId(fs),
+        root: VnodeKey::Ino(1),
+        flags: MountFlags::default(),
+        fstype: "tmpfs".into(),
+        source: "none".into(),
+        super_options: "rw".into(),
+    }
+}
+
+impl Namespace {
+    fn new() -> Self {
+        let mut filesystems = Filesystems(
+            (1..=5)
+                .map(|id| (FsId(id), MemFs::new(u64::from(id), 0, None)))
+                .collect(),
+        );
+        for (fs, dirs) in [
+            (1, &["/outer/a", "/target", "/target2", "/new root"][..]),
+            (2, &["/b", "/sub/child", "/sub/inner", "/submarine"][..]),
+            (3, &["/x", "/nested"][..]),
+            (4, &["/y"][..]),
+            (5, &["/z"][..]),
+        ] {
+            for dir in dirs {
+                filesystems.fs_mut(fs).mkdir_all(dir, 0o755).unwrap();
+            }
+        }
+        Self {
+            tree: MountTree::new(spec(1)),
+            filesystems,
+        }
+    }
+
+    fn lookup(&mut self, path: &str) -> Result<Loc, i64> {
+        let root = self.tree.root();
+        walk(&self.tree, &root, &root, path, true, &mut self.filesystems)
+    }
+
+    fn at(&mut self, path: &str) -> Loc {
+        self.lookup(path).unwrap()
+    }
+
+    fn attach(&mut self, path: &str, fs: u32) -> MountId {
+        let loc = self.at(path);
+        self.tree.attach(loc, spec(fs)).unwrap()
+    }
+
+    fn bind(&mut self, src: &str, dst: &str, recursive: bool) -> MountId {
+        let source = self.at(src);
+        let destination = self.at(dst);
+        self.tree
+            .bind(&source, destination, recursive, &mut self.filesystems)
+            .unwrap()
+    }
+}
+
+#[test]
+fn stacked_mount_hides_lower_descendants() {
+    let mut ns = Namespace::new();
+    let at = ns.at("/outer/a");
+    let lower = ns.attach("/outer/a", 2);
+    let descendant = ns.attach("/outer/a/b", 3);
+    let upper = ns.tree.attach(at, spec(4)).unwrap();
+    assert_eq!(ns.at("/outer/a").mount, upper);
+    assert_eq!(ns.at("/outer/a/y").mount, upper);
+    assert_eq!(ns.lookup("/outer/a/b/x"), Err(-errno::ENOENT));
+    assert_eq!(
+        ns.tree.umount(upper, false, |_| 0),
+        Ok(Vec::from([FsId(4)]))
+    );
+    assert_eq!(ns.at("/outer/a").mount, lower);
+    assert_eq!(ns.at("/outer/a/b/x").mount, descendant);
+}
+
+#[test]
+fn bind_resolves_subtrees_and_paths_inside_a_bind() {
+    let mut ns = Namespace::new();
+    ns.attach("/outer/a", 2);
+    let sub = ns.at("/outer/a/sub");
+    let inner = ns.at("/outer/a/sub/inner");
+    let bind = ns.bind("/outer/a/sub", "/target", false);
+    let inner_bind = ns.bind("/target/inner", "/target2", false);
+    assert_eq!(ns.tree.root_loc(bind).unwrap().vnode, sub.vnode);
+    assert_eq!(ns.tree.root_loc(inner_bind).unwrap().vnode, inner.vnode);
+    assert_eq!(ns.at("/target/inner").vnode, inner.vnode);
+    assert_eq!(ns.lookup("/target/b"), Err(-errno::ENOENT));
+    assert_eq!(ns.lookup("/target2/child"), Err(-errno::ENOENT));
+    let flags = MountFlags::from_bits(mount_flags::MS_RDONLY | mount_flags::MS_BIND);
+    ns.tree.remount(bind, flags).unwrap();
+    assert_eq!(
+        ns.tree.spec(bind).unwrap().flags.bits(),
+        mount_flags::MS_RDONLY
+    );
+    assert_eq!(ns.tree.spec(sub.mount).unwrap().flags.bits(), 0);
+    assert_eq!(ns.tree.spec(inner_bind).unwrap().flags.bits(), 0);
+}
+
+#[test]
+fn recursive_bind_copies_only_child_mounts_in_source_subtree() {
+    let mut ns = Namespace::new();
+    ns.attach("/outer/a", 2);
+    let at = ns.at("/outer/a/sub/child");
+    let lower = ns.tree.attach(at.clone(), spec(3)).unwrap();
+    ns.attach("/outer/a/sub/child/nested", 5);
+    let upper = ns.tree.attach(at, spec(4)).unwrap();
+    ns.attach("/outer/a/submarine", 5);
+    let recursive = ns.bind("/outer/a/sub", "/target", true);
+    let plain = ns.bind("/outer/a/sub", "/target2", false);
+    let copied_upper = ns.at("/target/child/y").mount;
+    assert_ne!(copied_upper, upper);
+    assert_eq!(ns.tree.spec(copied_upper).unwrap().fs, FsId(4));
+    assert_eq!(ns.at("/target2/child").mount, plain);
+    assert_eq!(ns.lookup("/target/child/nested/z"), Err(-errno::ENOENT));
+    assert_eq!(ns.tree.umount(copied_upper, false, |_| 0), Ok(Vec::new()));
+    let copied_lower = ns.at("/target/child/x").mount;
+    assert_ne!(copied_lower, lower);
+    assert_eq!(ns.tree.parent(copied_lower).unwrap().mount, recursive);
+    let copied_nested = ns.at("/target/child/nested/z").mount;
+    assert_eq!(ns.tree.spec(copied_nested).unwrap().fs, FsId(5));
+    assert_eq!(ns.tree.mounts_of(FsId(5)).len(), 3);
+}
+
+#[test]
+fn move_carries_children_and_rejects_cycles() {
+    let mut ns = Namespace::new();
+    let parent = ns.attach("/outer/a", 2);
+    let child = ns.attach("/outer/a/b", 3);
+    let inside_child = ns.at("/outer/a/b/x");
+    assert_eq!(
+        ns.tree.move_mount(parent, inside_child.clone()),
+        Err(-errno::EINVAL)
+    );
+    let target = ns.at("/target");
+    assert_eq!(
+        ns.tree.move_mount(ns.tree.root().mount, target.clone()),
+        Err(-errno::EINVAL)
+    );
+    ns.tree.move_mount(parent, target).unwrap();
+    assert_eq!(ns.at("/target/b/x"), inside_child);
+    assert_eq!(ns.at("/target/b").mount, child);
+    assert_eq!(ns.lookup("/outer/a/b"), Err(-errno::ENOENT));
+    assert_eq!(
+        ns.tree.path_of(&inside_child, &mut ns.filesystems).unwrap(),
+        "/target/b/x"
+    );
+}
+
+#[test]
+fn unmount_busy_rules_and_detached_filesystem_lifetime() {
+    let mut ns = Namespace::new();
+    let parent = ns.attach("/outer/a", 2);
+    let child = ns.attach("/outer/a/b", 3);
+    ns.attach("/outer/a/b/nested", 4);
+    let held = ns.at("/outer/a/b/x");
+    let alias = ns.bind("/outer/a/b", "/target", false);
+    assert_eq!(
+        ns.tree.umount(ns.tree.root().mount, false, |_| 0),
+        Err(-errno::EBUSY)
+    );
+    assert_eq!(ns.tree.umount(parent, false, |_| 0), Err(-errno::EBUSY));
+    assert_eq!(ns.tree.umount(alias, false, |_| 1), Err(-errno::EBUSY));
+    assert_eq!(
+        ns.tree.umount(parent, true, |id| usize::from(id == child)),
+        Ok(Vec::from([FsId(2), FsId(4)]))
+    );
+    assert_eq!(ns.tree.mounts_of(FsId(3)), [child, alias]);
+    assert_eq!(ns.lookup("/outer/a/b"), Err(-errno::ENOENT));
+    assert_eq!(
+        ns.tree.path_of(&held, &mut ns.filesystems),
+        Err(-errno::ENOENT)
+    );
+    assert_eq!(ns.tree.umount(child, false, |_| 0), Err(-errno::EINVAL));
+    assert_eq!(ns.tree.umount(alias, false, |_| 0), Ok(Vec::new()));
+    assert_eq!(ns.tree.release_detached(child), Some(FsId(3)));
+    assert_eq!(ns.tree.release_detached(child), None);
+}
+
+#[test]
+fn retained_directory_resolves_the_same_node_after_rename_move_and_detach() {
+    let mut ns = Namespace::new();
+    let mount = ns.attach("/outer/a", 2);
+    let cwd = ns.at("/outer/a/sub");
+    let child = ns.at("/outer/a/sub/child");
+    ns.filesystems.fs_mut(2).rename("/sub", "/renamed").unwrap();
+    let target = ns.at("/target");
+    ns.tree.move_mount(mount, target).unwrap();
+    assert_eq!(
+        ns.tree.path_of(&cwd, &mut ns.filesystems).unwrap(),
+        "/target/renamed"
+    );
+    let root = ns.tree.root();
+    assert_eq!(
+        walk(&ns.tree, &root, &cwd, "child", true, &mut ns.filesystems),
+        Ok(child.clone())
+    );
+    assert_eq!(ns.tree.umount(mount, true, |_| 1), Ok(Vec::new()));
+    assert_eq!(
+        walk(&ns.tree, &root, &cwd, "child", true, &mut ns.filesystems),
+        Ok(child)
+    );
+    assert_eq!(ns.tree.release_detached(mount), Some(FsId(2)));
+}
+
+#[test]
+fn pivot_skips_the_stacked_old_root_and_can_detach_it() {
+    let mut ns = Namespace::new();
+    let old = ns.tree.root();
+    let new = ns.attach("/new root", 2);
+    let old_child = ns.attach("/outer/a", 3);
+    assert_eq!(ns.tree.pivot_dot(old.mount), Err(-errno::EINVAL));
+    ns.tree.pivot_dot(new).unwrap();
+    assert_eq!(ns.at("/").mount, new);
+    assert_eq!(ns.at("/.").mount, new);
+    assert_eq!(ns.at("/..").mount, new);
+    assert_eq!(ns.at("/sub").mount, new);
+    assert_eq!(ns.lookup("/outer"), Err(-errno::ENOENT));
+    assert_eq!(ns.tree.overmount(&ns.tree.root()), Some(old.mount));
+    assert_eq!(
+        ns.tree.umount(old.mount, true, |_| 0),
+        Ok(Vec::from([FsId(1), FsId(3)]))
+    );
+    assert!(ns.tree.spec(old_child).is_none());
+    assert_eq!(ns.tree.overmount(&ns.tree.root()), None);
+}
+
+#[test]
+fn walker_follows_symlinks_across_mounts_and_respects_component_order() {
+    let mut ns = Namespace::new();
+    let mount = ns.attach("/outer/a", 2);
+    let outer = ns.filesystems.fs_mut(1);
+    outer.create_symlink("/relative", "outer/a/sub").unwrap();
+    outer.create_symlink("/absolute", "/outer/a/sub").unwrap();
+    outer.create_symlink("/loop", "../loop").unwrap();
+    outer.create_symlink("/empty", "").unwrap();
+    outer.create_file("/file", 0o644, false).unwrap();
+    ns.filesystems
+        .fs_mut(2)
+        .create_symlink("/escape", "../../target")
+        .unwrap();
+    let child = ns.at("/outer/a/sub/child");
+    assert_eq!(ns.at("/relative/child"), child);
+    assert_eq!(ns.at("/absolute/child"), child);
+    assert_eq!(ns.at("/relative/../b").mount, mount);
+    assert_eq!(ns.at("/outer/a/escape"), ns.at("/target"));
+    let root = ns.tree.root();
+    let link = walk(
+        &ns.tree,
+        &root,
+        &root,
+        "/relative",
+        false,
+        &mut ns.filesystems,
+    )
+    .unwrap();
+    assert_eq!(
+        ns.filesystems.kind(FsId(1), &link.vnode),
+        Ok(NodeKind::Symlink)
+    );
+    assert_eq!(
+        walk(
+            &ns.tree,
+            &root,
+            &root,
+            "/relative/",
+            false,
+            &mut ns.filesystems
+        )
+        .unwrap()
+        .mount,
+        mount
+    );
+    assert_eq!(ns.lookup("/loop"), Err(-errno::ELOOP));
+    assert_eq!(ns.lookup("/empty"), Err(-errno::ENOENT));
+    assert_eq!(ns.lookup(""), Err(-errno::ENOENT));
+    for path in ["/file/..", "/file/.", "/file/child", "/file/"] {
+        assert_eq!(ns.lookup(path), Err(-errno::ENOTDIR));
+    }
+}
+
+#[test]
+fn dotdot_leaves_a_mount_but_stops_at_the_process_root() {
+    let mut ns = Namespace::new();
+    ns.attach("/outer/a", 2);
+    assert_eq!(ns.at("/outer/a/.."), ns.at("/outer"));
+    ns.bind("/outer/a/sub", "/outer/a/b", false);
+    assert_eq!(ns.at("/outer/a/b/.."), ns.at("/outer/a"));
+    let root = ns.at("/outer/a/b");
+    let cwd = ns.at("/outer/a/b/inner");
+    assert_eq!(
+        walk(&ns.tree, &root, &cwd, "../../..", true, &mut ns.filesystems),
+        Ok(root)
+    );
+}
+
+#[test]
+fn mount_tables_report_bind_roots_options_and_escaped_paths() {
+    let mut ns = Namespace::new();
+    let fs = ns.filesystems.fs_mut(2);
+    fs.mkdir("/sub dir\t\n\\", 0o755).unwrap();
+    let mut disk = spec(2);
+    disk.fstype = "ext4".into();
+    disk.source = "/dev/a b".into();
+    disk.super_options = "rw,data=ordered".into();
+    let at = ns.at("/outer/a");
+    ns.tree.attach(at, disk).unwrap();
+    let bind = ns.bind("/outer/a/sub dir\t\n\\", "/new root", false);
+    ns.tree
+        .remount(
+            bind,
+            MountFlags::from_bits(
+                mount_flags::MS_RDONLY
+                    | mount_flags::MS_NOSUID
+                    | mount_flags::MS_NODEV
+                    | mount_flags::MS_NOEXEC
+                    | mount_flags::MS_NOATIME,
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        ns.tree
+            .mountinfo(|fs| (179, fs.0), &mut ns.filesystems)
+            .unwrap(),
+        concat!(
+            "1 1 179:1 / / rw - tmpfs none rw\n",
+            "2 1 179:2 / /outer/a rw - ext4 /dev/a\\040b rw,data=ordered\n",
+            "3 1 179:2 /sub\\040dir\\011\\012\\134 /new\\040root ro,nosuid,nodev,noexec,noatime - ext4 /dev/a\\040b rw,data=ordered\n",
+        )
+    );
+    assert_eq!(
+        ns.tree.mounts(&mut ns.filesystems).unwrap(),
+        concat!(
+            "none / tmpfs rw 0 0\n",
+            "/dev/a\\040b /outer/a ext4 rw,data=ordered 0 0\n",
+            "/dev/a\\040b /new\\040root ext4 ro,nosuid,nodev,noexec,noatime,data=ordered 0 0\n",
+        )
+    );
+    let held = ns.tree.root_loc(bind).unwrap();
+    assert_eq!(ns.tree.umount(bind, true, |_| 1), Ok(Vec::new()));
+    assert_eq!(
+        ns.tree.path_of(&held, &mut ns.filesystems),
+        Err(-errno::ENOENT)
+    );
+    assert!(
+        !ns.tree
+            .mounts(&mut ns.filesystems)
+            .unwrap()
+            .contains("/new\\040root")
+    );
+}

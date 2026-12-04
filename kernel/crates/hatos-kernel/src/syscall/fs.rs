@@ -9,23 +9,30 @@ use alloc::{string::String, vec};
 use kernel_core::{
     abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
     periph,
-    vfs::normalize_path,
 };
 
-fn current_cwd() -> String {
-    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
+pub(super) fn current_path(raw: String) -> vfs::PathRequest {
+    let (root, cwd) =
+        sched::with_current(|task| (task.root.clone(), task.cwd.clone())).unwrap_or_default();
+    vfs::PathRequest { root, cwd, raw }
 }
 
-fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<String, i64> {
+fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<vfs::PathRequest, i64> {
     let raw = uaccess::read_cstr(path_va, 4096)?;
-    let fds = sched::current_fds().ok_or(-errno::EBADF)?;
-    let cwd = current_cwd();
+    if raw.is_empty() {
+        return Err(-errno::ENOENT);
+    }
+    let mut request = current_path(raw);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Linux dirfd is a 32-bit signed file descriptor passed in x0"
     )]
-    let dirfd_i32 = dirfd as i32;
-    vfs::resolve_at(&fds.lock(), &cwd, dirfd_i32, &raw)
+    let dirfd = dirfd as i32;
+    if !request.raw.starts_with('/') && dirfd != open_flags::AT_FDCWD {
+        let fds = sched::current_fds().ok_or(-errno::EBADF)?;
+        request.cwd = Some(vfs::fd_directory(&fds.lock(), dirfd)?);
+    }
+    Ok(request)
 }
 
 pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
@@ -63,7 +70,9 @@ pub fn sys_close(fd: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    fds.lock().close(fd_i32).map_or_else(|e| e, |()| 0)
+    let result = fds.lock().close(fd_i32);
+    vfs::reap_mounts();
+    result.map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
@@ -307,7 +316,7 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
+    let abs = current_path(raw);
     match vfs::statfs_path(&abs) {
         Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
         Err(e) => e,
@@ -413,7 +422,14 @@ pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
 }
 
 pub fn sys_getcwd(buf_va: u64, size: u64) -> i64 {
-    let cwd = current_cwd();
+    let cwd = match current_path(String::new())
+        .cwd
+        .as_ref()
+        .map_or_else(|| Ok(String::from("/")), vfs::path_of)
+    {
+        Ok(cwd) => cwd,
+        Err(e) => return e,
+    };
     let bytes = cwd.as_bytes();
     let needed = bytes.len() + 1;
     if usize::try_from(size).unwrap_or(0) < needed {
@@ -428,16 +444,13 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
-    let stat = match vfs::stat_path(&abs) {
-        Ok(s) => s,
+    let abs = current_path(raw);
+    let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
         Err(e) => return e,
     };
-    if (stat.st_mode & kernel_core::abi::file_mode::S_IFMT) != kernel_core::abi::file_mode::S_IFDIR
-    {
-        return -errno::ENOTDIR;
-    }
-    sched::with_current_mut(|t| t.cwd = abs);
+    sched::with_current_mut(|task| task.cwd = Some(directory));
+    vfs::reap_mounts();
     0
 }
 
@@ -446,13 +459,9 @@ pub fn sys_readlinkat(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
         Ok(p) => p,
         Err(e) => return e,
     };
-    let target = if abs == "/proc/self/exe" {
-        sched::with_current(|t| t.exe_path.clone()).unwrap_or_else(|| String::from("/init"))
-    } else {
-        match vfs::readlink_path(&abs) {
-            Ok(t) => t,
-            Err(e) => return e,
-        }
+    let target = match vfs::readlink_path(&abs) {
+        Ok(target) => target,
+        Err(e) => return e,
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(usize::try_from(bufsiz).unwrap_or(0));
@@ -500,23 +509,50 @@ pub fn sys_renameat(
     vfs::rename_path(&old_abs, &new_abs, flags).map_or_else(|e| e, |()| 0)
 }
 
-pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {
-    // Mounting changes the global namespace: require CAP_SYS_ADMIN.
-    if !sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
-        return -errno::EPERM;
-    }
-    let Ok(target) = uaccess::read_cstr(target_va, 4096) else {
-        return -errno::EFAULT;
-    };
-    let Ok(fstype) = uaccess::read_cstr(fstype_va, 256) else {
-        return -errno::EFAULT;
-    };
-    let data = if data_va == 0 {
-        String::new()
+fn mount_permission() -> Result<(), i64> {
+    if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
+        Ok(())
     } else {
-        uaccess::read_cstr(data_va, 4096).unwrap_or_default()
-    };
-    vfs::mount(&target, &fstype, &data).map_or_else(|e| e, |()| 0)
+        Err(-errno::EPERM)
+    }
+}
+
+fn optional_string(va: u64, length: usize) -> Result<String, i64> {
+    if va == 0 {
+        Ok(String::new())
+    } else {
+        uaccess::read_cstr(va, length)
+    }
+}
+
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        let path = current_path(uaccess::read_cstr(target, 4096)?);
+        let source = optional_string(src, 4096)?;
+        let fstype = optional_string(fstype, 256)?;
+        let data = optional_string(data, 4096)?;
+        vfs::mount(&source, &path, &fstype, flags, &data)
+    })()
+    .map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_umount2(target: u64, flags: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        vfs::umount2(&current_path(uaccess::read_cstr(target, 4096)?), flags)
+    })()
+    .map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_pivot_root(new_root: u64, put_old: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        let path = current_path(uaccess::read_cstr(new_root, 4096)?);
+        let old = uaccess::read_cstr(put_old, 4096)?;
+        vfs::pivot_root(&old, &path)
+    })()
+    .map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_dup(oldfd: u64) -> i64 {

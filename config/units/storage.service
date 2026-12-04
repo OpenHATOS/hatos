@@ -1,0 +1,5 @@
+description = "Mount persistent storage and activate swap"
+[service]
+exec = ["/bin/hatos-mount"]
+kind = "oneshot"
+restart = "on-failure"
