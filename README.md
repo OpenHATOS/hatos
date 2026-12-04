@@ -126,11 +126,18 @@ just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
 just boot-gui       # Replace the GUI VM using existing artifacts
 just run            # Build and start the headless serial shell
 just boot           # Start headless QEMU using existing artifacts
-just check          # Format, lint, test, and document userspace + Rust kernel
+just check          # Check userspace, Rust kernel, and dependency licences
+just check-licenses # Check dependency licence policy and fixtures
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
 
-`just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
+`just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
+The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
+licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
+owner policy, with temporary exceptions for the existing Slint crates until
+the planned migration removes them. HATOS-owned crates are exempt when marked
+`publish = false`; new HATOS crates must use that setting. The gate also checks
+that GPL-3.0-only is rejected and GPL-2.0-only is accepted.
 Host line coverage on main before merge commit `9b584e1` measured 84.52% on
 2026-12-03, including test support;
 [testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files

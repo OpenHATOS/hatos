@@ -56,17 +56,28 @@ reaping can interfere between tests. Nextest isolates each test in a process.
 just check
 ```
 
-`just check` runs both `just check-userspace` and `just check-kernel`:
+`just check` runs `just check-userspace`, `just check-kernel`, and
+`just check-licenses`:
 formatting, Clippy on all workspace targets with warnings denied (host userspace,
 host `kernel-core`, and bare-metal `aarch64-unknown-none-softfloat`), workspace
 tests with `cargo-nextest`, doctests separately with `cargo test --doc`
 (excluding the vendored `hatos-russh`, whose upstream doc examples need fixtures
 and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
-rustdoc with warnings denied. Install `cargo-nextest` before running `just check`.
+rustdoc with warnings denied, and dependency licence checks. Install
+`cargo-nextest` and `cargo-deny` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
 process-global state. Tests taking more than two minutes are terminated. Both
 workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
+
+Run `just check-licenses` alone to check the root and kernel workspaces and both
+standalone tool workspaces. The gate permits the GPLv2 family and the permissive
+and weak-copyleft licences in [deny.toml](../deny.toml); it excludes the GPLv3
+family by owner policy. The current Slint crates have temporary exceptions until
+their planned removal. Private (`publish = false`) HATOS crates are exempt, so
+all new HATOS crates must set `publish = false`. A publishable GPL-3.0-only
+fixture must be rejected and a GPL-2.0-only fixture must pass. Cargo-deny can
+warn about Slint exceptions absent from a particular workspace.
 
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
