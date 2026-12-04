@@ -7,12 +7,13 @@ from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TARGET = "graphical.target"
 
 
 def stage_sd_boot(
     boot_dir: Path,
     *,
-    target: str = "graphical.target",
+    target: str = DEFAULT_TARGET,
     cmdline_extra: str = "",
 ) -> None:
     kernel_src = ROOT / "build/rust-kernel/Image-slim"
@@ -40,7 +41,7 @@ def stage_sd_boot(
     )
     (boot_dir / "config.txt").write_text(config_txt, encoding="utf-8")
 
-    console = "tty1" if target == "graphical.target" else "ttyAMA0,115200"
+    console = "tty1" if target == DEFAULT_TARGET else "ttyAMA0,115200"
     cmdline_parts = [
         f"console={console}",
         "console=ttyAMA0,115200",
@@ -78,9 +79,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--target",
-        choices=("console.target", "multi-user.target", "graphical.target"),
-        default="graphical.target",
-        help="Default systemd-style HATOS boot target (default: graphical.target)",
+        choices=("console.target", "multi-user.target", DEFAULT_TARGET),
+        default=DEFAULT_TARGET,
+        help=f"Default systemd-style HATOS boot target (default: {DEFAULT_TARGET})",
     )
     parser.add_argument(
         "--cmdline-extra",

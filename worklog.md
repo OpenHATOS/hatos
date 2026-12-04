@@ -1210,3 +1210,21 @@ Completed all 3 remaining Section 3 items from `todo.txt` on topic branch
     `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
     `just smoke-rust-hid`, and live QEMU probe (`cat /proc/vmstat` + `uid=0 euid=0`):
     all passed.
+
+
+---
+
+## 2026-12-04 08:23 EST — Live Physical Pi 3 B Silicon Bring-Up Verification (`just deploy-pi3`)
+
+Deployed `build/rust-kernel/Image-slim` (`555 KiB`, `crc32=0xe6b950d1`) over
+the XIAO RP2040 UART bridge at `921600` baud to the physical Raspberry Pi 3
+Model B Rev 1.2 bench, booting cleanly to `hatos>` and activating the new
+silicon drivers:
+
+- `vchiq: connected pa=0x200000 bus=0xc0200000 vc_ver=8 slots=65`
+- `hdmi-audio: VCHIQ AUDS ready (/dev/audio-hdmi, 48kHz stereo S16LE)`
+- `mmal: ready vchiq_port=2->85 version=16.1 (min=10)`
+- `v3d: /dev/v3d ready (tver=2 slices=3 qpus=12 vpm=12KiB)`
+- `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
+- `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
+- `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)

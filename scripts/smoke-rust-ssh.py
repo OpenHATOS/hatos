@@ -78,61 +78,39 @@ def run_qemu_check() -> int:
             proc.wait()
 
 
-def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
-    keys = ROOT / "build/ssh"
-    base = [
-        "ssh",
-        "-F",
-        "/dev/null",
-        "-p",
-        str(port),
-        "-i",
-        str(keys / "id_ed25519"),
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "IdentityAgent=none",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "HostKeyAlias=hatos",
-        "-o",
-        f"UserKnownHostsFile={keys / 'known_hosts'}",
-        "-o",
-        "StrictHostKeyChecking=yes",
-    ]
+def _run_ssh_cmd(
+    base: list[str],
+    host: str,
+    command: str | None = None,
+    *,
+    user: str = "hatos",
+    identity: Path | None = None,
+    terminal: bool = False,
+    stdin: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    argv = list(base)
+    if identity is not None:
+        argv[argv.index("-i") + 1] = str(identity)
+    if terminal:
+        argv.append("-tt")
+    argv.append(f"{user}@{host}")
+    if command is not None:
+        argv.append(command)
+    return subprocess.run(argv, input=stdin, text=True, capture_output=True, timeout=30)
 
-    def ssh(
-        command: str | None = None,
-        *,
-        user: str = "hatos",
-        identity: Path | None = None,
-        terminal: bool = False,
-        stdin: str | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        argv = list(base)
-        if identity is not None:
-            argv[argv.index("-i") + 1] = str(identity)
-        if terminal:
-            argv.append("-tt")
-        argv.append(f"{user}@{host}")
-        if command is not None:
-            argv.append(command)
-        return subprocess.run(argv, input=stdin, text=True, capture_output=True, timeout=30)
 
-    def success(result: subprocess.CompletedProcess[str]) -> str:
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"SSH failed (rc={result.returncode}): stderr={result.stderr!r} stdout={result.stdout!r}"
-            )
-        return result.stdout
+def _require_ok(result: subprocess.CompletedProcess[str]) -> str:
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"SSH failed (rc={result.returncode}): stderr={result.stderr!r} stdout={result.stdout!r}"
+        )
+    return result.stdout
 
-    # 1. Wait for SSH + journal readiness.
+
+def _wait_for_sshd(base: list[str], host: str) -> None:
     deadline = time.monotonic() + 30.0
     while True:
-        res = ssh("/bin/hatosctl status")
+        res = _run_ssh_cmd(base, host, "/bin/hatosctl status")
         if (
             res.returncode == 0
             and "multi-user.target active" in res.stdout
@@ -144,39 +122,41 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
             raise RuntimeError(f"Timed out waiting for green targets over SSH: {res.stderr} {res.stdout}")
         time.sleep(0.5)
 
-    journal = success(ssh("/bin/hatosctl logs"))
+    journal = _require_ok(_run_ssh_cmd(base, host, "/bin/hatosctl logs"))
     if "NETWORK READY:" not in journal or "SSH READY:" not in journal:
         raise RuntimeError(f"Missing readiness markers in guest journal:\n{journal}")
 
-    # 2. Verify honest uname + exit code propagation.
-    version = success(ssh("uname -sr")).strip()
+
+def _check_basic_exec(base: list[str], host: str) -> None:
+    version = _require_ok(_run_ssh_cmd(base, host, "uname -sr")).strip()
     if "HATOS 0.1.0-hatos-rust" not in version:
         raise RuntimeError(f"Unexpected guest uname: {version!r}")
-    if ssh("cat /this-file-does-not-exist").returncode == 0:
+    if _run_ssh_cmd(base, host, "cat /this-file-does-not-exist").returncode == 0:
         raise RuntimeError("Missing file error did not propagate non-zero exit status")
-    if ssh("exit 42").returncode != 42:
+    if _run_ssh_cmd(base, host, "exit 42").returncode != 42:
         raise RuntimeError("SSH did not preserve explicit exit code 42")
 
-    # 3. Verify non-PTY vs PTY controlling terminal (/proc/self/stat tty_nr).
-    plain_stat = success(ssh("cat /proc/self/stat"))
-    pty_stat = success(ssh("cat /proc/self/stat", terminal=True))
-
-    def tty_number(stat: str) -> int:
-        return int(stat.rsplit(")", 1)[1].split()[4])
-
-    if tty_number(plain_stat) != 0 or tty_number(pty_stat) == 0:
+    plain_stat = _require_ok(_run_ssh_cmd(base, host, "cat /proc/self/stat"))
+    pty_stat = _require_ok(_run_ssh_cmd(base, host, "cat /proc/self/stat", terminal=True))
+    plain_tty = int(plain_stat.rsplit(")", 1)[1].split()[4])
+    pty_tty = int(pty_stat.rsplit(")", 1)[1].split()[4])
+    if plain_tty != 0 or pty_tty == 0:
         raise RuntimeError(
             f"PTY/non-PTY controlling terminal mismatch: plain={plain_stat!r} pty={pty_stat!r}"
         )
 
-    # 4. Verify quoting, pipes, and coreutils over SSH.
-    pipeline = success(
-        ssh("printf '%s\\n' 'two words' alpha | sort | tee '/tmp/ssh smoke' && cat < '/tmp/ssh smoke'")
+    pipeline = _require_ok(
+        _run_ssh_cmd(
+            base,
+            host,
+            "printf '%s\\n' 'two words' alpha | sort | tee '/tmp/ssh smoke' && cat < '/tmp/ssh smoke'",
+        )
     )
     if pipeline.splitlines() != ["alpha", "two words"] * 2:
         raise RuntimeError(f"Pipeline output mismatch: {pipeline!r}")
 
-    # 4b. Verify 128 KiB non-PTY binary stdin pipe + SHA-256 round-trip.
+
+def _check_binary_stdin_pipe(base: list[str], host: str) -> None:
     binary_payload = bytes(((idx * 37 + 13) & 0xFF) for idx in range(131072))
     bin_up = subprocess.run(
         [*base, f"hatos@{host}", "cat > /tmp/stdin_test.bin && wc -c /tmp/stdin_test.bin"],
@@ -202,21 +182,22 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
             f"128 KiB binary round-trip SHA-256 mismatch (rc={bin_down.returncode}, len={len(bin_down.stdout)})"
         )
 
-    # 5. Verify interactive PTY shell + persistent working directory.
-    interactive = success(
-        ssh(terminal=True, stdin="cd /proc\nprintf 'directory=%s\\n' \"$PWD\"\nexit\n")
+
+def _check_pty_and_auth(base: list[str], host: str) -> None:
+    interactive = _require_ok(
+        _run_ssh_cmd(base, host, terminal=True, stdin="cd /proc\nprintf 'directory=%s\\n' \"$PWD\"\nexit\n")
     )
     if not re.search(r"directory=/proc\r?\n", interactive):
         raise RuntimeError(f"Interactive PTY shell cd/PWD failed: {interactive!r}")
 
-    # 6. Verify 3 concurrent SSH sessions.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(lambda i: success(ssh(f"echo connection-{i}")).strip(), range(3)))
+        results = list(
+            pool.map(lambda i: _require_ok(_run_ssh_cmd(base, host, f"echo connection-{i}")).strip(), range(3))
+        )
     if results != ["connection-0", "connection-1", "connection-2"]:
         raise RuntimeError(f"Concurrent SSH session mismatch: {results!r}")
 
-    # 7. Verify unauthorized user and untrusted key rejection.
-    if ssh("uname", user="root").returncode == 0:
+    if _run_ssh_cmd(base, host, "uname", user="root").returncode == 0:
         raise RuntimeError("Unauthorized username 'root' was accepted")
     with tempfile.TemporaryDirectory(prefix="ssh-untrusted-", dir=ROOT / "build") as tmp:
         subprocess.run(
@@ -224,48 +205,79 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
             cwd=ROOT,
             check=True,
         )
-        if ssh("uname", identity=Path(tmp) / "id_ed25519").returncode == 0:
+        if _run_ssh_cmd(base, host, "uname", identity=Path(tmp) / "id_ed25519").returncode == 0:
             raise RuntimeError("Untrusted public key was accepted")
 
-    # 8. Optional outbound TCP + UDP round-trip probes back to Kudzu.
+
+def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool) -> None:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
+    listener.bind(("0.0.0.0", 0))
+    listener.settimeout(15)
+    if not udp:
+        listener.listen(1)
+    peer_port = listener.getsockname()[1]
+    errors: list[Exception] = []
+
+    def peer() -> None:
+        try:
+            if udp:
+                data, addr = listener.recvfrom(1024)
+                if data != b"HATOS UDP probe":
+                    raise RuntimeError(f"Wrong UDP payload: {data!r}")
+                listener.sendto(b"udp-roundtrip-ok", addr)
+            else:
+                conn, _ = listener.accept()
+                with conn:
+                    if conn.recv(1024) != b"HATOS network probe\n":
+                        raise RuntimeError("Wrong TCP payload")
+                    conn.sendall(b"tcp-roundtrip-ok\n")
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            listener.close()
+
+    thread = threading.Thread(target=peer, daemon=True)
+    thread.start()
+    flag = "--udp-probe" if udp else "--probe"
+    reply = _require_ok(_run_ssh_cmd(base, host, f"/bin/hatos-net {flag} {peer_host}:{peer_port}"))
+    thread.join(15)
+    expected = "udp-roundtrip-ok" if udp else "tcp-roundtrip-ok"
+    if errors or expected not in reply:
+        raise RuntimeError(f"Outbound probe failed: reply={reply!r} errors={errors!r}")
+
+
+def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
+    keys = ROOT / "build/ssh"
+    base = [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-p",
+        str(port),
+        "-i",
+        str(keys / "id_ed25519"),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "IdentityAgent=none",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "HostKeyAlias=hatos",
+        "-o",
+        f"UserKnownHostsFile={keys / 'known_hosts'}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+    ]
+    _wait_for_sshd(base, host)
+    _check_basic_exec(base, host)
+    _check_binary_stdin_pipe(base, host)
+    _check_pty_and_auth(base, host)
     if peer_host:
-        for udp in (False, True):
-            listener = socket.socket(
-                socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
-            )
-            listener.bind(("0.0.0.0", 0))
-            listener.settimeout(15)
-            if not udp:
-                listener.listen(1)
-            peer_port = listener.getsockname()[1]
-            errors: list[Exception] = []
-
-            def peer() -> None:
-                try:
-                    if udp:
-                        data, addr = listener.recvfrom(1024)
-                        if data != b"HATOS UDP probe":
-                            raise RuntimeError(f"Wrong UDP payload: {data!r}")
-                        listener.sendto(b"udp-roundtrip-ok", addr)
-                    else:
-                        conn, _ = listener.accept()
-                        with conn:
-                            if conn.recv(1024) != b"HATOS network probe\n":
-                                raise RuntimeError("Wrong TCP payload")
-                            conn.sendall(b"tcp-roundtrip-ok\n")
-                except Exception as exc:
-                    errors.append(exc)
-                finally:
-                    listener.close()
-
-            thread = threading.Thread(target=peer, daemon=True)
-            thread.start()
-            flag = "--udp-probe" if udp else "--probe"
-            reply = success(ssh(f"/bin/hatos-net {flag} {peer_host}:{peer_port}"))
-            thread.join(15)
-            expected = "udp-roundtrip-ok" if udp else "tcp-roundtrip-ok"
-            if errors or expected not in reply:
-                raise RuntimeError(f"Outbound probe failed: reply={reply!r} errors={errors!r}")
+        _check_outbound_probe(base, host, peer_host, False)
+        _check_outbound_probe(base, host, peer_host, True)
 
     print(
         f"PASS [{label} {host}:{port}]: green targets, key-only SSH, exit codes, PTY/non-PTY tty_nr, "
