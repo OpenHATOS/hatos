@@ -43,4 +43,4 @@ changes to those areas are listed below.
 
 - Cancel deferred EOF and CLOSE delivery on session teardown, including sends detached by peer CLOSE; prune completed task handles.
 
-- Deliver inbound data, requests, EOF and CLOSE through an ordered deferred chain when the application queue is full. Limit each channel to 18 pending deliveries and each session to 256, including closed-channel tasks; abort them at teardown.
+- Deliver requests, EOF and CLOSE through an ordered deferred chain when the application queue is full. Limit each channel to 16 pending requests plus EOF and CLOSE, and each session to 256 tasks including closed-channel tasks; abort them at teardown. DATA and EXTENDED_DATA wait for the chain and then the application queue, applying backpressure to packet reading.

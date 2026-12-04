@@ -759,13 +759,77 @@ mod tests {
         }
     }
 
-    // HATOS: Backpressure preserves requests and rejects only sustained floods.
+    // HATOS: Exercise DATA and request ordering through packet processing.
+    #[tokio::test]
+    async fn data_waits_for_deferred_request() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut data = vec![msg::CHANNEL_DATA];
+        channel.encode(&mut data).unwrap();
+        (&b"first"[..]).encode(&mut data).unwrap();
+        let mut request = vec![msg::CHANNEL_REQUEST];
+        channel.encode(&mut request).unwrap();
+        "signal".encode(&mut request).unwrap();
+        0u8.encode(&mut request).unwrap();
+        "TERM".encode(&mut request).unwrap();
+        let mut later = vec![msg::CHANNEL_EXTENDED_DATA];
+        channel.encode(&mut later).unwrap();
+        1u32.encode(&mut later).unwrap();
+        (&b"later"[..]).encode(&mut later).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        session.process_packet(&mut handler, &data).await.unwrap();
+        session.process_packet(&mut handler, &request).await.unwrap();
+        let delivery = async { session.process_packet(&mut handler, &later).await.unwrap() };
+        let drain = async {
+            tokio::task::yield_now().await;
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { data }) if data == "first"));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Signal { .. })));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::ExtendedData { data, .. }) if data == "later"));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async { tokio::join!(delivery, drain); }).await.unwrap();
+    }
+
+    // HATOS: A compliant stream can exceed the old deferral limit without disconnecting.
+    #[tokio::test]
+    async fn data_backpressure_accepts_more_than_eighteen_packets() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let delivery = async {
+            let mut handler = ChannelCallbackProbe::default();
+            for n in 0..32u8 {
+                let mut packet = vec![if n % 2 == 0 { msg::CHANNEL_DATA } else { msg::CHANNEL_EXTENDED_DATA }];
+                channel.encode(&mut packet).unwrap();
+                if n % 2 != 0 { 1u32.encode(&mut packet).unwrap(); }
+                (&[n][..]).encode(&mut packet).unwrap();
+                session.process_packet(&mut handler, &packet).await.unwrap();
+            }
+        };
+        let drain = async {
+            tokio::task::yield_now().await;
+            for n in 0..32u8 {
+                let message = receiver.recv().await.unwrap();
+                match message {
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => assert_eq!(&data[..], &[n]),
+                    _ => panic!("unexpected channel message"),
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async { tokio::join!(delivery, drain); }).await.unwrap();
+    }
+
+    // HATOS: Actual repeated requests exhaust the request quota, leaving terminal slots reserved.
     #[tokio::test]
     async fn full_request_queue_terminates_session() {
         let mut session = test_authenticated_session();
         let channel = insert_unconfirmed_server_open(&mut session);
         session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
         session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
         let mut packet = vec![msg::CHANNEL_REQUEST];
@@ -774,17 +838,14 @@ mod tests {
         0u8.encode(&mut packet).unwrap();
         "TERM".encode(&mut packet).unwrap();
         let mut handler = ChannelCallbackProbe::default();
-        session.process_packet(&mut handler, &packet).await.unwrap();
-        // HATOS: Later data must not overtake a deferred request.
-        session.deliver_channel(channel, ChannelMsg::Data { data: Bytes::from_static(b"later") }).unwrap();
-        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { data }) if data == "data"));
-        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Signal { .. })));
-        assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { data }) if data == "later"));
-        tokio::task::yield_now().await;
-        // Fill the application queue, then exhaust the per-channel deferred bound.
-        session.deliver_channel(channel, ChannelMsg::Eof).unwrap();
-        for _ in 0..18 { session.deliver_channel(channel, ChannelMsg::Eof).unwrap(); }
-        assert!(matches!(session.deliver_channel(channel, ChannelMsg::Eof), Err(Error::Inconsistent)));
+        for _ in 0..16 { session.process_packet(&mut handler, &packet).await.unwrap(); }
+        assert!(matches!(session.process_packet(&mut handler, &packet).await, Err(Error::Inconsistent)));
+        let mut eof = vec![msg::CHANNEL_EOF];
+        channel.encode(&mut eof).unwrap();
+        session.process_packet(&mut handler, &eof).await.unwrap();
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        session.process_packet(&mut handler, &close).await.unwrap();
     }
 
     // HATOS: Closed channels retain their pending deliveries against the session limit.
@@ -1664,7 +1725,7 @@ impl Session {
     fn deliver_channel(&mut self, channel: ChannelId, message: ChannelMsg) -> Result<(), Error> {
         const PER_CHANNEL: usize = 18;
         const PER_SESSION: usize = 256;
-        self.terminal_abort.retain(|(_, task)| !task.is_finished());
+        self.terminal_abort.retain(|(_, _, task)| !task.is_finished());
         self.terminal_tasks.retain(|_, task| !task.is_finished());
         let Some(sender) = self.channels.get(&channel).map(|c| (**c).clone()) else { return Ok(()) };
         let message = if self.terminal_tasks.contains_key(&channel) {
@@ -1675,8 +1736,11 @@ impl Session {
                 Err(tokio::sync::mpsc::error::TrySendError::Full(message)) => message,
             }
         };
+        // HATOS: Reserve two channel slots for EOF and CLOSE.
+        let is_request = !matches!(message, ChannelMsg::Eof | ChannelMsg::Close);
         if self.terminal_abort.len() >= PER_SESSION
-            || self.terminal_abort.iter().filter(|(id, _)| *id == channel).count() >= PER_CHANNEL {
+            || self.terminal_abort.iter().filter(|(id, _, _)| *id == channel).count() >= PER_CHANNEL
+            || (is_request && self.terminal_abort.iter().filter(|(id, request, _)| *id == channel && *request).count() >= 16) {
             return Err(Error::Inconsistent);
         }
         let previous = self.terminal_tasks.remove(&channel);
@@ -1684,7 +1748,7 @@ impl Session {
             if let Some(previous) = previous { let _ = previous.await; }
             let _ = sender.send(message).await;
         });
-        self.terminal_abort.push((channel, task.abort_handle()));
+        self.terminal_abort.push((channel, is_request, task.abort_handle()));
         self.terminal_tasks.insert(channel, task);
         Ok(())
     }
@@ -1762,12 +1826,20 @@ impl Session {
                     }
                 }
                 self.flush()?;
-                // HATOS: DATA follows earlier deferred requests without blocking the loop.
+                // HATOS: Preserve order, then apply backpressure in the packet loop.
+                if let Some(previous) = self.terminal_tasks.remove(&channel_num) {
+                    let _ = previous.await;
+                }
+                if let Some(sender) = self.channels.get(&channel_num) {
+                    let message = match ext {
+                        Some(ext) => ChannelMsg::ExtendedData { ext, data: data.clone() },
+                        None => ChannelMsg::Data { data: data.clone() },
+                    };
+                    let _ = sender.send(message).await;
+                }
                 if let Some(ext) = ext {
-                    self.deliver_channel(channel_num, ChannelMsg::ExtendedData { ext, data: data.clone() })?;
                     handler.extended_data(channel_num, ext, &data, self).await
                 } else {
-                    self.deliver_channel(channel_num, ChannelMsg::Data { data: data.clone() })?;
                     handler.data(channel_num, &data, self).await
                 }
             }
