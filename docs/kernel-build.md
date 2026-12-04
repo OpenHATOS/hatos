@@ -317,6 +317,12 @@ include:
     signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
   - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
     automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
+    The legacy writer refuses journaled volumes, including clean journals,
+    incompat features other than `filetype`, and read-only compatibility
+    features other than `sparse_super` and `large_file`. The SD probe logs
+    the first unsupported feature and tries FAT32. Ext2 directories carrying
+    an HTree index allow lookup and listing but return `EROFS` on entry
+    changes. File contents and linear directories remain writable.
   - `kernel-core/src/oom.rs` + `mm/mod.rs` add LRU `PageCache`, bitmap
     `SwapSlots`, `oom_kill_largest()` on frame exhaustion, and `/proc/vmstat`.
 
