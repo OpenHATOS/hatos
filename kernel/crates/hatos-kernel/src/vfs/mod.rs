@@ -561,6 +561,22 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
                 Err(err) => return Err(err),
             };
             let stat = fs.stat(ino)?;
+            let cred = sched::current_cred();
+            if cred.euid != 0 {
+                let acc = flags & open_flags::O_ACCMODE;
+                let want_read = acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR;
+                let want_write = acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR || trunc;
+                if !cred.can_access(
+                    stat.st_uid,
+                    stat.st_gid,
+                    stat.st_mode,
+                    want_read,
+                    want_write,
+                    false,
+                ) {
+                    return Err(-errno::EACCES);
+                }
+            }
             let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
             if want_dir && !kind_is_dir {
                 return Err(-errno::ENOTDIR);
@@ -820,6 +836,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 name: "camera".into(),
                 kind: d_type::DT_REG,
             },
+            DirEntry {
+                ino: 24,
+                name: "vmstat".into(),
+                kind: d_type::DT_REG,
+            },
         ]);
         return Ok(OpenFile::new(
             FileObject::Dir {
@@ -982,6 +1003,18 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/camera" {
         let data = drivers::camera::status_text().into_bytes();
         let stat = synthetic_stat(23, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/vmstat" {
+        let data = crate::mm::vmstat_text().into_bytes();
+        let stat = synthetic_stat(24, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -1535,6 +1568,14 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                 let data = drivers::camera::status_text();
                 Ok(synthetic_stat(
                     23,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    data.len(),
+                ))
+            } else if sub == "/vmstat" {
+                let data = crate::mm::vmstat_text();
+                Ok(synthetic_stat(
+                    24,
                     3,
                     file_mode::S_IFREG | 0o444,
                     data.len(),

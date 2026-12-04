@@ -54,6 +54,7 @@ pub struct Task {
     pub ppid: u32,
     pub pgid: u32,
     pub sid: u32,
+    pub cred: kernel_core::cred::Credentials,
     pub state: TaskState,
     pub ctx: CpuContext,
     _kernel_stack: Vec<u8>,
@@ -288,6 +289,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         ppid: 0,
         pgid: pid,
         sid: pid,
+        cred: kernel_core::cred::Credentials::root(),
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
@@ -329,6 +331,7 @@ pub fn clone_current(
         inherited_ppid,
         inherited_group,
         inherited_session,
+        parent_cred,
         parent_cwd,
         parent_exe,
         parent_ctty,
@@ -345,6 +348,7 @@ pub fn clone_current(
             parent.ppid,
             parent.pgid,
             parent.sid,
+            parent.cred,
             parent.cwd.clone(),
             parent.exe_path.clone(),
             parent.ctty,
@@ -414,6 +418,7 @@ pub fn clone_current(
         },
         pgid: inherited_group,
         sid: inherited_session,
+        cred: parent_cred,
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
@@ -670,8 +675,14 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
     if sig > 64 {
         return Err(-errno::EINVAL);
     }
+    let caller = current_pid();
     let mut sched = SCHEDULER.lock();
+    let caller_cred = sched
+        .tasks
+        .get(&caller)
+        .map_or_else(kernel_core::cred::Credentials::root, |t| t.cred);
     let mut matched = false;
+    let mut permitted = false;
     let mut wake_list = Vec::new();
     for task in sched.tasks.values_mut() {
         if matches!(task.state, TaskState::Zombie(_)) {
@@ -686,6 +697,10 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
         };
         if hit {
             matched = true;
+            if !caller_cred.can_signal(&task.cred) {
+                continue;
+            }
+            permitted = true;
             if sig > 0 && task.pid != 1 {
                 task.pending_signals |= 1u64 << (sig - 1);
                 if matches!(task.state, TaskState::Sleeping(_)) {
@@ -698,7 +713,13 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
     for pid in wake_list {
         sched.ready.push_back(pid);
     }
-    if matched { Ok(()) } else { Err(-errno::ESRCH) }
+    if !matched {
+        Err(-errno::ESRCH)
+    } else if !permitted {
+        Err(-errno::EPERM)
+    } else {
+        Ok(())
+    }
 }
 
 /// Saved state pushed onto the EL0 stack when delivering a user signal handler.
@@ -1040,4 +1061,56 @@ pub fn getpgid(target_pid: u32) -> Result<u32, i64> {
     };
     let sched = SCHEDULER.lock();
     sched.tasks.get(&pid).map(|t| t.pgid).ok_or(-errno::ESRCH)
+}
+
+/// Snapshot the calling task's POSIX credentials (defaulting to root during early kernel boot).
+#[must_use]
+pub fn current_cred() -> kernel_core::cred::Credentials {
+    with_current(|t| t.cred).unwrap_or_else(kernel_core::cred::Credentials::root)
+}
+
+/// Apply a fallible credential transition to the calling task (`setuid`, `setgid`, `setresuid`, `setresgid`).
+///
+/// # Errors
+/// Returns `-EPERM`, `-EINVAL`, or `-ESRCH`.
+pub fn update_current_cred<F>(f: F) -> Result<(), i64>
+where
+    F: FnOnce(&mut kernel_core::cred::Credentials) -> Result<(), i64>,
+{
+    let pid = current_pid();
+    let mut sched = SCHEDULER.lock();
+    let task = sched.tasks.get_mut(&pid).ok_or(-errno::ESRCH)?;
+    f(&mut task.cred)
+}
+
+/// Select the largest non-init task and queue `SIGKILL` (`9`) to relieve physical memory pressure.
+#[must_use]
+pub fn oom_kill_largest() -> Option<u32> {
+    let caller = current_pid();
+    let mut sched = SCHEDULER.lock();
+    let mut candidates = Vec::new();
+    for task in sched.tasks.values() {
+        if matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) || task.pid == caller {
+            continue;
+        }
+        let rss_pages = task
+            .vm
+            .as_ref()
+            .map_or(0, |vm| vm.lock().mapped_page_count());
+        candidates.push(kernel_core::oom::OomCandidate {
+            pid: task.pid,
+            rss_pages,
+            oom_score_adj: 0,
+            is_init: task.pid <= 1,
+        });
+    }
+    let victim_pid = kernel_core::oom::select_oom_victim(&candidates)?;
+    if let Some(victim) = sched.tasks.get_mut(&victim_pid) {
+        victim.pending_signals |= 1u64 << (9 - 1);
+        if matches!(victim.state, TaskState::Sleeping(_)) {
+            victim.state = TaskState::Ready;
+            sched.ready.push_back(victim_pid);
+        }
+    }
+    Some(victim_pid)
 }

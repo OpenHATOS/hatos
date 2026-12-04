@@ -1,0 +1,260 @@
+//! POSIX process credentials (`uid`/`gid`/`euid`/`egid`/`suid`/`sgid`), capabilities, and DAC checks.
+
+use crate::abi::errno;
+
+/// Capability bit: bypass file ownership change restrictions (`CAP_CHOWN`).
+pub const CAP_CHOWN: u64 = 1 << 0;
+/// Capability bit: bypass file read/write/execute DAC checks (`CAP_DAC_OVERRIDE`).
+pub const CAP_DAC_OVERRIDE: u64 = 1 << 1;
+/// Capability bit: bypass signal sender permission checks (`CAP_KILL`).
+pub const CAP_KILL: u64 = 1 << 5;
+/// Capability bit: `setgid` / supplementary GID manipulation (`CAP_SETGID`).
+pub const CAP_SETGID: u64 = 1 << 6;
+/// Capability bit: `setuid` / UID manipulation (`CAP_SETUID`).
+pub const CAP_SETUID: u64 = 1 << 7;
+/// Capability bit: configure network interfaces (`CAP_NET_ADMIN`).
+pub const CAP_NET_ADMIN: u64 = 1 << 12;
+/// Capability bit: mount/system administration (`CAP_SYS_ADMIN`).
+pub const CAP_SYS_ADMIN: u64 = 1 << 21;
+/// Capability bit: reboot/halt the system (`CAP_SYS_BOOT`).
+pub const CAP_SYS_BOOT: u64 = 1 << 22;
+/// Full capability mask granted to root (`UID = 0`).
+pub const ALL_CAPS: u64 = (1u64 << 41) - 1;
+
+/// Per-process POSIX credentials and Linux capability masks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Credentials {
+    pub uid: u32,
+    pub euid: u32,
+    pub suid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub sgid: u32,
+    pub caps_effective: u64,
+    pub caps_permitted: u64,
+}
+
+impl Default for Credentials {
+    fn default() -> Self {
+        Self::root()
+    }
+}
+
+impl Credentials {
+    /// Initial privileged root (`UID = 0`, `GID = 0`) credentials assigned to PID 1.
+    #[must_use]
+    pub const fn root() -> Self {
+        Self {
+            uid: 0,
+            euid: 0,
+            suid: 0,
+            gid: 0,
+            egid: 0,
+            sgid: 0,
+            caps_effective: ALL_CAPS,
+            caps_permitted: ALL_CAPS,
+        }
+    }
+
+    /// Return `true` when `cap` is currently set in the effective capability mask.
+    #[must_use]
+    pub const fn is_privileged(&self, cap: u64) -> bool {
+        (self.caps_effective & cap) == cap
+    }
+
+    /// Apply POSIX `setuid(uid)` rules, dropping capabilities when leaving `UID 0`.
+    ///
+    /// # Errors
+    /// Returns `-EPERM` if an unprivileged caller requests an unauthorized UID.
+    pub fn setuid(&mut self, new_uid: u32) -> Result<(), i64> {
+        if self.is_privileged(CAP_SETUID) || self.euid == 0 {
+            self.uid = new_uid;
+            self.euid = new_uid;
+            self.suid = new_uid;
+            if new_uid != 0 {
+                self.caps_effective = 0;
+                self.caps_permitted = 0;
+            }
+            return Ok(());
+        }
+        if new_uid == self.uid || new_uid == self.suid {
+            self.euid = new_uid;
+            Ok(())
+        } else {
+            Err(-errno::EPERM)
+        }
+    }
+
+    /// Apply POSIX `setgid(gid)` rules.
+    ///
+    /// # Errors
+    /// Returns `-EPERM` if an unprivileged caller requests an unauthorized GID.
+    pub fn setgid(&mut self, new_gid: u32) -> Result<(), i64> {
+        if self.is_privileged(CAP_SETGID) || self.euid == 0 {
+            self.gid = new_gid;
+            self.egid = new_gid;
+            self.sgid = new_gid;
+            return Ok(());
+        }
+        if new_gid == self.gid || new_gid == self.sgid {
+            self.egid = new_gid;
+            Ok(())
+        } else {
+            Err(-errno::EPERM)
+        }
+    }
+
+    /// Apply Linux `setresuid(ruid, euid, suid)` (`-1` leaves field unchanged).
+    ///
+    /// # Errors
+    /// Returns `-EPERM` on unauthorized changes.
+    pub fn setresuid(&mut self, ruid: i32, euid: i32, suid: i32) -> Result<(), i64> {
+        let priv_ok = self.is_privileged(CAP_SETUID) || self.euid == 0;
+        let check = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(u) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || u == self.uid || u == self.euid || u == self.suid {
+                Ok(Some(u))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let nr = check(ruid)?;
+        let ne = check(euid)?;
+        let ns = check(suid)?;
+        if let Some(u) = nr {
+            self.uid = u;
+        }
+        if let Some(u) = ne {
+            self.euid = u;
+        }
+        if let Some(u) = ns {
+            self.suid = u;
+        }
+        if self.uid != 0 && self.euid != 0 && self.suid != 0 {
+            self.caps_effective = 0;
+            self.caps_permitted = 0;
+        }
+        Ok(())
+    }
+
+    /// Apply Linux `setresgid(rgid, egid, sgid)` (`-1` leaves field unchanged).
+    ///
+    /// # Errors
+    /// Returns `-EPERM` on unauthorized changes.
+    pub fn setresgid(&mut self, rgid: i32, egid: i32, sgid: i32) -> Result<(), i64> {
+        let priv_ok = self.is_privileged(CAP_SETGID) || self.euid == 0;
+        let check = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(g) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || g == self.gid || g == self.egid || g == self.sgid {
+                Ok(Some(g))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let nr = check(rgid)?;
+        let ne = check(egid)?;
+        let ns = check(sgid)?;
+        if let Some(g) = nr {
+            self.gid = g;
+        }
+        if let Some(g) = ne {
+            self.egid = g;
+        }
+        if let Some(g) = ns {
+            self.sgid = g;
+        }
+        Ok(())
+    }
+
+    /// Check classic UNIX `rwx` DAC permission bits for a file with `(owner_uid, group_gid, mode)`.
+    #[must_use]
+    pub const fn can_access(
+        &self,
+        owner_uid: u32,
+        group_gid: u32,
+        mode: u32,
+        want_read: bool,
+        want_write: bool,
+        want_exec: bool,
+    ) -> bool {
+        if self.is_privileged(CAP_DAC_OVERRIDE) {
+            if !want_exec || (mode & 0o111) != 0 {
+                return true;
+            }
+            return true;
+        }
+        let shift = if self.euid == owner_uid {
+            6
+        } else if self.egid == group_gid {
+            3
+        } else {
+            0
+        };
+        let bits = (mode >> shift) & 0o7;
+        (!want_read || (bits & 0o4) != 0)
+            && (!want_write || (bits & 0o2) != 0)
+            && (!want_exec || (bits & 0o1) != 0)
+    }
+
+    /// Check whether this process is permitted to deliver a signal to `target`.
+    #[must_use]
+    pub const fn can_signal(&self, target: &Self) -> bool {
+        if self.is_privileged(CAP_KILL) || self.euid == 0 {
+            return true;
+        }
+        self.uid == target.uid
+            || self.uid == target.suid
+            || self.euid == target.uid
+            || self.euid == target.suid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_and_non_root_dac_checks_follow_unix_rules() {
+        let root = Credentials::root();
+        assert!(root.can_access(1000, 1000, 0o000, true, true, true));
+
+        let mut user = root;
+        user.setgid(1000).expect("setgid");
+        user.setuid(1000).expect("setuid");
+        assert_eq!(user.caps_effective, 0);
+        // Dropping privileges is irreversible via setuid(0).
+        assert_eq!(user.setuid(0), Err(-errno::EPERM));
+
+        // Owner RW, group R, other none (0640)
+        assert!(user.can_access(1000, 1000, 0o640, true, true, false));
+        assert!(!user.can_access(1000, 1000, 0o640, false, false, true));
+        assert!(user.can_access(2000, 1000, 0o640, true, false, false));
+        assert!(!user.can_access(2000, 1000, 0o640, false, true, false));
+        assert!(!user.can_access(2000, 2000, 0o640, true, false, false));
+    }
+
+    #[test]
+    fn setresuid_and_signal_isolation_enforce_uid_boundaries() {
+        let root = Credentials::root();
+        let mut a = root;
+        a.setresuid(1000, 1000, 1000).expect("drop a");
+        let mut b = root;
+        b.setresuid(1001, 1001, 1001).expect("drop b");
+
+        assert!(root.can_signal(&a));
+        assert!(a.can_signal(&a));
+        assert!(!a.can_signal(&b));
+        assert!(!a.can_signal(&root));
+        assert_eq!(a.setresuid(0, -1, -1), Err(-errno::EPERM));
+    }
+}

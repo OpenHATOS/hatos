@@ -282,6 +282,14 @@ include:
     (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
     physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
     hardware bench testing; QEMU verifies host unit tests and clean degradation.
+- **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
+  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
+    checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
+    signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
+  - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
+    automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
+  - `kernel-core/src/oom.rs` + `mm/mod.rs` add LRU `PageCache`, bitmap
+    `SwapSlots`, `oom_kill_largest()` on frame exhaustion, and `/proc/vmstat`.
 
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
@@ -326,8 +334,11 @@ Material limits of the current Rust kernel compared to Linux:
   storage/audio drives, V3D 3D shaders, I2C/SPI slaves, HDMI `"AUDS"` audio, and
   CSI camera modules are implemented with host unit tests and clean QEMU
   degradation, awaiting physical Pi 3 B bench runs.
-- Single-user root-only permissions (`UID = 0`); Copy-on-Write `fork()` and
-  `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`) are active.
+- Kernel POSIX credentials (`setuid`/`setgid`/`setresuid`/`setresgid`), DAC
+  permission checks, `ext2` (`0x83` partition) persistence alongside FAT32,
+  Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
+  `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
+  `config/units/` still spawn as `UID = 0`.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM

@@ -23,7 +23,8 @@ use core::{
 };
 use kernel_core::{
     abi::{Stat, StatFs, errno},
-    fat32::{BlockDevice, Fat32Fs, Fat32MountInfo, FatDirEntry, SECTOR_SIZE},
+    ext2::Ext2Fs,
+    fat32::{BlockDevice, Fat32Fs, Fat32MountInfo, FatDirEntry, SECTOR_SIZE, parse_mbr},
 };
 
 const SDHOST_PA: u64 = 0x3f20_2000;
@@ -86,9 +87,21 @@ static SD_MOUNTED: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
+enum DataFs {
+    Fat32 {
+        fs: Fat32Fs<SdHostDevice>,
+        info: Fat32MountInfo,
+    },
+    Ext2 {
+        fs: Ext2Fs<SdHostDevice>,
+        part_index: u8,
+        part_lba: u32,
+        total_sectors: u64,
+    },
+}
+
 struct MountedStorage {
-    fs: Fat32Fs<SdHostDevice>,
-    info: Fat32MountInfo,
+    fs: DataFs,
     sdhc: bool,
     bus_width: u8,
     clock_hz: u32,
@@ -428,7 +441,7 @@ impl BlockDevice for SdHostDevice {
     }
 }
 
-fn with_fs<T>(f: impl FnOnce(&mut Fat32Fs<SdHostDevice>) -> Result<T, i64>) -> Result<T, i64> {
+fn with_fs<T>(f: impl FnOnce(&mut DataFs) -> Result<T, i64>) -> Result<T, i64> {
     let mut guard = STORAGE.lock();
     let mounted = guard.as_mut().ok_or(-errno::ENODEV)?;
     let _ = mailbox::set_gpio_expander(mailbox::EXPGPIO_ACT_LED, false);
@@ -437,16 +450,69 @@ fn with_fs<T>(f: impl FnOnce(&mut Fat32Fs<SdHostDevice>) -> Result<T, i64>) -> R
     res
 }
 
-/// Probe the BCM2835 SDHOST microSD card and mount its FAT32 volume at `/data`.
+fn probe_ext2_partition(dev: &mut SdHostDevice) -> Option<(u8, u32)> {
+    let mut mbr = [0u8; SECTOR_SIZE];
+    dev.read_sector(0, &mut mbr).ok()?;
+    let parts = parse_mbr(&mbr);
+    for p in parts {
+        if p.part_type == 0x83 {
+            let mut sb = [0u8; SECTOR_SIZE];
+            if dev
+                .read_sector(p.start_lba.saturating_add(2), &mut sb)
+                .is_ok()
+                && sb.len() >= 58
+                && u16::from_le_bytes([sb[56], sb[57]]) == 0xef53
+            {
+                return Some((p.index, p.start_lba));
+            }
+        }
+    }
+    None
+}
+
+/// Probe the BCM2835 SDHOST microSD card and mount its Linux `ext2` (`0x83`) or `FAT32` volume at `/data`.
 pub fn init() {
-    let Some(dev) = SdHostDevice::probe() else {
+    let Some(mut dev) = SdHostDevice::probe() else {
         kprintln!("sdhost: no microSD card detected (skipping /data mount)");
         return;
     };
     let sdhc = dev.sdhc;
     let bus_width = dev.bus_width;
     let clock_hz = dev.clock_hz;
-    let total_mib = (dev.sectors * 512) / (1024 * 1024);
+    let total_sectors = dev.sectors;
+    let total_mib = (total_sectors * 512) / (1024 * 1024);
+
+    if let Some((part_idx, part_lba)) = probe_ext2_partition(&mut dev) {
+        match Ext2Fs::mount(dev, part_lba) {
+            Ok(fs) => {
+                kprintln!(
+                    "sdhost: mounted /data (ext2 part{} lba={} {} MiB {} {}-bit {} MHz)",
+                    part_idx + 1,
+                    part_lba,
+                    total_mib,
+                    if sdhc { "SDHC" } else { "SDSC" },
+                    bus_width,
+                    clock_hz / 1_000_000,
+                );
+                *STORAGE.lock() = Some(MountedStorage {
+                    fs: DataFs::Ext2 {
+                        fs,
+                        part_index: part_idx,
+                        part_lba,
+                        total_sectors,
+                    },
+                    sdhc,
+                    bus_width,
+                    clock_hz,
+                });
+                SD_MOUNTED.store(true, Ordering::Release);
+            }
+            Err(err) => {
+                kprintln!("sdhost: ext2 probe failed: {err}");
+            }
+        }
+        return;
+    }
 
     match Fat32Fs::mount(dev) {
         Ok(fs) => {
@@ -468,8 +534,7 @@ pub fn init() {
                 info.cluster_bytes,
             );
             *STORAGE.lock() = Some(MountedStorage {
-                fs,
-                info,
+                fs: DataFs::Fat32 { fs, info },
                 sdhc,
                 bus_width,
                 clock_hz,
@@ -478,14 +543,14 @@ pub fn init() {
         }
         Err(err) => {
             kprintln!(
-                "sdhost: card detected ({total_mib} MiB {}-bit) but FAT32 mount failed: {err}",
+                "sdhost: card detected ({total_mib} MiB {}-bit) but mount failed: {err}",
                 bus_width
             );
         }
     }
 }
 
-/// Return `true` if the persistent microSD FAT32 volume is mounted at `/data`.
+/// Return `true` if the persistent microSD volume (`/data`) is mounted.
 #[must_use]
 pub fn is_mounted() -> bool {
     SD_MOUNTED.load(Ordering::Acquire)
@@ -497,22 +562,46 @@ pub fn status_text() -> String {
     let mut out = String::new();
     let guard = STORAGE.lock();
     if let Some(m) = guard.as_ref() {
-        let total_mib = (m.fs.device().sector_count() * 512) / (1024 * 1024);
-        let _ = writeln!(
-            out,
-            "mounted=true driver=bcm2835-sdhost mount=/data part={} lba={} boot_safe_subdir={}",
-            m.info.partition_index, m.info.partition_lba, m.info.scoped_to_data_subdir,
-        );
-        let _ = writeln!(
-            out,
-            "card={} bus_width={} clock_hz={} size_mib={} clusters={} cluster_bytes={}",
-            if m.sdhc { "SDHC" } else { "SDSC" },
-            m.bus_width,
-            m.clock_hz,
-            total_mib,
-            m.info.total_clusters,
-            m.info.cluster_bytes,
-        );
+        match &m.fs {
+            DataFs::Fat32 { fs, info } => {
+                let total_mib = (fs.device().sector_count() * 512) / (1024 * 1024);
+                let _ = writeln!(
+                    out,
+                    "mounted=true driver=bcm2835-sdhost mount=/data fs=fat32 part={} lba={} boot_safe_subdir={}",
+                    info.partition_index, info.partition_lba, info.scoped_to_data_subdir,
+                );
+                let _ = writeln!(
+                    out,
+                    "card={} bus_width={} clock_hz={} size_mib={} clusters={} cluster_bytes={}",
+                    if m.sdhc { "SDHC" } else { "SDSC" },
+                    m.bus_width,
+                    m.clock_hz,
+                    total_mib,
+                    info.total_clusters,
+                    info.cluster_bytes,
+                );
+            }
+            DataFs::Ext2 {
+                part_index,
+                part_lba,
+                total_sectors,
+                ..
+            } => {
+                let total_mib = (total_sectors * 512) / (1024 * 1024);
+                let _ = writeln!(
+                    out,
+                    "mounted=true driver=bcm2835-sdhost mount=/data fs=ext2 part={part_index} lba={part_lba}",
+                );
+                let _ = writeln!(
+                    out,
+                    "card={} bus_width={} clock_hz={} size_mib={}",
+                    if m.sdhc { "SDHC" } else { "SDSC" },
+                    m.bus_width,
+                    m.clock_hz,
+                    total_mib,
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "sectors_read={} sectors_written={}",
@@ -530,7 +619,10 @@ pub fn status_text() -> String {
 /// # Errors
 /// Returns `-ENOENT`, `-ENOTDIR`, or `-EIO`.
 pub fn list_dir(rel_path: &str) -> Result<Vec<FatDirEntry>, i64> {
-    with_fs(|fs| fs.list_dir(rel_path))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.list_dir(rel_path),
+        DataFs::Ext2 { fs, .. } => fs.list_dir(rel_path),
+    })
 }
 
 /// Stat `rel_path` inside `/data`.
@@ -538,7 +630,10 @@ pub fn list_dir(rel_path: &str) -> Result<Vec<FatDirEntry>, i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-ENOTDIR`, or `-EIO`.
 pub fn stat(rel_path: &str) -> Result<Stat, i64> {
-    with_fs(|fs| fs.stat(rel_path))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.stat(rel_path),
+        DataFs::Ext2 { fs, .. } => fs.stat(rel_path),
+    })
 }
 
 /// Create a regular file at `rel_path` inside `/data`.
@@ -546,7 +641,13 @@ pub fn stat(rel_path: &str) -> Result<Stat, i64> {
 /// # Errors
 /// Returns `-EEXIST`, `-EISDIR`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
 pub fn create_file(rel_path: &str, exclusive: bool) -> Result<(), i64> {
-    with_fs(|fs| fs.create_file(rel_path, exclusive))
+    let cred = crate::sched::current_cred();
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.create_file(rel_path, exclusive),
+        DataFs::Ext2 { fs, .. } => {
+            fs.create_file_with_cred(rel_path, 0o644, cred.euid, cred.egid, exclusive)
+        }
+    })
 }
 
 /// Read bytes from `rel_path` inside `/data`.
@@ -554,7 +655,10 @@ pub fn create_file(rel_path: &str, exclusive: bool) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
 pub fn read_file(rel_path: &str, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
-    with_fs(|fs| fs.read_file(rel_path, offset, dst))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.read_file(rel_path, offset, dst),
+        DataFs::Ext2 { fs, .. } => fs.read_file(rel_path, offset, dst),
+    })
 }
 
 /// Write bytes into `rel_path` inside `/data`.
@@ -562,7 +666,10 @@ pub fn read_file(rel_path: &str, offset: usize, dst: &mut [u8]) -> Result<usize,
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOSPC`, or `-EIO`.
 pub fn write_file(rel_path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
-    with_fs(|fs| fs.write_file(rel_path, offset, src))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.write_file(rel_path, offset, src),
+        DataFs::Ext2 { fs, .. } => fs.write_file(rel_path, offset, src),
+    })
 }
 
 /// Truncate `rel_path` inside `/data`.
@@ -570,7 +677,10 @@ pub fn write_file(rel_path: &str, offset: usize, src: &[u8]) -> Result<usize, i6
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOSPC`, or `-EIO`.
 pub fn truncate_file(rel_path: &str, new_len: usize) -> Result<(), i64> {
-    with_fs(|fs| fs.truncate_file(rel_path, new_len))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.truncate_file(rel_path, new_len),
+        DataFs::Ext2 { fs, .. } => fs.truncate_file(rel_path, new_len),
+    })
 }
 
 /// Create a directory at `rel_path` inside `/data`.
@@ -578,7 +688,10 @@ pub fn truncate_file(rel_path: &str, new_len: usize) -> Result<(), i64> {
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
 pub fn mkdir(rel_path: &str) -> Result<(), i64> {
-    with_fs(|fs| fs.mkdir(rel_path))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.mkdir(rel_path),
+        DataFs::Ext2 { fs, .. } => fs.mkdir(rel_path),
+    })
 }
 
 /// Unlink a file or remove an empty directory inside `/data`.
@@ -586,7 +699,10 @@ pub fn mkdir(rel_path: &str) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, or `-EIO`.
 pub fn unlink(rel_path: &str, rmdir: bool) -> Result<(), i64> {
-    with_fs(|fs| fs.unlink(rel_path, rmdir))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.unlink(rel_path, rmdir),
+        DataFs::Ext2 { fs, .. } => fs.unlink(rel_path, rmdir),
+    })
 }
 
 /// Rename/move an entry inside `/data`.
@@ -594,13 +710,20 @@ pub fn unlink(rel_path: &str, rmdir: bool) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOSPC`, or `-EIO`.
 pub fn rename(old_path: &str, new_path: &str) -> Result<(), i64> {
-    with_fs(|fs| fs.rename(old_path, new_path))
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => fs.rename(old_path, new_path),
+        DataFs::Ext2 { fs, .. } => fs.rename(old_path, new_path),
+    })
 }
 
 /// Return `StatFs` capacity and free blocks for `/data`.
 #[must_use]
 pub fn statfs() -> StatFs {
-    with_fs(|fs| Ok(fs.statfs())).unwrap_or_default()
+    with_fs(|data| match data {
+        DataFs::Fat32 { fs, .. } => Ok(fs.statfs()),
+        DataFs::Ext2 { fs, .. } => Ok(fs.statfs()),
+    })
+    .unwrap_or_default()
 }
 
 /// Serialize pending storage operations and confirm the microSD card is idle (`sync`/`fsync`/shutdown).
@@ -608,7 +731,11 @@ pub fn statfs() -> StatFs {
 pub fn sync() -> i64 {
     let guard = STORAGE.lock();
     if let Some(m) = guard.as_ref() {
-        let _ = m.fs.device().wait_card_ready();
+        let dev = match &m.fs {
+            DataFs::Fat32 { fs, .. } => fs.device(),
+            DataFs::Ext2 { fs, .. } => fs.device(),
+        };
+        let _ = dev.wait_card_ready();
     }
     0
 }

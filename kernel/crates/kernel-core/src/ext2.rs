@@ -1,0 +1,1350 @@
+//! Pure-Rust `#![no_std]` read/write `ext2` filesystem (`EXT2_SUPER_MAGIC = 0xef53`) over [`BlockDevice`].
+//!
+//! Supports 1024-byte blocks (default for compact partitions/tests) and 4096-byte blocks,
+//! 12 direct blocks + single indirect block per file, POSIX ownership/permissions, symlinks,
+//! directory CRUD, and persistent writes back to the underlying block device.
+
+#![expect(
+    clippy::cast_possible_truncation,
+    reason = "ext2 blocks, inodes, and directory record lengths fit on-disk 16/32-bit fields"
+)]
+#![expect(
+    clippy::cast_possible_wrap,
+    reason = "ext2 block size is <= 4096 and fits i32 st_blksize"
+)]
+
+extern crate alloc;
+
+use crate::{
+    abi::{Stat, StatFs, d_type, errno, file_mode},
+    fat32::{BlockDevice, FatDirEntry, SECTOR_SIZE},
+};
+use alloc::{
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+/// Linux `EXT2_SUPER_MAGIC` (`statfs()`).
+pub const EXT2_SUPER_MAGIC: u64 = 0xef53;
+const EXT2_ROOT_INO: u32 = 2;
+const EXT2_FIRST_INO: u32 = 11;
+const EXT2_INODE_SIZE: usize = 128;
+
+const FT_REG_FILE: u8 = 1;
+const FT_DIR: u8 = 2;
+const FT_SYMLINK: u8 = 7;
+
+#[derive(Debug, Clone, Copy)]
+struct Superblock {
+    inodes_count: u32,
+    blocks_count: u32,
+    free_blocks_count: u32,
+    free_inodes_count: u32,
+    first_data_block: u32,
+    block_size: usize,
+    blocks_per_group: u32,
+    inodes_per_group: u32,
+    inode_size: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GroupDesc {
+    block_bitmap: u32,
+    inode_bitmap: u32,
+    inode_table: u32,
+    free_blocks_count: u16,
+    free_inodes_count: u16,
+    used_dirs_count: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ext2Inode {
+    mode: u16,
+    uid: u16,
+    size: u32,
+    gid: u16,
+    links_count: u16,
+    blocks_512: u32,
+    direct: [u32; 12],
+    indirect: u32,
+}
+
+impl Ext2Inode {
+    fn from_bytes(raw: &[u8]) -> Self {
+        let mut direct = [0u32; 12];
+        for (idx, slot) in direct.iter_mut().enumerate() {
+            let off = 40 + idx * 4;
+            *slot = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap_or_default());
+        }
+        Self {
+            mode: u16::from_le_bytes(raw[0..2].try_into().unwrap_or_default()),
+            uid: u16::from_le_bytes(raw[2..4].try_into().unwrap_or_default()),
+            size: u32::from_le_bytes(raw[4..8].try_into().unwrap_or_default()),
+            gid: u16::from_le_bytes(raw[24..26].try_into().unwrap_or_default()),
+            links_count: u16::from_le_bytes(raw[26..28].try_into().unwrap_or_default()),
+            blocks_512: u32::from_le_bytes(raw[28..32].try_into().unwrap_or_default()),
+            direct,
+            indirect: u32::from_le_bytes(raw[88..92].try_into().unwrap_or_default()),
+        }
+    }
+
+    fn write_to(&self, raw: &mut [u8]) {
+        raw[0..2].copy_from_slice(&self.mode.to_le_bytes());
+        raw[2..4].copy_from_slice(&self.uid.to_le_bytes());
+        raw[4..8].copy_from_slice(&self.size.to_le_bytes());
+        raw[24..26].copy_from_slice(&self.gid.to_le_bytes());
+        raw[26..28].copy_from_slice(&self.links_count.to_le_bytes());
+        raw[28..32].copy_from_slice(&self.blocks_512.to_le_bytes());
+        for (idx, val) in self.direct.iter().enumerate() {
+            let off = 40 + idx * 4;
+            raw[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        raw[88..92].copy_from_slice(&self.indirect.to_le_bytes());
+    }
+
+    fn is_dir(&self) -> bool {
+        (u32::from(self.mode) & file_mode::S_IFMT) == file_mode::S_IFDIR
+    }
+
+    fn is_symlink(&self) -> bool {
+        (u32::from(self.mode) & file_mode::S_IFMT) == file_mode::S_IFLNK
+    }
+}
+
+/// Read-write `ext2` filesystem mounted inside a partition `[part_lba, part_lba + part_sectors)`.
+pub struct Ext2Fs<D: BlockDevice> {
+    dev: D,
+    part_lba: u32,
+    sb: Superblock,
+    groups: Vec<GroupDesc>,
+}
+
+fn read_sectors<D: BlockDevice>(
+    dev: &mut D,
+    part_lba: u32,
+    byte_off: usize,
+    dst: &mut [u8],
+) -> Result<(), i64> {
+    let mut done = 0usize;
+    let mut sec_buf = [0u8; SECTOR_SIZE];
+    while done < dst.len() {
+        let abs_byte = byte_off + done;
+        let lba = part_lba + u32::try_from(abs_byte / SECTOR_SIZE).map_err(|_| -errno::EIO)?;
+        let in_sec = abs_byte % SECTOR_SIZE;
+        let take = (SECTOR_SIZE - in_sec).min(dst.len() - done);
+        dev.read_sector(lba, &mut sec_buf)?;
+        dst[done..done + take].copy_from_slice(&sec_buf[in_sec..in_sec + take]);
+        done += take;
+    }
+    Ok(())
+}
+
+fn write_sectors<D: BlockDevice>(
+    dev: &mut D,
+    part_lba: u32,
+    byte_off: usize,
+    src: &[u8],
+) -> Result<(), i64> {
+    let mut done = 0usize;
+    let mut sec_buf = [0u8; SECTOR_SIZE];
+    while done < src.len() {
+        let abs_byte = byte_off + done;
+        let lba = part_lba + u32::try_from(abs_byte / SECTOR_SIZE).map_err(|_| -errno::EIO)?;
+        let in_sec = abs_byte % SECTOR_SIZE;
+        let put = (SECTOR_SIZE - in_sec).min(src.len() - done);
+        if in_sec != 0 || put < SECTOR_SIZE {
+            dev.read_sector(lba, &mut sec_buf)?;
+        }
+        sec_buf[in_sec..in_sec + put].copy_from_slice(&src[done..done + put]);
+        dev.write_sector(lba, &sec_buf)?;
+        done += put;
+    }
+    Ok(())
+}
+
+/// Format an MBR partition span `[part_lba, part_lba + part_sectors)` with a clean `ext2` filesystem.
+///
+/// Uses 1024-byte blocks inside a single block group (up to 8 MiB partitions).
+///
+/// # Errors
+/// Returns `-EINVAL` if the partition is too small or `-EIO` on device write error.
+pub fn format_ext2<D: BlockDevice>(
+    dev: &mut D,
+    part_lba: u32,
+    part_sectors: u32,
+) -> Result<(), i64> {
+    const BSIZE: usize = 1024;
+    let total_blocks = (part_sectors / 2).min(8192);
+    if total_blocks < 64 {
+        return Err(-errno::EINVAL);
+    }
+    let inodes_count = 128u32;
+    let inode_table_blocks = (inodes_count * 128).div_ceil(1024);
+    let block_bitmap_blk = 3u32;
+    let inode_bitmap_blk = 4u32;
+    let inode_table_blk = 5u32;
+    let root_dir_blk = inode_table_blk + inode_table_blocks;
+    let used_blocks = root_dir_blk; // blocks 0..root_dir_blk inclusive are allocated (block 0 unused + boot/sb=1 + bgdt=2 + bitmaps + itable + root_dir)
+    if total_blocks <= root_dir_blk + 2 {
+        return Err(-errno::EINVAL);
+    }
+
+    // Clear metadata area.
+    let zero = [0u8; BSIZE];
+    for blk in 0..=root_dir_blk {
+        write_sectors(dev, part_lba, blk as usize * BSIZE, &zero)?;
+    }
+
+    // Superblock at offset 1024.
+    let mut sb = [0u8; BSIZE];
+    let free_blocks = total_blocks - used_blocks;
+    let free_inodes = inodes_count - 10; // inodes 1..=10 reserved
+    sb[0..4].copy_from_slice(&inodes_count.to_le_bytes());
+    sb[4..8].copy_from_slice(&total_blocks.to_le_bytes());
+    sb[12..16].copy_from_slice(&free_blocks.to_le_bytes());
+    sb[16..20].copy_from_slice(&free_inodes.to_le_bytes());
+    sb[20..24].copy_from_slice(&1u32.to_le_bytes()); // first_data_block = 1 for 1 KiB blocks
+    sb[24..28].copy_from_slice(&0u32.to_le_bytes()); // log_block_size = 0 -> 1024
+    sb[32..36].copy_from_slice(&8192u32.to_le_bytes()); // blocks_per_group
+    sb[40..44].copy_from_slice(&inodes_count.to_le_bytes()); // inodes_per_group
+    sb[56..58].copy_from_slice(&0xef53u16.to_le_bytes()); // s_magic
+    sb[58..60].copy_from_slice(&1u16.to_le_bytes()); // valid fs state
+    sb[76..80].copy_from_slice(&1u32.to_le_bytes()); // rev 1
+    sb[84..88].copy_from_slice(&EXT2_FIRST_INO.to_le_bytes());
+    sb[88..90].copy_from_slice(&128u16.to_le_bytes());
+    write_sectors(dev, part_lba, 1024, &sb)?;
+
+    // Block Group Descriptor at block 2 (offset 2048).
+    let mut bg = [0u8; BSIZE];
+    bg[0..4].copy_from_slice(&block_bitmap_blk.to_le_bytes());
+    bg[4..8].copy_from_slice(&inode_bitmap_blk.to_le_bytes());
+    bg[8..12].copy_from_slice(&inode_table_blk.to_le_bytes());
+    bg[12..14].copy_from_slice(&(free_blocks as u16).to_le_bytes());
+    bg[14..16].copy_from_slice(&(free_inodes as u16).to_le_bytes());
+    bg[16..18].copy_from_slice(&1u16.to_le_bytes()); // root directory
+    write_sectors(dev, part_lba, 2 * BSIZE, &bg)?;
+
+    // Mark blocks 1..=root_dir_blk allocated in block_bitmap (bit 0 = first_data_block = block 1).
+    let mut bmap = [0u8; BSIZE];
+    for rel_blk in 0..(root_dir_blk) {
+        let idx = rel_blk as usize;
+        bmap[idx / 8] |= 1u8 << (idx % 8);
+    }
+    // Also mark tail beyond total_blocks - 1 as used so allocator never overshoots.
+    for bit in (total_blocks - 1) as usize..(BSIZE * 8) {
+        bmap[bit / 8] |= 1u8 << (bit % 8);
+    }
+    write_sectors(dev, part_lba, block_bitmap_blk as usize * BSIZE, &bmap)?;
+
+    // Mark reserved inodes 1..=10 allocated in inode_bitmap.
+    let mut imap = [0u8; BSIZE];
+    for bit in 0..10 {
+        imap[bit / 8] |= 1u8 << (bit % 8);
+    }
+    for bit in inodes_count as usize..(BSIZE * 8) {
+        imap[bit / 8] |= 1u8 << (bit % 8);
+    }
+    write_sectors(dev, part_lba, inode_bitmap_blk as usize * BSIZE, &imap)?;
+
+    // Write root inode (#2) at inode_table[1].
+    let mut root_ino_bytes = [0u8; EXT2_INODE_SIZE];
+    let mut direct = [0u32; 12];
+    direct[0] = root_dir_blk;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "directory mode fits in u16"
+    )]
+    let root_mode = (file_mode::S_IFDIR | 0o755) as u16;
+    let root_ino = Ext2Inode {
+        mode: root_mode,
+        uid: 0,
+        size: BSIZE as u32,
+        gid: 0,
+        links_count: 2,
+        blocks_512: 2,
+        direct,
+        indirect: 0,
+    };
+    root_ino.write_to(&mut root_ino_bytes);
+    write_sectors(
+        dev,
+        part_lba,
+        inode_table_blk as usize * BSIZE + EXT2_INODE_SIZE,
+        &root_ino_bytes,
+    )?;
+
+    // Write "." and ".." entries inside root directory block.
+    let mut dir_blk = [0u8; BSIZE];
+    // "." entry (rec_len = 12)
+    dir_blk[0..4].copy_from_slice(&EXT2_ROOT_INO.to_le_bytes());
+    dir_blk[4..6].copy_from_slice(&12u16.to_le_bytes());
+    dir_blk[6] = 1;
+    dir_blk[7] = FT_DIR;
+    dir_blk[8] = b'.';
+    // ".." entry spanning remainder (rec_len = 1012)
+    dir_blk[12..16].copy_from_slice(&EXT2_ROOT_INO.to_le_bytes());
+    dir_blk[16..18].copy_from_slice(&((BSIZE - 12) as u16).to_le_bytes());
+    dir_blk[18] = 2;
+    dir_blk[19] = FT_DIR;
+    dir_blk[20..22].copy_from_slice(b"..");
+    write_sectors(dev, part_lba, root_dir_blk as usize * BSIZE, &dir_blk)?;
+    Ok(())
+}
+
+impl<D: BlockDevice> Ext2Fs<D> {
+    /// Mount an existing `ext2` partition starting at `part_lba`.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` if the superblock magic is not `0xef53` or `-EIO` on device error.
+    pub fn mount(mut dev: D, part_lba: u32) -> Result<Self, i64> {
+        let mut raw_sb = [0u8; 1024];
+        read_sectors(&mut dev, part_lba, 1024, &mut raw_sb)?;
+        let magic = u16::from_le_bytes(raw_sb[56..58].try_into().unwrap_or_default());
+        if u64::from(magic) != EXT2_SUPER_MAGIC {
+            return Err(-errno::EINVAL);
+        }
+        let log_bsize = u32::from_le_bytes(raw_sb[24..28].try_into().unwrap_or_default());
+        if log_bsize > 2 {
+            return Err(-errno::EINVAL);
+        }
+        let block_size = 1024usize << log_bsize;
+        let rev = u32::from_le_bytes(raw_sb[76..80].try_into().unwrap_or_default());
+        let inode_size = if rev >= 1 {
+            usize::from(u16::from_le_bytes(
+                raw_sb[88..90].try_into().unwrap_or_default(),
+            ))
+            .max(128)
+        } else {
+            128
+        };
+        let sb = Superblock {
+            inodes_count: u32::from_le_bytes(raw_sb[0..4].try_into().unwrap_or_default()),
+            blocks_count: u32::from_le_bytes(raw_sb[4..8].try_into().unwrap_or_default()),
+            free_blocks_count: u32::from_le_bytes(raw_sb[12..16].try_into().unwrap_or_default()),
+            free_inodes_count: u32::from_le_bytes(raw_sb[16..20].try_into().unwrap_or_default()),
+            first_data_block: u32::from_le_bytes(raw_sb[20..24].try_into().unwrap_or_default()),
+            block_size,
+            blocks_per_group: u32::from_le_bytes(raw_sb[32..36].try_into().unwrap_or_default())
+                .max(1),
+            inodes_per_group: u32::from_le_bytes(raw_sb[40..44].try_into().unwrap_or_default())
+                .max(1),
+            inode_size,
+        };
+        let group_count = sb.blocks_count.div_ceil(sb.blocks_per_group).max(1) as usize;
+        let bgdt_byte = (sb.first_data_block as usize + 1) * sb.block_size;
+        let mut raw_bgdt = vec![0u8; group_count * 32];
+        read_sectors(&mut dev, part_lba, bgdt_byte, &mut raw_bgdt)?;
+        let mut groups = Vec::with_capacity(group_count);
+        for idx in 0..group_count {
+            let off = idx * 32;
+            groups.push(GroupDesc {
+                block_bitmap: u32::from_le_bytes(
+                    raw_bgdt[off..off + 4].try_into().unwrap_or_default(),
+                ),
+                inode_bitmap: u32::from_le_bytes(
+                    raw_bgdt[off + 4..off + 8].try_into().unwrap_or_default(),
+                ),
+                inode_table: u32::from_le_bytes(
+                    raw_bgdt[off + 8..off + 12].try_into().unwrap_or_default(),
+                ),
+                free_blocks_count: u16::from_le_bytes(
+                    raw_bgdt[off + 12..off + 14].try_into().unwrap_or_default(),
+                ),
+                free_inodes_count: u16::from_le_bytes(
+                    raw_bgdt[off + 14..off + 16].try_into().unwrap_or_default(),
+                ),
+                used_dirs_count: u16::from_le_bytes(
+                    raw_bgdt[off + 16..off + 18].try_into().unwrap_or_default(),
+                ),
+            });
+        }
+        Ok(Self {
+            dev,
+            part_lba,
+            sb,
+            groups,
+        })
+    }
+
+    /// Borrow the underlying block device.
+    #[must_use]
+    pub const fn device(&self) -> &D {
+        &self.dev
+    }
+
+    fn read_block(&mut self, blk: u32, dst: &mut [u8]) -> Result<(), i64> {
+        read_sectors(
+            &mut self.dev,
+            self.part_lba,
+            blk as usize * self.sb.block_size,
+            dst,
+        )
+    }
+
+    fn write_block(&mut self, blk: u32, src: &[u8]) -> Result<(), i64> {
+        write_sectors(
+            &mut self.dev,
+            self.part_lba,
+            blk as usize * self.sb.block_size,
+            src,
+        )
+    }
+
+    fn sync_metadata(&mut self) -> Result<(), i64> {
+        let mut raw_sb = [0u8; 1024];
+        read_sectors(&mut self.dev, self.part_lba, 1024, &mut raw_sb)?;
+        raw_sb[12..16].copy_from_slice(&self.sb.free_blocks_count.to_le_bytes());
+        raw_sb[16..20].copy_from_slice(&self.sb.free_inodes_count.to_le_bytes());
+        write_sectors(&mut self.dev, self.part_lba, 1024, &raw_sb)?;
+
+        let bgdt_byte = (self.sb.first_data_block as usize + 1) * self.sb.block_size;
+        let mut raw_bgdt = vec![0u8; self.groups.len() * 32];
+        for (idx, g) in self.groups.iter().enumerate() {
+            let off = idx * 32;
+            raw_bgdt[off..off + 4].copy_from_slice(&g.block_bitmap.to_le_bytes());
+            raw_bgdt[off + 4..off + 8].copy_from_slice(&g.inode_bitmap.to_le_bytes());
+            raw_bgdt[off + 8..off + 12].copy_from_slice(&g.inode_table.to_le_bytes());
+            raw_bgdt[off + 12..off + 14].copy_from_slice(&g.free_blocks_count.to_le_bytes());
+            raw_bgdt[off + 14..off + 16].copy_from_slice(&g.free_inodes_count.to_le_bytes());
+            raw_bgdt[off + 16..off + 18].copy_from_slice(&g.used_dirs_count.to_le_bytes());
+        }
+        write_sectors(&mut self.dev, self.part_lba, bgdt_byte, &raw_bgdt)
+    }
+
+    fn inode_byte_offset(&self, ino: u32) -> Result<usize, i64> {
+        if ino == 0 || ino > self.sb.inodes_count {
+            return Err(-errno::ENOENT);
+        }
+        let idx = (ino - 1) as usize;
+        let grp = idx / (self.sb.inodes_per_group as usize);
+        let in_grp = idx % (self.sb.inodes_per_group as usize);
+        let gd = self.groups.get(grp).ok_or(-errno::EIO)?;
+        Ok(gd.inode_table as usize * self.sb.block_size + in_grp * self.sb.inode_size)
+    }
+
+    fn read_inode(&mut self, ino: u32) -> Result<Ext2Inode, i64> {
+        let off = self.inode_byte_offset(ino)?;
+        let mut raw = [0u8; EXT2_INODE_SIZE];
+        read_sectors(&mut self.dev, self.part_lba, off, &mut raw)?;
+        Ok(Ext2Inode::from_bytes(&raw))
+    }
+
+    fn write_inode(&mut self, ino: u32, node: &Ext2Inode) -> Result<(), i64> {
+        let off = self.inode_byte_offset(ino)?;
+        let mut raw = [0u8; EXT2_INODE_SIZE];
+        read_sectors(&mut self.dev, self.part_lba, off, &mut raw)?;
+        node.write_to(&mut raw);
+        write_sectors(&mut self.dev, self.part_lba, off, &raw)
+    }
+
+    fn alloc_block(&mut self) -> Result<u32, i64> {
+        let bsz = self.sb.block_size;
+        let mut bmap = vec![0u8; bsz];
+        for grp_idx in 0..self.groups.len() {
+            let bmap_blk = self.groups[grp_idx].block_bitmap;
+            if self.groups[grp_idx].free_blocks_count == 0 {
+                continue;
+            }
+            self.read_block(bmap_blk, &mut bmap)?;
+            for (byte_idx, byte) in bmap.iter_mut().enumerate() {
+                if *byte != 0xff {
+                    let bit = (!*byte).trailing_zeros() as usize;
+                    let rel_blk = u32::try_from(byte_idx * 8 + bit).map_err(|_| -errno::ENOSPC)?;
+                    if rel_blk >= self.sb.blocks_per_group {
+                        continue;
+                    }
+                    let abs_blk = self.sb.first_data_block
+                        + grp_idx as u32 * self.sb.blocks_per_group
+                        + rel_blk;
+                    if abs_blk >= self.sb.blocks_count {
+                        continue;
+                    }
+                    *byte |= 1u8 << bit;
+                    self.write_block(bmap_blk, &bmap)?;
+                    self.groups[grp_idx].free_blocks_count =
+                        self.groups[grp_idx].free_blocks_count.saturating_sub(1);
+                    self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_sub(1);
+                    let zero = vec![0u8; bsz];
+                    self.write_block(abs_blk, &zero)?;
+                    self.sync_metadata()?;
+                    return Ok(abs_blk);
+                }
+            }
+        }
+        Err(-errno::ENOSPC)
+    }
+
+    fn free_block(&mut self, abs_blk: u32) -> Result<(), i64> {
+        if abs_blk < self.sb.first_data_block || abs_blk >= self.sb.blocks_count {
+            return Ok(());
+        }
+        let rel = abs_blk - self.sb.first_data_block;
+        let grp_idx = (rel / self.sb.blocks_per_group) as usize;
+        let in_grp = (rel % self.sb.blocks_per_group) as usize;
+        let Some(gd) = self.groups.get_mut(grp_idx) else {
+            return Ok(());
+        };
+        let bmap_blk = gd.block_bitmap;
+        let mut bmap = vec![0u8; self.sb.block_size];
+        self.read_block(bmap_blk, &mut bmap)?;
+        let byte_idx = in_grp / 8;
+        let bit = in_grp % 8;
+        if let Some(byte) = bmap.get_mut(byte_idx)
+            && (*byte & (1u8 << bit)) != 0
+        {
+            *byte &= !(1u8 << bit);
+            self.write_block(bmap_blk, &bmap)?;
+            self.groups[grp_idx].free_blocks_count =
+                self.groups[grp_idx].free_blocks_count.saturating_add(1);
+            self.sb.free_blocks_count = self.sb.free_blocks_count.saturating_add(1);
+            self.sync_metadata()?;
+        }
+        Ok(())
+    }
+
+    fn alloc_inode(&mut self, is_dir: bool) -> Result<u32, i64> {
+        let mut imap = vec![0u8; self.sb.block_size];
+        for grp_idx in 0..self.groups.len() {
+            if self.groups[grp_idx].free_inodes_count == 0 {
+                continue;
+            }
+            let imap_blk = self.groups[grp_idx].inode_bitmap;
+            self.read_block(imap_blk, &mut imap)?;
+            for (byte_idx, byte) in imap.iter_mut().enumerate() {
+                if *byte != 0xff {
+                    let bit = (!*byte).trailing_zeros() as usize;
+                    let rel_ino = u32::try_from(byte_idx * 8 + bit).map_err(|_| -errno::ENOSPC)?;
+                    if rel_ino >= self.sb.inodes_per_group {
+                        continue;
+                    }
+                    let ino = grp_idx as u32 * self.sb.inodes_per_group + rel_ino + 1;
+                    if ino < EXT2_FIRST_INO || ino > self.sb.inodes_count {
+                        continue;
+                    }
+                    *byte |= 1u8 << bit;
+                    self.write_block(imap_blk, &imap)?;
+                    self.groups[grp_idx].free_inodes_count =
+                        self.groups[grp_idx].free_inodes_count.saturating_sub(1);
+                    if is_dir {
+                        self.groups[grp_idx].used_dirs_count =
+                            self.groups[grp_idx].used_dirs_count.saturating_add(1);
+                    }
+                    self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_sub(1);
+                    self.sync_metadata()?;
+                    return Ok(ino);
+                }
+            }
+        }
+        Err(-errno::ENOSPC)
+    }
+
+    fn free_inode(&mut self, ino: u32, is_dir: bool) -> Result<(), i64> {
+        if ino < EXT2_FIRST_INO || ino > self.sb.inodes_count {
+            return Ok(());
+        }
+        let idx = ino - 1;
+        let grp_idx = (idx / self.sb.inodes_per_group) as usize;
+        let in_grp = (idx % self.sb.inodes_per_group) as usize;
+        let Some(gd) = self.groups.get(grp_idx) else {
+            return Ok(());
+        };
+        let imap_blk = gd.inode_bitmap;
+        let mut imap = vec![0u8; self.sb.block_size];
+        self.read_block(imap_blk, &mut imap)?;
+        if let Some(byte) = imap.get_mut(in_grp / 8)
+            && (*byte & (1u8 << (in_grp % 8))) != 0
+        {
+            *byte &= !(1u8 << (in_grp % 8));
+            self.write_block(imap_blk, &imap)?;
+            self.groups[grp_idx].free_inodes_count =
+                self.groups[grp_idx].free_inodes_count.saturating_add(1);
+            if is_dir {
+                self.groups[grp_idx].used_dirs_count =
+                    self.groups[grp_idx].used_dirs_count.saturating_sub(1);
+            }
+            self.sb.free_inodes_count = self.sb.free_inodes_count.saturating_add(1);
+            self.sync_metadata()?;
+        }
+        Ok(())
+    }
+
+    fn data_block_get(&mut self, node: &Ext2Inode, logical_blk: usize) -> Result<u32, i64> {
+        if logical_blk < 12 {
+            return Ok(node.direct[logical_blk]);
+        }
+        let ptrs_per_blk = self.sb.block_size / 4;
+        let ind_idx = logical_blk - 12;
+        if ind_idx >= ptrs_per_blk || node.indirect == 0 {
+            return Ok(0);
+        }
+        let mut blk_buf = vec![0u8; self.sb.block_size];
+        self.read_block(node.indirect, &mut blk_buf)?;
+        let off = ind_idx * 4;
+        Ok(u32::from_le_bytes(
+            blk_buf[off..off + 4].try_into().unwrap_or_default(),
+        ))
+    }
+
+    fn data_block_ensure(&mut self, node: &mut Ext2Inode, logical_blk: usize) -> Result<u32, i64> {
+        if logical_blk < 12 {
+            if node.direct[logical_blk] == 0 {
+                let blk = self.alloc_block()?;
+                node.direct[logical_blk] = blk;
+                node.blocks_512 = node
+                    .blocks_512
+                    .saturating_add((self.sb.block_size / 512) as u32);
+            }
+            return Ok(node.direct[logical_blk]);
+        }
+        let ptrs_per_blk = self.sb.block_size / 4;
+        let ind_idx = logical_blk - 12;
+        if ind_idx >= ptrs_per_blk {
+            return Err(-errno::EFBIG);
+        }
+        if node.indirect == 0 {
+            let ind_blk = self.alloc_block()?;
+            node.indirect = ind_blk;
+            node.blocks_512 = node
+                .blocks_512
+                .saturating_add((self.sb.block_size / 512) as u32);
+        }
+        let mut blk_buf = vec![0u8; self.sb.block_size];
+        self.read_block(node.indirect, &mut blk_buf)?;
+        let off = ind_idx * 4;
+        let cur = u32::from_le_bytes(blk_buf[off..off + 4].try_into().unwrap_or_default());
+        if cur != 0 {
+            return Ok(cur);
+        }
+        let new_blk = self.alloc_block()?;
+        blk_buf[off..off + 4].copy_from_slice(&new_blk.to_le_bytes());
+        self.write_block(node.indirect, &blk_buf)?;
+        node.blocks_512 = node
+            .blocks_512
+            .saturating_add((self.sb.block_size / 512) as u32);
+        Ok(new_blk)
+    }
+
+    fn split_parent_and_leaf(rel_path: &str) -> Result<(Vec<String>, String), i64> {
+        let comps: Vec<String> = rel_path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .map(ToString::to_string)
+            .collect();
+        let leaf = comps.last().ok_or(-errno::EINVAL)?.clone();
+        if leaf == ".." {
+            return Err(-errno::EINVAL);
+        }
+        Ok((comps[..comps.len() - 1].to_vec(), leaf))
+    }
+
+    fn lookup_in_dir(&mut self, dir_ino: u32, name: &str) -> Result<u32, i64> {
+        let dir = self.read_inode(dir_ino)?;
+        if !dir.is_dir() {
+            return Err(-errno::ENOTDIR);
+        }
+        let bsz = self.sb.block_size;
+        let num_blks = (dir.size as usize).div_ceil(bsz);
+        let mut buf = vec![0u8; bsz];
+        for lb in 0..num_blks {
+            let pb = self.data_block_get(&dir, lb)?;
+            if pb == 0 {
+                continue;
+            }
+            self.read_block(pb, &mut buf)?;
+            let mut pos = 0usize;
+            while pos + 8 <= bsz {
+                let entry_ino =
+                    u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap_or_default());
+                let rec_len = usize::from(u16::from_le_bytes(
+                    buf[pos + 4..pos + 6].try_into().unwrap_or_default(),
+                ));
+                let name_len = usize::from(buf[pos + 6]);
+                if rec_len < 8 || pos + rec_len > bsz {
+                    break;
+                }
+                if entry_ino != 0
+                    && pos + 8 + name_len <= bsz
+                    && let Ok(ename) = core::str::from_utf8(&buf[pos + 8..pos + 8 + name_len])
+                    && ename == name
+                {
+                    return Ok(entry_ino);
+                }
+                pos += rec_len;
+            }
+        }
+        Err(-errno::ENOENT)
+    }
+
+    fn resolve_path(&mut self, rel_path: &str) -> Result<u32, i64> {
+        let mut cur = EXT2_ROOT_INO;
+        for seg in rel_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+            cur = self.lookup_in_dir(cur, seg)?;
+        }
+        Ok(cur)
+    }
+
+    fn resolve_parent(&mut self, rel_path: &str) -> Result<(u32, String), i64> {
+        let (parents, leaf) = Self::split_parent_and_leaf(rel_path)?;
+        let mut cur = EXT2_ROOT_INO;
+        for seg in parents {
+            cur = self.lookup_in_dir(cur, &seg)?;
+        }
+        Ok((cur, leaf))
+    }
+
+    fn add_dir_entry(
+        &mut self,
+        dir_ino: u32,
+        child_ino: u32,
+        name: &str,
+        ftype: u8,
+    ) -> Result<(), i64> {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 255 {
+            return Err(-errno::EINVAL);
+        }
+        let needed = (8 + name_bytes.len() + 3) & !3;
+        let bsz = self.sb.block_size;
+        let mut dir = self.read_inode(dir_ino)?;
+        if !dir.is_dir() {
+            return Err(-errno::ENOTDIR);
+        }
+        let num_blks = (dir.size as usize).div_ceil(bsz);
+        let mut buf = vec![0u8; bsz];
+        for lb in 0..num_blks {
+            let pb = self.data_block_get(&dir, lb)?;
+            if pb == 0 {
+                continue;
+            }
+            self.read_block(pb, &mut buf)?;
+            let mut pos = 0usize;
+            while pos + 8 <= bsz {
+                let entry_ino =
+                    u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap_or_default());
+                let rec_len = usize::from(u16::from_le_bytes(
+                    buf[pos + 4..pos + 6].try_into().unwrap_or_default(),
+                ));
+                let name_len = usize::from(buf[pos + 6]);
+                if rec_len < 8 || pos + rec_len > bsz {
+                    break;
+                }
+                if entry_ino == 0 && rec_len >= needed {
+                    buf[pos..pos + 4].copy_from_slice(&child_ino.to_le_bytes());
+                    buf[pos + 6] = name_bytes.len() as u8;
+                    buf[pos + 7] = ftype;
+                    buf[pos + 8..pos + 8 + name_bytes.len()].copy_from_slice(name_bytes);
+                    return self.write_block(pb, &buf);
+                }
+                let actual = (8 + name_len + 3) & !3;
+                if entry_ino != 0 && rec_len >= actual + needed {
+                    let rem = rec_len - actual;
+                    buf[pos + 4..pos + 6].copy_from_slice(&(actual as u16).to_le_bytes());
+                    let npos = pos + actual;
+                    buf[npos..npos + 4].copy_from_slice(&child_ino.to_le_bytes());
+                    buf[npos + 4..npos + 6].copy_from_slice(&(rem as u16).to_le_bytes());
+                    buf[npos + 6] = name_bytes.len() as u8;
+                    buf[npos + 7] = ftype;
+                    buf[npos + 8..npos + 8 + name_bytes.len()].copy_from_slice(name_bytes);
+                    return self.write_block(pb, &buf);
+                }
+                pos += rec_len;
+            }
+        }
+        // Append a new directory block.
+        let new_blk = self.data_block_ensure(&mut dir, num_blks)?;
+        dir.size = ((num_blks + 1) * bsz) as u32;
+        self.write_inode(dir_ino, &dir)?;
+        let mut new_buf = vec![0u8; bsz];
+        new_buf[0..4].copy_from_slice(&child_ino.to_le_bytes());
+        new_buf[4..6].copy_from_slice(&(bsz as u16).to_le_bytes());
+        new_buf[6] = name_bytes.len() as u8;
+        new_buf[7] = ftype;
+        new_buf[8..8 + name_bytes.len()].copy_from_slice(name_bytes);
+        self.write_block(new_blk, &new_buf)
+    }
+
+    fn remove_dir_entry(&mut self, dir_ino: u32, name: &str) -> Result<u32, i64> {
+        let dir = self.read_inode(dir_ino)?;
+        let bsz = self.sb.block_size;
+        let num_blks = (dir.size as usize).div_ceil(bsz);
+        let mut buf = vec![0u8; bsz];
+        for lb in 0..num_blks {
+            let pb = self.data_block_get(&dir, lb)?;
+            if pb == 0 {
+                continue;
+            }
+            self.read_block(pb, &mut buf)?;
+            let mut pos = 0usize;
+            while pos + 8 <= bsz {
+                let entry_ino =
+                    u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap_or_default());
+                let rec_len = usize::from(u16::from_le_bytes(
+                    buf[pos + 4..pos + 6].try_into().unwrap_or_default(),
+                ));
+                let name_len = usize::from(buf[pos + 6]);
+                if rec_len < 8 || pos + rec_len > bsz {
+                    break;
+                }
+                if entry_ino != 0
+                    && pos + 8 + name_len <= bsz
+                    && let Ok(ename) = core::str::from_utf8(&buf[pos + 8..pos + 8 + name_len])
+                    && ename == name
+                {
+                    buf[pos..pos + 4].copy_from_slice(&0u32.to_le_bytes());
+                    self.write_block(pb, &buf)?;
+                    return Ok(entry_ino);
+                }
+                pos += rec_len;
+            }
+        }
+        Err(-errno::ENOENT)
+    }
+
+    /// List directory entries at `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-ENOTDIR`, or `-EIO`.
+    pub fn list_dir(&mut self, rel_path: &str) -> Result<Vec<FatDirEntry>, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let dir = self.read_inode(ino)?;
+        if !dir.is_dir() {
+            return Err(-errno::ENOTDIR);
+        }
+        let bsz = self.sb.block_size;
+        let num_blks = (dir.size as usize).div_ceil(bsz);
+        let mut buf = vec![0u8; bsz];
+        let mut out = Vec::new();
+        for lb in 0..num_blks {
+            let pb = self.data_block_get(&dir, lb)?;
+            if pb == 0 {
+                continue;
+            }
+            self.read_block(pb, &mut buf)?;
+            let mut pos = 0usize;
+            while pos + 8 <= bsz {
+                let entry_ino =
+                    u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap_or_default());
+                let rec_len = usize::from(u16::from_le_bytes(
+                    buf[pos + 4..pos + 6].try_into().unwrap_or_default(),
+                ));
+                let name_len = usize::from(buf[pos + 6]);
+                let ftype = buf[pos + 7];
+                if rec_len < 8 || pos + rec_len > bsz {
+                    break;
+                }
+                if entry_ino != 0
+                    && pos + 8 + name_len <= bsz
+                    && let Ok(ename) = core::str::from_utf8(&buf[pos + 8..pos + 8 + name_len])
+                    && ename != "."
+                    && ename != ".."
+                {
+                    let child = self.read_inode(entry_ino)?;
+                    let kind = match ftype {
+                        FT_DIR => d_type::DT_DIR,
+                        FT_SYMLINK => d_type::DT_LNK,
+                        _ => {
+                            if child.is_dir() {
+                                d_type::DT_DIR
+                            } else if child.is_symlink() {
+                                d_type::DT_LNK
+                            } else {
+                                d_type::DT_REG
+                            }
+                        }
+                    };
+                    out.push(FatDirEntry {
+                        ino: u64::from(entry_ino),
+                        name: ename.to_string(),
+                        kind,
+                        size: child.size,
+                    });
+                }
+                pos += rec_len;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return POSIX `Stat` (including persisted `mode`, `uid`, `gid`, and `links`) for `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` or `-EIO`.
+    pub fn stat(&mut self, rel_path: &str) -> Result<Stat, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let node = self.read_inode(ino)?;
+        Ok(Stat {
+            st_dev: 0x802,
+            st_ino: u64::from(ino),
+            st_mode: u32::from(node.mode),
+            st_nlink: u32::from(node.links_count),
+            st_uid: u32::from(node.uid),
+            st_gid: u32::from(node.gid),
+            st_size: i64::from(node.size),
+            st_blksize: self.sb.block_size as i32,
+            st_blocks: i64::from(node.blocks_512),
+            ..Stat::default()
+        })
+    }
+
+    /// Create an empty regular file with `mode` and `(uid, gid)`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
+    pub fn create_file_with_cred(
+        &mut self,
+        rel_path: &str,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        exclusive: bool,
+    ) -> Result<(), i64> {
+        let (parent_ino, leaf) = self.resolve_parent(rel_path)?;
+        if let Ok(existing) = self.lookup_in_dir(parent_ino, &leaf) {
+            if exclusive {
+                return Err(-errno::EEXIST);
+            }
+            let node = self.read_inode(existing)?;
+            if node.is_dir() {
+                return Err(-errno::EISDIR);
+            }
+            return Ok(());
+        }
+        let new_ino = self.alloc_inode(false)?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "POSIX mode/uid/gid fit u16"
+        )]
+        let node = Ext2Inode {
+            mode: ((file_mode::S_IFREG | (mode & 0o777)) as u16),
+            uid: uid as u16,
+            size: 0,
+            gid: gid as u16,
+            links_count: 1,
+            blocks_512: 0,
+            direct: [0; 12],
+            indirect: 0,
+        };
+        self.write_inode(new_ino, &node)?;
+        self.add_dir_entry(parent_ino, new_ino, &leaf, FT_REG_FILE)
+    }
+
+    /// Create a regular file with default `0o644` permissions (`uid=0, gid=0`).
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
+    pub fn create_file(&mut self, rel_path: &str, exclusive: bool) -> Result<(), i64> {
+        self.create_file_with_cred(rel_path, 0o644, 0, 0, exclusive)
+    }
+
+    /// Read bytes starting at `offset` from `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, or `-EIO`.
+    pub fn read_file(
+        &mut self,
+        rel_path: &str,
+        offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let node = self.read_inode(ino)?;
+        if node.is_dir() {
+            return Err(-errno::EISDIR);
+        }
+        let fsize = node.size as usize;
+        if offset >= fsize || dst.is_empty() {
+            return Ok(0);
+        }
+        let want = dst.len().min(fsize - offset);
+        let bsz = self.sb.block_size;
+        let mut buf = vec![0u8; bsz];
+        let mut done = 0usize;
+        while done < want {
+            let cur = offset + done;
+            let lb = cur / bsz;
+            let in_blk = cur % bsz;
+            let take = (bsz - in_blk).min(want - done);
+            let pb = self.data_block_get(&node, lb)?;
+            if pb == 0 {
+                dst[done..done + take].fill(0);
+            } else {
+                self.read_block(pb, &mut buf)?;
+                dst[done..done + take].copy_from_slice(&buf[in_blk..in_blk + take]);
+            }
+            done += take;
+        }
+        Ok(done)
+    }
+
+    /// Write bytes starting at `offset` into `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, `-EFBIG`, `-ENOSPC`, or `-EIO`.
+    pub fn write_file(&mut self, rel_path: &str, offset: usize, src: &[u8]) -> Result<usize, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let mut node = self.read_inode(ino)?;
+        if node.is_dir() {
+            return Err(-errno::EISDIR);
+        }
+        if src.is_empty() {
+            return Ok(0);
+        }
+        let bsz = self.sb.block_size;
+        let mut buf = vec![0u8; bsz];
+        let mut done = 0usize;
+        while done < src.len() {
+            let cur = offset + done;
+            let lb = cur / bsz;
+            let in_blk = cur % bsz;
+            let put = (bsz - in_blk).min(src.len() - done);
+            let pb = self.data_block_ensure(&mut node, lb)?;
+            if in_blk != 0 || put < bsz {
+                self.read_block(pb, &mut buf)?;
+            }
+            buf[in_blk..in_blk + put].copy_from_slice(&src[done..done + put]);
+            self.write_block(pb, &buf)?;
+            done += put;
+        }
+        let end = u32::try_from(offset + done).map_err(|_| -errno::EFBIG)?;
+        if end > node.size {
+            node.size = end;
+        }
+        self.write_inode(ino, &node)?;
+        Ok(done)
+    }
+
+    /// Truncate `rel_path` to `new_len` bytes, freeing trailing blocks on shrink.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, `-ENOSPC`, or `-EIO`.
+    pub fn truncate_file(&mut self, rel_path: &str, new_len: usize) -> Result<(), i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let mut node = self.read_inode(ino)?;
+        if node.is_dir() {
+            return Err(-errno::EISDIR);
+        }
+        let bsz = self.sb.block_size;
+        let keep_blks = new_len.div_ceil(bsz);
+        for lb in keep_blks..12 {
+            let pb = node.direct[lb];
+            if pb != 0 {
+                node.direct[lb] = 0;
+                self.free_block(pb)?;
+                node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
+            }
+        }
+        if node.indirect != 0 {
+            let ptrs = bsz / 4;
+            let mut ind = vec![0u8; bsz];
+            self.read_block(node.indirect, &mut ind)?;
+            let start_idx = keep_blks.saturating_sub(12);
+            for idx in start_idx..ptrs {
+                let off = idx * 4;
+                let pb = u32::from_le_bytes(ind[off..off + 4].try_into().unwrap_or_default());
+                if pb != 0 {
+                    ind[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+                    self.free_block(pb)?;
+                    node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
+                }
+            }
+            if start_idx == 0 {
+                let ind_blk = node.indirect;
+                node.indirect = 0;
+                self.free_block(ind_blk)?;
+                node.blocks_512 = node.blocks_512.saturating_sub((bsz / 512) as u32);
+            } else {
+                self.write_block(node.indirect, &ind)?;
+            }
+        }
+        node.size = u32::try_from(new_len).map_err(|_| -errno::EFBIG)?;
+        self.write_inode(ino, &node)
+    }
+
+    /// Create a directory at `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
+    pub fn mkdir(&mut self, rel_path: &str) -> Result<(), i64> {
+        let (parent_ino, leaf) = self.resolve_parent(rel_path)?;
+        if self.lookup_in_dir(parent_ino, &leaf).is_ok() {
+            return Err(-errno::EEXIST);
+        }
+        let dir_ino = self.alloc_inode(true)?;
+        let blk = self.alloc_block()?;
+        let bsz = self.sb.block_size;
+        let mut dir_blk = vec![0u8; bsz];
+        dir_blk[0..4].copy_from_slice(&dir_ino.to_le_bytes());
+        dir_blk[4..6].copy_from_slice(&12u16.to_le_bytes());
+        dir_blk[6] = 1;
+        dir_blk[7] = FT_DIR;
+        dir_blk[8] = b'.';
+        dir_blk[12..16].copy_from_slice(&parent_ino.to_le_bytes());
+        dir_blk[16..18].copy_from_slice(&((bsz - 12) as u16).to_le_bytes());
+        dir_blk[18] = 2;
+        dir_blk[19] = FT_DIR;
+        dir_blk[20..22].copy_from_slice(b"..");
+        self.write_block(blk, &dir_blk)?;
+
+        let mut direct = [0u32; 12];
+        direct[0] = blk;
+        #[expect(clippy::cast_possible_truncation, reason = "dir mode fits u16")]
+        let mode = (file_mode::S_IFDIR | 0o755) as u16;
+        let node = Ext2Inode {
+            mode,
+            uid: 0,
+            size: bsz as u32,
+            gid: 0,
+            links_count: 2,
+            blocks_512: (bsz / 512) as u32,
+            direct,
+            indirect: 0,
+        };
+        self.write_inode(dir_ino, &node)?;
+        let mut pnode = self.read_inode(parent_ino)?;
+        pnode.links_count = pnode.links_count.saturating_add(1);
+        self.write_inode(parent_ino, &pnode)?;
+        self.add_dir_entry(parent_ino, dir_ino, &leaf, FT_DIR)
+    }
+
+    /// Create a symbolic link at `rel_path` pointing to `target`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
+    pub fn symlink(&mut self, rel_path: &str, target: &str) -> Result<(), i64> {
+        let (parent_ino, leaf) = self.resolve_parent(rel_path)?;
+        if self.lookup_in_dir(parent_ino, &leaf).is_ok() {
+            return Err(-errno::EEXIST);
+        }
+        let bytes = target.as_bytes();
+        if bytes.len() > self.sb.block_size {
+            return Err(-errno::ENOTEMPTY);
+        }
+        let sym_ino = self.alloc_inode(false)?;
+        #[expect(clippy::cast_possible_truncation, reason = "symlink mode fits u16")]
+        let mode = (file_mode::S_IFLNK | 0o777) as u16;
+        let mut node = Ext2Inode {
+            mode,
+            uid: 0,
+            size: u32::try_from(bytes.len()).map_err(|_| -errno::EINVAL)?,
+            gid: 0,
+            links_count: 1,
+            blocks_512: 0,
+            direct: [0; 12],
+            indirect: 0,
+        };
+        if bytes.len() <= 48 {
+            let mut raw = [0u8; 48];
+            raw[..bytes.len()].copy_from_slice(bytes);
+            for (idx, chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+                node.direct[idx] = u32::from_le_bytes(*chunk);
+            }
+        } else {
+            let blk = self.alloc_block()?;
+            node.direct[0] = blk;
+            node.blocks_512 = (self.sb.block_size / 512) as u32;
+            let mut buf = vec![0u8; self.sb.block_size];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            self.write_block(blk, &buf)?;
+        }
+        self.write_inode(sym_ino, &node)?;
+        self.add_dir_entry(parent_ino, sym_ino, &leaf, FT_SYMLINK)
+    }
+
+    /// Read the target string of a symbolic link at `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EINVAL`, or `-EIO`.
+    pub fn readlink(&mut self, rel_path: &str) -> Result<String, i64> {
+        let ino = self.resolve_path(rel_path)?;
+        let node = self.read_inode(ino)?;
+        if !node.is_symlink() {
+            return Err(-errno::EINVAL);
+        }
+        let len = node.size as usize;
+        if node.blocks_512 == 0 && len <= 48 {
+            let mut raw = [0u8; 48];
+            for (idx, val) in node.direct.iter().enumerate() {
+                raw[idx * 4..idx * 4 + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            return core::str::from_utf8(&raw[..len])
+                .map(ToString::to_string)
+                .map_err(|_| -errno::EIO);
+        }
+        let mut buf = vec![0u8; len];
+        let n = self.read_file(rel_path, 0, &mut buf)?;
+        core::str::from_utf8(&buf[..n])
+            .map(ToString::to_string)
+            .map_err(|_| -errno::EIO)
+    }
+
+    /// Unlink a regular file/symlink or remove an empty directory (`rmdir = true`).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOTEMPTY`, or `-EIO`.
+    pub fn unlink(&mut self, rel_path: &str, rmdir: bool) -> Result<(), i64> {
+        let (parent_ino, leaf) = self.resolve_parent(rel_path)?;
+        let child_ino = self.lookup_in_dir(parent_ino, &leaf)?;
+        let node = self.read_inode(child_ino)?;
+        if node.is_dir() && !rmdir {
+            return Err(-errno::EISDIR);
+        }
+        if !node.is_dir() && rmdir {
+            return Err(-errno::ENOTDIR);
+        }
+        if node.is_dir() && !self.list_dir(rel_path)?.is_empty() {
+            return Err(-errno::ENOTEMPTY);
+        }
+        let _ = self.remove_dir_entry(parent_ino, &leaf)?;
+        if !(node.is_dir() || node.is_symlink() && node.blocks_512 == 0) {
+            self.truncate_file_inode(child_ino)?;
+        } else if node.is_dir() {
+            for blk in node.direct {
+                if blk != 0 {
+                    self.free_block(blk)?;
+                }
+            }
+            let mut pnode = self.read_inode(parent_ino)?;
+            pnode.links_count = pnode.links_count.saturating_sub(1);
+            self.write_inode(parent_ino, &pnode)?;
+        }
+        self.free_inode(child_ino, node.is_dir())
+    }
+
+    fn truncate_file_inode(&mut self, ino: u32) -> Result<(), i64> {
+        let node = self.read_inode(ino)?;
+        for pb in node.direct {
+            if pb != 0 {
+                self.free_block(pb)?;
+            }
+        }
+        if node.indirect != 0 {
+            let bsz = self.sb.block_size;
+            let mut ind = vec![0u8; bsz];
+            self.read_block(node.indirect, &mut ind)?;
+            for off in (0..bsz).step_by(4) {
+                let pb = u32::from_le_bytes(ind[off..off + 4].try_into().unwrap_or_default());
+                if pb != 0 {
+                    self.free_block(pb)?;
+                }
+            }
+            self.free_block(node.indirect)?;
+        }
+        Ok(())
+    }
+
+    /// Rename/move an entry cleanly within the mounted `ext2` partition.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EINVAL`, `-ENOSPC`, or `-EIO`.
+    pub fn rename(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
+        let (old_parent, old_leaf) = self.resolve_parent(old_path)?;
+        let (new_parent, new_leaf) = self.resolve_parent(new_path)?;
+        let child_ino = self.lookup_in_dir(old_parent, &old_leaf)?;
+        let child = self.read_inode(child_ino)?;
+        if self.lookup_in_dir(new_parent, &new_leaf).is_ok() {
+            let _ = self.unlink(new_path, child.is_dir());
+        }
+        let ftype = if child.is_dir() {
+            FT_DIR
+        } else if child.is_symlink() {
+            FT_SYMLINK
+        } else {
+            FT_REG_FILE
+        };
+        let _ = self.remove_dir_entry(old_parent, &old_leaf)?;
+        self.add_dir_entry(new_parent, child_ino, &new_leaf, ftype)
+    }
+
+    /// Report `StatFs` capacity and free block counts (`EXT2_SUPER_MAGIC = 0xef53`).
+    #[must_use]
+    pub fn statfs(&self) -> StatFs {
+        StatFs {
+            f_type: EXT2_SUPER_MAGIC,
+            f_bsize: self.sb.block_size as u64,
+            f_blocks: u64::from(self.sb.blocks_count),
+            f_bfree: u64::from(self.sb.free_blocks_count),
+            f_bavail: u64::from(self.sb.free_blocks_count),
+            f_files: u64::from(self.sb.inodes_count),
+            f_ffree: u64::from(self.sb.free_inodes_count),
+            f_namelen: 255,
+            f_frsize: self.sb.block_size as u64,
+            ..StatFs::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MemDisk {
+        sectors: Vec<[u8; SECTOR_SIZE]>,
+    }
+
+    impl MemDisk {
+        fn new(num_sectors: usize) -> Self {
+            Self {
+                sectors: vec![[0u8; SECTOR_SIZE]; num_sectors],
+            }
+        }
+    }
+
+    impl BlockDevice for MemDisk {
+        fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+            let idx = lba as usize;
+            let s = self.sectors.get(idx).ok_or(-errno::EIO)?;
+            buf.copy_from_slice(s);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+            let idx = lba as usize;
+            let s = self.sectors.get_mut(idx).ok_or(-errno::EIO)?;
+            s.copy_from_slice(buf);
+            Ok(())
+        }
+
+        fn sector_count(&self) -> u64 {
+            self.sectors.len() as u64
+        }
+    }
+
+    #[test]
+    fn ext2_format_crud_symlinks_permissions_and_remount() {
+        let mut disk = MemDisk::new(1024);
+        format_ext2(&mut disk, 100, 512).expect("format ext2");
+        let mut fs = Ext2Fs::mount(disk, 100).expect("mount ext2");
+        assert_eq!(fs.statfs().f_type, EXT2_SUPER_MAGIC);
+
+        fs.mkdir("work").expect("mkdir");
+        fs.create_file_with_cred("work/secret.txt", 0o640, 1000, 1000, true)
+            .expect("create");
+        let payload: Vec<u8> = (0..18_000u32).map(|i| (i & 0xff) as u8).collect();
+        assert_eq!(fs.write_file("work/secret.txt", 0, &payload), Ok(18_000));
+        let st = fs.stat("work/secret.txt").expect("stat");
+        assert_eq!(st.st_uid, 1000);
+        assert_eq!(st.st_gid, 1000);
+        assert_eq!(st.st_mode & 0o777, 0o640);
+        assert_eq!(st.st_size, 18_000);
+
+        fs.symlink("work/link", "secret.txt").expect("symlink");
+        assert_eq!(fs.readlink("work/link").as_deref(), Ok("secret.txt"));
+
+        fs.rename("work/secret.txt", "work/renamed.txt")
+            .expect("rename");
+        let disk = fs.dev;
+        let mut fs2 = Ext2Fs::mount(disk, 100).expect("remount");
+        let mut read_back = vec![0u8; 18_000];
+        assert_eq!(
+            fs2.read_file("work/renamed.txt", 0, &mut read_back),
+            Ok(18_000)
+        );
+        assert_eq!(read_back, payload);
+
+        fs2.unlink("work/link", false).expect("unlink symlink");
+        fs2.unlink("work/renamed.txt", false).expect("unlink file");
+        fs2.unlink("work", true).expect("rmdir");
+        assert_eq!(fs2.list_dir("").expect("root").len(), 0);
+    }
+}

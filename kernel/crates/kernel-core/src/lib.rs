@@ -4,11 +4,14 @@
 pub mod abi;
 pub mod bt_hci;
 pub mod cpio;
+pub mod cred;
 pub mod dtb;
 pub mod elf;
+pub mod ext2;
 pub mod fat32;
 pub mod frame;
 pub mod hid;
+pub mod oom;
 pub mod periph;
 pub mod ring;
 pub mod thermal;

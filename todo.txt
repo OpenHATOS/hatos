@@ -49,11 +49,19 @@ HATOS Rust Kernel — Remaining Work
   `/proc/thermal`.
 
 3. OS & Security Hardening (Longer-Term)
-- Users, Permissions & Isolation: Everything runs as root (`UID=0`) with no
-  DAC/capability enforcement.
-- Filesystem Persistence Beyond FAT32: `/data` is MBR+FAT32 (ideal for SD
-  boot-card compatibility), without POSIX permissions/symlinks/journaling
-  (`ext4` or `littlefs` on a second partition would add those).
-- Swap / OOM Killer / Page Cache: Physical frames are tracked cleanly with CoW
-  refcounts, but there is no OOM reaper if userspace exhausts RAM.
+- [DONE] Users, Permissions & Isolation: Added `kernel-core/src/cred.rs`
+  (`Credentials`, capability masks, `setuid`/`setgid`/`setresuid`/`setresgid`,
+  UNIX `rwx` DAC check, `can_signal`), wired per-task credentials in
+  `sched/mod.rs` and UID/GID/RESUID/RESGID/`REBOOT`/`KILL` checks in
+  `syscall/mod.rs`, and enforced DAC on `MemFile` opens in `vfs/mod.rs`.
+- [DONE] Filesystem Persistence Beyond FAT32: Added pure-Rust `#![no_std]`
+  read/write `ext2` (`kernel-core/src/ext2.rs`: `format_ext2`, `Ext2Fs::mount`,
+  direct + single indirect blocks, POSIX `mode`/`uid`/`gid`, symlinks,
+  directory CRUD) and auto-mount of Linux `0x83` `ext2` partitions in
+  `drivers/sdhost.rs` alongside FAT32 fallback.
+- [DONE] Swap / OOM Killer / Page Cache: Added `kernel-core/src/oom.rs`
+  (`OomCandidate`/`select_oom_victim` protecting PID 1, bounded LRU
+  `PageCache`, bitmap `SwapSlots`), wired `VmSpace::mapped_page_count`,
+  `sched::oom_kill_largest`, `mm::try_reclaim_or_oom` on frame exhaustion, and
+  `/proc/vmstat`.
 - [DONE] PR #16 Review & Merge: https://github.com/kerryhatcher/hatos/pull/16 merged into `main`.

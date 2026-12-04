@@ -78,6 +78,12 @@ impl VmSpace {
         self.page_table.root_pa()
     }
 
+    /// Number of resident 4 KiB user pages currently mapped in this address space.
+    #[must_use]
+    pub fn mapped_page_count(&self) -> usize {
+        self.pages.len()
+    }
+
     /// Copy-on-Write clone all mapped user pages into an independent child [`VmSpace`] for `fork()`.
     ///
     /// Read-only pages (`.text`, `.rodata`) are shared directly with zero copying; writable

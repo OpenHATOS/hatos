@@ -1172,3 +1172,41 @@ without Pi 3 B silicon peripherals:
     probe: all passed. Note: live CYW43438 BT HCI, USB MSC/UAC1 hardware, V3D
     QPU shaders, and physical CSI camera capture await Pi 3 B silicon bench
     runs.
+
+
+---
+
+## 2026-12-04 03:25 EST — Phase 4: POSIX Credentials & Isolation, ext2 Persistence, & OOM / Page Cache / Swap Tracking
+
+Completed all 3 remaining Section 3 items from `todo.txt` on topic branch
+`kernel-todo`, completing every item in `todo.txt`:
+
+- **Users, Permissions & Isolation (`kernel-core/src/cred.rs`, `abi.rs`, `sched/mod.rs`, `syscall/mod.rs`, `vfs/mod.rs`):**
+  - Implemented `Credentials` with `uid`/`euid`/`suid`, `gid`/`egid`/`sgid`, and
+    Linux capability bitmasks (`CAP_DAC_OVERRIDE`, `CAP_KILL`, `CAP_SETUID`,
+    `CAP_SETGID`, `CAP_SYS_BOOT`, etc.).
+  - Wired `SETUID`/`SETGID`/`SETRESUID`/`SETRESGID`/`GETRESUID`/`GETRESGID`
+    syscalls, inherited `Task.cred` across `fork`/`clone`, `CAP_SYS_BOOT` check
+    on `REBOOT`, `can_signal` isolation on `kill`/`tgkill`, and `MemFile` DAC
+    enforcement in `vfs::open_path`.
+- **Filesystem Persistence Beyond FAT32 (`kernel-core/src/ext2.rs`, `drivers/sdhost.rs`):**
+  - Added pure-Rust `#![no_std]` read/write `ext2` (`EXT2_SUPER_MAGIC = 0xef53`)
+    over `BlockDevice` supporting `1024`/`4096`-byte blocks, direct + single
+    indirect blocks, block/inode bitmap allocation, POSIX `uid`/`gid`/`mode`,
+    symlinks (`readlink`/`symlink`), directory CRUD, and `format_ext2`.
+  - Updated `drivers/sdhost.rs` to probe MBR partition type `0x83` (`ext2`)
+    first and fall back seamlessly to `FAT32`, keeping `/proc/storage`
+    (`mounted=true driver=bcm2835-sdhost`) compatible with existing checks.
+- **Swap / OOM Killer / Page Cache (`kernel-core/src/oom.rs`, `mm/{mod.rs,vm.rs}`, `sched/mod.rs`, `vfs/mod.rs`):**
+  - Added `select_oom_victim` (scoring RSS + `oom_score_adj` while protecting
+    PID 1), bounded LRU `PageCache`, and bitmap `SwapSlots`.
+  - Wired `VmSpace::mapped_page_count()`, `sched::oom_kill_largest()`,
+    `mm::try_reclaim_or_oom()` inside `alloc_zeroed_frame()`, and `/proc/vmstat`.
+- **Verification:**
+  - `just check`: 0 failures across userspace workspace and 44/44 `kernel-core`
+    unit tests (adding `cred`, `oom`, and `ext2` suites).
+  - `just smoke-rust-kernel`, `just smoke-rust-ssh` (passed cleanly after one
+    transient `rc=255` under concurrent sessions), `just smoke-rust-audio`,
+    `just smoke-rust-video`, `just smoke-rust-storage`, `just smoke-rust-gui`,
+    `just smoke-rust-hid`, and live QEMU probe (`cat /proc/vmstat` + `uid=0 euid=0`):
+    all passed.
