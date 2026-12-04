@@ -1,3 +1,5 @@
+mod play;
+
 use hatos_service::{RUNTIME, Request, Response};
 use std::{
     io::{self, Write},
@@ -11,11 +13,14 @@ impl Drop for SocketPath {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow] | poweroff | reboot";
+const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [--follow] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | poweroff | reboot";
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "status".into());
+    if command == "play" {
+        return play::run_play(args);
+    }
     let mut unit = None;
     let mut follow = false;
     for arg in args {

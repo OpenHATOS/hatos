@@ -215,6 +215,7 @@ pub enum FileObject {
     },
     Audio,
     Wifi,
+    Video,
     Evdev {
         index: u8,
     },
@@ -286,6 +287,9 @@ impl Drop for FileObject {
                     g.index
                 };
                 ipc::pty::cleanup_if_dead(idx);
+            }
+            Self::Video => {
+                drivers::mmal::close_session();
             }
             Self::Console
             | Self::Null
@@ -434,6 +438,10 @@ pub fn resolve_at(fds: &FdTable, cwd: &str, dirfd: i32, raw_path: &str) -> Resul
 ///
 /// # Errors
 /// Returns negated Linux errno on failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Direct lock-free dispatch for synthetic /proc and /dev nodes before VFS lock"
+)]
 pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
     if abs_path == "/proc/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
@@ -458,6 +466,43 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             },
             flags,
         ));
+    }
+    if abs_path == "/proc/vchiq" {
+        let data = drivers::vchiq::proc_status().into_bytes();
+        let stat = synthetic_stat(14, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if abs_path == "/proc/video" {
+        let data = drivers::mmal::proc_status().into_bytes();
+        let stat = synthetic_stat(15, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if abs_path == "/dev/video0" {
+        if !drivers::mmal::is_ready() {
+            return Err(-errno::ENOENT);
+        }
+        drivers::mmal::open_session().map_err(|e| {
+            if e.contains("busy") {
+                -errno::EBUSY
+            } else {
+                -errno::EIO
+            }
+        })?;
+        return Ok(OpenFile::new(FileObject::Video, flags));
     }
     if let Some(rel) = strip_data_path(abs_path) {
         return open_data(rel, abs_path, flags);
@@ -964,6 +1009,13 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            if drivers::mmal::is_ready() {
+                entries.push(DirEntry {
+                    ino: 12,
+                    name: "video0".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if vfs.mounted.contains(MountedFs::DEVPTS) {
                 entries.push(DirEntry {
                     ino: 6,
@@ -1021,7 +1073,10 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                 Err(-errno::ENOENT)
             }
         }
-        "/audio" if drivers::audio::is_ready() => Ok(OpenFile::new(FileObject::Audio, flags)),
+        "/audio" if drivers::audio::is_ready() => {
+            drivers::audio::reset_stream();
+            Ok(OpenFile::new(FileObject::Audio, flags))
+        }
         "/wifi" if drivers::cyw43::is_ready() => Ok(OpenFile::new(FileObject::Wifi, flags)),
         "/input" => {
             let mut entries = Vec::from([
@@ -1110,6 +1165,24 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
         let data = drivers::cyw43::status_text();
         return Ok(synthetic_stat(
             13,
+            3,
+            file_mode::S_IFREG | 0o444,
+            data.len(),
+        ));
+    }
+    if abs_path == "/proc/vchiq" {
+        let data = drivers::vchiq::proc_status();
+        return Ok(synthetic_stat(
+            14,
+            3,
+            file_mode::S_IFREG | 0o444,
+            data.len(),
+        ));
+    }
+    if abs_path == "/proc/video" {
+        let data = drivers::mmal::proc_status();
+        return Ok(synthetic_stat(
+            15,
             3,
             file_mode::S_IFREG | 0o444,
             data.len(),
@@ -1227,6 +1300,11 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             "/wifi" if drivers::cyw43::is_ready() => {
                 let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
                 st.st_rdev = (10 << 8) | 0xc8;
+                Ok(st)
+            }
+            "/video0" if drivers::mmal::is_ready() => {
+                let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
+                st.st_rdev = 81 << 8;
                 Ok(st)
             }
             "/input/event0" if drivers::hid::is_enabled() => {
@@ -1610,6 +1688,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (10 << 8) | 0xc8;
             Ok(st)
         }
+        FileObject::Video => {
+            let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
+            st.st_rdev = 81 << 8;
+            Ok(st)
+        }
         FileObject::Evdev { index } => {
             let mut st = synthetic_stat(20 + u64::from(*index), 5, file_mode::S_IFCHR | 0o660, 0);
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
@@ -1690,6 +1773,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Framebuffer { .. }
         | FileObject::Audio
         | FileObject::Wifi
+        | FileObject::Video
         | FileObject::MemFile { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
@@ -1819,7 +1903,11 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
                 let n = drivers::pl011::read_rx(dst);
                 if n == 0 { Err(-errno::EAGAIN) } else { Ok(n) }
             }
-            FileObject::Null | FileObject::Tty1 | FileObject::Audio | FileObject::Wifi => Ok(0),
+            FileObject::Null
+            | FileObject::Tty1
+            | FileObject::Audio
+            | FileObject::Wifi
+            | FileObject::Video => Ok(0),
             FileObject::Framebuffer { offset } => {
                 let n = drivers::fb::read_at(*offset, dst);
                 *offset += n;
@@ -1877,6 +1965,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         Console,
         Audio,
         Wifi,
+        Video,
         Inet(Arc<SpinLock<InetSocket>>),
         Fat(String, usize),
     }
@@ -1886,6 +1975,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::Console => Some(FastWrite::Console),
             FileObject::Audio => Some(FastWrite::Audio),
             FileObject::Wifi => Some(FastWrite::Wifi),
+            FileObject::Video => Some(FastWrite::Video),
             FileObject::InetSocket(s) => Some(FastWrite::Inet(s.clone())),
             FileObject::FatFile { rel_path, offset } => {
                 Some(FastWrite::Fat(rel_path.clone(), *offset))
@@ -1901,6 +1991,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             }
             FastWrite::Audio => drivers::audio::try_write_pcm(src),
             FastWrite::Wifi => drivers::cyw43::write_control(src),
+            FastWrite::Video => drivers::mmal::write_h264(src).map_err(|_| -errno::EIO),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
             FastWrite::Fat(rel, off) => {
                 let n = drivers::sdhost::write_file(&rel, off, src)?;
@@ -1922,6 +2013,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::Console
             | FileObject::Audio
             | FileObject::Wifi
+            | FileObject::Video
             | FileObject::InetSocket(_)
             | FileObject::FatFile { .. } => unreachable!(),
             FileObject::Null | FileObject::Tty1 => Ok(src.len()),

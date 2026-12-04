@@ -152,3 +152,77 @@ pub fn free_frame(pa: u64) {
 pub fn memory_bytes() -> (u64, u64) {
     FRAME_ALLOCATOR.lock().memory_bytes()
 }
+
+/// Allocate a 2 MiB-aligned, 2 MiB contiguous physical region and remap its `TTBR1_EL1`
+/// 2 MiB L2 block descriptor to `Attr2` (Normal Non-Cacheable) for hardware-coherent DMA
+/// shared with `VideoCore` (`VCHIQ` slot memory, pagelists, and bulk staging buffers).
+///
+/// Must be called while the returned block is not used by any other kernel allocation
+/// (such as during single-core early driver initialization).
+#[must_use]
+pub fn alloc_coherent_2m() -> Option<u64> {
+    const BLOCK_2M_USIZE: usize = 2 * 1024 * 1024;
+    const BLOCK_2M: u64 = BLOCK_2M_USIZE as u64;
+    const FRAMES_2M: usize = BLOCK_2M_USIZE / PAGE_SIZE;
+    // Normal-NC (Attr2), ISH, AF=1, PXN=1, UXN=1, L2 Block (bits 1:0 = 0b01).
+    const L2_NORMAL_NC_BLOCK: u64 = 0x0060_0000_0000_0709;
+
+    unsafe extern "C" {
+        static mut __boot_pgt_l2_0: [u64; 512];
+    }
+
+    let aligned_pa = {
+        let mut frames = FRAME_ALLOCATOR.lock();
+        let raw_pa = frames.alloc_contiguous(FRAMES_2M * 2)?;
+        let aligned = (raw_pa + (BLOCK_2M - 1)) & !(BLOCK_2M - 1);
+        let raw_end = raw_pa + BLOCK_2M * 2;
+        let aligned_end = aligned + BLOCK_2M;
+
+        // Release prefix and suffix frames outside the 2 MiB-aligned block.
+        let mut p = raw_pa;
+        while p < aligned {
+            frames.free_frame(p);
+            p += PAGE_SIZE as u64;
+        }
+        let mut p = aligned_end;
+        while p < raw_end {
+            frames.free_frame(p);
+            p += PAGE_SIZE as u64;
+        }
+        if aligned >= 0x3c00_0000 {
+            let mut p = aligned;
+            while p < aligned_end {
+                frames.free_frame(p);
+                p += PAGE_SIZE as u64;
+            }
+            return None;
+        }
+        aligned
+    };
+
+    let va = phys_to_virt(aligned_pa);
+    // Flush and invalidate any stale cache lines before switching the L2 block to Normal-NC.
+    crate::arch::cache::clean_invalidate_dcache_poc(va, BLOCK_2M_USIZE);
+
+    let l2_idx = usize::try_from(aligned_pa >> 21).ok()?;
+    if l2_idx >= 480 {
+        return None;
+    }
+
+    // SAFETY: `aligned_pa..aligned_pa+2MiB` is uniquely owned by this caller, clean of cache
+    // lines, and `l2_idx < 480` indexes a valid 2 MiB RAM block in `TTBR1_EL1` `__boot_pgt_l2_0`.
+    unsafe {
+        let entry_ptr = (&raw mut __boot_pgt_l2_0).cast::<u64>().add(l2_idx);
+        entry_ptr.write_volatile(aligned_pa | L2_NORMAL_NC_BLOCK);
+        core::arch::asm!(
+            "dsb ishst",
+            "tlbi vmalle1is",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags)
+        );
+        (va as *mut u8).write_bytes(0, BLOCK_2M_USIZE);
+    }
+    crate::arch::dsb_sy();
+    Some(aligned_pa)
+}

@@ -9,4 +9,5 @@ pub mod fat32;
 pub mod frame;
 pub mod hid;
 pub mod ring;
+pub mod vchiq_mmal;
 pub mod vfs;

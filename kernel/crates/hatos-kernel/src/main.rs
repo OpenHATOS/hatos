@@ -233,6 +233,8 @@ fn init_network_stack(board: &BoardInfo) {
     }
     let _ = drivers::mailbox::set_gpio_expander(drivers::mailbox::EXPGPIO_ACT_LED, true);
     drivers::fb::init();
+    drivers::vchiq::init();
+    drivers::mmal::init();
     drivers::audio::init();
     drivers::sdhost::init();
     let mac = drivers::mailbox::get_board_mac();

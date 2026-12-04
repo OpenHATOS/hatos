@@ -944,3 +944,73 @@ Completed and verified Phase 4 end-to-end on the physical Raspberry Pi 3 B:
     - `Associated + WPA2-PSK keyed + DHCPv4 leased: wlan0=192.168.1.141`
     - `Ping 192.168.1.141: 5/5 packets, 0% loss, min RTT 1.92–2.89 ms`
     - `PASS [pi3 wlan0=192.168.1.141]: OpenSSH directly over Wi-Fi verified!`
+
+
+---
+
+## 2026-12-04 00:24 EST — Phase 5 Complete: VideoCore IV VCHIQ + MMAL Hardware 1080p H.264 Decoding & Synchronized 48 kHz Audio (`Crab Rave`)
+
+Implemented and hardware-verified bare-metal VideoCore IV hardware video decoding
+and HDMI overlay rendering on the physical Raspberry Pi 3 B, completing all five
+phases of the Rust kernel hardware roadmap:
+
+- **Coherent DMA block (`mm/mod.rs`):**
+  - Added `mm::alloc_coherent_2m()`, allocating a 2 MiB-aligned contiguous block,
+    flushing its D-cache lines, and switching its `TTBR1_EL1` `__boot_pgt_l2_0`
+    entry to `Attr2` (`Normal-NC`) with `tlbi vmalle1is`. This avoids ARM/VPU
+    cache-line sharing hazards inside `vchiq_shared_state` (where ARM writes
+    `slave.tx_pos` at offset 28 in the same 64-byte line where VideoCore writes
+    `slave.slot_queue_recycle` at offset 44).
+- **Bare-metal VCHIQ + MMAL drivers (`kernel-core/src/vchiq_mmal.rs`, `drivers/vchiq.rs`, `drivers/mmal.rs`, `drivers/mailbox.rs`, `vfs/mod.rs`):**
+  - Added `mailbox::vchiq_init(slot_zero_bus)` (`TAG_VCHIQ_INIT = 0x0004_8010`).
+  - `drivers/vchiq.rs`: 65-slot shared ring (`slot_zero` + 64 data slots),
+    `BELL0`/`BELL2` doorbells, `CONNECT` (`vc_ver=8`), `OPEN`/`OPENACK`,
+    immediate RX slot recycling, and contiguous `PAGELIST_WRITE` `BULK_TX` up to
+    1 MiB per transfer. Exposed via `/proc/vchiq`.
+  - `drivers/mmal.rs`: opens `"mmal"` VCHIQ service (`1->85`, version `16.1`),
+    creates `ril.video_decode` + `ril.video_render` (note: VCHIQ wire component
+    names strip the userland `"vc."` prefix), configures H.264 Annex-B input,
+    connects a zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`) tunnel with fullscreen
+    letterboxed `MMAL_PARAMETER_DISPLAYREGION` (`layer = 128` above `/dev/fb0`),
+    streams H.264 via `BUFFER_FROM_HOST` + `VCHIQ_MSG_BULK_TX`, and tears down
+    the HDMI overlay cleanly on `close()`. Exposed via `/dev/video0` and
+    `/proc/video`.
+  - **Two protocol/playback bugs found and fixed on hardware:**
+    1. `MMAL_MSG_TYPE_PORT_ACTION` (`CONNECT`) initially timed out because
+       VideoCore checks `msg_len >= sizeof(mmal_worker_port_action)` (24-byte
+       header + 76-byte payload including the 64-byte `param` union). Padding
+       `MmPortActionHandle` to 76 bytes made tunnel connect/enable succeed
+       immediately (`dec=0x40`, `ren=0x38`, `errors=0`).
+    2. Initial synchronized audio playback sounded like static because
+       `hatosctl play` truncated `n & !3` bytes on the first HTTP response read
+       (whose leftover prefix after `\r\n\r\n` was not 4-byte aligned),
+       permanently byte-shifting every 16-bit s16le sample. Passing every byte
+       intact to `/dev/audio` (which reassembles 4-byte frames), resetting
+       `pending_len` on `/dev/audio` open, and doubling the DMA audio ring from
+       8 to 16 buffers (~160 ms) fixed audio cleanly (`zcr` dropped from
+       `0.0848` static to `0.0269` musical audio at `127 Hz` dominant bass).
+- **Userspace media player (`crates/hatosctl/src/play.rs`):**
+  - Added `hatosctl play --video <path-or-http> [--audio <path-or-http>] [--fps N] [--seconds N]`
+    with Annex-B access-unit frame splitting (`ue(0)` first-slice detection) and
+    barrier-synchronized audio/video playback, plus 3 unit tests.
+- **Verification (`just check-kernel`, `just check`, `just smoke-rust-video`, `just smoke-pi3-video`):**
+  - `just check-kernel`: 24/24 `kernel-core` unit tests pass (including 5 new
+    `vchiq_mmal` wire-protocol and Annex-B scanner tests).
+  - `just smoke-rust-video` (QEMU): verified clean degradation (`vchiq: unavailable`,
+    `/proc/vchiq` `ready=false`, `/proc/video` `ready=false`, no `/dev/video0`).
+  - `just smoke-pi3-video` (physical Pi 3 B, `crab_rave_1080p_h264_1m10s_30s.mp4`):
+    - 420 frames (17.88 MiB H.264, `1920x1088`) hardware-decoded at ~29.1–30 fps
+      in 14.4 s with `buffers_sent=498`, `buffers_returned=499`, `errors=0`.
+    - Flint HDMI captures (`/tmp/hatos-bench/smoke-video/01_before.png`,
+      `02_crab_mid1.png`, `03_crab_mid2.png`, `04_after.png`) visually inspected:
+      animated 1080p Crab Rave frames (`before->mid1=0.126`, `mid1->mid2=0.323`)
+      and pixel-exact restoration of the Slint launcher after close
+      (`before->after=0.0000`).
+    - C920 microphone capture: baseline `-29.4 dBFS` → live Crab Rave
+      `-6.3 dBFS` (`+23.1 dB`, dominant `127 Hz`, `zcr=0.0269`).
+- **4K hardware limit check (`crab_rave_h264.mp4`, `3840x2160` H.264 Level 5.1):**
+  - Streaming 20 s of the 4K Level 5.1 H.264 clip (`33.9 MiB` fed in 10.4 s)
+    confirmed BCM2837 VideoCore IV's hardware ceiling: firmware skipped the
+    out-of-spec 4K SPS without configuring `video_decode.output[0]` (remained at
+    its `320x240` default, no HDMI overlay drawn over Console, `errors=0`) while
+    48 kHz audio played and the session tore down cleanly.

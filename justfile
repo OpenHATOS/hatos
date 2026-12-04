@@ -153,6 +153,14 @@ smoke-pi3-storage host="192.168.1.91" reboot="--reboot":
 smoke-pi3-wifi host="192.168.1.91":
     sops exec-env "$HOME/secrets/secrets.env" 'python3 scripts/smoke-rust-wifi.py --host "{{host}}"'
 
+# Build and verify VCHIQ/MMAL clean degradation in QEMU.
+smoke-rust-video: build-rust-kernel
+    python3 scripts/smoke-rust-video.py --target qemu
+
+# Verify VideoCore IV MMAL hardware H.264 1080p playback + 48 kHz stereo audio on Pi 3 B (Flint HDMI + C920 mic).
+smoke-pi3-video host="192.168.1.91" peer="192.168.1.199":
+    python3 scripts/smoke-rust-video.py --target pi3 --host "{{host}}" --peer "{{peer}}"
+
 # Connect to the physical Raspberry Pi 3 B over OpenSSH using the development key.
 ssh-pi3 host="192.168.1.91":
     ssh -F /dev/null -i build/ssh/id_ed25519 -o IdentitiesOnly=yes -o HostKeyAlias=hatos -o UserKnownHostsFile=build/ssh/known_hosts -o StrictHostKeyChecking=yes hatos@{{host}}

@@ -38,6 +38,7 @@ const TAG_FB_SET_VIRT_WH: u32 = 0x0004_8004;
 const TAG_FB_SET_DEPTH: u32 = 0x0004_8005;
 const TAG_FB_SET_PIXEL_ORDER: u32 = 0x0004_8006;
 const TAG_FB_SET_VIRT_OFFSET: u32 = 0x0004_8009;
+const TAG_VCHIQ_INIT: u32 = 0x0004_8010;
 
 /// Allocated `VideoCore` HDMI/QEMU framebuffer descriptor.
 #[derive(Debug, Clone, Copy)]
@@ -273,6 +274,19 @@ pub fn get_dma_channels() -> Option<u32> {
         return None;
     }
     (msg[5] != 0).then_some(msg[5])
+}
+
+/// Register the `VideoCore` bus address (`0xc000_0000 | pa`) of `vchiq_slot_zero` with firmware.
+///
+/// Firmware writes `0` back into the value word on success; QEMU's stub mailbox leaves the tag
+/// unhandled or non-zero so QEMU cleanly reports `false`.
+#[must_use]
+pub fn vchiq_init(slot_zero_bus_addr: u32) -> bool {
+    let mut msg = [7 * 4, 0, TAG_VCHIQ_INIT, 4, 4, slot_zero_bus_addr, 0];
+    if !call_property(&mut msg) {
+        return false;
+    }
+    (msg[4] & 0x8000_0000) != 0 && msg[5] == 0
 }
 
 /// Request a linear RGB framebuffer (`width x height x depth` bpp) from `VideoCore`.

@@ -49,7 +49,7 @@ const PWM_CLK_DIVI: u32 = 5;
 const PWM_RANGE: u32 = 2083;
 const SILENCE_WORD: u32 = PWM_RANGE / 2;
 
-const NUM_BUFS: usize = 8;
+const NUM_BUFS: usize = 16;
 const FRAMES_PER_BUF: usize = 512;
 const WORDS_PER_BUF: usize = FRAMES_PER_BUF * 2;
 const BYTES_PER_BUF: usize = WORDS_PER_BUF * 4;
@@ -64,7 +64,7 @@ struct AudioRing {
     clean_idx: usize,
     write_idx: usize,
     write_word_pos: usize,
-    filled_mask: u8,
+    filled_mask: u16,
     pending: [u8; 4],
     pending_len: usize,
 }
@@ -115,14 +115,14 @@ impl AudioRing {
         self.bufs[idx].fill(SILENCE_WORD);
         let va = self.bufs[idx].as_ptr() as usize;
         arch::cache::clean_invalidate_dcache_poc(va, BYTES_PER_BUF);
-        self.filled_mask &= !(1u8 << idx);
+        self.filled_mask &= !(1u16 << idx);
     }
 
     fn reclaim_played(&mut self) -> usize {
         let hw_idx = self.current_hw_idx();
         while self.clean_idx != hw_idx {
             let idx = self.clean_idx;
-            if (self.filled_mask & (1u8 << idx)) != 0 {
+            if (self.filled_mask & (1u16 << idx)) != 0 {
                 self.clear_buf_to_silence(idx);
             }
             self.clean_idx = (self.clean_idx + 1) % NUM_BUFS;
@@ -366,6 +366,15 @@ pub fn is_ready() -> bool {
     AUDIO_READY.load(Ordering::Acquire)
 }
 
+/// Discard any partial 4-byte stereo sample left over from a prior truncated `/dev/audio` stream.
+pub fn reset_stream() {
+    if !AUDIO_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut ring = AUDIO_RING.lock();
+    ring.pending_len = 0;
+}
+
 /// Clear completed DMA audio buffers back to center silence so finished streams never loop.
 pub fn poll_periodic() {
     if !AUDIO_READY.load(Ordering::Acquire) {
@@ -422,7 +431,7 @@ pub fn try_write_pcm(src: &[u8]) -> Result<usize, i64> {
         ring.bufs[bidx][wpos] = pcm_i16_to_pwm(left);
         ring.bufs[bidx][wpos + 1] = pcm_i16_to_pwm(right);
         ring.write_word_pos = wpos + 2;
-        ring.filled_mask |= 1u8 << bidx;
+        ring.filled_mask |= 1u16 << bidx;
         flushed_any = true;
 
         if ring.write_word_pos >= WORDS_PER_BUF {

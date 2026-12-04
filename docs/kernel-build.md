@@ -246,6 +246,31 @@ leaving `linux/` untouched. Its current tested capabilities include:
   full OpenSSH session directly over `wlan0` concurrently with `eth0`, `/data`,
   `/dev/audio`, USB HID, and Wayland GUI.
 
+- **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
+  Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
+  doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
+  `Normal-NC` hardware-coherent block allocated via `mm::alloc_coherent_2m()`,
+  65-slot TX/RX ring with immediate slot recycling, and contiguous
+  `PAGELIST_WRITE` `BULK_TX` transfers) paired with an `MMAL` client
+  (`drivers/mmal.rs`, `"mmal"` VCHIQ service v16.1, `ril.video_decode` +
+  `ril.video_render` connected via zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`)
+  tunnel and fullscreen letterboxed `MMAL_PARAMETER_DISPLAYREGION` HDMI layer
+  above `/dev/fb0`). Exposed to userspace as `/dev/video0`, `/proc/vchiq`, and
+  `/proc/video`, with automatic HDMI overlay teardown on `close()` restoring the
+  Slint Wayland launcher. Userspace `hatosctl play --video <src> [--audio <src>]
+  [--fps N] [--seconds N]` (`crates/hatosctl/src/play.rs`) streams local files or
+  HTTP sources with Annex-B H.264 access-unit pacing synchronized to `/dev/audio`
+  (expanded to a 16-buffer / ~160 ms DMA ring). Verified on QEMU `-M raspi3b`
+  clean degradation (`just smoke-rust-video`) and on the physical Pi 3 B with
+  1080p @ 30 fps H.264 High Profile Crab Rave + 48 kHz stereo audio (`just
+  smoke-pi3-video`: Flint HDMI captures confirmed animated 1920×1080 decoding
+  and pixel-identical launcher restoration `diff=0.0000`, C920 microphone
+  confirmed `+23.1 dB` musical audio at `127 Hz` dominant / `zcr=0.0269`,
+  `errors=0`). Note: BCM2837 VideoCore IV's H.264 hardware decoder ceiling is
+  1080p High Profile Level 4.1 (`1920×1080`); feeding 4K Level 5.1 (`3840×2160`)
+  is skipped by firmware without rendering frames (audio continues and the
+  session closes cleanly without errors).
+
 For agent-assisted checks of the physical bench (photographing the Pi and
 XIAO LEDs, capturing HDMI through the Flint, and listening to the Pi's audio
 jack), see the [hardware bench skill](../.agents/skills/hatos-hardware-bench/SKILL.md).
@@ -285,6 +310,7 @@ just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint 
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
 just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
+just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
@@ -294,6 +320,7 @@ just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug o
 just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
 just smoke-pi3-storage      # verify persistent microSD /data storage across a real Pi 3 B reboot
 just smoke-pi3-wifi         # verify CYW43438 Wi-Fi scan, WPA2-PSK, DHCPv4, ping, and SSH over wlan0
+just smoke-pi3-video        # verify 1080p MMAL hardware H.264 decode + 48 kHz audio on Pi 3 B (Flint + C920)
 just ssh-pi3                # open an interactive OpenSSH session on the live Pi 3 B
 ```
 

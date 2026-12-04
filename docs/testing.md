@@ -213,6 +213,17 @@ WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
 credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
 OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
 
+`just smoke-rust-video` runs [scripts/smoke-rust-video.py](../scripts/smoke-rust-video.py)
+against QEMU (`--target qemu`), confirming `VCHIQ`/`MMAL` cleanly degrade on
+QEMU's stub mailbox (`/proc/vchiq` `ready=false`, `/proc/video` `ready=false`,
+no `/dev/video0`). `just smoke-pi3-video` runs the same script against a live
+Raspberry Pi 3 B (`--target pi3`), demuxing a 1080p H.264 MP4 clip to Annex-B
+H.264 + 48 kHz s16le stereo PCM, streaming both over HTTP to `hatosctl play`,
+and verifying animated 1080p hardware decode + pixel-exact HDMI overlay teardown
+via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
+microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
+errors in `/proc/video`.
+
 ## Before committing
 
 ```sh
