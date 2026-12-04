@@ -37,3 +37,5 @@ changes to those areas are listed below.
 
 - Release inbound client channel references on local close, retaining quota for deferred output until transport cleanup; bound agent response writes and flushes with a 30-second deadline.
 - Mark each `combined_secret: None` initializer in the existing `hybrid_mlkem` KEX test fixtures with a `// HATOS:` comment. The field was added for the exposed combined secret; the fixtures are otherwise unchanged from upstream.
+
+- Deliver EOF and CLOSE in order by waiting for channel queue capacity, like data; request-flood rejection remains fail-fast. A stalled consumer and repeated EOF can still block session processing, tracked by issue #33.

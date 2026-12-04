@@ -767,6 +767,36 @@ mod tests {
         assert!(!handler.exec_called);
     }
 
+    // HATOS: Terminal messages wait behind data without rejecting the session.
+    #[tokio::test]
+    async fn terminal_messages_follow_queued_data() {
+        let mut session = test_authenticated_session();
+        let channel = insert_unconfirmed_server_open(&mut session);
+        session.common.encrypted.as_mut().unwrap().channels.get_mut(&channel).unwrap().confirmed = true;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender.try_send(ChannelMsg::Data { data: Bytes::from_static(b"data") }).unwrap();
+        session.channels.insert(channel, crate::channels::ChannelRef::new(sender));
+        let mut eof = vec![msg::CHANNEL_EOF];
+        channel.encode(&mut eof).unwrap();
+        let mut close = vec![msg::CHANNEL_CLOSE];
+        channel.encode(&mut close).unwrap();
+        let mut handler = ChannelCallbackProbe::default();
+        let process = async {
+            session.process_packet(&mut handler, &eof).await.unwrap();
+            session.process_packet(&mut handler, &close).await.unwrap();
+        };
+        let consume = async {
+            tokio::task::yield_now().await;
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Data { .. })));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Eof)));
+            assert!(matches!(receiver.recv().await, Some(ChannelMsg::Close)));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(process, consume);
+        }).await.unwrap();
+        assert!(!session.common.is_established_channel(channel));
+    }
+
     #[tokio::test]
     async fn peer_close_with_queued_output_ends_channel() {
         let mut session = test_authenticated_session();
@@ -1561,8 +1591,8 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    // HATOS: A full request queue must not block channel close.
-                    request_queue_result(chan.try_send(ChannelMsg::Close))?
+                    // HATOS: Preserve ordered delivery under the same backpressure as data (#33).
+                    let _ = chan.send(ChannelMsg::Close).await;
                 }
                 self.channels.remove(&channel_num);
                 debug!("handler.channel_close {channel_num:?}");
@@ -1575,8 +1605,8 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    // HATOS: A full request queue must not block EOF handling.
-                    request_queue_result(chan.try_send(ChannelMsg::Eof))?
+                    // HATOS: Preserve ordered delivery under the same backpressure as data (#33).
+                    let _ = chan.send(ChannelMsg::Eof).await;
                 }
                 debug!("handler.channel_eof {channel_num:?}");
                 handler.channel_eof(channel_num, self).await
