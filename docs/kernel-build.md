@@ -168,8 +168,9 @@ include:
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
 
-  Signal returns accept only outstanding kernel-created frame addresses; duplicate
-  outstanding addresses are rejected, and exec invalidates old frames. Restored
+  Signal returns accept only outstanding kernel-created frame addresses; a new
+  frame at an already-outstanding address replaces that one-shot authorization,
+  and exec invalidates old frames. Restored
   state is limited to EL0t and user addresses. MemFs rename validates directory
   types, empty replacement directories, and descendant moves before mutation.
   These checks have host unit coverage; guest-level regression testing is pending.
