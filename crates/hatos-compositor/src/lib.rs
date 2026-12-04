@@ -592,7 +592,7 @@ pub fn spawn_app(app: &str) -> io::Result<Running> {
             "invalid application id",
         ));
     }
-    let child = app_command("/bin/hatos-ui", app).spawn()?;
+    let child = app_command(app).spawn()?;
     diagnostic(&format!("APP START: {app} pid={}", child.id()));
     Ok(Running { child })
 }
@@ -606,8 +606,8 @@ fn valid_app_id(app: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
-fn app_command(program: &str, app: &str) -> std::process::Command {
-    configure_app_command(std::process::Command::new(program), app)
+fn app_command(app: &str) -> std::process::Command {
+    configure_app_command(std::process::Command::new("/bin/hatos-ui"), app)
 }
 fn configure_app_command(mut command: std::process::Command, app: &str) -> std::process::Command {
     command
