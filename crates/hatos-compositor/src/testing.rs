@@ -579,7 +579,12 @@ mod tests {
             assert_eq!(error.object_id, object);
             assert_eq!(error.object_interface, interface);
             assert_eq!(error.code, code);
-            assert!(error.message.contains(message), "{}", error.message);
+            // The libwayland client backend does not expose protocol error text.
+            assert!(
+                error.message.is_empty() || error.message.contains(message),
+                "{}",
+                error.message
+            );
             let (surface, xdg) = peer.surface();
             s.connection = peer.connection;
             s.queue = peer.queue;

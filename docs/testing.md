@@ -730,3 +730,7 @@ initial viewport; they do not measure arbitrary launcher scroll positions.
 Run `just ui-snapshots` to write optional P6 PPM images under
 `build/ui-snapshots/slint/` for visual comparison. Generated images are not
 committed.
+
+The experimental Iced surface can be tested separately with `cargo nextest run -p hatos-ui render::`. It covers RGB565 channel order, first-frame and incremental damage, and unchanged frames. It is not yet used by the guest UI.
+
+Workspace tests can unify Iced softbuffer’s system Wayland client feature with the compositor test client. That backend does not expose protocol error text; negative tests still verify the error object, interface, and code, and check the text whenever it is available.

@@ -1369,3 +1369,11 @@ roles: its line coverage increased from 69.81% to 93.75%. The refreshed host
 coverage run passed 107 tests (one skipped); overall line coverage was 82.50%.
 The three-sample Linux QEMU baseline was regenerated, two independent
 `just ui-compare` runs passed, and plain `just smoke-launcher` passed.
+
+## 2026-12-04 — Iced render surface
+
+Added a headless Iced tiny-skia surface for the ongoing Slint migration, with bundled fonts, layer-based damage, and RGB565 conversion. Iced 0.14.1 swaps red and blue in its tiny-skia output for softbuffer, so the conversion reverses that swap. Frame tests preserve the Iced UI cache across draws. The guest still runs Slint; the new surface is not wired into the session yet. Musl linking needs an empty libdl archive because the enabled Wayland softbuffer backend adds -ldl while musl provides dlopen in libc.
+
+The workspace-wide test build unifies softbuffer's `wayland-backend/client_system` feature with the compositor test client. Unlike the Rust backend, the libwayland backend returns an empty protocol error message (confirmed in `wayland-backend` 0.3.17). Adjusted the negative tests to verify message text when available while retaining object, interface, and error-code assertions for both backends.
+
+Verification: the six render tests passed, the release AArch64 musl binary built and `file` reported it statically linked, `just check-no-c` and `just check-licenses` passed, and `just check` passed after the workspace Wayland backend test adjustment. The surface is not yet connected to a guest launch path, so no new QEMU behavior was claimed.

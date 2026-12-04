@@ -9,6 +9,13 @@ description = "Slint launcher and guest application roles over Wayland"
 publish = false
 
 [dependencies]
+iced_core = { version = "=0.14.0", default-features = false }
+iced_widget = { version = "=0.14.2", default-features = false, features = ["svg"] }
+iced_runtime = { version = "=0.14.0", default-features = false }
+iced_graphics = { version = "=0.14.0", default-features = false }
+iced_renderer = { version = "=0.14.0", default-features = false, features = ["tiny-skia"] }
+iced_tiny_skia = { version = "=0.14.1", default-features = false, features = ["svg", "wayland"] }
+tiny-skia = "0.11"
 hatos-ff = { path = "../hatos-ff" }
 bytemuck = "1"
 nix = { version = "0.31.4", features = ["fs", "term"] }
