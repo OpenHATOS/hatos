@@ -207,8 +207,9 @@ place, so its error says what: the repaired image is published and the original
 is at `.pre-fsck.new-<pid>` (rollback pending), both are in place, or the image
 was restored by `--rollback`; and that durability is uncertain.
 The next run removes stale staging files (exactly `<image>.fsck-<pid>` and
-`<image>.fsck-<pid>.p4` of a process that is gone, with names compared as bytes;
-any other name is left alone) and its own pid's leftovers (each is
+`<image>.fsck-<pid>.p4` of a process that is gone, with names compared as bytes
+and the pid spelled as the tool writes it, without leading zeros; any other
+name is left alone, and a pending link must have the same canonical pid) and its own pid's leftovers (each is
 locked first and stays locked until it is unlinked; a leftover another open file
 description holds is an error and is never removed) and finishes an interrupted publication. A leftover
 `.pre-fsck.new-*` link is treated as abandoned whatever pid its name carries:

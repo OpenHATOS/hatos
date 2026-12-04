@@ -248,7 +248,13 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
             continue;
         };
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let Ok(pid) = digits.parse::<u32>() else {
+        // HATOS: only the spelling `format!("{pid}")` produces (no leading
+        // zeros), so a name this tool never generates is never matched.
+        let Some(pid) = digits
+            .parse::<u32>()
+            .ok()
+            .filter(|p| p.to_string() == digits)
+        else {
             continue;
         };
         found.push((item.path(), pid, rest[digits.len()..].to_owned()));

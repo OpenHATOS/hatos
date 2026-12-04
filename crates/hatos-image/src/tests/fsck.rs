@@ -448,6 +448,10 @@ mod positive {
             format!("{dead}-backup"),
             format!("{dead}.p4.old"),
             format!("{dead}x"),
+            // A spelling the tool never generates for that pid.
+            format!("0{dead}"),
+            format!("0{dead}.p4"),
+            format!("+{dead}"),
         ];
         for f in &foreign {
             fs::write(with(&image, &format!(".fsck-{f}")), "keep").unwrap();
@@ -1144,6 +1148,27 @@ mod positive {
                 "{who}"
             );
         }
+    }
+
+    #[test]
+    fn a_pending_link_name_the_tool_never_generates_is_not_promoted() {
+        let env = fixture("fsck-pid-spelling");
+        let image = env.image().to_path_buf();
+        let h0 = hash_of(&image);
+        let odd = with(&image, &format!(".pre-fsck.new-0{}", dead_pid()));
+        fs::write(&odd, "keep").unwrap();
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        // Nothing to roll back: the zero-padded name is not a rollback link.
+        let _ = fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        );
+        assert_eq!(hash_of(&image), h0, "the image is untouched");
+        assert!(!with(&image, ".pre-fsck").exists());
+        assert_eq!(fs::read(&odd).unwrap(), b"keep");
     }
 
     #[test]
