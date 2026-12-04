@@ -10,6 +10,7 @@ pub const MAGIC: u32 = 0xc03b_3998;
 const SUPER_V2: u32 = 4;
 const CSUM_V3: u32 = 0x10;
 const REVOKE_FEATURE: u32 = 1;
+const FLAG_DELETED: u32 = 4;
 const SUPER_CHECKSUM: usize = 252;
 const COMMIT_HEADER_SIZE: usize = 64;
 // The checksum array starts at byte 16 and contains eight 32-bit words.
@@ -122,9 +123,9 @@ impl Super {
             };
             let tag = Tag {
                 home: be32(record, 0),
-                // The accepted journal profile has no deleted tags or high addresses.
-                supported: flags & !(ESCAPE | SAME_UUID | LAST_TAG) == 0
-                    && (size != TAG_SIZE || be32(record, 8) == 0),
+                high: if size == TAG_SIZE { be32(record, 8) } else { 0 },
+                deleted: flags & FLAG_DELETED != 0,
+                unknown_flags: flags & !(ESCAPE | SAME_UUID | FLAG_DELETED | LAST_TAG) != 0,
                 escaped: flags & ESCAPE != 0,
                 checksum: if size == TAG_SIZE {
                     be32(record, 12)
@@ -248,7 +249,9 @@ fn header(raw: &mut Block, kind: u32, sequence: u32) {
 
 pub(super) struct Tag {
     pub home: u32,
-    pub supported: bool,
+    pub high: u32,
+    pub deleted: bool,
+    pub unknown_flags: bool,
     pub escaped: bool,
     checksum: u32,
 }
