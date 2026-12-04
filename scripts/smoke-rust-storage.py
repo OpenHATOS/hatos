@@ -111,7 +111,8 @@ def run_qemu_session(image: Path, dtb: Path, sd_img: Path, commands: list[bytes]
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("QEMU process pipes unavailable")
     buf = bytearray()
 
     def read_until(target: bytes, timeout: float = 20.0) -> None:
