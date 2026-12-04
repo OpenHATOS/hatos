@@ -126,6 +126,8 @@ impl Client {
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{email}:{password}"));
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .proxy(None)
+            .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(3)))
             .timeout_global(Some(Duration::from_secs(20)))
             .build()
@@ -216,7 +218,20 @@ impl Client {
             .header("Authorization", &self.auth)
             .call()
             .map_err(|_| ClientError::Unreachable)?;
-        Self::finish(response)
+        let full = Self::finish(response)?;
+        let rows: Vec<Value> = full["dashboards"].as_array().map_or_else(Vec::new, |list| {
+            list.iter()
+                .map(|d| {
+                    json!({
+                        "dashboard_id": d["dashboard_id"],
+                        "title": d["title"],
+                        "description": d["description"],
+                        "folder_name": d["folder_name"],
+                    })
+                })
+                .collect()
+        });
+        Ok(json!({ "dashboards": rows }))
     }
 }
 
@@ -435,6 +450,51 @@ mod tests {
 
     mod robustness {
         use super::*;
+
+        #[test]
+        fn proxy_env_is_ignored() {
+            const TEST: &str = "openobserve::tests::robustness::proxy_env_is_ignored";
+            if std::env::var_os("HATOS_PROXY_CHILD").is_some() {
+                let c = Client::with("http://127.0.0.1:1", "default", "a", "b");
+                assert!(
+                    c.agent.config().proxy().is_none(),
+                    "proxy environment variables were honoured"
+                );
+                return;
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env("HATOS_PROXY_CHILD", "1")
+                .env("ALL_PROXY", "http://127.0.0.1:9")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        #[test]
+        fn dashboards_are_projected_to_titles_and_ids() {
+            let body: &'static str = "{\"dashboards\":[{\"dashboard_id\":\"d1\",\"title\":\"HATOS latency\",\"description\":\"\",\"folder_name\":\"default\",\"owner\":\"x@y\",\"v8\":{\"tabs\":[1,2,3]},\"hash\":\"h\"}]}";
+            let reply: &'static str = Box::leak(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_boxed_str(),
+            );
+            let (base, _) = fake(vec![reply]);
+            let v = Client::with(&base, "default", "a", "b")
+                .dashboards()
+                .unwrap();
+            let rows = v["dashboards"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            let mut keys: Vec<&String> = rows[0].as_object().unwrap().keys().collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                ["dashboard_id", "description", "folder_name", "title"]
+            );
+            assert_eq!(rows[0]["title"], "HATOS latency");
+        }
 
         #[test]
         fn errors_never_contain_credentials() {
