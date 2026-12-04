@@ -222,6 +222,21 @@ pub mod open_flags {
     pub const O_PATH: u32 = 0x0020_0000;
 }
 
+/// Linux mount and unmount flags.
+pub mod mount_flags {
+    pub const MS_RDONLY: u64 = 1;
+    pub const MS_NOSUID: u64 = 2;
+    pub const MS_NODEV: u64 = 4;
+    pub const MS_NOEXEC: u64 = 8;
+    pub const MS_REMOUNT: u64 = 32;
+    pub const MS_NOATIME: u64 = 1024;
+    pub const MS_BIND: u64 = 4096;
+    pub const MS_MOVE: u64 = 8192;
+    pub const MS_REC: u64 = 16384;
+    pub const MNT_FORCE: u64 = 1;
+    pub const MNT_DETACH: u64 = 2;
+}
+
 /// POSIX file type mode bits (`S_IFMT` and friends).
 pub mod file_mode {
     pub const S_IFMT: u32 = 0o170_000;

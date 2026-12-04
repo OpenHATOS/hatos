@@ -7,6 +7,7 @@ use crate::{
     abi::{Stat, StatFs, d_type, errno, file_mode},
     cpio,
     frame::PAGE_SIZE,
+    mount::NodeKind,
 };
 use alloc::{
     collections::BTreeMap,
@@ -327,11 +328,7 @@ impl MemFs {
         let mut current = 1u64;
         let mut prefix = String::new();
         for (idx, part) in parts.iter().enumerate() {
-            let inode = self.inodes.get(&current).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &inode.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            let next_id = *children.get(*part).ok_or(-errno::ENOENT)?;
+            let next_id = self.lookup_child(current, part)?;
             let is_last = idx + 1 == parts.len();
             if let Some(Inode {
                 kind: InodeKind::Symlink(target),
@@ -362,12 +359,87 @@ impl MemFs {
     /// # Errors
     /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL` (if not a symlink).
     pub fn readlink(&self, normalized: &str) -> Result<String, i64> {
-        let id = self.lookup_nofollow(normalized)?;
+        self.readlink_node(self.lookup_nofollow(normalized)?)
+    }
+
+    /// Look up a literal name in the directory identified by `dir`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or entry, or `-ENOTDIR` for a
+    /// non-directory parent.
+    pub fn lookup_child(&self, dir: InodeId, name: &str) -> Result<InodeId, i64> {
+        let InodeKind::Dir(entries) = &self.inodes.get(&dir).ok_or(-errno::ENOENT)?.kind else {
+            return Err(-errno::ENOTDIR);
+        };
+        entries.get(name).copied().ok_or(-errno::ENOENT)
+    }
+
+    /// Return the vnode type of an inode.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` if the inode does not exist.
+    pub fn node_kind(&self, id: InodeId) -> Result<NodeKind, i64> {
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        Ok(match inode.kind {
+            InodeKind::Dir(_) => NodeKind::Directory,
+            InodeKind::File(_) => NodeKind::Regular,
+            InodeKind::Symlink(_) => NodeKind::Symlink,
+            InodeKind::CharDev { .. } => NodeKind::Device,
+            InodeKind::Socket => NodeKind::Socket,
+        })
+    }
+
+    /// Read a symlink target by inode number.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EINVAL` for a non-symlink.
+    pub fn readlink_node(&self, id: InodeId) -> Result<String, i64> {
         let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
         match &inode.kind {
             InodeKind::Symlink(target) => Ok(target.clone()),
             _ => Err(-errno::EINVAL),
         }
+    }
+
+    /// Return the parent inode. The root inode is its own parent.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for an unknown inode.
+    pub fn parent_node(&self, id: InodeId) -> Result<InodeId, i64> {
+        Ok(self.inodes.get(&id).ok_or(-errno::ENOENT)?.parent)
+    }
+
+    /// Recover an inode's current absolute path within this filesystem.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` if the inode has no live path to the root.
+    pub fn node_path(&self, mut id: InodeId) -> Result<String, i64> {
+        let mut names = Vec::new();
+        while id != 1 {
+            let parent = self.parent_node(id)?;
+            let Some(Inode {
+                kind: InodeKind::Dir(entries),
+                ..
+            }) = self.inodes.get(&parent)
+            else {
+                return Err(-errno::ENOENT);
+            };
+            let (name, _) = entries
+                .iter()
+                .find(|(_, child)| **child == id)
+                .ok_or(-errno::ENOENT)?;
+            names.push(name);
+            id = parent;
+        }
+        let mut path = String::new();
+        for name in names.into_iter().rev() {
+            path.push('/');
+            path.push_str(name);
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        Ok(path)
     }
 
     /// Rename/move an entry within this filesystem (`renameat` / `renameat2`).

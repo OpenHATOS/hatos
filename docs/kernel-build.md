@@ -345,6 +345,15 @@ include:
   The Rust kernel exposes the raw data read path. Journal replay,
   writable ext4, and SD-root switching are still pending.
 
+- **Mount tree in kernel-core:** `mount.rs` identifies a location by mount ID
+  and vnode. It walks paths across stacked mounts and symlinks, and models
+  bind, move, remount, lazy unmount, and the topology change for
+  `pivot_root(".", ".")`. A detached mount keeps its filesystem alive
+  until the last caller-held reference is released. The in-memory filesystem
+  uses its existing inode IDs, which survive renames. Host tests exercise
+  both parts through `just check-kernel`. The booted kernel still uses its
+  existing VFS routing and mount syscalls.
+
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
     checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
