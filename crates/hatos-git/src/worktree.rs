@@ -10,17 +10,39 @@ pub(crate) enum Entry {
     Dir,
 }
 
+/// True for a path component that names (or can alias) the `.git` directory.
+///
+/// Compared case-insensitively and ignoring trailing dots and spaces, because
+/// case-folding and Windows-style file systems resolve those to `.git`.
+fn is_git_component(part: &str) -> bool {
+    part.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(".git")
+}
+
 pub(crate) fn validate_path(rel: &str) -> Result<()> {
     if rel.is_empty()
-        || (rel
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != ".." && part != ".git")
-            && !rel.starts_with('/'))
+        || (rel.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !is_git_component(part)
+                && !part.contains(['\\', '\0'])
+        }) && !rel.starts_with('/'))
     {
         Ok(())
     } else {
         Err(Error::msg(format!("unsafe repository path '{rel}'")))
     }
+}
+
+/// Validate a path taken from a repository tree object (untrusted data).
+///
+/// Unlike [`validate_path`] this also rejects the empty path.
+pub(crate) fn validate_tree_path(rel: &str) -> Result<()> {
+    if rel.is_empty() {
+        return Err(Error::msg("unsafe repository path ''"));
+    }
+    validate_path(rel)
 }
 
 pub(crate) fn check_parents(root: &Path, rel: &str) -> Result<()> {
@@ -131,6 +153,8 @@ pub(crate) fn write_blob(
     mode: gix::index::entry::Mode,
 ) -> Result<gix::index::entry::Stat> {
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    validate_tree_path(rel)?;
+    check_parents(root, rel)?;
     let path = root.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -188,7 +212,7 @@ pub(crate) fn tree_files(
             .to_str()
             .map_err(|_| Error::msg(format!("'{}' is not valid UTF-8", entry.filepath)))?
             .to_owned();
-        validate_path(&path)?;
+        validate_tree_path(&path)?;
         if entry.mode.is_commit() {
             return Err(Error::msg(format!(
                 "'{path}' is a submodule (not supported)"
@@ -199,4 +223,46 @@ pub(crate) fn tree_files(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_tree_paths() {
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../x",
+            "a//b",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            "a/.Git/x",
+            ".git./x",
+            ".git /x",
+            "a\\b",
+            "a\0b",
+            "./x",
+        ] {
+            assert!(validate_tree_path(bad).is_err(), "{bad:?} must be rejected");
+        }
+        for good in ["a", "dir/file.txt", ".gitignore", "a/.github/x", "x.git"] {
+            assert!(
+                validate_tree_path(good).is_ok(),
+                "{good:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn write_blob_refuses_symlink_ancestor_and_dot_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+        assert!(check_parents(dir.path(), "link/evil").is_err());
+        assert!(check_parents(dir.path(), ".git/hooks/pre-commit").is_err());
+        assert!(check_parents(dir.path(), "../evil").is_err());
+    }
 }

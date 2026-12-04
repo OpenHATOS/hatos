@@ -1,6 +1,6 @@
 //! `hgit branch` and `checkout`.
 
-use crate::{Change, Error, Result, status, workdir};
+use crate::{Change, Error, Result, status, workdir, worktree};
 use gix::bstr::ByteSlice;
 use gix::refs::transaction::{Change as RefChange, LogChange, PreviousValue, RefEdit, RefLog};
 use std::{collections::BTreeMap, path::Path};
@@ -60,12 +60,17 @@ fn flatten(
 ) -> Result<BTreeMap<String, (gix::ObjectId, gix::object::tree::EntryMode)>> {
     let mut recorder = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut recorder)?;
-    Ok(recorder
-        .records
-        .into_iter()
-        .filter(|entry| !entry.mode.is_tree() && !entry.mode.is_commit())
-        .map(|entry| (entry.filepath.to_string(), (entry.oid, entry.mode)))
-        .collect())
+    let mut files = BTreeMap::new();
+    for entry in recorder.records {
+        // HATOS: tree entries are untrusted (a remote can plant `..`, absolute
+        // or `.git/hooks` paths), so validate every one, directories included.
+        let path = entry.filepath.to_string();
+        worktree::validate_tree_path(&path)?;
+        if !entry.mode.is_tree() && !entry.mode.is_commit() {
+            files.insert(path, (entry.oid, entry.mode));
+        }
+    }
+    Ok(files)
 }
 
 fn set_head(repo: &gix::Repository, target: gix::refs::Target, message: String) -> Result<()> {
@@ -136,6 +141,10 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
         }
     }
     for path in old.keys().filter(|path| !new.contains_key(*path)) {
+        // Never delete through a symbolic-link ancestor.
+        if worktree::check_parents(root, path).is_err() {
+            continue;
+        }
         let absolute = root.join(path);
         let _ = std::fs::remove_file(&absolute);
         let mut parent = absolute.parent();
@@ -150,6 +159,7 @@ fn apply(repo: &gix::Repository, root: &Path, old: &Files, new: &Files) -> Resul
         if old.get(path) == Some(&(*id, *mode)) {
             continue;
         }
+        worktree::check_parents(root, path)?;
         let absolute = root.join(path);
         if let Some(parent) = absolute.parent() {
             std::fs::create_dir_all(parent)?;
@@ -220,7 +230,9 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
         Ok(commit) => flatten(&commit.tree()?)?,
         Err(_) => BTreeMap::new(),
     };
-    apply(repo, &root, &old, &flatten(&new_tree)?)?;
+    // Validate the whole new tree before touching the working tree.
+    let new = flatten(&new_tree)?;
+    apply(repo, &root, &old, &new)?;
     rebuild_index(repo, &root, new_tree.id)?;
 
     let (head, name) = match branch {

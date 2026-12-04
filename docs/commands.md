@@ -75,6 +75,12 @@ over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
 
+`hgit checkout` treats tree entries as untrusted. It refuses a commit whose
+tree has an empty, absolute, `.`, `..` or backslash component, or a component
+that names `.git` (case-insensitive, so `.git/hooks` cannot be planted). It
+never writes or deletes through a symbolic-link parent. The check runs on the
+whole tree before any file changes.
+
 ```sh
 cd /tmp && hgit init demo && cd demo
 echo hello > a.txt
