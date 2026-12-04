@@ -297,6 +297,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct InsertSlot {
     pub block: u32,
     pub record: usize,
@@ -410,8 +411,125 @@ pub(super) fn new_directory(bytes: &mut [u8], ino: u32, parent: u32, seed: u32) 
     insert_at(bytes, 0, min_record(1), parent, 2, "..", seed);
 }
 
-fn seal_leaf(bytes: &mut [u8], seed: u32) {
+pub(super) fn seal_leaf(bytes: &mut [u8], seed: u32) {
     let end = bytes.len() - LEAF_TAIL;
     let checksum = crc32c_raw(seed, &bytes[..end]);
     super::put32(bytes, end + 8, checksum);
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct EntryLocation {
+    pub number: u32,
+    pub block: u32,
+    pub offset: usize,
+}
+
+impl<D: BlockDevice> Ext4Fs<D> {
+    pub(super) fn entry_location(
+        &mut self,
+        inode: &Inode,
+        name: &str,
+    ) -> Result<EntryLocation, Error> {
+        use crate::jbd2::BLOCK_SIZE;
+        if inode.kind() != file_mode::S_IFDIR {
+            return Err(Error::Io(-errno::ENOTDIR));
+        }
+        if inode.flags & INDEXED_DIR != 0 {
+            return Err(Error::Unsupported("indexed directory mutation"));
+        }
+        // Reject corrupt records and verify inode numbers through the normal parser.
+        let number = self.lookup(inode.number, name)?;
+        let mut data = [0; BLOCK_SIZE];
+        for logical in 0..inode.size / BLOCK_SIZE as u64 {
+            let physical = self
+                .map_block(inode, logical)?
+                .ok_or(Error::Corrupt("directory hole", u64::from(inode.number)))?;
+            self.read_block(physical, &mut data)?;
+            let limit = leaf_limit(&data, inode, physical, true)?;
+            let mut offset = 0;
+            while offset < limit {
+                let len = usize::from(le16(&data, offset + 4));
+                if len < ENTRY_HEADER
+                    || !len.is_multiple_of(4)
+                    || len > limit - offset
+                    || usize::from(data[offset + 6]) > len - ENTRY_HEADER
+                {
+                    return Err(Error::Corrupt("directory entry", physical));
+                }
+                let length = usize::from(data[offset + 6]);
+                if le32(&data, offset) == number
+                    && &data[offset + ENTRY_HEADER..offset + ENTRY_HEADER + length]
+                        == name.as_bytes()
+                {
+                    let block = u32::try_from(physical)
+                        .map_err(|_| Error::Corrupt("directory block", physical))?;
+                    if super::allocation::static_blocks(
+                        &self.reserved,
+                        block..block.saturating_add(1),
+                    )
+                    .next()
+                    .is_some()
+                    {
+                        return Err(Error::Corrupt(
+                            "directory overlaps static metadata",
+                            physical,
+                        ));
+                    }
+                    return Ok(EntryLocation {
+                        number,
+                        block,
+                        offset,
+                    });
+                }
+                offset += len;
+            }
+        }
+        Err(Error::Io(-errno::ENOENT))
+    }
+}
+
+pub(super) fn remove_at(bytes: &mut [u8], slot: EntryLocation, seed: u32) -> Result<(), Error> {
+    let corrupt = Error::Corrupt("directory removal slot", u64::from(slot.block));
+    let mut previous = None;
+    let mut position = 0;
+    while position < slot.offset {
+        previous = Some(position);
+        let len = usize::from(le16(bytes, position + 4));
+        if len < ENTRY_HEADER || len > slot.offset - position {
+            return Err(corrupt);
+        }
+        position += len;
+    }
+    if le32(bytes, position) != slot.number {
+        return Err(corrupt);
+    }
+    let len = usize::from(le16(bytes, position + 4));
+    if len < ENTRY_HEADER || bytes.len() - LEAF_TAIL - position < len {
+        return Err(corrupt);
+    }
+    bytes[position..position + len].fill(0);
+    let merged = previous.unwrap_or(position);
+    let length = u16::try_from(position + len - merged).map_err(|_| corrupt)?;
+    super::put16(bytes, merged + 4, length);
+    seal_leaf(bytes, seed);
+    Ok(())
+}
+
+pub(super) fn retarget(
+    bytes: &mut [u8],
+    slot: EntryLocation,
+    number: u32,
+    kind: u8,
+    seed: u32,
+) -> Result<(), Error> {
+    if le32(bytes, slot.offset) != slot.number {
+        return Err(Error::Corrupt(
+            "directory replacement slot",
+            u64::from(slot.block),
+        ));
+    }
+    super::put32(bytes, slot.offset, number);
+    bytes[slot.offset + 7] = kind;
+    seal_leaf(bytes, seed);
+    Ok(())
 }

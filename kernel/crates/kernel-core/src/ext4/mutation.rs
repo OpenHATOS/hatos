@@ -11,7 +11,7 @@ use super::{
     le16, le32, put16, put32,
 };
 use crate::{
-    abi::{errno, file_mode},
+    abi::{Timespec, errno, file_mode},
     block::{BlockDevice, read_bytes},
     jbd2::{BLOCK_SIZE, Step},
 };
@@ -36,8 +36,8 @@ pub(super) struct Mutation<'a, D> {
     pub groups: &'a [Group],
     pub seed: u32,
     pub reserved: &'a [Range<u32>],
-    pub used_blocks: u32,
-    pub used_inodes: u32,
+    pub block_delta: i64,
+    pub inode_delta: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -71,13 +71,17 @@ impl<D: BlockDevice> Ext4Fs<D> {
     /// Returns an error if committing or clearing the recovery anchor fails.
     pub fn unmount(mut self, unix_seconds: u64) -> Result<D, Error> {
         if self.writer.is_some() {
+            if !self.held.is_empty() {
+                return Err(Error::Io(-errno::EBUSY));
+            }
+            self.recover_orphans()?;
             self.sync(unix_seconds)?;
             self.set_recovery_anchor(false)?;
         }
         Ok(self.device)
     }
 
-    fn require_writer(&self) -> Result<(), Error> {
+    pub(super) fn require_writer(&self) -> Result<(), Error> {
         if self.writer.is_some() && self.write_error.is_none() {
             Ok(())
         } else {
@@ -85,7 +89,11 @@ impl<D: BlockDevice> Ext4Fs<D> {
         }
     }
 
-    fn begin_step(&mut self, credits: usize, time: WriteTime) -> Result<Mutation<'_, D>, Error> {
+    pub(super) fn begin_step(
+        &mut self,
+        credits: usize,
+        time: WriteTime,
+    ) -> Result<Mutation<'_, D>, Error> {
         self.require_writer()?;
         if self
             .writer
@@ -105,8 +113,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
             groups: &self.groups,
             seed: self.seed,
             reserved: &self.reserved,
-            used_blocks: 0,
-            used_inodes: 0,
+            block_delta: 0,
+            inode_delta: 0,
         })
     }
 
@@ -171,12 +179,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         time: WriteTime,
     ) -> Result<u32, Error> {
         self.require_writer()?;
-        if name.len() > 255 {
-            return Err(Error::Io(-errno::ENAMETOOLONG));
-        }
-        if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
-            return Err(Error::Io(-errno::EINVAL));
-        }
+        super::namespace_edit::check_name(name)?;
         let parent = self.inode(parent)?;
         let slot = self.insert_slot(&parent, name)?;
         let mut change = self.begin_step(CREATE_CREDITS, time)?;
@@ -185,68 +188,9 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let number = change
             .allocate(Bitmap::Inode { directory }, group, None, 1)?
             .start;
-        let inode = change.new_inode(number, parent.number, mode, owner, kind, time)?;
-        let (slot, added) = if let Some(slot) = slot {
-            (slot, None)
-        } else {
-            let logical =
-                u32::try_from(parent.size / BLOCK_BYTES).map_err(|_| Error::Io(-errno::EFBIG))?;
-            let plan = change.extent_plan(&parent, logical)?;
-            let Mapping::Hole { after, .. } = plan.mapping(logical) else {
-                return Err(Error::Corrupt(
-                    "directory extent after EOF",
-                    u64::from(parent.number),
-                ));
-            };
-            let block = change.allocate(Bitmap::Block, group, after, 1)?.start;
-            let (map, nodes) = change.add_extent(&parent, plan, logical, block, 1)?;
-            let data = change
-                .step
-                .get_write(change.dev, block)
-                .map_err(Error::Io)?;
-            dir::initialize_leaf(data, parent.seed);
-            (
-                dir::InsertSlot {
-                    block,
-                    record: 0,
-                    used: 0,
-                },
-                Some((map, nodes + 1)),
-            )
-        };
-        let data = change
-            .step
-            .get_write(change.dev, slot.block)
-            .map_err(Error::Io)?;
-        dir::insert_at(
-            data,
-            slot.record,
-            slot.used,
-            number,
-            inode.entry_type,
-            name,
-            parent.seed,
-        );
-        let dir_nlink = change.geometry.superblock.ro_compat & 0x20 != 0;
-        change.edit_inode(parent.number, |raw| {
-            if let Some((mapping, blocks)) = added {
-                raw[40..100].copy_from_slice(&mapping);
-                set_size(raw, parent.size + BLOCK_BYTES);
-                add_sectors(raw, blocks)?;
-            }
-            if directory {
-                let links = le16(raw, 26);
-                let next = match links {
-                    1 | 65_000.. if dir_nlink => 1,
-                    65_000.. => return Err(Error::Io(-errno::EMLINK)),
-                    _ => links + 1,
-                };
-                put16(raw, 26, next);
-            }
-            set_time(raw, 12, 132, time.unix_seconds);
-            set_time(raw, 16, 136, time.unix_seconds);
-            Ok(())
-        })?;
+        let entry_type = change.new_inode(number, parent.number, mode, owner, kind, time)?;
+        change.add_directory_entry(&parent, slot, number, entry_type, name)?;
+        change.touch_directory(parent.number, i16::from(directory), time)?;
         change.finish()?;
         Ok(number)
     }
@@ -373,6 +317,36 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(count)
     }
 
+    /// Change access and modification times. `None` preserves the corresponding time.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid timestamp or inode update.
+    pub fn set_times(
+        &mut self,
+        number: u32,
+        accessed: Option<Timespec>,
+        modified: Option<Timespec>,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        self.require_writer()?;
+        self.inode(number)?;
+        if accessed.is_none() && modified.is_none() {
+            return Ok(());
+        }
+        let mut change = self.begin_step(1, time)?;
+        change.edit_inode(number, |raw| {
+            if let Some(stamp) = accessed {
+                encode_time(raw, 8, 140, stamp)?;
+            }
+            if let Some(stamp) = modified {
+                encode_time(raw, 16, 136, stamp)?;
+            }
+            set_time(raw, 12, 132, time.unix_seconds);
+            Ok(())
+        })?;
+        change.finish()
+    }
+
     /// Change permissions while preserving the inode type.
     ///
     /// # Errors
@@ -392,12 +366,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 }
 
-struct Created {
-    entry_type: u8,
-}
-
 impl<D: BlockDevice> Mutation<'_, D> {
-    fn edit_inode(
+    pub(super) fn edit_inode(
         &mut self,
         number: u32,
         edit: impl FnOnce(&mut [u8]) -> Result<(), Error>,
@@ -414,6 +384,58 @@ impl<D: BlockDevice> Mutation<'_, D> {
         Ok(())
     }
 
+    pub(super) fn add_directory_entry(
+        &mut self,
+        parent: &super::inode::Inode,
+        slot: Option<dir::InsertSlot>,
+        number: u32,
+        kind: u8,
+        name: &str,
+    ) -> Result<(), Error> {
+        let slot = if let Some(slot) = slot {
+            slot
+        } else {
+            let logical =
+                u32::try_from(parent.size / BLOCK_BYTES).map_err(|_| Error::Io(-errno::EFBIG))?;
+            let plan = self.extent_plan(parent, logical)?;
+            let Mapping::Hole { after, .. } = plan.mapping(logical) else {
+                return Err(Error::Corrupt(
+                    "directory extent after EOF",
+                    u64::from(parent.number),
+                ));
+            };
+            let group = (parent.number - 1) / self.geometry.superblock.inodes_per_group;
+            let block = self.allocate(Bitmap::Block, group, after, 1)?.start;
+            let (mapping, nodes) = self.add_extent(parent, plan, logical, block, 1)?;
+            self.edit_inode(parent.number, |raw| {
+                raw[40..100].copy_from_slice(&mapping);
+                set_size(raw, parent.size + BLOCK_BYTES);
+                add_sectors(raw, nodes + 1)
+            })?;
+            let data = self.step.get_write(self.dev, block).map_err(Error::Io)?;
+            dir::initialize_leaf(data, parent.seed);
+            dir::InsertSlot {
+                block,
+                record: 0,
+                used: 0,
+            }
+        };
+        let data = self
+            .step
+            .get_write(self.dev, slot.block)
+            .map_err(Error::Io)?;
+        dir::insert_at(
+            data,
+            slot.record,
+            slot.used,
+            number,
+            kind,
+            name,
+            parent.seed,
+        );
+        Ok(())
+    }
+
     fn new_inode(
         &mut self,
         number: u32,
@@ -422,7 +444,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
         owner: (u32, u32),
         kind: NewEntry<'_>,
         time: WriteTime,
-    ) -> Result<Created, Error> {
+    ) -> Result<u8, Error> {
         let group = (number - 1) / self.geometry.superblock.inodes_per_group;
         let seed = csum::inode_seed(self.seed, number, 0);
         let mut sectors = 0;
@@ -479,10 +501,10 @@ impl<D: BlockDevice> Mutation<'_, D> {
             }
             Ok(())
         })?;
-        Ok(Created { entry_type })
+        Ok(entry_type)
     }
 
-    fn ordered(&mut self, home: u32, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
+    pub(super) fn ordered(&mut self, home: u32, data: &[u8; BLOCK_SIZE]) -> Result<(), Error> {
         if static_blocks(self.reserved, home..home.saturating_add(1))
             .next()
             .is_some()
@@ -497,26 +519,39 @@ impl<D: BlockDevice> Mutation<'_, D> {
             .map_err(Error::Io)
     }
 
-    fn finish(self) -> Result<(), Error> {
+    pub(super) fn finish(self) -> Result<(), Error> {
+        let blocks = self
+            .geometry
+            .free_blocks
+            .checked_add_signed(self.block_delta)
+            .ok_or(Error::Corrupt("superblock free blocks", 0))?;
+        let inodes = u32::try_from(i64::from(self.geometry.free_inodes) + self.inode_delta)
+            .map_err(|_| Error::Corrupt("superblock free inodes", 0))?;
         self.step.finish().map_err(Error::Io)?;
-        self.geometry.free_blocks -= u64::from(self.used_blocks);
-        self.geometry.free_inodes -= self.used_inodes;
+        self.geometry.free_blocks = blocks;
+        self.geometry.free_inodes = inodes;
         Ok(())
     }
 }
 
-fn set_size(raw: &mut [u8], size: u64) {
+pub(super) fn set_size(raw: &mut [u8], size: u64) {
     let size = size.to_le_bytes();
     raw[4..8].copy_from_slice(&size[..4]);
     raw[108..112].copy_from_slice(&size[4..]);
 }
 
 fn add_sectors(raw: &mut [u8], blocks: u32) -> Result<(), Error> {
+    adjust_sectors(raw, i64::from(blocks))
+}
+
+pub(super) fn adjust_sectors(raw: &mut [u8], blocks: i64) -> Result<(), Error> {
     if le32(raw, 32) & 0x0004_0000 != 0 {
         return Err(Error::Unsupported("huge inode sector format"));
     }
     let old = u64::from(le32(raw, 28)) | (u64::from(le16(raw, 116)) << 32);
-    let sectors = old + u64::from(blocks) * u64::from(BLOCK_SECTORS);
+    let sectors = old
+        .checked_add_signed(blocks * i64::from(BLOCK_SECTORS))
+        .ok_or(Error::Corrupt("inode sector count", 0))?;
     if sectors >= 1u64 << 48 {
         return Err(Error::Io(-errno::EFBIG));
     }
@@ -526,13 +561,52 @@ fn add_sectors(raw: &mut [u8], blocks: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn set_time(raw: &mut [u8], base: usize, extra: usize, seconds: u64) {
-    // ext4 uses a signed low word plus two unsigned epoch bits.
-    let seconds = seconds.min(0x3_7fff_ffff);
-    let low = u32::from_le_bytes(seconds.to_le_bytes()[..4].try_into().unwrap_or([0; 4]));
-    put32(raw, base, low);
-    if base == 144 || GOOD_OLD_SIZE + usize::from(le16(raw, GOOD_OLD_SIZE)) >= extra + 4 {
-        let epoch = (seconds >> 32) + u64::from(low >> 31);
-        put32(raw, extra, u32::try_from(epoch).unwrap_or(0));
+fn has_extended_time(raw: &[u8], extra: usize) -> bool {
+    GOOD_OLD_SIZE + usize::from(le16(raw, GOOD_OLD_SIZE)) >= extra + 4
+}
+
+fn encode_time(raw: &mut [u8], base: usize, extra: usize, stamp: Timespec) -> Result<(), Error> {
+    if !(0..1_000_000_000).contains(&stamp.tv_nsec) {
+        return Err(Error::Io(-errno::EINVAL));
     }
+    let extended = has_extended_time(raw, extra);
+    let max = if extended {
+        0x3_7fff_ffff
+    } else {
+        i64::from(i32::MAX)
+    };
+    if !(i64::from(i32::MIN)..=max).contains(&stamp.tv_sec) || (!extended && stamp.tv_nsec != 0) {
+        return Err(Error::Io(-errno::EOVERFLOW));
+    }
+    let low = i32::from_le_bytes(
+        stamp.tv_sec.to_le_bytes()[..4]
+            .try_into()
+            .map_err(|_| Error::Io(-errno::EIO))?,
+    );
+    raw[base..base + 4].copy_from_slice(&low.to_le_bytes());
+    if extended {
+        let epoch = u32::try_from((stamp.tv_sec - i64::from(low)) >> 32)
+            .map_err(|_| Error::Io(-errno::EOVERFLOW))?;
+        let nsec = u32::try_from(stamp.tv_nsec).map_err(|_| Error::Io(-errno::EINVAL))?;
+        put32(raw, extra, epoch | (nsec << 2));
+    }
+    Ok(())
+}
+
+pub(super) fn set_time(raw: &mut [u8], base: usize, extra: usize, seconds: u64) {
+    let max = if has_extended_time(raw, extra) {
+        0x3_7fff_ffff
+    } else {
+        u64::from(i32::MAX.unsigned_abs())
+    };
+    let seconds = i64::try_from(seconds.min(max)).unwrap_or(0);
+    let _ = encode_time(
+        raw,
+        base,
+        extra,
+        Timespec {
+            tv_sec: seconds,
+            tv_nsec: 0,
+        },
+    );
 }

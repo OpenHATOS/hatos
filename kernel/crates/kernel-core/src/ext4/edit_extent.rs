@@ -410,3 +410,56 @@ pub(super) fn single_block(physical: u32) -> [u8; 60] {
     );
     raw
 }
+
+impl<D: BlockDevice> Mutation<'_, D> {
+    /// Reclaim a suffix that fits in one block group, plus at most one extent leaf.
+    pub(super) fn reclaim_tail(
+        &mut self,
+        inode: &Inode,
+        keep: u64,
+    ) -> Result<Option<([u8; 60], u32)>, Error> {
+        let mut plan = self.extent_plan(inode, u32::MAX)?;
+        let Some(last) = plan.entries.last_mut().filter(|entry| entry.end() > keep) else {
+            return Ok(None);
+        };
+        let first = u64::from(last.start);
+        let physical_end = last.physical + last.len;
+        let span = self.geometry.superblock.blocks_per_group;
+        let group_start = ((physical_end - 1) / span) * span;
+        let release = u32::try_from(last.end() - first.max(keep))
+            .map_err(|_| Error::Corrupt("extent length", u64::from(inode.number)))?
+            .min(physical_end - group_start);
+        self.free_blocks(physical_end - release, release)?;
+
+        last.len -= release;
+        if last.len == 0 {
+            plan.entries.pop();
+        }
+        let mut released = release;
+        if let Some(index) = plan.indexes.last().copied() {
+            if plan.entries.is_empty() {
+                self.free_blocks(index.physical, 1)?;
+                plan.indexes.pop();
+                released += 1;
+            } else {
+                self.write_leaf(inode, index.physical, &plan.entries)?;
+            }
+        }
+        let mut root = [0; 60];
+        if plan.indexes.is_empty() {
+            encode(&mut root, &plan.entries, INLINE);
+        } else {
+            write_header(&mut root, plan.indexes.len(), INLINE, 1);
+            for (record, index) in root[HEADER..]
+                .as_chunks_mut::<RECORD>()
+                .0
+                .iter_mut()
+                .zip(plan.indexes)
+            {
+                put32(record, 0, index.start);
+                put32(record, 4, index.physical);
+            }
+        }
+        Ok(Some((root, released)))
+    }
+}

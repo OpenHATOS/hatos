@@ -36,6 +36,7 @@ pub mod errno {
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
     pub const EBADMSG: i64 = 74;
+    pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
     pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;

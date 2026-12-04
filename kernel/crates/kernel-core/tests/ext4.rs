@@ -842,3 +842,6 @@ fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefi
 
 #[path = "ext4/mutation.rs"]
 mod mutation;
+
+#[path = "ext4/reclaim.rs"]
+mod reclaim;

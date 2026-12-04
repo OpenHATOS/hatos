@@ -4,12 +4,12 @@ use kernel_core::ext4::{Ext4Fs, MountOptions, WriteTime};
 
 use super::{BLOCK, Error, Fixture, JournalDisk, ROOT_INO, checked, errno, mount};
 
-const TIME: WriteTime = WriteTime {
+pub(super) const TIME: WriteTime = WriteTime {
     monotonic_ns: 0,
     unix_seconds: 2_400_000_000,
 };
 
-fn disk(bytes: &mut [u8]) -> JournalDisk<'_> {
+pub(super) fn disk(bytes: &mut [u8]) -> JournalDisk<'_> {
     JournalDisk {
         bytes,
         flushes: 0,
@@ -17,12 +17,12 @@ fn disk(bytes: &mut [u8]) -> JournalDisk<'_> {
     }
 }
 
-fn writable(bytes: &mut [u8]) -> Ext4Fs<JournalDisk<'_>> {
+pub(super) fn writable(bytes: &mut [u8]) -> Ext4Fs<JournalDisk<'_>> {
     Ext4Fs::mount(disk(bytes), MountOptions::parse(false, "").unwrap())
         .unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn fsck(fixture: &Fixture, bytes: &[u8]) {
+pub(super) fn fsck(fixture: &Fixture, bytes: &[u8]) {
     fs::write(&fixture.image, bytes).unwrap();
     let mut command = Command::new("e2fsck");
     command.arg("-fn").arg(&fixture.image);
@@ -182,16 +182,16 @@ fn initializing_unwritten_blocks_splits_the_extent_and_keeps_other_blocks_zero()
 }
 
 #[derive(Default)]
-struct CutState {
-    sectors: usize,
-    remaining: Option<usize>,
-    committed_at: Option<usize>,
+pub(super) struct CutState {
+    pub(super) sectors: usize,
+    pub(super) remaining: Option<usize>,
+    pub(super) committed_at: Option<usize>,
 }
 
-struct CutDisk<'a> {
-    disk: JournalDisk<'a>,
-    state: &'a std::cell::RefCell<CutState>,
-    journal: &'a [usize],
+pub(super) struct CutDisk<'a> {
+    pub(super) disk: JournalDisk<'a>,
+    pub(super) state: &'a std::cell::RefCell<CutState>,
+    pub(super) journal: &'a [usize],
 }
 
 impl super::BlockDevice for CutDisk<'_> {
@@ -211,7 +211,8 @@ impl super::BlockDevice for CutDisk<'_> {
             && self.journal.contains(&block)
             && data[..8] == [0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 2]
         {
-            state.committed_at = Some(state.sectors);
+            let current = state.sectors;
+            state.committed_at.get_or_insert(current);
         }
         Ok(())
     }
