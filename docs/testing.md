@@ -71,7 +71,8 @@ workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
 
 Run `just check-licenses` alone to check the root and kernel workspaces and both
-standalone tool workspaces. The gate permits the GPLv2 family and the permissive
+standalone tool workspaces, enabling the ESP32-S3 `firmware` feature. All checks
+use committed lockfiles. The gate permits the GPLv2 family and the permissive
 and weak-copyleft licences in [deny.toml](../deny.toml); it excludes the GPLv3
 family by owner policy. The current Slint crates have temporary exceptions until
 their planned removal. Private (`publish = false`) HATOS crates are exempt, so

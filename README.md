@@ -306,6 +306,7 @@ per app and sends input only to the foreground app. See the
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
+- The dependency licence gate temporarily permits GPL-3.0-only for the named Slint crates until the Slint-to-Iced migration removes them.
 - Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
 - One fullscreen 1024×768 RGB565 surface per app; Slint uses software rendering on `/dev/fb0` (while `/dev/v3d` exposes bare-metal QPU job submission)
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
