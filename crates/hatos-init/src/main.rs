@@ -325,6 +325,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("HATOS clock: {error}");
     }
     let mut manager = services::Manager::new(definitions, directory);
+    manager.publish_degraded_to(std::path::Path::new("/run/hatos/degraded"));
     if switched {
         journal::import_stage1(&manager, std::path::Path::new(root::STAGE_LOG));
     }

@@ -37,6 +37,7 @@ flowchart TD
     V --> T
     RQ -->|No, boot archive| RC[Recovery console]
     P -->|Failure| RC
+    T --> ST[storage.service: fstab and swap]
     T --> N[network.service: one-shot IPv4]
     N --> D[sshd.service: SSH readiness]
     D --> X[Brush on SSH]
@@ -57,7 +58,9 @@ executes `/init` (`hatos-init`, not a script).
 
 [PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems, devpts,
 and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
-Its manager handles targets, dependencies, readiness, service restart/stop,
+On the SD root, the storage unit applies fstab before the session services
+start. Its retry limit allows a session to continue after a failed mount.
+The manager handles targets, dependencies, readiness, service restart/stop,
 process-group cleanup, and adopted-child reaping. The compositor and text console
 are separate services. The compositor owns GUI app lifecycle. PID 1 drains
 service output through nonblocking sockets into a bounded in-memory journal

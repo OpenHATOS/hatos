@@ -65,6 +65,8 @@ pub fn install(state: &mut State, env: &Env) {
     }
 }
 
+const STORAGE_STATUS: &str = "Storage unavailable: changes will not be saved. Open Console and run hatosctl status storage.service";
+
 pub fn update(state: &mut State, env: &Env) -> bool {
     match state.mode {
         Mode::Launcher => {
@@ -76,7 +78,14 @@ pub fn update(state: &mut State, env: &Env) -> bool {
                     entry.pid = pids.get(entry.id).map(|pid| (*pid).to_owned());
                 }
             }
-            let status = launcher_status(&running, &env.rejected(), &hatos_apps::APPS);
+            let status = if env.storage_unavailable() {
+                if state.launch_status != STORAGE_STATUS {
+                    env.serial_line("launcher: degraded banner (storage.service)");
+                }
+                STORAGE_STATUS.to_owned()
+            } else {
+                launcher_status(&running, &env.rejected(), &hatos_apps::APPS)
+            };
             let status_changed = state.launch_status != status;
             state.running_snapshot = running;
             state.launch_status = status;
@@ -95,6 +104,28 @@ pub fn update(state: &mut State, env: &Env) -> bool {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn launcher_reports_storage_failure_until_the_marker_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, serial) = crate::harness::fixture_env(dir.path());
+        let mut state = State::new(Mode::Launcher);
+        let degraded = env.run_dir.join("degraded");
+        std::fs::write(&degraded, "network.service: exited\n").unwrap();
+        update(&mut state, &env);
+        assert_ne!(state.launch_status, STORAGE_STATUS);
+        std::fs::write(&degraded, "storage.service: retries exhausted\n").unwrap();
+        assert!(update(&mut state, &env));
+        assert_eq!(state.launch_status, STORAGE_STATUS);
+        assert!(!update(&mut state, &env));
+        assert_eq!(
+            &*serial.borrow(),
+            b"launcher: degraded banner (storage.service)\n"
+        );
+        std::fs::remove_file(&degraded).unwrap();
+        assert!(update(&mut state, &env));
+        assert_ne!(state.launch_status, STORAGE_STATUS);
+    }
 
     mod positive {
         use super::*;

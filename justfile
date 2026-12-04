@@ -136,6 +136,10 @@ smoke-linux-sd: build-linux
 smoke-linux-root-handoff: build-linux
     python3 scripts/smoke-linux-sd.py --handoff
 
+# Verify persistent binds after a hard stop and keep a graphical session on data failure.
+smoke-linux-sd-persistence: build-linux
+    python3 scripts/smoke-linux-sd.py --persistence
+
 # Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle (Linux QEMU).
 smoke-services: build-linux
     python3 scripts/smoke-services.py

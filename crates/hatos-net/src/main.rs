@@ -2,9 +2,18 @@
 use std::{
     fs, io,
     net::Ipv4Addr,
+    path::Path,
     time::{Duration, Instant},
 };
 mod interface;
+
+fn write_resolv(path: &Path, contents: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, contents)
+}
+
 fn configure() -> io::Result<String> {
     interface::address("lo", Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0))?;
     interface::up("lo")?;
@@ -20,7 +29,7 @@ fn configure() -> io::Result<String> {
     )?;
     interface::up(&name)?;
     interface::gateway(&name, Ipv4Addr::new(10, 0, 2, 2))?;
-    fs::write("/etc/resolv.conf", "nameserver 10.0.2.3\n")?;
+    write_resolv(Path::new("/run/hatos/resolv.conf"), "nameserver 10.0.2.3\n")?;
     fs::write(
         "/run/network.ready",
         format!("interface={name}\naddress=10.0.2.15/24\ngateway=10.0.2.2\ndns=10.0.2.3\n"),

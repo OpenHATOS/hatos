@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import tempfile
+import time
 
 from smoke_common import qemu_args, ssh_base, wait_ready
 
@@ -16,9 +17,9 @@ BUILD = ROOT / "build"
 MARKER = "linux-sd-smoke"
 
 
-def make_image(fixture: Path, bootable: bool) -> Path:
+def make_image(fixture: Path, bootable: bool, generation: str = MARKER, data_label=None) -> Path:
     marker = fixture / "generation"
-    marker.write_text(f"{MARKER}\n")
+    marker.write_text(f"{generation}\n")
     manifest = fixture / "root.list"
     lines = ["dir /etc 755 0 0"]
     if bootable:
@@ -29,28 +30,42 @@ def make_image(fixture: Path, bootable: bool) -> Path:
             if line.startswith("file /etc/resolv.conf "):
                 line = "slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0"
             lines.append(line)
-        lines.append(f"file /etc/fstab {ROOT / 'config/fstab'} 644 0 0")
+        lines.extend(
+            f"dir {path} 755 0 0"
+            for path in [
+                "/boot", "/data", "/home", "/var", "/usr", "/usr/local",
+                "/etc/local", "/usr/share", "/usr/share/hatos",
+            ]
+        )
+        lines.extend([
+            "slink /root home/root 777 0 0",
+            f"file /etc/fstab {ROOT / 'config/fstab'} 644 0 0",
+            f"file /usr/share/hatos/data-layout {ROOT / 'config/data-layout'} 644 0 0",
+        ])
     lines.append(f"file /etc/generation {marker} 644 0 0")
     manifest.write_text("\n".join(lines) + "\n")
     image = fixture / "card.img"
-    subprocess.run(
-        [
-            "cargo", "run", "--locked", "-p", "hatos-image", "--", "build",
-            "--image", image, "--rootfs-list", manifest, "--data-layout", "config/data-layout",
-            "--boot", f"generation={marker}",
-        ],
-        cwd=ROOT,
-        check=True,
-    )
+    build_args = [
+        "cargo", "run", "--locked", "-p", "hatos-image", "--", "build",
+        "--image", image, "--rootfs-list", manifest, "--data-layout", "config/data-layout",
+        "--boot", f"generation={marker}",
+    ]
+    if data_label is not None:
+        build_args.extend(["--data-label", data_label])
+    subprocess.run(build_args, cwd=ROOT, check=True)
     return image
 
 
 @contextmanager
-def boot_image(image: Path, log: Path, options: str = ""):
+def boot_image(image: Path, log: Path, options: str = "", *, hard_stop=False, display=False):
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
         port = reserve.getsockname()[1]
-    args = qemu_args(port) + ["-drive", f"if=sd,format=raw,file={image},snapshot=on"]
+    mode = "snapshot=off,cache=writethrough" if hard_stop else "snapshot=on"
+    args = qemu_args(port) + ["-drive", f"if=sd,format=raw,file={image},{mode}"]
+    if display:
+        args[args.index("-dtb") + 1] = "build/qemu-pi3-display.dtb"
+        args.extend(["-global", "bcm2835-fb.xres=1024", "-global", "bcm2835-fb.yres=768"])
     args[args.index("-append") + 1] += f" {options}"
     base = [*ssh_base(port, BUILD / "ssh"), "hatos@127.0.0.1"]
 
@@ -71,7 +86,10 @@ def boot_image(image: Path, log: Path, options: str = ""):
             wait_ready(vm, ssh)
             yield guest
         finally:
-            vm.terminate()
+            if hard_stop:
+                vm.kill()
+            else:
+                vm.terminate()
             try:
                 vm.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -151,14 +169,87 @@ def check_handoff(image: Path) -> None:
     print("PASS [linux-root]: read-only root handoff, stage-1 journal, and failed-root recovery")
 
 
+def check_storage_mounts(guest) -> None:
+    mountinfo = guest("cat /proc/1/mountinfo")
+    mounts = {line.split()[4]: line.split(" - ", 1)[1].split()[:2] for line in mountinfo.splitlines()}
+    for path in ["/data", "/home", "/var", "/usr/local", "/etc/local"]:
+        if mounts.get(path) != ["ext4", "/dev/mmcblk0p4"]:
+            raise RuntimeError(f"{path} is not backed by the journaled data partition")
+    if "/dev/mmcblk0p3" not in guest("cat /proc/swaps"):
+        raise RuntimeError("SD swap is inactive")
+    guest('test "$HOME" = /root && test -d "$HOME"')
+
+
+def check_persistence(fixture: Path) -> None:
+    image = make_image(fixture, True)
+    options = "hatos.root=LABEL=hatos-root hatos.target=multi-user.target"
+    markers = ("/home/root/proof", "/var/proof", "/usr/local/proof", "/etc/local/proof")
+    with boot_image(image, BUILD / "linux-sd-write.log", options, hard_stop=True) as guest:
+        check_storage_mounts(guest)
+        for path in markers:
+            guest(f"printf '%s\\n' '{path}' | dd of={path} conv=fsync")
+    state = subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "-p", "hatos-image", "--", "probe", "--image", image],
+        cwd=ROOT,
+        text=True,
+    )
+    if "state=NeedsRecovery" not in state.splitlines():
+        raise RuntimeError(f"Hard stop did not leave the ext4 journal needing recovery:\n{state}")
+    rebuilt = MARKER + "-rebuilt"
+    make_image(fixture, True, generation=rebuilt)
+    with boot_image(image, BUILD / "linux-sd-rebuilt.log", options) as guest:
+        check_storage_mounts(guest)
+        if guest("cat /etc/generation /boot/generation").splitlines() != [rebuilt, rebuilt]:
+            raise RuntimeError("Guest did not see the rebuilt boot and root partitions")
+        for path in markers:
+            if guest(f"cat {path}").strip() != path:
+                raise RuntimeError(f"Persistent marker lost: {path}")
+    print("PASS [linux-persistence]: four directories survived a QEMU hard stop and image rebuild")
+
+
+def check_degraded(fixture: Path) -> None:
+    image = make_image(fixture, True, data_label="missing-data")
+    log = BUILD / "linux-sd-degraded.log"
+    options = "hatos.root=LABEL=hatos-root hatos.target=graphical.target"
+    with boot_image(image, log, options, display=True) as guest:
+        if guest("cat /etc/generation").strip() != MARKER:
+            raise RuntimeError("Storage failure caused a fallback to the initramfs")
+        if "storage.service failed" not in guest("hatosctl status storage.service"):
+            raise RuntimeError("Storage failure did not reach the final Failed state")
+        if "storage.service: " not in guest("cat /run/hatos/degraded"):
+            raise RuntimeError("The launcher has no storage degradation record")
+        mountinfo = guest("cat /proc/1/mountinfo")
+        if any(line.split()[4] in {"/data", "/home", "/var", "/usr/local", "/etc/local"} for line in mountinfo.splitlines()):
+            raise RuntimeError("A persistent volume was mounted despite the missing data label")
+        guest('test "$HOME" = / && touch /tmp/session-alive')
+        deadline = time.monotonic() + 20
+        while "launcher: degraded banner (storage.service)" not in log.read_text(errors="replace"):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Graphical session did not report storage degradation")
+            time.sleep(0.1)
+        guest("test -S /run/hatos/wayland-0")
+        if "compositor.service active" not in guest("hatosctl status compositor.service"):
+            raise RuntimeError("The degraded compositor is no longer active")
+        if not guest("cat /run/hatos/running").startswith("launcher "):
+            raise RuntimeError("The degraded launcher is not running")
+    print("PASS [linux-degraded]: graphical session and SSH continue without persistent data")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--handoff", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--handoff", action="store_true")
+    modes.add_argument("--persistence", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="linux-sd-", dir=BUILD) as directory:
-        image = make_image(Path(directory), options.handoff)
-        if options.handoff:
-            check_handoff(image)
+        fixture = Path(directory)
+        if options.persistence:
+            check_persistence(fixture)
+            failed = fixture / "degraded"
+            failed.mkdir()
+            check_degraded(failed)
+        elif options.handoff:
+            check_handoff(make_image(fixture, True))
         else:
-            with boot_image(image, BUILD / "linux-sd-smoke.log") as guest:
+            with boot_image(make_image(fixture, False), BUILD / "linux-sd-smoke.log") as guest:
                 check_controller(guest)

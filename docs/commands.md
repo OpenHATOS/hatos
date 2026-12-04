@@ -26,6 +26,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-storage` | Yes | Verifies BCM2835 SDHOST + FAT32 `/data` persistence across two QEMU boots |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
 | `just smoke-linux-root-handoff` | Yes (Linux) | Checks read-only SD root handoff and recovery console after failed preflight |
+| `just smoke-linux-sd-persistence` | Yes (Linux) | Checks journal recovery after a hard stop, data across image rebuild, and a graphical session without data |
 | `just smoke-video` | Yes | Verifies VCHIQ/MMAL clean degradation in QEMU |
 | `just build-linux` / `just gui-linux` / `just run-linux` | Yes | Explicit upstream Linux v7.3.7 fallback recipes |
 | `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just smoke-hgit` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, `hgit` HTTP, and UI benchmark suites |

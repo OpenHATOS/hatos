@@ -25,7 +25,7 @@ file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
-file /etc/resolv.conf $root/config/resolv.conf 644 0 0
+slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /bin 755 0 0

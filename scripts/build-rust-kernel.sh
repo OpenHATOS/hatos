@@ -14,7 +14,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; the
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-console -p hatosctl -p hatos-net
+    -p hatos-init -p hatos-mount -p hatos-console -p hatosctl -p hatos-net
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -38,7 +38,7 @@ file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
-file /etc/resolv.conf $root/config/resolv.conf 644 0 0
+slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /tmp 1777 0 0
@@ -49,6 +49,7 @@ file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
+file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0

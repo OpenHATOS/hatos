@@ -1,5 +1,6 @@
 description = "Interactive diagnostic console"
 conflicts = ["compositor.service"]
+after = ["storage.service"]
 [service]
 exec = ["/bin/hatos-console"]
 kind = "simple"

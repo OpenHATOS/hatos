@@ -628,6 +628,13 @@ root to verify preflight rollback and activation of the recovery console.
 The serial logs are `build/linux-root-handoff.log` and
 `build/linux-root-recovery.log`.
 
+`just smoke-linux-sd-persistence` writes and syncs a marker in each
+persistent directory. It sends SIGKILL to its QEMU process, checks that
+ext4 requires recovery, rebuilds the boot and root partitions, and checks
+all four markers after a fresh boot. A separate fixture has a mismatched
+data label. Its GUI reaches the launcher and reports the failure while
+SSH can still write to `/tmp`.
+
 `just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
 under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
 verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,

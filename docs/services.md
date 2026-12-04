@@ -23,11 +23,12 @@ no systemd, D-Bus, or shell-script service wrapper in the guest.
 
 | Unit | Role / requirements |
 | --- | --- |
+| `storage.service` | One-shot fstab mounts and swap activation |
 | `network.service` | One-shot static IPv4 configuration; remains active after success |
 | `sshd.service` | Ready-notifying Rust SSH daemon; requires successful network configuration |
 | `compositor.service` | Ready-notifying Wayland session; conflicts with the text console |
 | `console.service` | Text-console session; conflicts with the compositor |
-| `multi-user.target` | Network and SSH, without a local UI |
+| `multi-user.target` | Storage, network and SSH |
 | `graphical.target` | Multi-user services plus compositor |
 | `console.target` | Multi-user services plus text console |
 
@@ -66,6 +67,23 @@ original PID 1 continues in place on the new root.
 
 `just smoke-linux-root-handoff` exercises this path with the Linux fallback and
 a disposable SD image. The normal boot recipes still load the full initramfs.
+
+### Persistent mounts and degraded sessions
+
+`storage.service` runs `hatos-mount` after the boot target is selected. On
+the SD root it mounts `/data`, binds the persistent directories, and starts
+swap. The full test initramfs has no fstab, so the service exits successfully
+without mounting anything. The minimal recovery unit set contains only the
+local console.
+
+The compositor, console, and SSH server wait for storage to finish or
+exhaust its retries. If storage fails, the session starts with the read-only
+root and temporary files under `/tmp`. The multi-user target reports its
+unmet storage dependency, and PID 1 publishes the failure in
+`/run/hatos/degraded`. The launcher displays the storage status. Use
+`hatosctl status storage.service` to inspect it and
+`hatosctl restart storage.service` to retry. The record clears after a
+successful retry.
 
 ## Manage services inside HATOS
 
