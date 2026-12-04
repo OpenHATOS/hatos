@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::{ApplyReport, Entry, Match, apply, matches, parse, parse_layout, run};
+use crate::{ApplyReport, Entry, LayoutInput, Match, apply, matches, parse, parse_layout, run};
 
 use super::{
     SHIPPED_FSTAB, SHIPPED_LAYOUT,
@@ -18,7 +18,7 @@ fn shipped() -> Vec<Entry> {
 
 fn go(f: &mut Fake, e: &[Entry]) -> (ApplyReport, String) {
     let mut log = Vec::new();
-    let r = apply(e, None, f, &mut log);
+    let r = apply(e, LayoutInput::Absent, f, &mut log);
     (r, String::from_utf8(log).unwrap())
 }
 
@@ -290,7 +290,7 @@ fn inspection_error_propagates() {
     f.inspect_error = true;
     let mut log = Vec::new();
     assert!(
-        apply(&shipped(), None, &mut f, &mut log)
+        apply(&shipped(), LayoutInput::Absent, &mut f, &mut log)
             .inspection_error
             .is_some()
     );
@@ -398,7 +398,7 @@ fn layout_runs_before_binds() {
     let mut f = Fake::booted();
     let layout = parse_layout(SHIPPED_LAYOUT).unwrap();
     let mut log = Vec::new();
-    apply(&shipped(), Some(&layout), &mut f, &mut log);
+    apply(&shipped(), LayoutInput::Loaded(&layout), &mut f, &mut log);
     let log = String::from_utf8(log).unwrap();
     assert_eq!(f.count("layout /data"), 1);
     assert!(f.index("mount /dev/mmcblk0p4 /data") < f.index("layout /data"));
@@ -410,7 +410,7 @@ fn layout_runs_before_binds() {
     // An already mounted /data still gets its layout upkeep.
     f.calls.clear();
     let mut log = Vec::new();
-    apply(&shipped(), Some(&layout), &mut f, &mut log);
+    apply(&shipped(), LayoutInput::Loaded(&layout), &mut f, &mut log);
     assert_eq!(f.count("layout /data"), 1);
     // No layout, no upkeep.
     let mut g = Fake::booted();
@@ -424,7 +424,7 @@ fn layout_failure_is_reported_and_skips_the_data_backed_binds() {
     f.layout_error = true;
     let layout = parse_layout(SHIPPED_LAYOUT).unwrap();
     let mut log = Vec::new();
-    let r = apply(&shipped(), Some(&layout), &mut f, &mut log);
+    let r = apply(&shipped(), LayoutInput::Loaded(&layout), &mut f, &mut log);
     let log = String::from_utf8(log).unwrap();
     assert_eq!(r.failures.len(), 1, "{log}");
     assert!(
@@ -443,6 +443,36 @@ fn layout_failure_is_reported_and_skips_the_data_backed_binds() {
     // Independent entries still run.
     assert_eq!(mounts_at(&f, "/tmp"), 1);
     assert_eq!(f.count("swapon"), 1);
+}
+
+#[test]
+fn a_layout_manifest_that_cannot_be_loaded_skips_the_data_backed_binds() {
+    let tmp = scratch();
+    let fstab = write(tmp.path(), "fstab", SHIPPED_FSTAB);
+    let malformed = write(tmp.path(), "bad-layout", "dir /x 755\n");
+    // A directory in place of the manifest cannot be read.
+    let unreadable = tmp.path().join("layout-dir");
+    std::fs::create_dir(&unreadable).unwrap();
+    for layout in [&malformed, &unreadable] {
+        let mut f = Fake::booted();
+        let mut log = Vec::new();
+        assert_eq!(run(Some(&fstab), &fstab, layout, &mut f, &mut log), 1);
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("data layout failed"), "{log}");
+        assert!(
+            log.contains("HATOS mount: /home skipped: /data unavailable"),
+            "{log}"
+        );
+        assert_eq!(mounts_at(&f, "/data"), 1, "/data itself still mounts");
+        for target in ["/home", "/var", "/usr/local", "/etc/local"] {
+            assert_eq!(mounts_at(&f, target), 0, "{target}: {:?}", f.calls);
+        }
+        assert_eq!(f.count("mkdir /data/home"), 0, "no source is made by mkdir");
+        assert_eq!(f.count("layout"), 0);
+        // Independent entries still run.
+        assert_eq!(mounts_at(&f, "/tmp"), 1);
+        assert_eq!(f.count("swapon"), 1);
+    }
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> PathBuf {

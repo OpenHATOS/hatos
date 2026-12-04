@@ -23,7 +23,10 @@ hatos-mount [FSTAB]
   `HATOS mount: /etc/fstab not found; nothing to mount` and exits 0 (initramfs
   boots have none); a missing **explicit** path exits 1.
 - The data layout is read from `/usr/share/hatos/data-layout` when that file
-  exists.
+  exists. A manifest that exists but cannot be read or parsed is logged and
+  makes the exit status 1; the layout step for `/data` then fails, so the binds
+  below `/data` are skipped (their sources are not created) while `/data`
+  itself, `/tmp` and swap still run.
 - Exit status is 1 when any required entry failed, a layout step failed, or the
   mount table could not be inspected; otherwise 0. Everything is logged as
   `HATOS mount: ...` lines on stdout.
@@ -74,8 +77,10 @@ tab, the separators Linux escapes in paths, so a raw `\r` or other control byte
 stays part of its path. A target or bind source is looked up by its resolved path (the
 kernel mounts on the directory a symlink names); a path that does not exist
 yet is looked up as written. Mounts hidden under another mount at the same
-mount point, and everything below them, are ignored, using the mount and
-parent IDs of each mountinfo line.
+mount point, mounts hidden by a sibling (same parent) mounted later on one of
+their ancestor directories (the kernel does not reparent the earlier mount),
+and everything below them, are ignored, using the mount and parent IDs of each
+mountinfo line.
 
 ## Superblock check
 

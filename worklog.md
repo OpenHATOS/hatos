@@ -1508,3 +1508,35 @@ changes host CI policy only; no guest runtime or QEMU smoke test was needed.
 - **`hatos-mount`.** A `bind` entry with a relative source is now a parse
   error (it would have been created below the cwd), and `/proc/swaps` is read
   as bytes like mountinfo, so one non-UTF-8 swap path no longer stops the run.
+
+## 2026-12-04 — PR #36 review round 5: checker confinement, hidden mounts, broken layouts
+
+- **`e2fsck` looked for an external journal on the host.** A staged p4 is a
+  private file, but a superblock that names an external journal
+  (`s_journal_uuid`, `s_journal_inum = 0`) makes `e2fsck` search the host for
+  it. `strace -e openat` of `e2fsck -f -y` on such a 64 MiB test file opened
+  `/sys/block/*/dev` and `/dev/nvme*`, `/dev/sd*` and `/dev/zram0` partitions
+  (blkid by UUID, then `s_journal_dev`); a match is opened read-write before
+  `probe_data` can refuse the result. `-j /dev/null` limits the lookup to
+  `/dev/null`: the same file then exits 12 (nothing published), and the only
+  device opened is `/dev/null`. The option is read only on the external-journal
+  path, so an internal journal and backup-superblock recovery are unchanged
+  (300 MiB ext4 with a zeroed primary superblock: exit 1 and clean afterwards,
+  with and without `-j`). Both checker command lines now carry it.
+- **Cleanup could unlink a replacement.** A failed exclusive extraction removed
+  its output by name. It now removes it only while `lstat` of the name shows
+  the same device and inode as the descriptor it created. A small window
+  between that check and `unlink` remains (Linux has no unlink-by-descriptor);
+  only a process that can rename in that directory can use it.
+- **Mounts hidden by a later ancestor mount.** Mounting `/mnt` after
+  `/mnt/sub` (both children of `/`) hides `/mnt/sub`, and the kernel does not
+  reparent it. `hatos-mount` kept it visible because nothing was stacked on its
+  exact mount point. A mount is now also hidden when a sibling (same parent)
+  sits on a strict ancestor of its mount point; a new `/mnt/sub` mount on the
+  `/mnt` mount stays visible.
+- **A broken layout manifest let the binds run.** A malformed or unreadable
+  `/usr/share/hatos/data-layout` set the exit status but was passed on as "no
+  layout", so the binds below `/data` created their sources on an incomplete
+  layout. `apply` now takes `LayoutInput::{Absent, Loaded, Failed}`; `Failed`
+  fails the layout step after `/data` is mounted, which skips the binds and
+  still runs `/tmp` and swap.

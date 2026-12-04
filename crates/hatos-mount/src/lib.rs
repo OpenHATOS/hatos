@@ -446,6 +446,18 @@ pub fn matches(entry: &Entry, state: &MountState, p: &impl Platform) -> io::Resu
     }
 }
 
+/// The data layout manifest given to [`apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutInput<'a> {
+    /// No manifest exists (it is optional): `/data` gets no layout upkeep.
+    Absent,
+    /// The manifest was loaded.
+    Loaded(&'a DataLayout),
+    /// A manifest exists but could not be read or parsed (the reason). The
+    /// layout step fails, so `/data` is unavailable to the entries below it.
+    Failed(&'a str),
+}
+
 /// What one [`apply`] run did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ApplyReport {
@@ -559,7 +571,9 @@ fn apply_mount(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
 /// conflicts, or fails and is not `nofail`, is a failure, after which the
 /// entries whose source lies below its target are skipped and the independent
 /// ones still run. After the `/data` entry is mounted or matched and a `layout`
-/// is given, missing layout directories are created before the binds run.
+/// is loaded, missing layout directories are created before the binds run; a
+/// failed layout step or a manifest that could not be loaded makes `/data`
+/// unavailable to the entries below it.
 ///
 /// An inspection error (the mount table, a device node) cannot be decided
 /// safely, so the run stops and the report carries it in `inspection_error`.
@@ -567,7 +581,7 @@ fn apply_mount(entry: &Entry, p: &mut impl Platform) -> io::Result<Outcome> {
 /// error.
 pub fn apply(
     entries: &[Entry],
-    layout: Option<&DataLayout>,
+    layout: LayoutInput<'_>,
     p: &mut impl Platform,
     log: &mut impl Write,
 ) -> ApplyReport {
@@ -637,26 +651,32 @@ pub fn apply(
                 continue;
             }
         }
-        if let Some(layout) = layout
-            && target == Path::new("/data")
-        {
-            match p.ensure_layout(target, layout) {
-                Ok(r) => note(
-                    log,
-                    format_args!(
-                        "data layout v{} ({} directories created)",
-                        r.version,
-                        r.created.len()
-                    ),
+        if target != Path::new("/data") {
+            continue;
+        }
+        let result = match layout {
+            LayoutInput::Absent => continue,
+            LayoutInput::Loaded(layout) => p.ensure_layout(target, layout),
+            // HATOS: a broken manifest must not let the binds create their
+            // sources on an incomplete layout.
+            LayoutInput::Failed(reason) => Err(io::Error::other(reason)),
+        };
+        match result {
+            Ok(r) => note(
+                log,
+                format_args!(
+                    "data layout v{} ({} directories created)",
+                    r.version,
+                    r.created.len()
                 ),
-                Err(e) => {
-                    note(log, format_args!("data layout failed: {e}"));
-                    report
-                        .failures
-                        .push((PathBuf::from("data layout"), e.to_string()));
-                    // HATOS: entries backed by /data wait for a complete layout.
-                    unavailable.insert(target.clone());
-                }
+            ),
+            Err(e) => {
+                note(log, format_args!("data layout failed: {e}"));
+                report
+                    .failures
+                    .push((PathBuf::from("data layout"), e.to_string()));
+                // HATOS: entries backed by /data wait for a complete layout.
+                unavailable.insert(target.clone());
             }
         }
     }
@@ -719,30 +739,22 @@ pub fn run(
             return 1;
         }
     };
-    let mut status = 0;
     let layout = match fs::read_to_string(layout_path) {
-        Ok(text) => match parse_layout(&text) {
-            Ok(layout) => Some(layout),
-            Err(e) => {
-                note(
-                    log,
-                    format_args!("data layout {}: {e}", layout_path.display()),
-                );
-                status = 1;
-                None
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => {
-            note(
-                log,
-                format_args!("data layout {}: {e}", layout_path.display()),
-            );
-            status = 1;
-            None
+        Ok(text) => parse_layout(&text).map(Some).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+    .map_err(|e| format!("{}: {e}", layout_path.display()));
+    let input = match &layout {
+        Ok(Some(layout)) => LayoutInput::Loaded(layout),
+        Ok(None) => LayoutInput::Absent,
+        Err(failure) => {
+            note(log, format_args!("data layout {failure}"));
+            LayoutInput::Failed(failure)
         }
     };
-    if apply(&entries, layout.as_ref(), p, log).is_success() {
+    let status = i32::from(layout.is_err());
+    if apply(&entries, input, p, log).is_success() {
         status
     } else {
         1

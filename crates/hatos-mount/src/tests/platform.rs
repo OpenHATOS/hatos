@@ -241,6 +241,64 @@ fn mounts_hidden_by_an_overmount_are_ignored() {
 }
 
 #[test]
+fn a_mount_hidden_by_a_later_mount_on_an_ancestor_is_ignored() {
+    // C at /mnt/sub first, then B at /mnt: both are children of the root
+    // mount (the kernel does not reparent C), but a lookup of /mnt/sub now
+    // walks into B, so C is unreachable.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 root rw\n\
+         30 22 179:5 / /mnt/sub rw - ext4 old rw\n\
+         31 22 179:6 / /mnt rw - ext4 new rw\n\
+         32 30 179:8 / /mnt/sub/deep rw - ext4 below rw\n",
+        "",
+    );
+    assert!(t.p.mounted(Path::new("/mnt/sub")).unwrap().is_none());
+    assert!(t.p.mounted(Path::new("/mnt/sub/deep")).unwrap().is_none());
+    let b = t.p.path_backing(Path::new("/mnt/sub/x")).unwrap();
+    assert_eq!((b.source_dev, b.root), ((179, 6), "/sub/x".into()));
+    // The same hiding applies below a stacked mount: D is stacked on C, and
+    // C's sibling B covers /mnt, so D is unreachable too.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 root rw\n\
+         30 22 179:5 / /mnt/sub rw - ext4 old rw\n\
+         33 30 179:9 / /mnt/sub rw - ext4 stacked rw\n\
+         31 22 179:6 / /mnt rw - ext4 new rw\n",
+        "",
+    );
+    assert!(t.p.mounted(Path::new("/mnt/sub")).unwrap().is_none());
+    // Control: a new /mnt/sub mount made on B (parent 31) is visible.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 root rw\n\
+         30 22 179:5 / /mnt/sub rw - ext4 old rw\n\
+         31 22 179:6 / /mnt rw - ext4 new rw\n\
+         34 31 179:7 / /mnt/sub rw - ext4 fresh rw\n",
+        "",
+    );
+    assert_eq!(
+        t.p.mounted(Path::new("/mnt/sub"))
+            .unwrap()
+            .unwrap()
+            .source_dev,
+        (179, 7)
+    );
+    // A sibling on an unrelated path or a longer name hides nothing.
+    let t = tree(
+        "22 1 179:2 / / rw - ext4 root rw\n\
+         30 22 179:5 / /mnt/sub rw - ext4 old rw\n\
+         31 22 179:6 / /mn rw - ext4 a rw\n\
+         35 22 179:10 / /mnt/subx rw - ext4 b rw\n",
+        "",
+    );
+    assert_eq!(
+        t.p.mounted(Path::new("/mnt/sub"))
+            .unwrap()
+            .unwrap()
+            .source_dev,
+        (179, 5)
+    );
+}
+
+#[test]
 fn linux_platform_swaps_rdev_and_resolve() {
     let t = tree(
         "",
