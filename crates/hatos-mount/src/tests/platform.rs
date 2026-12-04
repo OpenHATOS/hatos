@@ -147,6 +147,22 @@ fn a_raw_carriage_return_stays_inside_its_mount_point() {
 }
 
 #[test]
+fn the_tmpfs_default_is_half_of_memtotal_in_pages() {
+    let t = tree("", "");
+    let meminfo = t.root.join("meminfo");
+    fs::write(&meminfo, "MemTotal:         948012 kB\nMemFree:  1 kB\n").unwrap();
+    let p = t.p.clone().with_meminfo(meminfo.clone());
+    let d = p.tmpfs_default().unwrap().unwrap();
+    assert!(d.page_size.is_power_of_two() && d.page_size >= 4096);
+    assert_eq!(d.max_pages, 948_012 * 1024 / d.page_size / 2);
+    // No MemTotal line, or no file: unknown, not an error.
+    fs::write(&meminfo, "MemFree: 1 kB\n").unwrap();
+    assert_eq!(p.tmpfs_default().unwrap(), None);
+    let gone = t.p.clone().with_meminfo(t.root.join("absent"));
+    assert_eq!(gone.tmpfs_default().unwrap(), None);
+}
+
+#[test]
 fn a_symlinked_target_finds_the_mount_on_its_real_directory() {
     let t = tree("", "");
     let real = fs::canonicalize(&t.root).unwrap().join("real");

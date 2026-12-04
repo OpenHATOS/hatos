@@ -259,6 +259,22 @@ pub trait Platform {
     /// # Errors
     /// A directory or the version file could not be written.
     fn ensure_layout(&mut self, root: &Path, layout: &DataLayout) -> io::Result<LayoutReport>;
+    /// The tmpfs size limit Linux uses when none is given, which mountinfo
+    /// then leaves out; `None` when it cannot be known.
+    ///
+    /// # Errors
+    /// Reading the memory size failed.
+    fn tmpfs_default(&self) -> io::Result<Option<TmpfsDefault>>;
+}
+
+/// The default tmpfs size limit: `mm/shmem.c` `shmem_default_max_blocks`,
+/// half of `totalram_pages()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TmpfsDefault {
+    /// The kernel page size in bytes.
+    pub page_size: u64,
+    /// The default limit in pages.
+    pub max_pages: u64,
 }
 
 /// Parse a kernel size option (`256m`, `262144k`, `4096`) into bytes.
@@ -282,8 +298,22 @@ fn mode_bits(value: &str) -> Option<u32> {
 const TMPFS_DEFAULT_MODE: u32 = 0o1777;
 
 /// Whether the mount's super options carry `option`, comparing sizes by value.
-fn has_super_option(state: &MountState, option: &str) -> bool {
+fn has_super_option(state: &MountState, option: &str, default: Option<TmpfsDefault>) -> bool {
     let (key, value) = option.split_once('=').unwrap_or((option, ""));
+    // HATOS: Linux omits a tmpfs `size=` whose page count is the default
+    // (totalram_pages / 2); a requested size is rounded up to whole pages.
+    if key == "size"
+        && state.fstype == "tmpfs"
+        && !state
+            .super_options
+            .iter()
+            .any(|o| o.split_once('=').is_some_and(|(k, _)| k == "size"))
+    {
+        return default.is_some_and(|d| {
+            d.page_size > 0
+                && size_bytes(value).map(|b| b.div_ceil(d.page_size)) == Some(d.max_pages)
+        });
+    }
     // HATOS: Linux omits a tmpfs `mode=` equal to its default; a missing mode
     // is that default, never "any mode".
     if key == "mode"
@@ -340,11 +370,19 @@ pub fn matches(entry: &Entry, state: &MountState, p: &impl Platform) -> io::Resu
             if state.fstype != "tmpfs" {
                 return conflict(format!("tmpfs {}", entry.data));
             }
+            // Only an omitted size needs the kernel default.
+            let default = if entry.data.split(',').any(|o| o.starts_with("size="))
+                && !state.super_options.iter().any(|o| o.starts_with("size="))
+            {
+                p.tmpfs_default()?
+            } else {
+                None
+            };
             if let Some(missing) = entry
                 .data
                 .split(',')
                 .filter(|o| !o.is_empty())
-                .find(|o| !has_super_option(state, o))
+                .find(|o| !has_super_option(state, o, default))
             {
                 return conflict(format!("tmpfs with {missing}"));
             }

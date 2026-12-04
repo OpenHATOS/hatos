@@ -28,6 +28,8 @@ pub struct Fake {
     pub layout_error: bool,
     /// When set, the superblock check is the real one on this platform.
     pub real_check: Option<crate::LinuxPlatform>,
+    /// What `tmpfs_default` reports (`None`: unknown).
+    pub tmpfs_default: Option<crate::TmpfsDefault>,
     pub calls: Vec<String>,
 }
 
@@ -228,5 +230,9 @@ impl Platform for Fake {
             created: layout.dirs.iter().map(|d| d.path.clone()).take(2).collect(),
             version: layout.version,
         })
+    }
+
+    fn tmpfs_default(&self) -> io::Result<Option<crate::TmpfsDefault>> {
+        Ok(self.tmpfs_default)
     }
 }

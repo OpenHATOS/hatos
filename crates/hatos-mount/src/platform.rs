@@ -13,8 +13,8 @@ use std::{
 };
 
 use crate::{
-    DataLayout, Entry, LayoutReport, MountState, Platform, RealLayoutFs, check_ext4, ensure_layout,
-    resolve_spec_with,
+    DataLayout, Entry, LayoutReport, MountState, Platform, RealLayoutFs, TmpfsDefault, check_ext4,
+    ensure_layout, resolve_spec_with,
 };
 
 /// One line of `/proc/self/mountinfo`.
@@ -198,6 +198,7 @@ pub struct LinuxPlatform {
     sys_block: PathBuf,
     allow_regular: bool,
     dev: PathBuf,
+    meminfo: PathBuf,
 }
 
 impl Default for LinuxPlatform {
@@ -233,6 +234,7 @@ impl LinuxPlatform {
             sys_block,
             allow_regular: false,
             dev,
+            meminfo: "/proc/meminfo".into(),
         }
     }
 
@@ -241,6 +243,13 @@ impl LinuxPlatform {
     #[must_use]
     pub fn with_regular_files(mut self) -> Self {
         self.allow_regular = true;
+        self
+    }
+
+    /// Read the memory size from `meminfo` instead of `/proc/meminfo`.
+    #[must_use]
+    pub fn with_meminfo(mut self, meminfo: PathBuf) -> Self {
+        self.meminfo = meminfo;
         self
     }
 
@@ -400,6 +409,21 @@ pub(crate) fn mount_entry(sys: &mut impl MountSys, source: &Path, entry: &Entry)
 }
 
 /// `umount2(2)` without flags.
+/// `MemTotal` from `/proc/meminfo` text, in kB.
+fn mem_total_kb(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|l| {
+        let rest = l.strip_prefix("MemTotal:")?;
+        rest.trim().strip_suffix("kB")?.trim().parse().ok()
+    })
+}
+
+#[expect(unsafe_code, reason = "sysconf(3) has no safe std wrapper")]
+fn page_size() -> u64 {
+    // SAFETY: sysconf takes no pointers and only reads a constant.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    u64::try_from(size).unwrap_or(0)
+}
+
 #[expect(unsafe_code, reason = "umount2(2) has no safe std wrapper")]
 fn sys_umount(target: &CString) -> io::Result<()> {
     // SAFETY: `target` is a live NUL-terminated string for the duration of the call.
@@ -539,5 +563,21 @@ impl Platform for LinuxPlatform {
 
     fn ensure_layout(&mut self, root: &Path, layout: &DataLayout) -> io::Result<LayoutReport> {
         ensure_layout(root, layout, &mut RealLayoutFs)
+    }
+
+    fn tmpfs_default(&self) -> io::Result<Option<TmpfsDefault>> {
+        let text = match fs::read_to_string(&self.meminfo) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let page_size = page_size();
+        Ok(mem_total_kb(&text)
+            .and_then(|kb| kb.checked_mul(1024))
+            .filter(|_| page_size > 0)
+            .map(|bytes| TmpfsDefault {
+                page_size,
+                max_pages: bytes / page_size / 2,
+            }))
     }
 }

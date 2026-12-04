@@ -623,11 +623,43 @@ fn the_shipped_tmp_matches_when_linux_omits_its_default_mode() {
         matches(strict, &default_mode, &f).unwrap(),
         Match::Conflict(m) if m.contains("mode=0755")
     ));
-    // A missing size still conflicts with a requested one.
+    // A missing size conflicts with a requested one while the kernel's
+    // default is unknown (this fake reports none).
     let no_size = state((0, 45), "/", "tmpfs", &["rw"], &["rw", "inode64"]);
     assert!(matches!(
         matches(e, &no_size, &f).unwrap(),
         Match::Conflict(m) if m.contains("size=256m")
+    ));
+}
+
+#[test]
+fn an_omitted_tmpfs_size_matches_only_the_kernel_default() {
+    // Linux omits `size=` when the limit is totalram_pages / 2 (mm/shmem.c
+    // shmem_show_options); a requested size becomes DIV_ROUND_UP(bytes, PAGE_SIZE).
+    let mut f = Fake::booted();
+    f.tmpfs_default = Some(crate::TmpfsDefault {
+        page_size: 4096,
+        max_pages: 65536, // 512 MiB of RAM
+    });
+    let omitted = state((0, 45), "/", "tmpfs", &["rw"], &["rw", "inode64"]);
+    for (data, same) in [
+        ("mode=1777,size=256m", true),
+        ("size=262144k", true),
+        ("size=268431361", true),  // rounds up to the same 65536 pages
+        ("size=268431360", false), // one page short
+        ("size=128m", false),
+        ("size=512m", false),
+    ] {
+        let e = &entries(&format!("tmpfs /tmp tmpfs {data} 0 0\n"))[0];
+        let got = matches(e, &omitted, &f).unwrap();
+        assert_eq!(got == Match::Same, same, "{data}: {got:?}");
+    }
+    // An unknown default never matches an omitted size.
+    f.tmpfs_default = None;
+    let e = &entries("tmpfs /tmp tmpfs size=256m 0 0\n")[0];
+    assert!(matches!(
+        matches(e, &omitted, &f).unwrap(),
+        Match::Conflict(_)
     ));
 }
 

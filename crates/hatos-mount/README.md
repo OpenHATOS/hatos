@@ -44,7 +44,7 @@ target:
 | Entry | Existing mount matches when |
 | --- | --- |
 | block filesystem | same type and `major:minor` as the resolved device, and the mount's root is `/` (a bind of a subtree of that device conflicts) |
-| `tmpfs` | type `tmpfs` and every data option is among the mount's super options (`size=256m` equals `size=262144k`); a `mode=` Linux leaves out of mountinfo is its default `1777` |
+| `tmpfs` | type `tmpfs` and every data option is among the mount's super options (`size=256m` equals `size=262144k`); a `mode=` Linux leaves out of mountinfo is its default `1777`, and a `size=` it leaves out is half of RAM in pages |
 | `bind` | same backing device as the source path and the mount root equals the source's path within that filesystem |
 | swap | the resolved device is listed in `/proc/swaps` |
 
@@ -60,8 +60,11 @@ stops the run (`ApplyReport::inspection_error`, exit 1). So does an unreadable
 `/proc/swaps` when a swap entry is checked, even for a `nofail` swap entry: the
 entries after it (the shipped `/tmp` comes before swap) are not attempted.
 `tmpfs` `mode=` values compare as octal numbers (`01777` equals `1777`).
-Linux prints a tmpfs `size=` only when it differs from half of RAM, so a
-requested size equal to that default shows as a conflict.
+Linux prints a tmpfs `size=` only when its page count differs from the default,
+half of `totalram_pages` (`mm/shmem.c`). When mountinfo has no `size=`, a
+requested size matches only if, rounded up to whole pages, it equals half of
+`MemTotal` from `/proc/meminfo` in pages (`sysconf(_SC_PAGESIZE)`); if
+`MemTotal` cannot be read, it is a conflict.
 
 The mount table is read as bytes, so a mount point that is not UTF-8 does not
 stop the run. Fields of mountinfo and `/proc/swaps` are split only on space and
@@ -155,7 +158,7 @@ bumps the version and only adds directories.
 | `label` | `read_label`, `resolve_spec` (scans `/sys/class/block/*/partition`) |
 | `check` | `check_ext4`, `check_ext4_rw`, `Refusal` |
 | `layout` | `parse_layout`, `ensure_layout`, `LayoutFs` |
-| `platform` | `LinuxPlatform`: mountinfo and swaps parsing, `mount(2)`, `swapon(2)` (the only `unsafe`, each in an `#[expect(unsafe_code)]` item) |
+| `platform` | `LinuxPlatform`: mountinfo, swaps and `MemTotal` parsing, `mount(2)`, `umount2(2)`, `swapon(2)`, `sysconf(3)` (the only `unsafe`, each in an `#[expect(unsafe_code)]` item) |
 | lib | `parse`, `Entry`, `matches`, `apply`, `run`, the `Platform` trait |
 
 ## Tests
