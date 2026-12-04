@@ -3,6 +3,9 @@
 mod config;
 mod ids;
 mod telemetry;
+mod transport;
+
+pub use transport::MtlsClient;
 
 pub use config::{Config, ConfigError, ConfigWarning, RunKind};
 pub use ids::{Flow, SessionId, root_span_id, session_from_env, session_to_hex, trace_id};

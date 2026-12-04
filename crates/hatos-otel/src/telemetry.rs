@@ -1,16 +1,25 @@
 //! Recording API: finished spans and latency histograms.
 
-use crate::ids::{Flow, SessionId, root_span_id, trace_id};
+use crate::Config;
+use crate::ids::{Flow, SessionId, root_span_id, session_to_hex, trace_id};
+use crate::transport::MtlsClient;
 use opentelemetry::metrics::{Histogram, MeterProvider as _};
 use opentelemetry::trace::{
     Span as _, SpanContext, SpanId, TraceContextExt as _, TraceFlags, TraceId, TraceState,
     Tracer as _,
 };
 use opentelemetry::{Context, KeyValue};
+use opentelemetry_otlp::{
+    MetricExporter, Protocol, SpanExporter, WithExportConfig as _, WithHttpConfig as _,
+};
+use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::metrics::{PeriodicReader, Temporality};
+use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
 use opentelemetry_sdk::trace::{IdGenerator, SdkTracer, SdkTracerProvider};
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -109,6 +118,114 @@ impl Telemetry {
     #[must_use]
     pub fn id_generator() -> impl IdGenerator + 'static {
         ForcedIds
+    }
+
+    /// Read `/proc/cmdline` and `HATOS_SESSION_ID`, then call [`Telemetry::init`].
+    #[must_use]
+    pub fn init_from_proc(service: &'static str) -> Self {
+        let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        Self::init(service, &cmdline, crate::ids::session_from_env())
+    }
+
+    /// Enable export when the command line has `hatos.otel=`; otherwise disabled.
+    /// Prints one `HATOS otel:` line to stderr when export cannot start.
+    #[must_use]
+    pub fn init(service: &'static str, cmdline: &str, session: Option<SessionId>) -> Self {
+        Self::init_with_tls_dir(service, cmdline, session, Path::new("/etc/hatos/syslog"))
+    }
+
+    pub(crate) fn init_with_tls_dir(
+        service: &'static str,
+        cmdline: &str,
+        session: Option<SessionId>,
+        tls_dir: &Path,
+    ) -> Self {
+        let (config, warnings) = match Config::from_cmdline(cmdline) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Self::disabled(),
+            Err(error) => {
+                eprintln!("HATOS otel: disabled: {error}");
+                return Self::disabled();
+            }
+        };
+        for warning in warnings {
+            eprintln!("HATOS otel: {warning}");
+        }
+        match Self::build(
+            service,
+            &config,
+            session.unwrap_or_else(rand_bytes),
+            tls_dir,
+        ) {
+            Ok(telemetry) => telemetry,
+            Err(error) => {
+                eprintln!("HATOS otel: disabled: {error}");
+                Self::disabled()
+            }
+        }
+    }
+
+    fn build(
+        service: &'static str,
+        config: &Config,
+        session: SessionId,
+        tls_dir: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let client = MtlsClient::new(tls_dir)?;
+        let endpoint = |signal: &str| format!("https://{}/v1/{signal}", config.endpoint);
+        let span_exporter = SpanExporter::builder()
+            .with_http()
+            .with_http_client(client.clone())
+            .with_protocol(Protocol::HttpBinary)
+            .with_endpoint(endpoint("traces"))
+            .with_timeout(Duration::from_secs(5))
+            .build()?;
+        let metric_exporter = MetricExporter::builder()
+            .with_http()
+            .with_http_client(client)
+            .with_protocol(Protocol::HttpBinary)
+            .with_endpoint(endpoint("metrics"))
+            .with_timeout(Duration::from_secs(5))
+            .with_temporality(Temporality::Delta)
+            .build()?;
+        let resource = Resource::builder_empty()
+            .with_attributes([
+                KeyValue::new("host.name", config.instance.clone()),
+                KeyValue::new("service.name", service),
+                KeyValue::new("service.version", crate::COMMIT),
+                KeyValue::new(
+                    "service.instance.id",
+                    format!("{}/{}", config.instance, std::process::id()),
+                ),
+                KeyValue::new("hatos.session.id", session_to_hex(&session)),
+                KeyValue::new("hatos.run", config.run.as_str()),
+                KeyValue::new("hatos.board", config.target.clone()),
+                KeyValue::new("hatos.kernel", config.kernel.clone()),
+            ])
+            .build();
+        let batch = BatchConfigBuilder::default()
+            .with_max_queue_size(512)
+            .with_max_export_batch_size(128)
+            .with_scheduled_delay(Duration::from_secs(5))
+            .build();
+        let tracer = SdkTracerProvider::builder()
+            .with_id_generator(Self::id_generator())
+            .with_resource(resource.clone())
+            .with_span_processor(
+                BatchSpanProcessor::builder(span_exporter)
+                    .with_batch_config(batch)
+                    .build(),
+            )
+            .build();
+        let meter = SdkMeterProvider::builder()
+            .with_resource(resource)
+            .with_reader(
+                PeriodicReader::builder(metric_exporter)
+                    .with_interval(Duration::from_secs(10))
+                    .build(),
+            )
+            .build();
+        Ok(Self::from_providers(tracer, meter, session))
     }
 
     fn wall(inner: &Inner, ns: u64) -> SystemTime {
@@ -255,5 +372,61 @@ mod tests {
             spans[1].span_context.trace_id()
         );
         assert_ne!(spans[0].span_context.span_id(), root);
+    }
+}
+
+#[cfg(test)]
+mod init_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn missing_tls_dir_disables() {
+        let t = Telemetry::init_with_tls_dir(
+            "svc",
+            "hatos.otel=127.0.0.1:4318 hatos.instance=t",
+            Some([1u8; 16]),
+            std::path::Path::new("/nonexistent/hatos-otel-test"),
+        );
+        assert!(!t.is_enabled());
+    }
+
+    #[test]
+    fn absent_option_disables_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Telemetry::init_with_tls_dir("svc", "rdinit=/init", None, dir.path());
+        assert!(!t.is_enabled());
+    }
+
+    #[test]
+    fn export_to_closed_port_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::test_support::write_tls_dir(dir.path(), "test CA");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let t = Telemetry::init_with_tls_dir(
+            "svc",
+            &format!("hatos.otel=127.0.0.1:{port} hatos.instance=t"),
+            Some([1u8; 16]),
+            dir.path(),
+        );
+        assert!(t.is_enabled());
+        let now = monotonic_ns();
+        for i in 0..10_000u32 {
+            let start = Instant::now();
+            t.span("x", Flow::Key, i, true, now, now + 1_000_000, &[]);
+            t.latency_ms("h", "key", 1.0);
+            assert!(
+                start.elapsed() < Duration::from_millis(1),
+                "call {i} took {:?}",
+                start.elapsed()
+            );
+        }
+        let start = Instant::now();
+        t.shutdown(Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(7));
     }
 }
