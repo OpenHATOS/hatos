@@ -343,6 +343,7 @@ Start at the [documentation wiki](docs/README.md).
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |
+| Standards & compliance | [Standards, compliance, and certifications](docs/compliance.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
 | Engineering journal | [Worklog](worklog.md) |
 

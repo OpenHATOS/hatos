@@ -1228,3 +1228,29 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+
+---
+
+## 2026-12-04 10:29 EST — OS Standards, Compliance, and Certification Research (`docs/compliance.md`)
+
+Researched and documented applicable OS, Rust safety-critical, security, and
+protocol standards in `docs/compliance.md` (linked from `docs/README.md` and
+`README.md`):
+
+- **OS & ABI portability:** POSIX.1-2024 (Issue 8), POSIX.13 real-time profiles
+  (PSE51–PSE54), The Open Group UNIX® certification (SUSv4/SUSv5) vs. free
+  12-month OSS VSX-PCTS test suite licensing, Linux AArch64 ABI (`libc-test`,
+  LTP, gVisor syscall tests), FHS 3.0 / XDG, and Arm EBBR.
+- **Rust safety-critical standards:** SAE JA1020 (targets Rust 2021/2024),
+  MISRA C:2025 Addendum 6 (Safe vs. Unsafe/FFI mapping), Safety-Critical Rust
+  Consortium (SCRC) guidelines + Ferrocene Language Specification (FLS), and
+  Ferrocene toolchain qualification (ISO 26262, IEC 61508, IEC 62304, DO-178C).
+- **Functional safety & security:** IEC 61508, ISO 26262 / AUTOSAR Adaptive,
+  DO-178C, ARINC 653, FACE Technical Standard, Common Criteria (ISO/IEC 15408)
+  + NIAP OSPP, FIPS 140-3, EU CRA / IEC 62443, and SLSA / OpenSSF Best
+  Practices.
+- **Actionable roadmap:** Grouped into Tier 1 (OSS-friendly now: `libc-test`/LTP
+  ABI parity, SAE JA1020 & MISRA Addendum 6 `unsafe` discipline, SBOM/SLSA),
+  Tier 2 (OSS VSX-PCTS license, OSPP hardening checklist), and Tier 3 (formal
+  third-party certifications if ever commercially required).
