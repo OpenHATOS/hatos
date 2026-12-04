@@ -1,3 +1,4 @@
+// HATOS: This file includes HATOS changes documented in HATOS-CHANGES.md.
 //! # hatos-ff-search — the HATOS build of the FFF search engine
 //!
 //! **This is not upstream FFF.** It is a modified copy of the `fff-search` crate
@@ -99,7 +100,7 @@
 //! );
 //!
 //! assert!(results.total_matched > 0);
-//! assert!(results.items.first().unwrap().relative_path(picker).ends_with("lib.rs"));
+//! assert!(picker.file_relative_path(results.items.first().unwrap()).unwrap().ends_with("lib.rs"));
 //!
 //! let _ = std::fs::remove_dir_all(&tmp);
 //! # Ok::<(), Box<dyn std::error::Error>>(())

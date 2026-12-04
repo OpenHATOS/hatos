@@ -28,6 +28,7 @@ pub fn restore(
     options: &RestoreOptions,
 ) -> Result<()> {
     let root = workdir(repo)?;
+    let confined = worktree::Worktree::open(&root)?;
     let cwd = std::fs::canonicalize(cwd)?;
     let specs = pathspec::resolve_specs(&root, &cwd, specs)?;
     let lock = worktree::IndexLock::acquire(repo)?;
@@ -126,7 +127,7 @@ pub fn restore(
                 if let Some(rel) = part.to_str()
                     && selected.contains(rel)
                     && !source.contains_key(rel)
-                    && matches!(std::fs::symlink_metadata(root.join(part)), Ok(metadata) if metadata.is_file())
+                    && matches!(confined.classify(rel), Ok(worktree::Entry::File { .. }))
                 {
                     return Err(Error::msg(format!(
                         "restore: path {rel} changes between file and directory; not supported"
@@ -135,12 +136,13 @@ pub fn restore(
                 parent = part.parent();
             }
         }
-        worktree::check_parents(&root, path)?;
+        // Walk parents using no-follow directory descriptors.
+        let _ = confined.exists(path)?;
         if work && !tree_backed && conflicts.contains(path) {
             return Err(Error::msg(format!("path '{path}' is unmerged")));
         }
         if work
-            && matches!(worktree::classify(&root, path)?, worktree::Entry::Dir)
+            && matches!(confined.classify(path)?, worktree::Entry::Dir)
             && (if tree_backed {
                 source.contains_key(path)
             } else {
@@ -155,20 +157,23 @@ pub fn restore(
                     "restore: path {path} changes between file and directory; not supported"
                 )));
             }
-            if std::fs::read_dir(root.join(path))?.next().is_some() {
+            if !confined.dir_empty(path)? {
                 return Err(Error::msg(format!("'{path}' is in the way")));
             }
         }
     }
     if work {
         for path in &selected {
-            let id = if tree_backed {
-                source.get(path).map(|(id, _)| *id)
+            let value = if tree_backed {
+                source.get(path).copied()
             } else {
-                original.get(path).map(|(id, _, _)| *id)
+                original.get(path).map(|(id, mode, _)| (*id, *mode))
             };
-            if let Some(id) = id {
-                repo.find_blob(id)?;
+            if let Some((id, mode)) = value {
+                let blob = repo.find_blob(id)?;
+                if mode == Mode::SYMLINK {
+                    worktree::validate_symlink(&blob.data)?;
+                }
             }
         }
     }
@@ -198,11 +203,11 @@ pub fn restore(
             if tree_backed
                 && !source.contains_key(path)
                 && matches!(
-                    worktree::classify(&root, path)?,
+                    confined.classify(path)?,
                     worktree::Entry::File { .. } | worktree::Entry::Symlink(_)
                 )
             {
-                worktree::remove_and_prune(&root, path)?;
+                confined.remove_and_prune(path)?;
             }
         }
         for path in &selected {
@@ -212,10 +217,10 @@ pub fn restore(
                 original.get(path).map(|(id, mode, _)| (*id, *mode))
             };
             if let Some((id, mode)) = value {
-                if matches!(worktree::classify(&root, path)?, worktree::Entry::Dir) {
-                    std::fs::remove_dir(root.join(path))?;
+                if matches!(confined.classify(path)?, worktree::Entry::Dir) {
+                    confined.remove_dir(path)?;
                 }
-                let stat = worktree::write_blob(repo, &root, path, id, mode)?;
+                let stat = confined.write_blob(repo, path, id, mode)?;
                 if (options.staged || options.source.is_none())
                     && let Ok(position) = index.entry_index_by_path(path.as_str().into())
                 {

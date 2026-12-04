@@ -76,6 +76,31 @@ over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
 
+`hgit checkout` treats tree entries as untrusted. It refuses a commit whose
+tree has an empty, absolute, `.`, `..` or backslash component, or a component
+that names `.git` (case-insensitive, so `.git/hooks` cannot be planted). It
+checks the whole tree before any file changes. Checkout and restore walk parent
+directories using no-follow directory handles for worktree writes and removals;
+symbolic-link parents are refused, including when an ancestor is replaced before
+it is opened. On the Linux fallback, an already-open directory can be renamed
+elsewhere by a concurrent process and operations using its handle continue on
+that directory. On the Rust kernel, directory handles retain pathnames, so a
+rename is not followed for path-relative operations. Directory `fchmod` and
+`fstat` use the retained MemFs inode instead. These commands therefore require worktree parent directories to remain under the
+worktree while they run. Pruning can also act on a replacement directory at an
+old name if another process renames directories concurrently. `hgit mv` uses
+no-follow directory handles for both rename endpoints. Concurrent writers inside
+the worktree are outside the supported trust boundary, including changes to
+staging names between identity checks and rename or cleanup. Directory walks
+require read permission on each parent as well as search permission; the Rust
+kernel does not implement search-only `O_PATH` handles. Symlink targets must be
+nonempty UTF-8, contain no NUL, and be shorter than 4096 bytes.
+Checkout and worktree restore validate selected symlink targets before removing
+worktree paths. Staging uses
+random names when entropy is available and a process ID, counter, and time
+otherwise. Safety relies on exclusive creation and identity checks, not secrecy
+of the staging name.
+
 ```sh
 cd /tmp && hgit init demo && cd demo
 echo hello > a.txt

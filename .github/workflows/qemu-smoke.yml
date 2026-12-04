@@ -22,7 +22,7 @@ jobs:
       # The build script supplies its cross prefix for an empty value.
       CROSS_COMPILE: /usr/bin/
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
           fetch-depth: 1
@@ -44,15 +44,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison clang cpio device-tree-compiler flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-unknown-linux-musl, aarch64-unknown-none-softfloat
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just
       - name: Cache Cargo
         id: cargo-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -64,7 +64,7 @@ jobs:
             qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-
       - name: Cache kernel build objects
         id: kernel-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           # The initramfs and linked kernel contain the disposable SSH host key.
           path: |
@@ -107,7 +107,7 @@ jobs:
           time just smoke-forwarding
       - name: Upload diagnostics
         if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qemu-smoke-diagnostics
           path: |

@@ -38,15 +38,22 @@ pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
         reason = "Linux open flags and mode fit in 32 bits"
     )]
     let (flags_u32, mode_u32) = (flags as u32, mode as u32);
-    let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    let Some(fd) = fds.lock().reserve_open() else {
+        return -errno::EMFILE;
+    };
+    let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
+        Ok(f) => f,
+        Err(e) => {
+            fds.lock().release_open(fd);
+            return e;
+        }
+    };
+    let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
+    fds.lock().install_open(fd, file, cloexec);
+    i64::from(fd)
 }
 
 pub fn sys_close(fd: u64) -> i64 {
@@ -372,6 +379,26 @@ pub fn sys_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64 {
     vfs::unlink_path(&abs, rmdir).map_or_else(|e| e, |()| 0)
 }
 
+pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
+    let Ok(fd) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd) else {
+        return -errno::EBADF;
+    };
+    if entry.file.status_flags.lock().fchmod_open_target().is_err() {
+        return -errno::EBADF;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "POSIX mode bits fit in u32"
+    )]
+    vfs::chmod_file(&entry.file, mode as u32).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
     let abs = match resolve_user_path(dirfd, path_va) {
         Ok(p) => p,
@@ -452,7 +479,16 @@ pub fn sys_symlinkat(target_va: u64, newdirfd: u64, linkpath_va: u64) -> i64 {
     vfs::symlink_path(&abs, &target).map_or_else(|e| e, |()| 0)
 }
 
-pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u64) -> i64 {
+pub fn sys_renameat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    if let Err(e) = kernel_core::vfs::validate_rename_flags(flags) {
+        return e;
+    }
     let old_abs = match resolve_user_path(olddirfd, oldpath_va) {
         Ok(p) => p,
         Err(e) => return e,
@@ -461,10 +497,14 @@ pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u
         Ok(p) => p,
         Err(e) => return e,
     };
-    vfs::rename_path(&old_abs, &new_abs).map_or_else(|e| e, |()| 0)
+    vfs::rename_path(&old_abs, &new_abs, flags).map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {
+    // Mounting changes the global namespace: require CAP_SYS_ADMIN.
+    if !sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
+        return -errno::EPERM;
+    }
     let Ok(target) = uaccess::read_cstr(target_va, 4096) else {
         return -errno::EFAULT;
     };
@@ -507,6 +547,9 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     let Some(entry) = table.get(old) else {
         return -errno::EBADF;
     };
+    if table.is_reserved(new) {
+        return -errno::EBUSY;
+    }
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
     table.insert_at(new, entry.file, cloexec);
     i64::from(new)
@@ -536,14 +579,15 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 .set_cloexec(fd_i32, cloexec)
                 .map_or_else(|e| e, |()| 0)
         }
-        fcntl::F_GETFL => i64::from(*entry.file.status_flags.lock()),
+        fcntl::F_GETFL => i64::from(entry.file.status_flags.lock().get()),
         fcntl::F_SETFL => {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "Linux file status flags fit in u32"
             )]
             let new_flags = arg as u32;
-            *entry.file.status_flags.lock() = new_flags;
+            let mut flags = entry.file.status_flags.lock();
+            flags.set_status_flags(new_flags);
             0
         }
         _ => 0,
@@ -574,11 +618,13 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         };
         let nonblock = i32::from_le_bytes(raw) != 0;
         let mut flags = entry.file.status_flags.lock();
-        if nonblock {
-            *flags |= open_flags::O_NONBLOCK;
+        let current = flags.get();
+        let requested = if nonblock {
+            current | open_flags::O_NONBLOCK
         } else {
-            *flags &= !open_flags::O_NONBLOCK;
-        }
+            current & !open_flags::O_NONBLOCK
+        };
+        flags.set_status_flags(requested);
         return 0;
     }
     if req == 0x5451 || req == 0x5450 {

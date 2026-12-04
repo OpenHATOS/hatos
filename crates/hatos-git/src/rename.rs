@@ -24,6 +24,7 @@ pub fn rename(
     force: bool,
 ) -> Result<()> {
     let root = workdir(repo)?;
+    let confined = worktree::Worktree::open(&root)?;
     let cwd = std::fs::canonicalize(cwd)?;
     let specs = pathspec::resolve_specs(&root, &cwd, sources)?;
     let dst = pathspec::resolve_specs(&root, &cwd, &[destination.to_path_buf()])?
@@ -147,7 +148,7 @@ pub fn rename(
         }
     }
     for (source, target, _) in &moves {
-        std::fs::rename(root.join(source), root.join(target))?;
+        confined.rename(source, target)?;
     }
     index.remove_entries(|_, path, _| remove.contains(path.to_str_lossy().as_ref()));
     for (path, (id, mode, flags, _)) in additions {

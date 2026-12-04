@@ -397,15 +397,15 @@ fn finish_node(
         return;
     };
 
-    if node.kind == DeviceKind::Memory || (depth == 2 && node.name.starts_with("memory")) {
-        push_reg_ranges(reg, parent_addr_cells, parent_size_cells, |r| {
-            info.push_memory(r);
-        });
-        return;
-    }
     if in_reserved {
         push_reg_ranges(reg, parent_addr_cells, parent_size_cells, |r| {
             info.push_reserved(r);
+        });
+        return;
+    }
+    if depth == 2 && (node.kind == DeviceKind::Memory || node.name.starts_with("memory")) {
+        push_reg_ranges(reg, parent_addr_cells, parent_size_cells, |r| {
+            info.push_memory(r);
         });
         return;
     }
@@ -659,5 +659,49 @@ mod tests {
                 size: 0x007a_0000,
             }
         );
+    }
+    #[test]
+    fn memory_typed_reserved_node_remains_reserved_for_allocator() {
+        use std::io::Write;
+        use std::process::Stdio;
+        let dts = r#"/dts-v1/; / { #address-cells = <1>; #size-cells = <1>;
+            memory@0 { device_type = "memory"; reg = <0 0x10000>; };
+            reserved-memory { #address-cells = <1>; #size-cells = <1>; ranges;
+                carveout@2000 { device_type = "memory"; reg = <0x2000 0x2000>; };
+            };
+        };"#;
+        let mut child = Command::new("dtc")
+            .args(["-I", "dts", "-O", "dtb", "-o", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(dts.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let info = parse_dtb(&output.stdout).unwrap();
+        assert_eq!(
+            info.memory(),
+            &[PhysRange {
+                base: 0,
+                size: 0x10000
+            }]
+        );
+        assert_eq!(
+            info.reserved(),
+            &[PhysRange {
+                base: 0x2000,
+                size: 0x2000
+            }]
+        );
+        let mut allocator = crate::frame::FrameAllocator::new();
+        allocator.init(info.memory(), info.reserved());
+        assert_eq!(allocator.alloc_frame(), Some(0x1000));
+        assert_eq!(allocator.alloc_frame(), Some(0x4000));
     }
 }

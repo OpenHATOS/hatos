@@ -15,7 +15,7 @@ jobs:
     # Skip forks, which cannot read SONAR_TOKEN.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # Sonar needs full history for blame and new-code detection.
       - name: Install host tools
@@ -24,10 +24,10 @@ jobs:
           sudo apt-get install -y e2fsprogs dosfstools
           mke2fs -V
           dpkg-query -W -f='${Package} ${Version}\n' e2fsprogs dosfstools
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, llvm-tools-preview
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-nextest,cargo-llvm-cov
       - name: Generate Clippy report
@@ -38,6 +38,6 @@ jobs:
         run: |
           mkdir -p build/sonar
           cargo llvm-cov nextest --profile ci --workspace --locked --lcov --output-path build/sonar/lcov.info
-      - uses: SonarSource/sonarqube-scan-action@v5
+      - uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

@@ -10,7 +10,7 @@ use crate::{
     sync::{IrqSpinLock, SpinLock},
 };
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     format,
     string::{String, ToString},
     sync::Arc,
@@ -123,10 +123,13 @@ static VFS: IrqSpinLock<Option<VfsState>> = IrqSpinLock::new(None);
 ///
 /// # Panics
 /// Panics if the embedded CPIO archive is corrupted.
-pub fn init(initramfs: &[u8], bootargs: &str) -> usize {
+pub fn init(initramfs: &[u8], bootargs: &str, prepared: Option<(MemFs, usize)>) -> usize {
     let mut state = VfsState::new();
     state.bootargs = bootargs.to_string();
-    let count = if initramfs.is_empty() {
+    let count = if let Some((root, count)) = prepared {
+        state.root = root;
+        count
+    } else if initramfs.is_empty() {
         0
     } else {
         state
@@ -180,7 +183,11 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
         ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
         ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
         ("tmpfs", "/run") => {
-            let cap = parse_tmpfs_size(data).unwrap_or(RUN_MAX_BYTES);
+            if vfs.mounted.contains(MountedFs::RUN) {
+                return Err(-errno::EBUSY);
+            }
+            let cap =
+                kernel_core::vfs::parse_tmpfs_size(data, RUN_MAX_BYTES).unwrap_or(RUN_MAX_BYTES);
             vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
             vfs.mounted.insert(MountedFs::RUN);
         }
@@ -190,19 +197,12 @@ pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
     Ok(())
 }
 
-fn parse_tmpfs_size(options: &str) -> Option<u64> {
-    for part in options.split(',') {
-        if let Some(val) = part.strip_prefix("size=") {
-            if let Some(num) = val.strip_suffix('m').or_else(|| val.strip_suffix('M')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024 * 1024);
-            }
-            if let Some(num) = val.strip_suffix('k').or_else(|| val.strip_suffix('K')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024);
-            }
-            return val.parse::<u64>().ok();
-        }
-    }
-    None
+/// Backing storage identity for an open directory descriptor.
+#[derive(Clone, Copy)]
+pub enum DirBacking {
+    MemFs(MountPoint, InodeId),
+    Data,
+    Synthetic,
 }
 
 /// Underlying open object referenced by a file descriptor.
@@ -255,6 +255,7 @@ pub enum FileObject {
         index: usize,
         stat: Stat,
         abs_path: String,
+        backing: DirBacking,
     },
     PipeRead(Arc<IrqSpinLock<Pipe>>),
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
@@ -269,7 +270,11 @@ pub enum FileObject {
 impl Drop for FileObject {
     fn drop(&mut self) {
         match self {
-            Self::MemFile { mount, ino, .. } => {
+            Self::MemFile { mount, ino, .. }
+            | Self::Dir {
+                backing: DirBacking::MemFs(mount, ino),
+                ..
+            } => {
                 if let Some(vfs) = VFS.lock().as_mut()
                     && let Some(fs) = vfs.memfs_mut(*mount)
                 {
@@ -337,7 +342,7 @@ impl Drop for FileObject {
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
     pub object: IrqSpinLock<FileObject>,
-    pub status_flags: IrqSpinLock<u32>,
+    pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
 }
@@ -347,14 +352,14 @@ impl OpenFile {
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
             object: IrqSpinLock::new(object),
-            status_flags: IrqSpinLock::new(status_flags),
+            status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
         })
     }
 
     #[must_use]
     pub fn is_nonblocking(&self) -> bool {
-        (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+        (self.status_flags.lock().get() & open_flags::O_NONBLOCK) != 0
     }
 
     /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
@@ -374,6 +379,7 @@ pub struct FdEntry {
 #[derive(Clone)]
 pub struct FdTable {
     entries: BTreeMap<i32, FdEntry>,
+    reserved: BTreeSet<i32>,
 }
 
 impl FdTable {
@@ -391,13 +397,37 @@ impl FdTable {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            reserved: BTreeSet::new(),
+        }
+    }
+
+    /// Reserve an open descriptor before performing filesystem side effects.
+    pub fn reserve_open(&mut self) -> Option<i32> {
+        let fd =
+            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+        self.reserved.insert(fd);
+        Some(fd)
+    }
+
+    pub fn release_open(&mut self, fd: i32) {
+        self.reserved.remove(&fd);
+    }
+
+    pub fn install_open(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
+        assert!(self.reserved.remove(&fd));
+        self.entries.insert(fd, FdEntry { file, cloexec });
+    }
+
+    pub fn is_reserved(&self, fd: i32) -> bool {
+        self.reserved.contains(&fd)
     }
 
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
-        while self.entries.contains_key(&fd) {
+        while self.entries.contains_key(&fd) || self.reserved.contains(&fd) {
             fd += 1;
         }
         self.entries.insert(fd, FdEntry { file, cloexec });
@@ -437,7 +467,10 @@ impl FdTable {
     /// Clone table for `fork()`. Shared `Arc<OpenFile>` handles naturally track open-file-description lifetime.
     #[must_use]
     pub fn fork_clone(&self) -> Self {
-        self.clone()
+        Self {
+            entries: self.entries.clone(),
+            reserved: BTreeSet::new(),
+        }
     }
 }
 
@@ -556,7 +589,10 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
                     existing
                 }
                 Err(e) if e == -errno::ENOENT && create => {
-                    fs.create_file(sub, mode & 0o777, false)?
+                    let ino = fs.create_file(sub, mode & 0o777, false)?;
+                    let cred = sched::current_cred();
+                    fs.set_created_owner(ino, cred.euid, cred.egid);
+                    ino
                 }
                 Err(err) => return Err(err),
             };
@@ -583,12 +619,14 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             }
             if kind_is_dir {
                 let entries = fs.readdir(ino)?;
+                fs.retain(ino);
                 return Ok(OpenFile::new(
                     FileObject::Dir {
                         entries,
                         index: 0,
                         stat,
                         abs_path: abs_path.to_string(),
+                        backing: DirBacking::MemFs(mount, ino),
                     },
                     flags,
                 ));
@@ -655,6 +693,7 @@ fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>
                 index: 0,
                 stat,
                 abs_path: abs_path.to_string(),
+                backing: DirBacking::Data,
             },
             flags,
         ));
@@ -848,6 +887,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -876,6 +916,7 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 index: 0,
                 stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -1105,6 +1146,7 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
                 index: 0,
                 stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
                 abs_path: abs_path.to_string(),
+                backing: DirBacking::Synthetic,
             },
             flags,
         ));
@@ -1285,6 +1327,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1315,6 +1358,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1389,6 +1433,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     index: 0,
                     stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
                     abs_path: abs_path.to_string(),
+                    backing: DirBacking::Synthetic,
                 },
                 flags,
             ))
@@ -1400,7 +1445,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
             Ok(OpenFile::new(FileObject::Evdev { index: 1 }, flags))
         }
         "/ptmx" => Ok(OpenFile::new(
-            FileObject::PtyMaster(ipc::pty::alloc_pty()),
+            FileObject::PtyMaster(ipc::pty::alloc_pty()?),
             flags,
         )),
         other => {
@@ -1752,16 +1797,19 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.create_symlink(sub, target).map(|_| ())
+    let ino = fs.create_symlink(sub, target)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Rename/move an entry within the same mount (`renameat` / `renameat2`).
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
-pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
+pub fn rename_path(old_abs: &str, new_abs: &str, flags: u64) -> Result<(), i64> {
     if let (Some(old_rel), Some(new_rel)) = (strip_data_path(old_abs), strip_data_path(new_abs)) {
-        return drivers::sdhost::rename(old_rel, new_rel);
+        return drivers::sdhost::rename(old_rel, new_rel, flags);
     }
     if strip_data_path(old_abs).is_some() || strip_data_path(new_abs).is_some() {
         return Err(-errno::EINVAL);
@@ -1774,7 +1822,7 @@ pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
         return Err(-errno::EINVAL);
     }
     let fs = vfs.memfs_mut(old_m).ok_or(-errno::EACCES)?;
-    fs.rename(old_sub, new_sub)
+    fs.rename_with_flags(old_sub, new_sub, flags)
 }
 
 /// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).
@@ -1823,7 +1871,10 @@ pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
         return Ok(());
     }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.mkdir(sub, mode).map(|_| ())
+    let ino = fs.mkdir(sub, mode)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Create a Unix socket node at normalized `abs_path`.
@@ -1836,7 +1887,11 @@ pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
     match fs.create_socket(sub, 0o700) {
-        Ok(_) => Ok(()),
+        Ok(ino) => {
+            let cred = sched::current_cred();
+            fs.set_created_owner(ino, cred.euid, cred.egid);
+            Ok(())
+        }
         Err(e) if e == -errno::EEXIST => Err(-errno::EADDRINUSE),
         Err(err) => Err(err),
     }
@@ -1861,6 +1916,31 @@ pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
     Ok(())
 }
 
+/// Update permissions of an open memory file using its inode identity.
+///
+/// # Errors
+/// Returns an error for unsupported file types or missing filesystem state.
+pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
+    let object = file.object.lock();
+    match &*object {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::MemFs(mount, ino),
+            ..
+        } => {
+            let mut guard = VFS.lock();
+            let fs = guard
+                .as_mut()
+                .and_then(|vfs| vfs.memfs_mut(*mount))
+                .ok_or(-errno::ENOENT)?;
+            fs.chmod(*ino, mode, &sched::current_cred())
+        }
+        FileObject::FatFile { .. } => Ok(()),
+        // FAT32 (/data) and synthetic directories have no mutable POSIX mode bits.
+        _ => Err(-errno::EINVAL),
+    }
+}
+
 /// Update permissions on a normalized path (`fchmodat`).
 ///
 /// # Errors
@@ -1875,7 +1955,7 @@ pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
     let (mount, sub) = vfs.classify(abs_path);
     if let Some(fs) = vfs.memfs_mut(mount) {
         let ino = fs.lookup(sub)?;
-        fs.chmod(ino, mode);
+        fs.chmod(ino, mode, &sched::current_cred())?;
     }
     Ok(())
 }
@@ -2151,7 +2231,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
             Ok(st)
         }
-        FileObject::MemFile { mount, ino, .. } => {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::MemFs(mount, ino),
+            ..
+        } => {
             let guard = VFS.lock();
             let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;

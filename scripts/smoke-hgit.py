@@ -105,8 +105,9 @@ try:
     ident = 'export GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@t; '
     # Everyday commands.
     run(ident + 'rm -rf /tmp/e && mkdir /tmp/e && cd /tmp/e && hgit init >/dev/null'
-        ' && echo one > a.txt && echo keep > b.txt && echo dir > c.txt && hgit add . && hgit commit -m first')
+        ' && echo one > a.txt && echo keep > b.txt && echo dir > c.txt && echo script > executable && chmod +x executable && hgit add . && hgit commit -m first')
     prefix = ident + 'cd /tmp/e && '
+    run(prefix + 'rm executable && hgit restore executable && test "$(stat -c %a executable)" = 755')
     assert run(prefix + 'echo two > a.txt && hgit restore a.txt && cat a.txt') == 'one\n'
     expect(run(prefix + 'hgit rm b.txt && hgit status'), 'D  b.txt')
     run(prefix + 'hgit mv c.txt d.txt')

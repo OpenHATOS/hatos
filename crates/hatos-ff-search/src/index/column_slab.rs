@@ -82,7 +82,8 @@ impl ColumnSlab {
     }
 
     #[inline]
-    pub fn as_mut_ptr(&mut self) -> *mut u64 {
+    // HATOS: Expose the allocation address without manufacturing an exclusive borrow.
+    pub fn as_ptr(&self) -> *mut u64 {
         self.ptr
     }
 

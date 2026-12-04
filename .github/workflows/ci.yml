@@ -12,18 +12,18 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y device-tree-compiler e2fsprogs dosfstools
           mke2fs -V
           dpkg-query -W -f='${Package} ${Version}\n' e2fsprogs dosfstools
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
           targets: aarch64-unknown-none-softfloat
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just,cargo-nextest,cargo-deny
       - name: Check workspace

@@ -59,8 +59,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
         nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
         nr::SYMLINKAT => fs::sys_symlinkat(args[0], args[1], args[2]),
-        nr::RENAMEAT | nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3]),
+        nr::RENAMEAT => fs::sys_renameat(args[0], args[1], args[2], args[3], 0),
+        nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3], args[4]),
         nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
+        nr::FCHMOD => fs::sys_fchmod(args[0], args[1]),
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
@@ -124,11 +126,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
-        nr::GETRANDOM => sys_getrandom(args[0], args[1]),
+        nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
         nr::UMASK => 0o022,
         nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
-        nr::FCHMOD
-        | nr::FCHOWN
+        nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
         | nr::PRCTL
@@ -244,7 +245,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().munmap(addr, len);
+        return vm.lock().munmap(addr, len).map_or_else(|e| e, |()| 0);
     }
     0
 }
@@ -260,7 +261,10 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().mprotect(addr, len, prot);
+        return vm
+            .lock()
+            .mprotect(addr, len, prot)
+            .map_or_else(|e| e, |()| 0);
     }
     0
 }
@@ -680,10 +684,30 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
     uaccess::write_pod(tp_va, &ts).map_or_else(|e| e, |()| 0)
 }
 
-fn sys_getrandom(buf_va: u64, len: u64) -> i64 {
+fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
+    use kernel_core::retry::{RandomFillError, fill_with_retry, valid_random_flags, wait_until};
+    if !valid_random_flags(flags) {
+        return -errno::EINVAL;
+    }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
-    drivers::rng::fill_bytes(&mut tmp);
+    let result = fill_with_retry(&mut tmp, flags, drivers::rng::fill_bytes, || {
+        let deadline = drivers::timer::uptime_ns().saturating_add(2_000_000);
+        wait_until(
+            deadline,
+            drivers::timer::uptime_ns,
+            || {
+                sched::check_pending_signals();
+                sched::has_interrupting_signal()
+            },
+            sched::sleep_ns,
+        )
+    });
+    match result {
+        Err(RandomFillError::Again(e)) => return e,
+        Err(RandomFillError::Interrupted) => return -errno::EINTR,
+        Ok(()) => {}
+    }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))
 }
