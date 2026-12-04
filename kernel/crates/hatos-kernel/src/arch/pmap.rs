@@ -99,6 +99,11 @@ impl PageTable {
 
     /// Check the effective EL0 write permission in the installed leaf descriptor.
     pub fn user_write_permitted(&self, va: u64) -> bool {
+        self.user_access_permitted(va, true, false)
+    }
+
+    /// Check the installed leaf for the requested EL0 access.
+    pub fn user_access_permitted(&self, va: u64, write: bool, execute: bool) -> bool {
         let l1 = table_ref(self.root_pa)[((va >> 30) & 0x1ff) as usize];
         if l1 & 3 != 3 {
             return false;
@@ -108,7 +113,7 @@ impl PageTable {
             return false;
         }
         let leaf = table_ref(l2 & ADDR_MASK)[((va >> 12) & 0x1ff) as usize];
-        leaf & 3 == 3 && (leaf >> 6) & 3 == 1
+        kernel_core::pmap::leaf_permits_access(leaf, write, execute)
     }
 
     /// Unmap one 4 KiB user virtual page `va` and return its physical address if mapped.

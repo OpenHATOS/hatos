@@ -339,6 +339,11 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
+- During a moving `mremap`, destination leaves are staged in the reserved
+  destination range before the move commits. Sibling threads can observe those
+  leaves, and writes through copied leaves modify the same source frames even if
+  a later allocation fails and the move rolls back. Fixed destinations can
+  replace existing mappings during this staging interval.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM

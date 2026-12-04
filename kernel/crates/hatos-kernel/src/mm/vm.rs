@@ -126,6 +126,14 @@ impl VmSpace {
         Some(child)
     }
 
+    /// Recheck a leaf after synchronizing with concurrent VM updates.
+    pub fn retry_user_fault(&mut self, va: u64, write: bool, execute: bool) -> bool {
+        if write && self.resolve_cow_fault(va) {
+            return true;
+        }
+        self.page_table.user_access_permitted(va, write, execute)
+    }
+
     /// Resolve a Copy-on-Write write permission fault at `fault_va`.
     ///
     /// Returns `true` if the faulting page was a writable `CoW` page and has now been
@@ -235,6 +243,8 @@ impl VmSpace {
         let mut page = align_down(start_va);
         let end = align_up(start_va.checked_add(len)?);
         let mut changed: Vec<(u64, Option<VmPage>)> = Vec::new();
+        let count = usize::try_from((end - page) / PAGE_SIZE as u64).ok()?;
+        changed.try_reserve(count).ok()?;
         while page < end {
             let previous = self.pages.get(&page).copied();
             if self.ensure_page(page, flags).is_none() {
@@ -703,8 +713,18 @@ impl VmSpace {
             return Err(-errno::EINVAL);
         }
 
-        // Stage PTEs while retaining both sets of metadata and frame references.
+        // Staged leaves are visible to siblings; writes to copied leaves affect the source frame.
         let mut staged: Vec<(u64, Option<VmPage>, Option<VmPage>, bool)> = Vec::new();
+        let copied_len = old_len.min(new_len);
+        let source_count = self.pages.range(old_addr..old_addr + copied_len).count();
+        let destination_count = self.pages.range(dst_base..dst_end).count();
+        let growth_count =
+            usize::try_from((new_len - copied_len) / page_sz).map_err(|_| -errno::ENOMEM)?;
+        let capacity = source_count
+            .checked_add(destination_count)
+            .and_then(|n| n.checked_add(growth_count))
+            .ok_or(-errno::ENOMEM)?;
+        staged.try_reserve(capacity).map_err(|_| -errno::ENOMEM)?;
         let mut off = 0;
         while off < new_len {
             let dst = dst_base + off;
@@ -740,7 +760,9 @@ impl VmSpace {
             } else if previous.is_some() {
                 // Defer holes until commit, keeping the old table available for rollback.
             }
-            staged.push((dst, previous, next, allocated));
+            if previous.is_some() || next.is_some() {
+                staged.push((dst, previous, next, allocated));
+            }
             off += page_sz;
         }
         for (dst, previous, next, _) in staged {

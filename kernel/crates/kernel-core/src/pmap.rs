@@ -28,6 +28,22 @@ pub const fn user_write_permitted(user: bool, read: bool, write: bool, cow: bool
     user && read && write && !cow
 }
 
+/// Whether the installed leaf permits an EL0 access.
+#[must_use]
+pub const fn leaf_permits_access(leaf: u64, write: bool, execute: bool) -> bool {
+    let ap = (leaf >> 6) & 3;
+    leaf & 3 == 3
+        && (ap == 1 || ap == 3)
+        && (!write || ap == 1)
+        && (!execute || leaf & (1 << 54) == 0)
+}
+
+/// Translation and permission aborts can race a leaf replacement.
+#[must_use]
+pub const fn retryable_abort(status: u64, address: u64, user_limit: u64) -> bool {
+    address < user_limit && ((status >= 4 && status <= 7) || (status >= 12 && status <= 15))
+}
+
 /// Shared owned frames must remain read-only in hardware until privatized.
 #[must_use]
 pub const fn needs_cow(owned: bool, shared: bool, cow: bool) -> bool {
@@ -63,6 +79,23 @@ mod tests {
         assert!(!user_write_permitted(true, true, false, false));
         assert!(!user_write_permitted(true, true, true, true));
         assert!(!user_write_permitted(false, true, true, false));
+    }
+
+    #[test]
+    fn retry_checks_access_and_fault_type() {
+        let rw = 3 | (1 << 6);
+        let ro = 3 | (3 << 6);
+        assert!(leaf_permits_access(rw, true, false));
+        assert!(leaf_permits_access(ro, false, false));
+        assert!(!leaf_permits_access(ro, true, false));
+        assert!(!leaf_permits_access(rw | (1 << 54), false, true));
+        assert!(leaf_permits_access(ro, false, true));
+        assert!(!leaf_permits_access(0, false, false));
+        assert!(!leaf_permits_access(3, false, false));
+        assert!(retryable_abort(4, 1, 100));
+        assert!(retryable_abort(15, 1, 100));
+        assert!(!retryable_abort(8, 1, 100));
+        assert!(!retryable_abort(4, 100, 100));
     }
 
     #[test]

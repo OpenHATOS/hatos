@@ -240,13 +240,13 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a Copy-on-Write write fault in the current task's user address space.
+/// Synchronize with VM updates and recheck a faulting user access.
 #[must_use]
-pub fn handle_cow_fault(fault_va: u64) -> bool {
+pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> bool {
     let Some(vm) = current_vm() else {
         return false;
     };
-    vm.lock().resolve_cow_fault(fault_va)
+    vm.lock().retry_user_fault(fault_va, write, execute)
 }
 
 /// Clone the current task's `FdTable` handle without holding the scheduler lock.
