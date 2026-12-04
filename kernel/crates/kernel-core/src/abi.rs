@@ -29,7 +29,9 @@ pub mod errno {
     pub const ESPIPE: i64 = 29;
     pub const EROFS: i64 = 30;
     pub const EPIPE: i64 = 32;
+    pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;

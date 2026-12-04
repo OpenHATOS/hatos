@@ -20,6 +20,9 @@ pub struct Ext4Volume {
 impl Ext4Volume {
     pub(super) fn mount(minor: u8, read_only: bool, data: &str) -> Result<Arc<Self>, i64> {
         let options = MountOptions::parse(read_only, data).map_err(Error::errno)?;
+        if !options.read_only {
+            return Err(-errno::EROFS);
+        }
         let device = sdhost::claim_ext4(minor)?;
         let fs = Ext4Fs::mount(device, options).map_err(|error| {
             crate::kprintln!("ext4: mmcblk0p{minor}: {error}");

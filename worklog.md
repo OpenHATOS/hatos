@@ -2128,3 +2128,9 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - The host tests recovered a checksummed inode-table update to identical bytes through Rust and e2fsprogs. They also checked the full 256-block reservation across descriptor boundaries, recovery and upgrade of a plain journal, and ordered-data and commit-flush failures.
 - All 35 sector-cut positions for a single-block transaction recovered either the old or committed block, followed by a clean `e2fsck -fn`. The QEMU read-only ext4, dirty-root handoff, degraded storage and failed-root recovery scenarios passed. `just check` and the final kernel checks passed.
 - The journal writer is exercised in kernel-core fixtures. Ext4 mutation and VFS sync still need to call it before read/write SD mounts can be enabled.
+
+### 2026-12-04 — journalled ext4 allocation and file creation
+
+- Connected writable kernel-core mounts to the journal writer. Mounting and unmounting manage the ext4 recovery anchor. Reads of inode tables, extent blocks, and directory blocks see staged metadata. File data is written to its home blocks before the journal commit.
+- Added checksummed block and inode allocation for flex block groups. File and directory creation, inline and block-backed symlinks, mode changes, sparse writes, conversion of unwritten extents, and depth-one extent growth pass host tests. The QEMU VFS still keeps ext4 mounts read-only while the remaining namespace operations are implemented.
+- Tested a durable sync followed by a simulated hard stop, a multi-group 6 MiB write, directory growth, and seven cut positions surrounding the commit and checkpoint of a directory and file. Recovery produced either the old namespace or the complete committed subtree with its ordered data. e2fsprogs accepted the images.

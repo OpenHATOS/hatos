@@ -35,3 +35,15 @@ pub(super) fn verify_inode(seed: u32, raw: &[u8], extra_size: usize) -> bool {
     let crc = crc32c_raw(crc32c_raw(crc, &raw[126..130]), &[0; 2]);
     provided == crc32c_raw(crc, &raw[132..])
 }
+
+pub(super) fn seal_inode(seed: u32, raw: &mut [u8], extra_size: usize) {
+    raw[124..126].fill(0);
+    if extra_size >= 4 {
+        raw[130..132].fill(0);
+    }
+    let sum = crc32c_raw(seed, raw).to_le_bytes();
+    raw[124..126].copy_from_slice(&sum[..2]);
+    if extra_size >= 4 {
+        raw[130..132].copy_from_slice(&sum[2..]);
+    }
+}

@@ -323,6 +323,33 @@ impl Step<'_> {
         self.writer.read(dev, home, data)
     }
 
+    /// Write ordered data directly to its home block.
+    ///
+    /// # Errors
+    /// Refuses journal and staged metadata blocks, or returns the device error.
+    pub fn write_ordered(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        home: u32,
+        data: &Block,
+    ) -> Result<(), i64> {
+        if let Some(error) = self.failed {
+            return Err(error);
+        }
+        let result = if self.writer.journal.valid_home(home)
+            && self.writer.running.data(home).is_none()
+            && self.writer.deferred.iter().all(|entry| entry.home != home)
+        {
+            write_block(dev, home, data, || {})
+        } else {
+            Err(-errno::EUCLEAN)
+        };
+        if let Err(error) = result {
+            self.failed = Some(error);
+        }
+        result
+    }
+
     /// Get this step's mutable copy of a metadata block.
     ///
     /// # Errors

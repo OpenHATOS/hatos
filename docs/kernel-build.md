@@ -388,8 +388,18 @@ include:
   Deferred checkpointing retains the newest durable transaction. A commit
   or checkpoint I/O failure disables further writes through that instance.
   Kernel-core fixtures verify both Rust and e2fsprogs replay of Rust-written
-  transactions, and every sector cut through a single-block commit. Filesystem
-  mutation and VFS sync still need to call this engine.
+  transactions, and every sector cut through a single-block commit.
+
+- **Writable ext4 in kernel-core:** The HATOS profile can create files,
+  directories, and symlinks, write or extend files, and change their modes.
+  Allocation updates checksummed group descriptors, bitmaps, inodes, and
+  directory entries in one journal step. Its extent writer handles sparse and
+  unwritten extents and grows trees to depth one. The core sync and unmount
+  paths commit changes and clear the recovery flag on clean unmount. Host
+  tests check finished images with e2fsprogs and recover namespace changes
+  after interrupted commits. The running kernel still exposes ext4 as
+  read-only. Rename, unlink, truncate, orphan cleanup, and VFS integration
+  remain pending.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

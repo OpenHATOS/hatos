@@ -7,16 +7,21 @@ use hatos_fsprobe::Ext4Super;
 use crate::{
     abi::{StatFs, errno},
     block::{BlockDevice, SECTOR_SIZE, read_bytes},
-    jbd2::RecoveryError,
+    jbd2::{BLOCK_SIZE, JournalWriter, RecoveryError},
 };
 
 extern crate alloc;
 
+mod allocation;
 mod blocks;
 mod csum;
 mod dir;
+mod edit_extent;
 mod features;
 mod inode;
+mod mutation;
+
+pub use mutation::WriteTime;
 mod recovery;
 
 const MAGIC: u64 = 0xef53;
@@ -136,6 +141,7 @@ struct Geometry {
     superblock: Ext4Super,
     inode_count: u32,
     free_inodes: u32,
+    first_ino: u32,
     free_blocks: u64,
     reserved_blocks: u64,
 }
@@ -189,6 +195,7 @@ impl Geometry {
             superblock: sb,
             inode_count,
             free_inodes,
+            first_ino: le32(raw, 84).max(11),
             free_blocks,
             reserved_blocks,
         })
@@ -203,6 +210,8 @@ impl Geometry {
 #[derive(Debug)]
 struct Group {
     inode_table: u64,
+    block_bitmap: u64,
+    inode_bitmap: u64,
 }
 
 /// An ext4 filesystem with validated superblock and group descriptors.
@@ -211,22 +220,30 @@ pub struct Ext4Fs<D> {
     geometry: Geometry,
     groups: Vec<Group>,
     seed: u32,
+    writer: Option<JournalWriter>,
+    write_error: Option<i64>,
+    reserved: Vec<core::ops::Range<u32>>,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
-    /// Validate a partition and prepare it for read-only access.
+    /// Validate a partition and prepare it for filesystem access.
     ///
     /// # Errors
     /// Returns an error on unreadable or invalid metadata, unsupported features,
-    /// journal recovery failure, or a read/write request.
+    /// journal recovery failure, or unsupported writable geometry.
     pub fn mount(mut device: D, options: MountOptions) -> Result<Self, Error> {
         let mut raw = [0; 1024];
         read_exact(&mut device, SUPER_OFFSET, &mut raw)?;
         let geometry = Geometry::read(&raw, device.sector_count(), options)?;
         let recover =
             geometry.superblock.incompat & features::INCOMPAT_RECOVER != 0 && !options.no_recovery;
-        if recover && device.read_only() {
-            return Err(Error::ReplayRequiresWrites);
+        if device.read_only() {
+            if !options.read_only {
+                return Err(Error::ReadOnly);
+            }
+            if recover {
+                return Err(Error::ReplayRequiresWrites);
+            }
         }
         let seed = csum::fs_seed(&geometry.superblock.uuid);
         let groups = read_groups(&mut device, &geometry, seed)?;
@@ -235,9 +252,15 @@ impl<D: BlockDevice> Ext4Fs<D> {
             geometry,
             groups,
             seed,
+            writer: None,
+            write_error: None,
+            reserved: Vec::new(),
         };
         if recover {
             fs.recover(options)?;
+        }
+        if !options.read_only {
+            fs.begin_writable(options)?;
         }
         Ok(fs)
     }
@@ -263,8 +286,35 @@ impl<D: BlockDevice> Ext4Fs<D> {
             f_ffree: u64::from(self.geometry.free_inodes),
             f_namelen: 255,
             f_frsize: u64::from(sb.block_size),
-            f_flags: 1,
+            f_flags: u64::from(self.writer.is_none() || self.write_error.is_some()),
             ..StatFs::default()
+        }
+    }
+
+    fn read_metadata(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), Error> {
+        if let Some(writer) = &self.writer {
+            let block =
+                u32::try_from(offset / BLOCK_SIZE as u64).map_err(|_| Error::Io(-errno::EIO))?;
+            let within =
+                usize::try_from(offset % BLOCK_SIZE as u64).map_err(|_| Error::Io(-errno::EIO))?;
+            if within == 0
+                && let Ok(output) = <&mut [u8; BLOCK_SIZE]>::try_from(&mut *dst)
+            {
+                return writer
+                    .read(&mut self.device, block, output)
+                    .map_err(Error::Io);
+            }
+            let mut raw = [0; BLOCK_SIZE];
+            writer
+                .read(&mut self.device, block, &mut raw)
+                .map_err(Error::Io)?;
+            let bytes = raw
+                .get(within..within + dst.len())
+                .ok_or(Error::Io(-errno::EIO))?;
+            dst.copy_from_slice(bytes);
+            Ok(())
+        } else {
+            read_exact(&mut self.device, offset, dst)
         }
     }
 
@@ -319,7 +369,11 @@ fn read_groups<D: BlockDevice>(
         {
             return Err(Error::Corrupt("group descriptor", group));
         }
-        result.push(Group { inode_table });
+        result.push(Group {
+            inode_table,
+            block_bitmap,
+            inode_bitmap,
+        });
     }
     Ok(result)
 }
@@ -342,4 +396,12 @@ fn le32(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+fn put16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
