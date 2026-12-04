@@ -2720,6 +2720,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-otel"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-rg"
 version = "0.1.0"
 dependencies = [
