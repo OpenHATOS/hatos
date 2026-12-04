@@ -1438,3 +1438,285 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - The host Wayland integration test starts the actual compositor protocol implementation, checks a shared RGB565 presentation, and sends evdev navigation through the compositor to the launch socket. UI line coverage measured 96.10%, including 90.61% in Wayland. `just check-no-c` compiled no C.
 - The Rust QEMU GUI smoke passed. Linux QEMU completed all three launcher workloads, including Files and Notes resume, but the first comparison rejected excess mint title pixels in three roles. Reducing the non-Console title from 32 to 29 px brought the headless Files sample from 506 to 418 mint pixels versus 285 in the saved baseline. The header and existing thresholds kept their dimensions and values.
 - Iced removed the temporary GPL-3.0-only package exceptions. Its tiny-skia dependency uses softbuffer's KMS feature to keep the Rust Wayland backend available for static guest linking. Rendering uses application-owned memory and converts only damaged regions to RGB565.
+
+## 2026-12-04 09:10 EST — Planning milestone: SD-card root plans, revisions 4–8 (owner decisions and five Sol reviews)
+
+Raw material for the blog series: how the SD-card-root plan (plan 1) and its
+prerequisite Rust-kernel storage plan (plan 1a) went from the Rust-kernel
+re-plan (revision 3, `371f7dc`) to the approved revision 8 (`5020202`). Only
+`docs/superpowers/` changed in these revisions; this entry is the single place
+the history reaches `worklog.md` (the plan rulings say to add it with PR A's
+first commit).
+
+**Owner decisions (2026-12-04):**
+
+- D1 a full ext4 journal in the Rust kernel (jbd2 replay and write, `metadata_csum`/crc32c), no no-journal format; D2 the root mounts read-only on both kernels;
+  D3 swap is in plan 1a; D4 (follows) dynamic loading and file-backed `mmap` stay future work; D5 a minimal initramfs (`hatos-init`, recovery console, coreutils applets) with the full system only on the SD root;
+  D6 use a physical SD card for HATOS, with a guarded `flash` and no agent ever running it without the owner's go-ahead in the session;
+  D7 the card's FAT partition boots the HATOS kernel by default (`HATOS_PI_KERNEL8=hatos`, `hatos.root=LABEL=hatos-root`), `uartboot` stays available for the bench.
+
+**Review rounds (codex gpt-6.2-sol against the plan text, five rounds):**
+
+- Rev 4 (`56bc7a4`): owner decisions plus the first review of rev 3 (5 critical, 13 important, 2 minor).
+- Rev 5 (`1545f84`): D7 and the second review. Findings applied: C2 repair on a staged clone published with one atomic `rename(2)` (no state file, no resume);
+  C3 a persistence contract (a torn 512-byte sector, the ext4 primary superblock anchored in sectors 2 and 3, detected and repaired by `sd-fsck`, never automatically);
+  C4 a loop-device `flash` self-test; C5 one owner per partition in the block layer; I4 a storage failure keeps the session running degraded instead of isolating `console.target` (the Rust kernel has no framebuffer text console);
+  I9 one build lock (exclusive for builders, shared for launch handshakes) and a per-kernel `generation` id; I13 host tools in CI.
+- Rev 6 (`126d775`): third review. C1 a disposable guest is proven by the `hatos.disposable_vm=1` command-line token (the Rust procfs has no `/proc/1/cmdline`); C3 `sd-fsck` has exactly one repair command, `e2fsck -f -y`, because preen mode does not fall back to a backup superblock; I3 one journal replay policy (any subset of `revoke` and `csum_v3`) instead of exact masks; I9 an SD launch compares the image's p1 `generation` with the kernel artifacts'.
+- Rev 7 (`f498a4f`): fourth review. I2 the Linux → Rust replay gate is a journal the host appends with e2fsprogs's journal writer (`debugfs` `jo`/`jw`/`jc`); Important 3 the rollback publication (`link` to `.pre-fsck.new-<pid>`, then rename over `.pre-fsck`) so no crash or failed call loses the older rollback; Ruling 26 a kernel handoff on one fixture is an ordinary `hatos-image build` update.
+- Rev 8 (`5020202`): fifth review. One `jo -c` session with exactly two `jw` commands (the second `-b X -r Y`) gives exactly two commit blocks; `probe --p1-only` so a torn p4 cannot hide the generation; `--check` never finalizes or touches a rollback; fixtures carry a `generation` file. A sixth look found one more string: the interrupted-publication diagnostic must name the recipe `just sd-fsck-rollback`, and the review loop stopped there at its cap with the plan approved at `5020202` plus that ruling.
+
+**Risks the plans accept** (each ruling states its cost if wrong): initramfs-only workflows need the separate full test initramfs (Ruling 1); a repair needs free space for the clone when the host cannot reflink (5); a storage failure may go unnoticed beyond the banner and the journal line (8); a Rust GUI VM is stopped with SIGTERM and may lose the last seconds of work (11); a Pi without the UART bridge shows a blank screen when the root cannot be mounted (16); a second Rust kernel build per build for `Image-sdroot` (17); a launch waits while a build runs (19); a hand-copied `hatos.disposable_vm=1` could run `kill(-1)` on a Pi (20); the interchange journal is encoded by e2fsprogs, not by Linux's jbd2 (24); after a crash between the two publication renames `.pre-fsck` names the older original until the next run (25).
+
+---
+
+## 2026-12-04 09:15 EST — Task 1: `hatos-fsprobe` and the host SD image builder `hatos-image`
+
+First code of PR A (the host SD image builder; no boot behavior changes).
+
+- **Crates.** `hatos-fsprobe` (no dependencies, C-free, guest-safe): `crc32c`, `Ext4Super::parse` with `checksum_ok`, `ext4_journal_incompat` (follows inode 8's first extent and verifies the journal checksum for `csum_v2`/`csum_v3`), `fat_label`, `swap_label`. `hatos-image` (host-only, `fatfs`, `libc`, `sha2`, `tempfile`): MBR layout, swap header, FAT32 boot volume, pinned `mke2fs` volumes with a `debugfs` ownership pass and verification, `F_OFD_SETLK` image lock, `decide`/`install` (updates write p1–p3 only), staged `fsck` with atomic publish, and the CLI. `scripts/build-qemu.sh` excludes `hatos-image` from the guest build; `hatos-fsprobe` joins `just check-no-c`; CI installs `e2fsprogs dosfstools` and logs `mke2fs -V` and the package versions.
+- **Layout.** Image 32 GiB (34,359,738,368 bytes), MBR, from LBA 2048: p1 FAT32 `HATOS-BOOT` 524,288 sectors; p2 ext4 `hatos-root` 16,777,216; p3 swap `hatos-swap` 2,097,152; p4 ext4 `hatos-data` from LBA 19,400,704 to exactly 60,817,408 (41,416,704 sectors = 31,138,512,896 bytes ends at 29 GiB, a multiple of 4096).
+- **Host tools found.** e2fsprogs 1.47.4 (6-Mar-2025) on Fedora 45. Observed superblock masks, read back through `hatos-fsprobe` for a 16 MiB fixture and for the full-size p2 (8 GiB) and p4 (31,138,512,896 − 19,400,704×512 bytes) slots made as sparse files with `-J size=64`: compat `0x0C`, incompat `0x242`, ro_compat `0x46B`, fresh journal incompat `0x0`. The full-size volumes take well under a second each (sparse files, `lazy_itable_init=0`).
+- **Discoveries.**
+  - The pinned `config/mke2fs.conf` needs `default_mntopts = ""` (a bare `default_mntopts =` is a syntax error) and a non-empty `[fs_types] hatos` block, else mke2fs warns that the type is undefined. With `-O none,<features>` and `-T hatos` the masks are exact.
+  - Stock `mke2fs -t ext4` on this host enables `64bit`; the pinned profile does not (`auto_64-bit_support = 0`), which is why p4 passes the Rust mount policy.
+  - `mke2fs -d` copies the host's `security.selinux` extended attribute (the staging directory's `user_home_t` label) into the image; the ownership pass removes it with `debugfs ea_rm`. `-d` also records the staging files' host uid (1000), so every entry's owner and mode is set with `debugfs sif` and then verified with `debugfs stat` (it exits 0 even when a command fails, so the output is parsed).
+  - `fatfs` 0.3.6 writes a created directory's `.` and `..` entries with long-name entries in front; `fsck.fat` (dosfstools 4.2) rejects it. `write_fat32` therefore takes plain names only for now; a subdirectory (Pi `overlays/`) is a later task's problem. Flat volumes pass `fsck.fat -n`.
+  - Real `e2fsck 1.47.4 -f -y` on a p4 whose primary superblock is torn between sectors 2 and 3, over a journal holding a committed `debugfs jo -c`/`jw`/`jc` transaction, falls back to the group-1 backup superblock **and replays the journal**: the journaled block survives and p4 probes `Clean` (`fsck_default_repairs_a_torn_primary_with_an_outstanding_journal` passes). The plan's "if e2fsck clears the journal, tell the owner" branch did not trigger. The test journals a free data block rather than a directory block, because e2fsck would rewrite a replaced directory block into something else and the block would no longer prove replay.
+  - `debugfs jo -c` then `jw -b Y` and `jw -b X -r Y` then `jc` gives exactly two `type 2 (commit block)` lines, a revoke table, journal incompat `0x11` and p4 state `NeedsRecovery`; `corrupt-for-test --debugfs-script` applies it to a bounded copy of p4 and writes back only p4.
+  - The slow repair tests were dominated by debug-build SHA-256 of whole fixtures; the workspace now sets `opt-level = 3` for `sha2` in the dev profile, and the full 89-test run dropped from 43 s to about 4 s.
+- **Tests.** 15 in `hatos-fsprobe`, 74 in `hatos-image` (positive, negative and robustness modules) covering every test the plan names, plus CLI, sparse-helper and identity-check cases. Controller ruling applied: the pending-publication diagnostic says `just sd-fsck-rollback`.
+- **Ideas / later.** `hatos-image` takes no lock for `probe` and `extract` (read-only); a smoke that must exclude a running VM should use `lock`. Hashing an 8 GiB root takes seconds; `ranges_equal` skips regions that both files report as holes, which is how `fsck` step 5 stays cheap on a 32 GiB image.
+- **Coverage (`just coverage`, new lines):** `hatos-fsprobe` 168 of 190 lines (88.4%), `hatos-image` 1,706 of 1,843 (92.6%) from `build/sonar/lcov.info`, which counts the crates' test code too (every new line is new in this branch). The uncovered `hatos-fsprobe` lines are mostly the `const fn` that builds the CRC table, which runs at compile time. SonarCloud's own new-code figure is checked on the pull request with `gh pr checks`.
+- **Guest builds.** `just build-rust-kernel` succeeds. `just build-linux` compiles the guest userspace workspace (`--exclude hatos-image`; `hatos-fsprobe` builds for musl, `hatos-image` is not compiled) and then stops at `make allnoconfig` because the `linux/` submodule is not checked out in this worktree (`git submodule status` shows `-c75c928...`); the Linux kernel itself was not built here.
+
+---
+
+## 2026-12-04 — Task 1 fix round 1: review findings on `hatos-image`
+
+The task review (codex gpt-6.2-sol) of commit `cbf6ede` found two Critical and nine Important problems. This entry corrects and extends the "Task 1" entry above; nothing earlier is edited.
+
+- **Extraction could destroy the image (C1).** `extract_range` truncated its output before checking the source length, and fsck staged through predictable names, so `--out <image>` or a hard link planted at `<image>.fsck-<pid>.p4` truncated the live image without its lock (and broke `--check`'s no-write promise). Now the bounds check comes first, staging copies are created with `create_new` (mode 0600; an existing name or planted link is an error, and the run's own leftover names are unlinked first), and the CLI `extract` compares the opened output's inode with the image's and refuses aliases and non-regular files before truncating.
+- **First creation could unlink another builder's image (C2).** `open_locked` dropped its `create_new` descriptor, then locked by path; a second builder that locked the new inode first lost it when the creator's lock failed and it `remove_file`d the path. The creator now locks the descriptor it created (`lock_open_file`) and undoes a failed create only while the path still names that locked inode (`unlink_if_still_named`). The `created` flag is no longer carried across a reopen. An existing empty image is now a truncated image (refused without `--reset`), not a fresh create.
+- **Lock first, build second.** `run_build` now takes the lock and runs `decide` plus the p4 identity check before building any slot image, so a held lock or a foreign p4 costs no `mke2fs`, and the lock refusal comes before input errors. Inputs are opened once, must be regular files within their slot, and the write loop copies at most the validated length from the open handle.
+- **Checksum gate (I1).** `Ext4Super::checksum_ok` is vacuously true without `metadata_csum`, so a p4 lacking the feature passed the "valid checksum" gate. The identity check now requires `metadata_csum` and refuses with the `sd-reset` hint.
+- **Durable publication (I3).** The sequence is now `fsync(clone)`, `link`, `fsync(dir)`, `rename(clone, image)`, `fsync(dir)`, `rename(link, .pre-fsck)`, `fsync(dir)`: the rollback name is durable before the image is replaced. This departs from the plan text's single directory sync after both renames and is flagged to the controller. The README describes what each commit point leaves.
+- **Stale cleanup and pending publication (I4).** Stale staging files are locked before removal and stay locked until unlinked (including the `.p4` copy). A leftover `.pre-fsck.new-*` link is abandoned whatever pid its name carries: a publisher holds the image path's lock (the original inode before the image rename, the clone after), so a process that holds the image lock knows none is active. That fixes a reused pid hiding a rollback and a library retry ignoring its own link. A simulated crash at the image rename now leaves the staged link, as a real crash would.
+- **Fixture damage (I5).** `corrupt-for-test` locks first, then validates the locked descriptor (regular file, one name, real path from `/proc/self/fd` under `build/fixtures/`) and that p4 and the backup superblock lie inside the file.
+- **Boot partition (I6).** Nested paths such as `overlays/x.dtbo` now work: parents are created component by component and the `.`/`..` long-name entries `fatfs` 0.3.6 writes are rewritten as plain short entries after unmount (`..` of a first-level directory gets cluster 0), found by their exact four-entry pattern. `fsck.fat -n` passes on a volume with `overlays/` and `overlays/sub/`, and fails without the rewrite.
+- **Test honesty (I7, I8).** The acceptance test now starts from a zeroed `/home` directory block and verifies the clone with the real `e2fsck -fn`; the real torn-primary test journals the blocks of a real directory rename (`debugfs` has no rename, so `ln` then `unlink` on a scratch copy; the changed blocks go through `jw`) and checks the new name after the repair. Zero-length comparisons and the string-length comparison in the bad-script test were replaced with real assertions. The debugfs runners now parse the transcript for failed commands (exit status is 0 or 1 regardless).
+- **Tool gates (I9).** `make_ext4` and `fsck_real` now check `mke2fs`, `debugfs` and `e2fsck` for 1.47.x at the public entry points before changing anything (`fsck --rollback` runs no tool and skips the gate).
+- **Minor.** The host-profile test now sets a competing `MKE2FS_CONFIG` in the environment of its own nextest process and checks the volume still has the exact masks. The brief's `Cargo.toml` members edit needs no hunk: the existing `crates/*` glob already includes both crates.
+- **Verification.** `cargo nextest run --locked -p hatos-fsprobe -p hatos-image`: 111 passed (was 92); clippy `-D warnings`, `cargo fmt --check` and `just check-no-c` clean. `just coverage` new-line figures (lcov, includes test code): `hatos-fsprobe` 168/190 = 88.4%, `hatos-image` 1,971/2,112 = 93.3%.
+
+---
+
+## 2026-12-04 — Task 1 fix round 2: re-review findings on `hatos-image`
+
+The scoped re-review (codex gpt-6.2-sol) of `fc42382` left I4, I5 and I9 open and added two Important findings. This entry refines the "fix round 1" entry above; nothing earlier is edited.
+
+- **I4 (own-pid staging).** Round 1 locked dead-pid staging files before unlinking them but removed this process's own `.fsck-<pid>` and `.p4` unlocked. They are now locked first and unlinked under the lock; a leftover another open file description holds is an error ("held by another process"), and `Staging::owned` keeps the final cleanup from removing a name this run never verified as its own. A symlink or hard-link alias of the image under a staging name is just unlinked (the image lock is ours; removing a name never writes the inode).
+- **I5 (fixture bounds).** The superblock edits reach byte 2047 of p4, but only `p4.end() <= file length` was checked, and the MBR decoder accepts a two-sector p4. `corrupt-for-test` now refuses a p4 under 2048 bytes.
+- **I9 (debugfs diagnostics).** debugfs 1.47.4 exits 0 after `sif / bogus 5` and prints `sif: invalid field specifier: bogus`, which none of the parser's markers matched, so a later valid edit was copied back. The parser now also treats any non-echo line of the form `<lowercase command>: <message>` as a failure.
+- **FAT normalization.** The rewrite of fatfs's `.`/`..` entries scanned every data cluster, so a boot file whose payload began with the same 128 bytes was rewritten. It now walks the directory entries from the root and touches only the first cluster of real subdirectories. A volume too small for FAT32 (fatfs lays 16 MiB out as FAT12/16 whatever type is asked) is left alone.
+- **Fixed order.** p4 was probed in planning, before slot and list validation. `plan_locked` now only decides; `write_locked` validates every input and list, then probes p4 for an update. In `run_build` the lists and boot inputs are validated, and the three slot images built, before the probe (p4 is still never built before it).
+- **Tests.** One failing-first regression per finding: `own_pid_staging_held_by_another_description_is_not_removed`, `corrupt_for_test_refuses_a_p4_too_small_for_a_superblock`, `a_script_that_fails_one_command_then_edits_changes_nothing` (plus parser cases in `debugfs_exit_zero_does_not_hide_a_failed_command`), `fat_normalization_leaves_file_payload_clusters_alone`, `inputs_are_validated_before_p4_is_probed`. 116 tests pass.
+
+
+### 2026-12-04 — debugfs failure detection moved to stderr (corrects the I9 parser entry above)
+
+The stdout-pattern heuristic missed `Couldn't parse 'nope' for field uid.` and rejected valid `stat /` output (`crtime:` lines). On debugfs 1.47.4 command errors go to stderr and normal output to stdout; the only legitimate stderr line is the `debugfs 1.47.x (date)` banner. `run_debugfs` now fails on a nonzero exit or any other stderr line, for the ownership pass, verification and `corrupt-for-test`. Tests run real debugfs for both cases.
+
+### 2026-12-04 — debugfs fixture scripts validated against an allowlist (refines the stderr entry above)
+
+The stderr-only check of fix round 3 missed a class of failure. debugfs 1.47.4 runs `ea_rm` with no arguments, prints `ea_rm: Usage: ea_rm <file> <attrs>...` on **stdout**, exits 0 and then applies a following `sif / uid 1234`; with only the banner on stderr, `corrupt-for-test --debugfs-script` copied that partly failed result back into p4. Other stdout-only failures seen on 1.47.4: `jw -b 100` with no file (`Need a file to read blocks from.`) and `jw` before `jo` (`Journal not open.`). An indented `# comment` is not a comment to debugfs (`Command not found`); only `#` in column 1 is.
+
+Round 2 classified stdout and round 3 classified stderr; both guessed from free-form output. Now the script is checked before debugfs runs: blank lines, column-1 comments, and only `jo [-c]`, `jw [-b LIST] [-r LIST] [-c] [FILE]`, `jc` (one open/close session), `sif FILE FIELD VALUE`, `stat FILE` and `ea_rm FILE ATTR...`, each with its argument count and syntax; quotes and backslashes are refused. The commands are those the plans name (the interchange journal writer, `sif`, `stat`) plus `ea_rm` for the ownership pass. Any other line refuses the script by line number before p4 is copied. The checked text is piped to `debugfs -w -f -`, so the file cannot change between check and run. The round-3 stderr check stays as a second guard, and an allowed command's `Usage:` line on stdout is also a failure. The generated ownership and verification scripts go through the same check (debug assertion plus a test). The plan's two-transaction interchange script (`jo -c`, `jw -b Y B`, `jw -b X -r Y A`, `jc`) is still accepted and gives two commits with a revoke.
+
+### 2026-12-04 — debugfs fixture scripts normalized and post-verified (refines the allowlist entry above)
+
+The allowlist entry above still passed the user's text to debugfs after checking it, and still trusted debugfs to report what went wrong. The fifth re-review found three gaps, each confirmed with debugfs 1.47.4 on a scratch image:
+
+- **Stdout-only journal refusal.** On a p4 whose journal already holds a committed transaction, the allowed script `jo -c`, `jc`, `sif / uid 1234` prints `Journal needs recovery, will not add csums.` on **stdout** only, exits 0 and applies the `sif`. A second `jo` session in one script does the same.
+- **Long comments.** debugfs reads its command file in 8,191-byte chunks. A `#` line of 8,191 bytes followed by `sif / uid 4321` on the same line runs the `sif`: the tail is read as a new line. The allowlist skipped the whole line as a comment.
+- **Escape characters.** The allowlist refused control characters, but the ownership pass's path builder accepts an ASCII escape in a file name, and debugfs takes it; the debug assertion on generated scripts would panic.
+
+Also found while testing: `sif <0> uid 9` prints nothing anywhere and changes nothing (silently ignored); out-of-range values (`Value '4294967296' exceeds field uid maximum`) and unparsable ones go to stderr; changing a directory's `generation` breaks its `metadata_csum` directory blocks (the checksum seed includes it); `jw -c` followed by `jc` commits nothing.
+
+`corrupt-for-test --debugfs-script` no longer depends on debugfs's diagnostics:
+
+1. The script is parsed into command values and a normalized script is rebuilt from them (no comments, no blank lines, single spaces, words up to 1,024 bytes, commands up to 4,096 bytes). Only that text is piped to debugfs. The split is on space and tab, as debugfs splits; NUL, quotes, backslashes and other whitespace are refused, and every other byte is allowed, so the ownership pass's names (escape included) pass. `sif` takes only fields that `stat` shows (`mode`, `uid`, `gid`, `links_count`, `flags`, `generation`) and numeric values as `strtoull(…, 0)` reads them. One `jo` session per script.
+2. Precondition: a script with `jo` is refused when p4 needs recovery or its journal's `s_start` is not 0. `hatos-fsprobe` now returns the journal superblock's `s_start` with its incompat mask (`ext4_journal_super`).
+3. Postconditions on the bounded p4 copy, before anything is written back: a `stat` of every `sif` target must show the last value set for that field; `logdump` must list exactly one more `type 2 (commit block)` per `jw` without `-c` than before the run; `jo -c` must leave `csum_v3` in the journal mask. The stderr guard and the stdout `Usage:` guard stay as extra checks.
+
+Tests (real debugfs): `a_journal_script_on_a_p4_needing_recovery_is_refused` (the re-review's exact script; image hash unchanged), `a_journal_script_on_a_journal_that_is_not_empty_is_refused`, `a_comment_longer_than_the_debugfs_read_chunk_runs_nothing` (the same text given raw to debugfs does set uid 4321; through corrupt-for-test the image hash is unchanged), `a_sif_that_debugfs_silently_ignores_is_caught_after_the_run` (`sif / uid 5`, `sif <0> uid 9`: refused, hash unchanged), `verified_sif_edits_are_kept`, `generated_scripts_accept_every_name_the_path_builder_accepts` (a name with ESC through `make_ext4` in a debug build). The interchange test `debugfs_script_is_applied_to_p4_only` still gives two commits with a revoke and mask `0x11`. Scripts using `sif` on other fields (for example `block[2]`) are now refused; no plan uses them.
+
+### 2026-12-04 — `hatos-mount`: label-aware fstab mounter (plan 1, Task 2)
+
+Added the guest crate `crates/hatos-mount` and `config/fstab` (the 8 shipped entries). Nothing in the initramfs or root image runs it yet, so no boot behaviour changes.
+
+- **Design.** All policy (`matches`, `apply`, `run`) sits behind a `Platform` trait; `LinuxPlatform` is the only code touching `/proc/self/mountinfo`, `/proc/swaps`, `mount(2)` and `swapon(2)`. Labels come from `hatos-fsprobe`. Every ext4 mount is preceded by a read-only primary-superblock check (magic, `metadata_csum`, label, size vs partition, feature masks, `ERROR_FS`; a read-only mount skips only the last). `needs_recovery` is allowed; the kernel replays it.
+- **Matching** is per entry type (block, tmpfs with `size=256m` equal to `size=262144k`, bind by backing device plus translated mount root, swap via `/proc/swaps`) plus the per-mount flags `ro nosuid nodev noexec noatime`. A difference is a conflict, never a remount.
+- **Failure rule.** A failed required entry skips later entries whose source lies below its target (transitively) and the independent ones still run; exit 1. With the shipped fstab a failed `/data` skips the four binds and still mounts `/tmp` and swap.
+- **Layout.** `ensure_layout` runs right after `/data` is mounted or matched, creates only missing directories and records the version in `/data/.hatos-layout` only when it grows. The layout parser is repeated in the guest because `hatos-image` is host-only.
+- **Measurements.** 48 crate tests (real `mke2fs`/`debugfs` volumes plus an in-memory platform); `just coverage` gives 710 of 763 lines (93%) for the crate's non-test sources (`main.rs` is 0 of 11).
+- **Smokes.** `just smoke-rust-kernel` passes. `just smoke-linux` could not run: `git submodule update --init linux` fails (`reference repository '/mnt/storage/projects/hatos/linux' is shallow`), also with `--depth 1`.
+
+### 2026-12-04 — `hatos-mount`: review round 1 fixes
+
+The review of `ccdc9fc` found real problems in the production mount path; all fixed (the earlier entry is unchanged, this corrects it).
+
+- **Flags were dropped on ordinary mounts.** `LinuxPlatform::mount` passed only `MS_BIND|MS_RDONLY` first, so the shipped `/data` lost `noatime`; a second run then saw a flag conflict and skipped the four dependent binds. The call sequence is now a pure `mount_plan` (ordinary mount: every per-mount flag in the one call) run through a `MountSys` seam, tested with a recording and a flag-modelling fake.
+- **Binds inherit flags.** Linux copies the source mount's flags to a new bind, so a plain `bind` of a `noatime` `/data` would mismatch its own entry. Every new bind is now followed by `MS_BIND|MS_REMOUNT` with exactly the requested flags; if that call fails the new bind is unmounted so the next run is not stuck on a conflict. Conflicts found during inspection are still never remounted.
+- **`nofail` and conflicts.** A foreign mount at the optional `/boot`, or a missing label for an already mounted target, used to fail the run or abort the loop. They are now that entry's skip (nofail) or failure (required); only an unreadable mount table stops the run, reported in `ApplyReport::inspection_error` (`apply` now returns the report, as in the brief).
+- **Layout marker.** `.hatos-layout` was read and truncated through links; it must now be a regular file (opened with `O_NOFOLLOW`) and is replaced by write-temp, `fsync`, `rename`.
+- **Journal.** The superblock check now requires `has_journal`; the crate README promised it. `hatos-image`'s probe does not require it (it fails later reading the journal); left as is.
+- Smaller: the geometry lookup follows a device alias to the kernel name; tmpfs `mode=` compares as octal; `parse_layout` returns `ParseError`; test fixtures moved to `build/fixtures/hatos-mount-tests/`.
+- The Rust kernel has no `MS_BIND`/`MS_REMOUNT` support (no match in `kernel/`), so the bind paths are only exercised on a model until the kernel plan lands.
+
+### 2026-12-04 — `hatos-mount`: review round 2 fixes
+
+Re-review of the round 1 fixes found four open items (this refines the round 1 entry; it is not rewritten).
+
+- **Atime on bind remounts.** Linux (`do_mount`, "the default atime for remount is preservation") keeps the inherited atime mode when a remount names none, so the round 1 `MS_BIND|MS_REMOUNT` left `noatime` on the plain binds of `/data` and a second run reported a conflict. The remount now names the mode: `MS_NOATIME` when requested, else `MS_RELATIME`. The kernel model in the tests now preserves atime on an unnamed remount; with the old plan `shipped_fstab_mounts_match_on_the_second_run` fails (checked by reverting the fix).
+- **Marker FIFO.** The marker is opened `O_NOFOLLOW|O_NONBLOCK`, so a FIFO in its place is refused instead of blocking PID-1-adjacent boot code. Tested with a real FIFO under a timeout.
+- **Marker publication.** The shared `.hatos-layout.tmp` let one run rename another's half-written file. Each run now creates `.hatos-layout.tmp.{pid}.{nanos}.{n}` exclusively, and re-reads the marker just before the rename, dropping its file when a version at least as new is already there. Tested with 8 writer threads, a failed rename (destination is a directory) and a newer concurrent marker. The recheck narrows the window, it is not a lock; a crash leaves a unique stale temp file.
+- **Device geometry.** `check_ext4` identifies the block device by the opened node's `st_rdev` through `/sys/dev/block/MAJOR:MINOR/size`, not by file name. The test uses a node whose name matches a decoy sysfs entry with the wrong size.
+
+### 2026-12-04 — `hatos-mount`: review round 3 fixes
+
+Refines the round 2 entry above (not rewritten).
+
+- **Marker lost update.** The round 2 recheck was not a lock: v2 could read v1, pause, let v3 publish, then rename over v3. The read, compare, write and rename now run under an exclusive `flock(2)` on `.hatos-layout.lock` (regular file, `O_NOFOLLOW|O_CLOEXEC`). A test seam pauses a v2 writer just before its rename while v3 starts; v3 waits for the lock and the final version is 3. With the lock disabled that test fails (checked).
+- **Geometry without `/sys/dev/block`.** The Rust-kernel storage plan exposes `/sys/class/block/NAME/{dev,size}`; `check_ext4` now scans those entries for the `dev` equal to the opened node's `st_rdev` and reads its `size`. The test uses a node and sysfs entry with different names plus a decoy.
+- **Non-block explicit source.** An explicit ext4 source is opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC`, `fstat`ed and must be a block device (regular files only through `LinuxPlatform::with_regular_files`, a test seam) before any read. A FIFO fails its entry and later fstab entries still run (tested with a bounded wait).
+
+### 2026-12-04 — `hatos-mount`: review round 4 fix (flock on the Rust kernel)
+
+Refines the round 3 entry above (not rewritten).
+
+- **`flock(2)` is `ENOSYS` on the Rust kernel.** Round 3 made marker publication take an exclusive `flock(2)`, but the Rust kernel sends that syscall to its unimplemented path (`kernel/crates/hatos-kernel/src/syscall/mod.rs`), so with writable `/data` mounted there the mounter would fail the layout step and exit 1. The initramfs smoke has no SD drive, so it could not catch this.
+- **Fix.** On `ENOSYS`, and only `ENOSYS`, the mounter logs `HATOS mount: flock unsupported; publishing the layout marker without a lock` and runs the same unlocked read, compare, write and rename. `storage.service` is the only writer by design, so the lost-update race needs a second writer that does not exist. Any other `flock` error still fails. The lock call is a seam: tests inject `ENOSYS` (publishes, logs the line) and `EIO` (fails, marker unchanged, no rename). A later plan adds `flock` to the Rust kernel.
+
+
+---
+
+## 2026-12-04 — SD-card root PR #36: bot review fix round 1 (`hatos-mount`, `hatos-image`, `hatos-fsprobe`)
+
+- **Correction to the "Layout" note above (p4 sizes).** That entry says p4's
+  41,416,704 sectors are 31,138,512,896 bytes. They are **21,205,352,448
+  bytes** (41,416,704 × 512). 31,138,512,896 is p4's *end offset* (LBA
+  60,817,408 × 512 = 29 GiB); p4 starts at byte 9,933,160,448 (LBA
+  19,400,704). The "full-size p4 slot" in the next bullet was therefore the
+  21,205,352,448-byte volume, which the expression given there
+  (31,138,512,896 − 19,400,704×512) correctly computes.
+- **Linux hides tmpfs defaults in mountinfo.** `shmem_show_options`
+  (`mm/shmem.c`) prints `mode=` only when it is not `01777` and `size=` only
+  when it is not half of RAM, so the shipped `/tmp` line never matched its own
+  mount. `hatos-mount` now treats a missing tmpfs `mode` as `1777`; a `size=`
+  equal to half of RAM is still a documented limit.
+- **Overmounts and subtree binds.** mountinfo lists a covered mount too, so the
+  mounter now drops any mount whose `(parent id, mount point)` is covered by a
+  later one, resolves symlinked targets before matching, parses mountinfo as
+  bytes (one non-UTF-8 mount point stopped the whole inspection), and needs a
+  block mount's root to be `/` (a bind of a subtree of the right device is a
+  conflict, not a match).
+- **Label candidates can block.** A FIFO named like a block device stalled the
+  label scan at `open`; candidates now open `O_NONBLOCK` and anything that is
+  not a block device is skipped.
+- **Image creation.** A new image is now built under a private
+  `.<image>.new-XXXXXX` name and published with `link(2)`, so a second builder
+  can no longer lock a zero-length file at the public path and refuse it as
+  truncated, and a failed build never unlinks a public path.
+- **ext4 superblock checksum seed.** A review claimed the superblock checksum
+  needs the UUID seed. It does not: `ext4_superblock_csum` is
+  `ext4_chksum(~0, es, offsetof(s_checksum))` (`fs/ext4/super.c`), and an
+  untouched `mke2fs` volume verifies under our probe.
+- Sonar S2612 (`.mode(0o644)` on the layout marker temp file): the marker is
+  only read by root, so it is now created `0600`; no suppression.
+
+## 2026-12-04 — PR #36 review round 3: names that hide sd-fsck state
+
+- **Aliases of the image.** The build lock follows a symlink, but the pending
+  `sd-fsck` link (`<image>.pre-fsck.new-<pid>`) is named after the image
+  file's own name. A build through a symlink or a second hard link took the
+  right lock and still missed the pending link, so a later rollback could
+  restore the pre-repair image over the build. A build now resolves the
+  operand to its real path (checking it still names the locked inode) and
+  refuses an existing image that has more than one hard link.
+- **Pid range.** Staging and pending names now match only pids 1..=2147483647
+  (a positive `pid_t`); `0` or `4294967295` can never come from the tool.
+- **FAT names before p4.** `fatfs` 0.3.6 `validate_long_name` rejects `:`,
+  `*`, names over 255 bytes and characters above U+FFFF, and `create_dir`
+  fails where a file of the same (case-folded) name exists. The pre-probe
+  check now mirrors those rules and opens every source, so a p4 refusal no
+  longer hides an input the writer would reject.
+
+## 2026-12-04 — PR #36 review round 4: durability order, modes and journal compat
+
+- **Rollback replaced before the image rename was durable.** After a failed
+  directory sync at commit point B, the next `sd-fsck` renamed the pending
+  link over `.pre-fsck` and synced only afterwards. A crash then could keep
+  the rollback rename and lose the image rename, which loses the older
+  rollback. The directory is now synced before any pending link is promoted.
+- **Mode of a repaired image.** The clone was created with the image's mode
+  through `open(2)`, so the umask narrowed it (`0664` became `0600` under
+  umask `077`). The clone is now `0600` while staged and gets the image's
+  bits by `fchmod` just before publication.
+- **Cleanup after the lock.** The clone's lock (or the restored rollback's)
+  was dropped before `.p4` cleanup, so a second call in the same process
+  could reuse the pid-derived names in between. The lock is now held until
+  cleanup is done.
+- **Dense fallback past EOF.** When `SEEK_DATA` returns `EINVAL`, the dense
+  extent reached past the end of the source and `read_exact_at` failed. The
+  fallback now stops at the file size; the rest is a hole.
+- **JBD2 compat `checksum`.** The mount check and the `hatos-image` identity
+  check read only the journal incompat mask. The storage plan refuses journal
+  compat `checksum` (`0x1`, v1 commit checksums), so `Jbd2Super` now carries
+  `s_feature_compat` (offset `0x24`) and both acceptors refuse that bit.
+- **`corrupt-for-test` verification.** `sif /home/root ...` followed by
+  `sif /home mode 0100644` was applied but then refused, because the check
+  looked the path up again after `/home` stopped being a directory. A `stat`
+  now runs before each `sif` in the same run, and the final values are read
+  by inode number.
+- **`hatos-mount`.** A `bind` entry with a relative source is now a parse
+  error (it would have been created below the cwd), and `/proc/swaps` is read
+  as bytes like mountinfo, so one non-UTF-8 swap path no longer stops the run.
+
+## 2026-12-04 — PR #36 review round 5: checker confinement, hidden mounts, broken layouts
+
+- **`e2fsck` looked for an external journal on the host.** A staged p4 is a
+  private file, but a superblock that names an external journal
+  (`s_journal_uuid`, `s_journal_inum = 0`) makes `e2fsck` search the host for
+  it. `strace -e openat` of `e2fsck -f -y` on such a 64 MiB test file opened
+  `/sys/block/*/dev` and `/dev/nvme*`, `/dev/sd*` and `/dev/zram0` partitions
+  (blkid by UUID, then `s_journal_dev`); a match is opened read-write before
+  `probe_data` can refuse the result. `-j /dev/null` limits the lookup to
+  `/dev/null`: the same file then exits 12 (nothing published), and the only
+  device opened is `/dev/null`. The option is read only on the external-journal
+  path, so an internal journal and backup-superblock recovery are unchanged
+  (300 MiB ext4 with a zeroed primary superblock: exit 1 and clean afterwards,
+  with and without `-j`). Both checker command lines now carry it.
+- **Cleanup could unlink a replacement.** A failed exclusive extraction removed
+  its output by name. It now removes it only while `lstat` of the name shows
+  the same device and inode as the descriptor it created. A small window
+  between that check and `unlink` remains (Linux has no unlink-by-descriptor);
+  only a process that can rename in that directory can use it.
+- **Mounts hidden by a later ancestor mount.** Mounting `/mnt` after
+  `/mnt/sub` (both children of `/`) hides `/mnt/sub`, and the kernel does not
+  reparent it. `hatos-mount` kept it visible because nothing was stacked on its
+  exact mount point. A mount is now also hidden when a sibling (same parent)
+  sits on a strict ancestor of its mount point; a new `/mnt/sub` mount on the
+  `/mnt` mount stays visible.
+- **A broken layout manifest let the binds run.** A malformed or unreadable
+  `/usr/share/hatos/data-layout` set the exit status but was passed on as "no
+  layout", so the binds below `/data` created their sources on an incomplete
+  layout. `apply` now takes `LayoutInput::{Absent, Loaded, Failed}`; `Failed`
+  fails the layout step after `/data` is mounted, which skips the binds and
+  still runs `/tmp` and swap.
+
+### 2026-12-04: Self-parented mount namespace root
+
+- A self-parented root was mistaken both for its own stacked overmount and for
+  an ancestor sibling of `/data`, hiding the reachable mount. Excluded the root
+  from both comparisons and added a regression fixture for this mount tree.

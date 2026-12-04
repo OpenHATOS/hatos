@@ -76,7 +76,7 @@ customize it (for example to remove C dependencies), follow this pattern:
 - After committing locally, run `git fetch origin main` and check
   `git log HEAD..origin/main` for changes on remote `main`. If there are any,
   merge or rebase them into the topic branch and rerun the relevant checks
-  before pushing.
+  before pushing. Reassess plans or work in progress affected by the new commits.
 
 - The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.

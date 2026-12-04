@@ -42,6 +42,15 @@ Prefer a small dependency set and confirm the ARM64 build early. The host-only
 the ARM64 guest build. Host workspace checks need SQLite development files and
 `pkg-config` (Fedora packages `sqlite-devel` and `pkgconf-pkg-config`).
 
+The host-only `hatos-image` crate builds the SD image and shells out to the
+host's `e2fsprogs` 1.47.x (`mke2fs`, `debugfs`, `e2fsck`, `tune2fs`); its tests
+also call `mkfs.fat`/`fsck.fat` (`dosfstools`) and `mkswap` (`util-linux`).
+Install `e2fsprogs` and `dosfstools` (CI installs them and logs `mke2fs -V` and
+the package versions). `hatos-image` is excluded from the ARM64 guest build
+(`scripts/build-qemu.sh` passes `--exclude hatos-image`); its dependency
+`hatos-fsprobe` has no dependencies and is part of `just check-no-c`, as is `hatos-mount` (the guest fstab mounter; its tests use `mke2fs`/`debugfs` and write under `target/`). Its tests
+write fixtures under `build/fixtures/`, never `/tmp` and never a block device.
+
 ## Work on the smallest relevant layer
 
 | Change | Typical starting point |

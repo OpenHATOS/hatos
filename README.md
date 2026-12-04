@@ -98,8 +98,13 @@ Install Rust with [rustup](https://rustup.rs). Both `rust-toolchain.toml` and
 sudo dnf install just make gcc clang openssh-clients \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
   flex bison bc dtc qemu-system-aarch64 python3 \
-  sqlite sqlite-devel pkgconf-pkg-config openssl
+  sqlite sqlite-devel pkgconf-pkg-config openssl \
+  e2fsprogs dosfstools
 ```
+
+`e2fsprogs` (1.47.x: `mke2fs`, `debugfs`, `e2fsck`) and `dosfstools` are used
+by the host SD-image builder `hatos-image` and its tests; `hatos-image` refuses
+other `e2fsprogs` versions.
 
 Clone the repository (add `--recurse-submodules` only if you also want the
 optional Linux fallback checkout):
@@ -312,8 +317,11 @@ desktop distribution.
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
+- The SD-image builder (`hatos-image`) is a host tool that needs `e2fsprogs` 1.47.x and a Linux host; it is not yet wired into `just` recipes, no kernel boots from the image yet, `hatos-mount` (the label-aware fstab mounter) is built and tested but nothing in the initramfs or root image runs it yet, and its boot partition accepts nested firmware paths such as `overlays/*.dtbo` (checked with `fsck.fat`)
 
 ## Host test notes
+The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap superblock probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. They are tested but not yet wired into `just` recipes or the boot path; see [hatos-image](crates/hatos-image/README.md).
+
 The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Iced harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Iced frames to `build/ui-snapshots/iced/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
 
 The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.

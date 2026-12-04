@@ -1184,6 +1184,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fatfs"
+version = "0.3.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05669f8e7e2d7badc545c513710f0eba09c2fbef683eb859fd79c46c355048e0"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "chrono",
+ "log",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2629,6 +2641,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-fsprobe"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-git"
 version = "0.1.0"
 dependencies = [
@@ -2648,6 +2664,18 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "proptest",
+]
+
+[[package]]
+name = "hatos-image"
+version = "0.1.0"
+dependencies = [
+ "fatfs",
+ "hatos-fsprobe",
+ "hatos-mount",
+ "libc",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
@@ -2672,6 +2700,15 @@ dependencies = [
  "proptest",
  "rusqlite",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "hatos-mount"
+version = "0.1.0"
+dependencies = [
+ "hatos-fsprobe",
+ "libc",
  "tempfile",
 ]
 
