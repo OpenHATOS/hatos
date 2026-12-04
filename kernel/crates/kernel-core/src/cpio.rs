@@ -30,6 +30,7 @@ pub struct CpioIter<'a> {
     bytes: &'a [u8],
     offset: usize,
     done: bool,
+    trailer: bool,
 }
 
 /// Create an iterator over entries in a `newc` CPIO archive.
@@ -39,6 +40,23 @@ pub const fn iter(bytes: &[u8]) -> CpioIter<'_> {
         bytes,
         offset: 0,
         done: false,
+        trailer: false,
+    }
+}
+
+/// Validate every entry and require an explicit trailer.
+///
+/// # Errors
+/// Returns an error for malformed or incomplete archives.
+pub fn validate(bytes: &[u8]) -> Result<(), CpioError> {
+    let mut entries = iter(bytes);
+    for entry in entries.by_ref() {
+        entry?;
+    }
+    if entries.trailer {
+        Ok(())
+    } else {
+        Err(CpioError::Truncated)
     }
 }
 
@@ -156,6 +174,7 @@ impl<'a> Iterator for CpioIter<'a> {
 
         self.offset = align4(data_end);
         if path == TRAILER_NAME {
+            self.trailer = true;
             self.done = true;
             return None;
         }
@@ -205,6 +224,16 @@ mod tests {
         while !out.len().is_multiple_of(4) {
             out.push(0);
         }
+    }
+
+    #[test]
+    fn validation_requires_complete_archive_and_trailer() {
+        let mut bytes = Vec::new();
+        push_entry(&mut bytes, "init", 0o100_755, b"test");
+        assert_eq!(validate(&bytes), Err(CpioError::Truncated));
+        push_entry(&mut bytes, "TRAILER!!!", 0, b"");
+        assert_eq!(validate(&bytes), Ok(()));
+        assert!(validate(&bytes[..bytes.len() - 8]).is_err());
     }
 
     #[test]

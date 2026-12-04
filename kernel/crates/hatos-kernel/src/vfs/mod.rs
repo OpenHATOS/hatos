@@ -380,6 +380,11 @@ impl FdTable {
         Self { entries }
     }
 
+    /// Whether a descriptor below the reported soft limit is available.
+    pub fn has_open_slot(&self) -> bool {
+        (0..1024).any(|fd| !self.entries.contains_key(&fd))
+    }
+
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
@@ -1386,7 +1391,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
             Ok(OpenFile::new(FileObject::Evdev { index: 1 }, flags))
         }
         "/ptmx" => Ok(OpenFile::new(
-            FileObject::PtyMaster(ipc::pty::alloc_pty()),
+            FileObject::PtyMaster(ipc::pty::alloc_pty()?),
             flags,
         )),
         other => {
@@ -1745,9 +1750,9 @@ pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
-pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
+pub fn rename_path(old_abs: &str, new_abs: &str, flags: u64) -> Result<(), i64> {
     if let (Some(old_rel), Some(new_rel)) = (strip_data_path(old_abs), strip_data_path(new_abs)) {
-        return drivers::sdhost::rename(old_rel, new_rel);
+        return drivers::sdhost::rename(old_rel, new_rel, flags);
     }
     if strip_data_path(old_abs).is_some() || strip_data_path(new_abs).is_some() {
         return Err(-errno::EINVAL);
@@ -1760,7 +1765,7 @@ pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
         return Err(-errno::EINVAL);
     }
     let fs = vfs.memfs_mut(old_m).ok_or(-errno::EACCES)?;
-    fs.rename(old_sub, new_sub)
+    fs.rename_with_flags(old_sub, new_sub, flags)
 }
 
 /// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).

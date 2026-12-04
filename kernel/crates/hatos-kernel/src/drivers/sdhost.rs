@@ -709,10 +709,31 @@ pub fn unlink(rel_path: &str, rmdir: bool) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOSPC`, or `-EIO`.
-pub fn rename(old_path: &str, new_path: &str) -> Result<(), i64> {
+pub fn rename(old_path: &str, new_path: &str, flags: u64) -> Result<(), i64> {
+    kernel_core::vfs::validate_rename_flags(flags)?;
     with_fs(|data| match data {
-        DataFs::Fat32 { fs, .. } => fs.rename(old_path, new_path),
-        DataFs::Ext2 { fs, .. } => fs.rename(old_path, new_path),
+        DataFs::Fat32 { fs, .. } => {
+            if flags == 1 {
+                fs.stat(old_path)?;
+                match fs.stat(new_path) {
+                    Ok(_) => return Err(-errno::EEXIST),
+                    Err(e) if e == -errno::ENOENT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            fs.rename(old_path, new_path)
+        }
+        DataFs::Ext2 { fs, .. } => {
+            if flags == 1 {
+                fs.stat(old_path)?;
+                match fs.stat(new_path) {
+                    Ok(_) => return Err(-errno::EEXIST),
+                    Err(e) if e == -errno::ENOENT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            fs.rename(old_path, new_path)
+        }
     })
 }
 

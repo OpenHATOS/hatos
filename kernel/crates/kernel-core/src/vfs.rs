@@ -296,6 +296,20 @@ impl MemFs {
     /// # Errors
     /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL`.
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), i64> {
+        self.rename_with_flags(old_norm, new_norm, 0)
+    }
+
+    /// Rename with optional `RENAME_NOREPLACE`.
+    ///
+    /// # Errors
+    /// Returns an errno for invalid flags or filesystem errors.
+    pub fn rename_with_flags(
+        &mut self,
+        old_norm: &str,
+        new_norm: &str,
+        flags: u64,
+    ) -> Result<(), i64> {
+        validate_rename_flags(flags)?;
         let (old_parent_path, old_name) = split_parent(old_norm).ok_or(-errno::EINVAL)?;
         let (new_parent_path, new_name) = split_parent(new_norm).ok_or(-errno::EINVAL)?;
         let old_parent_id = self.lookup(old_parent_path)?;
@@ -308,6 +322,9 @@ impl MemFs {
             .get(old_name)
             .ok_or(-errno::ENOENT)?;
         let replaced = children(new_parent_id)?.get(new_name).copied();
+        if flags == 1 && replaced.is_some() {
+            return Err(-errno::EEXIST);
+        }
         if replaced == Some(moved_id) {
             return Ok(());
         }
@@ -618,6 +635,8 @@ impl MemFs {
             return Err(-errno::EISDIR);
         };
         if new_end > data.len() {
+            data.try_reserve(new_end - data.len())
+                .map_err(|_| -errno::ENOSPC)?;
             data.resize(new_end, 0);
             self.used_bytes = self.used_bytes.saturating_add(growth);
         }
@@ -641,12 +660,17 @@ impl MemFs {
             {
                 return Err(-errno::ENOSPC);
             }
+            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+                data.try_reserve(new_len - old_len)
+                    .map_err(|_| -errno::ENOSPC)?;
+                data.resize(new_len, 0);
+            }
             self.used_bytes = self.used_bytes.saturating_add(growth);
         } else {
+            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+                data.resize(new_len, 0);
+            }
             self.used_bytes = self.used_bytes.saturating_sub((old_len - new_len) as u64);
-        }
-        if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
-            data.resize(new_len, 0);
         }
         Ok(())
     }
@@ -788,6 +812,18 @@ pub fn parse_tmpfs_size(options: &str, max_bytes: u64) -> Option<u64> {
     Some(bytes.min(max_bytes))
 }
 
+/// Check the supported renameat2 flags.
+///
+/// # Errors
+/// Returns `-EINVAL` for unsupported flags.
+pub const fn validate_rename_flags(flags: u64) -> Result<(), i64> {
+    if flags & !1 != 0 {
+        Err(-errno::EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -841,6 +877,15 @@ mod tests {
     }
 
     #[test]
+    fn allocation_failure_does_not_change_file_or_accounting() {
+        let mut fs = MemFs::new(1, 0, None);
+        let id = fs.create_file("/f", 0o600, false).unwrap();
+        assert_eq!(fs.truncate(id, usize::MAX), Err(-errno::ENOSPC));
+        assert_eq!(fs.write_at(id, usize::MAX - 1, &[1]), Err(-errno::ENOSPC));
+        assert!(matches!(&fs.inode(id).unwrap().kind, InodeKind::File(data) if data.is_empty()));
+    }
+
+    #[test]
     fn rename_validates_before_mutating_and_releases_replacements() {
         let mut fs = MemFs::new(1, 0, None);
         fs.mkdir("/a", 0o755).unwrap();
@@ -852,6 +897,11 @@ mod tests {
         assert_eq!(fs.rename("/a", "/target"), Err(-errno::ENOTEMPTY));
         assert_eq!(fs.rename("/a", "/file"), Err(-errno::ENOTDIR));
         assert_eq!(fs.rename("/file", "/a"), Err(-errno::EISDIR));
+        assert_eq!(fs.rename_with_flags("/file", "/a", 1), Err(-errno::EEXIST));
+        assert_eq!(
+            fs.rename_with_flags("/file", "/new", 2),
+            Err(-errno::EINVAL)
+        );
         assert!(fs.lookup("/a/child").is_ok());
         assert!(fs.lookup("/target/file").is_ok());
         assert!(fs.lookup("/file").is_ok());

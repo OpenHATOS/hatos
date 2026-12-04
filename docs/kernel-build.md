@@ -169,6 +169,14 @@ include:
   state is limited to EL0t and user addresses. MemFs rename validates directory
   types, empty replacement directories, and descendant moves before mutation.
   These checks have host unit coverage; guest-level regression testing is pending.
+  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
+  growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
+  retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
+  and canonical input lines to 4096 bytes (excess input is discarded). `openat`
+  observes the reported 1024 descriptor soft limit. Hardware RNG failure makes
+  `getrandom` and exec fail with `EAGAIN`; networking is disabled if its initial
+  seed is unavailable, and PID 1 startup requires hardware entropy. These changes
+  have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
   Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
@@ -407,7 +415,9 @@ HATOS_ALLOW_INSECURE_NETBOOT=1 just build-rust-kernel-slim   # trusted provision
 ```
 
 Default builds never netboot. There is no signature or pinned-hash verification yet (no SHA-256
-dependency is vendored); use the flag only on a trusted provisioning network.
+dependency is vendored); use the flag only on a trusted provisioning network. HTTP headers
+are limited to 16 KiB and the body to 128 MiB. An invalid CPIO archive falls back to
+the local initramfs; these limits do not authenticate its contents.
 
 ## Physical Pi deployment (UART chainloader workflow)
 

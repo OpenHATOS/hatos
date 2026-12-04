@@ -264,7 +264,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     let mut vm = VmSpace::new().expect("PID 1 VmSpace");
     let loaded = vm.load_elf(&elf_bytes).expect("valid PID 1 ELF64");
     let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16);
+    drivers::rng::fill_bytes(&mut random16).expect("hardware RNG required for PID 1");
     let sp = vm
         .setup_user_stack(argv, envp, loaded, random16)
         .expect("PID 1 initial stack");
@@ -459,7 +459,7 @@ pub fn exec_current(
     let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
     let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
     let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16);
+    drivers::rng::fill_bytes(&mut random16)?;
 
     let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
@@ -895,11 +895,9 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     {
         exit_current(11);
     }
-    let kernel_esr = frame.esr_el1;
-    let kernel_far = frame.far_el1;
     *frame = saved;
-    frame.esr_el1 = kernel_esr;
-    frame.far_el1 = kernel_far;
+    frame.esr_el1 = 0;
+    frame.far_el1 = 0;
     let _ = with_current_mut(|task| {
         task.sig_mask = uframe.saved_mask;
     });

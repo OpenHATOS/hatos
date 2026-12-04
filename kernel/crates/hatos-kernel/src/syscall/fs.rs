@@ -38,15 +38,24 @@ pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
         reason = "Linux open flags and mode fit in 32 bits"
     )]
     let (flags_u32, mode_u32) = (flags as u32, mode as u32);
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    if !fds.lock().has_open_slot() {
+        return -errno::EMFILE;
+    }
     let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
         Ok(f) => f,
         Err(e) => return e,
     };
     let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
-    let Some(fds) = sched::current_fds() else {
-        return -errno::EBADF;
-    };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    let mut table = fds.lock();
+    if !table.has_open_slot() {
+        drop(table);
+        drop(file); // Unwind an allocated PTY if another thread took the last slot.
+        return -errno::EMFILE;
+    }
+    i64::from(table.insert_from(0, file, cloexec))
 }
 
 pub fn sys_close(fd: u64) -> i64 {
@@ -452,7 +461,16 @@ pub fn sys_symlinkat(target_va: u64, newdirfd: u64, linkpath_va: u64) -> i64 {
     vfs::symlink_path(&abs, &target).map_or_else(|e| e, |()| 0)
 }
 
-pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u64) -> i64 {
+pub fn sys_renameat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    if let Err(e) = kernel_core::vfs::validate_rename_flags(flags) {
+        return e;
+    }
     let old_abs = match resolve_user_path(olddirfd, oldpath_va) {
         Ok(p) => p,
         Err(e) => return e,
@@ -461,7 +479,7 @@ pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u
         Ok(p) => p,
         Err(e) => return e,
     };
-    vfs::rename_path(&old_abs, &new_abs).map_or_else(|e| e, |()| 0)
+    vfs::rename_path(&old_abs, &new_abs, flags).map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {

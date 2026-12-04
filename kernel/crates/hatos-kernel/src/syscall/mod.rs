@@ -59,7 +59,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
         nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
         nr::SYMLINKAT => fs::sys_symlinkat(args[0], args[1], args[2]),
-        nr::RENAMEAT | nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3]),
+        nr::RENAMEAT => fs::sys_renameat(args[0], args[1], args[2], args[3], 0),
+        nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3], args[4]),
         nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
@@ -686,7 +687,9 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
 fn sys_getrandom(buf_va: u64, len: u64) -> i64 {
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
-    drivers::rng::fill_bytes(&mut tmp);
+    if let Err(e) = drivers::rng::fill_bytes(&mut tmp) {
+        return e;
+    }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))
 }
