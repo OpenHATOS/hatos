@@ -17,7 +17,8 @@ extern crate alloc;
 
 use crate::{
     abi::{Stat, StatFs, d_type, errno, file_mode},
-    fat32::{BlockDevice, FatDirEntry, MbrPartition, SECTOR_SIZE, parse_mbr},
+    block::{BlockDevice, MbrPartition, SECTOR_SIZE, parse_mbr},
+    fat32::FatDirEntry,
 };
 use alloc::{
     string::{String, ToString},
