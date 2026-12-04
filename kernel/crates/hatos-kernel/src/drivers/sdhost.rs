@@ -23,8 +23,8 @@ use core::{
 };
 use kernel_core::{
     abi::{Stat, StatFs, errno},
-    ext2::Ext2Fs,
-    fat32::{BlockDevice, Fat32Fs, Fat32MountInfo, FatDirEntry, SECTOR_SIZE, parse_mbr},
+    ext2::{Ext2Fs, LegacyProbe, probe_legacy_partition},
+    fat32::{BlockDevice, Fat32Fs, Fat32MountInfo, FatDirEntry, SECTOR_SIZE},
 };
 
 const SDHOST_PA: u64 = 0x3f20_2000;
@@ -456,26 +456,6 @@ fn with_fs<T>(f: impl FnOnce(&mut DataFs) -> Result<T, i64>) -> Result<T, i64> {
     res
 }
 
-fn probe_ext2_partition(dev: &mut SdHostDevice) -> Option<(u8, u32)> {
-    let mut mbr = [0u8; SECTOR_SIZE];
-    dev.read_sector(0, &mut mbr).ok()?;
-    let parts = parse_mbr(&mbr);
-    for p in parts {
-        if p.part_type == 0x83 {
-            let mut sb = [0u8; SECTOR_SIZE];
-            if dev
-                .read_sector(p.start_lba.saturating_add(2), &mut sb)
-                .is_ok()
-                && sb.len() >= 58
-                && u16::from_le_bytes([sb[56], sb[57]]) == 0xef53
-            {
-                return Some((p.index, p.start_lba));
-            }
-        }
-    }
-    None
-}
-
 /// Probe the BCM2835 SDHOST microSD card and mount its Linux `ext2` (`0x83`) or `FAT32` volume at `/data`.
 pub fn init() {
     let Some(mut dev) = SdHostDevice::probe() else {
@@ -488,36 +468,46 @@ pub fn init() {
     let total_sectors = dev.sectors;
     let total_mib = (total_sectors * 512) / (1024 * 1024);
 
-    if let Some((part_idx, part_lba)) = probe_ext2_partition(&mut dev) {
-        match Ext2Fs::mount(dev, part_lba) {
-            Ok(fs) => {
-                kprintln!(
-                    "sdhost: mounted /data (ext2 part{} lba={} {} MiB {} {}-bit {} MHz)",
-                    part_idx + 1,
-                    part_lba,
-                    total_mib,
-                    if sdhc { "SDHC" } else { "SDSC" },
-                    bus_width,
-                    clock_hz / 1_000_000,
-                );
-                *STORAGE.lock() = Some(MountedStorage {
-                    fs: DataFs::Ext2 {
-                        fs,
-                        part_index: part_idx,
+    match probe_legacy_partition(&mut dev) {
+        LegacyProbe::Candidate(part) => {
+            let part_lba = part.start_lba;
+            match Ext2Fs::mount(dev, part_lba) {
+                Ok(fs) => {
+                    kprintln!(
+                        "sdhost: mounted /data (ext2 part{} lba={} {} MiB {} {}-bit {} MHz)",
+                        part.index,
                         part_lba,
-                        total_sectors,
-                    },
-                    sdhc,
-                    bus_width,
-                    clock_hz,
-                });
-                SD_MOUNTED.store(true, Ordering::Release);
+                        total_mib,
+                        if sdhc { "SDHC" } else { "SDSC" },
+                        bus_width,
+                        clock_hz / 1_000_000,
+                    );
+                    *STORAGE.lock() = Some(MountedStorage {
+                        fs: DataFs::Ext2 {
+                            fs,
+                            part_index: part.index,
+                            part_lba,
+                            total_sectors,
+                        },
+                        sdhc,
+                        bus_width,
+                        clock_hz,
+                    });
+                    SD_MOUNTED.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    kprintln!("sdhost: ext2 probe failed: {err}");
+                }
             }
-            Err(err) => {
-                kprintln!("sdhost: ext2 probe failed: {err}");
-            }
+            return;
         }
-        return;
+        LegacyProbe::Refused(part, reason) => {
+            kprintln!(
+                "sdhost: part{} is not a legacy ext2 volume ({reason}); trying FAT32",
+                part.index
+            );
+        }
+        LegacyProbe::None => {}
     }
 
     match Fat32Fs::mount(dev) {

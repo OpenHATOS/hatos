@@ -2011,6 +2011,12 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - Integrated PR #18 from `origin/main` while keeping main's worklog as an exact prefix. `just check` passed all 1,510 userspace tests with four nextest workers and four Rayon threads after a concurrent run received SIGTERM. `just check-no-c` also passed.
 - Rust QEMU rendered the launcher and passed the video smoke. Linux QEMU passed the Console and telemetry smoke and repeated the three-boot launcher comparison across all seven roles.
 
+### 2026-12-04 — Protect journaled SD partitions from the legacy ext2 writer
+
+- The SDHOST probe previously treated ext magic as enough to select a writable ext2 volume. The probe and ext2 mount now enforce the same feature policy. A clean journal still requires the journal-aware driver, so the legacy probe reports `has_journal` and proceeds to FAT32. Directory-entry writes check the inode's HTree flag before allocating or writing, including both parents of a rename.
+- `just check` passed with 1,510 userspace and 96 kernel-core tests. The ext2 fixture uses e2fsprogs 1.47.4 to build an actual HTree, compares the filesystem byte-for-byte after refused mutations, and passes `e2fsck -fn` after allowed writes.
+- The QEMU storage smoke initially stalled while opening Brush through the serial prompt. Running guest commands over the existing pinned-key SSH path let both boots complete. On a 128 MiB virtual card the test verified the journaled ext4 partition byte-for-byte, recovered FAT32 long-name and 16 KiB files after restarting QEMU, and passed `fsck.vfat -n`. Physical Pi verification remains pending.
+
 ## 2026-12-04 — Local Aikido SAST cleanup (`ci.yml`, `sonarcloud.yml`, `hatos-compositor`, `scripts/`)
 
 Addressed the actionable findings from the full local `aikido_scan_paths` sweep on `998181b` (one commit per file):
