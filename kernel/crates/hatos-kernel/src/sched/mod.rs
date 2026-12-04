@@ -264,7 +264,15 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
     let mut vm = VmSpace::new().expect("PID 1 VmSpace");
     let loaded = vm.load_elf(&elf_bytes).expect("valid PID 1 ELF64");
     let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16);
+    let deadline = drivers::timer::uptime_ns().saturating_add(2_000_000_000);
+    while drivers::rng::fill_bytes(&mut random16).is_err() {
+        if drivers::timer::uptime_ns() >= deadline {
+            kprintln!("sched: hardware RNG unavailable after 2 seconds; cannot start PID 1");
+            arch::halt_forever();
+        }
+        arch::wfe();
+    }
+    crate::net::retry_init();
     let sp = vm
         .setup_user_stack(argv, envp, loaded, random16)
         .expect("PID 1 initial stack");
@@ -459,7 +467,7 @@ pub fn exec_current(
     let mut new_vm = VmSpace::new().ok_or(-errno::ENOMEM)?;
     let loaded = new_vm.load_elf(&elf_bytes).map_err(|_| -errno::EINVAL)?;
     let mut random16 = [0u8; 16];
-    drivers::rng::fill_bytes(&mut random16);
+    drivers::rng::fill_bytes(&mut random16)?;
 
     let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env_refs: Vec<&str> = envp.iter().map(String::as_str).collect();
@@ -474,6 +482,7 @@ pub fn exec_current(
     let old_vm = with_current_mut(|task| {
         task.exe_path = abs_path.to_string();
         task.clear_child_tid = 0;
+        task.sig_frames.clear();
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {
@@ -894,11 +903,10 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     {
         exit_current(11);
     }
-    let kernel_esr = frame.esr_el1;
-    let kernel_far = frame.far_el1;
+    let (esr, far) = (frame.esr_el1, frame.far_el1);
     *frame = saved;
-    frame.esr_el1 = kernel_esr;
-    frame.far_el1 = kernel_far;
+    frame.esr_el1 = esr;
+    frame.far_el1 = far;
     let _ = with_current_mut(|task| {
         task.sig_mask = uframe.saved_mask;
     });

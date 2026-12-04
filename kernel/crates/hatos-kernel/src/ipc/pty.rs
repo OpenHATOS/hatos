@@ -8,6 +8,8 @@ use kernel_core::{
 };
 
 const PTY_BUF_CAP: usize = 16 * 1024;
+const PTY_COUNT_MAX: usize = 64;
+const PTY_LINE_MAX: usize = 4096;
 const ICRNL: u32 = 0x0100;
 const OPOST: u32 = 0x0001;
 const ONLCR: u32 = 0x0004;
@@ -82,6 +84,12 @@ impl PtyPair {
                     }
                     continue;
                 }
+                if !kernel_core::limits::fits(self.line_buf.len(), 1, PTY_LINE_MAX - 1)
+                    && b != b'\n'
+                {
+                    continue; // Discard excess canonical input until a line terminator.
+                }
+                self.line_buf.try_reserve(1).map_err(|_| -errno::ENOSPC)?;
                 self.line_buf.push(b);
                 if echo {
                     if b == b'\n' {
@@ -230,14 +238,19 @@ static PTY_TABLE: IrqSpinLock<PtyRegistry> = IrqSpinLock::new(PtyRegistry {
 });
 
 /// Allocate a new Unix98 PTY pair when opening `/dev/ptmx`.
-#[must_use]
-pub fn alloc_pty() -> Arc<IrqSpinLock<PtyPair>> {
+///
+/// # Errors
+/// Returns `-ENOSPC` when the PTY quota is exhausted.
+pub fn alloc_pty() -> Result<Arc<IrqSpinLock<PtyPair>>, i64> {
     let mut table = PTY_TABLE.lock();
+    if table.pairs.len() >= PTY_COUNT_MAX {
+        return Err(-errno::ENOSPC);
+    }
     let idx = table.next_index;
     table.next_index = table.next_index.wrapping_add(1);
     let pair = Arc::new(IrqSpinLock::new(PtyPair::new(idx)));
     table.pairs.insert(idx, pair.clone());
-    pair
+    Ok(pair)
 }
 
 /// Open the slave end `/dev/pts/<index>` if it exists and has been unlocked (`TIOCSPTLCK`).

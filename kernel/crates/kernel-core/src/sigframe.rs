@@ -40,9 +40,9 @@ impl SigFrameStack {
         Self { frames: Vec::new() }
     }
 
-    /// Record a newly pushed frame at `sp`. Returns `false` when nesting is too deep.
+    /// Record a newly pushed frame at `sp`. Returns `false` when nesting is too deep or the address is already outstanding.
     pub fn push(&mut self, sp: u64) -> bool {
-        if self.frames.len() >= MAX_SIGNAL_FRAMES {
+        if self.frames.len() >= MAX_SIGNAL_FRAMES || self.frames.contains(&sp) {
             return false;
         }
         self.frames.push(sp);
@@ -61,6 +61,11 @@ impl SigFrameStack {
             .ok_or(SigFrameError::NotOutstanding)?;
         self.frames.truncate(pos);
         Ok(())
+    }
+
+    /// Invalidate all frames when replacing the task address space.
+    pub fn clear(&mut self) {
+        self.frames.clear();
     }
 
     /// Number of outstanding frames.
@@ -155,6 +160,23 @@ mod tests {
         s.push(0x80);
         assert_eq!(s.consume(0x100), Ok(()));
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn clearing_invalidates_frames_from_old_address_space() {
+        let mut s = SigFrameStack::new();
+        assert!(s.push(0x100));
+        s.clear();
+        assert_eq!(s.consume(0x100), Err(SigFrameError::NotOutstanding));
+    }
+
+    #[test]
+    fn duplicate_frame_address_cannot_be_replayed() {
+        let mut s = SigFrameStack::new();
+        assert!(s.push(0x100));
+        assert!(!s.push(0x100));
+        assert_eq!(s.consume(0x100), Ok(()));
+        assert_eq!(s.consume(0x100), Err(SigFrameError::NotOutstanding));
     }
 
     #[test]

@@ -164,6 +164,14 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         }
         None
     };
+    let net_initrd = net_initrd.filter(|bytes| {
+        if kernel_core::cpio::validate_boot_archive(bytes).is_err() {
+            kprintln!("netboot: invalid initramfs or missing executable /init, falling back to local image");
+            false
+        } else {
+            true
+        }
+    });
     let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
         downloaded.as_slice()
     } else if !INITRAMFS.is_empty() {
@@ -184,7 +192,6 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     // Initialize onboard CYW43438 Wi-Fi after VFS unpacks `/lib/firmware/brcm/*`.
     drivers::cyw43::init();
-    net::attach_wlan0();
 
     sched::init(empty_ttbr0);
     sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);

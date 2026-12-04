@@ -35,6 +35,7 @@ pub mod errno {
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
     pub const ECONNRESET: i64 = 104;
+    pub const ENOBUFS: i64 = 105;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
     pub const ETIMEDOUT: i64 = 110;

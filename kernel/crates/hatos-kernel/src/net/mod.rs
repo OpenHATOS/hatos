@@ -246,7 +246,10 @@ impl NetStack {
 /// Initialize the `smoltcp` IPv4 stack (`eth0` + `DHCPv4` on Pi 3 B, or `127.0.0.1/8` loopback fallback).
 pub fn init() {
     let mut seed_bytes = [0u8; 8];
-    drivers::rng::fill_bytes(&mut seed_bytes);
+    if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
+        kprintln!("net: hardware RNG unavailable; interface initialization deferred");
+        return;
+    }
 
     let eth_iface = if let Some(mac) = drivers::smsc95xx::mac_address() {
         Some((mac, NetDevice::Smsc))
@@ -315,10 +318,16 @@ pub fn init() {
 /// Attach a `smoltcp` IPv4 + `DHCPv4` interface for onboard CYW43438 Wi-Fi (`wlan0`).
 pub fn attach_wlan0() {
     let Some(mac) = drivers::cyw43::mac_address() else {
+        kprintln!("net: wlan0 attachment failed; Wi-Fi unavailable for this boot");
         return;
     };
     let mut seed_bytes = [0u8; 8];
-    drivers::rng::fill_bytes(&mut seed_bytes);
+    if drivers::rng::fill_bytes(&mut seed_bytes).is_err() {
+        kprintln!(
+            "net: wlan0 attachment failed: hardware RNG unavailable; Wi-Fi unavailable for this boot"
+        );
+        return;
+    }
     let mut cfg = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
     cfg.random_seed = u64::from_le_bytes(seed_bytes);
 
@@ -355,6 +364,14 @@ pub fn has_eth0() -> bool {
 #[must_use]
 pub fn has_wlan0() -> bool {
     drivers::cyw43::is_ready()
+}
+
+/// Retry deferred initial interfaces once entropy becomes available.
+pub fn retry_init() {
+    if NET.lock().is_none() {
+        init();
+    }
+    attach_wlan0();
 }
 
 /// Poll the network stack if at least [`POLL_INTERVAL_NS`] has elapsed (non-blocking).
@@ -400,6 +417,8 @@ pub fn poll_now() {
 )]
 #[must_use]
 pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
+    const MAX_HEADER: usize = 16 * 1024;
+    const MAX_BODY: usize = 128 * 1024 * 1024;
     if !has_eth0() {
         return None;
     }
@@ -476,6 +495,17 @@ pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
     let mut expected_len: Option<usize> = None;
     let mut chunk = vec![0u8; 8192];
     let xfer_deadline = drivers::timer::uptime_ns().saturating_add(60_000_000_000);
+    macro_rules! reject_transfer {
+        () => {{
+            kprintln!("netboot: response exceeds limits or allocation failed");
+            let mut guard = NET.lock();
+            if let Some(stack) = guard.as_mut() {
+                stack.sockets.get_mut::<tcp::Socket>(handle).abort();
+                let _ = stack.sockets.remove(handle);
+            }
+            return None;
+        }};
+    }
 
     loop {
         let (got, eof, failed) = {
@@ -512,10 +542,21 @@ pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
         }
         if got > 0 {
             if headers_done {
+                if !kernel_core::limits::fits(body.len(), got, MAX_BODY)
+                    || body.try_reserve(got).is_err()
+                {
+                    reject_transfer!();
+                }
                 body.extend_from_slice(&chunk[..got]);
             } else {
+                if header_buf.try_reserve(got).is_err() {
+                    reject_transfer!();
+                }
                 header_buf.extend_from_slice(&chunk[..got]);
                 if let Some(pos) = header_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    if pos + 4 > MAX_HEADER {
+                        reject_transfer!();
+                    }
                     let hdr_text = core::str::from_utf8(&header_buf[..pos]).unwrap_or("");
                     if !hdr_text.starts_with("HTTP/1.0 200")
                         && !hdr_text.starts_with("HTTP/1.1 200")
@@ -537,12 +578,21 @@ pub fn fetch_http_initramfs(cmdline: &str) -> Option<Vec<u8>> {
                             .or_else(|| line.strip_prefix("content-length:"))
                             && let Ok(n) = val.trim().parse::<usize>()
                         {
+                            if n > MAX_BODY || body.try_reserve(n).is_err() {
+                                reject_transfer!();
+                            }
                             expected_len = Some(n);
-                            body.reserve(n);
                         }
+                    }
+                    if !kernel_core::limits::fits(0, header_buf.len() - pos - 4, MAX_BODY)
+                        || body.try_reserve(header_buf.len() - pos - 4).is_err()
+                    {
+                        reject_transfer!();
                     }
                     body.extend_from_slice(&header_buf[pos + 4..]);
                     headers_done = true;
+                } else if header_buf.len() > MAX_HEADER {
+                    reject_transfer!();
                 }
             }
         } else if eof {

@@ -362,6 +362,13 @@ impl UnixSocket {
                     if guard.b_closed {
                         return Err(-errno::EPIPE);
                     }
+                    if !kernel_core::limits::fits(guard.a_to_b_fds.len(), fds.len(), 256) {
+                        return Err(-errno::ENOBUFS);
+                    }
+                    guard
+                        .a_to_b_fds
+                        .try_reserve(fds.len())
+                        .map_err(|_| -errno::ENOBUFS)?;
                     let n = guard.a_to_b.write(data);
                     if n == 0 && !data.is_empty() {
                         return Err(-errno::EAGAIN);
@@ -374,6 +381,13 @@ impl UnixSocket {
                     if guard.a_closed {
                         return Err(-errno::EPIPE);
                     }
+                    if !kernel_core::limits::fits(guard.b_to_a_fds.len(), fds.len(), 256) {
+                        return Err(-errno::ENOBUFS);
+                    }
+                    guard
+                        .b_to_a_fds
+                        .try_reserve(fds.len())
+                        .map_err(|_| -errno::ENOBUFS)?;
                     let n = guard.b_to_a.write(data);
                     if n == 0 && !data.is_empty() {
                         return Err(-errno::EAGAIN);
