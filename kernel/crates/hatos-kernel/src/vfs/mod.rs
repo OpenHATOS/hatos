@@ -26,6 +26,8 @@ use kernel_core::{
     vfs::{DirEntry, InodeId, InodeKind, MemFs, normalize_path},
 };
 
+mod sd;
+
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const ROOTFS_MAGIC: u64 = 0x8584_58f6;
 const PROC_MAGIC: u64 = 0x9fa0;
@@ -224,6 +226,10 @@ pub enum FileObject {
     UsbBlock {
         offset: usize,
     },
+    SdBlock {
+        minor: u8,
+        offset: usize,
+    },
     GpioChip,
     I2c {
         addr: u16,
@@ -325,6 +331,7 @@ impl Drop for FileObject {
             | Self::Camera
             | Self::V3d
             | Self::UsbBlock { .. }
+            | Self::SdBlock { .. }
             | Self::GpioChip
             | Self::I2c { .. }
             | Self::Spi { .. }
@@ -572,6 +579,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
 
     match mount {
         MountPoint::Proc => open_proc(vfs, sub, abs_path, flags),
+        MountPoint::Sys if sd::is_sys_path(sub) => sd::open_sys(sub, abs_path, flags),
         MountPoint::Sys => open_sys(sub, abs_path, flags),
         MountPoint::Dev => open_dev(vfs, sub, abs_path, flags),
         MountPoint::Root | MountPoint::Run => {
@@ -831,6 +839,11 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
                 kind: d_type::DT_REG,
             },
             DirEntry {
+                ino: 25,
+                name: "partitions".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
                 ino: 13,
                 name: "wifi".into(),
                 kind: d_type::DT_REG,
@@ -936,6 +949,18 @@ fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Ar
     if sub == "/audio" {
         let data = drivers::audio::status_text().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
+    if sub == "/partitions" {
+        let data = sd::partitions_text().into_bytes();
+        let stat = synthetic_stat(25, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
             FileObject::SyntheticFile {
                 data,
@@ -1088,15 +1113,13 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
         (false, true) => &[("lo", d_type::DT_DIR), ("wlan0", d_type::DT_DIR)],
         (false, false) => &[("lo", d_type::DT_DIR)],
     };
-    let class_entries: &[(&str, u8)] = if drivers::hid::is_enabled() {
-        &[
-            ("thermal", d_type::DT_DIR),
-            ("net", d_type::DT_DIR),
-            ("input", d_type::DT_DIR),
-        ]
-    } else {
-        &[("thermal", d_type::DT_DIR), ("net", d_type::DT_DIR)]
-    };
+    let classes = [
+        ("thermal", d_type::DT_DIR),
+        ("net", d_type::DT_DIR),
+        ("block", d_type::DT_DIR),
+        ("input", d_type::DT_DIR),
+    ];
+    let class_entries = &classes[..if drivers::hid::is_enabled() { 4 } else { 3 }];
     let dir_entries: Option<&[(&str, u8)]> = match sub {
         "/" => Some(&[("class", d_type::DT_DIR)]),
         "/class" => Some(class_entries),
@@ -1181,6 +1204,9 @@ fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64>
     reason = "Flat synthetic /dev device-node dispatch table"
 )]
 fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if let Some(minor) = sd::node_minor(sub) {
+        return sd::open_device(minor, flags);
+    }
     match sub {
         "/" => {
             let mut entries = Vec::from([
@@ -1286,6 +1312,7 @@ fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc
                     kind: d_type::DT_CHR,
                 });
             }
+            entries.extend(sd::dev_entries());
             if drivers::usb_storage::is_ready() {
                 entries.push(DirEntry {
                     ino: 18,
@@ -1545,6 +1572,13 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
                     file_mode::S_IFREG | 0o444,
                     data.len(),
                 ))
+            } else if sub == "/partitions" {
+                Ok(synthetic_stat(
+                    25,
+                    3,
+                    file_mode::S_IFREG | 0o444,
+                    sd::partitions_text().len(),
+                ))
             } else if sub == "/storage" {
                 let data = drivers::sdhost::status_text();
                 Ok(synthetic_stat(
@@ -1636,6 +1670,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             }
         }
         MountPoint::Sys => match sub {
+            _ if sd::is_sys_path(sub) => sd::stat_sys(sub),
             "/"
             | "/class"
             | "/class/net"
@@ -1680,6 +1715,9 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             _ => Err(-errno::ENOENT),
         },
         MountPoint::Dev => match sub {
+            _ if sd::node_minor(sub).is_some() => {
+                sd::stat_device(sd::node_minor(sub).ok_or(-errno::ENOENT)?)
+            }
             "/" | "/pts" | "/input" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
             "/null" | "/console" | "/ttyAMA0" | "/tty1" | "/ptmx" => {
                 Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
@@ -1984,6 +2022,7 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
             fs.read_at(*ino, offset, dst)
         }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
+        FileObject::SdBlock { minor, .. } => drivers::sdhost::read_at(*minor, offset, dst),
         FileObject::SyntheticFile { data, .. } => {
             if offset >= data.len() {
                 return Ok(0);
@@ -2020,6 +2059,7 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
             fs.write_at(*ino, offset, src)
         }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::write_at(offset, src)),
+        FileObject::SdBlock { .. } => Err(-errno::EBADF),
         _ => Err(-errno::ESPIPE),
     }
 }
@@ -2104,6 +2144,11 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
         FileObject::Framebuffer { offset: off } => {
             (*off, drivers::fb::info().map_or(0, |f| f.size))
         }
+        FileObject::SdBlock { minor, offset: off } => (
+            *off,
+            usize::try_from(drivers::sdhost::geometry(*minor).ok_or(-errno::ENODEV)? * 512)
+                .map_err(|_| -errno::EIO)?,
+        ),
         FileObject::UsbBlock { offset: off } => (
             *off,
             usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX),
@@ -2127,6 +2172,7 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
     match &mut *obj {
         FileObject::MemFile { offset: off, .. }
         | FileObject::SyntheticFile { offset: off, .. }
+        | FileObject::SdBlock { offset: off, .. }
         | FileObject::UsbBlock { offset: off }
         | FileObject::Framebuffer { offset: off } => {
             *off = next_usize;
@@ -2205,6 +2251,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = 226 << 8;
             Ok(st)
         }
+        FileObject::SdBlock { minor, .. } => sd::stat_device(*minor),
         FileObject::UsbBlock { .. } => {
             let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
             let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
@@ -2317,6 +2364,7 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Camera
         | FileObject::V3d
         | FileObject::UsbBlock { .. }
+        | FileObject::SdBlock { .. }
         | FileObject::GpioChip
         | FileObject::I2c { .. }
         | FileObject::Spi { .. }
@@ -2464,6 +2512,11 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             | FileObject::GpioChip => Ok(0),
             FileObject::BtHci => drivers::bt_hci::read_hci(dst),
             FileObject::Camera => drivers::camera::read_frame(dst),
+            FileObject::SdBlock { minor, offset } => {
+                let count = drivers::sdhost::read_at(*minor, *offset, dst)?;
+                *offset += count;
+                Ok(count)
+            }
             FileObject::UsbBlock { offset } => {
                 let n = drivers::usb_storage::read_at(*offset, dst)?;
                 *offset += n;
@@ -2647,7 +2700,8 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
-            FileObject::SyntheticFile { .. }
+            FileObject::SdBlock { .. }
+            | FileObject::SyntheticFile { .. }
             | FileObject::Dir { .. }
             | FileObject::PipeRead(_)
             | FileObject::Evdev { .. }

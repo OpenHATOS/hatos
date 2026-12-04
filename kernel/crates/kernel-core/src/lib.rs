@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod abi;
+pub mod block;
 pub mod bt_hci;
 pub mod cpio;
 pub mod cred;
@@ -16,6 +17,7 @@ pub mod limits;
 pub mod oom;
 pub mod periph;
 pub mod pmap;
+pub mod procfs;
 pub mod retry;
 pub mod ring;
 pub mod sigframe;
