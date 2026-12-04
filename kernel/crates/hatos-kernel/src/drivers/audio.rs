@@ -357,6 +357,8 @@ pub fn status_text() -> String {
         "cb_bus0={:#010x} cb_bus1={:#010x}",
         ring.cb_bus[0], ring.cb_bus[1]
     );
+    let _ = writeln!(out, "{}", super::hdmi_audio::status_text());
+    let _ = writeln!(out, "{}", super::usb_audio::status_text());
     out
 }
 

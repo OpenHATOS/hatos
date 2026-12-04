@@ -9,9 +9,14 @@
 )]
 
 use crate::{arch, mm, sync::IrqSpinLock};
+use alloc::string::String;
+use core::fmt::Write as _;
+use kernel_core::{abi::errno, periph::is_header_gpio_allowed};
 
 const GPIO_PA: u64 = 0x3f20_0000;
 const GPFSEL0: usize = 0x00;
+const GPSET0: usize = 0x1c;
+const GPCLR0: usize = 0x28;
 const GPLEV0: usize = 0x34;
 const GPPUD: usize = 0x94;
 const GPPUDCLK0: usize = 0x98;
@@ -99,6 +104,87 @@ pub fn read_level(pin: u32) -> bool {
     let reg = GPLEV0 + ((pin / 32) as usize) * 4;
     let bit = 1u32 << (pin % 32);
     (read_u32(reg) & bit) != 0
+}
+
+/// Drive digital output `pin` (`0..=53`) high (`GPSET`) or low (`GPCLR`).
+pub fn write_level(pin: u32, high: bool) {
+    if pin > 53 {
+        return;
+    }
+    let base_off = if high { GPSET0 } else { GPCLR0 };
+    let reg = base_off + ((pin / 32) as usize) * 4;
+    let bit = 1u32 << (pin % 32);
+    write_u32(reg, bit);
+    arch::dsb_sy();
+}
+
+/// Apply a userspace `/dev/gpiochip0` text command (`out <pin> <0|1>`, `in <pin>`, `pull <pin> <none|up|down>`).
+///
+/// # Errors
+/// Returns `-EINVAL` for malformed commands or `-EACCES` for reserved non-header pins.
+pub fn user_command(cmd: &str) -> Result<(), i64> {
+    for line in cmd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let op = parts.next().ok_or(-errno::EINVAL)?;
+        let pin = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(-errno::EINVAL)?;
+        if !is_header_gpio_allowed(pin) {
+            return Err(-errno::EACCES);
+        }
+        match op {
+            "in" => set_function(pin, GpioFunc::Input),
+            "out" => {
+                let val = parts.next().ok_or(-errno::EINVAL)?;
+                let high = match val {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(-errno::EINVAL),
+                };
+                write_level(pin, high);
+                set_function(pin, GpioFunc::Output);
+            }
+            "pull" => {
+                let bias = match parts.next() {
+                    Some("none") => GpioPull::None,
+                    Some("up") => GpioPull::Up,
+                    Some("down") => GpioPull::Down,
+                    _ => return Err(-errno::EINVAL),
+                };
+                set_pull(pin, bias);
+            }
+            _ => return Err(-errno::EINVAL),
+        }
+    }
+    Ok(())
+}
+
+/// Format `/proc/gpio` summary for 40-pin header GPIOs (`2..=27`).
+#[must_use]
+pub fn status_text() -> String {
+    let mut out = String::from("chip=gpiochip0 lines=54 header_pins=2..=27\n");
+    for pin in 2..=27u32 {
+        let fsel = get_function(pin);
+        let lvl = u8::from(read_level(pin));
+        let mode = match fsel {
+            0b000 => "in",
+            0b001 => "out",
+            0b100 => "alt0",
+            0b101 => "alt1",
+            0b110 => "alt2",
+            0b111 => "alt3",
+            0b011 => "alt4",
+            0b010 => "alt5",
+            _ => "?",
+        };
+        let _ = writeln!(out, "gpio{pin:02} func={mode} level={lvl}");
+    }
+    out
 }
 
 /// Program the pull-up/down bias for `pin` (`0..=53`) using the BCM2835 `GPPUD` sequence.

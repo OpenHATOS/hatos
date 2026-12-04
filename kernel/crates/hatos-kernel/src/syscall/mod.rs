@@ -95,6 +95,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::BRK => sys_brk(args[0]),
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
+        nr::MREMAP => sys_mremap(args[0], args[1], args[2], args[3], args[4]),
         nr::MPROTECT => sys_mprotect(args[0], args[1], args[2]),
         nr::CLONE => sys_clone(frame, args[0], args[1], args[2], args[3], args[4]),
         nr::WAIT4 => sys_wait4(args[0], args[1], args[2]),
@@ -125,21 +126,27 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1]),
         nr::UMASK => 0o022,
+        nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
         nr::FCHMOD
         | nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
-        | nr::SYNC
         | nr::PRCTL
         | nr::MADVISE
         | nr::MLOCK
         | nr::MUNLOCK
         | nr::SET_ROBUST_LIST
-        | nr::SIGALTSTACK
-        | nr::GETUID
-        | nr::GETEUID
-        | nr::GETGID
-        | nr::GETEGID => 0,
+        | nr::SIGALTSTACK => 0,
+        nr::GETUID => i64::from(sched::current_cred().uid),
+        nr::GETEUID => i64::from(sched::current_cred().euid),
+        nr::GETGID => i64::from(sched::current_cred().gid),
+        nr::GETEGID => i64::from(sched::current_cred().egid),
+        nr::SETUID => sys_setuid(args[0]),
+        nr::SETGID => sys_setgid(args[0]),
+        nr::SETRESUID => sys_setresuid(args[0], args[1], args[2]),
+        nr::SETRESGID => sys_setresgid(args[0], args[1], args[2]),
+        nr::GETRESUID => sys_getresuid(args[0], args[1], args[2]),
+        nr::GETRESGID => sys_getresgid(args[0], args[1], args[2]),
         nr::EXIT => {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -157,15 +164,19 @@ pub fn dispatch(frame: &mut TrapFrame) {
             sched::exit_group(code << 8)
         }
         nr::REBOOT => {
-            const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
-            const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
-            let cmd = args[2] & 0xffff_ffff;
-            if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
-                kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
-                drivers::watchdog::reboot()
+            if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
+                const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
+                const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
+                let _ = drivers::sdhost::sync();
+                let cmd = args[2] & 0xffff_ffff;
+                if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
+                    kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
+                    drivers::watchdog::reboot()
+                }
+                kprintln!("HATOS-kernel: poweroff/halt requested; halting");
+                arch::halt_forever()
             }
-            kprintln!("HATOS-kernel: poweroff/halt requested; halting");
-            arch::halt_forever()
+            -errno::EPERM
         }
         _ => {
             kprintln!(
@@ -236,6 +247,15 @@ fn sys_munmap(addr: u64, len: u64) -> i64 {
         vm.lock().munmap(addr, len);
     }
     0
+}
+
+fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr: u64) -> i64 {
+    let Some(vm) = sched::current_vm() else {
+        return -errno::ENOMEM;
+    };
+    vm.lock()
+        .mremap(old_addr, old_size, new_size, flags, new_addr)
+        .map_or_else(|e| e, u64::cast_signed)
 }
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
@@ -421,6 +441,62 @@ fn sys_uname(buf_va: u64) -> i64 {
     write_uts_field(&mut uts.version, crate::KERNEL_VERSION);
     write_uts_field(&mut uts.machine, "aarch64");
     uaccess::write_pod(buf_va, &uts).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_setuid(uid: u64) -> i64 {
+    let Ok(u) = u32::try_from(uid & 0xffff_ffff) else {
+        return -errno::EINVAL;
+    };
+    sched::update_current_cred(|c| c.setuid(u)).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_setgid(gid: u64) -> i64 {
+    let Ok(g) = u32::try_from(gid & 0xffff_ffff) else {
+        return -errno::EINVAL;
+    };
+    sched::update_current_cred(|c| c.setgid(g)).map_or_else(|e| e, |()| 0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+)]
+fn sys_setresuid(ruid: u64, euid: u64, suid: u64) -> i64 {
+    sched::update_current_cred(|c| c.setresuid(ruid as i32, euid as i32, suid as i32))
+        .map_or_else(|e| e, |()| 0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+)]
+fn sys_setresgid(rgid: u64, egid: u64, sgid: u64) -> i64 {
+    sched::update_current_cred(|c| c.setresgid(rgid as i32, egid as i32, sgid as i32))
+        .map_or_else(|e| e, |()| 0)
+}
+
+fn sys_getresuid(rva: u64, eva: u64, sva: u64) -> i64 {
+    let c = sched::current_cred();
+    for (va, val) in [(rva, c.uid), (eva, c.euid), (sva, c.suid)] {
+        if va != 0
+            && let Err(e) = uaccess::copy_to_user(va, &val.to_le_bytes())
+        {
+            return e;
+        }
+    }
+    0
+}
+
+fn sys_getresgid(rva: u64, eva: u64, sva: u64) -> i64 {
+    let c = sched::current_cred();
+    for (va, val) in [(rva, c.gid), (eva, c.egid), (sva, c.sgid)] {
+        if va != 0
+            && let Err(e) = uaccess::copy_to_user(va, &val.to_le_bytes())
+        {
+            return e;
+        }
+    }
+    0
 }
 
 fn sys_setpgid(target: u64, group: u64) -> i64 {

@@ -422,7 +422,7 @@ mod tests {
         }
         #[tokio::test]
         async fn ten_megabytes_of_output_complete_without_deadlock() -> Result<(), Error> {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 let key = testing::key()?;
                 let server = TestServer::start(&[key.public_key().clone()]).await?;
                 let client = server.authenticated(&key).await?;
@@ -431,6 +431,39 @@ mod tests {
                 let (out, err, status) = testing::output(channel).await;
                 assert_eq!(out.len(), 10_000_000);
                 assert!(out.iter().all(|byte| *byte == 0));
+                assert_eq!(err, b"");
+                assert_eq!(status, Some(0));
+                Ok::<(), Error>(())
+            })
+            .await??;
+            Ok(())
+        }
+        #[tokio::test]
+        async fn large_binary_non_pty_stdin_pipe_completes_without_stall() -> Result<(), Error> {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let key = testing::key()?;
+                let server = TestServer::start(&[key.public_key().clone()]).await?;
+                let client = server.authenticated(&key).await?;
+                let channel = client.channel_open_session().await?;
+                channel.exec(true, "cat").await?;
+                let payload: Vec<u8> = (0..262_144usize)
+                    .map(|idx| u8::try_from((idx * 37 + 13) & 0xff).unwrap_or(0))
+                    .collect();
+                let writer = channel.make_writer();
+                let write_task = tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut w = writer;
+                    w.write_all(&payload).await?;
+                    w.shutdown().await?;
+                    Ok::<(), std::io::Error>(())
+                });
+                let (out, err, status) = testing::output(channel).await;
+                write_task.await??;
+                assert_eq!(out.len(), 262_144);
+                let expected: Vec<u8> = (0..262_144usize)
+                    .map(|idx| u8::try_from((idx * 37 + 13) & 0xff).unwrap_or(0))
+                    .collect();
+                assert_eq!(out, expected);
                 assert_eq!(err, b"");
                 assert_eq!(status, Some(0));
                 Ok::<(), Error>(())

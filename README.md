@@ -182,11 +182,12 @@ just check-no-c      # Verify guest crates and crates.io tools compile no C code
 just coverage        # Write LCOV host coverage to build/sonar/lcov.info
 just smoke-gui       # QEMU Rust kernel graphical.target + Slint screendump
 just smoke-hid       # QEMU Rust kernel DWC2 USB HID keyboard -> compositor
-just smoke-ssh       # QEMU Rust kernel brush/coreutils/sshd epoll check
+just smoke-ssh       # QEMU Rust kernel full OpenSSH, 128 KiB stdin pipe, TCP/UDP
 just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
 just smoke-storage   # QEMU Rust kernel SDHOST + FAT32 /data across 2 boots
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
+just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
 just smoke-pi3-gui   # Pi 3 B HDMI Slint launcher via Flint capture card
@@ -256,7 +257,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 
 | Component | Responsibility |
 | --- | --- |
-| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB + HID + SMSC9514 Ethernet, CYW43438 Wi-Fi, PWM+DMA audio, SDHOST + FAT32 `/data`, VideoCore IV VCHIQ + MMAL H.264 decode |
+| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, OOM/page-cache/swap tracking, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST FAT32 + `ext2` `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
@@ -298,12 +299,10 @@ per app and sends input only to the foreground app. See the
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
-- Single-user root-only runtime (`UID = 0`); no privilege isolation between apps
-- One fullscreen 1024×768 RGB565 surface per app; software Slint rendering (no V3D 3D yet)
-- Basic US key map; Boot Protocol USB keyboards and mice only (no USB mass storage or USB audio)
+- Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
+- One fullscreen 1024×768 RGB565 surface per app; Slint uses software rendering on `/dev/fb0` (while `/dev/v3d` exposes bare-metal QPU job submission)
+- Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
-- QEMU USB CDC-Ethernet is not yet wired in the Rust kernel (full Ethernet, Wi-Fi, OpenSSH, HDMI audio/video, and FAT32 microSD are verified on physical Raspberry Pi 3 B)
-- Non-PTY SSH stdin streaming of large binary payloads currently stalls; use HTTP or `/data` for bulk transfers (see [kernel build limits](docs/kernel-build.md))
 
 ## Host test notes
 The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).

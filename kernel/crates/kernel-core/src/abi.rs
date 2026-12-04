@@ -7,6 +7,7 @@ pub mod errno {
     pub const ESRCH: i64 = 3;
     pub const EINTR: i64 = 4;
     pub const EIO: i64 = 5;
+    pub const ENXIO: i64 = 6;
     pub const EBADF: i64 = 9;
     pub const ECHILD: i64 = 10;
     pub const EAGAIN: i64 = 11;
@@ -83,6 +84,8 @@ pub mod nr {
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
     pub const SYNC: u64 = 81;
+    pub const FSYNC: u64 = 82;
+    pub const FDATASYNC: u64 = 83;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const WAITID: u64 = 95;
@@ -103,6 +106,12 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGRETURN: u64 = 139;
     pub const REBOOT: u64 = 142;
+    pub const SETGID: u64 = 144;
+    pub const SETUID: u64 = 146;
+    pub const SETRESUID: u64 = 147;
+    pub const GETRESUID: u64 = 148;
+    pub const SETRESGID: u64 = 149;
+    pub const GETRESGID: u64 = 150;
     pub const SETPGID: u64 = 154;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
@@ -135,6 +144,7 @@ pub mod nr {
     pub const RECVMSG: u64 = 212;
     pub const BRK: u64 = 214;
     pub const MUNMAP: u64 = 215;
+    pub const MREMAP: u64 = 216;
     pub const CLONE: u64 = 220;
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
@@ -183,6 +193,13 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+}
+
+/// `mremap` flags.
+pub mod mremap {
+    pub const MAYMOVE: u64 = 1;
+    pub const FIXED: u64 = 2;
+    pub const DONTUNMAP: u64 = 4;
 }
 
 /// `AArch64` `openat` flags (matching `musl/b64/aarch64`).
@@ -529,5 +546,9 @@ mod tests {
         assert_eq!(core::mem::offset_of!(MsgHdr, msg_control), 32);
         assert_eq!(core::mem::size_of::<CMsgHdr>(), 16);
         assert_eq!(core::mem::size_of::<UCred>(), 12);
+        assert_eq!(nr::MREMAP, 216);
+        assert_eq!(mremap::MAYMOVE, 1);
+        assert_eq!(mremap::FIXED, 2);
+        assert_eq!(mremap::DONTUNMAP, 4);
     }
 }

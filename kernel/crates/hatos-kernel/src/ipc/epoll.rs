@@ -1,7 +1,11 @@
 //! Linux `eventfd2` and `epoll` (`epoll_create1`, `epoll_ctl`, `epoll_pwait`) primitives.
 
 use crate::vfs::{self, OpenFile};
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::sync::atomic::Ordering;
 use kernel_core::abi::{EpollEvent, epoll, errno, poll};
 
@@ -79,7 +83,7 @@ impl EventFd {
 }
 
 struct EpollWatch {
-    file: Arc<OpenFile>,
+    file: Weak<OpenFile>,
     events: u32,
     data: u64,
     armed: bool,
@@ -125,7 +129,7 @@ impl EpollInstance {
                 self.watches.insert(
                     fd,
                     EpollWatch {
-                        file,
+                        file: Arc::downgrade(&file),
                         events: ev.events,
                         data: ev.data,
                         armed: true,
@@ -138,13 +142,19 @@ impl EpollInstance {
             }
             epoll::EPOLL_CTL_MOD => {
                 let ev = event.ok_or(-errno::EINVAL)?;
-                let watch = self.watches.get_mut(&fd).ok_or(-errno::ENOENT)?;
+                let Some(watch) = self.watches.get_mut(&fd) else {
+                    return Err(-errno::ENOENT);
+                };
+                let Some(file) = watch.file.upgrade() else {
+                    self.watches.remove(&fd);
+                    return Err(-errno::ENOENT);
+                };
                 watch.events = ev.events;
                 watch.data = ev.data;
                 watch.armed = true;
                 watch.delivered_once = false;
                 watch.last_ready = 0;
-                watch.last_io_seq = watch.file.io_seq.load(Ordering::Relaxed);
+                watch.last_io_seq = file.io_seq.load(Ordering::Relaxed);
                 Ok(())
             }
             epoll::EPOLL_CTL_DEL => self.watches.remove(&fd).map(|_| ()).ok_or(-errno::ENOENT),
@@ -154,36 +164,41 @@ impl EpollInstance {
 
     /// Return whether any armed watched descriptor currently has pending events (for `ppoll` on an epoll FD).
     #[must_use]
-    pub fn has_ready(&self) -> bool {
-        for watch in self.watches.values() {
-            if !watch.armed {
-                continue;
-            }
-            let req = epoll_to_poll_mask(watch.events);
-            let rev = vfs::poll_file(&watch.file, req);
-            let cur = poll_to_epoll_mask(rev) & (watch.events | epoll::EPOLLERR | epoll::EPOLLHUP);
-            if cur != 0 {
+    pub fn has_ready(&mut self) -> bool {
+        let mut ready = false;
+        self.watches.retain(|_, watch| {
+            let Some(file) = watch.file.upgrade() else {
+                return false;
+            };
+            if !watch.armed || ready {
                 return true;
             }
-        }
-        false
+            let req = epoll_to_poll_mask(watch.events);
+            let rev = vfs::poll_file(&file, req);
+            let cur = poll_to_epoll_mask(rev) & (watch.events | epoll::EPOLLERR | epoll::EPOLLHUP);
+            if cur != 0 {
+                ready = true;
+            }
+            true
+        });
+        ready
     }
 
     /// Collect currently ready events (up to `max_events`) into `out`, honoring
     /// level-triggered, edge-triggered (`EPOLLET`), and `EPOLLONESHOT` semantics.
     pub fn poll_ready(&mut self, max_events: usize, out: &mut Vec<EpollEvent>) {
         out.clear();
-        for watch in self.watches.values_mut() {
-            if out.len() >= max_events {
-                break;
-            }
-            if !watch.armed {
-                continue;
+        self.watches.retain(|_, watch| {
+            let Some(file) = watch.file.upgrade() else {
+                return false;
+            };
+            if out.len() >= max_events || !watch.armed {
+                return true;
             }
             let req = epoll_to_poll_mask(watch.events);
-            let rev = vfs::poll_file(&watch.file, req);
+            let rev = vfs::poll_file(&file, req);
             let cur = poll_to_epoll_mask(rev) & (watch.events | epoll::EPOLLERR | epoll::EPOLLHUP);
-            let io_seq = watch.file.io_seq.load(Ordering::Relaxed);
+            let io_seq = file.io_seq.load(Ordering::Relaxed);
 
             let edge_triggered = (watch.events & epoll::EPOLLET) != 0;
             let should_report = if cur == 0 {
@@ -215,7 +230,8 @@ impl EpollInstance {
                 watch.last_ready = cur;
                 watch.last_io_seq = io_seq;
             }
-        }
+            true
+        });
     }
 }
 

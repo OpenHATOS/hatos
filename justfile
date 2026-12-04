@@ -28,7 +28,7 @@ boot-gui:
 
 # Replace the graphical QEMU VM using the Rust kernel artifacts.
 boot-gui-rust:
-    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
 
 # Format, lint, test, and document both the userspace workspace and the Rust kernel workspace.
 check: check-userspace check-kernel
@@ -167,7 +167,7 @@ build-uartboot:
 
 # Boot the existing Rust kernel build artifacts with serial output. Exit: Ctrl+A, X.
 boot-rust-kernel:
-    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
 
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
@@ -177,7 +177,11 @@ smoke-rust-kernel: build-rust-kernel
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke
 
-# Build and verify brush/coreutils pipelines, signals, and hatos-sshd epoll startup in QEMU.
+# Stage standalone Pi 3 B SD-card boot files (kernel8.img + initramfs.cpio + config.txt + cmdline.txt).
+install-pi3-sd boot_dir="build/pi3-sd" target="graphical.target": build-rust-kernel build-rust-kernel-slim
+    python3 scripts/install-pi3-sd.py --boot-dir "{{boot_dir}}" --target "{{target}}"
+
+# Build and verify full OpenSSH (key auth, PTY, pipelines, concurrency, stdin pipe) in QEMU or on Pi 3 B.
 smoke-rust-ssh: build-rust-kernel
     python3 scripts/smoke-rust-ssh.py --target qemu
 

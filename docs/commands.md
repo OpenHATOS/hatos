@@ -168,9 +168,9 @@ Related: [testing](testing.md) · [crate tutorial](creating-crates.md)
 ## SSH commands (host)
 
 - `just ssh-pi3`: log into the live physical Raspberry Pi 3 B (`192.168.1.91`) over OpenSSH.
-- `just ssh`: log into a running Linux QEMU VM over forwarded localhost port `2222`.
+- `just ssh`: log into a running QEMU VM (Rust or Linux) over forwarded localhost port `2222`.
 - `HATOS_SSH_PORT=2223 just gui-linux`: forward an alternative localhost port on Linux QEMU.
-- `HATOS_SSH_PORT=2223 just ssh`: connect to that Linux QEMU port.
+- `HATOS_SSH_PORT=2223 just ssh`: connect to that QEMU port.
 - `just smoke-ssh` / `just smoke-ssh-linux` / `just smoke-pi3-ssh`: run SSH verification suites.
 
 See [networking and SSH](networking-ssh.md) for remote command syntax.
