@@ -66,21 +66,15 @@ pub fn validate(bytes: &[u8]) -> Result<(), CpioError> {
 /// # Errors
 /// Returns an error for malformed archives or a missing executable init.
 pub fn validate_boot_archive(bytes: &[u8]) -> Result<(), CpioError> {
-    let mut entries = iter(bytes);
-    let mut executable_init = false;
-    for entry in entries.by_ref() {
-        let entry = entry?;
-        if crate::vfs::normalize_path("/", entry.path) == "/init" {
-            executable_init = entry.mode & 0o170_000 == 0o100_000 && entry.mode & 0o111 != 0;
-        }
+    validate(bytes)?;
+    let mut fs = crate::vfs::MemFs::new(0, 0, None);
+    fs.unpack_cpio(bytes)?;
+    let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
+    if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
+        Ok(())
+    } else {
+        Err(CpioError::MissingExecutableInit)
     }
-    if !entries.trailer {
-        return Err(CpioError::Truncated);
-    }
-    if !executable_init {
-        return Err(CpioError::MissingExecutableInit);
-    }
-    Ok(())
 }
 
 const fn align4(value: usize) -> usize {
@@ -282,6 +276,15 @@ mod tests {
         push_entry(&mut replaced, TRAILER_NAME, 0, &[]);
         assert_eq!(
             validate_boot_archive(&replaced),
+            Err(CpioError::MissingExecutableInit)
+        );
+        let mut symlink_parent = Vec::new();
+        push_entry(&mut symlink_parent, "init", 0o100_755, b"test");
+        push_entry(&mut symlink_parent, "alias", 0o120_777, b"/");
+        push_entry(&mut symlink_parent, "alias/init", 0o100_644, b"");
+        push_entry(&mut symlink_parent, TRAILER_NAME, 0, &[]);
+        assert_eq!(
+            validate_boot_archive(&symlink_parent),
             Err(CpioError::MissingExecutableInit)
         );
         assert!(validate_boot_archive(&good[..good.len() - 8]).is_err());

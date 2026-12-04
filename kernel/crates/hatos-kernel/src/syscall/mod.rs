@@ -125,7 +125,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
-        nr::GETRANDOM => sys_getrandom(args[0], args[1]),
+        nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
         nr::UMASK => 0o022,
         nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
         nr::FCHMOD
@@ -684,11 +684,17 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
     uaccess::write_pod(tp_va, &ts).map_or_else(|e| e, |()| 0)
 }
 
-fn sys_getrandom(buf_va: u64, len: u64) -> i64 {
+fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
+    if flags & !3 != 0 {
+        return -errno::EINVAL;
+    }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
-    if let Err(e) = drivers::rng::fill_bytes(&mut tmp) {
-        return e;
+    while let Err(e) = drivers::rng::fill_bytes(&mut tmp) {
+        if flags & 1 != 0 {
+            return e;
+        }
+        sched::yield_now();
     }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))

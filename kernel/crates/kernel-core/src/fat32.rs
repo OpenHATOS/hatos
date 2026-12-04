@@ -399,12 +399,8 @@ impl<D: BlockDevice> Fat32Fs<D> {
         }
         let mut chain = Vec::new();
         let mut cur = start_cluster;
-        let mut visited = BTreeSet::new();
-        let max_steps = self.total_clusters.min(1_048_576);
-        for _ in 0..max_steps {
-            if !visited.insert(cur) {
-                return Err(-errno::EIO);
-            }
+        // A chain longer than the volume must revisit a cluster.
+        for _ in 0..self.total_clusters {
             chain.push(cur);
             let next = self.read_fat_entry(cur)?;
             if next >= FAT32_EOC {

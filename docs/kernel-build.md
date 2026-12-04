@@ -173,13 +173,14 @@ include:
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded). `openat`
-  observes the reported 1024 descriptor soft limit. Hardware RNG failure makes
-  `getrandom` and exec fail with `EAGAIN`; PID 1 waits up to two seconds for hardware entropy before halting. After the wait
+  observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  blocking `getrandom` retries, yielding between attempts. Netboot retries deferred Ethernet
+  initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
   and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
   once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
   initialization. Downloaded netboot archives
-  must contain an executable regular `/init` after path normalization and replacement by later entries; invalid archives fall back locally. These changes
+  must contain an executable regular `/init` after extraction, including symlink-parent effects; invalid archives fall back locally. Validation temporarily extracts the archive in memory before the selected archive is unpacked. These changes
   have host unit coverage for shared validation logic, with guest verification pending.
   Netboot validation rejects ambiguous `/init` aliases and falls back to the local archive.
 
