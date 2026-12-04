@@ -41,3 +41,5 @@ changes to those areas are listed below.
 - Deliver EOF and CLOSE in order using bounded per-channel tasks without blocking the session; duplicate EOF is ignored and request-flood rejection remains fail-fast.
 
 - Cancel deferred EOF and CLOSE delivery on session teardown, including sends detached by peer CLOSE; prune completed task handles.
+
+- Deliver inbound data, requests, EOF and CLOSE through an ordered deferred chain when the application queue is full. Limit each channel to 18 pending deliveries and each session to 256, including closed-channel tasks; abort them at teardown.
