@@ -1446,3 +1446,42 @@ Canceled syscall stacks are not unwound. All are filed as #39.
 Correction to the Aikido merge entry: the `docs/kernel-build.md` conflict in merge `50a1250`
 was between the kmm and kdrv additions at the end of the file. The ksys documentation arrived
 later in `18c0560`, and no content was lost.
+
+## 2026-12-04 — PR #18 CodeRabbit round: cross-model fix loop (CR3–CR10)
+
+CodeRabbit's PR #18 review raised ten findings. Codex Terra wrote each fix and Codex Sol
+reviewed it, read-only and in a private build directory, until every part passed. Each part
+took 2–6 rounds. The review rounds found real defects, not only style issues:
+
+- **Signal frames (CR3).** A new frame at an address that is already outstanding now
+  replaces that one-shot authorization, so repeated `siglongjmp` recovery to the same
+  target keeps working. Abandoned frames at distinct addresses still fill the 64-record
+  bound (#46): address order cannot show which frames are live.
+- **hgit / chmod (CR4, CR5).** hgit reuses its no-follow root descriptor. The Rust kernel
+  now implements `fchmod` on the open inode. The review then found three follow-on bugs:
+  chmod had no owner/`CAP_FOWNER` check, `F_SETFL` replaced the whole flag word (so
+  `O_PATH` could be cleared), and runtime memfs files always belonged to root (so an
+  unprivileged creator could not chmod its own file after the check was added). Open flags
+  now live in a kernel-core `OpenFlags` type whose only setter is masked. The hgit smoke
+  used `test -x`, but Brush implements that through `access()`, which HATOS stubs, so the
+  assertion could never fail. It now compares `stat -c %a` with 755, and the check also runs
+  in `smoke-rust-ssh` because `smoke-hgit` boots the Linux fallback.
+- **SSH EOF/CLOSE (CR6).** Awaiting queue capacity inside the packet handler stopped the
+  session loop, so a consumer that depended on that loop could deadlock. EOF and CLOSE now
+  go through per-channel deferred sends that keep their order. Duplicate EOF is ignored,
+  and session teardown aborts all pending sends.
+- **Netboot / getrandom / FAT (CR7–CR10).** The early netboot retry had called the Wi-Fi
+  path before its driver existed. It now retries only Ethernet, paced and bounded by the
+  DHCP deadline. Strict extraction first leaked into local boot, where an archive that
+  booted before would now panic; it now applies only to downloads. The temporary 64 MiB
+  cap is removed after validation. Blocking `getrandom` honours `GRND_INSECURE` and
+  returns `EINTR` only for signals that will be delivered. Two review rounds found that
+  ignored signals (first through the scheduler scan, then through the direct wake in
+  `sched::kill`) could cut its 2 ms retry delay short. The final fix keeps one deadline
+  across early wakes and leaves the `wait4` child-exit wake unchanged. FAT chains use Brent
+  cycle detection and a sparse 1,048,578-cluster fixture covers read, truncate and unlink.
+  Infallible metadata allocation during netboot validation stays open under #26.
+
+Lesson: when a reviewer could only check a decision helper, the useful fix was to move the
+state itself into kernel-core (`OpenFlags`, `wait_until`) so the syscall calls the tested
+code directly. A second wrapper around raw words did not close the gap.
