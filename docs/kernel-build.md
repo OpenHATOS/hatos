@@ -329,6 +329,22 @@ include:
     (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
     physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
     hardware bench testing; QEMU verifies host unit tests and clean degradation.
+- **SDHOST block devices:** `/dev/mmcblk0` and the valid MBR partition
+  nodes `/dev/mmcblk0p1` through `p4` expose bounded, root-only reads and
+  seeking. `/proc/partitions` reports sizes in KiB.
+  `/sys/class/block/mmcblk0*` provides the device number, sector count,
+  and partition index used for label discovery. A card with the
+  FAT/Unix/swap/Unix partition order and the `hatos-root` ext4 label
+  bypasses legacy `/data` auto-mounting. Unreadable, overlapping, or
+  out-of-range partition tables also bypass auto-mounting.
+- **SDHOST completion:** Disk and partition reads share a clean-sector
+  cache of up to 8,192 sectors. Writes pass through to the controller
+  before updating the cache. Data commands check the card's R1 status
+  and use a single 500 ms deadline through transfer completion. A
+  successful sector write requires a ready card in Transfer state.
+  The Rust kernel exposes the raw data read path. Journal replay,
+  writable ext4, and SD-root switching are still pending.
+
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
     checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
@@ -424,7 +440,7 @@ just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
-just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
+just smoke-rust-storage     # SD block devices, legacy FAT32/ext2, and HATOS card recognition in QEMU
 just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just install-pi3-sd         # stage standalone kernel8.img + initramfs.cpio + config.txt + cmdline.txt in build/pi3-sd/

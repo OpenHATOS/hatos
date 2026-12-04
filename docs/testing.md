@@ -605,6 +605,10 @@ it, falls back to FAT32, and leaves all ext4 bytes intact. It also verifies
 that nested directories, VFAT long filenames, and a 16 KiB multi-cluster
 file survive a fresh QEMU boot, and checks the FAT32 partition with
 `fsck.vfat -n` when available.
+Additional fixture boots verify a writable legacy ext2 partition with
+`e2fsck -fn` and a four-partition HATOS image. The HATOS fixture checks
+the block device types, sysfs attributes, root label, partition-end
+short read, write refusal, and absence of a legacy mount.
 The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
 `e2fsck` from e2fsprogs to build and validate a real HTree directory.
 `just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B

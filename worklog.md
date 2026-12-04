@@ -2017,6 +2017,13 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 - `just check` passed with 1,510 userspace and 96 kernel-core tests. The ext2 fixture uses e2fsprogs 1.47.4 to build an actual HTree, compares the filesystem byte-for-byte after refused mutations, and passes `e2fsck -fn` after allowed writes.
 - The QEMU storage smoke initially stalled while opening Brush through the serial prompt. Running guest commands over the existing pinned-key SSH path let both boots complete. On a 128 MiB virtual card the test verified the journaled ext4 partition byte-for-byte, recovered FAT32 long-name and 16 KiB files after restarting QEMU, and passed `fsck.vfat -n`. Physical Pi verification remains pending.
 
+### 2026-12-04 — Rust SDHOST block nodes and bounded I/O
+
+- Registered a shared SDHOST controller behind a bounded clean-sector cache. Legacy storage and the read-only MMC block nodes use the same driver. Partition views translate requests to bounded card offsets, and legacy ext2 now receives a bounded view of its own partition. Invalid partition ranges or overlap suppress the legacy auto-mount.
+- Data commands check the card response before transfer and carry one 500 ms deadline through card readiness. Acknowledged writes require a ready card in Transfer state. The cache records only successful writes, and SD sync errors propagate to `fsync` and are logged during reboot.
+- `just smoke-rust-storage` passed. The HATOS fixture exposed the whole disk and all four partitions, returned the ext4 label through p2, stopped at the partition boundary, refused raw writes, and skipped the legacy mount. The mixed FAT32 and ext4 fixture persisted its files through two boots without changing ext4. A separate plain ext2 fixture wrote to the selected partition and passed host `e2fsck -fn`.
+- `just check` passed. These tests covered QEMU and host fixtures. Direct physical SDHOST timing and Rust ext4 mounts remain unverified.
+
 ### 2026-12-04 — Linux fallback SDHOST bring-up
 
 - Built an isolated Linux kernel with MBR, BCM2835 SDHOST DMA, VFAT, ext4/JBD2, and swap. With the stock board tree's secondary controller disabled and `mmc0` pointed at SDHOST, QEMU booted to the console and reported `sdhost-bcm2835 3f202000.mmc: loaded - DMA enabled (>1)` and `mmcblk0: mmc0:7048 QEMU! 64.0 MiB`. The preferred controller works, so this configuration does not need the SDHCI fallback.
@@ -2052,3 +2059,4 @@ Verification: all 11 state tests failed against the initial placeholders and pas
 
 - SonarCloud accepted the new-code coverage at 80.5% but still flagged the command-line path passed to the DTB checker. The Linux build always produces the same two blobs. The checker opens those two paths from the repository root and uses their descriptors for property reads.
 - Both generated DTBs passed. A copied display DTB with its `mmc0` alias changed to the disabled SDHCI controller failed with the expected error. `bash -n scripts/build-qemu.sh` passed.
+- Merged the Rust SDHOST block-node update from `origin/main` and kept its worklog entries as an exact prefix. `just check` passed on the combined tree with 1,532 userspace, 104 kernel-core, and 10 Python tests.
