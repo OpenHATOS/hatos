@@ -642,6 +642,48 @@ mod negative {
         }
     }
 
+    /// The host builds p4 from the manifest the guest re-reads at every boot,
+    /// so a manifest one side accepts and the other refuses ships a broken
+    /// layout. Both public parsers must agree on every case.
+    #[test]
+    fn host_and_guest_agree_on_every_data_layout_manifest() {
+        let shipped = fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/data-layout"
+        ))
+        .unwrap();
+        let cases = [
+            shipped.as_str(),
+            "version 1\ndir /home 755\n",
+            "version 1\ndir /a/./b 755\ndir /a 755\n",
+            "version 1\ndir /a 755\ndir /a/./b 755\n",
+            "version 1\ndir /.hatos-layout 755\n",
+            "version 1\ndir /.hatos-layout.lock 755\n",
+            "version 1\ndir /.hatos-layoutx 755\n",
+            "version 1\ndir /home 755\ndir /home/.hatos-layout 755\n",
+            "version 1\ndir home 755\n",
+            "version 1\ndir ./home 755\n",
+            "version 1\ndir /../x 755\n",
+            "version 1\ndir / 755\n",
+            "version 1\ndir /a 7777\n",
+            "version 1\ndir /a 10000\n",
+            "version 1\ndir /a/b 755\n",
+            "dir /home 755\n",
+            "",
+        ];
+        for text in cases {
+            let host = parse_layout(text).map(|_| ());
+            let guest = hatos_mount::parse_layout(text).map(|_| ());
+            assert_eq!(
+                host.is_ok(),
+                guest.is_ok(),
+                "{text:?}: host {host:?}, guest {guest:?}"
+            );
+        }
+        let reserved = parse_layout("version 1\ndir /.hatos-layout 755\n").unwrap_err();
+        assert!(reserved.to_string().contains("reserved"), "{reserved}");
+    }
+
     #[test]
     fn staging_refuses_paths_through_symlinks() {
         let dir = TestDir::new("stage");

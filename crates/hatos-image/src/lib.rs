@@ -240,6 +240,10 @@ pub fn check_root_entries(entries: &[Entry]) -> io::Result<()> {
     Ok(())
 }
 
+/// The marker `hatos-mount` keeps at the root of the data partition; the
+/// manifest may not name a top-level directory starting with it.
+const LAYOUT_MARKER: &str = ".hatos-layout";
+
 /// The data partition layout: a version and the directories to create.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataLayout {
@@ -276,7 +280,24 @@ pub fn parse_layout(text: &str) -> io::Result<DataLayout> {
                         "line {line}: the first entry must be `version N`"
                     )));
                 }
+                // HATOS: the same rules as hatos-mount's parser, which reads
+                // this manifest again at every boot: absolute paths only, and
+                // the top-level `.hatos-layout*` names hold its marker files.
+                if !name.starts_with('/') {
+                    return Err(invalid(format!(
+                        "line {line}: {name:?} must be an absolute path"
+                    )));
+                }
                 let path = relative_path(name, line)?;
+                if path.components().next().is_some_and(|c| {
+                    c.as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(LAYOUT_MARKER.as_bytes())
+                }) {
+                    return Err(invalid(format!(
+                        "line {line}: {name:?} is reserved for the layout marker ({LAYOUT_MARKER}*)"
+                    )));
+                }
                 if path.as_os_str().is_empty() || dirs.iter().any(|d| d.path == path) {
                     return Err(invalid(format!(
                         "line {line}: empty or duplicate directory {name:?}"

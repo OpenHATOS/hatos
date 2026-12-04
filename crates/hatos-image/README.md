@@ -47,7 +47,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   inputs must include `generation=PATH` (the selected kernel's generation file,
   stored as p1's `generation`). The root list is `gen_init_cpio` syntax and may
   not put anything below `/home`, `/var`, `/usr/local`, `/etc/local`, `/data` or
-  `/tmp`. p4 is created from `config/data-layout`. `--data-label` defaults to
+  `/tmp`. p4 is created from `config/data-layout`, which is parsed with the
+  same rules as `hatos-mount` (absolute paths only; no top-level name that
+  starts with `.hatos-layout`, where the guest keeps its marker). A test runs
+  each manifest through both parsers. `--data-label` defaults to
   `hatos-data`; a smoke that needs a volume the mounter cannot find uses another.
   A label over 16 bytes (the ext4 limit, which `mke2fs` would silently
   truncate) is refused before the image is opened.
