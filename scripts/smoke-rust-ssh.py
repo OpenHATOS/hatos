@@ -64,7 +64,8 @@ def run_qemu_check() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        raise RuntimeError("QEMU stdout pipe unavailable")
     buf = bytearray()
     try:
         read_until(proc, buf, b"net: eth0 dhcp ip=10.0.2.15/24", timeout=25.0)
