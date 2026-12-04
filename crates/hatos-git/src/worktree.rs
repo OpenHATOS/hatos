@@ -131,6 +131,7 @@ pub(crate) fn write_blob(
     mode: gix::index::entry::Mode,
 ) -> Result<gix::index::entry::Stat> {
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    check_parents(root, rel)?;
     let path = root.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -162,6 +163,7 @@ pub(crate) fn write_blob(
 
 #[allow(dead_code)]
 pub(crate) fn remove_and_prune(root: &Path, rel: &str) -> Result<()> {
+    check_parents(root, rel)?;
     let path = root.join(rel);
     std::fs::remove_file(&path)?;
     let mut parent = path.parent();
@@ -199,4 +201,57 @@ pub(crate) fn tree_files(
         }
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_blob_and_remove_reject_traversal_git_absolute_and_empty_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob_id = repo.write_blob(b"hello\n").unwrap().detach();
+        let root = repo.workdir().unwrap();
+
+        for bad in [
+            "",
+            "../escape",
+            "a/../../escape",
+            ".git/config",
+            "/etc/passwd",
+        ] {
+            assert!(
+                write_blob(&repo, root, bad, blob_id, gix::index::entry::Mode::FILE).is_err(),
+                "write_blob should reject unsafe path {bad:?}"
+            );
+            assert!(
+                remove_and_prune(root, bad).is_err(),
+                "remove_and_prune should reject unsafe path {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_blob_and_remove_reject_symlink_parent_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let blob_id = repo.write_blob(b"hello\n").unwrap().detach();
+        let root = repo.workdir().unwrap();
+
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        assert!(
+            write_blob(
+                &repo,
+                root,
+                "link/payload",
+                blob_id,
+                gix::index::entry::Mode::FILE,
+            )
+            .is_err()
+        );
+        assert!(remove_and_prune(root, "link/payload").is_err());
+        assert!(!outside.path().join("payload").exists());
+    }
 }

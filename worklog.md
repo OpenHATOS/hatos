@@ -1228,3 +1228,28 @@ silicon drivers:
 - `i2c: /dev/i2c-1 ready (bsc1=0x3f804000 100kHz cdiv=2500)`
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
+
+---
+
+## 2026-12-04 09:20 EST — PR #17 Merged & Critical Security Fixes (`rt_sigreturn` + `hatos-git` `worktree`)
+
+- Merged [PR #17](https://github.com/kerryhatcher/hatos/pull/17) into `main`
+  (`2026-12-04T14:15:33Z`) after all required checks (`CI/check`,
+  `SonarCloud/scan`, `SonarCloud Code Analysis`, `CodeRabbit`) and
+  `QEMU smoke/qemu-smoke` passed.
+- Also verified physical Pi 3 B HDMI graphical session on `192.168.1.91` by
+  switching PID 1 via `/bin/hatosctl isolate graphical.target` (`cmdline.txt`
+  on SD remains `hatos.target=console.target` for serial UART workflows) and
+  capturing the Slint **Applications** launcher via the Flint capture card.
+- Fixed two critical Aikido findings on branch `fix/aikido-critical`:
+  1. **`rt_sigreturn` EL0->EL1 privilege escalation (`1315957423`):** Added
+     `kernel_core::signal::{SigframeStack, validate_el0_return_state}` and wired
+     per-task `UserSignalFrame` stack-pointer provenance plus strict validation
+     of `SPSR_EL1` (`EL0t` NZCV only, `M[4:0] == 0`), `ELR_EL1`, `SP_EL0`,
+     handler/restorer pointers, and uncatchable signal masks in `sched/mod.rs`.
+  2. **`hatos-git` worktree path defense-in-depth (`1315921620`):** Enforced
+     `worktree::check_parents(root, rel)` inside `write_blob` and
+     `remove_and_prune` and added unit tests covering traversal, `.git/...`,
+     absolute/empty paths, and symlink-parent escapes.
+- **Verification:** `just check` (userspace `fmt`/`clippy`/`nextest`/`doctests`/
+  `doc` + `48/48` `kernel-core` tests) and `just smoke-rust-kernel` passed.

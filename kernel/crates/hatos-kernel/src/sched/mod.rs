@@ -66,6 +66,7 @@ pub struct Task {
     pub pending_signals: u64,
     pub sig_mask: u64,
     pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
+    pub sigframes: kernel_core::signal::SigframeStack,
     pub clear_child_tid: u64,
 }
 
@@ -301,6 +302,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         pending_signals: 0,
         sig_mask: 0,
         sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
+        sigframes: kernel_core::signal::SigframeStack::new(),
         clear_child_tid: 0,
     });
     sched.tasks.insert(pid, task);
@@ -337,6 +339,7 @@ pub fn clone_current(
         parent_ctty,
         parent_mask,
         parent_actions,
+        parent_sigframes,
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
@@ -354,6 +357,7 @@ pub fn clone_current(
             parent.ctty,
             parent.sig_mask,
             parent.sig_actions.clone(),
+            parent.sigframes,
         )
     };
 
@@ -430,6 +434,11 @@ pub fn clone_current(
         pending_signals: 0,
         sig_mask: parent_mask,
         sig_actions: child_actions,
+        sigframes: if share_vm {
+            kernel_core::signal::SigframeStack::new()
+        } else {
+            parent_sigframes
+        },
         clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
             child_tid_va
         } else {
@@ -470,6 +479,7 @@ pub fn exec_current(
     let old_vm = with_current_mut(|task| {
         task.exe_path = abs_path.to_string();
         task.clear_child_tid = 0;
+        task.sigframes.clear();
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {
@@ -486,6 +496,8 @@ pub fn exec_current(
     frame.sp_el0 = sp;
     frame.elr_el1 = loaded.entry;
     frame.spsr_el1 = 0;
+    frame.esr_el1 = 0;
+    frame.far_el1 = 0;
     Ok(())
 }
 
@@ -806,11 +818,13 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             }
             drop(actions);
             let old_mask = task.sig_mask;
+            let unmaskable = (1u64 << (proc::SIGKILL - 1)) | (1u64 << 18);
             if act.handler >= 2 {
                 task.sig_mask |= act.mask;
                 if (act.flags & signal::SA_NODEFER) == 0 {
                     task.sig_mask |= 1u64 << (sig - 1);
                 }
+                task.sig_mask &= !unmaskable;
             }
             Some((sig, act, old_mask))
         })
@@ -830,6 +844,17 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             let status = i32::try_from(sig & 0x7f).unwrap_or(9);
             exit_group(status);
         }
+        if act.handler >= uaccess::USER_VA_LIMIT || (act.handler & 3) != 0 {
+            exit_group(11);
+        }
+        let restorer = if act.restorer != 0 {
+            if act.restorer >= uaccess::USER_VA_LIMIT || (act.restorer & 3) != 0 {
+                exit_group(11);
+            }
+            act.restorer
+        } else {
+            crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
+        };
 
         // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
         let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
@@ -845,16 +870,18 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         if uaccess::write_pod(sp, &uframe).is_err() {
             exit_group(11); // SIGSEGV on bad user signal stack
         }
+        if !matches!(
+            with_current_mut(|task| task.sigframes.push(sp)),
+            Some(Ok(()))
+        ) {
+            exit_group(11);
+        }
         let siginfo_va = sp + core::mem::offset_of!(UserSignalFrame, siginfo) as u64;
         frame.sp_el0 = sp;
         frame.regs[0] = u64::from(sig);
         frame.regs[1] = siginfo_va;
         frame.regs[2] = sp;
-        frame.regs[30] = if act.restorer != 0 {
-            act.restorer
-        } else {
-            crate::mm::vm::SIGRETURN_TRAMPOLINE_VA
-        };
+        frame.regs[30] = restorer;
         frame.elr_el1 = act.handler;
         return;
     }
@@ -863,12 +890,32 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
 /// Restore the interrupted `TrapFrame` and signal mask on `rt_sigreturn`.
 pub fn sigreturn(frame: &mut TrapFrame) {
     let sp = frame.sp_el0;
+    if !matches!(
+        with_current_mut(|task| task.sigframes.pop_matching(sp)),
+        Some(Ok(()))
+    ) {
+        exit_current(11);
+    }
     let Ok(uframe) = uaccess::read_pod::<UserSignalFrame>(sp) else {
         exit_current(11);
     };
-    *frame = uframe.saved_frame;
+    let Ok(validated_spsr) = kernel_core::signal::validate_el0_return_state(
+        uframe.saved_frame.elr_el1,
+        uframe.saved_frame.sp_el0,
+        uframe.saved_frame.spsr_el1,
+        uaccess::USER_VA_LIMIT,
+    ) else {
+        exit_current(11);
+    };
+    frame.regs = uframe.saved_frame.regs;
+    frame.sp_el0 = uframe.saved_frame.sp_el0;
+    frame.elr_el1 = uframe.saved_frame.elr_el1;
+    frame.spsr_el1 = validated_spsr;
+    frame.esr_el1 = 0;
+    frame.far_el1 = 0;
+    let unmaskable = (1u64 << (proc::SIGKILL - 1)) | (1u64 << 18);
     let _ = with_current_mut(|task| {
-        task.sig_mask = uframe.saved_mask;
+        task.sig_mask = uframe.saved_mask & !unmaskable;
     });
 }
 
