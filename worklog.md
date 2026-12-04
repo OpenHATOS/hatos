@@ -1801,3 +1801,212 @@ Aikido's check on `05b7fcd` flagged two remaining gaps:
 - **Watcher overlay relative-path helper (`crates/hatos-ff-search/src/file_picker.rs`).** Extracted `relative_path_for_event` so both `find_file_index_with` and `handle_file_modify` share base-prefix stripping and the Windows canonical-relative fallback when updating the bigram overlay.
 - **Round 3 follow-up (`encrypted.rs`, `vfs/mod.rs`).** Preserved `ChannelRef` on premature peer `CHANNEL_CLOSE` for unconfirmed server-initiated opens (`!is_pending_channel_open` guard), and returned `-EINVAL` for `DirBacking::Data` in `chmod_file` so `/data` directories do not falsely report permission changes.
 - **`/run` tmpfs remount guard (`kernel/crates/hatos-kernel/src/vfs/mod.rs`).** `mount("tmpfs", "/run", ...)` now returns `-EBUSY` if `MountedFs::RUN` is already set so `vfs.run` cannot be replaced underneath open `MemFile`/`Dir` handles.
+
+
+
+### 2026-12-04 — UI I/O seams
+
+Added an injectable UI environment for launcher state and socket paths, proc
+readings, the Files initial directory, the Console shell, and serial output.
+The guest retains its existing defaults; an unavailable serial device falls
+back to a sink. The Files text field now takes its initial path from the same
+environment as its listing, and Console retries keep the configured shell.
+The three new environment tests initially failed to compile because `Env` did
+not exist; after implementation all 59 `hatos-ui` tests passed. GUI smoke and
+full project verification were started to check the guest and workspace.
+
+Verification completed: `just check` passed (1,074 userspace tests passed, one
+skipped; 44 kernel-core tests passed). `just smoke-gui` passed on QEMU with a
+1024×768 RGB565 framebuffer and launcher rendering (194 colors, 327 mint and
+132 text pixels).
+
+### 2026-12-04 — Slint characterization harness
+
+Added a test-only toolkit-neutral UI harness with a mock-clock Slint software
+platform, fixture environment, RGB565 frames, snapshots, input and geometry
+helpers. Extracted the production telemetry tick so the harness and guest use
+one implementation. The two harness self-tests first failed to compile because
+the harness and fixture did not exist, then passed after implementation.
+`just check` passed after fixing two Clippy warnings in the first run. The
+harness runs under nextest's process isolation and does not replace guest smoke
+coverage.
+
+QEMU verification: `just smoke-gui` passed with a 1024×768 RGB565 framebuffer,
+Wayland SCM_RIGHTS and SO_PEERCRED checks, and launcher rendering (194 colors,
+327 mint pixels, 132 text pixels).
+
+### 2026-12-04 — Retry UI serial markers
+
+The Task 2 review found that opening the UART during environment creation made
+an early failure suppress all later markers. The guest writer now opens, writes
+and closes the UART for each complete marker, silently dropping a failed open.
+A deterministic injected opener failed its first marker and accepted the next;
+the test failed to compile before the writer was added and passed afterward.
+The isolated run/proc fixture test first failed on the missing run files and then
+passed with distinct values. Notes UTF-8 byte-count and full Telemetry marker
+characterization tests passed on their first run because those formats were
+already correct. Environment tests no longer open the host UART. `cargo nextest
+run -p hatos-ui` passed, and `just check` passed after two test-only Clippy
+warnings were corrected.
+
+`just smoke-gui` passed on the Rust-kernel QEMU launcher (194 colors, 327 mint,
+132 text pixels). The Linux callback smoke sequence stopped before boot: this
+worktree's `linux/` submodule is uninitialized, so `just smoke-wayland` could
+not find `allnoconfig`; `just smoke-launcher` consequently did not run.
+
+## 2026-12-04 — UI harness review corrections
+
+The Task 3 review found that the shell fixture used Brush arguments, Console text bypassed its PTY, asynchronous workers could be starved by virtual-time polling, reactivation omitted the epoch and active event, Notes registered a separate callback, and damage reported redraw requests rather than rendered regions. The harness now configures `/bin/sh -i`, routes Console text through the existing input queue, paces `run_until`, mirrors activation and inactive timer pumping, shares the guest Notes callback, and reports nonempty rendered damage. The Slint platform is reused per thread for multi-role scenarios. An interactive shell test exercises startup, computed output and restart; existing marker tests cover the shared callback. Guest Brush arguments and behavior remain unchanged.
+
+## 2026-12-04 — Slint behavior parity scenarios
+
+Added generic launcher, chrome, app, Console and rendering scenarios, registered once for Slint so a future Iced harness can run the same bodies. The Console test waits for a `cat` I/O handshake and the returned shell prompt around Ctrl+C; sending input immediately after the interrupt races terminal flushing. The brief's proposed 500 bright pixels in every mode did not match Slint: an idle Console with its shell prompt rendered 177 pixels brighter than #a0a0a0. Its assertion uses a 100-pixel floor; other modes retain 500. Mint is counted with the smoke script's color predicate. The per-thread Slint platform now creates a fresh window per harness to avoid reusing renderer damage with a new pixel buffer. No guest UI behavior changed.
+
+Validation: five consecutive `cargo nextest run -p hatos-ui harness:: --retries 0` runs passed (38 tests each), as did `just check`. `just smoke-rust-gui` passed on QEMU: 1024×768 RGB565, 194 colors, 327 mint and 132 light-text samples; device-tree compilation emitted the existing `/soc` unit-address warning.
+
+## 2026-12-04 — UI layout probes and snapshots
+
+Added toolkit-neutral RGB565 region probes and an ignored PPM exporter for comparison with the future Iced UI. Slint's third launcher row is clipped by the initial viewport, so its probes check the visible tile fill and top border; the first two rows have four-edge checks. Thin lines and bars use narrow bands with three-pixel sampling insets, and gauge fractions are captured from the harness. The monitor divider is at y=264, while the other non-Console app dividers are at y=96. The probes describe the initial launcher viewport and do not claim to track arbitrary scrolling.
+
+Validation: synthetic probe and PPM tests passed, `layout_probes_hold_in_every_mode` passed on Slint, and `just ui-snapshots` generated all seven 1024×768 PPM files. `just check` passed, including the merged licence gate; cargo-deny reported unmatched exception warnings while its positive and negative fixtures passed.
+
+## 2026-12-04 — Stronger UI parity scenarios after Task 4 review
+
+Mutation checks confirmed that the former wheel and keyboard scenarios still passed with each scrolling path disabled, the Files busy scenario passed with a writable path, and the Files arrow scenario passed when all arrows were dropped. The strengthened scenarios now fail those mutations: the wheel click is at a point newly covered by the last row, the keyboard check finds both selected borders within the viewport using the mint palette predicate, and Files checks both text fields plus controlled request counts and distinct completions. Left and Right are verified by inserting text at different caret positions, with launch-socket checks after each arrow; a shared Wayland dispatch test records terminal byte sequences only for the active terminal sink. Slint moves the single-line path caret on Up/Down, so the test checks those before the Left/Right editing sequence.
+
+The old 200 ms `cat` delay was a scheduling assumption, not a readiness guarantee; removing it made the original test fail on this host. The replacement waits for a foreground command's output, interrupts it, and requires a new prompt before a follow-up command. The shell fixture clears startup hooks and fixes its prompt and locale. `run_until` now has a host-time watchdog independent of virtual timer steps and waits for PTY readiness; Files parity searches use controlled completion. Removing only the browse callback's busy guard did not make the strengthened UI scenario fail because Slint's read-only input consumes Enter while busy; the observable no-new-request behavior was unchanged in that mutation. Guest behavior is unchanged by the test seam and query observation property.
+
+Validation: five consecutive `cargo nextest run -p hatos-ui --retries 0` runs passed (106 tests each; one ignored snapshot test). `just check` and `just check-no-c` passed; the latter included `hatos-ui`, Brush and coreutils. `just smoke-rust-gui` passed on QEMU (194 colors, 327 mint and 132 light-text samples). `just smoke-launcher` could not build its Linux guest: the `linux` submodule is uninitialized and `make allnoconfig` had no target, so the Linux launcher/Files smoke did not run.
+
+## 2026-12-04 — Task 6 baseline attempt (incomplete)
+
+The Rust QEMU launcher reached its first frame, but the click-driven launcher
+smoke did not launch Console and repeatedly logged USB tablet transfer errors.
+The Linux QEMU launcher sequence completed with all seven roles; the recorded
+baseline uses that kernel, following the controller's subsequent update. A
+repeat comparison failed because Monitor cold-start latency exceeded 1.5 times
+its baseline, demonstrating that the timing gate needs further investigation.
+
+Host `cargo llvm-cov nextest -p hatos-ui --summary-only` ran 106 tests (one
+skipped) and reported line coverage below 70% in `harness/snapshots.rs`
+(69.81%), `main.rs` (31.48%), and `wayland.rs` (48.09%). The latter two include
+framebuffer and Wayland runtime/event-loop paths that the current host scenarios
+do not execute. Additional meaningful coverage is still required before Task 6
+can be committed; the UI comparison needs a repeatable latency method as well.
+
+## 2026-12-04 — Task 6 controller clarification
+
+The controller accepted Linux QEMU for the UI baseline and deferred the
+sub-70% `main.rs` and `wayland.rs` runtime loops to their Task 11 rewrite.
+The earlier single-sample latency comparison failure motivated three independent
+QEMU samples and median aggregation; a latency regression now requires both a
+1.5× increase and an absolute increase above 250 ms. Pixel limits are unchanged.
+
+The snapshot exporter was exercised against a temporary directory for all app
+roles: its line coverage increased from 69.81% to 93.75%. The refreshed host
+coverage run passed 107 tests (one skipped); overall line coverage was 82.50%.
+The three-sample Linux QEMU baseline was regenerated, two independent
+`just ui-compare` runs passed, and plain `just smoke-launcher` passed.
+
+## 2026-12-04 — Task 5 layout probe review fixes
+
+Reworked the UI probes to check visible border edges, thin cursor and divider
+shapes, continuous gauge and scrollbar runs, panel/control edges, and title
+glyph clusters. Whole-frame tests exercise translations of −2 and +2 pixels;
+the gauge transition permits antialiased pixels. Deterministic monitor fixtures
+cover nonzero values on every gauge plus zero, full and unavailable states.
+After keyboard scrolling the suite checks the selected tile border and clicks
+it to verify the About launch. The shell fixture now invokes `/bin/sh` with the
+temporary script as an argument, so the temporary directory need not be
+executable. Review finding 6 was intentionally left unchanged by controller
+instruction. The changed checker tests were observed failing before their fixes;
+three `cargo nextest run -p hatos-ui --retries 0` runs passed afterward.
+
+Correction to the preceding entry: the new checker variants, translated frames,
+invalid cursor, excluded divider, and wrong-tile tests were observed failing
+before their fixes. The additional zero/full gauge and misplaced-shape checks
+were added after those checker implementations and passed on their first run.
+
+An additional title-alignment test exposed that separated mint clusters could
+appear too far to the right and still pass. The checker now requires the first
+cluster near the expected left edge; the test failed before this change. The
+final three UI test runs each passed 123 tests with one ignored snapshot export.
+
+## 2026-12-04 — Slint baseline translation stability
+
+- The Linux QEMU UI baseline counted one phase of a 4×4 sampling grid, so a two-pixel translation of thin accents or text could change counts enough to fail comparison. Baseline measurements now count the full frame; the existing Rust GUI smoke analyzer still defaults to its original four-pixel grid and thresholds.
+- Added Python regression cases for translated thin mint accents and antialiased light text, plus truncated metric payloads. Restricted the synthetic translation scenario to Slint and retained the unshifted layout probe in the shared parity suite. The ordinary launcher smoke retains its initial screenshot without loading or running the metrics analyzer.
+- Regenerated the three-run Linux QEMU baseline with `just ui-baseline`; two independent `just ui-compare` runs and plain `just smoke-launcher` passed. `cargo nextest run -p hatos-ui --retries 0`, `just check`, and the Python comparison tests passed. The `linux/` checkout remained clean.
+## 2026-12-04 — Iced render surface
+
+Added a headless Iced tiny-skia surface for the ongoing Slint migration, with bundled fonts, layer-based damage, and RGB565 conversion. Iced 0.14.1 swaps red and blue in its tiny-skia output for softbuffer, so the conversion reverses that swap. Frame tests preserve the Iced UI cache across draws. The guest still runs Slint; the new surface is not wired into the session yet. Musl linking needs an empty libdl archive because the enabled Wayland softbuffer backend adds -ldl while musl provides dlopen in libc.
+
+The workspace-wide test build unifies softbuffer's `wayland-backend/client_system` feature with the compositor test client. Unlike the Rust backend, the libwayland backend returns an empty protocol error message (confirmed in `wayland-backend` 0.3.17). Adjusted the negative tests to verify message text when available while retaining object, interface, and error-code assertions for both backends.
+
+Verification: the six render tests passed, the release AArch64 musl binary built and `file` reported it statically linked, `just check-no-c` and `just check-licenses` passed, and `just check` passed after the workspace Wayland backend test adjustment. The surface is not yet connected to a guest launch path, so no new QEMU behavior was claimed.
+
+## 2026-12-04 — Correction: Iced backend and edge damage
+
+The earlier Iced render surface entry incorrectly concluded that softbuffer's Wayland feature and an empty libdl archive were safe. Review showed Cargo unifies `wayland-backend/client_system` into the live guest UI, which then tries to load libwayland at runtime and fails; the joint UI/compositor link also lacks the UI build script's stub. Replaced that feature with softbuffer 0.4.8's KMS feature, removed the stub, and restored the compositor's protocol-error text assertions. The headless renderer does not open a KMS device; the guest retains the Rust Wayland client. The previous note about accepting empty error messages no longer applies.
+
+The Iced damage grouping function drops subpixel rectangles before rounding. A quad clipped at x=1023.25 reproduced a stale rightmost pixel: the edge regression initially returned no damage. Intersecting and rounding outward before grouping makes it return the 1×10 edge rectangle and update the pixel.
+
+Verification: the guest feature tree has only `wayland-backend/default`, the joint UI/compositor release build linked both binaries statically, the combined UI/compositor suite passed 161 tests, `just check`, `just check-no-c`, and `just check-licenses` passed, and `just smoke-gui` passed in QEMU with Wayland launcher rendering (194 colors, 327 mint and 132 text sample pixels).
+
+## 2026-12-04 — Iced state and update logic
+
+Added an independent Iced UI state model and pure message-to-effect transitions. Launcher entries come from the existing application catalog; navigation clamps to the actual entry count. Note edits report UTF-8 byte lengths, and browse requests preserve their input while rejecting a second request during a search. Launch, file browsing, and serial work remain outside the update function. The live guest still uses Slint; this state layer is not wired into its session yet.
+
+Verification: all 11 state tests failed against the initial placeholders and passed after implementation. `just check` passed, including the userspace and kernel checks. No new QEMU run was needed for this unwired state layer; the prior Task 7 QEMU GUI smoke covered the unchanged guest path.
+
+### 2026-12-04 — Iced state review and headless views
+
+- Reviewed the Iced state and update commit independently. The merge retained both worklog histories, and `just check` passed on the merged tree.
+- Rendered all seven roles with Iced and ran the existing geometry and colour probes. The Iced scrollbar blends one scanline where its fractional thumb edge meets the track, so the probe allows the blended colour only near the transition. Solid regions still require the exact RGB565 colours.
+- The Notes editor produced no damage when the same layout drew a second time. The guest shell still needs to skip idle relayouts. The UI suite passed 147 tests, and the package passed Clippy with warnings denied.
+
+### 2026-12-04 — Iced input translation
+
+- Mapped evdev keys and Wayland pointer events to Iced and kept the Console's VT byte sequences on the same printable US key table.
+- Iced's single-line input consumes horizontal arrows but leaves vertical arrows unhandled. The Files wrapper captures both vertical arrows while focused. The UI test checks actual Iced event statuses for all four arrows, and the keyboard shortcut filter limits launcher navigation to launcher mode.
+
+### 2026-12-04 — Iced guest cutover
+
+- Both toolkits passed all shared scenarios before removal of the Slint dependency. The non-empty Notes scenario returned no damage on an immediate second frame. The split Iced shell now serves the Wayland and direct framebuffer paths, tracking widget redraw deadlines without laying out or drawing on idle passes.
+- The host Wayland integration test starts the actual compositor protocol implementation, checks a shared RGB565 presentation, and sends evdev navigation through the compositor to the launch socket. UI line coverage measured 96.10%, including 90.61% in Wayland. `just check-no-c` compiled no C.
+- The Rust QEMU GUI smoke passed. Linux QEMU completed all three launcher workloads, including Files and Notes resume, but the first comparison rejected excess mint title pixels in three roles. Reducing the non-Console title from 32 to 29 px brought the headless Files sample from 506 to 418 mint pixels versus 285 in the saved baseline. The header and existing thresholds kept their dimensions and values.
+- Iced removed the temporary GPL-3.0-only package exceptions. Its tiny-skia dependency uses softbuffer's KMS feature to keep the Rust Wayland backend available for static guest linking. Rendering uses application-owned memory and converts only damaged regions to RGB565.
+
+### 2026-12-04 — Iced verification on the updated main branch
+
+- Merged the SD-image and mount work from `origin/main` and retained all previous worklog entries. `just check` passed with 1,433 userspace tests, and `just check-no-c` passed for guest crates and tools.
+- `just ui-compare` passed across all seven roles after three Linux QEMU boots. Files' median mint coverage was 418 pixels versus 285 in the saved baseline. The Linux Wayland smoke completed a Console PTY, pipeline and four live Monitor gauges. Rust QEMU rendered the Iced launcher and its video smoke detected clean VCHIQ/MMAL degradation.
+- Side-by-side PPM review covered all roles. The snapshot exporter now waits for the Console prompt rather than the first cursor update, which can arrive separately. README screenshots come from the current QEMU guest.
+- Compared sequential Linux QEMU benchmark runs of Iced and the saved Slint image. Both idled at 25.00% host CPU. Median cached focus measured 6.08 ms on Iced and 5.97 ms on Slint. Iced's slowest sampled transition was 22.07 ms. The baseline launcher's median cold start was 2,842.72 ms, and Iced's was 1,645.70 ms. The stripped executable grew from 6,558,560 to 9,197,416 bytes.
+
+### 2026-12-04 — Iced launcher on the physical Raspberry Pi 3 B
+
+- UART-loaded the release's slim kernel and initramfs with CRC checks, booted to `sshd.service`, and activated `graphical.target` over pinned-key SSH.
+- `just smoke-pi3-gui` passed. The Flint 1920×1080 capture showed the Iced launcher with six app tiles and the selected Console border. The smoke measured 523 colours, 700 mint samples, and 283 light-text samples. `/dev/fb0` and the Wayland socket were present.
+
+### 2026-12-04 — Snapshot encoder review
+
+- Aikido flagged path traversal in the test-only RGB565 PPM helper. The existing destinations came from a test fixture and the built-in role catalog. The encoder now accepts an open writer, and its malformed-frame test checks that it writes zero bytes before returning an error.
+- The first SonarCloud coverage run timed out in the Console restart scenario after it sent a command before the new fixture shell reached its prompt. Both restart scenarios now wait for the prompt before sending input to each shell.
+
+### 2026-12-04 — SonarCloud review of launcher verification
+
+- The workspace and coverage jobs passed, but the quality gate flagged CLI-selected JSON paths and two complex test functions. The launcher smoke now passes each sample over standard output and uses the documented paths for the current report and saved baseline.
+- Split the layout probe dispatcher into separate cursor, scrollbar, glyph, gauge and border checks. The existing pixel tolerances remain in the individual checks and the 67 harness and view tests passed.
+- The updated launcher runner passed the three-boot comparison. The scroll check resamples within a deadline so it can observe frames delayed by host load. It still requires the original minimum visible delta.
+
+### 2026-12-04 — Notes and Files clipboard review
+
+- CodeRabbit traced a text-loss path from Iced Cut to the null clipboard. Notes and Files now retain clipboard data inside their shell process. Notes also applies each pending editor action before handling the next event, so a batched Select All and Cut sees the actual selection. Tests cover cut followed by paste in both roles.
+- The host harness now defers drawing hidden apps after their initial frame. A controlled Files search test verifies hidden completion and visible redraw after activation. Invalid panel and clipped-border bounds return probe failures before sampling, and the full-gauge and NaN cases are checked independently. The previously deferred multi-row gauge and gauge-fixture assertions remain recorded in the migration ledger.
+- `just check` passed with 1,437 userspace tests. The Rust QEMU launcher and three-boot Linux QEMU parity comparison passed. A Linux QEMU keyboard exercise cut a 13-byte note to zero bytes and pasted it back through the guest's USB and Wayland input path.
+
+### 2026-12-04 — Verification after merging the security updates from main
+
+- Integrated PR #18 from `origin/main` while keeping main's worklog as an exact prefix. `just check` passed all 1,510 userspace tests with four nextest workers and four Rayon threads after a concurrent run received SIGTERM. `just check-no-c` also passed.
+- Rust QEMU rendered the launcher and passed the video smoke. Linux QEMU passed the Console and telemetry smoke and repeated the three-boot launcher comparison across all seven roles.

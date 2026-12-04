@@ -19,7 +19,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
-| `just smoke-gui` | Yes | Verifies `graphical.target` + Slint rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
+| `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
 | `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |

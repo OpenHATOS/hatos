@@ -2,7 +2,7 @@
 //!
 //! Allocates a `1024x768` 16-bit RGB565 framebuffer on both QEMU `-M raspi3b` and
 //! physical Raspberry Pi 3 B HDMI output so `hatos-compositor` can `mmap("/dev/fb0")`
-//! with `MapFlags::NOCACHE` and composite Slint applications directly.
+//! with `MapFlags::NOCACHE` and composite Iced applications directly.
 #![expect(
     unsafe_code,
     reason = "Clearing and reading/writing linear framebuffer RAM via PhysMap requires raw pointer access"

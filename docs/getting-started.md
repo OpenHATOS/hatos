@@ -120,7 +120,7 @@ Run automated checks separately:
 ```sh
 just check          # userspace + Rust kernel checks and dependency licences
 just smoke          # Rust kernel headless boot (PID 1, 4 CPUs, shell)
-just smoke-gui      # Rust kernel graphical.target + Slint screendump
+just smoke-gui      # Rust kernel graphical.target + Iced screendump
 just smoke-hid      # Rust kernel DWC2 USB HID keyboard -> compositor
 just smoke-ssh      # Rust kernel brush/coreutils/sshd epoll check
 just smoke-audio    # Rust kernel /dev/audio + /proc/audio check

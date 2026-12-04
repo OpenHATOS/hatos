@@ -36,5 +36,8 @@ opt-level = 3
 [profile.release.package.hatos-compositor]
 opt-level = 3
 
-[profile.release.package.i-slint-renderer-software]
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
 opt-level = 3

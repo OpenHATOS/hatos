@@ -30,8 +30,16 @@ boot-gui:
 boot-gui-rust:
     python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
 
+# Export host-rendered UI frames for side-by-side visual inspection.
+ui-snapshots:
+    cargo nextest run -p hatos-ui --run-ignored only snapshots
+
 # Check userspace, kernel, and dependency licences.
-check: check-userspace check-kernel check-licenses
+check: check-userspace check-kernel check-licenses check-python
+
+# Test host-side smoke-script comparison logic.
+check-python:
+    python3 -m unittest discover -s tests -p "test_*.py"
 
 # Check dependency licence policy and its positive and negative fixtures.
 check-licenses:
@@ -54,7 +62,7 @@ coverage:
     mkdir -p build/sonar
     cargo llvm-cov nextest --workspace --locked --lcov --output-path build/sonar/lcov.info
 
-# Build and verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU using the active kernel.
+# Build and verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU using the active kernel.
 smoke-gui:
     @if [ "{{kernel}}" = "linux" ]; then just smoke-wayland; else just smoke-rust-gui; fi
 
@@ -193,11 +201,11 @@ smoke-rust-ssh: build-rust-kernel
 smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
     python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"
 
-# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Slint launcher) in QEMU.
+# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Iced launcher) in QEMU.
 smoke-rust-gui: build-rust-kernel
     python3 scripts/smoke-rust-gui.py --target qemu
 
-# Verify graphical.target + Slint launcher on physical Pi 3 B HDMI via Flint capture card.
+# Verify graphical.target + Iced launcher on physical Pi 3 B HDMI via Flint capture card.
 smoke-pi3-gui host="192.168.1.91":
     python3 scripts/smoke-rust-gui.py --target pi3 --host "{{host}}" --boards
 
@@ -292,3 +300,11 @@ build-hid-injector:
 # Build and flash the ESP32-S3 HID injector over its UART bridge (the CH340 port).
 flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": build-hid-injector
     espflash flash --chip esp32s3 --port "{{port}}" tools/esp32s3-hid-injector/target/xtensa-esp32s3-none-elf/release/esp32s3-hid-injector
+
+# Record the current Linux-kernel QEMU UI baseline.
+ui-baseline: build-linux
+    python3 scripts/smoke-launcher.py --record-ui
+
+# Compare the current Linux-kernel QEMU UI with the Slint baseline.
+ui-compare: build-linux
+    python3 scripts/smoke-launcher.py --compare

@@ -17,12 +17,13 @@ launcher expensive under emulation.
 
 The optimized path uses:
 
-- Native RGB565 client buffers with no color conversion on the normal path.
-- Slint damage regions propagated through `wl_surface.damage_buffer`.
+- Iced rasterizes into a reusable color buffer and converts only damaged pixels
+  to RGB565. The compositor presents native RGB565 without another conversion.
+- Iced layer damage propagated through `wl_surface.damage_buffer`.
 - Contiguous row-span shared-buffer transfers to avoid one syscall per scanline.
 - Reused compositor cache storage and a coherent mapping of the fixed framebuffer.
 - Small old/new cursor rectangles instead of full-frame copies for mouse motion.
-- Toplevel activation to pause hidden client rendering, animations, and sampling.
+- Toplevel activation to pause hidden client rendering and sampling.
 - Socket/device polling that sleeps until input or the next required timer.
 - Tickless kernel idle and high-resolution timers.
 - Optimization level 3 for the UI, compositor, and software renderer.
@@ -89,6 +90,27 @@ sampling. The original focus test used 50 ms sampling, so those focus timings
 are deliberately not presented as a precise before/after latency comparison.
 The CPU-time sampling method remained the same. Reports are generated under
 `build/`; measurements are not a universal performance budget.
+
+## Iced migration measurements
+
+Measured on 2026-12-04 on Kudzu with QEMU's Raspberry Pi 3 B machine and the
+Linux fallback. Cold start uses the median of three boots and ends at the first
+launcher focus marker. The idle CPU and cached focus figures come from separate,
+sequential runs of the same benchmark with all six apps open. The Slint run used
+the saved pre-migration ARM64 image. Binary size is for the ARM64 musl executable
+after stripping symbols with `aarch64-linux-gnu-strip`.
+
+| Measurement | Slint | Iced |
+| --- | ---: | ---: |
+| Stripped `hatos-ui` executable | 6,558,560 B | 9,197,416 B |
+| Launcher cold start, median of three boots | 2,842.72 ms | 1,645.70 ms |
+| Idle QEMU host CPU over three seconds | 25.00% | 25.00% |
+| Cached Notes and launcher focus, median of eight transitions | 5.97 ms | 6.08 ms |
+| Cached Notes and launcher focus, slowest of eight transitions | 6.46 ms | 22.07 ms |
+
+`just ui-compare` passed the saved pixel and latency bounds for all seven roles.
+The cold-start result measures QEMU and guest startup together. Both idle
+samples measure the whole QEMU process.
 
 ## Measurement limits
 

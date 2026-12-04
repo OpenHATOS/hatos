@@ -66,7 +66,11 @@ and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
 rustdoc with warnings denied, and dependency licence checks. Install
 `cargo-nextest` and `cargo-deny` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
-process-global state. Tests taking more than two minutes are terminated. Both
+process-global state. The Iced UI harness creates a shell per app and advances
+its clock explicitly. Run its self-tests
+with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
+frame and exercise generic launcher, app, input, and rendering scenarios using temporary fixture files. The idle Console fixture has fewer than 500 pixels brighter than #a0a0a0 (177 observed); its parity threshold is 100, while other modes require 500. This is a host
+test, not a substitute for the QEMU GUI smoke test. Tests taking more than two minutes are terminated. Both
 workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
 
@@ -74,11 +78,9 @@ Run `just check-licenses` alone to check the root and kernel workspaces and both
 standalone tool workspaces, enabling the ESP32-S3 `firmware` feature. All checks
 use committed lockfiles. The gate permits the GPLv2 family and the permissive
 and weak-copyleft licences in [deny.toml](../deny.toml); it excludes the GPLv3
-family by owner policy. The current Slint crates have temporary exceptions until
-their planned removal. Private (`publish = false`) HATOS crates are exempt, so
+family by owner policy. Private (`publish = false`) HATOS crates are exempt, so
 all new HATOS crates must set `publish = false`. A publishable GPL-3.0-only
-fixture must be rejected and a GPL-2.0-only fixture must pass. Cargo-deny can
-warn about Slint exceptions absent from a particular workspace.
+fixture must be rejected and a GPL-2.0-only fixture must pass.
 
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
@@ -119,6 +121,17 @@ by `just smoke-forwarding` only.
 Collector host tests cover RFC 5424 parsing, field limits, deduplication for a
 recognized host and sequence, and batch atomicity: one invalid frame rolls back
 the entire batch and its full-text index entries.
+
+UI host tests read distinct files through injected run and proc directories,
+check missing-file defaults and serial retry after an injected open failure, and
+capture complete Notes and Telemetry markers in memory. The Iced harness uses
+a temporary Files root and `/bin/sh` for Console round trips and Files browsing
+scenarios. Parity search completion is controlled, so those scenarios do not
+exercise the background search worker. Guest defaults are
+`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+for each marker and an open failure drops that marker silently. Host tests do
+not establish guest boot or UART behavior. `just smoke-wayland` checks guest
+Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
 
 For a focused iteration:
 
@@ -250,7 +263,7 @@ scripts exercise, not every error branch in the range.
 | `hatos-syslog/src/lib.rs:46-89` TLS configuration and mutual authentication; `hatos-init/src/forward.rs:100-125` and `hatos-logd/src/main.rs:81-93` handshake | Configuration errors and framing are tested without certificates. | `just smoke-forwarding` exercises the handshake and mutual authentication. T1 rejected committed private keys, so there are no host handshake tests. |
 | `hatos-ui/src/terminal.rs:34-41,51-101,148-152` `Session::start` and PTY lifecycle | In-memory I/O and a recording child test direct-child kill and wait calls. | `just smoke-launcher` covers Console startup and I/O; real-child reap and PTY session drop/reap are gaps. D6 characterizes that background descendants can survive, depending on job group and SIGHUP disposition. |
 | `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
-| `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
+| `hatos-ui/src/apps.rs` runtime reads, launcher status and process state | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
 | `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
 | `hatos-fff/src/lib.rs:19-36` external FFF engine call (pre-merge main) | Wrapper rejection and CLI error paths were tested; the merged vendored search engine also has host unit tests. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. |
 | `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
@@ -472,6 +485,32 @@ is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
+The Iced launcher also passed `just smoke-pi3-gui` on the physical Pi 3 B
+after a UART deployment of the matching kernel and initramfs. The Flint
+capture showed the launcher at 1920×1080 with the compositor active.
+
+## Slint UI baseline
+
+Run `just ui-baseline` to build the Linux QEMU image, exercise the launcher,
+and save current metrics to `build/qemu-ui-current.json`. Run `just ui-compare`
+to save the same metrics and compare each app with the pre-migration
+`docs/baselines/qemu-ui-slint.json`. The script uses these paths directly.
+Each QEMU run emits one metrics sample to the parent process. The comparison
+requires mint and light-text pixel counts within 0.6–1.6 times the baseline
+and latency fails only when it exceeds both 1.5 times the baseline and the
+baseline plus 250 ms. Each value is the median of three independent QEMU runs.
+Baseline pixel counts cover the full frame; the Rust GUI smoke checks retain
+their four-pixel sampling grid. Latencies measure
+QMP input to the compositor's serial focus marker, not display presentation;
+the launcher cold start measures QEMU launch to its first focus marker. QEMU
+host scheduling and changing clock or monitor text can affect the results.
+The Rust kernel currently reports tablet transfer errors with this click-driven
+sequence, so these recipes use the Linux fallback. The baseline is specific to
+that QEMU setup and is not a physical Pi measurement.
+
+`docs/baselines/hatos-ui-coverage-slint.txt` records host line and region
+coverage from `cargo llvm-cov nextest -p hatos-ui --summary-only`.
+
 ## Visual verification
 
 Open `build/wayland-smoke.ppm` in an image viewer. If ImageMagick is installed,
@@ -533,7 +572,7 @@ outbound TCP/UDP round trips.
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
 and Wayland compositor/launcher readiness markers, and verifying a QEMU
-`screendump` PPM contains the rendered HATOS Slint launcher palette.
+`screendump` PPM contains the rendered HATOS Iced launcher palette.
 `just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --boards`), verifying active `graphical.target`,
 `compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
@@ -705,6 +744,35 @@ The collector host tests cover argument parsing, batch and tail ingestion, and a
 
 The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
 
-Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
+Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. Host parity tests exercise shell polling with controlled search completions. The real search worker is exercised by the Linux QEMU `just smoke-launcher` test.
 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
+
+The UI harness runs a controlled `/bin/sh -i` fixture. The Console restart tests wait for the shell prompt under a wall-clock deadline while advancing virtual timers in fixed steps. Files parity tests hold and complete search requests deterministically. The harness mirrors activation and renderer damage semantics; its Notes serial marker comes from the guest shell effect.
+
+The generic UI parity suite probes RGB565 layout, including launcher tiles,
+scrollbar, gauge bars, fields, divider, terminal cursor, and panel edges. It
+checks both signs of a two-pixel frame translation, visible sides of clipped
+tiles, and the complete selected tile after keyboard scrolling; clicking that
+highlight must launch the expected app. Deterministic gauge scenarios cover
+partial, empty, full and unavailable readings. Solid colors remain exact;
+title glyphs and gauge and scrollbar transitions tolerate antialiasing. The probes cover the
+initial viewport and the selected scrolled tile, not every scroll position.
+The test-only PPM encoder writes to a stream opened by its fixture.
+Run `just ui-snapshots` to write optional P6 PPM images under
+`build/ui-snapshots/iced/` for visual comparison. Generated images are not
+committed.
+
+The Iced surface can be tested separately with `cargo nextest run -p hatos-ui render::`. It covers RGB565 channel order, first-frame and incremental damage, and unchanged frames.
+
+The Iced surface selects softbuffer’s KMS backend at compile time, keeping the guest Wayland client on its Rust backend. Check the joint static guest link with `cargo build --locked --release --target aarch64-unknown-linux-musl -p hatos-ui -p hatos-compositor`. The headless surface does not open a KMS device.
+
+The Iced state transitions can be tested with `cargo nextest run -p hatos-ui ui::state`. Tests cover launcher selection and navigation, note edit byte counts, role mapping, and browse effects. Launching, file searches, and serial output run as shell effects.
+
+Run `cargo nextest run -p hatos-ui ui::view` to render all seven Iced roles headlessly and check the existing layout probes, launcher selection, Files clipping, and idle Notes damage. The scrollbar probe accepts antialiasing at the thumb edge and still checks the solid regions of the thumb and track.
+
+Run `cargo nextest run --locked -p hatos-ui -E 'test(input::) | test(terminal::)'` to check US-layout evdev translation, Wayland pointer events, VT byte sequences, and arrow-key capture by the focused Iced Files field.
+
+The host Wayland integration test connects the Iced launcher to the real compositor over a socket pair. It checks the initial shared RGB565 frame and a keyboard-driven launch. Run it with `cargo nextest run --locked -p hatos-ui wayland::tests::launcher_presents`.
+
+The shell tests exercise cut and paste in Notes and Files, including selection and cutting queued in the same frame. A Files harness test completes a search while hidden and checks that the updated pixels appear on reactivation.

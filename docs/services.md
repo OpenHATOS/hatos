@@ -6,7 +6,7 @@
 
 `hatos-init` is the Rust system manager and remains PID 1. It mounts the core
 kernel filesystems, loads unit definitions, activates a boot target, reaps
-children, and supervises system services. It has no compositor, Slint, app
+children, and supervises system services. It has no compositor, Iced, app
 catalog, or display/input dependency. GUI policy lives in
 [`config/units`](../config/units/) and the separate compositor crate.
 

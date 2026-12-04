@@ -4,7 +4,7 @@
 
 HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
 AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
-Wayland compositor, and a multi-app Slint GUI. Open-source crates and statically
+Wayland compositor, and a multi-app Iced GUI. Open-source crates and statically
 linked native libraries (including musl) are acceptable. The bare-metal Rust
 kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
 (`linux/`) remains clean and ready to swap back in at any time via
@@ -73,10 +73,10 @@ customize it (for example to remove C dependencies), follow this pattern:
   device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
-- When committing, also run `git fetch origin` and check `git log HEAD..origin/main`
-  for changes on remote `main`. If there are any, merge them into the topic branch
-  (resolve conflicts, rerun the relevant checks) before pushing, and reassess plans
-  or work in progress that the new commits affect.
+- After committing locally, run `git fetch origin main` and check
+  `git log HEAD..origin/main` for changes on remote `main`. If there are any,
+  merge or rebase them into the topic branch and rerun the relevant checks
+  before pushing. Reassess plans or work in progress affected by the new commits.
 
 - The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
 - Before committing, run `git fetch origin` and check `git log HEAD..origin/main`
