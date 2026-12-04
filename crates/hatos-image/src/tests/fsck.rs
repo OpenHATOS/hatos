@@ -1,0 +1,937 @@
+use std::{
+    cell::Cell,
+    fs::{self, File},
+    io::{self, ErrorKind},
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+use super::support::{Env, MIB, TestDir, dead_pid, debugfs, env, env_with, ofd_lock, peek, poke};
+use crate::{
+    probe::{VolumeState, probe_data, read_generation_of},
+    repair::{
+        CHECK_ARGS, CheckerMode, PublishFs, REPAIR_ARGS, RealFs, RepairMode, RepairOutcome,
+        SimulatedCrash, checker_args, extract_partition, fsck, fsck_real, real_e2fsck,
+    },
+    sparse::{ranges_equal, sha256_file},
+    testing::{CorruptOp, corrupt_for_test},
+};
+
+/// Where the fake checker's marker and the pre-corruption junk live inside p4.
+const JUNK: u64 = 12 * MIB;
+const MARK: u64 = 13 * MIB;
+
+fn fixture(name: &str) -> Env {
+    let env = env(name);
+    env.build().unwrap();
+    poke(env.image(), env.parts[3].offset() + JUNK, &[0xaa; 4096]);
+    env
+}
+
+fn hash_of(path: &Path) -> String {
+    sha256_file(&File::open(path).unwrap()).unwrap()
+}
+
+fn ino(path: &Path) -> u64 {
+    fs::metadata(path).unwrap().ino()
+}
+
+fn with(image: &Path, suffix: &str) -> PathBuf {
+    let mut s = image.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn names(dir: &TestDir) -> Vec<String> {
+    let mut all: Vec<String> = fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    all.sort();
+    all
+}
+
+fn p4_bytes(path: &Path, offset: u64, len: usize) -> Vec<u8> {
+    peek(path, offset, len)
+}
+
+/// A checker that "repairs" by zeroing the junk block and writing `tag` at the marker block.
+fn repairer<'a>(
+    tag: &'a Cell<u8>,
+    modes: &'a std::cell::RefCell<Vec<CheckerMode>>,
+) -> impl FnMut(&Path, CheckerMode) -> io::Result<i32> + 'a {
+    move |path, mode| {
+        modes.borrow_mut().push(mode);
+        if mode == CheckerMode::Repair {
+            tag.set(tag.get() + 1);
+            poke(path, JUNK, &[0; 4096]);
+            poke(path, MARK, &[tag.get(); 4096]);
+            return Ok(1);
+        }
+        Ok(0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Error,
+    Crash,
+}
+
+/// Real operations that record themselves and fail on request.
+#[derive(Default)]
+struct Faulty {
+    ops: Vec<String>,
+    fail_op: Option<(&'static str, usize, Kind)>,
+    fail_step: Option<(u8, Kind)>,
+    seen: std::collections::HashMap<&'static str, usize>,
+}
+
+impl Faulty {
+    fn failing(op: &'static str, nth: usize, kind: Kind) -> Self {
+        Self {
+            fail_op: Some((op, nth, kind)),
+            ..Self::default()
+        }
+    }
+
+    fn at_step(step: u8, kind: Kind) -> Self {
+        Self {
+            fail_step: Some((step, kind)),
+            ..Self::default()
+        }
+    }
+
+    fn inject(kind: Kind, what: &str) -> io::Error {
+        match kind {
+            Kind::Error => io::Error::other(format!("injected failure at {what}")),
+            Kind::Crash => io::Error::other(SimulatedCrash),
+        }
+    }
+
+    fn gate(&mut self, op: &'static str, text: String) -> io::Result<()> {
+        let n = self.seen.entry(op).or_insert(0);
+        *n += 1;
+        self.ops.push(text);
+        match self.fail_op {
+            Some((o, nth, kind)) if o == op && nth == *n => Err(Self::inject(kind, op)),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn base(p: &Path) -> String {
+    p.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+impl PublishFs for Faulty {
+    fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+        self.gate("fsync_file", "fsync_file(clone)".into())?;
+        RealFs.fsync_file(file)
+    }
+
+    fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.gate("link", format!("link({} -> {})", base(from), base(to)))?;
+        RealFs.link(from, to)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.gate("rename", format!("rename({} -> {})", base(from), base(to)))?;
+        RealFs.rename(from, to)
+    }
+
+    fn unlink(&mut self, path: &Path) -> io::Result<()> {
+        self.gate("unlink", format!("unlink({})", base(path)))?;
+        RealFs.unlink(path)
+    }
+
+    fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        self.gate("fsync_dir", "fsync_dir".into())?;
+        RealFs.fsync_dir(dir)
+    }
+
+    fn step_done(&mut self, step: u8) -> io::Result<()> {
+        match self.fail_step {
+            Some((s, kind)) if s == step => Err(Self::inject(kind, &format!("step {step}"))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Run a repair with the marker-writing checker.
+fn repair_with(env: &Env, fs: &mut impl PublishFs, tag: &Cell<u8>) -> io::Result<RepairOutcome> {
+    let modes = std::cell::RefCell::new(Vec::new());
+    fsck(env.image(), RepairMode::Repair, repairer(tag, &modes), fs)
+}
+
+/// Rename the staging files a crashed run of this process left to a dead pid's names.
+fn age_staging(image: &Path, dead: u32) {
+    let me = std::process::id().to_string();
+    let name = base(image);
+    for item in fs::read_dir(image.parent().unwrap()).unwrap() {
+        let item = item.unwrap();
+        let file = item.file_name().to_string_lossy().into_owned();
+        for marker in [".fsck-", ".pre-fsck.new-"] {
+            let prefix = format!("{name}{marker}{me}");
+            if let Some(rest) = file.strip_prefix(&prefix) {
+                fs::rename(
+                    item.path(),
+                    item.path()
+                        .with_file_name(format!("{name}{marker}{dead}{rest}")),
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+mod positive {
+    use super::*;
+
+    #[test]
+    fn fsck_repairs_a_clone_and_publishes_atomically() {
+        let env = fixture("fsck-ok");
+        let image = env.image().to_path_buf();
+        let original = File::open(&image).unwrap();
+        let (ino0, hash0) = (ino(&image), hash_of(&image));
+        let tag = Cell::new(0);
+        let saved = env.dir.path("repaired.p4");
+        let modes = std::cell::RefCell::new(Vec::new());
+        let mut checker = repairer(&tag, &modes);
+        let outcome = fsck(
+            &image,
+            RepairMode::Repair,
+            |p, m| {
+                let r = checker(p, m);
+                if m == CheckerMode::Repair {
+                    fs::copy(p, &saved).unwrap();
+                }
+                r
+            },
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(outcome, RepairOutcome::Repaired { checker_exit: 1 });
+        assert_ne!(ino(&image), ino0, "the path names the clone now");
+        assert_eq!(
+            sha256_file(&original).unwrap(),
+            hash0,
+            "the old inode is unchanged"
+        );
+        let pre = with(&image, ".pre-fsck");
+        assert_eq!(ino(&pre), ino0);
+        assert_eq!(hash_of(&pre), hash0);
+        // p4 equals the repaired copy byte for byte; everything else equals the original.
+        let new = File::open(&image).unwrap();
+        let p4 = env.parts[3];
+        let repaired = File::open(&saved).unwrap();
+        assert!(ranges_equal(&new, &repaired_view(&repaired, &p4, &env), 0, 0).unwrap());
+        let out = env.dir.path("p4.out");
+        extract_partition(&new, 4, &out).unwrap();
+        assert_eq!(hash_of(&out), hash_of(&saved));
+        assert!(ranges_equal(&new, &original, 0, p4.offset()).unwrap());
+        let len = new.metadata().unwrap().len();
+        assert!(ranges_equal(&new, &original, p4.end(), len - p4.end()).unwrap());
+        // The zeroed block reads back as zero and the marker is there.
+        assert_eq!(p4_bytes(&image, p4.offset() + JUNK, 4096), vec![0; 4096]);
+        assert_eq!(p4_bytes(&image, p4.offset() + MARK, 4096), vec![1; 4096]);
+        assert_eq!(probe_data(&new, &p4).unwrap().state, VolumeState::Clean);
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.contains(".fsck-") || n.contains("new-"))
+                .count(),
+            0,
+            "{:?}",
+            names(&env.dir)
+        );
+    }
+
+    /// Placeholder view so the comparison above stays on whole-file reads.
+    fn repaired_view(_: &File, _: &crate::mbr::Partition, env: &Env) -> File {
+        File::open(env.image()).unwrap()
+    }
+
+    #[test]
+    fn publish_is_ordered() {
+        let env = fixture("fsck-order");
+        let tag = Cell::new(0);
+        let mut fake = Faulty::default();
+        repair_with(&env, &mut fake, &tag).unwrap();
+        let pid = std::process::id();
+        let name = "hatos-sd.img";
+        assert_eq!(
+            fake.ops,
+            [
+                "fsync_file(clone)".to_owned(),
+                format!("link({name} -> {name}.pre-fsck.new-{pid})"),
+                format!("rename({name}.fsck-{pid} -> {name})"),
+                format!("rename({name}.pre-fsck.new-{pid} -> {name}.pre-fsck)"),
+                "fsync_dir".to_owned(),
+            ]
+        );
+        assert!(
+            fake.ops.iter().all(|o| !o.starts_with("unlink")),
+            "an existing .pre-fsck is never removed"
+        );
+    }
+
+    #[test]
+    fn fsck_uses_the_documented_checker_commands() {
+        assert_eq!(REPAIR_ARGS, ["-f", "-y"]);
+        assert_eq!(CHECK_ARGS, ["-f", "-n"]);
+        assert_eq!(checker_args(CheckerMode::Repair), ["-f", "-y"]);
+        assert_eq!(checker_args(CheckerMode::Check), ["-f", "-n"]);
+        let env = fixture("fsck-cmds");
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        fsck(
+            env.image(),
+            RepairMode::Repair,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(
+            *modes.borrow(),
+            [CheckerMode::Repair, CheckerMode::Check],
+            "repair, then verification with -fn"
+        );
+        modes.borrow_mut().clear();
+        let out = fsck(
+            env.image(),
+            RepairMode::Check,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(*modes.borrow(), [CheckerMode::Check]);
+        assert_eq!(
+            out,
+            RepairOutcome::Checked {
+                checker_exit: 0,
+                notice: None
+            }
+        );
+    }
+
+    #[test]
+    fn fsck_rollback_restores_the_kept_original() {
+        let env = fixture("fsck-rollback");
+        let image = env.image().to_path_buf();
+        let hash0 = hash_of(&image);
+        let tag = Cell::new(0);
+        repair_with(&env, &mut RealFs, &tag).unwrap();
+        assert_ne!(hash_of(&image), hash0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        let out = fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(hash_of(&image), hash0);
+        assert!(!with(&image, ".pre-fsck").exists());
+        assert!(modes.borrow().is_empty(), "rollback never runs the checker");
+        // With nothing kept, rollback refuses.
+        let e = fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no rollback"), "{e}");
+    }
+
+    #[test]
+    fn stale_staging_of_a_dead_process_is_removed() {
+        let env = fixture("fsck-stale");
+        let image = env.image().to_path_buf();
+        let dead = dead_pid();
+        let live = std::os::unix::process::parent_id();
+        let mine = std::process::id();
+        let stale = [format!("{dead}"), format!("{dead}.p4")];
+        for s in &stale {
+            fs::write(with(&image, &format!(".fsck-{s}")), "stale").unwrap();
+        }
+        let kept = [format!("{live}"), format!("{live}.p4"), format!("{mine}x")];
+        // Names that are not staging, and a clone of a dead process whose lock is still held, stay.
+        for k in &kept {
+            fs::write(with(&image, &format!(".fsck-{k}")), "live").unwrap();
+        }
+        let locked = with(&image, &format!(".fsck-{}", dead_pid()));
+        fs::write(&locked, "locked").unwrap();
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&locked)
+            .unwrap();
+        ofd_lock(&holder, libc::F_WRLCK, 0, 0);
+        fs::write(with(&image, ".fsck-notapid"), "other").unwrap();
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        fsck(
+            &image,
+            RepairMode::Check,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        for s in &stale {
+            assert!(!with(&image, &format!(".fsck-{s}")).exists(), "{s}");
+        }
+        for k in &kept {
+            assert!(with(&image, &format!(".fsck-{k}")).exists(), "{k}");
+        }
+        assert!(locked.exists(), "a held lock protects a clone");
+        assert!(with(&image, ".fsck-notapid").exists());
+    }
+
+    #[test]
+    fn fsck_check_never_writes() {
+        let env = fixture("fsck-check");
+        let image = env.image().to_path_buf();
+        let tag = Cell::new(0);
+        repair_with(&env, &mut RealFs, &tag).unwrap();
+        // A second repair crashes after the image rename: a staged link of a dead process remains.
+        poke(&image, env.parts[3].offset() + JUNK, &[0xbb; 4096]);
+        let e =
+            repair_with(&env, &mut Faulty::failing("rename", 2, Kind::Crash), &tag).unwrap_err();
+        assert!(
+            e.get_ref()
+                .and_then(|i| i.downcast_ref::<SimulatedCrash>())
+                .is_some()
+        );
+        age_staging(&image, dead_pid());
+        let pre = with(&image, ".pre-fsck");
+        let link = fs::read_dir(&env.dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| base(p).contains(".pre-fsck.new-"))
+            .unwrap();
+        let before = (
+            ino(&image),
+            hash_of(&image),
+            ino(&pre),
+            hash_of(&pre),
+            ino(&link),
+            hash_of(&link),
+        );
+        // --check still removes the stale staging of a dead process, but nothing else.
+        let listing: Vec<String> = names(&env.dir)
+            .into_iter()
+            .filter(|n| !n.contains(".fsck-"))
+            .collect();
+        let modes = std::cell::RefCell::new(Vec::new());
+        let mut fake = Faulty::default();
+        let out = fsck(&image, RepairMode::Check, repairer(&tag, &modes), &mut fake).unwrap();
+        match out {
+            RepairOutcome::Checked {
+                checker_exit,
+                notice,
+            } => {
+                assert_eq!(checker_exit, 0);
+                let notice = notice.unwrap();
+                assert!(
+                    notice.contains("interrupted sd-fsck publication pending"),
+                    "{notice}"
+                );
+                assert!(notice.contains("just sd-fsck-rollback"), "{notice}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            fake.ops.is_empty(),
+            "--check performs no filesystem operation: {:?}",
+            fake.ops
+        );
+        let after = (
+            ino(&image),
+            hash_of(&image),
+            ino(&pre),
+            hash_of(&pre),
+            ino(&link),
+            hash_of(&link),
+        );
+        assert_eq!(before, after);
+        assert_eq!(
+            names(&env.dir),
+            listing,
+            "no staging file is left by --check"
+        );
+        // A following rollback still finishes the interrupted publication.
+        let out = fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(
+            hash_of(&image),
+            before.5,
+            "the image from before the interrupted repair is back"
+        );
+        assert!(!link.exists() && !pre.exists());
+    }
+
+    #[test]
+    fn repeated_fsck_keeps_the_prior_rollback_until_publication() {
+        // Builds: image h0 --repair--> h1 (pre-fsck = h0) --crashed repair--> h2 (link = h1, pre-fsck = h0).
+        let build = |name: &str| {
+            let env = fixture(name);
+            let image = env.image().to_path_buf();
+            let h0 = hash_of(&image);
+            let tag = Cell::new(0);
+            repair_with(&env, &mut RealFs, &tag).unwrap();
+            let pre = with(&image, ".pre-fsck");
+            assert_eq!(hash_of(&pre), h0);
+            poke(&image, env.parts[3].offset() + JUNK, &[0xcc; 4096]);
+            let h1b = hash_of(&image);
+            // Fails at its link, and at its image rename: nothing changes, the older rollback stays.
+            for (op, nth) in [("link", 1), ("rename", 1)] {
+                let e = repair_with(&env, &mut Faulty::failing(op, nth, Kind::Error), &tag)
+                    .unwrap_err();
+                assert!(e.to_string().contains("injected failure"), "{e}");
+                assert_eq!(hash_of(&image), h1b, "{op}");
+                assert_eq!(hash_of(&pre), h0, "{op}");
+                assert!(
+                    !names(&env.dir)
+                        .iter()
+                        .any(|n| n.contains(".new-") || n.contains(".fsck-")),
+                    "{op}: {:?}",
+                    names(&env.dir)
+                );
+            }
+            // Crash between the two renames.
+            repair_with(&env, &mut Faulty::failing("rename", 2, Kind::Crash), &tag).unwrap_err();
+            let h2 = hash_of(&image);
+            assert_ne!(h2, h1b);
+            assert_eq!(
+                hash_of(&pre),
+                h0,
+                "the older rollback is untouched until the new one is complete"
+            );
+            age_staging(&image, dead_pid());
+            (env, image, pre, h1b, h2, tag)
+        };
+        // The next fsck first renames the staged link over `.pre-fsck`.
+        let (env, image, pre, h1b, h2, _tag) = build("fsck-repeat-a");
+        let modes = std::cell::RefCell::new(Vec::new());
+        let failing = |_: &Path, _: CheckerMode| Ok(8);
+        let e = fsck(&image, RepairMode::Repair, failing, &mut RealFs).unwrap_err();
+        assert!(e.to_string().contains("--check"), "{e}");
+        assert_eq!(
+            hash_of(&pre),
+            h1b,
+            "pre-fsck now holds the image from before the second repair"
+        );
+        assert_eq!(hash_of(&image), h2);
+        assert!(!names(&env.dir).iter().any(|n| n.contains(".new-")));
+        // Separately, --rollback finishes it and restores that image.
+        let (_env, image, pre, h1b, _h2, tag2) = build("fsck-repeat-b");
+        fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag2, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(hash_of(&image), h1b);
+        assert!(!pre.exists());
+    }
+
+    #[test]
+    fn debugfs_script_is_applied_to_p4_only() {
+        let env = env("script");
+        env.build().unwrap();
+        let (x, y) = (4000, 4001);
+        for b in [x, y] {
+            assert!(
+                debugfs(&format!("testb {b}"), &extract(&env)).contains("not in use"),
+                "block {b}"
+            );
+        }
+        let a = env.dir.path("a.bin");
+        let b = env.dir.path("b.bin");
+        fs::write(&a, vec![b'a'; 4096]).unwrap();
+        fs::write(&b, vec![b'b'; 4096]).unwrap();
+        let script = env.dir.path("journal.script");
+        fs::write(
+            &script,
+            format!(
+                "jo -c\njw -b {y} {}\njw -b {x} -r {y} {}\njc\n",
+                b.display(),
+                a.display()
+            ),
+        )
+        .unwrap();
+        let file = File::open(env.image()).unwrap();
+        let before_head = hash_range(&file, 0, env.parts[3].offset());
+        let tail = env.size - env.parts[3].end();
+        let before_tail = hash_range(&file, env.parts[3].end(), tail);
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        let after = File::open(env.image()).unwrap();
+        assert_eq!(hash_range(&after, 0, env.parts[3].offset()), before_head);
+        assert_eq!(hash_range(&after, env.parts[3].end(), tail), before_tail);
+        let id = probe_data(&after, &env.parts[3]).unwrap();
+        assert_eq!(id.state, VolumeState::NeedsRecovery);
+        assert_eq!(id.masks.journal_incompat, 0x11);
+        let log = debugfs("logdump", &extract(&env));
+        assert_eq!(log.matches("type 2 (commit block)").count(), 2, "{log}");
+        assert!(log.contains("revoke"), "{log}");
+        // The journaled blocks are not yet in place: the volume ignoring its journal still shows free data.
+        assert_eq!(
+            p4_bytes(env.image(), env.parts[3].offset() + x * 4096, 4),
+            [0; 4]
+        );
+        assert!(
+            crate::probe::check_data_identity(&id, &env.parts[3])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            env.build().is_ok(),
+            "an update accepts a pending journal with mask 0x11"
+        );
+    }
+
+    fn extract(env: &Env) -> PathBuf {
+        let out = env.dir.path("p4.extract");
+        extract_partition(&File::open(env.image()).unwrap(), 4, &out).unwrap();
+        out
+    }
+
+    fn hash_range(file: &File, off: u64, len: u64) -> String {
+        crate::sparse::sha256_range(file, off, len).unwrap()
+    }
+
+    #[test]
+    fn fsck_default_repairs_a_torn_primary_with_an_outstanding_journal() {
+        // Real e2fsck 1.47.x. Two block groups, so a backup superblock exists.
+        let env = env_with("fsck-torn", 160);
+        env.build().unwrap();
+        let block = 20_000_u64;
+        assert!(debugfs(&format!("testb {block}"), &extract_p4(&env)).contains("not in use"));
+        let pattern = env.dir.path("pattern.bin");
+        fs::write(&pattern, vec![0x5a_u8; 4096]).unwrap();
+        let script = env.dir.path("tx.script");
+        fs::write(
+            &script,
+            format!("jo -c\njw -b {block} {}\njc\n", pattern.display()),
+        )
+        .unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        let log = debugfs("logdump", &extract_p4(&env));
+        assert_eq!(log.matches("type 2 (commit block)").count(), 1, "{log}");
+        let file = File::open(env.image()).unwrap();
+        assert_eq!(
+            probe_data(&file, &env.parts[3]).unwrap().state,
+            VolumeState::NeedsRecovery
+        );
+        assert_eq!(
+            p4_bytes(env.image(), env.parts[3].offset() + block * 4096, 2),
+            [0; 2]
+        );
+        corrupt_for_test(env.image(), &CorruptOp::TearSuperblock).unwrap();
+        let e = probe_data(&file, &env.parts[3]).unwrap_err();
+        assert!(e.to_string().contains("checksum"), "{e}");
+        let hash0 = hash_of(env.image());
+        // No option: the real repair command.
+        let out = fsck_real(env.image(), RepairMode::Repair).unwrap();
+        assert!(
+            matches!(out, RepairOutcome::Repaired { checker_exit } if checker_exit < 4),
+            "{out:?}"
+        );
+        let repaired = File::open(env.image()).unwrap();
+        assert_eq!(
+            probe_data(&repaired, &env.parts[3]).unwrap().state,
+            VolumeState::Clean
+        );
+        let plain = extract_p4(&env);
+        assert_eq!(real_e2fsck(&plain, CheckerMode::Check).unwrap(), 0);
+        assert_eq!(
+            p4_bytes(env.image(), env.parts[3].offset() + block * 4096, 4096),
+            vec![0x5a; 4096],
+            "the committed transaction survived the backup-superblock repair"
+        );
+        assert_eq!(hash_of(&with(env.image(), ".pre-fsck")), hash0);
+    }
+
+    fn extract_p4(env: &Env) -> PathBuf {
+        extract(env)
+    }
+
+    #[test]
+    fn probe_p1_only_reads_generation_with_a_torn_p4() {
+        let env = env_with("p1only", 160);
+        env.build().unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::TearSuperblock).unwrap();
+        let file = File::open(env.image()).unwrap();
+        let e = probe_data(&file, &env.parts[3]).unwrap_err();
+        assert!(e.to_string().contains("checksum"), "{e}");
+        assert_eq!(read_generation_of(&file).unwrap(), "gen-0001");
+    }
+
+    #[test]
+    fn extract_is_bounded_to_the_partition() {
+        let env = env("extract");
+        env.build().unwrap();
+        // Sentinels just outside p2.
+        poke(env.image(), env.parts[1].offset() - 1, &[0xee]);
+        poke(env.image(), env.parts[1].end(), &[0xee]);
+        let out = env.dir.path("p2.out");
+        let file = File::open(env.image()).unwrap();
+        extract_partition(&file, 2, &out).unwrap();
+        let p2 = env.parts[1];
+        assert_eq!(fs::metadata(&out).unwrap().len(), p2.len());
+        let copy = File::open(&out).unwrap();
+        assert!(ranges_equal(&file, &copy_shifted(&copy), p2.offset(), 0).unwrap());
+        assert_eq!(
+            hash_range(&copy, 0, p2.len()),
+            hash_range(&file, p2.offset(), p2.len())
+        );
+        assert_eq!(
+            p4_bytes(&out, p2.len() - 1, 1),
+            p4_bytes(env.image(), p2.end() - 1, 1)
+        );
+        assert!(extract_partition(&file, 5, &out).is_err());
+        assert!(extract_partition(&file, 0, &out).is_err());
+    }
+
+    fn copy_shifted(f: &File) -> File {
+        f.try_clone().unwrap()
+    }
+}
+
+mod negative {
+    use super::*;
+
+    #[test]
+    fn fsck_failure_at_each_step_leaves_the_image_unchanged() {
+        for step in 1..=5_u8 {
+            for kind in [Kind::Error, Kind::Crash] {
+                let env = fixture(&format!("fsck-step{step}-{kind:?}"));
+                let image = env.image().to_path_buf();
+                let (ino0, hash0) = (ino(&image), hash_of(&image));
+                let tag = Cell::new(0);
+                let e = repair_with(&env, &mut Faulty::at_step(step, kind), &tag).unwrap_err();
+                assert_eq!(
+                    e.get_ref()
+                        .and_then(|i| i.downcast_ref::<SimulatedCrash>())
+                        .is_some(),
+                    kind == Kind::Crash,
+                    "{e}"
+                );
+                assert_eq!(
+                    (ino(&image), hash_of(&image)),
+                    (ino0, hash0.clone()),
+                    "step {step} {kind:?}"
+                );
+                assert!(!with(&image, ".pre-fsck").exists());
+                let staged = |env: &Env| {
+                    names(&env.dir)
+                        .into_iter()
+                        .filter(|n| n.contains(".fsck-"))
+                        .collect::<Vec<_>>()
+                };
+                match kind {
+                    Kind::Error => assert!(staged(&env).is_empty(), "{:?}", staged(&env)),
+                    Kind::Crash if step >= 2 => assert!(
+                        !staged(&env).is_empty(),
+                        "step {step}: a crash leaves staging"
+                    ),
+                    Kind::Crash => {}
+                }
+                // After a crash the process is gone; its staging is removed by the next run.
+                age_staging(&image, dead_pid());
+                let modes = std::cell::RefCell::new(Vec::new());
+                fsck(
+                    &image,
+                    RepairMode::Check,
+                    repairer(&tag, &modes),
+                    &mut RealFs,
+                )
+                .unwrap();
+                assert!(
+                    staged(&env).is_empty(),
+                    "step {step} {kind:?}: {:?}",
+                    staged(&env)
+                );
+                assert_eq!(
+                    (ino(&image), hash_of(&image)),
+                    (ino0, hash0),
+                    "the next run leaves the image alone"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fsck_checker_failure_publishes_nothing() {
+        let env = fixture("fsck-exit8");
+        let image = env.image().to_path_buf();
+        let (ino0, hash0) = (ino(&image), hash_of(&image));
+        let e = fsck(&image, RepairMode::Repair, |_, _| Ok(8), &mut RealFs).unwrap_err();
+        assert!(
+            e.to_string().contains("just sd-fsck --check") && e.to_string().contains("exited 8"),
+            "{e}"
+        );
+        assert_eq!((ino(&image), hash_of(&image)), (ino0, hash0.clone()));
+        assert!(!with(&image, ".pre-fsck").exists());
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.contains(".fsck-"))
+                .count(),
+            0
+        );
+        // A checker that cannot run is reported and cleaned up the same way.
+        let e = fsck(
+            &image,
+            RepairMode::Repair,
+            |_, _| Err(io::Error::other("no e2fsck")),
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no e2fsck"));
+        // Verification that still fails stops before publication.
+        let calls = Cell::new(0);
+        let e = fsck(
+            &image,
+            RepairMode::Repair,
+            |_, mode| {
+                calls.set(calls.get() + 1);
+                Ok(if mode == CheckerMode::Check { 4 } else { 1 })
+            },
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("still fails e2fsck -fn"), "{e}");
+        assert_eq!(hash_of(&image), hash0);
+        // A repair that damages the volume is not published: the clone must probe clean.
+        let e = fsck(
+            &image,
+            RepairMode::Repair,
+            |p, mode| {
+                if mode == CheckerMode::Repair {
+                    poke(p, 1024 + 0x3a, &[0]);
+                    poke(p, 1024 + 0x3fc, &[1, 2, 3, 4]);
+                }
+                Ok(0)
+            },
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("checksum"), "{e}");
+        assert_eq!(hash_of(&image), hash0);
+        // An image with no HATOS table, or no file at all, is an error.
+        let junk = env.dir.path("junk.img");
+        fs::write(&junk, vec![0_u8; 8192]).unwrap();
+        assert!(fsck(&junk, RepairMode::Repair, |_, _| Ok(0), &mut RealFs).is_err());
+        assert!(
+            fsck(
+                &env.dir.path("absent.img"),
+                RepairMode::Repair,
+                |_, _| Ok(0),
+                &mut RealFs
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn concurrent_fsck_is_refused() {
+        let env = fixture("fsck-concurrent");
+        let image = env.image().to_path_buf();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let first = {
+            let image = image.clone();
+            std::thread::spawn(move || {
+                fsck(
+                    &image,
+                    RepairMode::Repair,
+                    |_, mode| {
+                        if mode == CheckerMode::Repair {
+                            started_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        }
+                        Ok(0)
+                    },
+                    &mut RealFs,
+                )
+            })
+        };
+        started_rx.recv().unwrap();
+        for mode in [RepairMode::Repair, RepairMode::Check, RepairMode::Rollback] {
+            let e = fsck(&image, mode, |_, _| Ok(0), &mut RealFs).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::WouldBlock, "{mode:?}");
+            assert!(
+                e.to_string()
+                    .contains("in use by a running VM or another hatos-image"),
+                "{e}"
+            );
+        }
+        release_tx.send(()).unwrap();
+        assert!(matches!(
+            first.join().unwrap().unwrap(),
+            RepairOutcome::Repaired { .. }
+        ));
+    }
+
+    #[test]
+    fn corrupt_for_test_refuses_paths_outside_fixtures() {
+        let outside = TestDir::new("outside");
+        // `build/` itself is outside `build/fixtures/`.
+        let build_dir = outside
+            .0
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert!(build_dir.ends_with("build"));
+        let stray = build_dir.join(format!("stray-{}.img", std::process::id()));
+        fs::write(&stray, vec![0_u8; 4096]).unwrap();
+        let hash = hash_of(&stray);
+        for op in [
+            CorruptOp::ErrorState,
+            CorruptOp::TearSuperblock,
+            CorruptOp::GrowBlocks,
+            CorruptOp::DebugfsScript("x".into()),
+        ] {
+            let e = corrupt_for_test(&stray, &op).unwrap_err();
+            assert!(e.to_string().contains("build/fixtures"), "{e}");
+        }
+        assert_eq!(hash_of(&stray), hash);
+        fs::remove_file(&stray).unwrap();
+        // Inside the fixtures a table is still required, and a one-group volume has nothing to tear from.
+        let env = env("corrupt-small");
+        env.build().unwrap();
+        let e = corrupt_for_test(env.image(), &CorruptOp::TearSuperblock).unwrap_err();
+        assert!(e.to_string().contains("single block group"), "{e}");
+        let junk = env.dir.path("junk.img");
+        fs::write(&junk, vec![0_u8; 8192]).unwrap();
+        assert!(corrupt_for_test(&junk, &CorruptOp::ErrorState).is_err());
+        let bad = env.dir.path("bad.script");
+        fs::write(&bad, "no_such_command\n").unwrap();
+        let before = hash_of(env.image());
+        let _ = corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(bad));
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.contains(".corrupt-"))
+                .count(),
+            0
+        );
+        assert_eq!(hash_of(env.image()).len(), before.len());
+    }
+}

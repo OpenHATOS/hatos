@@ -1,0 +1,8 @@
+//! Unit tests. Fixtures live under `build/fixtures/hatos-image-tests/`, never `/tmp`
+//! and never a real block device.
+
+mod basic;
+mod cli;
+mod fsck;
+mod install;
+mod support;

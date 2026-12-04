@@ -86,6 +86,8 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-ui` | Binary + build script | Slint view, client rendering loop, PTY terminal, sampling timer |
 | `hatos-shell` | Binary | Built-in commands and external command execution |
 | `hatos-telemetry` | Library | Reading and interpreting guest kernel measurements |
+| `hatos-fsprobe` | Library | Dependency-free ext4/FAT32/swap superblock probes (labels, geometry, feature masks, checksums) for the host builder and, later, the guest mounter |
+| `hatos-image` | Host binary | SD image layout, `mke2fs`-built partitions, locked data-preserving updates, staged `fsck` with atomic publish; excluded from guest builds |
 
 The SSH server starts `/bin/brush` for interactive and remote commands.
 The guest image packages Brush and the uutils multicall binary alongside the

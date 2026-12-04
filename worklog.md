@@ -1044,3 +1044,57 @@ from the upstream Linux submodule to the bare-metal AArch64 Rust kernel
 - **Verification:**
   - `just check`, `just build`, `just smoke`, `just smoke-gui`, `just smoke-hid`,
     and `just smoke-video` all passed cleanly using the new defaults.
+
+
+---
+
+## 2026-12-04 09:10 EST — Planning milestone: SD-card root plans, revisions 4–8 (owner decisions and five Sol reviews)
+
+Raw material for the blog series: how the SD-card-root plan (plan 1) and its
+prerequisite Rust-kernel storage plan (plan 1a) went from the Rust-kernel
+re-plan (revision 3, `371f7dc`) to the approved revision 8 (`5020202`). Only
+`docs/superpowers/` changed in these revisions; this entry is the single place
+the history reaches `worklog.md` (the plan rulings say to add it with PR A's
+first commit).
+
+**Owner decisions (2026-12-04):**
+
+- D1 a full ext4 journal in the Rust kernel (jbd2 replay and write, `metadata_csum`/crc32c), no no-journal format; D2 the root mounts read-only on both kernels;
+  D3 swap is in plan 1a; D4 (follows) dynamic loading and file-backed `mmap` stay future work; D5 a minimal initramfs (`hatos-init`, recovery console, coreutils applets) with the full system only on the SD root;
+  D6 use a physical SD card for HATOS, with a guarded `flash` and no agent ever running it without the owner's go-ahead in the session;
+  D7 the card's FAT partition boots the HATOS kernel by default (`HATOS_PI_KERNEL8=hatos`, `hatos.root=LABEL=hatos-root`), `uartboot` stays available for the bench.
+
+**Review rounds (codex gpt-6.2-sol against the plan text, five rounds):**
+
+- Rev 4 (`56bc7a4`): owner decisions plus the first review of rev 3 (5 critical, 13 important, 2 minor).
+- Rev 5 (`1545f84`): D7 and the second review. Findings applied: C2 repair on a staged clone published with one atomic `rename(2)` (no state file, no resume);
+  C3 a persistence contract (a torn 512-byte sector, the ext4 primary superblock anchored in sectors 2 and 3, detected and repaired by `sd-fsck`, never automatically);
+  C4 a loop-device `flash` self-test; C5 one owner per partition in the block layer; I4 a storage failure keeps the session running degraded instead of isolating `console.target` (the Rust kernel has no framebuffer text console);
+  I9 one build lock (exclusive for builders, shared for launch handshakes) and a per-kernel `generation` id; I13 host tools in CI.
+- Rev 6 (`126d775`): third review. C1 a disposable guest is proven by the `hatos.disposable_vm=1` command-line token (the Rust procfs has no `/proc/1/cmdline`); C3 `sd-fsck` has exactly one repair command, `e2fsck -f -y`, because preen mode does not fall back to a backup superblock; I3 one journal replay policy (any subset of `revoke` and `csum_v3`) instead of exact masks; I9 an SD launch compares the image's p1 `generation` with the kernel artifacts'.
+- Rev 7 (`f498a4f`): fourth review. I2 the Linux → Rust replay gate is a journal the host appends with e2fsprogs's journal writer (`debugfs` `jo`/`jw`/`jc`); Important 3 the rollback publication (`link` to `.pre-fsck.new-<pid>`, then rename over `.pre-fsck`) so no crash or failed call loses the older rollback; Ruling 26 a kernel handoff on one fixture is an ordinary `hatos-image build` update.
+- Rev 8 (`5020202`): fifth review. One `jo -c` session with exactly two `jw` commands (the second `-b X -r Y`) gives exactly two commit blocks; `probe --p1-only` so a torn p4 cannot hide the generation; `--check` never finalizes or touches a rollback; fixtures carry a `generation` file. A sixth look found one more string: the interrupted-publication diagnostic must name the recipe `just sd-fsck-rollback`, and the review loop stopped there at its cap with the plan approved at `5020202` plus that ruling.
+
+**Risks the plans accept** (each ruling states its cost if wrong): initramfs-only workflows need the separate full test initramfs (Ruling 1); a repair needs free space for the clone when the host cannot reflink (5); a storage failure may go unnoticed beyond the banner and the journal line (8); a Rust GUI VM is stopped with SIGTERM and may lose the last seconds of work (11); a Pi without the UART bridge shows a blank screen when the root cannot be mounted (16); a second Rust kernel build per build for `Image-sdroot` (17); a launch waits while a build runs (19); a hand-copied `hatos.disposable_vm=1` could run `kill(-1)` on a Pi (20); the interchange journal is encoded by e2fsprogs, not by Linux's jbd2 (24); after a crash between the two publication renames `.pre-fsck` names the older original until the next run (25).
+
+---
+
+## 2026-12-04 09:15 EST — Task 1: `hatos-fsprobe` and the host SD image builder `hatos-image`
+
+First code of PR A (the host SD image builder; no boot behavior changes).
+
+- **Crates.** `hatos-fsprobe` (no dependencies, C-free, guest-safe): `crc32c`, `Ext4Super::parse` with `checksum_ok`, `ext4_journal_incompat` (follows inode 8's first extent and verifies the journal checksum for `csum_v2`/`csum_v3`), `fat_label`, `swap_label`. `hatos-image` (host-only, `fatfs`, `libc`, `sha2`, `tempfile`): MBR layout, swap header, FAT32 boot volume, pinned `mke2fs` volumes with a `debugfs` ownership pass and verification, `F_OFD_SETLK` image lock, `decide`/`install` (updates write p1–p3 only), staged `fsck` with atomic publish, and the CLI. `scripts/build-qemu.sh` excludes `hatos-image` from the guest build; `hatos-fsprobe` joins `just check-no-c`; CI installs `e2fsprogs dosfstools` and logs `mke2fs -V` and the package versions.
+- **Layout.** Image 32 GiB (34,359,738,368 bytes), MBR, from LBA 2048: p1 FAT32 `HATOS-BOOT` 524,288 sectors; p2 ext4 `hatos-root` 16,777,216; p3 swap `hatos-swap` 2,097,152; p4 ext4 `hatos-data` from LBA 19,400,704 to exactly 60,817,408 (41,416,704 sectors = 31,138,512,896 bytes ends at 29 GiB, a multiple of 4096).
+- **Host tools found.** e2fsprogs 1.47.4 (6-Mar-2025) on Fedora 45. Observed superblock masks, read back through `hatos-fsprobe` for a 16 MiB fixture and for the full-size p2 (8 GiB) and p4 (31,138,512,896 − 19,400,704×512 bytes) slots made as sparse files with `-J size=64`: compat `0x0C`, incompat `0x242`, ro_compat `0x46B`, fresh journal incompat `0x0`. The full-size volumes take well under a second each (sparse files, `lazy_itable_init=0`).
+- **Discoveries.**
+  - The pinned `config/mke2fs.conf` needs `default_mntopts = ""` (a bare `default_mntopts =` is a syntax error) and a non-empty `[fs_types] hatos` block, else mke2fs warns that the type is undefined. With `-O none,<features>` and `-T hatos` the masks are exact.
+  - Stock `mke2fs -t ext4` on this host enables `64bit`; the pinned profile does not (`auto_64-bit_support = 0`), which is why p4 passes the Rust mount policy.
+  - `mke2fs -d` copies the host's `security.selinux` extended attribute (the staging directory's `user_home_t` label) into the image; the ownership pass removes it with `debugfs ea_rm`. `-d` also records the staging files' host uid (1000), so every entry's owner and mode is set with `debugfs sif` and then verified with `debugfs stat` (it exits 0 even when a command fails, so the output is parsed).
+  - `fatfs` 0.3.6 writes a created directory's `.` and `..` entries with long-name entries in front; `fsck.fat` (dosfstools 4.2) rejects it. `write_fat32` therefore takes plain names only for now; a subdirectory (Pi `overlays/`) is a later task's problem. Flat volumes pass `fsck.fat -n`.
+  - Real `e2fsck 1.47.4 -f -y` on a p4 whose primary superblock is torn between sectors 2 and 3, over a journal holding a committed `debugfs jo -c`/`jw`/`jc` transaction, falls back to the group-1 backup superblock **and replays the journal**: the journaled block survives and p4 probes `Clean` (`fsck_default_repairs_a_torn_primary_with_an_outstanding_journal` passes). The plan's "if e2fsck clears the journal, tell the owner" branch did not trigger. The test journals a free data block rather than a directory block, because e2fsck would rewrite a replaced directory block into something else and the block would no longer prove replay.
+  - `debugfs jo -c` then `jw -b Y` and `jw -b X -r Y` then `jc` gives exactly two `type 2 (commit block)` lines, a revoke table, journal incompat `0x11` and p4 state `NeedsRecovery`; `corrupt-for-test --debugfs-script` applies it to a bounded copy of p4 and writes back only p4.
+  - The slow repair tests were dominated by debug-build SHA-256 of whole fixtures; the workspace now sets `opt-level = 3` for `sha2` in the dev profile, and the full 89-test run dropped from 43 s to about 4 s.
+- **Tests.** 15 in `hatos-fsprobe`, 74 in `hatos-image` (positive, negative and robustness modules) covering every test the plan names, plus CLI, sparse-helper and identity-check cases. Controller ruling applied: the pending-publication diagnostic says `just sd-fsck-rollback`.
+- **Ideas / later.** `hatos-image` takes no lock for `probe` and `extract` (read-only); a smoke that must exclude a running VM should use `lock`. Hashing an 8 GiB root takes seconds; `ranges_equal` skips regions that both files report as holes, which is how `fsck` step 5 stays cheap on a 32 GiB image.
+- **Coverage (`just coverage`, new lines):** `hatos-fsprobe` 168 of 190 lines (88.4%), `hatos-image` 1,706 of 1,843 (92.6%) from `build/sonar/lcov.info`, which counts the crates' test code too (every new line is new in this branch). The uncovered `hatos-fsprobe` lines are mostly the `const fn` that builds the CRC table, which runs at compile time. SonarCloud's own new-code figure is checked on the pull request with `gh pr checks`.
+- **Guest builds.** `just build-rust-kernel` succeeds. `just build-linux` compiles the guest userspace workspace (`--exclude hatos-image`; `hatos-fsprobe` builds for musl, `hatos-image` is not compiled) and then stops at `make allnoconfig` because the `linux/` submodule is not checked out in this worktree (`git submodule status` shows `-c75c928...`); the Linux kernel itself was not built here.

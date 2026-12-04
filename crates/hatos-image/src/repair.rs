@@ -1,0 +1,519 @@
+//! `sd-fsck`: repair the data partition on a staged clone and publish it atomically.
+//!
+//! The original inode is never written. The whole image is cloned to
+//! `{image}.fsck-<pid>`, p4's range is copied to a plain file and checked with
+//! `e2fsck`, the result is written back into the clone, the clone is verified,
+//! and one `rename(2)` makes it the image. The original stays reachable as
+//! `{image}.pre-fsck` for `--rollback`. A crash at any step leaves the original
+//! image at its path unchanged; the next run cleans the staging files. There is
+//! no state file and no resume.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::{
+    invalid,
+    lock::{ImageLock, lock_image},
+    mbr::{Partition, decode_mbr},
+    probe::{VolumeState, probe_data},
+    sparse::{ZeroMode, clone_file, copy_range, ranges_equal},
+};
+
+/// The only checker command line that repairs: `-p` (preen) does not fall back
+/// to a backup superblock when the primary's checksum fails, `-y` does and
+/// replays the journal.
+pub const REPAIR_ARGS: [&str; 2] = ["-f", "-y"];
+/// The only checker command line that never writes.
+pub const CHECK_ARGS: [&str; 2] = ["-f", "-n"];
+
+/// What `fsck` was asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairMode {
+    /// Repair on a clone and publish.
+    Repair,
+    /// Check a clone and publish nothing.
+    Check,
+    /// Restore `{image}.pre-fsck`.
+    Rollback,
+}
+
+/// Which command line the checker is run with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckerMode {
+    /// [`REPAIR_ARGS`].
+    Repair,
+    /// [`CHECK_ARGS`].
+    Check,
+}
+
+/// What `fsck` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepairOutcome {
+    /// A repaired clone was published; the original is `{image}.pre-fsck`.
+    Repaired {
+        /// The checker's exit status.
+        checker_exit: i32,
+    },
+    /// A check ran; nothing was published.
+    Checked {
+        /// The checker's exit status.
+        checker_exit: i32,
+        /// Set when an interrupted publication is pending.
+        notice: Option<String>,
+    },
+    /// The kept original was restored.
+    RolledBack,
+}
+
+/// The filesystem operations of the publication, injectable so tests can
+/// record their order and fail any of them.
+pub trait PublishFs {
+    /// Flush a file's data and metadata to disk.
+    ///
+    /// # Errors
+    /// An I/O error.
+    fn fsync_file(&mut self, file: &File) -> io::Result<()>;
+    /// Hard-link `from` as `to`.
+    ///
+    /// # Errors
+    /// An I/O error.
+    fn link(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Atomically rename `from` over `to`.
+    ///
+    /// # Errors
+    /// An I/O error.
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Remove a file.
+    ///
+    /// # Errors
+    /// An I/O error.
+    fn unlink(&mut self, path: &Path) -> io::Result<()>;
+    /// Flush a directory.
+    ///
+    /// # Errors
+    /// An I/O error.
+    fn fsync_dir(&mut self, dir: &Path) -> io::Result<()>;
+    /// Called after each of steps 1 to 5 completes; a test returns an error
+    /// (or [`SimulatedCrash`]) here to stop the run at that point.
+    ///
+    /// # Errors
+    /// Whatever the implementation injects.
+    fn step_done(&mut self, _step: u8) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The real filesystem.
+#[derive(Debug, Default)]
+pub struct RealFs;
+
+impl PublishFs for RealFs {
+    fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn unlink(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// An injected error that stands for a process crash: the run stops without
+/// cleaning its staging files, as a killed process would.
+#[derive(Debug)]
+pub struct SimulatedCrash;
+
+impl std::fmt::Display for SimulatedCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated crash")
+    }
+}
+
+impl std::error::Error for SimulatedCrash {}
+
+fn is_crash(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<SimulatedCrash>())
+        .is_some()
+}
+
+/// The argument list for a checker mode.
+#[must_use]
+pub fn checker_args(mode: CheckerMode) -> [&'static str; 2] {
+    match mode {
+        CheckerMode::Repair => REPAIR_ARGS,
+        CheckerMode::Check => CHECK_ARGS,
+    }
+}
+
+/// Run the real `e2fsck` on a plain partition file; returns its exit status.
+///
+/// # Errors
+/// `e2fsck` is missing or killed by a signal.
+pub fn real_e2fsck(path: &Path, mode: CheckerMode) -> io::Result<i32> {
+    let status = Command::new("e2fsck")
+        .args(checker_args(mode))
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                invalid("e2fsck not found; HATOS needs e2fsprogs 1.47.x (install the e2fsprogs package)")
+            } else {
+                e
+            }
+        })?;
+    status
+        .code()
+        .ok_or_else(|| io::Error::other("e2fsck was killed by a signal"))
+}
+
+#[expect(unsafe_code, reason = "kill(2) with signal 0 has no safe std wrapper")]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: signal 0 only checks that the process exists; nothing is sent or read.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// `path` with `suffix` appended to its file name.
+#[must_use]
+pub fn with_suffix_pub(path: &Path, suffix: &str) -> PathBuf {
+    with_suffix(path, suffix)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// `{image}.<prefix><pid>[rest]` files in the image's directory: (path, pid, rest).
+fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>> {
+    let Some(name) = image.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return Ok(Vec::new());
+    };
+    let full = format!("{name}{prefix}");
+    let mut found = Vec::new();
+    for item in fs::read_dir(parent_of(image))? {
+        let item = item?;
+        let file_name = item.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file_name.strip_prefix(&full) else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let Ok(pid) = digits.parse::<u32>() else {
+            continue;
+        };
+        found.push((item.path(), pid, rest[digits.len()..].to_owned()));
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Remove `{image}.fsck-<pid>*` staging files of processes that are gone.
+fn remove_stale_staging(image: &Path) -> io::Result<()> {
+    for (path, pid, rest) in staged(image, ".fsck-")? {
+        if pid == std::process::id() || pid_alive(pid) {
+            continue;
+        }
+        if rest.is_empty() && lock_image(&path).is_err() {
+            continue; // another process still holds the clone's lock
+        }
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
+/// Pending rollback links of dead processes: `{image}.pre-fsck.new-<pid>`.
+fn pending_links(image: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(staged(image, ".pre-fsck.new-")?
+        .into_iter()
+        .filter(|(_, pid, rest)| rest.is_empty() && *pid != std::process::id() && !pid_alive(*pid))
+        .map(|(path, ..)| path)
+        .collect())
+}
+
+/// Finish an interrupted publication: a staged rollback link whose inode
+/// differs from the image's is the image from before that repair and replaces
+/// `.pre-fsck`; one that is the image's own inode (the crash came before the
+/// image rename) is removed.
+fn finish_interrupted(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Result<()> {
+    let links = pending_links(image)?;
+    if links.is_empty() {
+        return Ok(());
+    }
+    let current = fs::metadata(image)?;
+    for link in links {
+        let held = fs::metadata(&link)?;
+        if (held.dev(), held.ino()) == (current.dev(), current.ino()) {
+            fs.unlink(&link)?;
+        } else {
+            fs.rename(&link, pre_fsck)?;
+        }
+    }
+    fs.fsync_dir(parent_of(image))
+}
+
+fn bad_table() -> io::Error {
+    invalid("the image has no HATOS partition table; nothing to repair")
+}
+
+fn p4_of(file: &File) -> io::Result<Partition> {
+    let mut sector = [0_u8; 512];
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut sector, 0)?;
+    Ok(decode_mbr(&sector).ok_or_else(bad_table)?[3])
+}
+
+/// Copy partition `part` (`1..=4`) of `image` to the new plain file `out`
+/// (sparse, bounded to the partition).
+///
+/// # Errors
+/// An unknown partition, a missing table, or an I/O error.
+pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()> {
+    let mut sector = [0_u8; 512];
+    std::os::unix::fs::FileExt::read_exact_at(image, &mut sector, 0)?;
+    let parts = decode_mbr(&sector).ok_or_else(bad_table)?;
+    let p = *parts
+        .get(part.wrapping_sub(1))
+        .ok_or_else(|| invalid("partition must be 1 to 4"))?;
+    extract_range(image, &p, out)
+}
+
+/// Copy `p`'s range of `image` to the new plain file `out`.
+///
+/// # Errors
+/// An I/O error or an image shorter than the partition.
+pub fn extract_range(image: &File, p: &Partition, out: &Path) -> io::Result<()> {
+    let target = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(out)?;
+    target.set_len(p.len())?;
+    let available = image.metadata()?.len();
+    if p.end() > available {
+        return Err(invalid(
+            "the image is shorter than its partition table says",
+        ));
+    }
+    copy_range(image, p.offset(), &target, 0, p.len(), ZeroMode::Skip)
+}
+
+/// Staging bookkeeping for cleanup after a failure.
+struct Staging {
+    clone: PathBuf,
+    p4: PathBuf,
+    link: PathBuf,
+    linked: bool,
+    published: bool,
+}
+
+impl Staging {
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.p4);
+        if !self.published {
+            let _ = fs::remove_file(&self.clone);
+            if self.linked {
+                let _ = fs::remove_file(&self.link);
+            }
+        }
+    }
+}
+
+/// Repair, check or roll back `image`; see the module docs.
+///
+/// `run_e2fsck` runs the checker on a plain partition file and returns its
+/// exit status; `fs` performs the publication operations.
+///
+/// # Errors
+/// A held lock, a checker failure (exit 4 or more), a failed verification, or
+/// an I/O error. Nothing is published unless the result is `Ok`.
+pub fn fsck(
+    image: &Path,
+    mode: RepairMode,
+    mut run_e2fsck: impl FnMut(&Path, CheckerMode) -> io::Result<i32>,
+    fs: &mut impl PublishFs,
+) -> io::Result<RepairOutcome> {
+    let pre_fsck = with_suffix(image, ".pre-fsck");
+    let pid = std::process::id();
+    let lock = lock_image(image)?;
+    let mut staging = Staging {
+        clone: with_suffix(image, &format!(".fsck-{pid}")),
+        p4: with_suffix(image, &format!(".fsck-{pid}.p4")),
+        link: with_suffix(image, &format!(".pre-fsck.new-{pid}")),
+        linked: false,
+        published: false,
+    };
+    let result = fsck_locked(
+        image,
+        &pre_fsck,
+        mode,
+        &lock,
+        &mut staging,
+        &mut run_e2fsck,
+        fs,
+    );
+    if !result.as_ref().is_err_and(is_crash) {
+        staging.cleanup();
+    }
+    result
+}
+
+fn fsck_locked(
+    image: &Path,
+    pre_fsck: &Path,
+    mode: RepairMode,
+    lock: &ImageLock,
+    staging: &mut Staging,
+    run_e2fsck: &mut impl FnMut(&Path, CheckerMode) -> io::Result<i32>,
+    fs: &mut impl PublishFs,
+) -> io::Result<RepairOutcome> {
+    // Step 1: stale staging files, then (not for --check) an interrupted publication.
+    remove_stale_staging(image)?;
+    let mut notice = None;
+    if mode == RepairMode::Check {
+        if !pending_links(image)?.is_empty() {
+            notice = Some("interrupted sd-fsck publication pending; run just sd-fsck or just sd-fsck-rollback".to_owned());
+        }
+    } else {
+        finish_interrupted(image, pre_fsck, fs)?;
+    }
+    if mode == RepairMode::Rollback {
+        return rollback(image, pre_fsck, fs);
+    }
+    fs.step_done(1)?;
+
+    // Step 2: clone the image and lock the clone.
+    let original = lock.file();
+    let source_meta = original.metadata()?;
+    let clone_file_handle = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(source_meta.permissions().mode() & 0o777)
+        .open(&staging.clone)?;
+    clone_file(original, &clone_file_handle)?;
+    let clone_lock = lock_image(&staging.clone)?;
+    let clone = clone_lock.file();
+    fs.step_done(2)?;
+
+    // Step 3: p4 as a plain file, checked or repaired there, so no offset or
+    // geometry can reach outside p4.
+    let p4 = p4_of(clone)?;
+    extract_range(clone, &p4, &staging.p4)?;
+    let checker_mode = if mode == RepairMode::Check {
+        CheckerMode::Check
+    } else {
+        CheckerMode::Repair
+    };
+    let exit = run_e2fsck(&staging.p4, checker_mode)?;
+    if mode == RepairMode::Check {
+        return Ok(RepairOutcome::Checked {
+            checker_exit: exit,
+            notice,
+        });
+    }
+    if exit >= 4 {
+        return Err(io::Error::other(format!(
+            "e2fsck exited {exit}; nothing was published and the image is unchanged; run `just sd-fsck --check` to inspect it"
+        )));
+    }
+    fs.step_done(3)?;
+
+    // Step 4: write every block of the repaired copy back into the clone.
+    let repaired = File::open(&staging.p4)?;
+    copy_range(&repaired, 0, clone, p4.offset(), p4.len(), ZeroMode::Punch)?;
+    fs.step_done(4)?;
+
+    // Step 5: verify the clone.
+    extract_range(clone, &p4, &staging.p4)?;
+    let verify = run_e2fsck(&staging.p4, CheckerMode::Check)?;
+    if verify != 0 {
+        return Err(io::Error::other(format!(
+            "the repaired copy still fails e2fsck -fn (exit {verify}); nothing was published"
+        )));
+    }
+    if !ranges_equal(clone, original, 0, p4.offset())? {
+        return Err(io::Error::other(
+            "the repaired clone differs from the image outside partition 4; nothing was published",
+        ));
+    }
+    let id = probe_data(clone, &p4)?;
+    if id.state != VolumeState::Clean {
+        return Err(io::Error::other(
+            "the repaired volume is not marked clean; nothing was published",
+        ));
+    }
+    fs.step_done(5)?;
+
+    // Step 6: publish. An existing `.pre-fsck` is never removed or replaced
+    // before the new image is in place.
+    fs.fsync_file(clone)?;
+    fs.link(image, &staging.link)?;
+    staging.linked = true;
+    if let Err(e) = fs.rename(&staging.clone, image) {
+        let _ = fs.unlink(&staging.link);
+        staging.linked = false;
+        return Err(e);
+    }
+    staging.published = true;
+    fs.rename(&staging.link, pre_fsck).map_err(|e| {
+        if is_crash(&e) {
+            return e;
+        }
+        io::Error::new(
+            e.kind(),
+            format!("the repaired image is published but its rollback is not in place ({e}); the next just sd-fsck or just sd-fsck-rollback finishes it"),
+        )
+    })?;
+    fs.fsync_dir(parent_of(image))?;
+    // Step 7: the locks drop with the handles; the caller removes the `.p4` copy.
+    Ok(RepairOutcome::Repaired { checker_exit: exit })
+}
+
+fn rollback(image: &Path, pre_fsck: &Path, fs: &mut impl PublishFs) -> io::Result<RepairOutcome> {
+    if !pre_fsck.exists() {
+        return Err(invalid(format!(
+            "there is no rollback ({}); run just sd-fsck first",
+            pre_fsck.display()
+        )));
+    }
+    let _kept = lock_image(pre_fsck)?;
+    fs.rename(pre_fsck, image)?;
+    fs.fsync_dir(parent_of(image))?;
+    Ok(RepairOutcome::RolledBack)
+}
+
+/// `fsck` with the real checker and filesystem.
+///
+/// # Errors
+/// As [`fsck`].
+pub fn fsck_real(image: &Path, mode: RepairMode) -> io::Result<RepairOutcome> {
+    fsck(image, mode, real_e2fsck, &mut RealFs)
+}

@@ -1,0 +1,400 @@
+//! ext4 volumes made with the host's `e2fsprogs`, in the one shared HATOS format.
+//!
+//! Every volume is made with `config/mke2fs.conf` pinned through
+//! `MKE2FS_CONFIG` (so the host's `/etc/mke2fs.conf` is never read), the
+//! feature list from `config/ext4-features.conf`, and a staged directory tree
+//! whose ownership and modes are then set exactly with `debugfs`.
+
+use std::{
+    collections::HashSet,
+    fmt::Write as _,
+    fs::{self, File},
+    io,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use crate::{
+    Entry, EntryKind, invalid,
+    probe::{Masks, PartReader},
+};
+use hatos_fsprobe::{Ext4Super, ReadAt, ext4_journal_incompat};
+
+/// The shared feature list, one comma-separated line.
+const FEATURES: &str = include_str!("../../../config/ext4-features.conf");
+/// The pinned mke2fs profile.
+pub const MKE2FS_CONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/mke2fs.conf");
+
+/// Journal size in MiB for the root and data partitions.
+pub const JOURNAL_MIB: u32 = 64;
+/// The exact superblock masks every HATOS volume has.
+pub const EXPECTED_MASKS: (u32, u32, u32) = (0x0c, 0x242, 0x46b);
+
+/// The parameters of an ext4 volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ext4Spec {
+    /// Feature names for `-O none,...`.
+    pub features: Vec<String>,
+    /// Journal size in MiB (`-J size=`).
+    pub journal_mib: u32,
+}
+
+impl Ext4Spec {
+    /// The shared format with a journal of `journal_mib`.
+    #[must_use]
+    pub fn shared(journal_mib: u32) -> Self {
+        Self {
+            features: FEATURES.trim().split(',').map(str::to_owned).collect(),
+            journal_mib,
+        }
+    }
+}
+
+/// A parsed `e2fsprogs` version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2fsVersion {
+    /// Major number.
+    pub major: u32,
+    /// Minor number.
+    pub minor: u32,
+    /// Patch number.
+    pub patch: u32,
+}
+
+const REQUIREMENT: &str =
+    "HATOS needs e2fsprogs 1.47.x (mke2fs, debugfs, e2fsck); install the e2fsprogs package";
+
+/// Parse `mke2fs -V` output such as `mke2fs 1.47.4 (6-Mar-2025)`.
+///
+/// # Errors
+/// Output that is not a 1.47.x version, naming the requirement.
+pub fn parse_version(output: &str) -> io::Result<E2fsVersion> {
+    let version = output
+        .split_whitespace()
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()) && w.contains('.'))
+        .and_then(|w| {
+            let mut it = w.split('.').map(str::parse::<u32>);
+            Some(E2fsVersion {
+                major: it.next()?.ok()?,
+                minor: it.next()?.ok()?,
+                patch: it.next().and_then(Result::ok).unwrap_or(0),
+            })
+        })
+        .ok_or_else(|| {
+            invalid(format!(
+                "cannot read the mke2fs version from {output:?}; {REQUIREMENT}"
+            ))
+        })?;
+    if version.major != 1 || version.minor != 47 {
+        return Err(invalid(format!(
+            "found e2fsprogs {}.{}.{}; {REQUIREMENT}",
+            version.major, version.minor, version.patch
+        )));
+    }
+    Ok(version)
+}
+
+/// Check the installed `mke2fs` through an injected runner of `mke2fs -V`.
+///
+/// # Errors
+/// A missing tool or an unsupported version.
+pub fn check_tools_with(run: impl FnOnce() -> io::Result<String>) -> io::Result<E2fsVersion> {
+    let text = run().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            invalid(format!("mke2fs not found; {REQUIREMENT}"))
+        } else {
+            e
+        }
+    })?;
+    parse_version(&text)
+}
+
+/// Check the installed `mke2fs` (`mke2fs -V` prints to stderr).
+///
+/// # Errors
+/// A missing tool or an unsupported version.
+pub fn check_tools() -> io::Result<E2fsVersion> {
+    check_tools_with(|| {
+        let out = Command::new("mke2fs").arg("-V").output()?;
+        Ok(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    })
+}
+
+/// The exact `mke2fs` command for a volume (not yet run).
+#[must_use]
+pub fn mke2fs_command(
+    spec: &Ext4Spec,
+    out: &Path,
+    bytes: u64,
+    label: &str,
+    stage: Option<&Path>,
+) -> Command {
+    let mut cmd = Command::new("mke2fs");
+    cmd.env("MKE2FS_CONFIG", MKE2FS_CONFIG);
+    cmd.args(["-q", "-F", "-T", "hatos", "-O"]);
+    cmd.arg(format!("none,{}", spec.features.join(",")));
+    cmd.args(["-b", "4096", "-I", "256", "-J"]);
+    cmd.arg(format!("size={}", spec.journal_mib));
+    cmd.args([
+        "-E",
+        "lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0",
+        "-L",
+        label,
+    ]);
+    if let Some(stage) = stage {
+        cmd.arg("-d").arg(stage);
+    }
+    cmd.arg(out);
+    cmd.arg(format!("{}k", bytes / 1024));
+    cmd
+}
+
+fn run(mut cmd: Command, what: &str) -> io::Result<Output> {
+    let output = cmd.output().map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            invalid(format!("{what} not found; {REQUIREMENT}"))
+        } else {
+            e
+        }
+    })?;
+    Ok(output)
+}
+
+/// Copy `entries` into `dir`, refusing any path that passes through a staged symlink.
+///
+/// # Errors
+/// A path through a symlink, or an I/O error.
+pub fn stage_entries(entries: &[Entry], dir: &Path) -> io::Result<()> {
+    let mut links: HashSet<PathBuf> = HashSet::new();
+    for entry in entries {
+        if entry.path.ancestors().skip(1).any(|a| links.contains(a)) {
+            return Err(invalid(format!(
+                "entry /{} passes through a symbolic link",
+                entry.path.display()
+            )));
+        }
+        let target = dir.join(&entry.path);
+        match &entry.kind {
+            EntryKind::Dir => fs::create_dir_all(&target)?,
+            EntryKind::File(source) => {
+                fs::copy(source, &target)
+                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", source.display())))?;
+            }
+            EntryKind::Symlink(to) => {
+                symlink(to, &target)?;
+                links.insert(entry.path.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn type_bits(kind: &EntryKind) -> u32 {
+    match kind {
+        EntryKind::Dir => 0o040_000,
+        EntryKind::File(_) => 0o100_000,
+        EntryKind::Symlink(_) => 0o120_000,
+    }
+}
+
+fn debugfs_path(entry: &Entry) -> io::Result<String> {
+    let text = format!("/{}", entry.path.display());
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
+    {
+        return Err(invalid(format!(
+            "path {text:?} contains characters debugfs cannot take"
+        )));
+    }
+    Ok(text)
+}
+
+/// Build the volume at `out` (`bytes` long) from `entries`, label `label`.
+///
+/// Stages the tree under a temporary directory next to `out` (never `/tmp`),
+/// runs `mke2fs -d`, then sets every entry's mode and ownership with `debugfs`
+/// (the staged files belong to the host user) and verifies the result.
+///
+/// # Errors
+/// A missing tool, a failing command, an unstageable entry, or a volume that
+/// does not match `entries`.
+pub fn make_ext4(
+    entries: &[Entry],
+    out: &Path,
+    bytes: u64,
+    label: &str,
+    journal_mib: u32,
+) -> io::Result<()> {
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage = tempfile::Builder::new()
+        .prefix(".hatos-stage-")
+        .tempdir_in(parent)?;
+    stage_entries(entries, stage.path())?;
+    File::create(out)?.set_len(bytes)?;
+    let spec = Ext4Spec::shared(journal_mib);
+    let output = run(
+        mke2fs_command(&spec, out, bytes, label, Some(stage.path())),
+        "mke2fs",
+    )?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "mke2fs failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let mut script =
+        String::from("sif / mode 040755\nsif / uid 0\nsif / gid 0\nea_rm / security.selinux\n");
+    for entry in entries {
+        let path = debugfs_path(entry)?;
+        let _ = writeln!(
+            script,
+            "sif {path} mode 0{:o}",
+            type_bits(&entry.kind) | entry.mode
+        );
+        let _ = writeln!(script, "sif {path} uid {}", entry.uid);
+        let _ = writeln!(script, "sif {path} gid {}", entry.gid);
+        let _ = writeln!(script, "ea_rm {path} security.selinux");
+    }
+    let script_path = parent.join(format!(".hatos-debugfs-{}.script", std::process::id()));
+    fs::write(&script_path, script)?;
+    let result = run_debugfs(&["-w", "-f"], &script_path, out);
+    let _ = fs::remove_file(&script_path);
+    result?;
+    verify_ext4(entries, out)
+}
+
+fn run_debugfs(flags: &[&str], script: &Path, image: &Path) -> io::Result<String> {
+    let mut cmd = Command::new("debugfs");
+    cmd.args(flags).arg(script).arg(image);
+    let output = run(cmd, "debugfs")?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "debugfs failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// Check every entry of `entries` in the ext4 volume at `image` with `debugfs
+/// stat`: type, owner, group, mode and (short) symlink target.
+///
+/// `debugfs` exits 0 even when a command fails, so the combined output is parsed.
+///
+/// # Errors
+/// The first mismatch, naming the path.
+pub fn verify_ext4(entries: &[Entry], image: &Path) -> io::Result<()> {
+    let mut script = String::new();
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = debugfs_path(entry)?;
+        let _ = writeln!(script, "stat {path}");
+        paths.push(path);
+    }
+    let script_path = image.with_extension(format!("verify-{}.script", std::process::id()));
+    fs::write(&script_path, script)?;
+    let text = run_debugfs(&["-f"], &script_path, image);
+    let _ = fs::remove_file(&script_path);
+    let text = text?;
+    for (entry, path) in entries.iter().zip(&paths) {
+        let marker = format!("debugfs: stat {path}\n");
+        let start = text
+            .find(&marker)
+            .ok_or_else(|| io::Error::other(format!("debugfs gave no answer for {path}")))?;
+        let block = &text[start + marker.len()..];
+        let block = block.find("\ndebugfs: ").map_or(block, |end| &block[..end]);
+        verify_block(entry, path, block)?;
+    }
+    Ok(())
+}
+
+fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    let at = block.find(key)? + key.len();
+    block[at..].split_whitespace().next()
+}
+
+fn verify_block(entry: &Entry, path: &str, block: &str) -> io::Result<()> {
+    let fail =
+        |what: &str| io::Error::other(format!("ext4 verification failed for {path}: {what}"));
+    if block.contains("File not found") {
+        return Err(fail("missing"));
+    }
+    let kind = field(block, "Type:").ok_or_else(|| fail("no type"))?;
+    let expected = match entry.kind {
+        EntryKind::Dir => "directory",
+        EntryKind::File(_) => "regular",
+        EntryKind::Symlink(_) => "symlink",
+    };
+    if kind != expected {
+        return Err(fail(&format!("type {kind}, expected {expected}")));
+    }
+    let mode = field(block, "Mode:")
+        .and_then(|m| u32::from_str_radix(m, 8).ok())
+        .ok_or_else(|| fail("no mode"))?;
+    if mode != entry.mode {
+        return Err(fail(&format!("mode {mode:o}, expected {:o}", entry.mode)));
+    }
+    let uid: u32 = field(block, "User:")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| fail("no owner"))?;
+    let gid: u32 = field(block, "Group:")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| fail("no group"))?;
+    if (uid, gid) != (entry.uid, entry.gid) {
+        return Err(fail(&format!(
+            "owner {uid}:{gid}, expected {}:{}",
+            entry.uid, entry.gid
+        )));
+    }
+    if let EntryKind::Symlink(to) = &entry.kind
+        && let Some(at) = block.find("Fast link dest: \"")
+    {
+        let rest = &block[at + "Fast link dest: \"".len()..];
+        let dest = rest.split('"').next().unwrap_or_default();
+        if dest != to {
+            return Err(fail(&format!("link target {dest:?}, expected {to:?}")));
+        }
+    }
+    Ok(())
+}
+
+/// The feature and journal masks of the ext4 volume that starts at byte 0 of `path`.
+///
+/// # Errors
+/// A non-ext4 file or an unreadable journal.
+pub fn read_masks(path: &Path) -> io::Result<Masks> {
+    let file = File::open(path)?;
+    let len = file.metadata()?.len();
+    read_masks_at(&file, 0, len)
+}
+
+/// The masks of the ext4 volume at `[offset, offset + len)` of `file`, through `hatos-fsprobe`.
+///
+/// # Errors
+/// A non-ext4 range or an unreadable journal.
+pub fn read_masks_at(file: &File, offset: u64, len: u64) -> io::Result<Masks> {
+    let mut dev = PartReader { file, offset, len };
+    let mut raw = [0_u8; 1024];
+    dev.read_exact_at_offset(&mut raw, 1024)?;
+    let sb = Ext4Super::parse(&raw).map_err(io::Error::other)?;
+    let journal_incompat = ext4_journal_incompat(&mut dev, &sb).map_err(io::Error::other)?;
+    Ok(Masks {
+        compat: sb.compat,
+        incompat: sb.incompat,
+        ro_compat: sb.ro_compat,
+        journal_incompat,
+    })
+}
