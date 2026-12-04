@@ -1,3 +1,5 @@
+mod icons;
 pub mod state;
-#[expect(unused_imports, reason = "consumed by the Iced cut-over")]
+mod style;
+pub mod view;
 pub use state::*;

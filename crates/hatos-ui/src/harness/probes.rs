@@ -107,6 +107,13 @@ pub fn probes(mode: &str, snapshot: &Snapshot) -> Vec<Probe> {
     }
     result
 }
+// A fractional thumb edge can blend its fill with the track for one scanline.
+fn scrollbar_transition(color: u16) -> bool {
+    [0xf800, 0x07e0, 0x001f]
+        .into_iter()
+        .all(|mask| ((TRACK & mask)..=(MINT & mask)).contains(&(color & mask)))
+}
+
 fn launcher_probes(add: &mut impl FnMut(&'static str, Rect, Expect), snapshot: &Snapshot) {
     let names = ["tile 0", "tile 1", "tile 2", "tile 3", "tile 4", "tile 5"];
     for (index, name) in names.into_iter().enumerate() {
@@ -219,7 +226,7 @@ pub fn check(frame: &Frame, probes: &[Probe]) -> Vec<String> {
                                 } else if offset >= thumb + 4 {
                                     color == TRACK
                                 } else {
-                                    color == MINT || color == TRACK
+                                    scrollbar_transition(color)
                                 }
                             })
                         })

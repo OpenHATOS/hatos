@@ -102,12 +102,14 @@ impl State {
         }
     }
 }
+#[derive(Clone)]
 pub enum Direction {
     Up,
     Down,
     Left,
     Right,
 }
+#[derive(Clone)]
 pub enum Message {
     Launch(&'static str),
     Select(usize),

@@ -215,7 +215,7 @@ fn inactive_timer_pumping_resumes_on_activation() {
 #[cfg(test)]
 mod scenarios;
 
-mod probes;
+pub(crate) mod probes;
 mod snapshots;
 
 #[test]

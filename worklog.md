@@ -1420,3 +1420,9 @@ Verification: the guest feature tree has only `wayland-backend/default`, the joi
 Added an independent Iced UI state model and pure message-to-effect transitions. Launcher entries come from the existing application catalog; navigation clamps to the actual entry count. Note edits report UTF-8 byte lengths, and browse requests preserve their input while rejecting a second request during a search. Launch, file browsing, and serial work remain outside the update function. The live guest still uses Slint; this state layer is not wired into its session yet.
 
 Verification: all 11 state tests failed against the initial placeholders and passed after implementation. `just check` passed, including the userspace and kernel checks. No new QEMU run was needed for this unwired state layer; the prior Task 7 QEMU GUI smoke covered the unchanged guest path.
+
+### 2026-12-04 — Iced state review and headless views
+
+- Reviewed the Iced state and update commit independently. The merge retained both worklog histories, and `just check` passed on the merged tree.
+- Rendered all seven roles with Iced and ran the existing geometry and colour probes. The Iced scrollbar blends one scanline where its fractional thumb edge meets the track, so the probe allows the blended colour only near the transition. Solid regions still require the exact RGB565 colours.
+- The Notes editor produced no damage when the same layout drew a second time. The guest shell still needs to skip idle relayouts. The UI suite passed 147 tests, and the package passed Clippy with warnings denied.

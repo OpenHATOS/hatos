@@ -1,7 +1,7 @@
 mod env;
 #[cfg(test)]
 mod harness;
-#[expect(dead_code, reason = "wired in by the Iced cut-over")]
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in by the Iced cut-over"))]
 mod render;
 #[expect(dead_code, reason = "wired in by the Iced cut-over")]
 mod ui;
