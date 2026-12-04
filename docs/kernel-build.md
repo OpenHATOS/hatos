@@ -368,7 +368,8 @@ Material limits of the current Rust kernel compared to Linux:
   `config/units/` still spawn as `UID = 0`.
 - During a moving `mremap`, growth frames and the page tables for every
   destination leaf are allocated first; a frame or table allocation failure
-  returns `ENOMEM` before any destination leaf is visible, freeing those frames
+  returns `ENOMEM` before any new destination leaf is staged or any existing
+  destination leaf (at an occupied fixed destination) is replaced, freeing those frames
   and any table the preflight left empty. Destination leaves are then staged
   before the move commits: sibling threads can observe them, writes through
   copied leaves modify the same source frames, and fixed destinations can

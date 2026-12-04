@@ -1270,7 +1270,8 @@ mod content_cache_budget_tests {
         assert!(open_confined(root.path(), Path::new("../file"), false).is_err());
     }
 
-    // HATOS: Followed opens also stay below the root: no `..`, absolute or empty paths.
+    // HATOS: Invalid relative paths (`..`, leading `.`, absolute, empty) are rejected
+    // with symlink following enabled or disabled.
     #[test]
     fn confined_open_rejects_non_relative_paths_when_following() {
         let parent = tempfile::tempdir().unwrap();
