@@ -42,7 +42,8 @@ publish = false
 workspace = true
 ```
 
-The root's wildcard membership discovers this directory. Confirm it with
+The `publish = false` setting is required for new HATOS-owned crates and exempts
+them from the dependency licence gate. The root's wildcard membership discovers this directory. Confirm it with
 `cargo metadata --no-deps --format-version 1`; do not add a second `[workspace]`
 table to the new crate.
 

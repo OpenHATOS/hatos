@@ -30,8 +30,12 @@ boot-gui:
 boot-gui-rust:
     python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
 
-# Format, lint, test, and document both the userspace workspace and the Rust kernel workspace.
-check: check-userspace check-kernel
+# Check userspace, kernel, and dependency licences.
+check: check-userspace check-kernel check-licenses
+
+# Check dependency licence policy and its positive and negative fixtures.
+check-licenses:
+    ./scripts/check-licenses.sh
 
 # Format, lint, test, and document the userspace workspace crates.
 check-userspace:

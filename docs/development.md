@@ -4,15 +4,22 @@
 
 ## Repository conventions
 
-Read [AGENTS.md](../AGENTS.md) before changing the project. Stay on `main` until
-the owner requests otherwise. Make changes concrete, verify that they build and
+Read [AGENTS.md](../AGENTS.md) before changing the project. Work on a topic branch. Make changes concrete, verify that they build and
 run, update affected documentation, and commit the completed work. Pushing is a
 separate operation; local commits do not automatically publish to GitHub.
 
 The root [Cargo.toml](../Cargo.toml) is a virtual workspace with `crates/*`
 membership and resolver 3. Crates inherit version, Edition 2024, minimum Rust
 version, license, repository URL, and lint configuration. Keep `Cargo.lock`
-committed. Existing build and verification recipes use `--locked`.
+committed. Existing build and verification recipes use `--locked`. New
+HATOS-owned crates must set `publish = false`.
+
+Run `just check-licenses` to check dependencies against [deny.toml](../deny.toml);
+it is also part of `just check` and requires `cargo-deny`. The allow-list covers
+GPLv2, MIT, Apache, BSD, and other listed permissive or weak-copyleft licences.
+The GPLv3 family is excluded by owner policy; current Slint dependencies have
+temporary exceptions until the planned migration removes them. Cargo-deny
+exempts private crates (`publish = false`), not publishable third-party crates.
 
 The release profile defaults to size optimization, LTO, one codegen unit, symbol
 stripping, overflow checks, and abort-on-panic. The UI, compositor, and Slint
