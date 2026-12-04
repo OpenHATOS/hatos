@@ -593,9 +593,11 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
         }
         if is_subthread {
             task.state = TaskState::Dead;
-        } else if group_killed {
+        } else if group_killed && matches!(task.state, TaskState::Zombie(_)) {
             // A sibling's group exit already published this leader's status.
         } else {
+            // Also when a marked leader lost `Zombie` (exec/scheduling races, #39):
+            // the final exit must always leave the leader waitable.
             notify_parent = Some(task.ppid);
             task.state = TaskState::Zombie(wait_status);
         }
