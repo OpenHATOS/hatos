@@ -38,6 +38,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-sdroot-interchange` | Yes (both kernels) | Checks Rust replay of a Linux-volume revoke and Linux replay of an outstanding Rust commit |
 | `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
 | `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
+| `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
 | `just smoke-linux-root-handoff` | Yes (Linux) | Checks read-only SD root handoff and recovery console after failed preflight |
 | `just smoke-linux-sd-persistence` | Yes (Linux) | Checks journal recovery after a hard stop, data across image rebuild, and a graphical session without data |

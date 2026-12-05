@@ -190,6 +190,7 @@ just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
 just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
 just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
 just smoke-forwarding            # Linux QEMU mutual-TLS syslog smoke test
+just smoke-forwarding-sdroot     # Verify SD preflight and storage teardown in the forwarded journal
 just bench-ui                    # Linux QEMU multi-app performance measurements
 just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```

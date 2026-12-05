@@ -208,6 +208,11 @@ smoke-forwarding: build-linux
     cargo build --locked --release -p hatos-logd
     python3 scripts/smoke-forwarding.py
 
+# Check forwarding of SD-root preflight and storage teardown (Linux QEMU).
+smoke-forwarding-sdroot:
+    cargo build --locked --release -p hatos-logd
+    python3 scripts/smoke-forwarding.py --sdroot
+
 # Format, lint, test, and document the Rust kernel workspace.
 check-kernel:
     cargo fmt --manifest-path kernel/Cargo.toml --check
