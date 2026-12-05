@@ -407,7 +407,8 @@ include:
   orphan chain. Unlinked open inodes survive until the last release. Host
   tests check finished images with e2fsprogs and recover namespace changes
   after interrupted commits. Guest mounts remain read-only while VFS
-  integration is pending.
+  integration is pending. A failed ordered file or symlink data write
+  disables further mutations and is reported by sync.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
