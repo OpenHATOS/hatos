@@ -2138,3 +2138,10 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
 - Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
 - The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.
+
+### 2026-12-04 — hatos-logd forwards logs to OpenObserve
+
+- Added `crates/hatos-logd/src/forward.rs`: after each batch commits to SQLite, a bounded queue hands it to a sender thread that posts JSON to `/api/default/hatos_logs/_json` with the OpenObserve credentials. Failures drop the batch and log once per streak; ingestion never waits. `_timestamp` is receive time because guest clocks (a stale Pi) can be wrong.
+- Tests use a fake upstream (path, Basic auth, body fields), an unreachable upstream (1000 sends in under 2 s), and the credentials parser. `cargo nextest -p hatos-logd` 49 passed.
+- Live check on Kudzu: reinstalled with `HATOS_LOGD_BIND=0.0.0.0:6514 just journal-install` (rerunning without it would drop the LAN bind), sent one mutual-TLS probe record, and found it in `hatos_logs` via `type=logs`.
+- Not done: a guest forwarding through it, MCP log tools, the Pi (another session is using it, so no deploy).

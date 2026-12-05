@@ -214,6 +214,23 @@ and `HATOS_LOGD_EXTRA_IPS` when installing:
 HATOS_LOGD_BIND=0.0.0.0:6514 HATOS_LOGD_EXTRA_IPS=192.168.1.199 just journal-install
 ```
 
+### Forward logs to OpenObserve
+
+When `~/.config/hatos-openobserve/credentials.env` exists (`just telemetry-install`),
+`hatos-logd` also posts every committed batch to the local OpenObserve stream
+`hatos_logs` (`POST /api/default/hatos_logs/_json`, search with `type=logs`). SQLite and
+the archives stay the durable store. A background thread behind a bounded queue (256
+batches) does the posting; when OpenObserve is down or slow the batch is dropped, one
+line is logged per failure streak, and ingestion is never delayed. Fields: `_timestamp`
+(receive time, microseconds, because guest clocks can be wrong), `guest_timestamp`,
+`host_name`, `unit`, `pid`, `kind`, `message`, `sequence`. Set
+`HATOS_LOGD_OPENOBSERVE=off` to disable; `HATOS_OTEL_UPSTREAM`, `HATOS_OTEL_ORG` and
+`HATOS_OTEL_CREDENTIALS` override the target. The startup line says
+`OpenObserve log forwarding on|off`. Limits: dropped batches are not retried or replayed;
+a record re-sent after a reconnect (SQLite ignores the duplicate) is forwarded again; the
+MCP endpoint has no log tool yet. Verified with a probe record on the host; no guest
+(QEMU or Pi) has forwarded through it yet.
+
 That writes a `hatos-logd.service.d/listen.conf` systemd drop-in and adds the
 extra IP(s) to `server.pem`'s Subject Alternative Name list while keeping
 `127.0.0.1`, `10.0.2.2`, and strict mutual-TLS client certificate verification.

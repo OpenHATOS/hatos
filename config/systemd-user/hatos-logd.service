@@ -1,5 +1,6 @@
 [Unit]
 Description=HATOS TLS syslog collector
+After=hatos-openobserve.service
 
 [Service]
 ExecStart=%h/.local/bin/hatos-logd %E/hatos-logd/tls %S/hatos-logd

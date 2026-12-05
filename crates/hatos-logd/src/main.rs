@@ -1,4 +1,5 @@
 //! Local authenticated syslog receiver with SQLite search and compressed archives.
+mod forward;
 mod store;
 
 use hatos_syslog::{
@@ -120,7 +121,12 @@ fn acknowledges(received: &Received) -> bool {
             }))
 }
 
-fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> Result<()> {
+fn receive(
+    socket: TcpStream,
+    tls: Arc<ServerConfig>,
+    store: &Mutex<Store>,
+    forwarder: Option<&forward::Forwarder>,
+) -> Result<()> {
     socket.set_read_timeout(Some(TIMEOUT))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
     let raw = Cell::new(0);
@@ -130,7 +136,11 @@ fn receive(socket: TcpStream, tls: Arc<ServerConfig>, store: &Mutex<Store>) -> R
     };
     let mut stream = StreamOwned::new(ServerConnection::new(tls)?, transport);
     let received = receive_frames_raw(&mut stream, &raw, |batch| {
-        store.lock().expect("store available").insert(batch)
+        store.lock().expect("store available").insert(batch)?;
+        if let Some(forwarder) = forwarder {
+            forwarder.send(store::now(), batch);
+        }
+        Ok(())
     })?;
     if acknowledges(&received) {
         stream.conn.send_close_notify();
@@ -184,6 +194,13 @@ fn run() -> Result<()> {
     let mut database = Store::open(&state)?;
     database.maintain()?;
     let store = Arc::new(Mutex::new(database));
+    let forwarder = forward::Target::from_env()
+        .map(forward::Forwarder::start)
+        .transpose()?;
+    eprintln!(
+        "OpenObserve log forwarding {}",
+        if forwarder.is_some() { "on" } else { "off" }
+    );
     let listener = TcpListener::bind(listen)?;
     listener.set_nonblocking(true)?;
     eprintln!("Listening for syslog TLS on {}", listener.local_addr()?);
@@ -201,8 +218,9 @@ fn run() -> Result<()> {
             Ok((socket, peer)) if clients.len() < CONNECTIONS => {
                 let tls = Arc::clone(&tls);
                 let store = Arc::clone(&store);
+                let forwarder = forwarder.clone();
                 clients.push(thread::Builder::new().spawn(move || {
-                    if let Err(error) = receive(socket, tls, &store) {
+                    if let Err(error) = receive(socket, tls, &store, forwarder.as_ref()) {
                         eprintln!("hatos-logd {peer}: {error}");
                     }
                 })?);

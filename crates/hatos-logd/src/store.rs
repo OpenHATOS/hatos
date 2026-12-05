@@ -224,7 +224,7 @@ impl Store {
     }
 }
 
-fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
+pub(crate) fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
     let wire = String::from_utf8_lossy(frame);
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid RFC 5424 syslog header");
     let mut fields = wire.splitn(7, ' ');
@@ -273,14 +273,14 @@ fn parse(frame: &[u8]) -> io::Result<ParsedFrame> {
     })
 }
 
-struct ParsedFrame {
-    timestamp: String,
-    host: String,
-    unit: String,
-    pid: String,
-    kind: String,
-    message: String,
-    sequence: Option<u32>,
+pub(crate) struct ParsedFrame {
+    pub(crate) timestamp: String,
+    pub(crate) host: String,
+    pub(crate) unit: String,
+    pub(crate) pid: String,
+    pub(crate) kind: String,
+    pub(crate) message: String,
+    pub(crate) sequence: Option<u32>,
 }
 
 fn split_data(rest: &str) -> Option<(&str, &str)> {

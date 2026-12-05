@@ -2813,12 +2813,14 @@ dependencies = [
 name = "hatos-logd"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "hatos-syslog",
  "proptest",
  "rusqlite",
  "serde_json",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
