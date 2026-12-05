@@ -103,7 +103,7 @@ LIST
 fi
 
 python3 scripts/sd-root-manifest.py rust
-python3 scripts/sd-boot-manifest.py "$root/build/initramfs.list" "$out/initramfs-boot.list"
+python3 scripts/sd-boot-manifest.py rust
 python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 

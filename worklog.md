@@ -2361,3 +2361,10 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - SonarCloud continued to flag the SSH argument construction after the bench host was restricted to an IPv4 address. The rule is suppressed for that file alone. The remote commands come from literals and a hexadecimal nonce.
 
 - A local check reproduced the coverage directory mismatch. The workflow now uses the default report directory for both the instrumented CLI and nextest. A benign CLI invocation produced a nonzero execution count on the card-open line in the combined LCOV report.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Fixed paths for the boot manifest generator
+
+- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
+- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.

@@ -73,7 +73,7 @@ file /etc/hatos/syslog/client.key $tls/client.key 600 0 0
 LIST
 fi
 python3 scripts/sd-root-manifest.py linux
-python3 scripts/sd-boot-manifest.py "$root/build/initramfs.list" "$out/initramfs-boot.list"
+python3 scripts/sd-boot-manifest.py linux
 python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs-test.cpio"
 cp config/qemu-pi3.config "$out/seed.config"
