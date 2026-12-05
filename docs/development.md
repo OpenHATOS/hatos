@@ -20,6 +20,12 @@ GPLv2, MIT, Apache, BSD, and other listed permissive or weak-copyleft licences.
 The licence policy excludes the GPLv3 family. Cargo-deny exempts private
 HATOS crates (`publish = false`).
 
+The userspace workspace and the standalone firmware tools (`tools/`) are
+`MIT OR Apache-2.0`; the kernel workspace (`kernel/Cargo.toml`) is
+`GPL-2.0-or-later`. New userspace crates should inherit the workspace licence
+(`license.workspace = true`) rather than set their own. Vendored forks keep
+their upstream licence and say so in their `Cargo.toml`.
+
 The release profile defaults to size optimization, LTO, one codegen unit, symbol
 stripping, overflow checks, and abort-on-panic. The UI, compositor, and Iced tiny-skia
 software renderer override optimization to level 3 for latency. A guest panic is not a recovery
