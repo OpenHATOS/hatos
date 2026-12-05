@@ -19,6 +19,21 @@ writable and snapshot drives. The QEMU CI job fetches the pinned Linux
 revision and retries through the stable maintainer's GitHub mirror if
 kernel.org fails.
 
+Run `just smoke-sdroot-faults` and
+`HATOS_KERNEL=linux just smoke-sdroot-faults` to test the same storage faults
+on both kernels. The smoke checks console and SSH access with p4 absent after
+a recorded filesystem error, a torn ext4 superblock, and a volume that
+claims to exceed its partition. It repairs the first two cases with
+`sd-fsck` and checks that the original data survives. For the oversized
+volume it resets the disposable image and checks the new filesystem.
+
+Run `just smoke-sdroot-preflight` and
+`HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
+with a missing `/sbin/init`, a malformed console unit, or a truncated
+`hatos-console` executable. The launcher checks the image generation as
+usual. Each boot must report the failed preflight, answer a command on the
+initramfs recovery console, and power off without switching root.
+
 `just smoke-sdroot-interchange` writes two files while booted under
 Linux. The host builds two committed journal transactions and revokes one
 of their writes. The smoke verifies that rebuilding for Rust preserved the

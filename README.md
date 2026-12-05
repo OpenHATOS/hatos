@@ -142,6 +142,9 @@ partition. The default image is `build/hatos-sd.img`. Use `just sd-image-linux`
 and `just boot-linux` to boot the same image with the upstream Linux kernel.
 See the [storage guide](docs/storage.md) for recovery and maintenance.
 
+`just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
+`just smoke-sdroot-preflight` checks the initramfs recovery console with incomplete or invalid SD roots.
+
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
