@@ -408,7 +408,9 @@ include:
   tests check finished images with e2fsprogs and recover namespace changes
   after interrupted commits. Guest mounts remain read-only while VFS
   integration is pending. A failed ordered file or symlink data write
-  disables further mutations and is reported by sync.
+  disables further mutations and is reported by sync. Allocation bitmap
+  checksums use the volume CRC32C seed. Group descriptor checksums also
+  include the group number.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
