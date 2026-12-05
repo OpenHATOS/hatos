@@ -84,7 +84,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let mut state = super::le16(&raw, 0x3a);
         let mut incompat = le32(&raw, INCOMPAT);
         if dirty {
-            state &= !1;
+            // The journal needs-recovery feature marks a live mount. Linux
+            // preserves EXT4_VALID_FS across writable journaled mounts.
             incompat |= features::INCOMPAT_RECOVER;
         } else {
             state |= 1;

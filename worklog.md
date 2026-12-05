@@ -2172,3 +2172,8 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 
 - Started Rust swap support by exposing the existing swap probe to no-std callers. The parser reads the 4 KiB little-endian version 1 header, including the last page, UUID, label, and bad-page table. It rejects an empty swap area, a table that extends into the signature, and bad-page indexes outside the area. The caller can compare the declared byte length against its opened partition.
 - Verified the parser against a real `mkswap` volume and malformed headers. The same validation now runs during guest label lookup. The Rust kernel still needs partition activation, page-out, page-in, and reclaim before the header can be used for swap.
+
+### 2026-12-04 — Linux recovers the same card after a Rust hard stop
+
+- Linux replayed the Rust-written data journal and verified payloads on all four binds, but the host still reported the volume as unchecked after Linux cleanly unmounted it. Rust had cleared `EXT4_VALID_FS` when setting the journal recovery bit. Linux preserves that flag on writable journaled mounts and restores the incoming state on clean unmount.
+- Rust now preserves the validation flag while making the journal recovery bit durable. The repeat run hard-stopped Rust, booted Linux from the same image, confirmed journal replay and all four payloads, and powered off. The host reported p4 clean and e2fsck exit 0. A subsequent Rust boot verified all payloads again. The kernel fixture now checks both superblock bits after a simulated hard stop.
