@@ -2328,3 +2328,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Added `sd-flash-plan`, `sd-flash`, and `sd-verify`. The plan only issues a token for a matching, unused card. The writer validates the media again through its exclusive descriptor, checks the staged firmware and the clean source filesystems, zeroes sparse image holes, and writes a new MBR disk identifier. After partition refresh it verifies the bounded readback and publishes a private fingerprint record. The loop self-test runs in advisory CI and uses its own source, target and state directory.
 - The image and filesystem suites passed 185 tests, including a synthetic Pi image checked by dosfstools and e2fsprogs, protection of bytes outside the write boundary, mismatch refusals, and the record round trip. The Python suite passed 25 tests. A socket-based UART firmware fixture checked both uploads and their CRCs after the on-disk kernel file changed.
 - Added the Pi bench check for the flashed generation, read-only root, four persistent binds and swap across reboot, with clean serial shutdown confirmation. No real card was unmounted or written. Staging the physical image requires the owner's Pi firmware directory.
+
+### 2026-12-04 — Loop-device flash and serial staging verified
+
+- The advisory CI job for PR #68 exercised the real Linux block-device open, flash, record and full readback on a disposable loop device. It passed. The physical card remains untouched.
+- `just smoke-uartboot` passed in QEMU after the serial protocol split. A separate build using synthetic Pi firmware produced a 30,576,024-byte generation-matched `Image-sdroot` for the UART variant.
+- `just check` and `just coverage` passed locally. Workspace line coverage was 79.66% (53,805 of 67,540 instrumented lines). The initial hosted check found two assertions that the CI Clippy configuration requires to use equality. Those tests now report unexpected output on failure.

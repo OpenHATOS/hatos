@@ -287,7 +287,7 @@ mod tests {
                 .to_string()
                 .contains("no recorded or owner-approved fingerprint")
         );
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
     }
 
     #[test]
@@ -333,6 +333,6 @@ mod tests {
                 .to_string()
                 .contains("cannot override a recorded card")
         );
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
     }
 }
