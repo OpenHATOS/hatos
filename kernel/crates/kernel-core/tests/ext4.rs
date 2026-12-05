@@ -739,6 +739,9 @@ fn journal_ring_and_transaction_ids_wrap_independently() {
     }
 }
 
+#[path = "ext4/journal_write.rs"]
+mod journal_write;
+
 #[test]
 fn refuses_unsupported_tags_in_a_committed_descriptor_before_replay() {
     let fixture = Fixture::new();
