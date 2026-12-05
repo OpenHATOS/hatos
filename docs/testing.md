@@ -27,6 +27,12 @@ claims to exceed its partition. It repairs the first two cases with
 `sd-fsck` and checks that the original data survives. For the oversized
 volume it resets the disposable image and checks the new filesystem.
 
+Run `just smoke-sdroot-degraded-gui` and
+`HATOS_KERNEL=linux just smoke-sdroot-degraded-gui` to test the graphical
+target with a recorded p4 error. The test checks the launcher warning and
+uses SSH to verify that p4 is absent from the mount table. QEMU USB keyboard
+input opens the graphical Console and requests a clean guest poweroff.
+
 Run `just smoke-sdroot-preflight` and
 `HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
 with a missing `/sbin/init`, a malformed console unit, or a truncated
@@ -822,7 +828,14 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
-Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the send path and TLS session have guest evidence only from `just smoke-forwarding` with ordinary entries. The largest-frame host test does not show collector ingestion.
+`just smoke-forwarding-sdroot` uses the same TLS and archive checks with a
+disposable image booted through `just boot-linux`. The collector must receive
+the initramfs preflight entry before each boot event. Clean storage teardown
+must arrive before the corresponding reboot and shutdown completion events.
+The reboot must create a distinct boot identity. Diagnostic logs use the
+`build/forwarding-sdroot-` prefix.
+
+Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the forwarding smokes exercise the send path and TLS session with ordinary entries. The largest-frame host test does not show collector ingestion.
 
 Host syslog tests check the production boot hostname formatter with fixed identifiers.
 The collector deduplication regression uses that production formatter and inserts

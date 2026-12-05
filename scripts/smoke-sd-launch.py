@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Exercise the standard SD image and boot recipes on both kernels."""
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
 import socket
 import subprocess
 import tempfile
+import time
 
-from hatos_launch import IMAGE_TOOL, artifacts as kernel_artifacts
+from hatos_launch import (
+    IMAGE_TOOL, artifacts as kernel_artifacts, build_lock, checked_generation,
+    qemu_command, qmp_request, wait_for_qemu,
+)
 from rust_smoke_common import read_until
 from smoke_common import ssh_base, wait_ready
 
@@ -231,6 +236,88 @@ def root_preflight(kernel, image, env, artifacts, run):
         print(f"PASS [{kernel}]: {name} was refused before switching root", flush=True)
 
 
+def graphical_storage_failure(kernel, image, env, artifacts, run):
+    run(f"sd-image-{kernel}")
+    subprocess.run([
+        *IMAGE_TOOL, "corrupt-for-test", "--image", image, "--part", "4", "--error-state",
+    ], cwd=ROOT, check=True, timeout=120)
+
+    monitor = image.with_suffix(".qmp")
+    log = bytearray()
+    with build_lock(False):
+        generation = checked_generation(kernel, image)
+        args = qemu_command(kernel, image, generation, env["HATOS_SSH_PORT"], True, None)
+        args[args.index("-append") + 1] = args[args.index("-append") + 1].replace("console=tty1", "console=ttyAMA0,115200")
+        args[args.index("-display") + 1] = "none"
+        args[args.index("-serial") + 1] = "stdio"
+        args.remove("-daemonize")
+        args.extend(("-qmp", f"unix:{monitor},server=on,wait=off"))
+        guest = subprocess.Popen(
+            args, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        try:
+            wait_for_qemu(guest, monitor, False)
+        except BaseException:
+            guest.kill()
+            guest.communicate()
+            raise
+
+    keyboard = b"HATOS USB Keyboard" if kernel == "rust" else b"QEMU QEMU USB Keyboard"
+    with guest:
+        try:
+            for marker in (
+                f"HATOS generation {generation}\r\n".encode(),
+                b"HATOS PID 1 running from switched root",
+                b"storage.service failed; graphical.target continues degraded",
+                b"WAYLAND FRAME PRESENTED", b"APP FOCUS: launcher",
+                b"launcher: degraded banner (storage.service)",
+                b"INPUT DEVICE READY: " + keyboard,
+            ):
+                read_until(guest, log, marker, timeout=120)
+            shell = guest_shell(guest, env)
+            mounts = shell("/bin/cat /proc/self/mountinfo")
+            if any(line.split()[2] == "179:4" for line in mounts.splitlines()):
+                raise RuntimeError("the graphical session mounted the rejected data partition")
+
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(10)
+                connection.connect(str(monitor))
+                with connection.makefile("rwb", buffering=0) as stream:
+                    if "QMP" not in json.loads(stream.readline()):
+                        raise RuntimeError("QEMU monitor did not identify itself")
+                    qmp_request(stream, "qmp_capabilities")
+
+                    def key(code):
+                        qmp_request(stream, "send-key", {
+                            "keys": [{"type": "qcode", "data": code}], "hold-time": 40,
+                        })
+                        time.sleep(0.12)
+
+                    key("ret")
+                    read_until(guest, log, b"APP FOCUS: console", timeout=45)
+                    time.sleep(0.3)
+                    codes = {" ": "spc", "/": "slash"}
+                    for letter in "/bin/hatosctl poweroff":
+                        key(codes.get(letter, letter))
+                    key("ret")
+            read_until(guest, log, b"HATOS storage teardown (userspace): clean", timeout=40)
+            marker = b"HATOS-kernel: powering off" if kernel == "rust" else b"reboot: Power down"
+            read_until(guest, log, marker, timeout=30)
+            if guest.wait(timeout=15):
+                raise RuntimeError("QEMU did not exit cleanly after the graphical Console requested poweroff")
+        except BaseException:
+            artifacts.mkdir(parents=True, exist_ok=True)
+            path = artifacts / "degraded-gui.log"
+            path.write_bytes(log)
+            print(f"Serial log: {path}", flush=True)
+            raise
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+                guest.wait()
+    print(f"PASS [{kernel}]: launched Console by USB keyboard and powered off without p4", flush=True)
+
+
 def journal_interchange(image, env, artifacts, run):
     def tool(*args):
         return subprocess.check_output([*IMAGE_TOOL, *args], cwd=ROOT, text=True, timeout=150)
@@ -388,6 +475,7 @@ def main():
     mode.add_argument("--journal-interchange", action="store_true")
     mode.add_argument("--storage-faults", choices=("rust", "linux"))
     mode.add_argument("--root-preflight", choices=("rust", "linux"))
+    mode.add_argument("--degraded-gui", choices=("rust", "linux"))
     args = parser.parse_args()
     fixtures = ROOT / "build/fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
@@ -398,7 +486,7 @@ def main():
             reserve.bind(("127.0.0.1", 0))
             port = reserve.getsockname()[1]
         env = {**os.environ, "HATOS_SD_IMAGE": str(directory / "card.img"),
-               "HATOS_SSH_PORT": str(port), "HATOS_KERNEL": args.storage_faults or args.root_preflight or "rust"}
+               "HATOS_SSH_PORT": str(port), "HATOS_KERNEL": args.storage_faults or args.root_preflight or args.degraded_gui or "rust"}
 
         def run(recipe):
             subprocess.run(["just", recipe], cwd=ROOT, env=env, check=True, timeout=900)
@@ -413,6 +501,10 @@ def main():
 
         if args.root_preflight:
             root_preflight(args.root_preflight, directory / "card.img", env, artifacts, run)
+            return
+
+        if args.degraded_gui:
+            graphical_storage_failure(args.degraded_gui, directory / "card.img", env, artifacts, run)
             return
 
         home = b"/home/sd-recipe-marker"

@@ -169,8 +169,11 @@ def qemu_command(kernel, image, token, port, graphical, pidfile, *, defer_checkp
     return command
 
 
-def qmp_request(stream, command):
-    stream.write(json.dumps({"execute": command}).encode() + b"\n")
+def qmp_request(stream, command, arguments=None):
+    request = {"execute": command}
+    if arguments is not None:
+        request["arguments"] = arguments
+    stream.write(json.dumps(request).encode() + b"\n")
     while line := stream.readline():
         reply = json.loads(line)
         if "error" in reply:
