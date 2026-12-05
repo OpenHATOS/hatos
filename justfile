@@ -54,9 +54,17 @@ sd-fsck-check:
 sd-fsck-rollback:
     python3 scripts/hatos_launch.py fsck rollback
 
+# Check QEMU and builder locking in writable and snapshot mode.
+smoke-image-lock:
+    python3 scripts/smoke-image-lock.py
+
 # Check the standard Rust and Linux launch recipes with a disposable SD image.
 smoke-sd-launch:
     python3 scripts/smoke-sd-launch.py
+
+# Replay a constructed journal on a Linux-formatted and Linux-written volume in Rust.
+smoke-sd-journal-interchange:
+    python3 scripts/smoke-sd-launch.py --journal-interchange
 
 # Export host-rendered UI frames for side-by-side visual inspection.
 ui-snapshots:

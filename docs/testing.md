@@ -13,6 +13,18 @@ Linux, verifies that Rust refuses a mismatched build generation, and switches
 back to Rust. It checks swap, clean poweroff, and files retained across the
 image updates.
 
+`just smoke-image-lock` checks that QEMU and the image builder refuse a
+conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
+writable and snapshot drives. The QEMU CI job fetches the pinned Linux
+revision and retries through the stable maintainer's GitHub mirror if
+kernel.org fails.
+
+`just smoke-sd-journal-interchange` writes two files while booted under
+Linux. The host builds two committed journal transactions and revokes one
+of their writes. The smoke verifies that rebuilding for Rust preserved the
+pending journal byte for byte, then checks the resulting contents after
+Rust boots and replays it.
+
 ## Choose the right evidence
 
 | Change | Required evidence to consider |
@@ -400,7 +412,7 @@ The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
 QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
 recipes separately; launcher and forwarding are non-blocking steps. It runs on
 pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
-not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
+not a required check. The job summary records the outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
 exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
