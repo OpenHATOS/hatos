@@ -67,7 +67,9 @@ just sd-flash "$device" "$token"
 just sd-verify "$device"
 ```
 
-Use the token printed by the plan for the current disk attachment. A
+Use the token printed by the plan for the current disk attachment. If a reader
+exposes no serial value, the plan can proceed using the card fingerprint and
+disk sequence. A
 mounted card or active swap prevents the plan from issuing a token. The owner
 must release every mount and swap user before running the plan again. Preserve
 `HATOS_CARD_INITIAL_FINGERPRINT` for both first-flash commands if the owner

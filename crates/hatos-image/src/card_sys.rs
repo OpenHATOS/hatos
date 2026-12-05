@@ -232,23 +232,31 @@ pub fn sys_disk(device: DeviceNumber) -> io::Result<SysDisk> {
 }
 
 pub(crate) fn device_description(disk: &SysDisk) -> io::Result<[Option<String>; 3]> {
-    fn attr(path: &Path, name: &str) -> io::Result<Option<String>> {
-        for ancestor in path.ancestors() {
-            for folder in [ancestor.join("device"), ancestor.to_path_buf()] {
-                match fs::read_to_string(folder.join(name)) {
-                    Ok(value) => return Ok(Some(value.trim().to_owned())),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+    let read = |path: &Path| fs::read_to_string(path);
+    Ok([
+        description_attribute(&disk.path, "vendor", read)?,
+        description_attribute(&disk.path, "model", read)?,
+        description_attribute(&disk.path, "serial", read)?,
+    ])
+}
+
+fn description_attribute(
+    path: &Path,
+    name: &str,
+    read: impl Fn(&Path) -> io::Result<String>,
+) -> io::Result<Option<String>> {
+    for ancestor in path.ancestors() {
+        for folder in [ancestor.join("device"), ancestor.to_path_buf()] {
+            match read(&folder.join(name)) {
+                Ok(value) => return Ok(Some(value.trim().to_owned())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // SCSI readers can expose a serial attribute without a serial value.
+                Err(error) if name == "serial" && error.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(error) => return Err(error),
             }
         }
-        Ok(None)
     }
-    Ok([
-        attr(&disk.path, "vendor")?,
-        attr(&disk.path, "model")?,
-        attr(&disk.path, "serial")?,
-    ])
+    Ok(None)
 }
 
 fn sys_holders(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -545,6 +553,39 @@ mod tests {
         ] {
             assert!(by_id_name(Path::new(path)).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn unavailable_scsi_serial_falls_back_to_the_usb_serial() {
+        let disk = Path::new("/sys/usb/scsi/block/sdc");
+        let read = |path: &Path| match path.to_str().unwrap() {
+            "/sys/usb/scsi/block/sdc/device/serial" => {
+                Err(io::Error::from_raw_os_error(libc::ENXIO))
+            }
+            "/sys/usb/serial" => Ok("reader-123\n".into()),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        };
+        assert_eq!(
+            description_attribute(disk, "serial", read)
+                .unwrap()
+                .as_deref(),
+            Some("reader-123")
+        );
+        assert!(
+            description_attribute(disk, "serial", |_| Err(io::Error::from_raw_os_error(
+                libc::ENXIO
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            description_attribute(disk, "serial", |_| Err(io::Error::from_raw_os_error(
+                libc::EIO
+            )))
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EIO)
+        );
     }
 
     #[test]

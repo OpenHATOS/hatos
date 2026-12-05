@@ -301,6 +301,7 @@ that environment, so no test changes its own environment.
 
 `flash-plan` inspects a whole removable device through its by-id path and
 prints a token only when the fingerprint matches and the device is unused.
+Reader serial numbers are optional descriptive metadata.
 `flash` repeats these checks through its exclusive read/write descriptor,
 writes the Pi image, verifies it, and publishes the fingerprint record.
 `verify-card` checks the fingerprint, generation, and filesystems on a
