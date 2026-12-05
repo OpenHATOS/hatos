@@ -2495,3 +2495,20 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
 - Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
 - The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.
+
+
+---
+
+## 2026-12-04 22:32 EST — Synced `compliance` Branch with `origin/main` and Refreshed Reports
+
+Merged `origin/main` (`485680f`) into `compliance`, re-ran `bessemer --target-level 3`
+(now 19 passed / 20 failed, up from 14/24), and updated `docs/compliance.md` and
+`docs/chromebook-gap-report.md` to reflect completed `main` milestones:
+
+- **Iced 0.14** migration (`crates/hatos-ui`, `tiny-skia` + `softbuffer` KMS)
+- **Split licensing** (`MIT OR Apache-2.0` userspace/tools, `GPL-2.0-or-later`
+  kernel) + `deny.toml` license gate in CI
+- **CI hardening:** SHA-pinned GitHub Actions, `persist-credentials: false`,
+  and Aikido Security SAST/Deep Review
+- **Storage:** pure-Rust `ext4` + `jbd2` journaling/recovery and `hatos-image`
+  SD-card root tooling

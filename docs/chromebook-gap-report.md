@@ -1,14 +1,14 @@
 # HATOS Gap-Analysis Report: Compliant Chromebook / ChromeOS Replacement
 
 **Target Profile:** Educational & Managed Desktop (ChromeOS Replacement — Profile A in [compliance.md](compliance.md))  
-**Baseline Analyzed:** `hatos` repository (`compliance` branch, Rust 1.100 / Edition 2024)  
+**Baseline Analyzed:** `hatos` repository (`compliance` branch merged with `origin/main` at `485680f`, Rust 1.100 / Edition 2024)  
 **Scope:** Gap analysis and required repository changes only (no code modified).
 
 ---
 
 ## 1. Executive Summary
 
-HATOS already has a strong engineering foundation—Rust Edition 2024 across both workspaces, `unsafe_code = "deny"` with `clippy::undocumented_unsafe_blocks = "deny"`, `overflow-checks = true`, `panic = "abort"`, C-free guest crates (`just check-no-c`), kernel DAC/capability primitives (`kernel-core/src/cred.rs`), `ext2` POSIX permissions, TLS syslog forwarding (`hatos-syslog`), peer-credential Wayland client admission (`hatos-compositor`), and a one-command Linux kernel fallback (`HATOS_KERNEL=linux`).
+HATOS already has a strong engineering foundation—Rust Edition 2024 across both workspaces, `unsafe_code = "deny"` with `clippy::undocumented_unsafe_blocks = "deny"`, `overflow-checks = true`, `panic = "abort"`, a clean license split (**`MIT OR Apache-2.0`** userspace/tools + **`GPL-2.0-or-later`** kernel, gated by `deny.toml` in CI), **Iced 0.14** (`tiny-skia` + `softbuffer`) replacing GPLv3 Slint, C-free guest crates (`just check-no-c`), kernel DAC/capability primitives (`kernel-core/src/cred.rs`), pure-Rust `ext4` + `jbd2` journaling and `hatos-image` SD-card root tooling, TLS syslog forwarding (`hatos-syslog`), peer-credential Wayland client admission (`hatos-compositor`), SHA-pinned CI workflows with Aikido SAST + SonarCloud, and a one-command Linux kernel fallback (`HATOS_KERNEL=linux`).
 
 However, turning HATOS into a **compliant Chromebook / ChromeOS replacement** for schools or managed fleets shifts the primary compliance burden from *functional safety* (ISO 26262 / DO-178C) to **student privacy (FERPA, COPPA), content filtering (CIPA), accessibility (Section 508 / WCAG 2.1 AA), platform security (Verified Boot, disk encryption, sandboxing, NIAP OSPP / NIST SP 800-171), fleet management (MDM), and a modern sandboxed web browser**.
 
@@ -22,15 +22,15 @@ The single most important architectural decision is **how to host a modern web b
 
 | Area | Current State in Repo | Gap Severity for ChromeOS Target |
 | :--- | :--- | :--- |
-| **Rust safety lints** | `Cargo.toml` & `kernel/Cargo.toml`: `edition = "2024"`, `unsafe_code = "deny"`, `undocumented_unsafe_blocks = "deny"`, `overflow-checks = true`, `panic = "abort"` | **Low** (already strong) |
-| **Kernel privilege primitives** | `kernel-core/src/cred.rs` enforces `setuid`/`setgid`/DAC/capabilities; `ext2.rs` stores POSIX `uid`/`gid`/`mode` | **Medium** (primitives exist, not yet used by services) |
+| **Rust safety lints & licensing** | `Cargo.toml` (`MIT OR Apache-2.0`) & `kernel/Cargo.toml` (`GPL-2.0-or-later`): `edition = "2024"`, `unsafe_code = "deny"`, `undocumented_unsafe_blocks = "deny"`, `overflow-checks = true`, `panic = "abort"`, `deny.toml` license gate | **Low** (already strong; GPLv3 anti-Tivoization blocker resolved) |
+| **Kernel privilege & storage primitives** | `kernel-core/src/cred.rs` enforces `setuid`/`setgid`/DAC/capabilities; pure-Rust `ext4` + `jbd2` journaling/recovery and `hatos-image` SD-card root | **Medium** (primitives exist; services still run as `UID = 0`) |
 | **Service privilege model** | `config/units/*.service` launch all services as `UID = 0`; no login manager or multi-user sessions | **Critical** (blocks FERPA & OSPP) |
-| **Boot & storage integrity** | Pi 3 B SD/UART boot; writable FAT32/ext2 `/data`; no Verified Boot, no TPM 2.0, no disk encryption, no A/B OTA | **Critical** (blocks FERPA, NIST SP 800-171, ChromeOS security model) |
-| **Display, input & browser** | 1024×768 RGB565 single-fullscreen `/dev/fb0` software renderer; US keymap; no browser engine | **Critical** (core ChromeOS workload) |
+| **Boot & storage integrity** | Pi 3 B SD/UART boot (`ext4`+`jbd2` root); no Verified Boot, no TPM 2.0, no `dm-verity` read-only rootfs, no disk encryption, no A/B OTA | **Critical** (blocks FERPA, NIST SP 800-171, ChromeOS security model) |
+| **Display, input & browser** | Iced 0.14 (`tiny-skia`) on 1024×768 RGB565 single-fullscreen `/dev/fb0`; US keymap; no browser engine or GPU acceleration | **Critical** (toolkit done; compositor & browser remain) |
 | **Privacy & filtering (FERPA/COPPA/CIPA)** | Static `config/resolv.conf`; `sshd.service` enabled; no proxy/DNS policy lock; no audit/wipe | **High** |
-| **Accessibility (Section 508 / WCAG 2.1 AA)** | Slint GUI without screen reader, AccessKit bridge, magnification, or high-contrast mode | **High** (legally mandatory for US public schools) |
+| **Accessibility (Section 508 / WCAG 2.1 AA)** | Iced 0.14 GUI without screen reader, AccessKit bridge, magnification, or high-contrast mode | **High** (legally mandatory for US public schools) |
 | **Fleet management (MDM)** | None | **High** (required for Chromebook deployments) |
-| **CI & supply chain** | `ci.yml` uses mutable `@v4`/`@v2` tags; no `deny.toml`, `cargo-audit`, `zizmor`, SBOM, or SLSA provenance | **Medium** (easy, high-ROI fixes) |
+| **CI & supply chain** | SHA-pinned Actions, `persist-credentials: false`, `cargo-deny` licenses, Aikido SAST + SonarCloud; missing `deny.toml` advisories/bans/sources, `zizmor`, `dependabot.yml`, `CODEOWNERS`, SBOM, SLSA | **Low–Medium** (solid baseline; remaining L2/L3 items are quick wins) |
 
 ---
 
@@ -75,10 +75,9 @@ The single most important architectural decision is **how to host a modern web b
 1. **Wayland Compositor Upgrade (`crates/hatos-compositor`, `crates/hatos-graphics`):**
    - Upgrade from single fullscreen 1024×768 RGB565 `/dev/fb0` to full **`xdg-shell`**, multi-window/popup support, clipboard/selection, fractional/HiDPI scaling, and hardware-accelerated **DRM/KMS + `linux-dmabuf`**.
    - Replace the basic US keymap with full keyboard layouts (`xkbcommon`) and touchpad gestures.
-2. **GUI Toolkit Migration — Choose Iced and/or egui (`crates/hatos-ui`):**
-   - Replace **Slint** (whose open-source license is `GPL-3.0-only`, and whose free Royalty-Free license excludes embedded/appliance hardware) with a permissively licensed, pure-Rust GUI toolkit—deciding between **Iced** (`MIT`) and/or **egui** (`MIT OR Apache-2.0`):
-     - **Iced (`MIT`):** Best fit for the desktop/Chromebook shell (launcher, login, settings, MDM UI); proven on Wayland in System76's COSMIC desktop, supports both pure-Rust `tiny-skia` software rendering (Pi 3 B / QEMU) and `wgpu` GPU acceleration (laptop target), with growing AccessKit support.
-     - **egui (`MIT OR Apache-2.0`):** Fastest drop-in to HATOS's existing Wayland SHM buffers for system tools/overlays, with built-in AccessKit support; can be used standalone or alongside Iced for lightweight utilities.
+2. **GUI Toolkit Migration — Done (Iced 0.14 in `crates/hatos-ui`):**
+   - **Completed on `main` (PR #51):** `crates/hatos-ui` migrated from GPLv3 Slint to **Iced 0.14** (`iced_renderer` + `tiny-skia` + `softbuffer` KMS, `MIT`).
+   - **Remaining work:** Add `wgpu` GPU rendering path for laptop hardware alongside the existing `tiny-skia` software renderer (Pi 3 B / QEMU), and wire **AccessKit** for Section 508 accessibility.
 3. **Sandboxed Web Browser Integration (new `crates/hatos-browser` launcher/wrapper):**
    - Integrate a modern web engine (Chromium or Servo/WebKit) running under strict OS sandboxing, with district-managed policies (extension allowlists, incognito/devtools restrictions, safe browsing).
 4. **Classroom Peripheral Controls (`crates/hatos-compositor`, `crates/hatos-ui`):**
@@ -104,7 +103,7 @@ The single most important architectural decision is **how to host a modern web b
 *Standards: Section 508, WCAG 2.1 AA*
 
 1. **Assistive Technology Stack (`crates/hatos-ui`, `crates/hatos-compositor`, new `crates/hatos-a11y`):**
-   - Enable **AccessKit** in the chosen permissively licensed UI toolkit (**Iced** and/or **egui**) in `hatos-ui` and expose an accessibility tree to an on-device screen reader / TTS service.
+   - Enable **AccessKit** in **Iced** (`hatos-ui`) and expose an accessibility tree to an on-device screen reader / TTS service.
    - Add system-wide **screen magnification**, **high-contrast / dark / color-blind themes**, adjustable font scaling, sticky keys / slow keys, and on-screen keyboard support.
    - Verify 100% **keyboard-only navigation** and focus indicators across the launcher, login screen, settings, and system dialogs.
 
@@ -124,30 +123,25 @@ The single most important architectural decision is **how to host a modern web b
 ### G. CI, Supply Chain, Conformance Testing, and Licensing
 *Standards: `docs/compliance.md` Tier 1, `rusty-dev` / Bessemer L1–L3, SLSA v1.2, CISA 2026 SBOM, OpenSSF, POSIX.13 PSE54*
 
-> **Bessemer baseline (`bessemer --target-level 3`):** Currently **Level 0** (14 passed, 24 failed — 8/13 L1, 6/15 L2, 0/10 L3).
+> **Bessemer baseline (`bessemer --target-level 3`, post-`485680f`):** Currently **Level 0** (19 passed, 20 failed — 9/14 L1, 9/15 L2, 1/10 L3; up from 14/38 prior to `main` merges).
 
 1. **CI & Workflow Hardening (`.github/workflows/ci.yml`, `qemu-smoke.yml`, `sonarcloud.yml`):**
-   - Pin all GitHub Actions (`actions/checkout`, `dtolnay/rust-toolchain`, `taiki-e/install-action`, `SonarSource/sonarqube-scan-action`) to **full 40-character commit SHAs** (keeping version tags in comments).
-   - Add `persist-credentials: false` to every `actions/checkout` step.
-   - Add **`zizmor`** workflow linting and a **weekly `schedule:`** trigger for dependency/advisory scans.
-   - Add `.github/CODEOWNERS` protecting `.github/workflows/`, `deny.toml`, `SECURITY.md`, and `kernel/`.
+   - **Done on `main`:** All GitHub Actions are pinned to **full 40-character commit SHAs** with `persist-credentials: false`, and **Aikido Security** SAST + Deep Review are active on PRs.
+   - **Remaining:** Add **`zizmor`** workflow linting, a **weekly `schedule:`** trigger for dependency/advisory scans, and `.github/CODEOWNERS` protecting `.github/workflows/`, `deny.toml`, `SECURITY.md`, and `kernel/`.
 2. **Supply-Chain Controls (`.cargo/config.toml`, `deny.toml`, `.github/dependabot.yml`):**
-   - Create **`deny.toml`** (`[advisories]`, `[licenses]`, `[bans]`, `[sources]`) and run **`cargo deny check`** + **`cargo audit`** in CI (and in `kernel/`, especially if `kernel/` adopts `GPL-2.0-only`).
-   - Set **`global-min-publish-age = "7 days"`** under `[registry]` in `.cargo/config.toml` and `kernel/.cargo/config.toml`.
-   - Add **`.github/dependabot.yml`** with grouped updates and `cooldown` for Cargo and GitHub Actions.
-   - Optionally adopt **`cargo-vet`** (`supply-chain/config.toml`) with peer audits for L3 rigor.
+   - **Done on `main`:** `deny.toml` `[licenses]` gate is enforced in CI (`cargo-deny`).
+   - **Remaining:** Expand **`deny.toml`** with `[advisories]`, `[bans]`, and `[sources]` (plus `cargo audit`), set **`global-min-publish-age = "7 days"`** under `[registry]` in `.cargo/config.toml` and `kernel/.cargo/config.toml`, add **`.github/dependabot.yml`** with grouped updates and `cooldown`, and optionally adopt **`cargo-vet`**.
    - Add release artifacts: **CISA 2026 SBOM** (`cargo cyclonedx`), **`cargo-auditable`** guest binaries, `SHA256SUMS`, and **SLSA build provenance** (`actions/attest-build-provenance`).
 3. **Metadata, Local Dev & Bessemer Configuration:**
-   - Add missing `description` fields in `crates/hatos-logd/Cargo.toml` and `crates/hatos-syslog/Cargo.toml`.
-   - Add a `ci` recipe in `justfile` (running `just check` + security checks) and a `bessemer.toml` with explicit exemptions for vendored crates (`hatos-ff-search`, `hatos-rg`, `hatos-russh`) and N/A rules (`cargo/license-dual`, `governance/license-files`, `release/trusted-publishing`, `release/release-plz`, `gui/code-signing`, `ci/msrv-job`).
+   - Add missing `description`/`repository` fields in `crates/hatos-fsprobe/Cargo.toml`, `crates/hatos-image/Cargo.toml`, `crates/hatos-logd/Cargo.toml`, and `crates/hatos-syslog/Cargo.toml`.
+   - Add a `ci` recipe in `justfile` (running `just check` + security checks) and a `bessemer.toml` with explicit exemptions for vendored crates (`hatos-ff-search`, `hatos-rg`, `hatos-russh`) and N/A rules (`release/trusted-publishing`, `release/release-plz`, `cli/dist`, `ci/msrv-job`).
 4. **Verification, Fuzzing & Conformance (`justfile`, `kernel/crates/kernel-core`, `docs/security/`):**
    - Add a `just miri` recipe running `cargo +nightly miri test` on `kernel-core` and pure-Rust parsers.
-   - Add **`cargo-fuzz`** targets for untrusted parsers (`dtb.rs`, `elf.rs`, `ext2.rs`, `fat32.rs`, `cpio.rs`, Wayland wire decoder, `hatos-sshd`) and **`cargo-mutants`** on security boundaries (`cred.rs`, `hatos-sshd`, `hatos-compositor`).
+   - Add **`cargo-fuzz`** targets for untrusted parsers (`dtb.rs`, `elf.rs`, `ext4/`, `jbd2/`, `fat32.rs`, `cpio.rs`, Wayland wire decoder, `hatos-sshd`) and **`cargo-mutants`** on security boundaries (`cred.rs`, `hatos-sshd`, `hatos-compositor`).
    - Add a **`docs/security/threat-model.md`** documenting assets and trust boundaries.
    - Add a CI job running **musl `libc-test`** and a curated **LTP syscall subset** against both `HATOS_KERNEL=rust` and `HATOS_KERNEL=linux` to track POSIX/Linux-ABI parity.
-5. **Licensing Review (`Cargo.toml`, `kernel/Cargo.toml`, `LICENSE`):**
-   - HATOS is currently **`GPL-3.0-only`** across both workspaces. GPLv3 §6 ("anti-Tivoization") requires providing installation information so users can run modified versions on consumer devices.
-   - Moving off **Slint** to **Iced** (`MIT`) and/or **egui** (`MIT OR Apache-2.0`) removes the GPLv3 requirement on `hatos-ui`, unlocking clean licensing options (e.g., `GPL-2.0-only` kernel + `MPL-2.0` or `MIT OR Apache-2.0` userspace, or keeping `GPL-3.0-only` with a ChromeOS-style Developer Mode unlock). Note that `GPL-2.0-only` is incompatible with `Apache-2.0`-only crates (such as `hatos-russh`), so any `GPL-2.0-only` scope should stay restricted to `kernel/` with a `cargo-deny` license check.
+5. **Licensing (`Cargo.toml`, `kernel/Cargo.toml`, `LICENSE*`):**
+   - **Done on `main` (PR #41, PR #45):** Userspace and tools are **`MIT OR Apache-2.0`** (`LICENSE-MIT`, `LICENSE-APACHE`), `kernel/` is **`GPL-2.0-or-later`** (`LICENSE`), and `deny.toml` excludes the GPLv3 family—removing the GPLv3 §6 ("anti-Tivoization") blocker for Verified Boot. Keep `kernel/` audited against `Apache-2.0`-only dependencies (GPLv2-incompatible unless relying on the `or-later` GPLv3 option).
 
 ---
 
@@ -155,9 +149,9 @@ The single most important architectural decision is **how to host a modern web b
 
 | Phase | Goal | Key Repo Deliverables |
 | :--- | :--- | :--- |
-| **Phase 1: Repo & Security Baseline** | Close CI, supply-chain, and privilege-separation gaps immediately | Pin CI SHAs + `persist-credentials: false`, `deny.toml`, `cargo-audit`, `zizmor`, `global-min-publish-age`, `dependabot.yml`, `CODEOWNERS`, `bessemer.toml`, SBOM, `just miri`, `threat-model.md`, non-root `config/units/*.service`, disable default `sshd` in student target |
-| **Phase 2: Platform & Verified Boot** | Move from Pi 3 B bring-up to a Chromebook-class target | UEFI + TPM 2.0 + `HATOS_KERNEL=linux` laptop/VM profile, read-only `dm-verity` rootfs, LUKS2 encrypted `/data`, A/B `hatos-updater` |
-| **Phase 3: Multi-User, Browser & Compositor** | Deliver the core ChromeOS user experience | `xdg-shell` + GPU DRM/KMS in `hatos-compositor`, migrate `hatos-ui` from Slint to **Iced** and/or **egui**, `hatos-auth` (RBAC + OIDC), sandboxed browser runtime, WPA2/3-Enterprise |
+| **Phase 1: Repo & Security Baseline** | Close remaining CI, supply-chain, and privilege-separation gaps | Expand `deny.toml` (`advisories`/`bans`/`sources`), `zizmor`, `global-min-publish-age`, `dependabot.yml`, `CODEOWNERS`, `bessemer.toml`, SBOM, `just miri`, `threat-model.md`, non-root `config/units/*.service`, disable default `sshd` in student target *(SHA pinning, `persist-credentials: false`, Aikido SAST, and license split already done)* |
+| **Phase 2: Platform & Verified Boot** | Move from Pi 3 B bring-up to a Chromebook-class target | UEFI + TPM 2.0 + `HATOS_KERNEL=linux` laptop/VM profile, read-only `dm-verity` rootfs, LUKS2 encrypted `/data`, A/B `hatos-updater` *(`ext4`+`jbd2` and `hatos-image` SD root already done)* |
+| **Phase 3: Multi-User, Browser & Compositor** | Deliver the core ChromeOS user experience | `xdg-shell` + GPU DRM/KMS in `hatos-compositor`, `wgpu` path for **Iced**, `hatos-auth` (RBAC + OIDC), sandboxed browser runtime, WPA2/3-Enterprise *(Slint → Iced 0.14 migration already done)* |
 | **Phase 4: School Compliance (FERPA/COPPA/CIPA/508)** | Meet K-12 legal & procurement requirements | Policy-locked CIPA DNS/proxy, `hatos-mdm` enrollment/wipe/kiosk, AccessKit + screen reader/magnifier (`hatos-a11y`), FERPA audit events |
 | **Phase 5: Rust Kernel Parity (Ongoing)** | Bring `hatos-kernel` up to full browser/desktop parity | `libc-test` + LTP CI tracking, W^X + ASLR/KASLR, namespaces/seccomp equivalents, DRM/KMS & UEFI/TPM support |
 

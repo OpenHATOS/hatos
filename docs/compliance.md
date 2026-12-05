@@ -2,7 +2,7 @@
 
 This document maps operating system, Rust safety-critical, security, and
 protocol standards to **HATOS** (a bare-metal AArch64 Linux-ABI Rust kernel,
-statically linked musl userspace, custom Wayland compositor, and Slint GUI).
+statically linked musl userspace, custom Wayland compositor, and Iced 0.14 GUI).
 
 It separates **current repository posture** from **applicable standards and
 potential targets** so engineering decisions stay grounded in what is actually
@@ -22,13 +22,19 @@ verified today:
 - **Dual-kernel ABI parity**: unmodified `aarch64-unknown-linux-musl` binaries
   run on both the default Rust kernel (`HATOS_KERNEL=rust`) and the pinned
   upstream Linux v7.3.7 fallback (`HATOS_KERNEL=linux`).
-- **Automated CI gates**: `just check`, CodeRabbit PR review, and SonarCloud
-  analysis (Clippy + `cargo llvm-cov nextest` LCOV coverage, 80% new-code
-  coverage gate, A ratings for reliability/security/maintainability, and
-  security hotspot review).
-- **Basic kernel privilege model**: `setuid`/`setgid`/DAC/capability checks
-  enforced in the kernel once a process drops privileges (default service units
-  currently launch as `UID = 0`).
+- **Split open-source licensing & license gate**: userspace and host tools are
+  dual-licensed **`MIT OR Apache-2.0`** (`LICENSE-MIT`, `LICENSE-APACHE`), the
+  kernel is **`GPL-2.0-or-later`** (`LICENSE`), and `deny.toml` (`cargo-deny`
+  in CI) enforces the license policy and excludes the GPLv3 family.
+- **Automated CI gates & workflow hardening**: `just check`, SHA-pinned GitHub
+  Actions with `persist-credentials: false`, CodeRabbit PR review, **Aikido
+  Security** SAST/Deep Review, and SonarCloud analysis (Clippy + `cargo
+  llvm-cov nextest` LCOV coverage, 80% new-code coverage gate, A ratings for
+  reliability/security/maintainability, and security hotspot review).
+- **Basic kernel privilege & storage model**: `setuid`/`setgid`/DAC/capability
+  checks enforced in the kernel once a process drops privileges (default
+  service units currently launch as `UID = 0`); pure-Rust `ext4` + `jbd2`
+  journaling/recovery, SD-card root boot, and `hatos-image` disk tooling.
 
 ---
 
@@ -253,7 +259,7 @@ WPA2-PSK Wi-Fi), SSH server (`hatos-sshd`), and TLS syslog forwarding:
 ## 5. Protocol Standards in the HATOS Stack
 
 - **Wayland Core Protocol & `wayland-protocols`** (`xdg-shell`, `linux-dmabuf`):
-  Interoperability baseline for `hatos-compositor` and Slint clients.
+  Interoperability baseline for `hatos-compositor` and Iced clients.
 - **IETF RFCs:** TCP/IP, DHCPv4 (RFC 2131), SSHv2 (RFC 4251–4254), and Syslog
   over TLS (RFC 5424 / RFC 5425).
 
