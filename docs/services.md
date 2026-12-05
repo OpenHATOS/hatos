@@ -228,8 +228,8 @@ line is logged per failure streak, and ingestion is never delayed. Fields: `_tim
 `HATOS_OTEL_CREDENTIALS` override the target. The startup line says
 `OpenObserve log forwarding on|off`. Limits: dropped batches are not retried or replayed;
 a record re-sent after a reconnect (SQLite ignores the duplicate) is forwarded again; the
-MCP endpoint has no log tool yet. Verified with a probe record on the host; no guest
-(QEMU or Pi) has forwarded through it yet.
+MCP `search_logs` tool reads this stream. Verified with a probe record on the host, queried
+through MCP; no guest (QEMU or Pi) has forwarded through it yet.
 
 That writes a `hatos-logd.service.d/listen.conf` systemd drop-in and adds the
 extra IP(s) to `server.pem`'s Subject Alternative Name list while keeping

@@ -209,6 +209,7 @@ Add it to an agent: `claude mcp add --transport http hatos http://127.0.0.1:5090
 | `latency_summary` | p50/p95 span duration (microseconds) and count by operation, instance and commit |
 | `search_traces` | spans filtered by instance, operation, service, minimum duration; at most 200 rows |
 | `get_trace` | every span of one trace id |
+| `search_logs` | guest logs forwarded by `hatos-logd` (see [services](services.md#forward-logs-to-openobserve)), filtered by boot hostname, unit and message words; `host` is the per-boot `hatos-<32 hex>` name, not the instance |
 | `query_metrics` | a PromQL range query over `hatos_input_latency_*` and `hatos_ui_frame_*` |
 | `list_dashboards` | dashboard titles and ids |
 

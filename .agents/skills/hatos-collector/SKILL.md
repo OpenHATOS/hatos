@@ -37,7 +37,7 @@ them), for example SQL `select * from "default" where service_host_name = 'qemu-
 Agents should prefer the MCP endpoint `http://127.0.0.1:5090/mcp` (read-only, loopback,
 no token; it reads the credentials itself): `claude mcp add --transport http hatos
 http://127.0.0.1:5090/mcp`. Tools: `list_instances`, `latency_summary`, `search_traces`,
-`get_trace`, `query_metrics`, `list_dashboards`. Check it with `just smoke-mcp`.
+`get_trace`, `query_metrics`, `search_logs`, `list_dashboards`. Check it with `just smoke-mcp`.
 
 ## Search forwarded records
 

@@ -2145,3 +2145,9 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Tests use a fake upstream (path, Basic auth, body fields), an unreachable upstream (1000 sends in under 2 s), and the credentials parser. `cargo nextest -p hatos-logd` 49 passed.
 - Live check on Kudzu: reinstalled with `HATOS_LOGD_BIND=0.0.0.0:6514 just journal-install` (rerunning without it would drop the LAN bind), sent one mutual-TLS probe record, and found it in `hatos_logs` via `type=logs`.
 - Not done: a guest forwarding through it, MCP log tools, the Pi (another session is using it, so no deploy).
+
+### 2026-12-04 — MCP `search_logs`
+
+- Added `search_logs` (host boot name, unit, message words; `type=logs`, stream `hatos_logs`) to `hatos-mcp` with the same closed allow-lists (`LogFilter`, three new `ArgError`s). Message text uses `match_all('...')` after an allow-list that excludes quotes, backslash, `%` and newlines. `cargo nextest -p hatos-mcp` 42 passed; `just smoke-mcp` passes and checks that a quote-injection text is rejected.
+- Live: the logd probe record is found by unit and by text through MCP. The 60-minute default window hid it at first because the probe was about 3 hours old.
+- Limit: logs carry the per-boot guest hostname, not the telemetry instance name (`qemu-2222`), so the two cannot be joined yet.

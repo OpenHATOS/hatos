@@ -25,6 +25,7 @@ pub const ALLOWED: [(&str, &str); 3] = [
 pub enum Stream {
     Traces,
     Metrics,
+    Logs,
 }
 
 /// A failed upstream call. Display text is fixed and safe to show an agent.
@@ -171,6 +172,7 @@ impl Client {
         let kind = match stream {
             Stream::Traces => "traces",
             Stream::Metrics => "metrics",
+            Stream::Logs => "logs",
         };
         let body = json!({"query": {"sql": sql, "start_time": w.start_us, "end_time": w.end_us, "from": 0, "size": limit}});
         let response = self

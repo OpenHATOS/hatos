@@ -14,7 +14,7 @@ from pathlib import Path
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 CREDENTIALS = Path(os.environ.get("HATOS_OTEL_CREDENTIALS", CONFIG / "hatos-openobserve" / "credentials.env"))
 URL = os.environ.get("HATOS_MCP_URL", "http://127.0.0.1:5090/mcp")
-EXPECTED = {"get_trace", "latency_summary", "list_dashboards", "list_instances", "query_metrics", "search_traces"}
+EXPECTED = {"get_trace", "latency_summary", "list_dashboards", "list_instances", "query_metrics", "search_logs", "search_traces"}
 
 
 def rpc(method: str, params: dict | None = None) -> dict:
@@ -42,10 +42,13 @@ def main() -> int:
     try:
         names = {t["name"] for t in rpc("tools/list")["result"]["tools"]}
         assert names == EXPECTED, f"tools: {sorted(names)}"
-        for name, arguments in [("list_instances", {}), ("search_traces", {"limit": 1}), ("list_dashboards", {})]:
+        for name, arguments in [("list_instances", {}), ("search_traces", {"limit": 1}), ("search_logs", {"limit": 1}), ("list_dashboards", {})]:
             result = call(name, arguments)
             answers.append(json.dumps(result))
             assert not result.get("isError"), f"{name}: {result}"
+        bad_log = call("search_logs", {"text": "x' OR '1'='1"})
+        answers.append(json.dumps(bad_log))
+        assert bad_log.get("isError") is True, f"bad log text accepted: {bad_log}"
         bad = call("search_traces", {"instance": "x' OR '1'='1"})
         answers.append(json.dumps(bad))
         assert bad.get("isError") is True, f"bad instance accepted: {bad}"

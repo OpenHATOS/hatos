@@ -25,6 +25,9 @@ pub enum ArgError {
     Duration,
     Promql,
     Step,
+    Host,
+    Unit,
+    Text,
 }
 
 impl fmt::Display for ArgError {
@@ -39,6 +42,11 @@ impl fmt::Display for ArgError {
             Self::Duration => "invalid min_duration_ms: use a finite number of 0 or more",
             Self::Promql => "invalid promql: 1-512 characters from a restricted set",
             Self::Step => "invalid step_seconds: 1 to 3600 and at most 11000 points",
+            Self::Host => "invalid host: use hatos- followed by 32 lowercase hex digits",
+            Self::Unit => "invalid unit: use 1-64 of A-Z, a-z, 0-9, '.', '_', '-', '@', ':'",
+            Self::Text => {
+                "invalid text: use 1-64 of A-Z, a-z, 0-9, space, '.', '_', '-', ':', '/', '@', '='"
+            }
         })
     }
 }
@@ -193,6 +201,77 @@ impl TraceFilter {
     }
 }
 
+/// Optional filters for a log search. Construct through [`LogFilter::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFilter {
+    host: Option<String>,
+    unit: Option<String>,
+    text: Option<String>,
+}
+
+impl LogFilter {
+    /// Validate every filter. `host` is the guest's per-boot name (`hatos-` and 32 hex digits),
+    /// `unit` a service unit, `text` words for full-text match on the message.
+    ///
+    /// # Errors
+    /// The [`ArgError`] of the first invalid filter.
+    pub fn new(
+        host: Option<&str>,
+        unit: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<Self, ArgError> {
+        let host = host
+            .map(|h| {
+                h.strip_prefix("hatos-")
+                    .and_then(|id| trace_id(id).ok())
+                    .map(|_| h.to_owned())
+                    .ok_or(ArgError::Host)
+            })
+            .transpose()?;
+        let unit = unit
+            .map(|u| {
+                all_bytes(u, 1, 64, |b| name_ok(b) || matches!(b, b'@' | b':'))
+                    .then(|| u.to_owned())
+                    .ok_or(ArgError::Unit)
+            })
+            .transpose()?;
+        let text = text
+            .map(|t| {
+                all_bytes(t, 1, 64, |b| {
+                    name_ok(b) || matches!(b, b' ' | b':' | b'/' | b'@' | b'=')
+                })
+                .then(|| t.to_owned())
+                .ok_or(ArgError::Text)
+            })
+            .transpose()?;
+        Ok(Self { host, unit, text })
+    }
+}
+
+/// SQL for a log search over the `hatos_logs` stream, newest first. The row limit is the
+/// search call's `size`.
+#[must_use]
+pub fn search_logs_sql(f: &LogFilter) -> String {
+    let mut clauses = Vec::new();
+    if let Some(v) = &f.host {
+        clauses.push(format!("host_name = '{v}'"));
+    }
+    if let Some(v) = &f.unit {
+        clauses.push(format!("unit = '{v}'"));
+    }
+    if let Some(v) = &f.text {
+        clauses.push(format!("match_all('{v}')"));
+    }
+    let filter = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+    format!(
+        "SELECT _timestamp, host_name, unit, pid, kind, message FROM \"hatos_logs\"{filter} ORDER BY _timestamp DESC"
+    )
+}
+
 const SPAN_COLUMNS: &str = "trace_id, span_id, operation_name, service_host_name, service_service_version, start_time, duration";
 
 /// SQL for a span search, newest first. The row limit is passed to the search call as `size`.
@@ -292,6 +371,67 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000_000_000;
     const MIN: i64 = 60_000_000;
+
+    mod logs {
+        use super::*;
+
+        const HOST: &str = "hatos-00112233445566778899aabbccddeeff";
+
+        #[test]
+        fn no_filters_selects_newest_first_from_the_logs_stream() {
+            let sql = search_logs_sql(&LogFilter::new(None, None, None).unwrap());
+            assert_eq!(
+                sql,
+                "SELECT _timestamp, host_name, unit, pid, kind, message FROM \"hatos_logs\" ORDER BY _timestamp DESC"
+            );
+        }
+
+        #[test]
+        fn filters_are_anded() {
+            let f =
+                LogFilter::new(Some(HOST), Some("sshd.service"), Some("Failed to start")).unwrap();
+            let sql = search_logs_sql(&f);
+            assert!(sql.contains(&format!("host_name = '{HOST}'")), "{sql}");
+            assert!(sql.contains("unit = 'sshd.service'"), "{sql}");
+            assert!(sql.contains("match_all('Failed to start')"), "{sql}");
+            assert_eq!(sql.matches(" AND ").count(), 2);
+        }
+
+        #[test]
+        fn rejects_bad_host_unit_and_text_without_echo() {
+            for host in [
+                "",
+                "qemu-2222",
+                "hatos-ABC",
+                "hatos-00112233445566778899aabbccddeeff0",
+                "x' OR '1'='1",
+            ] {
+                assert_eq!(
+                    LogFilter::new(Some(host), None, None),
+                    Err(ArgError::Host),
+                    "{host}"
+                );
+            }
+            for unit in ["", "a'b", "a b", "a;b", &"u".repeat(65)] {
+                assert_eq!(
+                    LogFilter::new(None, Some(unit), None),
+                    Err(ArgError::Unit),
+                    "{unit}"
+                );
+            }
+            for text in ["", "a'b", "a\"b", "a\\b", "a%b", "a\nb", &"t".repeat(65)] {
+                assert_eq!(
+                    LogFilter::new(None, None, Some(text)),
+                    Err(ArgError::Text),
+                    "{text}"
+                );
+            }
+            for e in [ArgError::Host, ArgError::Unit, ArgError::Text] {
+                let m = e.to_string();
+                assert!(m.starts_with("invalid "), "{m}");
+            }
+        }
+    }
 
     mod positive {
         use super::*;

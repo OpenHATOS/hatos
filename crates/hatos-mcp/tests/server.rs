@@ -74,7 +74,7 @@ fn call(addr: &str, name: &str, args: &Value) -> Value {
 }
 
 #[test]
-fn lists_exactly_the_six_tools() {
+fn lists_exactly_the_seven_tools() {
     let (base, _) = fake_upstream("{}");
     let addr = start(&base);
     let (_, v) = rpc(
@@ -97,6 +97,7 @@ fn lists_exactly_the_six_tools() {
             "list_dashboards",
             "list_instances",
             "query_metrics",
+            "search_logs",
             "search_traces"
         ]
     );
