@@ -23,7 +23,8 @@ pub(super) struct Inode {
     pub flags: u32,
     pub block_map: [u8; 60],
     pub seed: u32,
-    file_acl: u64,
+    pub file_acl: u64,
+    pub delete_next: u32,
     atime: Timestamp,
     ctime: Timestamp,
     mtime: Timestamp,
@@ -53,6 +54,10 @@ impl Timestamp {
 impl Inode {
     pub(super) fn kind(&self) -> u32 {
         self.mode & file_mode::S_IFMT
+    }
+
+    pub(super) fn changed_seconds(&self) -> u64 {
+        u64::try_from(self.ctime.seconds).unwrap_or(0)
     }
 
     fn device_number(&self) -> u64 {
@@ -88,6 +93,11 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub(super) fn inode(&mut self, number: u32) -> Result<Inode, Error> {
+        let held = self.held.iter().any(|&(ino, _)| ino == number);
+        self.read_inode(number, held)
+    }
+
+    pub(super) fn read_inode(&mut self, number: u32, allow_unlinked: bool) -> Result<Inode, Error> {
         let corrupt = Error::Corrupt("inode", u64::from(number));
         let offset = self.inode_offset(number)?;
         let mut raw = vec![0; usize::from(self.superblock().inode_size)];
@@ -110,7 +120,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let mode = u32::from(le16(&raw, 0));
         let kind = mode & file_mode::S_IFMT;
         let links = u32::from(le16(&raw, 26));
-        if kind == 0 || links == 0 {
+        if kind == 0 || (links == 0 && !allow_unlinked) {
             return Err(corrupt);
         }
         let flags = le32(&raw, 32);
@@ -146,6 +156,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             flags,
             block_map,
             seed,
+            delete_next: le32(&raw, 20),
             file_acl: u64::from(le32(&raw, 104)) | u64::from(le16(&raw, 118)) << 32,
             atime: Timestamp::parse(&raw, extra_size, 8, 140),
             ctime: Timestamp::parse(&raw, extra_size, 12, 132),

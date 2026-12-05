@@ -62,11 +62,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub(super) fn begin_writable(&mut self, options: MountOptions) -> Result<(), Error> {
-        let mut raw = [0; 1024];
-        read_exact(&mut self.device, SUPER_OFFSET, &mut raw)?;
-        if le32(&raw, LAST_ORPHAN) != 0 {
-            return Err(Error::Unsupported("orphan recovery"));
-        }
+        features::check(self.superblock(), options)?;
         self.validate_writable_layout()?;
         let log = self.open_journal()?;
         let writer = log
@@ -79,7 +75,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             .map_err(Error::Io)?;
         self.set_recovery_anchor(true)?;
         self.writer = Some(writer);
-        Ok(())
+        self.recover_orphans()
     }
 
     pub(super) fn set_recovery_anchor(&mut self, dirty: bool) -> Result<(), Error> {
@@ -105,19 +101,31 @@ impl<D: BlockDevice> Ext4Fs<D> {
     }
 
     pub(super) fn recover(&mut self, options: MountOptions) -> Result<(), Error> {
+        if self.replay_and_refresh(options)? {
+            self.begin_writable(MountOptions {
+                read_only: false,
+                no_recovery: false,
+                ..options
+            })?;
+            self.sync(0)?;
+            self.writer = None;
+        }
+        self.set_recovery_anchor(false)
+    }
+
+    // Release the scan's block buffers before opening orphan transactions on
+    // the kernel's per-task stack. LTO must keep these phases in separate frames.
+    #[inline(never)]
+    fn replay_and_refresh(&mut self, options: MountOptions) -> Result<bool, Error> {
         let fs_blocks = self.superblock().blocks;
         let log = self.open_journal()?;
         let report = log.recover(&mut self.device).map_err(Error::Journal)?;
 
         // Replay may change the primary superblock and group descriptors.
-        // Keep the log and needs-recovery bit on disk if orphan processing
-        // would be required, so Linux can finish recovery.
+        // Preserve the recovery flag until the replayed orphan chain is empty.
         let mut raw = [0; 1024];
         read_exact(&mut self.device, SUPER_OFFSET, &mut raw)?;
         let geometry = Geometry::read(&raw, self.device.sector_count(), options)?;
-        if le32(&raw, LAST_ORPHAN) != 0 {
-            return Err(Error::Unsupported("orphan recovery"));
-        }
         if geometry.superblock.uuid != self.geometry.superblock.uuid
             || geometry.superblock.block_size != self.geometry.superblock.block_size
             || geometry.superblock.blocks != fs_blocks
@@ -127,14 +135,8 @@ impl<D: BlockDevice> Ext4Fs<D> {
         let groups = read_groups(&mut self.device, &geometry, self.seed)?;
         log.mark_empty(&mut self.device, report)
             .map_err(Error::Io)?;
-        let mut geometry = geometry;
-        geometry.superblock.incompat &= !features::INCOMPAT_RECOVER;
-        raw[INCOMPAT..INCOMPAT + 4].copy_from_slice(&geometry.superblock.incompat.to_le_bytes());
-        seal_superblock(&mut raw);
-        write_bytes(&mut self.device, SUPER_OFFSET, &raw).map_err(Error::Io)?;
-        self.device.flush().map_err(Error::Io)?;
         self.geometry = geometry;
         self.groups = groups;
-        Ok(())
+        Ok(le32(&raw, LAST_ORPHAN) != 0)
     }
 }

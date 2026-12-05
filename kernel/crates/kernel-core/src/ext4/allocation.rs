@@ -163,6 +163,44 @@ impl<D: BlockDevice> Mutation<'_, D> {
         goal: Option<u32>,
         max_count: u32,
     ) -> Result<Option<Allocation>, Error> {
+        self.edit_group(
+            kind,
+            group,
+            Change::Allocate {
+                goal,
+                limit: max_count,
+            },
+        )
+    }
+
+    pub(super) fn free_blocks(&mut self, start: u32, count: u32) -> Result<(), Error> {
+        let span = self.geometry.superblock.blocks_per_group;
+        self.edit_group(Bitmap::Block, start / span, Change::Free { start, count })?;
+        Ok(())
+    }
+
+    pub(super) fn free_inode(&mut self, number: u32, directory: bool) -> Result<(), Error> {
+        let index = number
+            .checked_sub(1)
+            .ok_or(Error::Corrupt("free inode number", 0))?;
+        let group = index / self.geometry.superblock.inodes_per_group;
+        self.edit_group(
+            Bitmap::Inode { directory },
+            group,
+            Change::Free {
+                start: index,
+                count: 1,
+            },
+        )?;
+        Ok(())
+    }
+
+    fn edit_group(
+        &mut self,
+        kind: Bitmap,
+        group: u32,
+        change: Change,
+    ) -> Result<Option<Allocation>, Error> {
         let descriptor_pos = BLOCK_SIZE as u64 + u64::from(group) * GROUP_DESC_SIZE;
         let desc_home = u32::try_from(descriptor_pos / BLOCK_SIZE as u64)
             .map_err(|_| Error::Io(-errno::EIO))?;
@@ -178,33 +216,144 @@ impl<D: BlockDevice> Mutation<'_, D> {
             return Err(Error::Checksum("group descriptor", u64::from(group)));
         }
         let free = u32::from(le16(&desc, kind.group_free()));
-        if free == 0 {
+        if free == 0 && matches!(change, Change::Allocate { .. }) {
             return Ok(None);
         }
 
+        let bitmap = self.bitmap_location(kind, group)?;
+        self.load_bitmap(
+            kind,
+            &bitmap,
+            &desc,
+            &mut scratch,
+            matches!(change, Change::Free { .. }),
+        )?;
+        let first = bitmap.range.start;
+        let end = bitmap.range.end;
+        let usable = end - first;
+        let flags = le16(&desc, 18);
+        let (index, count, left, freeing) =
+            change
+                .select(&scratch, first..end, free)
+                .ok_or(Error::Corrupt(
+                    "block group free count or bitmap",
+                    u64::from(group),
+                ))?;
+        let start = first + index;
+        let valid = match kind {
+            Bitmap::Block => {
+                static_blocks(self.reserved, start..start + count)
+                    .next()
+                    .is_none()
+                    && (!freeing || (start..start + count).all(|block| self.step.valid_home(block)))
+            }
+            Bitmap::Inode { .. } => start + 1 >= self.geometry.first_ino,
+        };
+        if !valid {
+            return Err(Error::Corrupt(
+                "unallocated reserved entry",
+                u64::from(start),
+            ));
+        }
+        for bit in index..index + count {
+            if freeing {
+                scratch[bit as usize / 8] &= !(1 << (bit % 8));
+            } else {
+                mark(&mut scratch, bit);
+            }
+        }
+        put16(
+            &mut desc,
+            kind.group_checksum(),
+            csum::allocation_bitmap(self.seed, &scratch[..bitmap.checksum_len]),
+        );
+        update_counts(
+            &mut desc,
+            kind,
+            flags,
+            left,
+            usable - index - count,
+            freeing,
+        )?;
+        let checksum = csum::group_desc(self.seed, group, desc);
+        put16(&mut desc, 30, checksum);
+        *self
+            .step
+            .get_write(self.dev, bitmap.home)
+            .map_err(Error::Io)? = scratch;
+        let table = self
+            .step
+            .get_write(self.dev, desc_home)
+            .map_err(Error::Io)?;
+        table[at..at + 32].copy_from_slice(&desc);
+        self.adjust_free(
+            kind,
+            if freeing {
+                i64::from(count)
+            } else {
+                -i64::from(count)
+            },
+        )?;
+        let start = match kind {
+            Bitmap::Block => start,
+            Bitmap::Inode { .. } => start + 1,
+        };
+        Ok(Some(Allocation { start, count }))
+    }
+
+    fn bitmap_location(&self, kind: Bitmap, group: u32) -> Result<BitmapLocation, Error> {
         let span = kind.span(self.geometry);
         let first = group.checked_mul(span).ok_or(Error::Io(-errno::EIO))?;
         let end = first.saturating_add(span).min(kind.total(self.geometry));
-        let usable = end - first;
-        let map = &self.groups[group as usize];
+        if end < first {
+            return Err(Error::Corrupt("bitmap group bounds", u64::from(group)));
+        }
+        let map = self
+            .groups
+            .get(group as usize)
+            .ok_or(Error::Corrupt("bitmap group bounds", u64::from(group)))?;
         let map_home = match kind {
             Bitmap::Block => map.block_bitmap,
             Bitmap::Inode { .. } => map.inode_bitmap,
         };
         let map_home = u32::try_from(map_home).map_err(|_| Error::Io(-errno::EIO))?;
         let checksum_len = span as usize / 8;
-        let flags = le16(&desc, 18);
+        Ok(BitmapLocation {
+            home: map_home,
+            range: first..end,
+            checksum_len,
+        })
+    }
+
+    fn load_bitmap(
+        &mut self,
+        kind: Bitmap,
+        bitmap: &BitmapLocation,
+        desc: &[u8; 32],
+        scratch: &mut [u8; BLOCK_SIZE],
+        freeing: bool,
+    ) -> Result<(), Error> {
+        let map_home = bitmap.home;
+        let checksum_len = bitmap.checksum_len;
+        let flags = le16(desc, 18);
+        let free = u32::from(le16(desc, kind.group_free()));
         if flags & kind.flags() == 0 {
             self.step
-                .read(self.dev, map_home, &mut scratch)
+                .read(self.dev, map_home, scratch)
                 .map_err(Error::Io)?;
             if csum::allocation_bitmap(self.seed, &scratch[..checksum_len])
-                != le16(&desc, kind.group_checksum())
+                != le16(desc, kind.group_checksum())
             {
                 return Err(Error::Checksum("allocation bitmap", u64::from(map_home)));
             }
         } else {
-            self.init_bitmap(kind, first..end, &mut scratch);
+            if freeing {
+                return Err(Error::Corrupt(
+                    "free in uninitialized bitmap",
+                    u64::from(map_home),
+                ));
+            }
+            self.init_bitmap(kind, bitmap.range.clone(), scratch);
             let available = scratch[..checksum_len]
                 .iter()
                 .map(|byte| byte.count_zeros())
@@ -217,46 +366,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
             }
         }
 
-        let Some((index, count, left)) = choose_free(&scratch, first..end, goal, max_count, free)
-        else {
-            return Err(Error::Corrupt("block group free count", u64::from(group)));
-        };
-        let start = first + index;
-        let valid = match kind {
-            Bitmap::Block => static_blocks(self.reserved, start..start + count)
-                .next()
-                .is_none(),
-            Bitmap::Inode { .. } => start + 1 >= self.geometry.first_ino,
-        };
-        if !valid {
-            return Err(Error::Corrupt(
-                "unallocated reserved entry",
-                u64::from(start),
-            ));
-        }
-        for bit in index..index + count {
-            mark(&mut scratch, bit);
-        }
-        put16(
-            &mut desc,
-            kind.group_checksum(),
-            csum::allocation_bitmap(self.seed, &scratch[..checksum_len]),
-        );
-        update_counts(&mut desc, kind, flags, left, usable - index - count)?;
-        let checksum = csum::group_desc(self.seed, group, desc);
-        put16(&mut desc, 30, checksum);
-        *self.step.get_write(self.dev, map_home).map_err(Error::Io)? = scratch;
-        let table = self
-            .step
-            .get_write(self.dev, desc_home)
-            .map_err(Error::Io)?;
-        table[at..at + 32].copy_from_slice(&desc);
-        self.decrement_free(kind, count)?;
-        let start = match kind {
-            Bitmap::Block => start,
-            Bitmap::Inode { .. } => start + 1,
-        };
-        Ok(Some(Allocation { start, count }))
+        Ok(())
     }
 
     fn init_bitmap(&self, kind: Bitmap, usable: Range<u32>, dst: &mut [u8; BLOCK_SIZE]) {
@@ -284,20 +394,22 @@ impl<D: BlockDevice> Mutation<'_, D> {
         dst[tail..].fill(0xff);
     }
 
-    fn decrement_free(&mut self, kind: Bitmap, count: u32) -> Result<(), Error> {
+    fn adjust_free(&mut self, kind: Bitmap, delta: i64) -> Result<(), Error> {
         let primary = self.step.get_write(self.dev, 0).map_err(Error::Io)?;
         let raw: &mut [u8; 1024] = (&mut primary[SUPER_AT..SUPER_AT + 1024])
             .try_into()
             .map_err(|_| Error::Io(-errno::EIO))?;
         let at = kind.super_free();
-        let free = le32(raw, at)
-            .checked_sub(count)
-            .ok_or(Error::Corrupt("superblock free count", 0))?;
+        let free = u32::try_from(i64::from(le32(raw, at)) + delta)
+            .map_err(|_| Error::Corrupt("superblock free count", 0))?;
+        if free > kind.total(self.geometry) {
+            return Err(Error::Corrupt("superblock free count", 0));
+        }
         put32(raw, at, free);
         seal_superblock(raw);
         match kind {
-            Bitmap::Block => self.used_blocks += count,
-            Bitmap::Inode { .. } => self.used_inodes += count,
+            Bitmap::Block => self.block_delta += delta,
+            Bitmap::Inode { .. } => self.inode_delta += delta,
         }
         Ok(())
     }
@@ -342,6 +454,7 @@ fn update_counts(
     flags: u16,
     left: u32,
     inode_tail: u32,
+    freeing: bool,
 ) -> Result<(), Error> {
     put16(desc, 18, flags & !kind.flags());
     put16(
@@ -350,18 +463,53 @@ fn update_counts(
         u16::try_from(left).map_err(|_| Error::Io(-errno::EIO))?,
     );
     if let Bitmap::Inode { directory } = kind {
-        let unused = u32::from(le16(desc, 28)).min(inode_tail);
-        put16(
-            desc,
-            28,
-            u16::try_from(unused).map_err(|_| Error::Io(-errno::EIO))?,
-        );
+        if !freeing {
+            let unused = u32::from(le16(desc, 28)).min(inode_tail);
+            put16(
+                desc,
+                28,
+                u16::try_from(unused).map_err(|_| Error::Io(-errno::EIO))?,
+            );
+        }
         if directory {
             let used = le16(desc, 16)
-                .checked_add(1)
+                .checked_add_signed(if freeing { -1 } else { 1 })
                 .ok_or(Error::Io(-errno::EIO))?;
             put16(desc, 16, used);
         }
     }
     Ok(())
+}
+
+struct BitmapLocation {
+    home: u32,
+    range: Range<u32>,
+    checksum_len: usize,
+}
+
+enum Change {
+    Allocate { goal: Option<u32>, limit: u32 },
+    Free { start: u32, count: u32 },
+}
+
+impl Change {
+    fn select(self, raw: &[u8], range: Range<u32>, free: u32) -> Option<(u32, u32, u32, bool)> {
+        match self {
+            Self::Allocate { goal, limit } => {
+                let (index, count, left) = choose_free(raw, range, goal, limit, free)?;
+                Some((index, count, left, false))
+            }
+            Self::Free { start, count } => {
+                let end = start.checked_add(count)?;
+                if count == 0 || !range.contains(&start) || end > range.end {
+                    return None;
+                }
+                let index = start - range.start;
+                let available = free.checked_add(count)?;
+                ((index..index + count).all(|bit| allocated(raw, bit))
+                    && available <= range.end - range.start)
+                    .then_some((index, count, available, true))
+            }
+        }
+    }
 }

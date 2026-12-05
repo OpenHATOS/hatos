@@ -3,6 +3,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -94,7 +95,7 @@ def send(guest, command: bytes) -> None:
     guest.stdin.flush()
 
 
-def add_dirty_root_journal(card: Path, fixture: Path) -> None:
+def add_dirty_root_journal(card: Path, fixture: Path) -> int:
     volume = fixture / "root.ext4"
     with card.open("r+b") as image:
         mbr = image.read(512)
@@ -122,27 +123,52 @@ def add_dirty_root_journal(card: Path, fixture: Path) -> None:
             raise RuntimeError("Expected one data block for the root generation marker")
         data = b"rust-jbd2-replay!\n"
         (fixture / "marker.block").write_bytes(data.ljust(4096, b"\0"))
+        (fixture / "orphan.block").write_bytes(b"orphan on the SD root\n")
+        created = subprocess.check_output(
+            ["debugfs", "-w", "-R", "write orphan.block /smoke-orphan", volume.name],
+            cwd=fixture,
+            text=True,
+        )
+        match = re.search(r"Allocated inode: ([0-9]+)", created)
+        if match is None:
+            raise RuntimeError("Failed to allocate an orphan inode for the smoke image")
+        orphan = int(match.group(1))
         commands = fixture / "journal.debugfs"
-        commands.write_text(f"jo -c\njw -b {blocks[0]} marker.block\njc\n")
+        commands.write_text(
+            f"unlink /smoke-orphan\nsif <{orphan}> links_count 0\n"
+            f"sif <{orphan}> dtime 0\nset_super_value last_orphan {orphan}\n"
+            f"jo -c\njw -b {blocks[0]} marker.block\njc\n"
+        )
         subprocess.run(["debugfs", "-w", "-f", commands.name, volume.name], cwd=fixture, check=True)
         header = subprocess.check_output(["dumpe2fs", "-h", volume], text=True)
         if "needs_recovery" not in header or "journal_checksum_v3" not in header:
             raise RuntimeError("Failed to build a dirty checksum-v3 root journal")
+        with volume.open("rb") as root:
+            root.seek(1024 + 0xE8)
+            if root.read(4) != struct.pack("<I", orphan):
+                raise RuntimeError("The dirty root is missing the expected orphan link")
+        match = re.search(r"^Free inodes:\s+([0-9]+)$", header, re.MULTILINE)
+        if match is None:
+            raise RuntimeError("Failed to find the inode count on the dirty root")
+        free_after_recovery = int(match.group(1)) + 1
         if volume.stat().st_size != length:
             raise RuntimeError("Journal fixture changed the root partition size")
         image.seek(offset)
         with volume.open("rb") as root:
             while chunk := root.read(1024 * 1024):
                 image.write(chunk)
+    return free_after_recovery
 
 
-def check_handoff(card: Path, initrd: Path) -> None:
+def check_handoff(card: Path, initrd: Path, free_after_recovery: int) -> None:
     with boot(card, initrd, "rust-sd-readonly-handoff.log", "hatos.root=LABEL=hatos-root") as (guest, log):
         read_until(guest, log, b"HATOS PID 1 running from switched root", timeout=80)
         read_until(guest, log, b"storage.service failed; console.target continues degraded", timeout=35)
         read_until(guest, log, b"hatos> ", timeout=20)
         send(guest, b"/bin/cat /etc/generation")
         read_until(guest, log, b"rust-jbd2-replay!", timeout=15)
+        send(guest, b"/bin/coreutils stat -f -c orphan-free=%d /")
+        read_until(guest, log, f"orphan-free={free_after_recovery}\r\n".encode(), timeout=15)
         send(guest, b"/bin/cat /proc/self/mountinfo")
         read_until(guest, log, b" - ext4 /dev/mmcblk0p2 ro", timeout=15)
         if not any(b"179:2 / / ro" in line for line in log.splitlines()):
@@ -152,7 +178,7 @@ def check_handoff(card: Path, initrd: Path) -> None:
         read_until(guest, log, b"hatos> ", timeout=25)
         if b"Preflight:" not in log or b"HATOS PID 1 running from switched root" in log:
             raise RuntimeError("Expected recovery after failing SD root preflight")
-    print("PASS: Rust SD-root journal replay, handoff, degraded console and failed-root recovery")
+    print("PASS: Rust SD-root journal replay, orphan reclamation, handoff, degraded console and failed-root recovery")
 
 
 def main() -> None:
@@ -171,8 +197,8 @@ def main() -> None:
         handoff = out / "handoff"
         handoff.mkdir()
         card = make_image(handoff, True, "rust-ext4-handoff", data_label="missing-data")
-        add_dirty_root_journal(card, handoff)
-        check_handoff(card, build / "rust-kernel/initramfs.cpio")
+        free_after_recovery = add_dirty_root_journal(card, handoff)
+        check_handoff(card, build / "rust-kernel/initramfs.cpio", free_after_recovery)
 
 
 if __name__ == "__main__":

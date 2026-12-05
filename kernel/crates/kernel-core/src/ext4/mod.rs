@@ -20,6 +20,8 @@ mod edit_extent;
 mod features;
 mod inode;
 mod mutation;
+mod namespace_edit;
+mod orphan;
 
 pub use mutation::WriteTime;
 mod recovery;
@@ -223,6 +225,7 @@ pub struct Ext4Fs<D> {
     writer: Option<JournalWriter>,
     write_error: Option<i64>,
     reserved: Vec<core::ops::Range<u32>>,
+    held: Vec<(u32, u32)>,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -255,6 +258,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
             writer: None,
             write_error: None,
             reserved: Vec::new(),
+            held: Vec::new(),
         };
         if recover {
             fs.recover(options)?;

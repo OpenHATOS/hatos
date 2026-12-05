@@ -315,6 +315,9 @@ pub struct Step<'a> {
 }
 
 impl Step<'_> {
+    pub(crate) fn valid_home(&self, home: u32) -> bool {
+        self.writer.journal.valid_home(home)
+    }
     /// Read through the current savepoint and preceding journal state.
     ///
     /// # Errors

@@ -376,8 +376,11 @@ include:
   sectors. A replay error preserves the journal
   for another recovery attempt. A read-only device
   requires `ro,norecovery` to mount a dirty volume without replay. A pending
-  orphan list requires Linux to finish recovery. The Rust driver currently
-  rejects read/write mounts.
+  orphan list is reclaimed before the recovery flag is cleared, including on a
+  read-only mount backed by writable media. The smoke tests orphan reclamation
+  on the SD root before PID 1 switches roots. Orphans using deeper extent
+  trees or legacy indirect block maps require Linux recovery. The Rust driver
+  currently rejects read/write guest mounts.
 
 - **JBD2 write engine:** Kernel-core can initialize an empty journal with
   checksum v3 and assemble transactions of up to 256 metadata blocks,
@@ -395,19 +398,19 @@ include:
   transactions, and every sector cut through a single-block commit.
 
 - **Writable ext4 in kernel-core:** The HATOS profile can create files,
-  directories, and symlinks, write or extend files, and change their modes.
-  Allocation updates checksummed group descriptors, bitmaps, inodes, and
+  directories, and symlinks, write or extend files, rename and remove entries,
+  truncate files, and change modes and timestamps. Allocation updates checksummed group descriptors, bitmaps, inodes, and
   directory entries in one journal step. Its extent writer handles sparse and
   unwritten extents and grows trees to depth one. The core sync and unmount
-  paths commit changes and clear the recovery flag on clean unmount. Host
+  paths commit changes and clear the recovery flag on clean unmount. Truncate
+  and removal reclaim space in bounded transactions using the legacy ext4
+  orphan chain. Unlinked open inodes survive until the last release. Host
   tests check finished images with e2fsprogs and recover namespace changes
-  after interrupted commits. The running kernel still exposes ext4 as
-  read-only. Rename, unlink, truncate, orphan cleanup, and VFS integration
-  remain pending.
-  If a sector write fails during ordered file or symlink data output, the
-  mount refuses later mutations and sync reports the device error. Allocation
-  bitmap checksums use the volume's CRC32C seed. The group number is included
-  in the group descriptor checksum.
+  after interrupted commits. Guest mounts remain read-only while VFS
+  integration is pending. A failed ordered file or symlink data write
+  disables further mutations and is reported by sync. Allocation bitmap
+  checksums use the volume CRC32C seed. Group descriptor checksums also
+  include the group number.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

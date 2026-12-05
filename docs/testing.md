@@ -29,9 +29,11 @@ HATOS image built by `hatos-image`. The guest mounts the root partition
 read-only, checks directory search and file read permissions, executes
 through a symlink, and reads a 3 MiB file after lazy detach. It also
 verifies that the partition remains claimed until the last open file
-closes. A second fixture with a wrong data label verifies PID 1 re-execution
-from the SD root, a console session after storage failure, and recovery after
-selecting a partition that fails root preflight. The serial logs are
+closes. A second fixture has a dirty journal, one orphan inode, and a wrong
+data label. It verifies that PID 1 switches to the SD root, reads the replayed
+marker, reports the recovered inode in the free count, and keeps the console
+available after storage fails. A final boot selects a partition that fails
+root preflight and checks that it starts the recovery console. The serial logs are
 `build/rust-ext4-smoke.log`, `build/rust-sd-readonly-handoff.log`, and
 `build/rust-sd-readonly-recovery.log`.
 
