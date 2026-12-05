@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+root=$PWD
+# shellcheck source=scripts/sd-build-lock.sh
+source "$root/scripts/sd-build-lock.sh"
 mkdir -p build/rust-kernel
 if [[ ${1:-} == uartboot ]]; then
     cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-uartboot

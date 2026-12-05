@@ -2326,3 +2326,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 ### 2026-12-04 — Merge notes from main
 
 ### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Linux replayed an outstanding Rust transaction
+
+- Added checkpoint deferral for writable p4 in a disposable headless Rust QEMU fixture. Normal build and FAT boot inputs refuse the test flags. Clean unmount and read-only remount checkpoint the latest transaction before retiring it.
+- The interchange smoke passed. After Rust used `dd conv=fsync`, the test stopped only its QEMU process. The data partition showed `NeedsRecovery` and a committed transaction. The file was absent from its home directory with journal replay bypassed. Rebuilding for Linux preserved the data partition hash. Linux recovered the exact file and kept both earlier files, then powered off with an `e2fsck -fn` exit of 0.
+- `just check` passed. A separate regression test checked rejection of both fixture flags from FAT boot configuration without modifying the image. A direct Rust image build also refused the flags before changing its generation file.

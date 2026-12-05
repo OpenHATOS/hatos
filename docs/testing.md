@@ -23,7 +23,12 @@ kernel.org fails.
 Linux. The host builds two committed journal transactions and revokes one
 of their writes. The smoke verifies that rebuilding for Rust preserved the
 pending journal byte for byte, then checks the resulting contents after
-Rust boots and replays it.
+Rust boots and replays it. The reverse handoff starts a disposable Rust
+guest with checkpoint deferral enabled, writes a file with `fsync`, and
+stops QEMU. The smoke checks that a committed transaction remains in the
+log and that the file's directory entry has not reached its home block.
+After rebuilding for Linux, it verifies both earlier files and the recovered
+file. Both kernels finish with a clean data filesystem check.
 
 ## Choose the right evidence
 

@@ -31,7 +31,7 @@ pub fn mount(
         n if n == ms::MS_REMOUNT || n == (ms::MS_REMOUNT | ms::MS_BIND) => {
             if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&vfs.filesystem(&location)?) {
                 if flags & ms::MS_RDONLY != 0 {
-                    volume.sync()?;
+                    volume.sync_checkpoint()?;
                 } else if !volume.is_writable() {
                     return Err(-errno::EROFS);
                 }
@@ -77,7 +77,8 @@ pub fn mount(
                         .filter(|minor| *minor != 0)
                         .ok_or(-errno::ENOTBLK)?;
                     vfs.require_directory(&location)?;
-                    let volume = Ext4Volume::mount(minor, flags & ms::MS_RDONLY != 0, data)?;
+                    let volume =
+                        Ext4Volume::mount(minor, flags & ms::MS_RDONLY != 0, data, &vfs.bootargs)?;
                     let fs = vfs.allocate_fs()?;
                     return vfs.attach(
                         location,
@@ -162,7 +163,7 @@ pub fn umount2(path: &PathRequest, flags: u64) -> Result<(), i64> {
         && let Some(spec) = vfs.mounts.spec(id)
         && let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&spec.fs)
     {
-        volume.sync()?;
+        volume.sync_checkpoint()?;
     }
     let refs = &vfs.refs;
     let removed = vfs.mounts.umount(id, flags & ms::MNT_DETACH != 0, |id| {

@@ -327,3 +327,30 @@ fn interrupted_namespace_commit_recovers_a_complete_tree_or_the_previous_root() 
         fsck(&fixture, &image);
     }
 }
+
+#[test]
+fn clean_unmount_checkpoints_a_deferred_commit() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let mut fs = writable(&mut bytes);
+    fs.defer_checkpoint_for_test();
+    let ino = fs
+        .create(ROOT_INO, "deferred", 0o600, (0, 0), TIME)
+        .unwrap();
+    fs.write(ino, 0, b"committed before checkpoint", TIME)
+        .unwrap();
+    fs.sync(TIME.unix_seconds).unwrap();
+    assert_eq!(fs.lookup(ROOT_INO, "deferred"), Ok(ino));
+    assert!(fs.unmount(TIME.unix_seconds).is_ok());
+    fsck(&fixture, &bytes);
+    let mut reader = Ext4Fs::mount(
+        disk(&mut bytes),
+        MountOptions::parse(true, "noload").unwrap(),
+    )
+    .unwrap();
+    let ino = reader.lookup(ROOT_INO, "deferred").unwrap();
+    let mut result = [0; 27];
+    assert_eq!(reader.read(ino, 0, &mut result), Ok(result.len()));
+    assert_eq!(&result, b"committed before checkpoint");
+}

@@ -433,6 +433,12 @@ include:
   volume CRC32C seed. Group descriptor checksums also include the group
   number.
 
+  The journal interchange smoke can hold the latest committed p4
+  transaction in the log for replay by Linux. This requires both disposable
+  QEMU command-line flags. A read-only remount and clean unmount checkpoint
+  the transaction before releasing the filesystem. The image builder refuses
+  these flags in FAT boot configuration.
+
 - **Rust swap:** The fstab service can activate one SD partition with a valid
   4 KiB swap v1 header. The kernel checks the declared area against the
   partition bounds and reserves the header and bad pages. Anonymous mmap and

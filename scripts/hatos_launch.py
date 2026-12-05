@@ -16,6 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 LOCK_VAR = "HATOS_BUILD_LOCK_FD"
+FIXTURE_FLAGS = {"hatos.disposable_vm", "hatos.ext4.defer_checkpoint"}
 PI_FIRMWARE = ("bootcode.bin", "start.elf", "fixup.dat", "bcm2710-rpi-3-b.dtb", "overlays/disable-bt.dtbo")
 IMAGE_TOOL = ("cargo", "run", "--locked", "--release", "--quiet", "-p", "hatos-image", "--")
 
@@ -64,8 +65,8 @@ def generation(directory):
 
 def build_image(kernel, image, fd, reset=False, pi=False):
     extra = os.environ.get("HATOS_EXTRA_CMDLINE", "").split()
-    if any(arg.partition("=")[0] == "hatos.disposable_vm" for arg in extra):
-        raise ValueError("hatos.disposable_vm is reserved for disposable QEMU tests")
+    if any(arg.partition("=")[0] in FIXTURE_FLAGS for arg in extra):
+        raise ValueError("checkpoint and disposable VM flags are reserved for disposable QEMU tests")
     boot_dir = None
     pi_variant = None
     if pi:
@@ -132,7 +133,7 @@ def checked_generation(kernel, image):
     return token
 
 
-def qemu_command(kernel, image, token, port, graphical, pidfile):
+def qemu_command(kernel, image, token, port, graphical, pidfile, *, defer_checkpoint=False):
     _, binary, dtb = artifacts(kernel, graphical)
     console = "ttyAMA0,115200"
     if graphical and kernel == "linux":
@@ -143,6 +144,11 @@ def qemu_command(kernel, image, token, port, graphical, pidfile):
         if any(char.isspace() for char in address):
             raise ValueError("The journal forwarding address cannot contain whitespace")
         cmdline += f" hatos.journal_forward={address} hatos.clock_unix={int(time.time())}"
+    if defer_checkpoint:
+        if (kernel != "rust" or graphical or pidfile is None
+                or not image.resolve().is_relative_to((BUILD / "fixtures").resolve())):
+            raise ValueError("checkpoint deferral requires a headless Rust QEMU fixture and PID file")
+        cmdline += " hatos.disposable_vm=1 hatos.ext4.defer_checkpoint=1"
     drive = str(image).replace(",", ",,")
     command = [
         "qemu-system-aarch64", "-M", "raspi3b", "-m", "1G", "-smp", "4",
@@ -196,14 +202,15 @@ def wait_for_qemu(process, monitor, daemon):
             qmp_request(wire, "query-status")
 
 
-def launch(kernel, image, port, graphical=False, build=False, pidfile=None):
+def launch(kernel, image, port, graphical=False, build=False, pidfile=None, *, defer_checkpoint=False):
     with tempfile.TemporaryDirectory(prefix="hatos-qmp-") as temporary:
         monitor = Path(temporary) / "qmp"
         with build_lock(build) as fd:
             if build:
                 build_image(kernel, image, fd)
             token = checked_generation(kernel, image)
-            args = qemu_command(kernel, image, token, port, graphical, pidfile)
+            args = qemu_command(kernel, image, token, port, graphical, pidfile,
+                                defer_checkpoint=defer_checkpoint)
             with subprocess.Popen([*args, "-qmp", f"unix:{monitor},server=on,wait=off"],
                                   cwd=ROOT, close_fds=True) as process:
                 try:
@@ -234,6 +241,8 @@ def main():
         mode.add_argument("kernel", choices=("rust", "linux"))
         mode.add_argument("--port", type=int, default=2222)
         mode.add_argument("-pidfile", type=Path)
+        if action == "boot":
+            mode.add_argument("--defer-checkpoint", action="store_true")
     check = modes.add_parser("fsck")
     check.add_argument("mode", choices=("repair", "check", "rollback"))
     args = parser.parse_args()
@@ -252,7 +261,8 @@ def main():
                         pi=args.action == "image-pi")
     else:
         return launch(args.kernel, image, args.port, graphical=args.action in ("gui", "boot-gui"),
-                      build=args.action in ("run", "gui"), pidfile=args.pidfile)
+                      build=args.action in ("run", "gui"), pidfile=args.pidfile,
+                      defer_checkpoint=getattr(args, "defer_checkpoint", False))
     return 0
 
 

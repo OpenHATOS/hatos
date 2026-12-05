@@ -66,6 +66,28 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(())
     }
 
+    /// Leave the latest committed transaction in the log for a recovery test.
+    pub fn defer_checkpoint_for_test(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            writer.set_defer_checkpoint(true);
+        }
+    }
+
+    /// Make all committed metadata durable at its home blocks.
+    ///
+    /// # Errors
+    /// Returns the first commit or checkpoint error.
+    pub fn sync_checkpoint(&mut self, unix_seconds: u64) -> Result<(), Error> {
+        self.sync(unix_seconds)?;
+        if let Some(writer) = &mut self.writer
+            && let Err(error) = writer.checkpoint(&mut self.device)
+        {
+            self.write_error = Some(error);
+            return Err(Error::Io(error));
+        }
+        Ok(())
+    }
+
     /// Finish a writable mount and return the clean backing device.
     ///
     /// # Errors
@@ -85,7 +107,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 return Err(Error::Io(-errno::EBUSY));
             }
             self.recover_orphans()?;
-            self.sync(unix_seconds)?;
+            self.sync_checkpoint(unix_seconds)?;
             self.set_recovery_anchor(false)?;
             self.writer = None;
         }

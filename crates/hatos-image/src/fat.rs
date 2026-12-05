@@ -98,7 +98,24 @@ pub(crate) fn check_boot_inputs(files: &[(String, PathBuf)]) -> io::Result<()> {
         let why = match std::fs::metadata(path) {
             Ok(m) if !m.is_file() => "not a regular file".to_owned(),
             Ok(_) => match File::open(path) {
-                Ok(_) => continue,
+                Ok(mut file) => {
+                    if name.eq_ignore_ascii_case("cmdline.txt") {
+                        let mut text = String::new();
+                        file.read_to_string(&mut text)?;
+                        if text.split_ascii_whitespace().any(|word| {
+                            matches!(
+                                word.split('=').next(),
+                                Some("hatos.disposable_vm" | "hatos.ext4.defer_checkpoint")
+                            )
+                        }) {
+                            return Err(crate::invalid(
+                                "cmdline.txt contains a disposable QEMU flag",
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
                 Err(e) => e.to_string(),
             },
             Err(e) => e.to_string(),

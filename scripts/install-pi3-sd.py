@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import shutil
 
+from hatos_launch import FIXTURE_FLAGS
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TARGET = "graphical.target"
 
@@ -20,8 +22,8 @@ def stage_sd_boot(
     generation: str | None = None,
 ) -> None:
     extra = cmdline_extra.split()
-    if any(arg.partition("=")[0] == "hatos.disposable_vm" for arg in extra):
-        raise ValueError("hatos.disposable_vm is reserved for disposable QEMU tests")
+    if any(arg.partition("=")[0] in FIXTURE_FLAGS for arg in extra):
+        raise ValueError("checkpoint and disposable VM flags are reserved for disposable QEMU tests")
     rust = ROOT / "build/rust-kernel"
     kernel_path = {"standalone": "Image-slim", "sdroot": "Image", "uartboot": "uartboot.img"}
     kernel_src = rust / kernel_path[variant]
