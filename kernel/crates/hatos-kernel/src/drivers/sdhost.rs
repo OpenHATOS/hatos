@@ -144,6 +144,10 @@ impl BlockDevice for Disk {
             .write_sector(lba, buf)
     }
 
+    fn flush(&mut self) -> Result<(), i64> {
+        DISK.lock().as_mut().ok_or(-errno::ENODEV)?.flush()
+    }
+
     fn sector_count(&self) -> u64 {
         self.sectors
     }
@@ -192,28 +196,32 @@ pub fn read_at(minor: u8, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
     read_bytes(&mut view, offset as u64, dst)
 }
 
-// Only one filesystem may own a physical partition. Every Ext4Device holds
+// Only one filesystem or swap area may own a physical partition. Every ClaimedPartition holds
 // this claim through probe, attached mounts, and retained detached mounts.
-static EXT4_PARTITIONS: SpinLock<u8> = SpinLock::new(0);
+static PARTITION_CLAIMS: SpinLock<u8> = SpinLock::new(0);
 
-pub struct Ext4Device {
+pub struct ClaimedPartition {
     view: PartitionDevice<Disk>,
     bit: u8,
 }
 
-impl Drop for Ext4Device {
+impl Drop for ClaimedPartition {
     fn drop(&mut self) {
-        *EXT4_PARTITIONS.lock() &= !self.bit;
+        *PARTITION_CLAIMS.lock() &= !self.bit;
     }
 }
 
-impl BlockDevice for Ext4Device {
+impl BlockDevice for ClaimedPartition {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
         self.view.read_sector(lba, buf)
     }
 
-    fn write_sector(&mut self, _lba: u32, _buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
-        Err(-errno::EROFS)
+    fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.view.write_sector(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.view.flush()
     }
 
     fn sector_count(&self) -> u64 {
@@ -221,8 +229,8 @@ impl BlockDevice for Ext4Device {
     }
 }
 
-/// Claim a bounded SD partition for exclusive filesystem use.
-pub fn claim_ext4(minor: u8) -> Result<Ext4Device, i64> {
+/// Claim a bounded SD partition for exclusive filesystem or swap use.
+pub fn claim_partition(minor: u8) -> Result<ClaimedPartition, i64> {
     let (disk, part) = {
         let card = CARD.lock();
         let card = card.as_ref().ok_or(-errno::ENODEV)?;
@@ -245,12 +253,12 @@ pub fn claim_ext4(minor: u8) -> Result<Ext4Device, i64> {
     }
     let view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
     let bit = 1u8 << minor;
-    let mut claims = EXT4_PARTITIONS.lock();
+    let mut claims = PARTITION_CLAIMS.lock();
     if *claims & bit != 0 {
         return Err(-errno::EBUSY);
     }
     *claims |= bit;
-    Ok(Ext4Device { view, bit })
+    Ok(ClaimedPartition { view, bit })
 }
 
 fn base() -> usize {

@@ -176,8 +176,6 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     drop(net_initrd);
     let initramfs_bytes = if prepared.is_some() {
         &[]
-    } else if !INITRAMFS.is_empty() {
-        INITRAMFS
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
         kprintln!(
             "vfs: using external initrd at {:#x} ({} KiB)",
@@ -186,7 +184,10 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         );
         ext
     } else {
-        &[]
+        if !INITRAMFS.is_empty() {
+            kprintln!("vfs: using embedded boot initramfs");
+        }
+        INITRAMFS
     };
     let entries = vfs::init(initramfs_bytes, &full_cmdline, prepared);
     vfs::register_legacy_data();

@@ -136,9 +136,11 @@ Recorded (verified on QEMU, see the worklog):
   (the Linux fallback defaults to the realtime clock, and `EVIOCSCLOCKID` is attempted) is
   replaced by the read time.
 
-Launching: `just gui`, `just boot-gui-rust`, `just boot-rust-kernel`, the Linux QEMU
-recipes (through `scripts/qemu-journal.sh`), `just deploy-pi3`, `just smoke-pi3` and
-`just install-pi3-sd` append the arguments printed by `scripts/otel-env.sh`:
+Launching: the QEMU launcher (`scripts/hatos_launch.py`, behind `just boot`, `just boot-gui` and
+the other boot recipes), the Linux QEMU recipes (through `scripts/qemu-journal.sh`) and
+`just install-pi3-sd` append the arguments printed by `scripts/otel-env.sh`. For a UART
+deploy set them yourself: `HATOS_EXTRA_CMDLINE="$(bash scripts/otel-env.sh pi3)" just deploy-pi3`.
+The arguments are
 `hatos.otel=<Kudzu>:4318 hatos.instance=<name> hatos.clock_unix=<epoch> hatos.board=<qemu|pi3>
 hatos.kernel=<rust|linux>`. They are omitted when OpenObserve is not installed or
 `HATOS_OTEL=off`. The instance name is `qemu-<ssh port>`, `pi3-<UART bridge serial>`
@@ -154,7 +156,7 @@ plain (`host_name`, `service_version`, `kind`). The `HATOS latency` dashboard
 shows p50/p95 input latency by `kind`, instance and commit and p95 frame time per app,
 with an instance filter.
 
-Limits: the physical Pi 3 B path (`just deploy-pi3`) builds and boots with the
+Limits: the physical Pi 3 B path (`just deploy-pi3` with the variable above) builds and boots with the
 arguments, but its end-to-end export has not been verified: the bench Pi had no
 Ethernet link and `deploy-pi3` uploads the slim initramfs, which has no certificates.
 An SD-staged Pi (`just install-pi3-sd`) bakes `hatos.clock_unix` into `cmdline.txt` at staging

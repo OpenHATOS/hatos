@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 out="$root/build/rust-kernel"
+# shellcheck source=scripts/sd-build-lock.sh
+source "$root/scripts/sd-build-lock.sh"
+rm -f -- "$out/generation"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
@@ -38,6 +41,9 @@ file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
 file /etc/hatos/licenses/ripgrep.txt $root/config/licenses/ripgrep.txt 644 0 0
 file /etc/hatos/licenses/russh.txt $root/config/licenses/russh.txt 644 0 0
 file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt 644 0 0
+file /etc/hatos/licenses/HATOS-GPL-2.0.txt $root/LICENSE 644 0 0
+file /etc/hatos/licenses/HATOS-MIT.txt $root/LICENSE-MIT 644 0 0
+file /etc/hatos/licenses/HATOS-Apache-2.0.txt $root/LICENSE-APACHE 644 0 0
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
@@ -106,13 +112,16 @@ LIST
     fi
 fi
 
+python3 scripts/sd-root-manifest.py rust
+python3 scripts/sd-boot-manifest.py rust
+python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 
 # Compile the standalone BCM2837 QEMU device tree (requires no Linux checkout).
 dtc -I dts -O dtb -o "$out/qemu-raspi3b.dtb" "$root/kernel/dts/qemu-raspi3b.dts"
 
 # Build the bare-metal AArch64 Rust kernel with embedded initramfs and emit a Linux-format Image.
-HATOS_INITRAMFS_CPIO="$out/initramfs.cpio" \
+HATOS_INITRAMFS_CPIO="$out/initramfs-boot.cpio" \
     cargo build --manifest-path "$root/kernel/Cargo.toml" \
     --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
 
@@ -127,3 +136,5 @@ fi
 "$objcopy" -O binary \
     "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
     "$out/Image"
+
+python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

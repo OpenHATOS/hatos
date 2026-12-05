@@ -4,7 +4,7 @@
 name = "esp32s3-hid-injector"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-only"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/kerryhatcher/hatos"
 description = "UART-driven USB HID keyboard and mouse injector firmware for the ESP32-S3"
 publish = false

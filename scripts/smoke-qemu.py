@@ -9,6 +9,7 @@ os.chdir(Path(__file__).resolve().parent.parent)
 args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
         '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56', '-netdev', 'user,id=net0',
         '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+        '-initrd', 'build/linux-qemu/initramfs-test.cpio',
         '-dtb', 'build/qemu-pi3.dtb',
         '-append', 'console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init',
         '-display', 'none', '-serial', 'stdio', '-monitor', 'none']

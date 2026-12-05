@@ -26,7 +26,15 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("hatos-image: {e}");
-            ExitCode::FAILURE
+            match (command.as_str(), e.kind()) {
+                ("flash-plan" | "flash", io::ErrorKind::ResourceBusy) => ExitCode::from(4),
+                ("flash-plan" | "flash", _)
+                    if e.to_string().starts_with("fingerprint: MISMATCH") =>
+                {
+                    ExitCode::from(3)
+                }
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

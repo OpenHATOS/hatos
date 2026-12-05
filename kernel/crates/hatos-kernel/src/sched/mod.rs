@@ -55,10 +55,12 @@ pub struct Task {
     pub pgid: u32,
     pub sid: u32,
     pub cred: kernel_core::cred::Credentials,
+    umask: Arc<IrqSpinLock<u32>>,
     pub state: TaskState,
     pub ctx: CpuContext,
     _kernel_stack: Vec<u8>,
     pub vm: Option<Arc<IrqSpinLock<VmSpace>>>,
+    ttbr0: u64,
     pub fds: Arc<IrqSpinLock<FdTable>>,
     pub root: Option<vfs::PathRef>,
     pub cwd: Option<vfs::PathRef>,
@@ -260,13 +262,30 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Synchronize with VM updates and recheck a faulting user access.
-#[must_use]
-pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> bool {
+/// Resolve a user translation fault and recheck the requested access.
+pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> Result<bool, i64> {
     let Some(vm) = current_vm() else {
-        return false;
+        return Ok(false);
     };
-    vm.lock().retry_user_fault(fault_va, write, execute)
+    {
+        let mut space = vm.lock();
+        if !space.needs_frame(fault_va, write, execute) {
+            return Ok(space.retry_user_fault(fault_va, write, execute));
+        }
+    }
+    let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
+    let mut space = vm.lock();
+    if !space.needs_frame(fault_va, write, execute) {
+        crate::mm::free_frame(pa);
+        return Ok(space.retry_user_fault(fault_va, write, execute));
+    }
+    match space.install_page(fault_va, pa) {
+        Ok(true) => Ok(space.retry_user_fault(fault_va, write, execute)),
+        outcome => {
+            crate::mm::free_frame(pa);
+            outcome
+        }
+    }
 }
 
 /// Replace task roots and working directories that pointed at the old namespace root.
@@ -349,9 +368,11 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         pgid: pid,
         sid: pid,
         cred: kernel_core::cred::Credentials::root(),
+        umask: Arc::new(IrqSpinLock::new(0o022)),
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
+        ttbr0: vm.root_pa(),
         vm: Some(Arc::new(IrqSpinLock::new(vm))),
         fds: Arc::new(IrqSpinLock::new(FdTable::with_stdio())),
         cwd: Some(root.clone()),
@@ -394,6 +415,7 @@ pub fn clone_current(
         inherited_group,
         inherited_session,
         parent_cred,
+        inherited_creation_mask,
         parent_root,
         parent_cwd,
         parent_exe,
@@ -412,6 +434,7 @@ pub fn clone_current(
             parent.pgid,
             parent.sid,
             parent.cred,
+            parent.umask.clone(),
             parent.root.clone(),
             parent.cwd.clone(),
             parent.exe_path.clone(),
@@ -429,6 +452,11 @@ pub fn clone_current(
         Arc::new(IrqSpinLock::new(cloned))
     };
 
+    let child_umask = if flags & proc::CLONE_FS != 0 {
+        inherited_creation_mask
+    } else {
+        Arc::new(IrqSpinLock::new(*inherited_creation_mask.lock()))
+    };
     let child_fds = if share_vm {
         parent_fds
     } else {
@@ -457,9 +485,13 @@ pub fn clone_current(
         ctx.tpidr_el0 = read_tpidr_el0();
     }
 
-    let mut sched = SCHEDULER.lock();
-    let child_pid = sched.next_pid;
-    sched.next_pid += 1;
+    let child_pid = {
+        let mut sched = SCHEDULER.lock();
+        let child_pid = sched.next_pid;
+        sched.next_pid += 1;
+        child_pid
+    };
+    let ttbr0 = child_vm.lock().root_pa();
 
     if (flags & proc::CLONE_CHILD_SETTID) != 0 && child_tid_va != 0 {
         let _ = child_vm
@@ -483,10 +515,12 @@ pub fn clone_current(
         pgid: inherited_group,
         sid: inherited_session,
         cred: parent_cred,
+        umask: child_umask,
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
         vm: Some(child_vm),
+        ttbr0,
         fds: child_fds,
         root: parent_root,
         cwd: parent_cwd,
@@ -503,6 +537,15 @@ pub fn clone_current(
             0
         },
     });
+    let mut sched = SCHEDULER.lock();
+    if share_vm
+        && sched
+            .tasks
+            .get(&current_pid())
+            .is_none_or(|parent| parent.group_exit)
+    {
+        return Err(-errno::ESRCH);
+    }
     sched.tasks.insert(child_pid, task);
     sched.ready.push_back(child_pid);
     Ok(child_pid)
@@ -545,6 +588,7 @@ pub fn exec_current(
             }
         }
         drop(actions);
+        task.ttbr0 = new_vm.root_pa();
         task.vm.replace(Arc::new(IrqSpinLock::new(new_vm)))
     });
     drop(old_vm);
@@ -1061,10 +1105,10 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
         while let Some(pid) = sched.ready.pop_front() {
             if let Some(task) = sched.tasks.get_mut(&pid)
                 && task.state == TaskState::Ready
-                && let Some(ref vm) = task.vm
+                && task.vm.is_some()
             {
                 task.state = TaskState::Running(slot);
-                let ttbr0 = vm.lock().root_pa();
+                let ttbr0 = task.ttbr0;
                 let ctx_ptr: *const CpuContext = &raw const task.ctx;
                 picked = Some((pid, ttbr0, ctx_ptr));
                 break;
@@ -1113,6 +1157,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 crate::drivers::hid::poll_periodic();
                 crate::drivers::audio::poll_periodic();
                 crate::drivers::thermal::poll_periodic();
+                crate::vfs::poll_periodic();
             }
             arch::wfi();
         }
@@ -1200,31 +1245,55 @@ where
 /// Select the largest non-init task and queue `SIGKILL` (`9`) to relieve physical memory pressure.
 #[must_use]
 pub fn oom_kill_largest() -> Option<u32> {
-    let caller = current_pid();
-    let mut sched = SCHEDULER.lock();
+    let caller = with_current(|task| task.tgid).unwrap_or_else(current_pid);
     let mut candidates = Vec::new();
-    for task in sched.tasks.values() {
-        if matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) || task.pid == caller {
+    for (pid, vm) in live_address_spaces() {
+        if pid == caller || pid <= 1 {
             continue;
         }
-        let rss_pages = task
-            .vm
-            .as_ref()
-            .map_or(0, |vm| vm.lock().mapped_page_count());
+        let Some(vm) = vm.try_lock() else { continue };
         candidates.push(kernel_core::oom::OomCandidate {
-            pid: task.pid,
-            rss_pages,
+            pid,
+            rss_pages: vm.mapped_page_count(),
             oom_score_adj: 0,
-            is_init: task.pid <= 1,
+            is_init: false,
         });
     }
     let victim_pid = kernel_core::oom::select_oom_victim(&candidates)?;
-    if let Some(victim) = sched.tasks.get_mut(&victim_pid) {
+    let mut sched = SCHEDULER.lock();
+    if let Some(victim) = sched.tasks.get_mut(&victim_pid)
+        && !matches!(victim.state, TaskState::Zombie(_) | TaskState::Dead)
+    {
         victim.pending_signals |= 1u64 << (9 - 1);
         if matches!(victim.state, TaskState::Sleeping(_)) {
             victim.state = TaskState::Ready;
             sched.ready.push_back(victim_pid);
         }
+        return Some(victim_pid);
     }
-    Some(victim_pid)
+    None
+}
+
+/// Snapshot the live task address spaces without taking any of their locks.
+pub fn live_address_spaces() -> Vec<(u32, Arc<IrqSpinLock<VmSpace>>)> {
+    SCHEDULER
+        .lock()
+        .tasks
+        .values()
+        .filter(|task| !matches!(task.state, TaskState::Zombie(_) | TaskState::Dead))
+        .filter_map(|task| Some((task.tgid, task.vm.clone()?)))
+        .collect()
+}
+
+pub fn current_umask() -> u32 {
+    with_current(|task| task.umask.clone()).map_or(0o022, |mask| *mask.lock())
+}
+
+pub fn set_umask(value: u64) -> i64 {
+    with_current(|task| task.umask.clone()).map_or(0o022, |mask| {
+        i64::from(core::mem::replace(
+            &mut *mask.lock(),
+            u32::try_from(value & 0o777).unwrap_or(0),
+        ))
+    })
 }

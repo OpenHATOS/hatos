@@ -25,6 +25,7 @@ fn swap_buf(label: &str) -> Vec<u8> {
     let mut b = vec![0_u8; 8192];
     b[1024..1028].copy_from_slice(&1_u32.to_le_bytes());
     b[1052..1052 + label.len()].copy_from_slice(label.as_bytes());
+    b[1028..1032].copy_from_slice(&255_u32.to_le_bytes());
     b[4086..4096].copy_from_slice(b"SWAPSPACE2");
     b
 }

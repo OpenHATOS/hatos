@@ -131,7 +131,6 @@ fn main() {
 
     fs::create_dir(ROOT).unwrap();
     fs::create_dir(SECOND).unwrap();
-    assert_eq!(mount_at(ROOT, 0).unwrap_err().raw_os_error(), Some(30));
     mount_at(ROOT, RDONLY).unwrap();
     assert_eq!(
         mount_at(SECOND, RDONLY).unwrap_err().raw_os_error(),

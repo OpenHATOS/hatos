@@ -128,14 +128,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
-        nr::UMASK => 0o022,
+        nr::UMASK => sched::set_umask(args[0]),
         nr::SYNC => {
-            if let Err(error) = drivers::sdhost::sync() {
-                kprintln!("HATOS-kernel: SD sync failed: {error}");
-            }
+            crate::vfs::sync_all();
             0
         }
-        nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync().err().unwrap_or(0),
+        nr::FSYNC | nr::FDATASYNC | nr::SYNCFS => fs::sys_fsync(args[0]),
+        nr::UTIMENSAT => fs::sys_utimensat(args[0], args[1], args[2], args[3]),
         nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
@@ -171,19 +170,24 @@ pub fn dispatch(frame: &mut TrapFrame) {
             let code = (args[0] as i32) & 0xff;
             sched::exit_group(code << 8)
         }
+        nr::SWAPON => fs::sys_swapon(args[0], args[1]),
+        nr::SWAPOFF => fs::sys_swapoff(args[0]),
         nr::REBOOT => {
             if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
                 const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
                 const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
-                if let Err(error) = drivers::sdhost::sync() {
-                    kprintln!("HATOS-kernel: SD sync failed before reboot: {error}");
-                }
+                const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_fedc;
+                crate::vfs::sync_all();
                 let cmd = args[2] & 0xffff_ffff;
                 if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
                     kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
                     drivers::watchdog::reboot()
                 }
-                kprintln!("HATOS-kernel: poweroff/halt requested; halting");
+                if cmd == LINUX_REBOOT_CMD_POWER_OFF {
+                    kprintln!("HATOS-kernel: powering off");
+                    drivers::watchdog::poweroff();
+                }
+                kprintln!("HATOS-kernel: halt requested; halting");
                 arch::halt_forever()
             }
             -errno::EPERM

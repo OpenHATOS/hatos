@@ -1,0 +1,101 @@
+# SD storage
+
+The QEMU launch recipes use the sparse image `build/hatos-sd.img`. Set
+`HATOS_SD_IMAGE` to use a different file. The host image builder requires
+Linux and e2fsprogs 1.47.x.
+
+| Partition | Format | Use |
+| --- | --- | --- |
+| 1 | FAT32 | Kernel and boot files |
+| 2 | Journaled ext4 | Read-only system root |
+| 3 | Linux swap | Virtual memory |
+| 4 | Journaled ext4 | Persistent data at `/data` |
+
+HATOS bind-mounts `/home`, `/var`, `/usr/local` and `/etc/local` from
+`/data`. Image updates preserve partition 4. `just sd-reset` discards it.
+
+## Build and boot
+
+```sh
+just sd-image-rust
+just boot
+just sd-image-linux
+just boot-linux
+```
+
+Power off the guest with `hatosctl poweroff` before switching kernels. Both
+kernels use the same image and data layout. Each image update records the
+matching kernel build generation. If `just boot` or `just boot-linux` reports a
+generation mismatch, rebuild the image for the kernel you want to run.
+`just run` and `just gui` build and boot in one command. Set
+`HATOS_KERNEL=linux` to select the Linux fallback.
+
+The embedded minimal initramfs mounts the SD root and transfers control to
+it. If it cannot mount or validate the root, it opens a recovery console on
+the serial port. If storage setup fails after the handoff, the requested
+session starts with a storage warning and without persistent data.
+The SD root and the recovery archive both include `/bin/sync`. It flushes
+writes on the guest’s mounted filesystems.
+
+## Check and repair
+
+Stop the guest before running an offline data filesystem check. Use
+`just sd-fsck-check` to inspect the data partition and `just sd-fsck` to
+repair it. The repair checks a copy and saves the preceding image so
+`just sd-fsck-rollback` can restore it.
+
+## Prepare a Pi 3 B image
+
+Set `HATOS_PI_BOOT_DIR` to a directory containing `bootcode.bin`,
+`start.elf`, `fixup.dat`, `bcm2710-rpi-3-b.dtb` and
+`overlays/disable-bt.dtbo`, then run `just sd-image-pi`. The default
+`HATOS_PI_KERNEL8=hatos` packages the Rust kernel for direct firmware boot.
+`HATOS_PI_KERNEL8=uartboot` packages the UART chainloader and builds a
+generation-matched `build/rust-kernel/Image-sdroot` for `just deploy-pi3-sdroot`.
+The upload requires a Pi 3 B booting the uartboot card.
+
+### Plan, flash and verify
+
+Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set
+`HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved fingerprint. The
+syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`. Later flashes use
+the recorded fingerprint.
+
+```sh
+just sd-flash-plan "$device"
+just sd-flash "$device" "$token"
+just sd-verify "$device"
+```
+
+Use the token printed by the plan for the current disk attachment. A
+mounted card or active swap prevents the plan from issuing a token. The owner
+must release every mount and swap user before running the plan again. Preserve
+`HATOS_CARD_INITIAL_FINGERPRINT` for both first-flash commands if the owner
+runs them with `sudo`. Hardware writes and partition refresh require root or
+equivalent privileges.
+
+The write replaces the first 29 GiB of the card, zeroes sparse image holes,
+and writes a new MBR disk identifier. It checks the boot generation,
+filesystem labels and identifiers, and runs `fsck.vfat -n` and `e2fsck -fn`
+on bounded copies from the same device descriptor. After successful
+verification it stores the fingerprint under
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/`. Under `sudo` it uses
+the invoking user's default state directory. The `hatos-image` card commands
+accept `--state-dir` to select another location explicitly.
+
+`just sd-verify "$device" "$image"` uses the specified source image. The
+CLI's `verify-card --full` also checks the written bytes against the image
+and accounts for the new disk identifier. Use the full comparison before
+booting the card because normal guest writes change the data partition.
+
+After the owner moves a verified card into the Pi, run
+`python3 scripts/pi3-sdroot-check.py --hdmi` for a direct firmware boot, or
+`python3 scripts/pi3-sdroot-check.py --uartboot` for the chainloader variant.
+The script uses the flashed generation record to check both boots, verifies
+the mounts and swap over SSH, and checks a file written with `fsync` before reboot.
+It powers off through the guest and waits for the clean serial teardown
+message. The HDMI capture is optional. Physical SD-root verification is
+pending.
+
+`just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
+only a disposable loop device backed by a file under `build/fixtures/`.

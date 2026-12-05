@@ -239,6 +239,6 @@ impl<D: BlockDevice> Ext4Fs<D> {
         if !self.valid_block(physical) || dst.len() as u64 != size {
             return Err(Error::Corrupt("block pointer", physical));
         }
-        read_exact(&mut self.device, physical * size, dst)
+        self.read_metadata(physical * size, dst)
     }
 }

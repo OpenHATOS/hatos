@@ -29,10 +29,14 @@ pub mod errno {
     pub const ESPIPE: i64 = 29;
     pub const EROFS: i64 = 30;
     pub const EPIPE: i64 = 32;
+    pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
+    pub const EBADMSG: i64 = 74;
+    pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
     pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;
@@ -95,6 +99,8 @@ pub mod nr {
     pub const SYNC: u64 = 81;
     pub const FSYNC: u64 = 82;
     pub const FDATASYNC: u64 = 83;
+    pub const UTIMENSAT: u64 = 88;
+    pub const SYNCFS: u64 = 267;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const WAITID: u64 = 95;
@@ -158,6 +164,8 @@ pub mod nr {
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
     pub const FADVISE64: u64 = 223;
+    pub const SWAPON: u64 = 224;
+    pub const SWAPOFF: u64 = 225;
     pub const MPROTECT: u64 = 226;
     pub const MLOCK: u64 = 228;
     pub const MUNLOCK: u64 = 229;
@@ -224,6 +232,7 @@ pub mod open_flags {
     pub const O_TRUNC: u32 = 512;
     pub const O_APPEND: u32 = 1024;
     pub const O_NONBLOCK: u32 = 2048;
+    pub const O_DSYNC: u32 = 0x1000;
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
     pub const O_PATH: u32 = 0x0020_0000;
@@ -307,6 +316,7 @@ pub mod sock {
 /// Process creation, signal, and `wait4` constants.
 pub mod proc {
     pub const CLONE_VM: u64 = 0x0000_0100;
+    pub const CLONE_FS: u64 = 0x0000_0200;
     pub const CLONE_VFORK: u64 = 0x0000_4000;
     pub const CLONE_THREAD: u64 = 0x0001_0000;
     pub const CLONE_SETTLS: u64 = 0x0008_0000;

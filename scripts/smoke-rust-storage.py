@@ -118,6 +118,7 @@ def run_qemu_session(
             [
                 "qemu-system-aarch64", "-M", "raspi3b", "-m", "1G", "-smp", "4",
                 "-kernel", str(image), "-dtb", str(dtb),
+                "-initrd", str(image.with_name("initramfs.cpio")),
                 "-drive", drive,
                 "-device", "usb-net,netdev=net0,mac=52:54:00:12:34:56",
                 "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",

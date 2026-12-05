@@ -15,8 +15,20 @@ tls=${HATOS_JOURNAL_TLS_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/hatos-logd/tls}
 tls=$(realpath -e -- "$tls")
 generator="$PWD/build/linux-qemu/usr/gen_init_cpio"
 umask 077
+args=("$@")
+full=""
+for index in "${!args[@]}"; do
+    if [[ ${args[index]} == -initrd ]]; then
+        full=${args[index+1]}
+        unset 'args[index]' 'args[index+1]'
+        break
+    fi
+done
 initrd=$(mktemp "$tls/.guest.XXXXXX")
 trap 'rm -f -- "$initrd"' EXIT
+if [[ -n $full ]]; then
+    cat -- "$full" > "$initrd"
+fi
 (
     cd "$tls"
     "$generator" - <<'LIST'
@@ -25,11 +37,10 @@ file /etc/hatos/syslog/ca.pem ca.pem 600 0 0
 file /etc/hatos/syslog/client.pem client.pem 600 0 0
 file /etc/hatos/syslog/client.key client.key 600 0 0
 LIST
-) > "$initrd"
+) >> "$initrd"
 mv -fT -- "$initrd" "$tls/guest.cpio"
 trap - EXIT
 
-args=("$@")
 for index in "${!args[@]}"; do
     if [[ ${args[index]} == -append ]]; then
         if [[ -n $address ]]; then

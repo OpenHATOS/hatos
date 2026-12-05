@@ -15,21 +15,29 @@ def spawn_qemu_console(
     image: Path | None = None,
     initrd: Path | None = None,
     sdcard: Path | None = None,
+    snapshot_sd: bool = True,
+    no_reboot: bool = False,
+    target: str = "console.target",
     extra_cmdline: str = "",
 ) -> tuple[subprocess.Popen[bytes], bytearray]:
-    """Start headless QEMU raspi3b running the default Rust kernel into console.target."""
-    image = image or ROOT / "build/rust-kernel/Image"
+    """Start headless QEMU raspi3b running the default Rust kernel to the selected target."""
+    if image is None:
+        image = ROOT / "build/rust-kernel/Image"
+        initrd = initrd or image.with_name("initramfs.cpio")
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
         raise RuntimeError(
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
-    bootargs = "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target"
+    bootargs = f"console=ttyAMA0,115200 rdinit=/init hatos.target={target}"
     if extra_cmdline:
         bootargs += f" {extra_cmdline}"
     fixture_args = ["-initrd", str(initrd)] if initrd is not None else []
     if sdcard is not None:
-        fixture_args.extend(["-drive", f"if=sd,format=raw,snapshot=on,file={sdcard}"])
+        storage = "snapshot=on" if snapshot_sd else "snapshot=off,cache=directsync"
+        fixture_args.extend(["-drive", f"if=sd,format=raw,{storage},file={sdcard}"])
+    if no_reboot:
+        fixture_args.append("-no-reboot")
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",
@@ -67,12 +75,18 @@ def read_until(
     buf: bytearray,
     marker: bytes,
     timeout: float = 15.0,
+    *,
+    start: int = 0,
+    failure: bytes | None = None,
 ) -> None:
     """Read from `proc.stdout` into `buf` until `marker` appears or `timeout` elapses."""
     if proc.stdout is None:
         raise RuntimeError("QEMU stdout pipe unavailable")
     deadline = time.monotonic() + timeout
-    while marker not in buf:
+    while buf.find(marker, start) == -1:
+        if failure is not None and buf.find(failure, start) != -1:
+            tail = buf[-500:].decode("utf-8", "replace")
+            raise RuntimeError(f"Guest command failed while waiting for {marker!r}; tail={tail!r}")
         if time.monotonic() > deadline:
             tail = buf[-500:].decode("utf-8", "replace")
             raise RuntimeError(f"Timed out waiting for {marker!r}; tail={tail!r}")
