@@ -2459,3 +2459,8 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 ### 2026-12-04 — merged main's SD-root launcher into the telemetry branch
 
 - `origin/main` replaced the per-recipe QEMU commands with `scripts/hatos_launch.py` and SD images. Resolved `justfile`, `worklog.md` and `docs/kernel-build.md` by taking main's side and re-adding telemetry: `qemu_command` now appends `scripts/otel-env.sh qemu <port>` output (not for disposable fixtures). `deploy-pi3` and `smoke-pi3` no longer pass arguments to `build-rust-kernel-slim`; the UART deploy takes `HATOS_EXTRA_CMDLINE="$(bash scripts/otel-env.sh pi3)"`. `just check` passes on the merged tree.
+
+### 2026-12-04 — QEMU end-to-end check and Aikido findings on PR #73
+
+- Booted the Rust kernel headless in QEMU with `hatos.otel`, `hatos.instance=qemu-e2e` and `hatos.journal_forward=10.0.2.2:6514`, drove Enter, typed keys and Super over QMP, then read everything back through the MCP endpoint: `latency_summary` (input.key p50 42 ms, app.switch p50 2.8 ms, ui.update_render p50 12 ms, 15 key and 4 switch samples), `query_metrics` (counts by kind) and `search_logs` (guest `compositor.service` records from the booted guest, so guest to logd to OpenObserve works).
+- Aikido flagged `MtlsClient::new` for path traversal (high). The directory is a fixed guest path, not attacker input, but `..` components are now rejected with a test (`a_tls_dir_with_a_parent_component_is_rejected`, RED then GREEN). `smoke-mcp.py` uses explicit raises instead of `assert`.

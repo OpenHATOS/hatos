@@ -27,8 +27,17 @@ impl MtlsClient {
     /// Load `ca.pem`, `client.pem` and `client.key` from `tls_dir`.
     ///
     /// # Errors
-    /// Returns an error when a file is missing or is not valid PEM.
+    /// Returns an error when `tls_dir` contains `..`, or a file is missing or is not valid PEM.
     pub fn new(tls_dir: &Path) -> io::Result<Self> {
+        if tls_dir
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS directory must not contain `..`",
+            ));
+        }
         let ca = std::fs::read(tls_dir.join("ca.pem"))?;
         let chain = std::fs::read(tls_dir.join("client.pem"))?;
         let key = std::fs::read(tls_dir.join("client.key"))?;
@@ -162,6 +171,14 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::write_tls_dir;
     use super::*;
+
+    #[test]
+    fn a_tls_dir_with_a_parent_component_is_rejected() {
+        let error = MtlsClient::new(Path::new("/etc/hatos/../shadow"))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
     use opentelemetry_http::{HttpClient, Request};
     use std::io::{Read, Write};
     use std::net::TcpListener;

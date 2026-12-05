@@ -41,17 +41,21 @@ def main() -> int:
     answers = []
     try:
         names = {t["name"] for t in rpc("tools/list")["result"]["tools"]}
-        assert names == EXPECTED, f"tools: {sorted(names)}"
+        if names != EXPECTED:
+            raise AssertionError(f"tools: {sorted(names)}")
         for name, arguments in [("list_instances", {}), ("search_traces", {"limit": 1}), ("search_logs", {"limit": 1}), ("list_dashboards", {})]:
             result = call(name, arguments)
             answers.append(json.dumps(result))
-            assert not result.get("isError"), f"{name}: {result}"
+            if result.get("isError"):
+                raise AssertionError(f"{name}: {result}")
         bad_log = call("search_logs", {"text": "x' OR '1'='1"})
         answers.append(json.dumps(bad_log))
-        assert bad_log.get("isError") is True, f"bad log text accepted: {bad_log}"
+        if bad_log.get("isError") is not True:
+            raise AssertionError(f"bad log text accepted: {bad_log}")
         bad = call("search_traces", {"instance": "x' OR '1'='1"})
         answers.append(json.dumps(bad))
-        assert bad.get("isError") is True, f"bad instance accepted: {bad}"
+        if bad.get("isError") is not True:
+            raise AssertionError(f"bad instance accepted: {bad}")
     except (urllib.error.URLError, AssertionError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
