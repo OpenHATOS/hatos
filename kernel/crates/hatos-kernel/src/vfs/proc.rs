@@ -45,6 +45,7 @@ fn generate_proc_bytes(bootargs: &str, sub: &str) -> Option<Vec<u8>> {
             let idle = total_ticks.saturating_sub(busy);
             Some(format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n").into_bytes())
         }
+        "/swaps" => Some(b"Filename\tType\tSize\tUsed\tPriority\n".to_vec()),
         "/uptime" => {
             let ms = drivers::timer::uptime_ns() / 1_000_000;
             let secs = ms / 1000;
@@ -117,6 +118,11 @@ pub(super) fn open(
             DirEntry {
                 ino: 12,
                 name: "storage".into(),
+                kind: d_type::DT_REG,
+            },
+            DirEntry {
+                ino: 26,
+                name: "swaps".into(),
                 kind: d_type::DT_REG,
             },
             DirEntry {

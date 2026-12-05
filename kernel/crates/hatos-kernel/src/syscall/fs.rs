@@ -1108,3 +1108,70 @@ fn handle_net_ioctl(req: u64, arg: u64) -> i64 {
         _ => -errno::ENOTTY,
     }
 }
+
+fn open_file_at_fd(fd: u64) -> Result<alloc::sync::Arc<vfs::OpenFile>, i64> {
+    let fd = i32::try_from(fd).map_err(|_| -errno::EBADF)?;
+    let table = sched::current_fds().ok_or(-errno::EBADF)?;
+    let entry = table.lock().get(fd).ok_or(-errno::EBADF)?;
+    Ok(entry.file)
+}
+
+pub fn sys_fsync(fd: u64) -> i64 {
+    open_file_at_fd(fd)
+        .and_then(|file| vfs::sync_file(&file))
+        .map_or_else(|error| error, |()| 0)
+}
+
+fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> Result<(), i64> {
+    use kernel_core::abi::Timespec;
+
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 || (path == 0 && flags != 0) {
+        return Err(-errno::EINVAL);
+    }
+    let clock = crate::drivers::timer::realtime_ns();
+    let now = Timespec {
+        tv_sec: i64::try_from(clock / 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?,
+        tv_nsec: i64::try_from(clock % 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?,
+    };
+    let mut stamps = [Some(now), Some(now)];
+    let mut current = true;
+    if times != 0 {
+        let raw = uaccess::read_user_bytes::<32>(times)?;
+        for (stamp, bytes) in stamps.iter_mut().zip(raw.as_chunks::<16>().0) {
+            let secs = i64::from_le_bytes(bytes[..8].try_into().map_err(|_| -errno::EFAULT)?);
+            let nsecs = i64::from_le_bytes(bytes[8..].try_into().map_err(|_| -errno::EFAULT)?);
+            match nsecs {
+                UTIME_NOW => *stamp = Some(now),
+                UTIME_OMIT => {
+                    *stamp = None;
+                    current = false;
+                }
+                0..=999_999_999 => {
+                    *stamp = Some(Timespec {
+                        tv_sec: secs,
+                        tv_nsec: nsecs,
+                    });
+                    current = false;
+                }
+                _ => return Err(-errno::EINVAL),
+            }
+        }
+    }
+    if stamps.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    if path == 0 {
+        let file = open_file_at_fd(dirfd)?;
+        vfs::set_times_fd(&file, stamps, current)
+    } else {
+        let path = resolve_user_path(dirfd, path)?;
+        vfs::set_times_path(&path, flags & AT_SYMLINK_NOFOLLOW == 0, stamps, current)
+    }
+}
+
+pub fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
+    utimensat(dirfd, path, times, flags).map_or_else(|error| error, |()| 0)
+}

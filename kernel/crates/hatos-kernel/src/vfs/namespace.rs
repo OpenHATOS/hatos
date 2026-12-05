@@ -29,12 +29,12 @@ pub fn mount(
     let operation = flags & (ms::MS_BIND | ms::MS_MOVE | ms::MS_REMOUNT | ms::MS_REC);
     match operation {
         n if n == ms::MS_REMOUNT || n == (ms::MS_REMOUNT | ms::MS_BIND) => {
-            if matches!(
-                vfs.filesystems.get(&vfs.filesystem(&location)?),
-                Some(Backend::Ext4(_))
-            ) && flags & ms::MS_RDONLY == 0
-            {
-                return Err(-errno::EROFS);
+            if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&vfs.filesystem(&location)?) {
+                if flags & ms::MS_RDONLY != 0 {
+                    volume.sync()?;
+                } else if !volume.is_writable() {
+                    return Err(-errno::EROFS);
+                }
             }
             vfs.mounts
                 .remount(mount_root(vfs, &location)?, restrictions)
@@ -85,7 +85,7 @@ pub fn mount(
                         Backend::Ext4(volume),
                         fstype,
                         source,
-                        MountFlags::from_bits(flags | ms::MS_RDONLY),
+                        restrictions,
                     );
                 }
                 _ => return Err(-errno::ENODEV),
@@ -157,6 +157,12 @@ pub fn umount2(path: &PathRequest, flags: u64) -> Result<(), i64> {
         && let Some(stacked) = vfs.mounts.overmount(&location)
     {
         id = stacked;
+    }
+    if flags & ms::MNT_DETACH == 0
+        && let Some(spec) = vfs.mounts.spec(id)
+        && let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&spec.fs)
+    {
+        volume.sync()?;
     }
     let refs = &vfs.refs;
     let removed = vfs.mounts.umount(id, flags & ms::MNT_DETACH != 0, |id| {

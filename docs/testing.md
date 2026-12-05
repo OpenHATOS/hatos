@@ -652,6 +652,16 @@ root to verify preflight rollback and activation of the recovery console.
 The serial logs are `build/linux-root-handoff.log` and
 `build/linux-root-recovery.log`.
 
+`just smoke-rust-sd` boots the Rust kernel from the read-only ext4 SD root.
+It uses a disposable writable QEMU image and creates and syncs files under
+all four persistent paths. The fixture checks sparse writes, truncate,
+rename over an open file, symlinks, and directory permissions. The smoke
+kills QEMU, checks that the data partition needs recovery, rebuilds the
+image, and verifies that the files survived. It requests a guest reboot and
+poweroff, checks that each leaves the data partition clean, and runs
+`hatos-image fsck --check`. UART logs are `build/rust-sd-write.log`,
+`build/rust-sd-rebuilt.log`, and `build/rust-sd-restarted.log`.
+
 `just smoke-linux-sd-persistence` writes and syncs a marker in each
 persistent directory. It sends SIGKILL to its QEMU process, checks that
 ext4 requires recovery, rebuilds the boot and root partitions, and checks

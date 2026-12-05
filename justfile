@@ -205,6 +205,10 @@ smoke-rust-mounts: build-rust-kernel build-rust-kernel-slim
 smoke-rust-ext4-ro: build-rust-kernel build-rust-kernel-slim
     python3 scripts/smoke-rust-ext4-ro.py
 
+# Check journaled data persistence through the Rust guest VFS.
+smoke-rust-sd: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-sd.py
+
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke

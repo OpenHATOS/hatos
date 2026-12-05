@@ -128,14 +128,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
-        nr::UMASK => 0o022,
+        nr::UMASK => sched::set_umask(args[0]),
         nr::SYNC => {
-            if let Err(error) = drivers::sdhost::sync() {
-                kprintln!("HATOS-kernel: SD sync failed: {error}");
-            }
+            crate::vfs::sync_all();
             0
         }
-        nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync().err().unwrap_or(0),
+        nr::FSYNC | nr::FDATASYNC | nr::SYNCFS => fs::sys_fsync(args[0]),
+        nr::UTIMENSAT => fs::sys_utimensat(args[0], args[1], args[2], args[3]),
         nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
@@ -175,9 +174,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
                 const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
                 const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
-                if let Err(error) = drivers::sdhost::sync() {
-                    kprintln!("HATOS-kernel: SD sync failed before reboot: {error}");
-                }
+                crate::vfs::sync_all();
                 let cmd = args[2] & 0xffff_ffff;
                 if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
                     kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
