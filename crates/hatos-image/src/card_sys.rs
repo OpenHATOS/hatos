@@ -136,15 +136,15 @@ fn device_number(metadata: &fs::Metadata) -> io::Result<DeviceNumber> {
     Ok(DeviceNumber(libc::major(rdev), libc::minor(rdev)))
 }
 
-/// Open the one read/write descriptor used for both a flash and its readback.
+/// Claim the block device exclusively for a flash or read-only recovery.
 /// The caller must validate its device identity before writing through it.
 ///
 /// # Errors
 /// Returns the open error, including a busy block device.
-pub fn open_exclusive(path: &Path) -> io::Result<File> {
+pub fn open_exclusive(path: &Path, write: bool) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(write)
         .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
         .open(path)
 }
@@ -516,16 +516,8 @@ pub fn refresh_partitions(file: &File) -> io::Result<()> {
     for attempt in 0..5 {
         // SAFETY: BLKRRPART only uses the open block descriptor.
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 95)) } >= 0 {
-            let status = std::process::Command::new("udevadm")
-                .args(["settle", "--timeout=30"])
-                .status()?;
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "udev did not settle after partition refresh",
-                ))
-            };
+            // Readback uses this descriptor and does not need udev's device nodes.
+            return Ok(());
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EBUSY) || attempt == 4 {
@@ -603,11 +595,22 @@ mod tests {
         use std::os::unix::fs::FileExt;
 
         let fixture = tempfile::NamedTempFile::new().unwrap();
-        let handle = open_exclusive(fixture.path()).unwrap();
+        let handle = open_exclusive(fixture.path(), true).unwrap();
         handle.write_all_at(b"readback", 512).unwrap();
         let mut block = [0; 8];
         handle.read_exact_at(&mut block, 512).unwrap();
         assert_eq!(&block, b"readback");
+
+        let reader = open_exclusive(fixture.path(), false).unwrap();
+        reader.read_exact_at(&mut block, 512).unwrap();
+        assert_eq!(&block, b"readback");
+        assert_eq!(
+            reader
+                .write_all_at(b"changed!", 512)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 
     #[test]

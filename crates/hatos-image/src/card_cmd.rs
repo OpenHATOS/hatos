@@ -1,4 +1,4 @@
-//! CLI entry points for a physical plan, flash and readback.
+//! CLI entry points for a physical plan, flash, readback and recovery.
 
 use std::{
     fs::File,
@@ -20,14 +20,15 @@ pub(crate) fn run(command: &str, mut args: Args, out: &mut dyn Write) -> io::Res
     let image = args.required("--image")?;
     let allow_loop = args.flag("--allow-loop-fixture");
     let explicit = args.value_os("--state-dir")?.map(PathBuf::from);
-    let initial = if command == "verify-card" {
+    let recovering = command == "recover-card";
+    let initial = if matches!(command, "verify-card" | "recover-card") {
         None
     } else {
         args.value("--initial-fingerprint")?
             .map(|text| text.parse())
             .transpose()?
     };
-    let token = if command == "flash" {
+    let token = if matches!(command, "flash" | "recover-card") {
         args.value("--token")?
     } else {
         None
@@ -43,7 +44,7 @@ pub(crate) fn run(command: &str, mut args: Args, out: &mut dyn Write) -> io::Res
             "an initial fingerprint cannot override a recorded card",
         ));
     }
-    if recorded.is_none() && initial.is_none() {
+    if !recovering && recorded.is_none() && initial.is_none() {
         return Err(crate::invalid(format!(
             "no recorded or owner-approved fingerprint for {name}"
         )));
@@ -66,6 +67,14 @@ pub(crate) fn run(command: &str, mut args: Args, out: &mut dyn Write) -> io::Res
             out,
         ),
         "flash-plan" => plan(&options, out),
+        "recover-card" => recover(
+            &options,
+            token
+                .as_deref()
+                .ok_or_else(|| crate::invalid("--token is required"))?,
+            loop_fixture,
+            out,
+        ),
         _ => verify(&options, full, out),
     }
 }
@@ -169,24 +178,20 @@ fn flash(
 ) -> io::Result<()> {
     let image = CardImage::open(options.image)?;
     CardImage::check_tools()?;
-    let fd = card_sys::open_exclusive(options.device).map_err(|error| match error.kind() {
-        io::ErrorKind::ResourceBusy => busy_diagnostic(options.device, loop_fixture),
-        io::ErrorKind::PermissionDenied => io::Error::new(
-            error.kind(),
-            format!(
-                "Permission denied. The owner can run sudo just sd-flash {} {token}",
-                options.device.display()
+    let fd =
+        card_sys::open_exclusive(options.device, true).map_err(|error| match error.kind() {
+            io::ErrorKind::ResourceBusy => busy_diagnostic(options.device, loop_fixture),
+            io::ErrorKind::PermissionDenied => io::Error::new(
+                error.kind(),
+                format!(
+                    "Permission denied. The owner can run sudo just sd-flash {} {token}",
+                    options.device.display()
+                ),
             ),
-        ),
-        _ => error,
-    })?;
+            _ => error,
+        })?;
     let card = options.inspect(&fd)?;
-    if token != card.token() {
-        return Err(crate::invalid(
-            "the token does not match this disk attachment; run just sd-flash-plan",
-        ));
-    }
-    card.check_unused()?;
+    check_card_for_token(&card, token)?;
     if !card_sys::can_refresh_partitions()? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -206,6 +211,57 @@ fn flash(
         image.generation,
         fingerprint,
     )?;
+    report_recorded(&card, out)
+}
+
+fn recover(
+    options: &Operation<'_>,
+    token: &str,
+    loop_fixture: bool,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let fd = card_sys::open_exclusive(options.device, false).map_err(|error| {
+        if error.kind() == io::ErrorKind::ResourceBusy {
+            return busy_diagnostic(options.device, loop_fixture);
+        }
+        error
+    })?;
+    if options.store.read()?.is_some() {
+        return Err(crate::invalid(
+            "card already has a fingerprint record; use verify-card",
+        ));
+    }
+    let card = options.inspect(&fd)?;
+    check_card_for_token(&card, token)?;
+    let disk_id = card
+        .fingerprint
+        .disk_id
+        .filter(|id| *id != 0)
+        .ok_or_else(|| crate::invalid("the card has no flash disk identifier"))?;
+    let image = CardImage::open(options.image)?;
+    CardImage::check_tools()?;
+    writeln!(out, "Reading back {} bytes from the card.", image.end())?;
+    out.flush()?;
+    let fingerprint = image.verify(&fd, card.block.size_bytes, disk_id, true)?;
+    options.store.prepare()?.publish(
+        options.device.to_path_buf(),
+        std::fs::canonicalize(options.image)?,
+        image.generation,
+        fingerprint,
+    )?;
+    report_recorded(&card, out)
+}
+
+fn check_card_for_token(card: &InspectedCard, token: &str) -> io::Result<()> {
+    if token != card.token() {
+        return Err(crate::invalid(
+            "the token does not match this disk attachment; use the token from its flash plan",
+        ));
+    }
+    card.check_unused()
+}
+
+fn report_recorded(card: &InspectedCard, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "Readback verified and card fingerprint recorded.")?;
     writeln!(
         out,

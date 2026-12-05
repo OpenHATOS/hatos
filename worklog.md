@@ -2423,3 +2423,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - The Generic USB reader exposed the designated 31,914,983,424-byte card with FAT volume ID `3030-CF8A` and no mounts. The privileged flash plan reached the matched fingerprint but stopped while reading optional descriptive metadata. Its SCSI serial attribute existed and returned `ENXIO`. No token was issued.
 - The diagnostic now continues looking for the parent USB serial when the SCSI serial is unavailable. The media fingerprint, disk sequence, mount checks, and write verification still govern the flash.
 - The release CLI built successfully. All 171 image tests passed through nextest, and the full workspace `just check` passed. The plain concurrent libtest run hit fixture lock conflicts, so verification used the repository's process-isolated nextest runner.
+
+### 2026-12-04 — Physical card write reached 100% before a host udev timeout
+
+- The first guarded write to the 31,914,983,424-byte target completed its data transfer. Linux refreshed the partition table and exposed the expected FAT boot, ext4 root, swap, and ext4 data partitions. The host-wide udev queue timed out after that refresh, so the command exited before verifying the card or publishing its fingerprint. The card stayed unmounted with disk sequence 152.
+- The guarded writer now starts descriptor readback when the kernel partition refresh succeeds. For an interrupted first flash, the new `recover-card` command claims the original attachment exclusively for reading and requires a full comparison against the original image and filesystem checks before publishing the fingerprint.
+- The release build, all 171 image tests, and `just check` passed. The loop-device CI exercise covers bad tokens, a changed byte, and the recovered record.

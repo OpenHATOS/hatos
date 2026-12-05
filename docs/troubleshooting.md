@@ -196,7 +196,9 @@ sequence indicate a lifecycle failure. The compositor's status file is
   repair before writing the image to a card.
 - A failed write or readback preserves the previous fingerprint record.
   Keep the card connected and inspect the error before attempting another
-  flash. A previous token alone cannot approve a changed fingerprint.
+  flash. If the first flash reached 100% and stopped before recording the
+  fingerprint, use `recover-card` with the original image and token to check
+  the written bytes and verify the filesystems before recording the card.
 
 See the [storage guide](storage.md) for staged firmware and bench checks.
 
