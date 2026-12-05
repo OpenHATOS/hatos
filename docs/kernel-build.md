@@ -405,7 +405,9 @@ include:
   read-only. Rename, unlink, truncate, orphan cleanup, and VFS integration
   remain pending.
   If a sector write fails during ordered file or symlink data output, the
-  mount refuses later mutations and sync reports the device error.
+  mount refuses later mutations and sync reports the device error. Allocation
+  bitmap checksums use the volume's CRC32C seed. The group number is included
+  in the group descriptor checksum.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

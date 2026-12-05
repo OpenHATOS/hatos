@@ -1,7 +1,7 @@
 //! Journalled allocation from ext4 block groups, including `flex_bg` layouts.
 
 use core::ops::Range;
-use hatos_fsprobe::{crc32c_raw, seal_superblock};
+use hatos_fsprobe::seal_superblock;
 
 use super::{
     Error, Ext4Fs, GROUP_DESC_SIZE, Geometry, csum, le16, le32, mutation::Mutation, put16, put32,
@@ -198,7 +198,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
             self.step
                 .read(self.dev, map_home, &mut scratch)
                 .map_err(Error::Io)?;
-            if csum::trunc(crc32c_raw(self.seed, &scratch[..checksum_len]))
+            if csum::allocation_bitmap(self.seed, &scratch[..checksum_len])
                 != le16(&desc, kind.group_checksum())
             {
                 return Err(Error::Checksum("allocation bitmap", u64::from(map_home)));
@@ -240,7 +240,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
         put16(
             &mut desc,
             kind.group_checksum(),
-            csum::trunc(crc32c_raw(self.seed, &scratch[..checksum_len])),
+            csum::allocation_bitmap(self.seed, &scratch[..checksum_len]),
         );
         update_counts(&mut desc, kind, flags, left, usable - index - count)?;
         let checksum = csum::group_desc(self.seed, group, desc);
