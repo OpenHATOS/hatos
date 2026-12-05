@@ -2295,13 +2295,85 @@ The branch is rebased onto `main`. The relicense commit and the licence-split co
 
 Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
 
-### 2026-12-04 — Merge notes from main
+### 2026-12-04 — Production SD root manifest boots
 
-### 2026-12-04 — Merge notes from main
+- The kernel build scripts now produce the complete ext4 root manifest next to the minimal boot archive. It puts programs in `/usr/bin` and supplies the normal `/bin`, `/sbin/init`, and `/root` links. The fstab and data layout manifest are in the root, and persistent mount points stay empty until the data partition is mounted.
+- Built a card image from the production root manifest with the Rust slim kernel, minimal initramfs and DTB as FAT boot files. The Rust QEMU guest switched to that root and reported the SD swap partition active. The normal launch recipes still need to use and coordinate updates to this image.
+
+### 2026-12-04 — Standard QEMU recipes boot the partitioned SD image
+
+- The regular build recipes now update the boot, root and swap partitions while preserving data. Launch recipes check the generation on FAT before starting QEMU. They hold the build lock until QEMU confirms that it opened the image.
+- `just smoke-sd-launch` passed with a fresh disposable image. The Rust and Linux boots activated the same swap partition. Linux read the Rust marker under `/home` and wrote one under `/etc/local`. After rebuilding for Rust, both markers remained. Each guest reported clean storage teardown and powered off. The wrong-generation launch refused to boot, and the final data check returned e2fsck status 0.
+- The minimal CPIO measured 29,757,404 bytes on both builds. The full test archives measured 56,966,036 bytes (Rust) and 57,098,280 bytes (Linux). The persistent test image was 34,359,738,368 bytes apparent and used 85 MiB on the host. Runtime memory reclaimed during handoff was not measured.
+- Pi firmware staging supports direct firmware boot and UART chainloading. The physical card was not written or unmounted. The firmware directory and boot on the physical Pi remain to be verified.
+
+### 2026-12-04 — Merge the ext4 allocation checksum clarification
 
 - Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
+
+### 2026-12-04 — QEMU SD recovery and degraded sessions verified
+
+- `just smoke-rust-sd` checked all four persistent paths after a QEMU hard stop, an image rebuild, and guest reboot. The Rust launcher displayed its storage warning while running without the data partition. A separate boot opened an interactive recovery console from the minimal archive without an SD root.
+- The Linux SD persistence and handoff smokes passed. The four paths survived hard stop, rebuild and reboot. The graphical session and SSH remained available with the wrong data label. A Linux boot using only the embedded archive and an invalid root label opened a serial recovery console and executed `/bin/echo`.
+- `just check-no-c` passed for the guest crates and both crates.io guest tools.
+
+### 2026-12-04 — Image locks and a mixed-kernel journal replay checked
+
+- QEMU and `hatos-image` each refused to open an image held by the other. The full fixture SHA-256 stayed unchanged in the writable and snapshot cases. The local QEMU reported `Failed to lock byte 100` when the writer held the image.
+- Linux created two files in p4. A debugfs fixture logged a replacement for each data block in two committed transactions, with a revoke in the second transaction. Rebuilding the image for Rust preserved the unreplayed p4 byte for byte. Rust booted, applied the first file's replacement and kept the revoked file's original contents. Clean poweroff and `e2fsck -fn` followed.
+- Added both checks to the QEMU CI job. The job can fetch the same pinned Linux commit through the stable maintainer's mirror after repeated kernel.org checkout failures. The root manifest generator now selects its source and output from the checkout using the requested kernel, removing the path inputs flagged by SonarCloud.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Linux replayed an outstanding Rust transaction
+
+- Added checkpoint deferral for writable p4 in a disposable headless Rust QEMU fixture. Normal build and FAT boot inputs refuse the test flags. Clean unmount and read-only remount checkpoint the latest transaction before retiring it.
+- The interchange smoke passed. After Rust used `dd conv=fsync`, the test stopped only its QEMU process. The data partition showed `NeedsRecovery` and a committed transaction. The file was absent from its home directory with journal replay bypassed. Rebuilding for Linux preserved the data partition hash. Linux recovered the exact file and kept both earlier files, then powered off with an `e2fsck -fn` exit of 0.
+- `just check` passed. A separate regression test checked rejection of both fixture flags from FAT boot configuration without modifying the image. A direct Rust image build also refused the flags before changing its generation file.
+
+### 2026-12-04 — The live Linux hard stop left a journal for Rust
+
+- Extended `just smoke-sdroot-interchange` to five boots. Linux created and removed a 300-entry directory, fsynced a file, and was hard-stopped. The pinned fallback omits the dirty writeback sysctls. With its configured timing the fixture left one committed transaction and the fsynced file was absent from the home directory.
+- The handoff preserved p4 byte for byte. Rust recovered the file, confirmed the directory remained deleted, then fsynced its own file before a hard stop. The final Linux boot verified all four files and powered off cleanly. `e2fsck -fn` returned 0.
+
+### 2026-12-04 — Merge notes from main
 
 ### 2026-12-04 — Fixed paths for the boot manifest generator
 
 - The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
 - The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.
+
+### 2026-12-04 — Both kernels recovered from malformed roots and refused damaged data
+
+- `just smoke-sdroot-faults` passed on Rust and Linux. Each kernel refused p4 with recorded errors, a torn primary superblock, or a filesystem larger than its partition. The read-only SD root, tmpfs, serial console, and SSH remained available. The test checks repair details in the storage service's captured stdout, where PID 1 records them.
+- The FAT-only probe still matched the boot generation with p4 torn. Offline repair restored a writable data mount and preserved the saved file in both repairable cases. The oversized case used a reset of the disposable fixture. All final read-only e2fsck checks returned 0.
+- `just smoke-sdroot-preflight` passed on both kernels. A missing init, malformed console unit, and truncated console executable each stopped the handoff before the root switch. The embedded initramfs reported the failing file, answered a serial command, and shut down.
+- `just check` passed. Updated the command and troubleshooting guides with the recovery consoles, repair workflow, and SSH-first GUI shutdown. These checks used QEMU images.
+
+### 2026-12-04 — The collector received SD preflight and teardown in order
+
+- `just smoke-forwarding-sdroot` booted a disposable Linux SD image with the embedded archive and a separate TLS collector database. The collector received each boot's imported preflight record before its boot event. Guest reboot produced a new boot identity. Both reboot and poweroff forwarded clean storage teardown before their completion records.
+- The existing `just smoke-forwarding` path also passed. Both runs checked mutual TLS, delayed collector startup, standard syslog framing, FTS, and compressed retention. The SD smoke checks for a shutdown forwarding timeout in the guest serial log.
+- The workspace `just check` gate passed after adding the recipe.
+
+### 2026-12-04 — The degraded graphical Console accepts USB keyboard input
+
+- `just smoke-sdroot-degraded-gui` passed on both kernels with recorded filesystem errors on p4. The test uses the graphical launcher arguments and exposes serial diagnostics in headless QEMU. It checked the SD generation, root switch, warning banner, first presented frame, and USB keyboard discovery before opening Console with Enter.
+- SSH confirmed there was no p4 mount. The test typed `/bin/hatosctl poweroff` through the emulated USB device. Both guests reported clean storage teardown and exited. Rust exposes the keyboard as `HATOS USB Keyboard`, while Linux reports the QEMU device name.
+- `just check` passed, and the Python tests passed again after selecting the correct keyboard name for each kernel.
+
+### 2026-12-04 — Restored keyboard input on the Linux recovery console
+
+- With serial disabled, the Linux fallback displayed the recovery prompt on tty1, but the USB keyboard could not enter a shutdown command. The console wrapper passed zero to KDSKBMODE. The pinned Linux ABI defines zero as K_RAW and one as K_XLATE. The wrapper now selects translated input for the text console.
+- Linux QEMU powered off via a virtual USB keyboard both without an SD drive and with a valid SD image but no root selector. The smoke observed the guest shutdown state via QMP. Linux and Rust also passed the malformed-root serial cases and the degraded graphical Console check after the fix.
+- Separate Rust checks with no drive or no root selector verified that the recovery prompt stayed on serial with console=tty1. The prompt answered a command and powered off in both cases. The Rust kernel's tty1 mode ioctls remain compatibility no-ops. `just check` passed.
+
+### 2026-12-04 — Concurrent GUI replacement and build locking
+
+- Started two concurrent `restart-gui.py` calls using a private PID file and a paused Rust QEMU fixture. The second process waited through the first launch, then stopped the first fixture. Its own PID was the only live fixture PID at the end. The image SHA-256 stayed unchanged.
+- Paused QEMU startup before its monitor handshake during a Rust `run` build. A standalone `just build-linux` queued for the same checkout lock in `/proc/locks`. After release, the Rust guest reported the generation in p1 and switched root. Linux finished building and the Rust guest powered off cleanly. A subsequent standalone Rust rebuild made the fixture stale. Launch refused it before invoking QEMU and left its SHA-256 unchanged.
+- SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
+- Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
+- The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.

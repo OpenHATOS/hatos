@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Check TLS syslog boot, delayed delivery, graceful shutdown, search, and archiving."""
+import argparse
 from contextlib import closing
 import gzip
 import json
 import os
+import signal
 from pathlib import Path
 import socket
 import sqlite3
@@ -14,8 +16,11 @@ import time
 
 os.chdir(Path(__file__).resolve().parent.parent)
 build = Path('build').resolve()
-tls_dir = (Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
-           / 'hatos-logd' / 'tls')
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--sdroot', action='store_true', help='test the standard Linux SD-root launcher')
+args = parser.parse_args()
+tls_dir = Path(os.environ.get('HATOS_JOURNAL_TLS_DIR') or
+               Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'hatos-logd/tls')
 if not (tls_dir / 'client.key').is_file():
     raise SystemExit('Run just journal-install to provision the development TLS credentials.')
 with socket.socket() as reserve:
@@ -33,14 +38,23 @@ def wait_for(description, operation, timeout=30):
     raise RuntimeError(f'Timed out waiting for {description}')
 
 
-def terminate(process):
+def terminate(process, *, process_group=False):
     if process is None or process.poll() is not None:
         return
-    process.terminate()
+    def send(sig):
+        try:
+            if process_group:
+                os.killpg(process.pid, sig)
+            else:
+                process.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+    send(signal.SIGTERM)
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        process.kill()
+        send(signal.SIGKILL)
         process.wait()
 
 
@@ -59,30 +73,41 @@ def send_test_frame(context, message):
 with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
     state = Path(temp)
     database = state / 'recent.sqlite3'
-    collector_path = build / 'forwarding-collector.log'
-    vm_path = build / 'forwarding-qemu.log'
+    log_prefix = 'forwarding-sdroot' if args.sdroot else 'forwarding'
+    collector_path = build / f'{log_prefix}-collector.log'
+    vm_path = build / f'{log_prefix}-qemu.log'
     with collector_path.open('wb') as collector_output, vm_path.open('wb') as vm_output:
         collector = vm = None
         try:
-            vm = subprocess.Popen([
+            command = [
                 'bash', 'scripts/qemu-journal.sh', 'qemu-system-aarch64',
                 '-M', 'raspi3b', '-m', '1G', '-smp', '4',
                 '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+                '-initrd', 'build/linux-qemu/initramfs-test.cpio',
                 '-dtb', 'build/qemu-pi3.dtb',
                 '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
                 '-netdev', 'user,id=net0',
                 '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.target=console.target',
                 '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
-            ], stdin=subprocess.PIPE, stdout=vm_output, stderr=subprocess.STDOUT, env={
-                **os.environ,
-                'HATOS_JOURNAL_FORWARD': f'10.0.2.2:{port}',
-                'HATOS_JOURNAL_TLS_DIR': str(tls_dir),
-            })
+            ]
+            env = {**os.environ, 'HATOS_JOURNAL_FORWARD': f'10.0.2.2:{port}',
+                   'HATOS_JOURNAL_TLS_DIR': str(tls_dir)}
+            if args.sdroot:
+                with socket.socket() as reserve:
+                    reserve.bind(('127.0.0.1', 0))
+                    env['HATOS_SSH_PORT'] = str(reserve.getsockname()[1])
+                env.update(HATOS_SD_IMAGE=str(state / 'card.img'), HATOS_KERNEL='linux')
+                subprocess.run(['just', 'sd-image-linux'], env=env, check=True, timeout=900)
+                command = ['just', 'boot-linux']
+            vm = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=vm_output,
+                stderr=subprocess.STDOUT, env=env, start_new_session=True,
+            )
             # Start the collector after the guest has already tried to forward.
             def first_retry():
                 output = vm_path.read_bytes()
                 if vm.poll() is not None or b'Syslog forwarding disabled:' in output:
-                    raise RuntimeError('Guest forwarding failed to start. See forwarding-qemu.log.')
+                    raise RuntimeError(f'Guest forwarding failed to start. See {vm_path}.')
                 return b'hatos>' in output and b'; retrying' in output
 
             wait_for('guest shell and initial failed send', first_retry, timeout=60)
@@ -104,11 +129,42 @@ with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
                         (term,),
                     ).fetchall()
 
-            boot = wait_for('forwarded boot event', lambda: search('"System boot started"'))
-            host, unit, timestamp, _ = boot[0]
-            if len(boot) != 1 or not host.startswith('hatos-') or unit != 'hatos-init' or not timestamp.endswith('Z'):
-                raise RuntimeError(f'Incorrect boot metadata {boot!r}')
-            wait_for('forwarded SSH readiness', lambda: search('"SSH READY"'))
+            def manager_events(host):
+                with closing(sqlite3.connect(database)) as db:
+                    return db.execute(
+                        "SELECT unit, message FROM logs WHERE host = ? AND kind = 'manager' ORDER BY id",
+                        (host,),
+                    ).fetchall()
+
+            def storage_order(host, action):
+                events = manager_events(host)
+                start = events.index(('hatos-init', f'System {action} requested'))
+                finish = events.index(('hatos-init', f'System {action} complete'))
+                teardown = ('hatos-init', 'Storage teardown (userspace): clean')
+                if teardown not in events[start + 1:finish]:
+                    raise RuntimeError(f'Storage did not tear down before {action} completed')
+
+            def verify_boot(event):
+                host, unit, timestamp, message = event
+                if not host.startswith('hatos-') or unit != 'hatos-init' or not timestamp.endswith('Z'):
+                    raise RuntimeError(f'Incorrect boot metadata {event!r}')
+                if args.sdroot:
+                    events = manager_events(host)
+                    before_boot = events[:events.index((unit, message))]
+                    if not any(unit == 'hatos-init' and 'preflight passed' in message for unit, message in before_boot):
+                        raise RuntimeError(f'SD root preflight was not forwarded before boot: {events}')
+                wait_for('forwarded SSH readiness', lambda: any(
+                    entry[0] == host for entry in search('"SSH READY"')
+                ))
+                return host
+
+            def boots(count):
+                events = search('"System boot started"')
+                return events if len(events) == count else None
+
+            boot = wait_for('forwarded boot event', lambda: boots(1))
+            host = verify_boot(boot[0])
+            boot_hosts = [host]
 
             context = ssl.create_default_context(cafile=str(tls_dir / 'ca.pem'))
             # TLS 1.2 surfaces client-certificate rejection during the handshake.
@@ -125,17 +181,27 @@ with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
             if len(search('interoperability')) != 1 or search('unauthenticated'):
                 raise RuntimeError('RFC 5425 client record or TLS access check failed')
 
+            if args.sdroot:
+                vm.stdin.write(b'/bin/hatosctl reboot\n')
+                vm.stdin.flush()
+                wait_for('forwarded graceful reboot', lambda: search('"System reboot complete"'))
+                storage_order(host, 'reboot')
+                boot = wait_for('second forwarded boot', lambda: boots(2), timeout=90)
+                host = verify_boot(boot[1])
+                if host in boot_hosts:
+                    raise RuntimeError('Reboot reused the previous boot identity')
+                boot_hosts.append(host)
+                wait_for('second guest console', lambda: vm_path.read_bytes().count(b'HATOS QEMU READY') == 2)
+
             vm.stdin.write(b'/bin/hatosctl poweroff\n')
             vm.stdin.flush()
             complete = wait_for('forwarded graceful shutdown', lambda: search('"System shutdown complete"'))
             requested = search('"System shutdown requested"')
             if len(complete) != 1 or len(requested) != 1 or complete[0][0] != host or requested[0][0] != host:
                 raise RuntimeError('Shutdown events do not match the recorded boot')
-            with closing(sqlite3.connect(database)) as db:
-                events = db.execute(
-                    "SELECT unit, message FROM logs WHERE host = ? AND kind = 'manager' ORDER BY id",
-                    (host,),
-                ).fetchall()
+            events = manager_events(host)
+            if args.sdroot:
+                storage_order(host, 'shutdown')
             start = events.index(('hatos-init', 'System shutdown requested'))
             finish = events.index(('hatos-init', 'System shutdown complete'))
             if not any(unit == 'sshd.service' and message.startswith('process exited:')
@@ -143,11 +209,15 @@ with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
                 raise RuntimeError('The shutdown completion record preceded SSH service exit')
             if vm.wait(timeout=15) != 0:
                 raise RuntimeError('QEMU did not exit successfully after guest poweroff')
+            if args.sdroot and b'shutdown forwarding deadline expired' in vm_path.read_bytes():
+                raise RuntimeError('The SD root guest timed out while forwarding its shutdown journal')
             terminate(collector)
             collector = None
 
             with closing(sqlite3.connect(database)) as db:
-                db.execute('UPDATE logs SET received_at = ? WHERE host = ?', (int(time.time()) - 8 * 86400, host))
+                expires = int(time.time()) - 8 * 86400
+                db.executemany('UPDATE logs SET received_at = ? WHERE host = ?',
+                               [(expires, host) for host in boot_hosts])
                 db.commit()
             collector = start_collector()
             archive = wait_for('compressed retention archive', lambda: list((state / 'archives').glob('*.jsonl.gz')))
@@ -162,6 +232,8 @@ with tempfile.TemporaryDirectory(prefix='forwarding-', dir=build) as temp:
                     or len(search('interoperability')) != 1):
                 raise RuntimeError('Archived lifecycle records or recent FTS data are missing')
             print('PASS: mutual TLS, standard syslog framing, retry, guest poweroff, SQLite FTS, gzip retention')
+            if args.sdroot:
+                print('PASS: forwarded SD preflight and storage teardown before guest reboot and poweroff')
         finally:
-            terminate(vm)
+            terminate(vm, process_group=True)
             terminate(collector)

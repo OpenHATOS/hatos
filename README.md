@@ -126,15 +126,27 @@ All guest programs are statically linked. The guest needs no `libwayland`,
 ## 🕹️ Usage
 
 ```sh
-just build          # Build default Rust kernel, musl apps, initramfs, and DTB
+just build          # Build the Rust kernel and update the persistent SD image
 just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
 just boot-gui       # Replace the GUI VM using existing artifacts
 just run            # Build and start the headless serial shell
-just boot           # Start headless QEMU using existing artifacts
+just boot           # Start headless QEMU from the existing SD image
 just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
 just check-licenses # Check dependency licence policy and fixtures
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
+
+`just build`, `just run` and `just gui` preserve the SD image's data partition.
+Files in `/home`, `/var`, `/usr/local` and `/etc/local` live on that
+partition. The default image is `build/hatos-sd.img`. Use `just sd-image-linux`
+and `just boot-linux` to boot the same image with the upstream Linux kernel.
+The SD system and its recovery console include `/bin/sync`. See the
+[storage guide](docs/storage.md) for recovery and maintenance.
+
+`just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
+`just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
+including Linux framebuffer recovery with a USB keyboard.
+`just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
@@ -181,6 +193,7 @@ just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
 just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
 just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
 just smoke-forwarding            # Linux QEMU mutual-TLS syslog smoke test
+just smoke-forwarding-sdroot     # Verify SD preflight and storage teardown in the forwarded journal
 just bench-ui                    # Linux QEMU multi-app performance measurements
 just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```
@@ -323,7 +336,7 @@ desktop distribution.
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
-- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root in QEMU and can run a graphical session with storage unavailable. The Rust SD smokes use the minimal boot archive and verify the serial recovery console. The Linux SD smokes still use the full initramfs.
+- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root in QEMU and can run a graphical session with storage unavailable. The Rust SD smokes use the minimal boot archive and verify the serial recovery console. Both standard launch paths use an embedded minimal boot archive. Pi firmware staging is available through `just sd-image-pi`. Physical SD-root boot and guarded flashing are still pending.
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
 - The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))

@@ -9,11 +9,16 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 
 | Command | Builds first? | Result |
 | --- | --- | --- |
-| `just build` | Yes | Builds default Rust kernel (`HATOS_KERNEL=rust`), musl apps, initramfs, and DTB (set `HATOS_KERNEL=linux` for Linux) |
+| `just build` | Yes | Builds the selected kernel and updates the persistent SD image. The default is Rust |
 | `just gui` | Yes | Builds and replaces the graphical QEMU session for the active kernel |
-| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts for the active kernel |
+| `just boot-gui` | No | Replaces the graphical QEMU session using the existing SD image for the active kernel |
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
-| `just boot` | No | Starts serial shell using existing artifacts for the active kernel |
+| `just boot` | No | Starts serial shell using the existing SD image for the active kernel |
+| `just sd-image` / `just sd-image-rust` / `just sd-image-linux` | Yes | Updates the SD image for the selected kernel and preserves the data partition |
+| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR` |
+| `just sd-fsck-check` | No | Checks the data partition without writing |
+| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
+| `just sd-reset` | Yes | Recreates the image and discards its saved data |
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
@@ -26,22 +31,31 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-storage` | Yes | Checks Rust SDHOST block nodes, HATOS card detection, and legacy FAT32/ext2 persistence |
 | `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |
 | `just smoke-rust-ext4-ro` | Yes | Checks read-only ext4, access checks, execution, and partition lifetime on the Rust kernel |
+| `just smoke-sd-launch` | Yes (both kernels) | Checks the standard boot recipes, generation checks, clean poweroff and data kept across kernel switches |
+| `just smoke-image-lock` | Yes | Checks mutual lock refusal between QEMU and the image builder for writable and snapshot drives |
+| `just smoke-sdroot-faults` | Yes | Checks degraded console boots and offline p4 repair for the selected kernel |
+| `just smoke-sdroot-degraded-gui` | Yes | Uses virtual USB keyboard input in the graphical session after the selected kernel refuses p4 |
+| `just smoke-sdroot-preflight` | Yes | Checks the recovery console after the selected kernel refuses a malformed SD root |
+| `just smoke-sdroot-interchange` | Yes (both kernels) | Checks Rust replay of a Linux-volume revoke and Linux replay of an outstanding Rust commit |
 | `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
 | `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
+| `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
 | `just smoke-linux-root-handoff` | Yes (Linux) | Checks read-only SD root handoff and recovery console after failed preflight |
 | `just smoke-linux-sd-persistence` | Yes (Linux) | Checks journal recovery after a hard stop, data across image rebuild, and a graphical session without data |
 | `just smoke-video` | Yes | Verifies VCHIQ/MMAL clean degradation in QEMU |
-| `just build-linux` / `just gui-linux` / `just run-linux` | Yes | Explicit upstream Linux v7.3.7 fallback recipes |
+| `just build-linux` | Yes | Builds the pinned upstream Linux kernel and guest artifacts |
+| `just gui-linux` / `just run-linux` | Yes | Builds and boots the SD image with the Linux fallback |
 | `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just smoke-hgit` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, `hgit` HTTP, and UI benchmark suites |
+| `just deploy-pi3-sdroot` | No | Uploads the staged SD-root kernel to the Pi 3 B using an uartboot card |
 | `just deploy-pi3` / `just smoke-pi3-*` / `just ssh-pi3` | Varies | Physical Raspberry Pi 3 B UART/HTTP deploy, bench smoke suites, and OpenSSH |
 
 Set `HATOS_KERNEL=linux` to swap `build`, `run`, `boot`, `gui`, `boot-gui`,
 `smoke`, `smoke-gui`, and `smoke-ssh` back to the pinned Linux submodule at any
 time. For Linux fallback builds, `JOBS=8 just build-linux` limits kernel make
-parallelism and `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool
-prefix; Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml)
-separately.
+parallelism. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix.
+Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml). See the
+[storage guide](storage.md) for SD image selection and recovery.
 
 The GUI recipes require a graphical host session. Headless tests use QEMU's
 `-display none`; they do not need a host display server. The GUI PID is written

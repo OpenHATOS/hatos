@@ -49,6 +49,7 @@ def run_qemu_check() -> int:
             f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
             "-kernel",
             str(image),
+            "-initrd", str(image.with_name("initramfs.cpio")),
             "-dtb",
             str(dtb),
             "-append",

@@ -2,6 +2,62 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+The ordinary `just boot` and `just boot-linux` commands use the minimal
+initramfs embedded in each kernel. Initramfs-only smoke tests pass a full
+external archive to QEMU. The Rust test archive is
+`build/rust-kernel/initramfs.cpio` and the Linux test archive is
+`build/linux-qemu/initramfs-test.cpio`. Use `HATOS_SD_IMAGE` to point the
+normal launch recipes at a disposable image when testing SD root changes.
+`just smoke-sd-launch` does this automatically. It boots Rust, switches to
+Linux, verifies that Rust refuses a mismatched build generation, and switches
+back to Rust. It checks swap, clean poweroff, and files retained across the
+image updates.
+
+`just smoke-image-lock` checks that QEMU and the image builder refuse a
+conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
+writable and snapshot drives. The QEMU CI job fetches the pinned Linux
+revision and retries through the stable maintainer's GitHub mirror if
+kernel.org fails.
+
+Run `just smoke-sdroot-faults` and
+`HATOS_KERNEL=linux just smoke-sdroot-faults` to test the same storage faults
+on both kernels. The smoke checks console and SSH access with p4 absent after
+a recorded filesystem error, a torn ext4 superblock, and a volume that
+claims to exceed its partition. It repairs the first two cases with
+`sd-fsck` and checks that the original data survives. For the oversized
+volume it resets the disposable image and checks the new filesystem. The
+smoke reads the guest mount table to verify that its `/tmp` still uses tmpfs.
+
+Run `just smoke-sdroot-degraded-gui` and
+`HATOS_KERNEL=linux just smoke-sdroot-degraded-gui` to test the graphical
+target with a recorded p4 error. The test checks the launcher warning and
+uses SSH to verify that p4 is absent from the mount table. QEMU USB keyboard
+input opens the graphical Console and requests a clean guest poweroff.
+
+Run `just smoke-sdroot-preflight` and
+`HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
+with a missing `/sbin/init`, a malformed console unit, or a truncated
+`hatos-console` executable. The launcher checks the image generation as
+usual. Each boot must report the failed preflight, run `/bin/sync` and answer from the
+initramfs recovery console, and power off without switching root. Linux also
+boots without a drive and without a root selector with serial disabled. In
+those cases the test powers off through the framebuffer console on `tty1`
+using the virtual USB keyboard.
+
+`just smoke-sdroot-interchange` writes two files while booted under
+Linux. The host builds two committed journal transactions and revokes one
+of their writes. The smoke verifies that rebuilding for Rust preserved the
+pending journal byte for byte, then checks the resulting contents after
+Rust boots and replays it. A second Linux boot creates and removes a
+directory, fsyncs a file, and stops without a shutdown. The smoke reports
+whether Linux had checkpointed that file and verifies it from Rust after the
+handoff. The pinned fallback currently omits the dirty writeback timing
+controls, so the live case uses its configured writeback behavior. The reverse handoff starts a disposable Rust guest with checkpoint deferral enabled, writes a file with `fsync`, and
+stops QEMU. The smoke checks that a committed transaction remains in the
+log and that the file's directory entry has not reached its home block.
+After rebuilding for Linux, it verifies both earlier files and the recovered
+file. Both kernels finish with a clean data filesystem check.
+
 ## Choose the right evidence
 
 | Change | Required evidence to consider |
@@ -389,7 +445,7 @@ The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
 QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
 recipes separately; launcher and forwarding are non-blocking steps. It runs on
 pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
-not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
+not a required check. The job summary records the outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
 exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
@@ -776,7 +832,14 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
-Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the send path and TLS session have guest evidence only from `just smoke-forwarding` with ordinary entries. The largest-frame host test does not show collector ingestion.
+`just smoke-forwarding-sdroot` uses the same TLS and archive checks with a
+disposable image booted through `just boot-linux`. The collector must receive
+the initramfs preflight entry before each boot event. Clean storage teardown
+must arrive before the corresponding reboot and shutdown completion events.
+The reboot must create a distinct boot identity. Diagnostic logs use the
+`build/forwarding-sdroot-` prefix.
+
+Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the forwarding smokes exercise the send path and TLS session with ordinary entries. The largest-frame host test does not show collector ingestion.
 
 Host syslog tests check the production boot hostname formatter with fixed identifiers.
 The collector deduplication regression uses that production formatter and inserts

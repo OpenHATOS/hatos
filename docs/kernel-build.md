@@ -19,9 +19,9 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
    The host collector (`hatos-logd`) builds separately. No C compiler or sysroot is needed for the guest.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
-3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
-   `config/units/*` definitions under `/etc/hatos/units/`.
-4. Copy the maintained kernel fragment and append its absolute manifest path.
+3. Generate the production ext4 root manifest, the full test initramfs, and
+   the minimal boot initramfs.
+4. Copy the maintained kernel fragment and append the minimal archive path.
 5. Resolve that fragment through Linux's `allnoconfig` mechanism.
 6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.
 7. Generate QEMU-only DTBs. Both route the SD card through SDHOST and
@@ -33,7 +33,9 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `config/qemu-pi3.config` | Maintained configuration input |
 | `target/aarch64-unknown-linux-musl/release/` | Cross-built Rust executables |
 | `build/rootfs/init` | Staging copy of PID 1 |
-| `build/initramfs.list` | Generated guest-file manifest |
+| `build/linux-qemu/rootfs.list` | Production ext4 root manifest |
+| `build/linux-qemu/initramfs-test.cpio` | Full external test initramfs |
+| `build/linux-qemu/initramfs-boot.cpio` | Minimal embedded boot initramfs |
 | `build/linux-qemu/seed.config` | Generated fragment with absolute initramfs path |
 | `build/linux-qemu/.config` | Fully resolved Linux configuration |
 | `build/linux-qemu/arch/arm64/boot/Image` | Bootable uncompressed kernel with initramfs |
@@ -374,7 +376,10 @@ include:
   marker, graphical binaries, network services, and SSH keys stay in the
   full archive. The Rust SD smokes supply the boot archive as an external
   initrd with the slim kernel. Existing default kernel images still embed
-  the full initramfs.
+  the full initramfs. Both kernel build directories also receive an ext4
+  `rootfs.list` for the SD image. It installs the full guest under
+  `/usr/bin`, links `/bin` and `/sbin/init`, and leaves the data-backed
+  directories empty for the fstab service.
 
 - **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
   volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
@@ -428,6 +433,12 @@ include:
   FAT32 partition from this image. Allocation bitmap checksums use the
   volume CRC32C seed. Group descriptor checksums also include the group
   number.
+
+  The journal interchange smoke can hold the latest committed p4
+  transaction in the log for replay by Linux. This requires both disposable
+  QEMU command-line flags. A read-only remount and clean unmount checkpoint
+  the transaction before releasing the filesystem. The image builder refuses
+  these flags in FAT boot configuration.
 
 - **Rust swap:** The fstab service can activate one SD partition with a valid
   4 KiB swap v1 header. The kernel checks the declared area against the
@@ -553,7 +564,7 @@ just build-rust-kernel      # build userspace initramfs, compile standalone DTB,
 just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd;
                             # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
-just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
+just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
@@ -579,11 +590,13 @@ just ssh-pi3                # open an interactive OpenSSH session on the live Pi
 ```
 
 [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the guest
-userspace binaries into `build/rust-kernel/initramfs.cpio` via
+userspace binaries into the full test archive `build/rust-kernel/initramfs.cpio` via
 [scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
 `kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
-writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
-`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` into `initramfs.cpio`,
+writes `build/rust-kernel/Image` with the embedded `initramfs-boot.cpio`. It
+also writes `build/rust-kernel/rootfs.list` for the SD image builder. Set
+`HATOS_JOURNAL_TLS_DIR=<dir>` to install
+`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` in the SD root and test archive,
 `HATOS_RUST_KERNEL_HEADLESS=1` to omit the GUI binaries (`hatos-compositor`,
 `hatos-ui`) for faster UART initrd uploads (~4.8 MiB vs ~13 MiB), and
 `HATOS_EXTRA_CMDLINE="..."` when building `Image-slim` to append kernel

@@ -19,13 +19,30 @@ pub struct Ext4Volume {
 }
 
 impl Ext4Volume {
-    pub(super) fn mount(minor: u8, read_only: bool, data: &str) -> Result<Arc<Self>, i64> {
+    pub(super) fn mount(
+        minor: u8,
+        read_only: bool,
+        data: &str,
+        bootargs: &str,
+    ) -> Result<Arc<Self>, i64> {
         let options = MountOptions::parse(read_only, data).map_err(Error::errno)?;
         let device = sdhost::claim_partition(minor)?;
-        let fs = Ext4Fs::mount(device, options).map_err(|error| {
+        let mut fs = Ext4Fs::mount(device, options).map_err(|error| {
             crate::kprintln!("ext4: mmcblk0p{minor}: {error}");
             error.errno()
         })?;
+        if minor == 4
+            && !options.read_only
+            && bootargs
+                .split_ascii_whitespace()
+                .any(|arg| arg == "hatos.disposable_vm=1")
+            && bootargs
+                .split_ascii_whitespace()
+                .any(|arg| arg == "hatos.ext4.defer_checkpoint=1")
+        {
+            fs.defer_checkpoint_for_test();
+            crate::kprintln!("ext4: mmcblk0p4: deferring checkpoints for recovery test");
+        }
         Ok(Arc::new(Self {
             fs: SpinLock::new(fs),
             minor,
@@ -344,6 +361,13 @@ impl Ext4Volume {
 
     pub(super) fn is_writable(&self) -> bool {
         self.fs.lock().statfs().f_flags & 1 == 0
+    }
+
+    pub(super) fn sync_checkpoint(&self) -> Result<(), i64> {
+        self.fs
+            .lock()
+            .sync_checkpoint(write_time().unix_seconds)
+            .map_err(Error::errno)
     }
 
     pub(super) fn sync(&self) -> Result<(), i64> {

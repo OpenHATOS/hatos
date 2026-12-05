@@ -176,13 +176,18 @@ pub fn dispatch(frame: &mut TrapFrame) {
             if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
                 const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
                 const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
+                const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_fedc;
                 crate::vfs::sync_all();
                 let cmd = args[2] & 0xffff_ffff;
                 if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
                     kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
                     drivers::watchdog::reboot()
                 }
-                kprintln!("HATOS-kernel: poweroff/halt requested; halting");
+                if cmd == LINUX_REBOOT_CMD_POWER_OFF {
+                    kprintln!("HATOS-kernel: powering off");
+                    drivers::watchdog::poweroff();
+                }
+                kprintln!("HATOS-kernel: halt requested; halting");
                 arch::halt_forever()
             }
             -errno::EPERM

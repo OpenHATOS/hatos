@@ -13,6 +13,7 @@ args = [
     "-m", "1G",
     "-smp", "4",
     "-kernel", "build/rust-kernel/Image",
+    "-initrd", "build/rust-kernel/initramfs.cpio",
     "-dtb", "build/rust-kernel/qemu-raspi3b.dtb",
     "-append", "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target",
     "-display", "none",

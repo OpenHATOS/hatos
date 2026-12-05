@@ -11,7 +11,7 @@ coreutils_applets=(
     factor false fmt fold head hostid join link ln ls mkdir mktemp mv
     nl numfmt od paste pathchk pr printenv printf ptx pwd readlink realpath
     rm rmdir seq shred shuf
-    sleep sort split stat sum tac tail tee test touch tr true truncate tsort
+    sleep sort split stat sum sync tac tail tee test touch tr true truncate tsort
     tty uname unexpand uniq unlink vdir wc whoami yes
 )
 

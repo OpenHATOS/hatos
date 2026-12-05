@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 out="$root/build/linux-qemu"
+# shellcheck source=scripts/sd-build-lock.sh
+source "$root/scripts/sd-build-lock.sh"
+rm -f -- "$out/generation"
 cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 guest_tools="$root/build/guest-tools"
@@ -60,12 +63,25 @@ done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done
+if [[ -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
+    tls=$(realpath -e -- "$HATOS_JOURNAL_TLS_DIR")
+    cat >> "$root/build/initramfs.list" <<LIST
+dir /etc/hatos/syslog 700 0 0
+file /etc/hatos/syslog/ca.pem $tls/ca.pem 600 0 0
+file /etc/hatos/syslog/client.pem $tls/client.pem 600 0 0
+file /etc/hatos/syslog/client.key $tls/client.key 600 0 0
+LIST
+fi
+python3 scripts/sd-root-manifest.py linux
 python3 scripts/sd-boot-manifest.py linux
 python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
+python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs-test.cpio"
 cp config/qemu-pi3.config "$out/seed.config"
-printf 'CONFIG_INITRAMFS_SOURCE="%s/build/initramfs.list"\n' "$root" >> "$out/seed.config"
+printf 'CONFIG_INITRAMFS_SOURCE="%s/initramfs-boot.list"\n' "$out" >> "$out/seed.config"
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}
 make -C linux O="$out" KCONFIG_ALLCONFIG="$out/seed.config" allnoconfig
 make -C linux O="$out" -j"${JOBS:-$(nproc)}" Image broadcom/bcm2837-rpi-3-b.dtb
 python3 scripts/prepare-display.py
 python3 scripts/check-qemu-dtb.py
+
+python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

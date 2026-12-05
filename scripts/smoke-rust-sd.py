@@ -118,7 +118,9 @@ def check_swap_pressure() -> None:
                 print(bytes(log[start:]).splitlines()[0].decode(), flush=True)
             send(proc, b"/bin/hatosctl poweroff")
             read_until(proc, log, b"HATOS storage teardown (userspace): clean", timeout=55)
-            read_until(proc, log, b"poweroff/halt requested; halting", timeout=20)
+            read_until(proc, log, b"HATOS-kernel: powering off", timeout=20)
+            if proc.wait(timeout=20) != 0:
+                raise RuntimeError("QEMU exited with an error after the guest poweroff")
     print("PASS: Rust swap preserved pages under pressure across remap and fork")
 
 
@@ -160,7 +162,9 @@ def main() -> None:
             read_until(proc, log, b"RUST EXT4 FOUR PERSISTENT PATHS VERIFIED", timeout=60)
             send(proc, b"/bin/hatosctl poweroff")
             read_until(proc, log, b"HATOS storage teardown (userspace): clean", timeout=55)
-            read_until(proc, log, b"poweroff/halt requested; halting", timeout=20)
+            read_until(proc, log, b"HATOS-kernel: powering off", timeout=20)
+            if proc.wait(timeout=20) != 0:
+                raise RuntimeError("QEMU exited with an error after the guest poweroff")
         if "state=Clean" not in data_state(image).splitlines():
             raise RuntimeError("Guest poweroff left the data filesystem dirty")
         subprocess.run(
