@@ -419,7 +419,10 @@ include:
   `/var`, `/usr/local`, and `/etc/local`. Guest `fsync`, `fdatasync`,
   `syncfs`, and `sync` flush the backing journal. The idle loop commits aged
   transactions, and shutdown unmounts the persistent paths. The SD root
-  remains read-only. An ordered file or symlink data write failure disables
+  remains read-only. The journal recovery feature marks live writable mounts.
+  Keeping the ext4 validation flag lets Linux recognize the volume as checked
+  when it replays after a Rust hard stop.
+  An ordered file or symlink data write failure disables
   further mutations and is reported by sync. FAT32 from this partitioned
   image and swap activation
   remain available through the Linux fallback.
