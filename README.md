@@ -140,7 +140,8 @@ just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 Files in `/home`, `/var`, `/usr/local` and `/etc/local` live on that
 partition. The default image is `build/hatos-sd.img`. Use `just sd-image-linux`
 and `just boot-linux` to boot the same image with the upstream Linux kernel.
-See the [storage guide](docs/storage.md) for recovery and maintenance.
+The SD system and its recovery console include `/bin/sync`. See the
+[storage guide](docs/storage.md) for recovery and maintenance.
 
 `just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
 `just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
