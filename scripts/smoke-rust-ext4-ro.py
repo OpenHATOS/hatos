@@ -198,7 +198,7 @@ def main() -> None:
         handoff.mkdir()
         card = make_image(handoff, True, "rust-ext4-handoff", data_label="missing-data")
         free_after_recovery = add_dirty_root_journal(card, handoff)
-        check_handoff(card, build / "rust-kernel/initramfs.cpio", free_after_recovery)
+        check_handoff(card, build / "rust-kernel/initramfs-boot.cpio", free_after_recovery)
 
 
 if __name__ == "__main__":

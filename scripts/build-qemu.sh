@@ -57,6 +57,8 @@ done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done
+python3 scripts/sd-boot-manifest.py "$root/build/initramfs.list" "$out/initramfs-boot.list"
+python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 cp config/qemu-pi3.config "$out/seed.config"
 printf 'CONFIG_INITRAMFS_SOURCE="%s/build/initramfs.list"\n' "$root" >> "$out/seed.config"
 export ARCH=arm64 CROSS_COMPILE=${CROSS_COMPILE:-aarch64-linux-gnu-}

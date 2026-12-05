@@ -26,18 +26,26 @@ def guest_fixture(out: Path) -> Path:
 
 
 @contextmanager
-def boot(image: Path, log_name: str):
+def boot(image: Path | None, log_name: str, *, target: str = "console.target"):
+    cmdline = "hatos.disposable_vm=1"
+    if image is not None:
+        cmdline += " hatos.root=LABEL=hatos-root"
     proc, log = spawn_qemu_console(
         image=BUILD / "rust-kernel/Image-slim",
-        initrd=BUILD / "rust-kernel/initramfs.cpio",
+        initrd=BUILD / "rust-kernel/initramfs-boot.cpio",
         sdcard=image,
         snapshot_sd=False,
         no_reboot=True,
-        extra_cmdline="hatos.disposable_vm=1 hatos.root=LABEL=hatos-root",
+        target=target,
+        extra_cmdline=cmdline,
     )
     try:
-        read_until(proc, log, b"HATOS PID 1 running from switched root", timeout=110)
-        read_until(proc, log, b"hatos> ", timeout=60)
+        if image is None:
+            read_until(proc, log, b"no hatos.root= on a boot initramfs; starting recovery", timeout=80)
+        else:
+            read_until(proc, log, b"HATOS PID 1 running from switched root", timeout=110)
+        if image is None or target == "console.target":
+            read_until(proc, log, b"hatos> ", timeout=60)
         yield proc, log
     finally:
         if proc.poll() is None:
@@ -62,6 +70,24 @@ def data_state(image: Path) -> str:
     )
 
 
+def check_recovery() -> None:
+    with boot(None, "rust-sd-boot-recovery.log", target="graphical.target") as (proc, log):
+        send(proc, b"/bin/echo SD-RECOVERY-CONSOLE")
+        read_until(proc, log, b"SD-RECOVERY-CONSOLE\r\n", timeout=20)
+    print("PASS: the minimal Rust initramfs opened a working recovery console without an SD root")
+
+
+def check_degraded(fixture: Path) -> None:
+    fixture.mkdir()
+    image = make_image(fixture, True, "rust-sd-degraded", data_label="missing-data")
+    with boot(image, "rust-sd-degraded.log", target="graphical.target") as (proc, log):
+        read_until(
+            proc, log, b"storage.service failed; graphical.target continues degraded", timeout=60
+        )
+        read_until(proc, log, b"launcher: degraded banner (storage.service)", timeout=120)
+    print("PASS: the Rust graphical launcher opened with persistent storage unavailable")
+
+
 def main() -> None:
     fixtures = BUILD / "fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
@@ -80,9 +106,7 @@ def main() -> None:
         rebuilt = "rust-sd-rebuilt"
         make_image(out, True, rebuilt, extra_root_entries=files)
         with boot(image, "rust-sd-rebuilt.log") as (proc, log):
-            send(proc, b"/bin/cat /etc/generation")
-            read_until(proc, log, rebuilt.encode() + b"\r\n", timeout=15)
-            send(proc, b"/bin/ext4-persist-check verify")
+            send(proc, f"/bin/ext4-persist-check verify {rebuilt}".encode())
             read_until(proc, log, b"RUST EXT4 FOUR PERSISTENT PATHS VERIFIED", timeout=60)
             send(proc, b"/bin/hatosctl reboot")
             read_until(proc, log, b"HATOS storage teardown (userspace): clean", timeout=55)
@@ -93,7 +117,7 @@ def main() -> None:
             raise RuntimeError("Guest reboot left the data filesystem dirty")
 
         with boot(image, "rust-sd-restarted.log") as (proc, log):
-            send(proc, b"/bin/ext4-persist-check verify")
+            send(proc, f"/bin/ext4-persist-check verify {rebuilt}".encode())
             read_until(proc, log, b"RUST EXT4 FOUR PERSISTENT PATHS VERIFIED", timeout=60)
             send(proc, b"/bin/hatosctl poweroff")
             read_until(proc, log, b"HATOS storage teardown (userspace): clean", timeout=55)
@@ -107,7 +131,9 @@ def main() -> None:
             check=True,
         )
 
-    print("PASS: all four Rust ext4 paths survived a hard stop, SD rebuild, and clean guest reboot")
+        print("PASS: all four Rust ext4 paths survived a hard stop, SD rebuild, and clean guest reboot")
+        check_degraded(out / "degraded")
+    check_recovery()
 
 
 if __name__ == "__main__":

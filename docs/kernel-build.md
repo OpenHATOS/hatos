@@ -363,8 +363,17 @@ include:
   the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
   root and checks the console after storage failure and failed root preflight.
   The smoke writes a checksum-v3 journal with `debugfs` and checks that PID 1
-  reads the replayed generation marker after root handoff. These boots use the
-  full initramfs. Ext4 bind mounts support directories.
+  reads the replayed generation marker after root handoff from the minimal SD
+  boot archive. Ext4 bind mounts support directories.
+
+- **SD boot archive:** Both kernel build scripts produce
+  `initramfs-boot.list` and `initramfs-boot.cpio` in their kernel build
+  directories. They package PID 1, the label-aware mounter, console and shell
+  tools, recovery units, and available Broadcom firmware. The full-system
+  marker, graphical binaries, network services, and SSH keys stay in the
+  full archive. The Rust SD smokes supply the boot archive as an external
+  initrd with the slim kernel. Existing default kernel images still embed
+  the full initramfs.
 
 - **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
   volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
