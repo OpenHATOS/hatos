@@ -16,10 +16,13 @@ const EC_DATA_ABORT_SAME: u64 = 0x25;
 
 const EC_INSN_ABORT_LOWER: u64 = 0x20;
 
-fn retry_user_abort(frame: &TrapFrame, execute: bool) -> bool {
+fn retry_user_abort(frame: &TrapFrame, execute: bool) -> Result<bool, i64> {
     let esr = frame.esr_el1;
-    kernel_core::pmap::retryable_abort(esr & 0x3f, frame.far_el1, arch::uaccess::USER_VA_LIMIT)
-        && sched::handle_user_fault(frame.far_el1, !execute && esr & (1 << 6) != 0, execute)
+    if !kernel_core::pmap::retryable_abort(esr & 0x3f, frame.far_el1, arch::uaccess::USER_VA_LIMIT)
+    {
+        return Ok(false);
+    }
+    sched::handle_user_fault(frame.far_el1, !execute && esr & (1 << 6) != 0, execute)
 }
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
@@ -80,7 +83,7 @@ fn lookup_fixup(pc: usize) -> Option<usize> {
 #[unsafe(no_mangle)]
 extern "C" fn handle_el1_sync(frame: &mut TrapFrame) {
     let ec = (frame.esr_el1 >> 26) & 0x3f;
-    if ec == EC_DATA_ABORT_SAME && retry_user_abort(frame, false) {
+    if ec == EC_DATA_ABORT_SAME && retry_user_abort(frame, false) == Ok(true) {
         return;
     }
     let pc = usize::try_from(frame.elr_el1).unwrap_or(0);
@@ -117,11 +120,25 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         let _ = arch::irq_save_disable();
         return;
     }
-    if ec == EC_DATA_ABORT_LOWER && retry_user_abort(frame, false) {
-        return;
-    }
-    if ec == EC_INSN_ABORT_LOWER && retry_user_abort(frame, true) {
-        return;
+    if matches!(ec, EC_DATA_ABORT_LOWER | EC_INSN_ABORT_LOWER) {
+        match retry_user_abort(frame, ec == EC_INSN_ABORT_LOWER) {
+            Ok(true) => return,
+            Err(error) => {
+                kprintln!(
+                    "HATOS-kernel: user page fault failed (pid {}, errno {})",
+                    sched::current_pid(),
+                    -error
+                );
+                // Allocation exhaustion is fatal to this process. Failed backing
+                // I/O is reported as SIGBUS, retaining references in sibling VMs.
+                sched::exit_group(if error == -kernel_core::abi::errno::ENOMEM {
+                    9
+                } else {
+                    7
+                });
+            }
+            Ok(false) => (),
+        }
     }
     kprintln!(
         "EL0 FAULT pid={} cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x} sp_el0={:#x}",

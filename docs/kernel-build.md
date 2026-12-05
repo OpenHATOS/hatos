@@ -424,11 +424,23 @@ include:
   Keeping the ext4 validation flag lets Linux recognize the volume as checked
   when it replays after a Rust hard stop.
   An ordered file or symlink data write failure disables
-  further mutations and is reported by sync. FAT32 from this partitioned
-  image and swap activation
-  remain available through the Linux fallback. Allocation bitmap checksums
-  use the volume CRC32C seed. Group descriptor checksums also include the
-  group number.
+  further mutations and is reported by sync. The Linux fallback mounts the
+  FAT32 partition from this image. Allocation bitmap checksums use the
+  volume CRC32C seed. Group descriptor checksums also include the group
+  number.
+
+- **Rust swap:** The fstab service can activate one SD partition with a valid
+  4 KiB swap v1 header. The kernel checks the declared area against the
+  partition bounds and reserves the header and bad pages. Anonymous mmap and
+  heap growth use demand-zero pages. Under pressure, the kernel walks live
+  address spaces and evicts private frames. It invalidates the user mapping
+  across CPUs before writing a page. Data and executable faults restore the
+  image into a new frame. Fork preserves swapped references, and mremap
+  transfers them to the destination. Swapoff stops new evictions while it
+  brings data back and reports `ENOMEM` if there is insufficient RAM.
+  `/proc/swaps`, `/proc/meminfo`, and `/proc/vmstat` report active capacity
+  and use. Reclaim is synchronous and uses a rotating scan. The clean page
+  cache still has no producer.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
@@ -468,8 +480,8 @@ include:
     the first unsupported feature and tries FAT32. Ext2 directories carrying
     an HTree index allow lookup and listing but return `EROFS` on entry
     changes. File contents and linear directories remain writable.
-  - `kernel-core/src/oom.rs` + `mm/mod.rs` add LRU `PageCache`, bitmap
-    `SwapSlots`, `oom_kill_largest()` on frame exhaustion, and `/proc/vmstat`.
+  - `kernel-core/src/oom.rs` and `mm/mod.rs` provide the LRU page cache,
+    OOM candidate selection on frame exhaustion, and `/proc/vmstat`.
 
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
@@ -522,14 +534,10 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
-- During a moving `mremap`, growth frames and the page tables for every
-  destination leaf are allocated first; a frame or table allocation failure
-  returns `ENOMEM` before any new destination leaf is staged or any existing
-  destination leaf (at an occupied fixed destination) is replaced, freeing those frames
-  and any table the preflight left empty. Destination leaves are then staged
-  before the move commits: sibling threads can observe them, writes through
-  copied leaves modify the same source frames, and fixed destinations can
-  replace existing mappings during this staging interval.
+- A moving `mremap` reserves page tables for resident destination leaves
+  before staging any mapping. Growth pages are demand-zero. Threads sharing
+  an address space can observe staging, and writes through a copied resident
+  leaf modify the same frame until the move completes.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM

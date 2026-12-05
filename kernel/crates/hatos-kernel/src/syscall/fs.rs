@@ -1175,3 +1175,34 @@ fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> Result<(), i64> {
 pub fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
     utimensat(dirfd, path, times, flags).map_or_else(|error| error, |()| 0)
 }
+
+fn swap_minor(path_va: u64) -> Result<u8, i64> {
+    use kernel_core::{
+        abi::file_mode,
+        procfs::{MMC_MAJOR, MMC_NAMES, makedev},
+    };
+    mount_permission()?;
+    let path = current_path(uaccess::read_cstr(path_va, 4096)?);
+    let stat = vfs::stat_path(&path)?;
+    match stat.st_mode & file_mode::S_IFMT {
+        file_mode::S_IFREG => return Err(-errno::EINVAL),
+        file_mode::S_IFBLK => (),
+        _ => return Err(-errno::ENOTBLK),
+    }
+    (1..MMC_NAMES.len())
+        .filter_map(|minor| u8::try_from(minor).ok())
+        .find(|&minor| stat.st_rdev == makedev(MMC_MAJOR, u32::from(minor)))
+        .ok_or(-errno::EINVAL)
+}
+
+pub fn sys_swapon(path_va: u64, flags: u64) -> i64 {
+    swap_minor(path_va)
+        .and_then(|minor| crate::mm::swap::activate(minor, flags))
+        .map_or_else(|error| error, |()| 0)
+}
+
+pub fn sys_swapoff(path_va: u64) -> i64 {
+    swap_minor(path_va)
+        .and_then(crate::mm::swap::deactivate)
+        .map_or_else(|error| error, |()| 0)
+}

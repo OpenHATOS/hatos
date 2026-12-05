@@ -668,6 +668,14 @@ serial recovery console responds even when the requested target is graphical.
 Those logs are `build/rust-sd-degraded.log` and
 `build/rust-sd-boot-recovery.log`.
 
+`just smoke-rust-swap` uses a disposable QEMU SD snapshot. It writes a
+recognizable value on every page of a mapping larger than available RAM,
+checks nonzero swap usage, moves the mapping, and verifies those values.
+It checks that swapoff reports `ENOMEM` under pressure. It then releases
+most of the mapping, verifies fork and copy-on-write in the surviving
+window, and checks that successful swapoff restores the parent's data.
+The UART transcript is `build/rust-sd-swap.log`.
+
 `just smoke-linux-sd-persistence` writes and syncs a marker in each
 persistent directory. It sends SIGKILL to its QEMU process, checks that
 ext4 requires recovery, rebuilds the boot and root partitions, and checks

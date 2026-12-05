@@ -48,6 +48,29 @@ impl<T> IrqSpinLock<T> {
         }
     }
 
+    /// Try to acquire the spinlock without waiting, restoring IRQs if it is busy.
+    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
+        let saved_daif = arch::irq_save_disable();
+        let ticket = self.now_serving.load(Ordering::Acquire);
+        if self
+            .next_ticket
+            .compare_exchange(
+                ticket,
+                ticket.wrapping_add(1),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            arch::irq_restore(saved_daif);
+            return None;
+        }
+        Some(IrqSpinGuard {
+            lock: self,
+            saved_daif,
+        })
+    }
+
     /// Acquire the spinlock and return `(raw_ptr, saved_daif)` for manual lock handoff across
     /// context switches (xv6 scheduler pattern).
     pub fn lock_raw(&self) -> (*mut T, u64) {

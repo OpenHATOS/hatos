@@ -177,6 +177,26 @@ impl PageTable {
         kernel_core::pmap::leaf_permits_access(leaf, write, execute)
     }
 
+    /// Invalidate a resident leaf and retain all table levels for restoration.
+    pub fn suspend_page(&mut self, va: u64) -> Option<u64> {
+        let l1_entry = table_ref(self.root_pa)[((va >> 30) & 0x1ff) as usize];
+        if l1_entry & 3 != 3 {
+            return None;
+        }
+        let l2_entry = table_ref(l1_entry & ADDR_MASK)[((va >> 21) & 0x1ff) as usize];
+        if l2_entry & 3 != 3 {
+            return None;
+        }
+        let leaf = &mut table_mut(l2_entry & ADDR_MASK)[((va >> 12) & 0x1ff) as usize];
+        if *leaf & 3 != 3 {
+            return None;
+        }
+        let pa = *leaf & ADDR_MASK;
+        *leaf = 0;
+        tlbi_all();
+        Some(pa)
+    }
+
     /// Unmap one 4 KiB user virtual page `va` and return its physical address if mapped.
     pub fn unmap_page(&mut self, va: u64) -> Option<u64> {
         let l1_idx = usize::try_from((va >> 30) & 0x1ff).ok()?;

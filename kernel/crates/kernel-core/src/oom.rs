@@ -1,4 +1,4 @@
-//! Hardware-independent OOM killer scoring, LRU Page Cache, and Swap slot bitmap allocator.
+//! Hardware-independent OOM killer scoring and LRU page cache.
 
 extern crate alloc;
 
@@ -6,8 +6,6 @@ use alloc::collections::VecDeque;
 
 /// Maximum number of cached 4 KiB filesystem pages inside [`PageCache`].
 pub const MAX_PAGE_CACHE_ENTRIES: usize = 64;
-/// Total number of tracked 4 KiB swap slots (256 MiB logical ceiling).
-pub const MAX_SWAP_SLOTS: usize = 512;
 
 /// Process descriptor scored by the OOM victim selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,66 +142,6 @@ impl PageCache {
     }
 }
 
-/// Fixed-capacity bitmap allocator for 4 KiB swap slots.
-pub struct SwapSlots {
-    bitmap: [u64; MAX_SWAP_SLOTS / 64],
-    used: usize,
-}
-
-impl Default for SwapSlots {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SwapSlots {
-    /// Construct an empty swap-slot bitmap.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            bitmap: [0u64; MAX_SWAP_SLOTS / 64],
-            used: 0,
-        }
-    }
-
-    /// Allocate one swap slot index (`0..MAX_SWAP_SLOTS`).
-    pub fn alloc_slot(&mut self) -> Option<usize> {
-        for (word_idx, word) in self.bitmap.iter_mut().enumerate() {
-            if *word != u64::MAX {
-                let bit = (!*word).trailing_zeros() as usize;
-                *word |= 1u64 << bit;
-                self.used += 1;
-                return Some(word_idx * 64 + bit);
-            }
-        }
-        None
-    }
-
-    /// Release a previously allocated swap slot index.
-    pub fn free_slot(&mut self, slot: usize) {
-        let word_idx = slot / 64;
-        let bit = slot % 64;
-        if let Some(word) = self.bitmap.get_mut(word_idx)
-            && (*word & (1u64 << bit)) != 0
-        {
-            *word &= !(1u64 << bit);
-            self.used = self.used.saturating_sub(1);
-        }
-    }
-
-    /// Number of currently allocated swap slots.
-    #[must_use]
-    pub const fn used(&self) -> usize {
-        self.used
-    }
-
-    /// Total swap slot capacity.
-    #[must_use]
-    pub const fn total(&self) -> usize {
-        MAX_SWAP_SLOTS
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn page_cache_and_swap_slots_manage_capacity() {
+    fn page_cache_manages_capacity() {
         let mut cache = PageCache::new();
         assert!(cache.get(1, 0).is_none());
         let page_a = [0xaau8; 4096];
@@ -248,16 +186,5 @@ mod tests {
         assert_eq!(cache.get(1, 0).expect("hit")[0], 0xaa);
         assert_eq!(cache.evict_clean(4), 1);
         assert_eq!(cache.stats().evictions, 1);
-
-        let mut swap = SwapSlots::new();
-        let mut slots = [0usize; MAX_SWAP_SLOTS];
-        for s in &mut slots {
-            *s = swap.alloc_slot().expect("slot available");
-        }
-        assert_eq!(swap.alloc_slot(), None);
-        assert_eq!(swap.used(), MAX_SWAP_SLOTS);
-        swap.free_slot(slots[10]);
-        assert_eq!(swap.used(), MAX_SWAP_SLOTS - 1);
-        assert_eq!(swap.alloc_slot(), Some(slots[10]));
     }
 }

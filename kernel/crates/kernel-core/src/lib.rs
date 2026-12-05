@@ -24,6 +24,7 @@ pub mod procfs;
 pub mod retry;
 pub mod ring;
 pub mod sigframe;
+pub mod swap;
 pub mod thermal;
 pub mod usb_class;
 pub mod v3d;

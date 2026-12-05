@@ -170,6 +170,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
             let code = (args[0] as i32) & 0xff;
             sched::exit_group(code << 8)
         }
+        nr::SWAPON => fs::sys_swapon(args[0], args[1]),
+        nr::SWAPOFF => fs::sys_swapoff(args[0]),
         nr::REBOOT => {
             if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
                 const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;

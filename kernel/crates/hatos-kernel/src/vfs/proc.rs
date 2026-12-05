@@ -32,7 +32,8 @@ fn generate_proc_bytes(bootargs: &str, sub: &str) -> Option<Vec<u8>> {
             let free_kb = free / 1024;
             Some(
                 format!(
-                    "MemTotal:       {total_kb:>8} kB\nMemFree:        {free_kb:>8} kB\nMemAvailable:   {free_kb:>8} kB\n"
+                    "MemTotal:       {total_kb:>8} kB\nMemFree:        {free_kb:>8} kB\nMemAvailable:   {free_kb:>8} kB\n{}",
+                    mm::swap::meminfo()
                 )
                 .into_bytes(),
             )
@@ -45,7 +46,7 @@ fn generate_proc_bytes(bootargs: &str, sub: &str) -> Option<Vec<u8>> {
             let idle = total_ticks.saturating_sub(busy);
             Some(format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n").into_bytes())
         }
-        "/swaps" => Some(b"Filename\tType\tSize\tUsed\tPriority\n".to_vec()),
+        "/swaps" => Some(mm::swap::proc_swaps().into_bytes()),
         "/uptime" => {
             let ms = drivers::timer::uptime_ns() / 1_000_000;
             let secs = ms / 1000;

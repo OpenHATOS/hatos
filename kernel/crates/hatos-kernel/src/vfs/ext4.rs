@@ -14,14 +14,14 @@ use super::{DirBacking, FileObject, OpenFile};
 const MMC_MAJOR: u32 = 179;
 
 pub struct Ext4Volume {
-    pub(super) fs: SpinLock<Ext4Fs<sdhost::Ext4Device>>,
+    pub(super) fs: SpinLock<Ext4Fs<sdhost::ClaimedPartition>>,
     minor: u8,
 }
 
 impl Ext4Volume {
     pub(super) fn mount(minor: u8, read_only: bool, data: &str) -> Result<Arc<Self>, i64> {
         let options = MountOptions::parse(read_only, data).map_err(Error::errno)?;
-        let device = sdhost::claim_ext4(minor)?;
+        let device = sdhost::claim_partition(minor)?;
         let fs = Ext4Fs::mount(device, options).map_err(|error| {
             crate::kprintln!("ext4: mmcblk0p{minor}: {error}");
             error.errno()
@@ -128,7 +128,7 @@ impl Ext4Volume {
 
     fn open_inode(
         self: &Arc<Self>,
-        fs: &mut Ext4Fs<sdhost::Ext4Device>,
+        fs: &mut Ext4Fs<sdhost::ClaimedPartition>,
         node: &Loc,
         ino: u32,
         stat: Stat,
@@ -188,7 +188,7 @@ impl Ext4Volume {
 
     fn check_parent(
         &self,
-        fs: &mut Ext4Fs<sdhost::Ext4Device>,
+        fs: &mut Ext4Fs<sdhost::ClaimedPartition>,
         ino: u32,
         cred: &Credentials,
     ) -> Result<Stat, i64> {
@@ -251,7 +251,7 @@ impl Ext4Volume {
 
     fn check_sticky(
         &self,
-        fs: &mut Ext4Fs<sdhost::Ext4Device>,
+        fs: &mut Ext4Fs<sdhost::ClaimedPartition>,
         parent: &Stat,
         directory: u32,
         name: &str,

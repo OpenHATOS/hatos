@@ -195,6 +195,10 @@ mod positive {
         let mut page = [0_u8; 4096];
         File::open(&swap).unwrap().read_exact(&mut page).unwrap();
         assert_eq!(swap_label(&page).unwrap(), "hatos-swap");
+        let header = SwapHeader::parse(&page).unwrap();
+        assert_eq!(header.last_page, 255);
+        assert_eq!(header.length_bytes(), 1024 * 1024);
+        assert_eq!(header.bad_pages().count(), 0);
     }
 
     #[test]
@@ -332,6 +336,30 @@ mod negative {
                 .to_string()
                 .contains("version")
         );
+    }
+
+    #[test]
+    fn swap_header_bounds_its_bad_page_table_and_page_numbers() {
+        let mut page = [0; 4096];
+        page[4086..].copy_from_slice(b"SWAPSPACE2");
+        page[1024..1028].copy_from_slice(&1_u32.to_le_bytes());
+        assert!(SwapHeader::parse(&page).is_err());
+        page[1028..1032].copy_from_slice(&255_u32.to_le_bytes());
+        page[1036..1052].fill(42);
+
+        for count in [638_u32, u32::MAX] {
+            page[1032..1036].copy_from_slice(&count.to_le_bytes());
+            assert!(SwapHeader::parse(&page).is_err());
+        }
+        page[1032..1036].copy_from_slice(&1_u32.to_le_bytes());
+        for index in [0_u32, 256] {
+            page[1536..1540].copy_from_slice(&index.to_le_bytes());
+            assert!(SwapHeader::parse(&page).is_err());
+        }
+        page[1536..1540].copy_from_slice(&254_u32.to_le_bytes());
+        let header = SwapHeader::parse(&page).unwrap();
+        assert_eq!(header.uuid, [42; 16]);
+        assert_eq!(header.bad_pages().collect::<Vec<_>>(), [254]);
     }
 
     #[test]

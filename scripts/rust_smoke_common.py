@@ -73,12 +73,18 @@ def read_until(
     buf: bytearray,
     marker: bytes,
     timeout: float = 15.0,
+    *,
+    start: int = 0,
+    failure: bytes | None = None,
 ) -> None:
     """Read from `proc.stdout` into `buf` until `marker` appears or `timeout` elapses."""
     if proc.stdout is None:
         raise RuntimeError("QEMU stdout pipe unavailable")
     deadline = time.monotonic() + timeout
-    while marker not in buf:
+    while buf.find(marker, start) == -1:
+        if failure is not None and buf.find(failure, start) != -1:
+            tail = buf[-500:].decode("utf-8", "replace")
+            raise RuntimeError(f"Guest command failed while waiting for {marker!r}; tail={tail!r}")
         if time.monotonic() > deadline:
             tail = buf[-500:].decode("utf-8", "replace")
             raise RuntimeError(f"Timed out waiting for {marker!r}; tail={tail!r}")

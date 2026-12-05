@@ -14,7 +14,6 @@ mod crc32c;
 mod ext4;
 #[cfg(feature = "std")]
 mod fat;
-#[cfg(feature = "std")]
 mod swap;
 
 pub use crc32c::{crc32c, crc32c_raw};
@@ -23,8 +22,7 @@ pub use ext4::{Ext4Super, seal_superblock};
 pub use ext4::{Jbd2Super, ext4_journal_incompat, ext4_journal_super, seal_journal_superblock};
 #[cfg(feature = "std")]
 pub use fat::fat_label;
-#[cfg(feature = "std")]
-pub use swap::swap_label;
+pub use swap::{SwapHeader, swap_label};
 
 use alloc::{borrow::ToOwned, string::String};
 use core::fmt;

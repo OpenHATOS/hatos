@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify writable Rust SD storage after a hard stop and image rebuild."""
 
+import argparse
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
@@ -26,7 +27,9 @@ def guest_fixture(out: Path) -> Path:
 
 
 @contextmanager
-def boot(image: Path | None, log_name: str, *, target: str = "console.target"):
+def boot(
+    image: Path | None, log_name: str, *, target: str = "console.target", snapshot: bool = False
+):
     cmdline = "hatos.disposable_vm=1"
     if image is not None:
         cmdline += " hatos.root=LABEL=hatos-root"
@@ -34,7 +37,7 @@ def boot(image: Path | None, log_name: str, *, target: str = "console.target"):
         image=BUILD / "rust-kernel/Image-slim",
         initrd=BUILD / "rust-kernel/initramfs-boot.cpio",
         sdcard=image,
-        snapshot_sd=False,
+        snapshot_sd=snapshot,
         no_reboot=True,
         target=target,
         extra_cmdline=cmdline,
@@ -88,7 +91,43 @@ def check_degraded(fixture: Path) -> None:
     print("PASS: the Rust graphical launcher opened with persistent storage unavailable")
 
 
+def check_swap_pressure() -> None:
+    fixtures = BUILD / "fixtures"
+    fixtures.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rust-swap-", dir=fixtures) as temp:
+        out = Path(temp)
+        binary = guest_fixture(out)
+        files = (f"file /bin/ext4-persist-check {binary} 755 0 0",)
+        image = make_image(out, True, "rust-sd-swap", extra_root_entries=files)
+        with boot(image, "rust-sd-swap.log", snapshot=True) as (proc, log):
+            send(proc, b"/bin/ext4-persist-check swap-pressure")
+            for phase in (
+                b"RUST SWAP PRESSURE",
+                b"RUST SWAP PAGE-OUT",
+                b"RUST SWAP REMAP VERIFIED",
+                b"RUST SWAP CHILD VERIFIED",
+                b"RUST SWAP BEFORE DRAIN",
+                b"RUST SWAP PAGE DATA VERIFIED",
+            ):
+                read_until(
+                    proc, log, phase, timeout=300,
+                    failure=b"/bin/ext4-persist-check: exit status:",
+                )
+                start = log.index(phase)
+                read_until(proc, log, b"\r\n", timeout=10, start=start)
+                print(bytes(log[start:]).splitlines()[0].decode(), flush=True)
+            send(proc, b"/bin/hatosctl poweroff")
+            read_until(proc, log, b"HATOS storage teardown (userspace): clean", timeout=55)
+            read_until(proc, log, b"poweroff/halt requested; halting", timeout=20)
+    print("PASS: Rust swap preserved pages under pressure across remap and fork")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--swap-pressure", action="store_true")
+    if parser.parse_args().swap_pressure:
+        check_swap_pressure()
+        return
     fixtures = BUILD / "fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rust-sd-persist-", dir=fixtures) as temp:

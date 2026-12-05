@@ -2168,14 +2168,22 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
 - The existing feature check rejects the read-only-compatible bigalloc bit before reaching the writable allocator. Tests now exercise writable mount rejection for all disallowed feature fixtures. The block and inode bitmap checksum code matches the pinned Linux `fs/ext4/bitmap.c`, which checksums the bitmap from the volume seed. The separate group-descriptor checksum includes the group number.
 
+### 2026-12-04 — Swap header validation is shared with the Rust kernel
+
+- Started Rust swap support by exposing the existing swap probe to no-std callers. The parser reads the 4 KiB little-endian version 1 header, including the last page, UUID, label, and bad-page table. It rejects an empty swap area, a table that extends into the signature, and bad-page indexes outside the area. The caller can compare the declared byte length against its opened partition.
+- Verified the parser against a real `mkswap` volume and malformed headers. The same validation now runs during guest label lookup. The Rust kernel still needs partition activation, page-out, page-in, and reclaim before the header can be used for swap.
+
 ### 2026-12-04 — Linux recovers the same card after a Rust hard stop
 
 - Linux replayed the Rust-written data journal and verified payloads on all four binds, but the host still reported the volume as unchecked after Linux cleanly unmounted it. Rust had cleared `EXT4_VALID_FS` when setting the journal recovery bit. Linux preserves that flag on writable journaled mounts and restores the incoming state on clean unmount.
 - Rust now preserves the validation flag while making the journal recovery bit durable. The repeat run hard-stopped Rust, booted Linux from the same image, confirmed journal replay and all four payloads, and powered off. The host reported p4 clean and e2fsck exit 0. A subsequent Rust boot verified all payloads again. The kernel fixture now checks both superblock bits after a simulated hard stop.
 
-### 2026-12-04 — Merge notes from main
+### 2026-12-04 — Rust activates and uses the SD swap partition
 
-- Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
+- Rust now claims the swap partition through the same exclusion mask as ext4, validates swap v1 geometry against the opened partition, and allocates reference-counted page slots. The normal fstab boot exposes p3 in `/proc/swaps`. A disposable guest checks active capacity, `CAP_SYS_ADMIN`, duplicate activation and refusal to use the mounted root partition as swap.
+- Anonymous mmap and heap growth reserve demand-zero pages. Reclaim takes address spaces without blocking on busy ones, invalidates a leaf across CPUs before writing the page to SD, and restores the leaf if the write fails. The scheduler caches each task's immutable page-table root, takes snapshots before reading VM contents for OOM, and moves clone's TID writes out of the scheduler lock.
+- The snapshot pressure runs touched a 779,730,944-byte mapping and measured 17,156 to 17,396 KiB of swap in use. Remap and the child data check both passed. The first fork check then compared global swap counters across child exit. The guest transcript showed that assertion firing while the network service was restarting. The test now requires live slots before swapoff and verifies every retained parent page after the drain. A snapshot also avoids a host flush for every emulated SD sector during pressure tests.
+- The final snapshot smoke passed with 17,556 KiB swapped after writing the mapping and 17,032 KiB still live before the successful drain. Swapoff first returned `ENOMEM` under pressure, then returned success after release of the large allocation. The parent verified every page in its retained window after swapoff and after the child's private writes. The guest powered off with clean storage teardown. The Rust SD persistence, degraded-session, and recovery smoke also passed with the pager.
 ## 2026-12-04 — Relicense: GPL-3.0-only → GPL-2.0-or-later
 
 The owner relicensed HATOS from `GPL-3.0-only` to `GPL-2.0-or-later`. Git
@@ -2286,6 +2294,12 @@ This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-
 The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
 
 Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Merge notes from main
+
+- Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
 
 ### 2026-12-04 — Fixed paths for the boot manifest generator
 
