@@ -367,9 +367,9 @@ include:
   boot archive. Ext4 bind mounts support directories.
 
 - **SD boot archive:** Both kernel build scripts produce
-  The manifest generator selects the build directory for the requested kernel.
   `initramfs-boot.list` and `initramfs-boot.cpio` in their kernel build
-  directories. They package PID 1, the label-aware mounter, console and shell
+  directories. The generator selects the directory from the kernel choice.
+  The archive packages PID 1, the label-aware mounter, console and shell
   tools, recovery units, and available Broadcom firmware. The full-system
   marker, graphical binaries, network services, and SSH keys stay in the
   full archive. The Rust SD smokes supply the boot archive as an external
