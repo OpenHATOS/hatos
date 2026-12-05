@@ -2354,3 +2354,8 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - The physical verification script now creates its token and copies it with `dd conv=fsync` before requesting reboot. This uses the guest's installed applets and checks the reboot marker over SSH. A mocked bench run checks the write and shutdown sequence.
 - The block-device verifier compares each readback chunk with a zero buffer before copying it into the checker file. A bounded fixture verifies that it preserves sparse zero ranges, copies the final partial chunk and excludes bytes after the partition.
+
+### 2026-12-04 — Collect the loop test in the same coverage environment
+
+- The instrumented loop run reached full card readback and a matching saved fingerprint, but the reported new-line coverage stayed at 54.1%. The coverage job now uses the external-test setup from cargo-llvm-cov for both nextest and the device CLI, then reports from that shared environment.
+- SonarCloud continued to flag the SSH argument construction after the bench host was restricted to an IPv4 address. The rule is suppressed for that file alone. The remote commands come from literals and a hexadecimal nonce.
