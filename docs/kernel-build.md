@@ -367,6 +367,7 @@ include:
   boot archive. Ext4 bind mounts support directories.
 
 - **SD boot archive:** Both kernel build scripts produce
+  The manifest generator selects the build directory for the requested kernel.
   `initramfs-boot.list` and `initramfs-boot.cpio` in their kernel build
   directories. They package PID 1, the label-aware mounter, console and shell
   tools, recovery units, and available Broadcom firmware. The full-system

@@ -2286,3 +2286,8 @@ This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-
 The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
 
 Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
+
+### 2026-12-04 — Fixed paths for the boot manifest generator
+
+- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
+- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.
