@@ -34,6 +34,8 @@ The embedded minimal initramfs mounts the SD root and transfers control to
 it. If it cannot mount or validate the root, it opens a recovery console on
 the serial port. If storage setup fails after the handoff, the requested
 session starts with a storage warning and without persistent data.
+The SD root and the recovery archive both include `/bin/sync`. It flushes
+writes on the guest’s mounted filesystems.
 
 ## Check and repair
 

@@ -25,7 +25,8 @@ on both kernels. The smoke checks console and SSH access with p4 absent after
 a recorded filesystem error, a torn ext4 superblock, and a volume that
 claims to exceed its partition. It repairs the first two cases with
 `sd-fsck` and checks that the original data survives. For the oversized
-volume it resets the disposable image and checks the new filesystem.
+volume it resets the disposable image and checks the new filesystem. The
+smoke reads the guest mount table to verify that its `/tmp` still uses tmpfs.
 
 Run `just smoke-sdroot-degraded-gui` and
 `HATOS_KERNEL=linux just smoke-sdroot-degraded-gui` to test the graphical
@@ -37,7 +38,7 @@ Run `just smoke-sdroot-preflight` and
 `HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
 with a missing `/sbin/init`, a malformed console unit, or a truncated
 `hatos-console` executable. The launcher checks the image generation as
-usual. Each boot must report the failed preflight, answer a command on the
+usual. Each boot must report the failed preflight, run `/bin/sync` and answer from the
 initramfs recovery console, and power off without switching root. Linux also
 boots without a drive and without a root selector with serial disabled. In
 those cases the test powers off through the framebuffer console on `tty1`

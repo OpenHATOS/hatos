@@ -18,6 +18,11 @@ from rust_smoke_common import read_until
 from smoke_common import ssh_base, wait_ready
 
 ROOT = Path(__file__).resolve().parents[1]
+BOOT_COMMANDS = {
+    "boot": ["just", "boot"],
+    "boot-rust-kernel": ["just", "boot-rust-kernel"],
+    "boot-linux": ["just", "boot-linux"],
+}
 
 
 def boot(
@@ -28,8 +33,9 @@ def boot(
         [*IMAGE_TOOL, "probe", "--p1-only", "--image", env["HATOS_SD_IMAGE"]],
         cwd=ROOT, timeout=30,
     ).strip().removeprefix(b"generation=")
-    command = ["just", recipe]
+    command = BOOT_COMMANDS[recipe]
     if power_cut:
+        kernel = "rust" if kernel == "rust" else "linux"
         pidfile = Path(env["HATOS_SD_IMAGE"]).parent / f"{kernel}-power-cut.pid"
         command = [
             "python3", "scripts/hatos_launch.py", "boot", kernel,
@@ -67,7 +73,10 @@ def boot(
                 start = len(log)
                 guest.stdin.write(command + b"\n")
                 guest.stdin.flush()
-                read_until(guest, log, marker, timeout=25, start=start)
+                failed = command.split(maxsplit=1)[0] + b": exit status:"
+                read_until(guest, log, marker, timeout=25, start=start, failure=failed)
+                if log.find(failed, start) != -1:
+                    raise RuntimeError(f"guest command failed: {command!r}")
             if power_cut:
                 pid = int(pidfile.read_text())
                 pidfd = os.pidfd_open(pid)
@@ -126,7 +135,7 @@ def guest_shell(guest, env):
 def storage_faults(kernel, image, env, artifacts, run):
     recipe = "boot-rust-kernel" if kernel == "rust" else "boot-linux"
     persistent = ("/data", "/home", "/var", "/usr/local", "/etc/local")
-    token = "sd-faults-before-repair"
+    contents = "sd-faults-before-repair"
     marker = "/root/.hatos-sd-faults"
 
     def tool(*arguments, check=True):
@@ -145,8 +154,8 @@ def storage_faults(kernel, image, env, artifacts, run):
             if row is None or row[2] != "179:4" or "rw" not in row[5].split(","):
                 raise RuntimeError(f"{path} is not writable on p4: {row}")
         if write:
-            shell(f"/bin/printf %s {token} > {marker}")
-        elif shell(f"/bin/cat {marker}") != token:
+            shell(f"/bin/printf %s {contents} > {marker}")
+        elif shell(f"/bin/cat {marker}") != contents:
             raise RuntimeError("repair lost the persistent marker")
 
     def degraded(guest, diagnosis):
@@ -183,7 +192,7 @@ def storage_faults(kernel, image, env, artifacts, run):
                 raise RuntimeError("tearing p4 changed the FAT generation")
         boot(
             recipe, kernel, [(b"/bin/echo SD-FAULT  CONSOLE-READY", b"SD-FAULT CONSOLE-READY\r\n")],
-            env, artifacts / flag[2:], setup=lambda guest: degraded(guest, diagnosis),
+            env, artifacts / flag[2:], setup=lambda guest, diagnosis=diagnosis: degraded(guest, diagnosis),
             required_boot_lines=(b"storage.service failed; console.target continues degraded",),
         )
         print(f"PASS [{kernel}]: {flag} left the console running without p4", flush=True)
@@ -208,7 +217,11 @@ def root_preflight(kernel, image, env, artifacts, run):
     root_list = image.with_name("rootfs.list")
     invalid_file = image.with_name("invalid-entry")
     recipe = "boot-rust-kernel" if kernel == "rust" else "boot-linux"
-    reply = (b"/bin/echo SD-PREFLIGHT  RECOVERY", b"SD-PREFLIGHT RECOVERY\r\n")
+    recovery_commands = (
+        (b"/bin/sync", b"hatos> "),
+        (b"/bin/stat /bin/sync", b"File: /bin/sync"),
+        (b"/bin/echo SD-PREFLIGHT  RECOVERY", b"SD-PREFLIGHT RECOVERY\r\n"),
+    )
 
     for name, path, replacement, reason in (
         ("missing-init", "/sbin/init", None, b"sbin/init"),
@@ -236,7 +249,7 @@ def root_preflight(kernel, image, env, artifacts, run):
             "--boot", f"raspi3b.dtb={dtb}", "--boot", f"generation={directory / 'generation'}",
             "--boot", "cmdline.txt=config/cmdline.txt",
         ], cwd=ROOT, check=True, timeout=120)
-        boot(recipe, kernel, [reply], env, artifacts / name, recovery_detail=reason)
+        boot(recipe, kernel, recovery_commands, env, artifacts / name, recovery_detail=reason)
         print(f"PASS [{kernel}]: {name} was refused before switching root", flush=True)
 
 
