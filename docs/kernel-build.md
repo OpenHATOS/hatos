@@ -410,7 +410,9 @@ include:
   `/var`, `/usr/local`, and `/etc/local`. Guest `fsync`, `fdatasync`,
   `syncfs`, and `sync` flush the backing journal. The idle loop commits aged
   transactions, and shutdown unmounts the persistent paths. The SD root
-  remains read-only. FAT32 from this partitioned image and swap activation
+  remains read-only. An ordered file or symlink data write failure disables
+  further mutations and is reported by sync. FAT32 from this partitioned
+  image and swap activation
   remain available through the Linux fallback.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
