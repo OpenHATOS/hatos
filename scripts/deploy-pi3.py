@@ -196,23 +196,26 @@ def upload_blob(io: Transport, label: str, addr: int, data: bytes) -> None:
     )
 
 
-def run_protocol(
-    io: Transport,
-    kernel_path: Path,
-    initrd_path: Path | None,
-    upload_baud: int,
-    smoke: bool,
-    boot_timeout: float = 20.0,
-    wait_marker: bytes = b"hatos> ",
-    already_synced: bool = False,
-) -> None:
-    if not already_synced:
-        print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
-        io.read_until(b"BOOT>\r\n", timeout_s=25.0, echo=True)
+class PromptTimeout(TimeoutError):
+    def __init__(self, marker: bytes, seconds: float):
+        super().__init__(f"no {marker.rstrip().decode()} within {seconds:g} s")
 
-        # Synchronize with chainloader.
-        io.write_all(b"HBT1")
-        io.read_until(b"RDY\n", timeout_s=5.0)
+
+def wait_and_sync(io: Transport, prompt_timeout_s: float) -> None:
+    print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
+    for marker, timeout in ((b"BOOT>\r\n", prompt_timeout_s), (b"RDY\n", 5.0)):
+        try:
+            io.read_until(marker, timeout_s=timeout, echo=marker.startswith(b"BOOT"))
+        except TimeoutError as error:
+            raise PromptTimeout(marker, timeout) from error
+        if marker.startswith(b"BOOT"):
+            io.write_all(b"HBT1")
+
+
+def upload_and_go(
+    io: Transport, kernel: bytes, label: str, initrd: bytes | None, upload_baud: int,
+    *, initrd_label: str = "initramfs.cpio",
+) -> None:
     print("[deploy-pi3] Chainloader synced.", flush=True)
 
     # Optionally negotiate higher upload baud rate on real serial ports.
@@ -232,15 +235,13 @@ def run_protocol(
         print(f"[deploy-pi3] Switched link to {upload_baud} baud.", flush=True)
 
     # Upload kernel image to 0x80000.
-    kernel_bytes = kernel_path.read_bytes()
-    upload_blob(io, kernel_path.name, KERNEL_LOAD_ADDR, kernel_bytes)
+    upload_blob(io, label, KERNEL_LOAD_ADDR, kernel)
 
     # Optionally upload a replacement initramfs to 0x0800_0000 and patch DTB in place.
-    if initrd_path is not None:
-        initrd_bytes = initrd_path.read_bytes()
-        upload_blob(io, initrd_path.name, INITRD_LOAD_ADDR, initrd_bytes)
+    if initrd is not None:
+        upload_blob(io, initrd_label, INITRD_LOAD_ADDR, initrd)
         io.write_all(
-            b"I" + struct.pack("<QQ", INITRD_LOAD_ADDR, INITRD_LOAD_ADDR + len(initrd_bytes))
+            b"I" + struct.pack("<QQ", INITRD_LOAD_ADDR, INITRD_LOAD_ADDR + len(initrd))
         )
         ack = io.read_exact(3, timeout_s=5.0)
         if ack != b"OK\n":
@@ -269,6 +270,26 @@ def run_protocol(
     if ack != b"GO\n":
         raise RuntimeError(f"boot command failed: {ack!r}")
     print("[deploy-pi3] Jumping to kernel at 0x80000 (115200 baud)...", flush=True)
+
+
+def run_protocol(
+    io: Transport,
+    kernel_path: Path,
+    initrd_path: Path | None,
+    upload_baud: int,
+    smoke: bool,
+    boot_timeout: float = 20.0,
+    wait_marker: bytes = b"hatos> ",
+    already_synced: bool = False,
+) -> None:
+    if not already_synced:
+        wait_and_sync(io, 25.0)
+    kernel = kernel_path.read_bytes()
+    initrd = initrd_path.read_bytes() if initrd_path is not None else None
+    upload_and_go(
+        io, kernel, kernel_path.name, initrd, upload_baud,
+        initrd_label=initrd_path.name if initrd_path else "initramfs.cpio",
+    )
 
     if smoke:
         io.read_until(b"HATOS-kernel 0.1.0 (aarch64-rust)", timeout_s=15.0, echo=True)

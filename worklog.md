@@ -2317,6 +2317,24 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - The Linux SD persistence and handoff smokes passed. The four paths survived hard stop, rebuild and reboot. The graphical session and SSH remained available with the wrong data label. A Linux boot using only the embedded archive and an invalid root label opened a serial recovery console and executed `/bin/echo`.
 - `just check-no-c` passed for the guest crates and both crates.io guest tools.
 
+### 2026-12-04 — Physical-card identity and usage checks
+
+- Added descriptor-based Linux media checks for device number, disk sequence, size, and logical sector size. The card fingerprint includes the MBR layout, FAT volume ID and filesystem UUIDs. A test changes only the FAT ID and verifies that the same-size replacement is refused.
+- Added sysfs checks for removable USB and MMC devices, partitions and holders, and checks for mounts, swap and system disks. A regular-file fixture confirmed that an exclusive read/write open can read back through the same descriptor it wrote through. Clippy passed and all 180 tests for the two host image crates passed.
+- A read-only inventory showed the designated 31,914,983,424-byte USB card with 512-byte sectors and a mounted HATOS volume at `/run/media/kwhatcher/HATOS`. Its volume ID was 3030-CF8A. There was no physical write or unmount. The flash command, the durable fingerprint record, and physical boot verification remain to be wired up.
+
+### 2026-12-04 — Guarded flash, readback and Pi bench commands
+
+- Added `sd-flash-plan`, `sd-flash`, and `sd-verify`. The plan only issues a token for a matching, unused card. The writer validates the media again through its exclusive descriptor, checks the staged firmware and the clean source filesystems, zeroes sparse image holes, and writes a new MBR disk identifier. After partition refresh it verifies the bounded readback and publishes a private fingerprint record. The loop self-test runs in advisory CI and uses its own source, target and state directory.
+- The image and filesystem suites passed 185 tests, including a synthetic Pi image checked by dosfstools and e2fsprogs, protection of bytes outside the write boundary, mismatch refusals, and the record round trip. The Python suite passed 25 tests. A socket-based UART firmware fixture checked both uploads and their CRCs after the on-disk kernel file changed.
+- Added the Pi bench check for the flashed generation, read-only root, four persistent binds and swap across reboot, with clean serial shutdown confirmation. No real card was unmounted or written. Staging the physical image requires the owner's Pi firmware directory.
+
+### 2026-12-04 — Loop-device flash and serial staging verified
+
+- The advisory CI job for PR #68 exercised the real Linux block-device open, flash, record and full readback on a disposable loop device. It passed. The physical card remains untouched.
+- `just smoke-uartboot` passed in QEMU after the serial protocol split. A separate build using synthetic Pi firmware produced a 30,576,024-byte generation-matched `Image-sdroot` for the UART variant.
+- `just check` and `just coverage` passed locally. Workspace line coverage was 79.66% (53,805 of 67,540 instrumented lines). The initial hosted check found two assertions that the CI Clippy configuration requires to use equality. Those tests now report unexpected output on failure.
+
 ### 2026-12-04 — Image locks and a mixed-kernel journal replay checked
 
 - QEMU and `hatos-image` each refused to open an image held by the other. The full fixture SHA-256 stayed unchanged in the writable and snapshot cases. The local QEMU reported `Failed to lock byte 100` when the writer held the image.
@@ -2326,6 +2344,30 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 ### 2026-12-04 — Merge notes from main
 
 ### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Include block-device coverage in the flash gate
+
+- The hosted unit suite passed. The first SonarCloud scan measured 54.1% coverage on the flash PR's new lines. Added the instrumented loop-device flash to the coverage job so it measures the actual descriptor, partition refresh, and readback code. Extended the loop script to check wrong geometry, a wrong token, and attempted override of a saved record.
+- The bench command takes an IPv4 address and uses the designated serial bridge, power relay, and card record. The Python tests and workflow lint passed. Hosted coverage for the revised job is pending.
+
+### 2026-12-04 — Bench marker fsync and sparse card readback
+
+- The physical verification script now creates its token and copies it with `dd conv=fsync` before requesting reboot. This uses the guest's installed applets and checks the reboot marker over SSH. A mocked bench run checks the write and shutdown sequence.
+- The block-device verifier compares each readback chunk with a zero buffer before copying it into the checker file. A bounded fixture verifies that it preserves sparse zero ranges, copies the final partial chunk and excludes bytes after the partition.
+
+### 2026-12-04 — Collect the loop test in the same coverage environment
+
+- The instrumented loop run reached full card readback and a matching saved fingerprint, but the reported new-line coverage stayed at 54.1%. The coverage job now uses the external-test setup from cargo-llvm-cov for both nextest and the device CLI, then reports from that shared environment.
+- SonarCloud continued to flag the SSH argument construction after the bench host was restricted to an IPv4 address. The rule is suppressed for that file alone. The remote commands come from literals and a hexadecimal nonce.
+
+- A local check reproduced the coverage directory mismatch. The workflow now uses the default report directory for both the instrumented CLI and nextest. A benign CLI invocation produced a nonzero execution count on the card-open line in the combined LCOV report.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Fixed paths for the boot manifest generator
+
+- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
+- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.
 
 ### 2026-12-04 — Linux replayed an outstanding Rust transaction
 
@@ -2338,19 +2380,17 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Extended `just smoke-sdroot-interchange` to five boots. Linux created and removed a 300-entry directory, fsynced a file, and was hard-stopped. The pinned fallback omits the dirty writeback sysctls. With its configured timing the fixture left one committed transaction and the fsynced file was absent from the home directory.
 - The handoff preserved p4 byte for byte. Rust recovered the file, confirmed the directory remained deleted, then fsynced its own file before a hard stop. The final Linux boot verified all four files and powered off cleanly. `e2fsck -fn` returned 0.
 
-### 2026-12-04 — Merge notes from main
-
-### 2026-12-04 — Fixed paths for the boot manifest generator
-
-- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
-- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.
-
 ### 2026-12-04 — Both kernels recovered from malformed roots and refused damaged data
 
 - `just smoke-sdroot-faults` passed on Rust and Linux. Each kernel refused p4 with recorded errors, a torn primary superblock, or a filesystem larger than its partition. The read-only SD root, tmpfs, serial console, and SSH remained available. The test checks repair details in the storage service's captured stdout, where PID 1 records them.
 - The FAT-only probe still matched the boot generation with p4 torn. Offline repair restored a writable data mount and preserved the saved file in both repairable cases. The oversized case used a reset of the disposable fixture. All final read-only e2fsck checks returned 0.
 - `just smoke-sdroot-preflight` passed on both kernels. A missing init, malformed console unit, and truncated console executable each stopped the handoff before the root switch. The embedded initramfs reported the failing file, answered a serial command, and shut down.
 - `just check` passed. Updated the command and troubleshooting guides with the recovery consoles, repair workflow, and SSH-first GUI shutdown. These checks used QEMU images.
+
+### 2026-12-04 — Tracked the remaining SD-root platform limits
+
+- Opened #69 for mounting vfat at `/boot` on Rust, #70 for framebuffer text recovery, #71 for firmware sourcing in published images, and #72 for the Rust userland compatibility plan. The README links to the four issues.
+- The local flash self-test built its disposable image and stopped at `sudo losetup` because the host requires a password. The GitHub Actions loop-device run is the block-device verification path for this checkout.
 
 ### 2026-12-04 — The collector received SD preflight and teardown in order
 

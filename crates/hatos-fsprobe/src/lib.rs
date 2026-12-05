@@ -21,7 +21,7 @@ pub use ext4::{Ext4Super, seal_superblock};
 #[cfg(feature = "std")]
 pub use ext4::{Jbd2Super, ext4_journal_incompat, ext4_journal_super, seal_journal_superblock};
 #[cfg(feature = "std")]
-pub use fat::fat_label;
+pub use fat::{FatIdentity, fat_identity, fat_label};
 pub use swap::{SwapHeader, swap_label};
 
 use alloc::{borrow::ToOwned, string::String};

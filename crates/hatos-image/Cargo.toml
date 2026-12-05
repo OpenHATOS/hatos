@@ -13,8 +13,10 @@ workspace = true
 fatfs = "0.3"
 hatos-fsprobe = { path = "../hatos-fsprobe" }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 tempfile = "3"
+toml = "1.2"
 
 [dev-dependencies]
 # The data-layout parity test runs each manifest through the guest parser too.
