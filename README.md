@@ -144,6 +144,7 @@ See the [storage guide](docs/storage.md) for recovery and maintenance.
 
 `just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
 `just smoke-sdroot-preflight` checks the initramfs recovery console with incomplete or invalid SD roots.
+`just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other

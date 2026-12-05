@@ -2357,3 +2357,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - `just smoke-forwarding-sdroot` booted a disposable Linux SD image with the embedded archive and a separate TLS collector database. The collector received each boot's imported preflight record before its boot event. Guest reboot produced a new boot identity. Both reboot and poweroff forwarded clean storage teardown before their completion records.
 - The existing `just smoke-forwarding` path also passed. Both runs checked mutual TLS, delayed collector startup, standard syslog framing, FTS, and compressed retention. The SD smoke checks for a shutdown forwarding timeout in the guest serial log.
 - The workspace `just check` gate passed after adding the recipe.
+
+### 2026-12-04 — The degraded graphical Console accepts USB keyboard input
+
+- `just smoke-sdroot-degraded-gui` passed on both kernels with recorded filesystem errors on p4. The test uses the graphical launcher arguments and exposes serial diagnostics in headless QEMU. It checked the SD generation, root switch, warning banner, first presented frame, and USB keyboard discovery before opening Console with Enter.
+- SSH confirmed there was no p4 mount. The test typed `/bin/hatosctl poweroff` through the emulated USB device. Both guests reported clean storage teardown and exited. Rust exposes the keyboard as `HATOS USB Keyboard`, while Linux reports the QEMU device name.
+- `just check` passed, and the Python tests passed again after selecting the correct keyboard name for each kernel.

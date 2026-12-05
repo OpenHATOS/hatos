@@ -76,6 +76,10 @@ smoke-sdroot-faults:
 smoke-sdroot-preflight:
     python3 scripts/smoke-sd-launch.py --root-preflight "{{kernel}}"
 
+# Use the graphical Console over USB keyboard input while p4 is unavailable.
+smoke-sdroot-degraded-gui:
+    python3 scripts/smoke-sd-launch.py --degraded-gui "{{kernel}}"
+
 # Export host-rendered UI frames for side-by-side visual inspection.
 ui-snapshots:
     cargo nextest run -p hatos-ui --run-ignored only snapshots

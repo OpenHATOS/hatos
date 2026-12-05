@@ -27,6 +27,12 @@ claims to exceed its partition. It repairs the first two cases with
 `sd-fsck` and checks that the original data survives. For the oversized
 volume it resets the disposable image and checks the new filesystem.
 
+Run `just smoke-sdroot-degraded-gui` and
+`HATOS_KERNEL=linux just smoke-sdroot-degraded-gui` to test the graphical
+target with a recorded p4 error. The test checks the launcher warning and
+uses SSH to verify that p4 is absent from the mount table. QEMU USB keyboard
+input opens the graphical Console and requests a clean guest poweroff.
+
 Run `just smoke-sdroot-preflight` and
 `HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
 with a missing `/sbin/init`, a malformed console unit, or a truncated
