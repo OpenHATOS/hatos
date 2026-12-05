@@ -19,12 +19,15 @@ writable and snapshot drives. The QEMU CI job fetches the pinned Linux
 revision and retries through the stable maintainer's GitHub mirror if
 kernel.org fails.
 
-`just smoke-sd-journal-interchange` writes two files while booted under
+`just smoke-sdroot-interchange` writes two files while booted under
 Linux. The host builds two committed journal transactions and revokes one
 of their writes. The smoke verifies that rebuilding for Rust preserved the
 pending journal byte for byte, then checks the resulting contents after
-Rust boots and replays it. The reverse handoff starts a disposable Rust
-guest with checkpoint deferral enabled, writes a file with `fsync`, and
+Rust boots and replays it. A second Linux boot creates and removes a
+directory, fsyncs a file, and stops without a shutdown. The smoke reports
+whether Linux had checkpointed that file and verifies it from Rust after the
+handoff. The pinned fallback currently omits the dirty writeback timing
+controls, so the live case uses its configured writeback behavior. The reverse handoff starts a disposable Rust guest with checkpoint deferral enabled, writes a file with `fsync`, and
 stops QEMU. The smoke checks that a committed transaction remains in the
 log and that the file's directory entry has not reached its home block.
 After rebuilding for Linux, it verifies both earlier files and the recovered
