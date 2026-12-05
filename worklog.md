@@ -2156,6 +2156,13 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - A SIGKILL left p4 in `NeedsRecovery`. The host image builder preserved p4 during a rebuild, and the next guest saw the new root generation and all four saved payloads. Guest reboot and poweroff both reported clean storage teardown. The usual watchdog reset occurred under QEMU and the final host `hatos-image fsck --check` returned e2fsck exit 0.
 - `just check` and the Rust read-only ext4 and root recovery smoke passed. These QEMU runs used the full test initramfs. Rust swap, the minimal boot archive, and physical-card image verification remain separate milestones.
 
+## 2026-12-04 — Minimal SD initramfs on both kernels in QEMU
+
+- Both kernel build scripts now generate a boot archive from the guest manifest. It keeps PID 1, the mount and console tools, and recovery units. The full system marker, network daemons, SSH keys, and GUI binaries stay in the full archive. With the test userspace used here the boot archive was 29,757,404 bytes with 97 entries, down from 56,936,808 bytes and 120 entries.
+- Rust QEMU booted the slim kernel with this archive as its external initrd and repeated the four-path persistence check. Without a root selection, PID 1 logged the recovery decision and the serial console answered a command. With a valid SD root and a missing data label, the graphical target stayed active and the launcher reported the storage failure on the serial line.
+- A separate Linux build set `CONFIG_INITRAMFS_SOURCE` to the minimal list and used the pinned kernel source. In QEMU it switched to the read-only SD root and reported the active swap partition. Selecting the data partition as root instead caused preflight to fail and opened the recovery console. Default Linux and Rust build and launch recipes still use the full archive outside of the Rust SD smokes.
+- With that minimal Linux build, the full persistence smoke also passed after SIGKILL, rebuild, guest reboot, and poweroff. The data check returned e2fsck exit 0, and the missing-label case retained both the launcher and SSH. Two parallel Rust test runs reached the serial prompt but timed out waiting for a command response. The final Rust persistence and read-only smokes passed on retry. The persistence fixture now verifies the rebuilt generation during the same invocation that checks all four paths.
+
 ### 2026-12-04 — Ordered ext4 failures keep the mount read-only
 
 - Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
@@ -2279,3 +2286,8 @@ This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-
 The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
 
 Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
+
+### 2026-12-04 — Fixed paths for the boot manifest generator
+
+- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
+- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.

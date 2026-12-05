@@ -17,16 +17,17 @@ def spawn_qemu_console(
     sdcard: Path | None = None,
     snapshot_sd: bool = True,
     no_reboot: bool = False,
+    target: str = "console.target",
     extra_cmdline: str = "",
 ) -> tuple[subprocess.Popen[bytes], bytearray]:
-    """Start headless QEMU raspi3b running the default Rust kernel into console.target."""
+    """Start headless QEMU raspi3b running the default Rust kernel to the selected target."""
     image = image or ROOT / "build/rust-kernel/Image"
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
         raise RuntimeError(
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
-    bootargs = "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target"
+    bootargs = f"console=ttyAMA0,115200 rdinit=/init hatos.target={target}"
     if extra_cmdline:
         bootargs += f" {extra_cmdline}"
     fixture_args = ["-initrd", str(initrd)] if initrd is not None else []

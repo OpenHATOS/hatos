@@ -99,6 +99,8 @@ LIST
     fi
 fi
 
+python3 scripts/sd-boot-manifest.py rust
+python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 
 # Compile the standalone BCM2837 QEMU device tree (requires no Linux checkout).

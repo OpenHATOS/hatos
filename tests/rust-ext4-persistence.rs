@@ -21,7 +21,9 @@ unsafe extern "C" {
 fn write_each() -> std::io::Result<()> {
     assert_eq!(fs::create_dir("/etc").unwrap_err().raw_os_error(), Some(17));
     assert_eq!(
-        fs::create_dir("/etc/readonly-check").unwrap_err().raw_os_error(),
+        fs::create_dir("/etc/readonly-check")
+            .unwrap_err()
+            .raw_os_error(),
         Some(30)
     );
     // SAFETY: This fixture runs as a separate process in a disposable guest.
@@ -124,12 +126,18 @@ fn main() -> std::io::Result<()> {
             .split_whitespace()
             .any(|arg| arg == "hatos.disposable_vm=1")
     );
-    match env::args().nth(1).as_deref() {
+    let mut args = env::args().skip(1);
+    match args.next().as_deref() {
         Some("write") => {
             write_each()?;
             println!("RUST EXT4 FOUR PERSISTENT PATHS WRITTEN");
         }
         Some("verify") => {
+            let generation = args.next().expect("expected the rebuilt root generation");
+            assert_eq!(
+                fs::read_to_string("/etc/generation")?.trim_end(),
+                generation
+            );
             verify_each()?;
             println!("RUST EXT4 FOUR PERSISTENT PATHS VERIFIED");
         }
