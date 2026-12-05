@@ -185,6 +185,7 @@ fn initializing_unwritten_blocks_splits_the_extent_and_keeps_other_blocks_zero()
 pub(super) struct CutState {
     pub(super) sectors: usize,
     pub(super) remaining: Option<usize>,
+    error: Option<i64>,
     pub(super) committed_at: Option<usize>,
 }
 
@@ -201,8 +202,9 @@ impl super::BlockDevice for CutDisk<'_> {
 
     fn write_sector(&mut self, lba: u32, data: &[u8; super::SECTOR_SIZE]) -> Result<(), i64> {
         let mut state = self.state.borrow_mut();
+        let error = state.error.unwrap_or(-errno::EIO);
         if let Some(remaining) = &mut state.remaining {
-            *remaining = remaining.checked_sub(1).ok_or(-errno::EIO)?;
+            *remaining = remaining.checked_sub(1).ok_or(error)?;
         }
         self.disk.write_sector(lba, data)?;
         state.sectors += 1;
@@ -224,6 +226,41 @@ impl super::BlockDevice for CutDisk<'_> {
     fn sector_count(&self) -> u64 {
         self.disk.sector_count()
     }
+}
+
+#[test]
+fn a_partial_ordered_write_with_a_timeout_disables_the_writable_mount() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let state = std::cell::RefCell::new(CutState::default());
+    let device = CutDisk {
+        disk: disk(&mut bytes),
+        state: &state,
+        journal: &[],
+    };
+    let mut fs = Ext4Fs::mount(device, MountOptions::parse(false, "").unwrap())
+        .ok()
+        .unwrap();
+    let ino = fs.create(ROOT_INO, "file", 0o600, (0, 0), TIME).unwrap();
+    fs.sync(TIME.unix_seconds).unwrap();
+    *state.borrow_mut() = CutState {
+        remaining: Some(1),
+        error: Some(-errno::ETIMEDOUT),
+        ..CutState::default()
+    };
+
+    assert_eq!(
+        fs.write(ino, 0, b"payload", TIME),
+        Err(Error::Io(-errno::ETIMEDOUT))
+    );
+    assert_eq!(state.borrow().sectors, 1);
+    assert_eq!(fs.stat(ino, 0).unwrap().st_size, 0);
+    assert_eq!(fs.set_mode(ino, 0o640, TIME), Err(Error::ReadOnly));
+    assert_eq!(
+        fs.sync(TIME.unix_seconds),
+        Err(Error::Io(-errno::ETIMEDOUT))
+    );
 }
 
 #[test]

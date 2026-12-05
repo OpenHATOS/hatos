@@ -32,6 +32,7 @@ pub struct WriteTime {
 pub(super) struct Mutation<'a, D> {
     pub dev: &'a mut D,
     pub step: Step<'a>,
+    write_error: &'a mut Option<i64>,
     pub geometry: &'a mut Geometry,
     pub groups: &'a [Group],
     pub seed: u32,
@@ -135,6 +136,7 @@ impl<D: BlockDevice> Ext4Fs<D> {
         Ok(Mutation {
             dev: &mut self.device,
             step,
+            write_error: &mut self.write_error,
             geometry: &mut self.geometry,
             groups: &self.groups,
             seed: self.seed,
@@ -542,7 +544,12 @@ impl<D: BlockDevice> Mutation<'_, D> {
         }
         self.step
             .write_ordered(self.dev, home, data)
-            .map_err(Error::Io)
+            .map_err(|error| {
+                // A failed sector write can leave earlier sectors updated. The
+                // mount cannot continue to publish metadata after that failure.
+                *self.write_error = Some(error);
+                Error::Io(error)
+            })
     }
 
     pub(super) fn finish(self) -> Result<(), Error> {
