@@ -2478,3 +2478,12 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Aikido flagged `MtlsClient::new` for path traversal (high). The directory is a fixed guest path, not attacker input, but `..` components are now rejected with a test (`a_tls_dir_with_a_parent_component_is_rejected`, RED then GREEN). `smoke-mcp.py` uses explicit raises instead of `assert`.
 
 - PR #73's SonarCloud gate failed on the security rating (C): `pythonsecurity:S8705` on the new `otel-env.sh` call in `hatos_launch.qemu_command` and three `python:S5332` loopback `http://` hits in the OpenObserve scripts. The call now validates the kernel name and casts the port to an integer; the loopback scripts are suppressed by rule and file in `sonar-project.properties`.
+
+### 2026-12-05 — Rust boot from the guarded SD image on a Pi 3 B
+
+- The target card passed exclusive read-only recovery after the udev timeout. Full comparison and filesystem checks took 10m46s. The tool recorded generation `011361a4ccd0f1bef7a2ca854bf30077` and the card's four partitions. The block write counter stayed unchanged throughout readback.
+- The owner moved that card to the Pi. Direct firmware boot reached the HATOS launcher over HDMI. SSH reported `HATOS-kernel 0.1.0 (aarch64-rust)` and the flashed generation, a read-only ext4 root on p2, swap on p3, and writable ext4 data and four bind mounts on p4.
+- Four separate SSH commands wrote one fsynced marker through each persistent bind. The first attempt batched these writes into one SSH command and hit its 35-second timeout. After issuing a guest reboot, UART reported clean userspace storage teardown.
+- After reboot, SSH found the same generation, all four intact markers, and the expected mounts and swap. The markers were removed. HDMI again showed the launcher, and the Pi was left running.
+- A physical SSH readiness command took 12.6 seconds. The bench script's previous eight-second per-attempt limit could time out on a working Pi, so the script now allows 25 seconds per command within the existing two-minute readiness deadline. The Python regression test covers the observed latency.
+- The updated readiness function succeeded on the physical Pi in 10.1 seconds. The focused Python suite and `just check` passed.

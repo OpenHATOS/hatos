@@ -20,6 +20,7 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 BOOT_TIMEOUT = 60.0
 SSH_TIMEOUT = 120.0
+SSH_COMMAND_TIMEOUT = 25
 
 
 def snapshot(path, generation):
@@ -52,7 +53,7 @@ def wait_boot(io, number, deadline, generation, payload, baud):
         raise RuntimeError("legacy ext2 data mount appeared during SD root boot")
 
 
-def ssh(host, command, *, check=True, timeout=15):
+def ssh(host, command, *, check=True, timeout=SSH_COMMAND_TIMEOUT):
     return subprocess.run(
         ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
          "-i", str(ROOT / "build/ssh/id_ed25519"), "-o", "IdentitiesOnly=yes",
@@ -67,7 +68,8 @@ def wait_ssh(host):
     last_error = ""
     while (remaining := deadline - time.monotonic()) > 0:
         try:
-            result = ssh(host, "/bin/true", check=False, timeout=min(8, remaining))
+            result = ssh(host, "/bin/true", check=False,
+                         timeout=min(SSH_COMMAND_TIMEOUT, remaining))
             if result.returncode == 0:
                 return
             last_error = result.stderr.strip()
