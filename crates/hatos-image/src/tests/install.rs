@@ -645,6 +645,26 @@ mod negative {
     }
 
     #[test]
+    fn disposable_qemu_flags_are_refused_in_fat_cmdline() {
+        let mut env = env("qemu-cmdline");
+        env.build().unwrap();
+        let before = env.hash();
+        let path = env.dir.path("cmdline.txt");
+        env.args
+            .boot_files
+            .push(("CMDLINE.TXT".into(), path.clone()));
+        for flag in ["hatos.disposable_vm", "hatos.ext4.defer_checkpoint"] {
+            fs::write(&path, format!("console=serial0 {flag}=1\n")).unwrap();
+            let error = env.build().unwrap_err();
+            assert!(
+                error.to_string().contains("disposable QEMU flag"),
+                "{error}"
+            );
+            assert_eq!(env.hash(), before);
+        }
+    }
+
+    #[test]
     fn locked_image_is_refused_and_unchanged() {
         let env = env("locked");
         env.build().unwrap();

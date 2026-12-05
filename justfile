@@ -81,9 +81,11 @@ smoke-image-lock:
 smoke-sd-launch:
     python3 scripts/smoke-sd-launch.py
 
-# Replay a constructed journal on a Linux-formatted and Linux-written volume in Rust.
-smoke-sd-journal-interchange:
+# Test SD journal replay between Rust and Linux in both directions.
+smoke-sdroot-interchange:
     python3 scripts/smoke-sd-launch.py --journal-interchange
+
+alias smoke-sd-journal-interchange := smoke-sdroot-interchange
 
 # Export host-rendered UI frames for side-by-side visual inspection.
 ui-snapshots:

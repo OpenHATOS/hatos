@@ -59,6 +59,22 @@ class SdLaunchTests(unittest.TestCase):
         self.assertEqual(command[command.index("-serial") + 1], "vc")
         self.assertNotIn("-initrd", command)
 
+    def test_checkpoint_deferral_is_only_added_to_headless_rust_fixtures(self):
+        from hatos_launch import BUILD, qemu_command
+
+        fixture = BUILD / "fixtures/test-defer/card.img"
+        pidfile = fixture.with_suffix(".pid")
+        cmd = qemu_command("rust", fixture, "a" * 32, 2222, False, pidfile,
+                           defer_checkpoint=True)
+        self.assertIn("hatos.disposable_vm=1 hatos.ext4.defer_checkpoint=1", cmd[cmd.index("-append") + 1])
+        for kernel, image, graphical in [
+            ("linux", fixture, False), ("rust", BUILD / "hatos-sd.img", False),
+            ("rust", fixture, True),
+        ]:
+            with self.assertRaisesRegex(ValueError, "headless Rust QEMU fixture"):
+                qemu_command(kernel, image, "a" * 32, 2222, graphical, pidfile,
+                             defer_checkpoint=True)
+
     def test_qmp_query_skips_events(self):
         replies = io.BytesIO(b'{"event":"RESET"}\n{"return":{"running":true}}\n')
 

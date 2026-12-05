@@ -106,7 +106,7 @@ jobs:
         run: time just smoke-image-lock
       - name: Smoke SD journal interchange
         id: sd_journal_interchange
-        run: time just smoke-sd-journal-interchange
+        run: time just smoke-sdroot-interchange
       - name: Smoke SSH (Linux fallback)
         id: ssh
         run: time just smoke-ssh-linux
