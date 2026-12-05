@@ -293,7 +293,10 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
-| `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS and gzip archives |
+| `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
+| `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
+| `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
+| `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials |
 | `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
@@ -317,6 +320,12 @@ Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
 [system services](docs/services.md#read-the-service-journal) for administration.
+Use `just telemetry-install` on Kudzu for [OpenObserve](https://openobserve.ai)
+(AGPL-3.0; a host-only development tool that is never shipped or linked into
+HATOS) and the telemetry gateway; see
+[system services](docs/services.md#opentelemetry-store-on-kudzu-openobserve).
+It also installs `hatos-mcp`, a read-only [MCP](docs/telemetry.md#mcp-endpoint-for-ai-agents)
+endpoint so AI agents can query the telemetry without the OpenObserve password.
 Use `just journal-install` and `just run-forwarding` to retain logs on the host;
 see the [collector guide](docs/services.md#forward-the-journal-to-kudzu) for
 queries and graceful poweroff.
@@ -453,5 +462,7 @@ upstream.
   pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
 - [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
 - [webpki-roots](https://github.com/rustls/webpki-roots): unmodified Mozilla trust anchors (CDLA-Permissive-2.0)
+- [OpenTelemetry Rust](https://github.com/open-telemetry/opentelemetry-rust): unmodified `opentelemetry*` 0.33 crates used by `hatos-otel` (Apache-2.0)
+- [OpenObserve](https://github.com/openobserve/openobserve): unmodified pinned container image run only on the development host (AGPL-3.0)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
   `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

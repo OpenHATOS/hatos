@@ -124,7 +124,7 @@ check-userspace:
 
 # Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
 
 # Generate LCOV coverage for SonarCloud (needs cargo-nextest, cargo-llvm-cov, and llvm-tools-preview).
 coverage:
@@ -218,6 +218,19 @@ journal-install:
     cargo build --locked --release -p hatos-logd
     bash scripts/install-journal.sh
 
+# Install OpenObserve (Podman), the mutual-TLS telemetry gateway and the read-only MCP endpoint as systemd user services.
+telemetry-install:
+    cargo build --locked --release -p hatos-otel-gateway -p hatos-mcp
+    bash scripts/install-telemetry.sh
+
+# Send one span through the gateway and find it in OpenObserve (needs telemetry-install).
+smoke-telemetry:
+    python3 scripts/smoke-telemetry.py
+
+# Call every hatos-mcp tool against the live service (needs telemetry-install).
+smoke-mcp:
+    python3 scripts/smoke-mcp.py
+
 # Build and boot a Linux serial guest with forwarding to the local collector.
 run-forwarding:
     HATOS_JOURNAL_FORWARD=10.0.2.2:6514 just run-linux
@@ -286,7 +299,7 @@ smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
 
 # Stage standalone Pi 3 B SD-card boot files (kernel8.img + initramfs.cpio + config.txt + cmdline.txt).
 install-pi3-sd boot_dir="build/pi3-sd" target="graphical.target": build-rust-kernel build-rust-kernel-slim
-    python3 scripts/install-pi3-sd.py --boot-dir "{{boot_dir}}" --target "{{target}}"
+    extra="$(HATOS_KERNEL=rust bash scripts/otel-env.sh pi3 sd)"; python3 scripts/install-pi3-sd.py --boot-dir "{{boot_dir}}" --target "{{target}}" ${extra:+--cmdline-extra "$extra"}
 
 # Build and verify full OpenSSH (key auth, PTY, pipelines, concurrency, stdin pipe) in QEMU or on Pi 3 B.
 smoke-rust-ssh: build-rust-kernel

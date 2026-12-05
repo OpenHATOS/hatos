@@ -98,6 +98,78 @@ represent physical storage. There is no disk filesystem in the current VM.
 The FFI implementation isolates `statvfs` behind a safe helper. Its uninitialized
 structure is read only after a successful system call.
 
+## OpenTelemetry export to Kudzu
+
+Separate from the in-guest gauges above, development guests can export
+latency spans and metrics to OpenObserve on Kudzu (see
+[services](services.md#opentelemetry-store-on-kudzu-openobserve) for the host side).
+
+Implemented and tested:
+
+- `crates/hatos-otel` reads `/proc/cmdline`. Export starts only with
+  `hatos.otel=IP:PORT`; otherwise no thread starts and every call is a no-op.
+  A malformed value leaves telemetry off and prints one `HATOS otel:` line.
+  Other keys: `hatos.run=interactive|smoke|bench`, `hatos.board=qemu|pi3`,
+  `hatos.kernel=rust|linux`, `hatos.instance=NAME` (1-32 of `a-z0-9-`).
+- Transport is OTLP/HTTP protobuf over mutual TLS with the certificates in
+  `/etc/hatos/syslog`. The collector being down only drops data; calls never
+  block (bounded 512-span queue, 2 s connect and 5 s request timeouts).
+- Every reading carries `host.name` (instance), `service.name`,
+  `service.version` (git description), `service.instance.id`,
+  `hatos.session.id`, `hatos.run`, `hatos.board` and `hatos.kernel`.
+- Trace and root-span IDs derive from the session ID and a Wayland serial, so
+  the compositor and a client record parts of the same trace independently.
+- Privacy rule: no typed characters, note text, file names or file contents in
+  any span name, attribute or label. Only timings, serials and sizes.
+
+Recorded (verified on QEMU, see the worklog):
+
+- `hatos-compositor` records one trace per key press (`input.key`, with children
+  `compositor.read`, `client`, `compositor.present`) and per Super-key app switch
+  (`app.switch`, same children), plus histogram `hatos.input.latency` (ms, `kind=key|switch`).
+- `hatos-ui` adds `ui.update_render` and `ui.transfer` (attribute `damage_px`) under the
+  same trace and histogram `hatos.ui.frame` (ms, `kind` = app id). Resource attribute `hatos.app`.
+- A key's trace finishes when its window commits and the compositor presents; a switch
+  finishes at the first present after the focus change, because the compositor shows the new
+  app's cached frame at once (the client stage is then zero). Entries older than 5 s are dropped.
+- Evdev timestamps use `CLOCK_MONOTONIC`; a timestamp more than 60 s from the read time
+  (the Linux fallback defaults to the realtime clock, and `EVIOCSCLOCKID` is attempted) is
+  replaced by the read time.
+
+Launching: the QEMU launcher (`scripts/hatos_launch.py`, behind `just boot`, `just boot-gui` and
+the other boot recipes), the Linux QEMU recipes (through `scripts/qemu-journal.sh`) and
+`just install-pi3-sd` append the arguments printed by `scripts/otel-env.sh`. For a UART
+deploy set them yourself: `HATOS_EXTRA_CMDLINE="$(bash scripts/otel-env.sh pi3)" just deploy-pi3`.
+The arguments are
+`hatos.otel=<Kudzu>:4318 hatos.instance=<name> hatos.clock_unix=<epoch> hatos.board=<qemu|pi3>
+hatos.kernel=<rust|linux>`. They are omitted when OpenObserve is not installed or
+`HATOS_OTEL=off`. The instance name is `qemu-<ssh port>`, `pi3-<UART bridge serial>`
+(`pi3-uart0` today), `pi3-sd` for an SD-staged Pi, or `HATOS_INSTANCE` (1-32 of `a-z0-9-`).
+`scripts/build-rust-kernel.sh` embeds the development client certificate in the image
+when OpenObserve is installed (development images only) and sets the build commit
+(`git describe --always --dirty --abbrev=12`) as `service.version`.
+
+In OpenObserve, span columns carry the resource attributes with a `service_` prefix
+(`service_host_name`, `service_service_version`, `service_hatos_app`); metric labels are
+plain (`host_name`, `service_version`, `kind`). The `HATOS latency` dashboard
+(`config/openobserve/dashboards/latency.json`, imported by `just telemetry-install`)
+shows p50/p95 input latency by `kind`, instance and commit and p95 frame time per app,
+with an instance filter.
+
+Limits: the physical Pi 3 B path (`just deploy-pi3` with the variable above) builds and boots with the
+arguments, but its end-to-end export has not been verified: the bench Pi had no
+Ethernet link and `deploy-pi3` uploads the slim initramfs, which has no certificates.
+An SD-staged Pi (`just install-pi3-sd`) bakes `hatos.clock_unix` into `cmdline.txt` at staging
+time, so every boot starts its wall clock at that moment; successive boots overlap in time and
+OpenObserve may reject the readings as outside its ingest window (not tested). It needs a real
+time source on the Pi.
+Modifier keys (Ctrl, Shift, Alt, Caps Lock, Super) are not latency samples. Histogram bounds
+are 1 ms to 5 s (1, 2, 4, 8, 12, 16, 24, 33, 50, ...) so frame-scale values resolve.
+Re-running `just telemetry-install` without `HATOS_OTEL_BIND` returns the gateway to loopback.
+The `hatos.run=smoke|bench` kinds exist but no smoke script sets them yet.
+Compositor key and focus hooks have unit tests for the tracker only; the wiring is
+verified by the QEMU end-to-end run.
+
 ## Extending the sampler
 
 Keep sensor discovery and parsing in the library, not in Iced views.
@@ -121,3 +193,30 @@ only on host fixtures. See [testing](testing.md).
 References: [Linux procfs](https://docs.kernel.org/filesystems/proc.html),
 [thermal sysfs](https://docs.kernel.org/driver-api/thermal/sysfs-api.html),
 [QEMU thermal model](https://gitlab.com/qemu-project/qemu/-/blob/master/hw/misc/bcm2835_thermal.c).
+
+## MCP endpoint for AI agents
+
+`hatos-mcp` (`crates/hatos-mcp`, `hatos-mcp.service`, installed by `just telemetry-install`) is a
+read-only [MCP](https://modelcontextprotocol.io) server over the OpenObserve data, streamable HTTP
+at `http://127.0.0.1:5090/mcp` (`HATOS_MCP_BIND` may only name a loopback address). There is no
+token: any local process on Kudzu can read all telemetry; reach it from another machine through an
+SSH tunnel. It reads `~/.config/hatos-openobserve/credentials.env` itself, so agents never see the
+password, and it only makes search, PromQL range and dashboard-list requests.
+
+Add it to an agent: `claude mcp add --transport http hatos http://127.0.0.1:5090/mcp`.
+
+| Tool | Returns |
+| --- | --- |
+| `list_instances` | instances (`service_host_name`) with commit, last-seen time and span count, last 24 h |
+| `latency_summary` | p50/p95 span duration (microseconds) and count by operation, instance and commit |
+| `search_traces` | spans filtered by instance, operation, service, minimum duration; at most 200 rows |
+| `get_trace` | every span of one trace id |
+| `search_logs` | guest logs forwarded by `hatos-logd` (see [services](services.md#forward-logs-to-openobserve)), filtered by boot hostname, unit and message words; `host` is the per-boot `hatos-<32 hex>` name, not the instance |
+| `query_metrics` | a PromQL range query over `hatos_input_latency_*` and `hatos_ui_frame_*` |
+| `list_dashboards` | dashboard titles and ids |
+
+Arguments are validated (instance `a-z0-9-` up to 32, trace ids 32 hex digits, windows 1 min to
+7 days, PromQL up to 512 restricted characters), there is no raw-SQL tool, answers are capped at
+256 KiB, and requests with a foreign `Host` or any `Origin` header get 403. Span `start_time` is in
+nanoseconds and durations in microseconds. `just smoke-mcp` checks the live service. Not covered:
+`hatos-logd` journal logs (a later addition), and the tools were exercised on QEMU data only.

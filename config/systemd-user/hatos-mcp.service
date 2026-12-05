@@ -1,0 +1,13 @@
+[Unit]
+Description=HATOS read-only MCP endpoint for OpenObserve telemetry (loopback only)
+After=hatos-openobserve.service
+Wants=hatos-openobserve.service
+
+[Service]
+ExecStart=%h/.local/bin/hatos-mcp
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

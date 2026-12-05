@@ -1,0 +1,22 @@
+# Quadlet unit: OpenObserve, the HATOS performance telemetry store (host-only, AGPL-3.0, never shipped).
+[Unit]
+Description=HATOS OpenObserve telemetry store
+
+[Container]
+Image=public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
+ContainerName=hatos-openobserve
+EnvironmentFile=%E/hatos-openobserve/credentials.env
+Environment=ZO_DATA_DIR=/data
+Environment=ZO_TELEMETRY=false
+Environment=ZO_COMPACT_DATA_RETENTION_DAYS=14
+PublishPort=127.0.0.1:5080:5080
+Volume=%S/hatos-openobserve:/data:Z
+
+[Service]
+ExecStartPre=/usr/bin/mkdir -p %S/hatos-openobserve
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target

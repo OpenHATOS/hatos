@@ -1,0 +1,19 @@
+[package]
+name = "hatos-otel-gateway"
+description = "Mutual-TLS front end that forwards guest OTLP/HTTP telemetry to OpenObserve on the development host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hatos-syslog = { path = "../hatos-syslog" }
+
+[dev-dependencies]
+rustls-rustcrypto = "=0.1.0-pre.0"
+tempfile = "3"
+
+[lints]
+workspace = true
