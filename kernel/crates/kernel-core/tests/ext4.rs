@@ -207,6 +207,10 @@ fn refuses_disallowed_features_and_checks_recovery_options() {
             sb[offset + mask.trailing_zeros() as usize / 8] |= 1u8 << (mask.trailing_zeros() % 8);
         });
         assert_eq!(mount_error(&bytes), Error::Unsupported(name));
+        assert!(matches!(
+            Ext4Fs::mount(TestDisk(&bytes), MountOptions::parse(false, "").unwrap()),
+            Err(Error::Unsupported(reason)) if reason == name
+        ));
         bytes[1024..2048].copy_from_slice(&original[1024..2048]);
     }
     assert!(matches!(
@@ -848,3 +852,6 @@ fn journal_can_update_the_primary_superblock_without_touching_the_reserved_prefi
         }
     }
 }
+
+#[path = "ext4/mutation.rs"]
+mod mutation;

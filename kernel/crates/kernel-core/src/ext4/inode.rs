@@ -1,13 +1,13 @@
 //! Inode table reads, file metadata, and fast and block-backed symlinks.
 
 use super::alloc::{string::String, vec};
-use super::{Error, Ext4Fs, csum, features, le16, le32, read_exact};
+use super::{Error, Ext4Fs, csum, features, le16, le32};
 use crate::{
     abi::{Stat, errno, file_mode},
     block::{BlockDevice, SECTOR_SIZE},
 };
 
-const GOOD_OLD_SIZE: usize = 128;
+pub(super) const GOOD_OLD_SIZE: usize = 128;
 const HUGE_FILE: u32 = 0x0004_0000;
 pub(super) const EXTENTS: u32 = 0x0008_0000;
 pub(super) const INDEXED_DIR: u32 = 0x0000_1000;
@@ -68,19 +68,31 @@ impl Inode {
     }
 }
 
-impl<D: BlockDevice> Ext4Fs<D> {
-    pub(super) fn inode(&mut self, number: u32) -> Result<Inode, Error> {
+impl super::Geometry {
+    pub(super) fn inode_offset(&self, groups: &[super::Group], number: u32) -> Result<u64, Error> {
         let corrupt = Error::Corrupt("inode", u64::from(number));
-        if number == 0 || number > self.geometry.inode_count {
+        if number == 0 || number > self.inode_count {
             return Err(corrupt);
         }
-        let sb = &self.geometry.superblock;
+        let sb = &self.superblock;
         let group = (number - 1) / sb.inodes_per_group;
         let index = (number - 1) % sb.inodes_per_group;
-        let table = self.inode_table(group)?;
-        let offset = table * u64::from(sb.block_size) + u64::from(index) * u64::from(sb.inode_size);
-        let mut raw = vec![0; usize::from(sb.inode_size)];
-        read_exact(&mut self.device, offset, &mut raw)?;
+        let table = groups.get(group as usize).ok_or(corrupt)?.inode_table;
+        Ok(table * u64::from(sb.block_size) + u64::from(index) * u64::from(sb.inode_size))
+    }
+}
+
+impl<D: BlockDevice> Ext4Fs<D> {
+    pub(super) fn inode_offset(&self, number: u32) -> Result<u64, Error> {
+        self.geometry.inode_offset(&self.groups, number)
+    }
+
+    pub(super) fn inode(&mut self, number: u32) -> Result<Inode, Error> {
+        let corrupt = Error::Corrupt("inode", u64::from(number));
+        let offset = self.inode_offset(number)?;
+        let mut raw = vec![0; usize::from(self.superblock().inode_size)];
+        self.read_metadata(offset, &mut raw)?;
+        let sb = self.superblock();
         let extra_size = if raw.len() > GOOD_OLD_SIZE {
             usize::from(le16(&raw, GOOD_OLD_SIZE))
         } else {

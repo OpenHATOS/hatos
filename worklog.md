@@ -2129,12 +2129,24 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - All 35 sector-cut positions for a single-block transaction recovered either the old or committed block, followed by a clean `e2fsck -fn`. The QEMU read-only ext4, dirty-root handoff, degraded storage and failed-root recovery scenarios passed. `just check` and the final kernel checks passed.
 - The journal writer is exercised in kernel-core fixtures. Ext4 mutation and VFS sync still need to call it before read/write SD mounts can be enabled.
 
+### 2026-12-04 — journalled ext4 allocation and file creation
+
+- Connected writable kernel-core mounts to the journal writer. Mounting and unmounting manage the ext4 recovery anchor. Reads of inode tables, extent blocks, and directory blocks see staged metadata. File data is written to its home blocks before the journal commit.
+- Added checksummed block and inode allocation for flex block groups. File and directory creation, inline and block-backed symlinks, mode changes, sparse writes, conversion of unwritten extents, and depth-one extent growth pass host tests. The QEMU VFS still keeps ext4 mounts read-only while the remaining namespace operations are implemented.
+- Tested a durable sync followed by a simulated hard stop, a multi-group 6 MiB write, directory growth, and seven cut positions surrounding the commit and checkpoint of a directory and file. Recovery produced either the old namespace or the complete committed subtree with its ordered data. e2fsprogs accepted the images.
+
 ### 2026-12-04 — journal replay validates the volume and destinations
 
 - The read-only ext4 PR merged as `24c5418`, and the journal replay PR now targets `main`. Review prompted preflight checks for the internal journal UUID, unsupported tag flags and nonzero high destination words in the 32-bit journal format. The pinned Linux writer does not emit deleted tags. HATOS rejects them before replay.
 - Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
 - The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.
 - Primary-superblock replay now writes only sectors 2 and 3 after checking the surrounding bytes, the recovery flag, and the block and cluster geometry. The tests reject changes to the cluster geometry and check that a valid update writes only the intended sectors before final journal retirement. Deleted tags, nonzero high block words, and unknown flags are rejected explicitly before replay. The kernel checks, `just check`, and the disposable QEMU ext4 smoke passed.
+
+### 2026-12-04 — Ordered ext4 failures keep the mount read-only
+
+- Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
+- The existing feature check rejects the read-only-compatible bigalloc bit before reaching the writable allocator. Tests now exercise writable mount rejection for all disallowed feature fixtures. The block and inode bitmap checksum code matches the pinned Linux `fs/ext4/bitmap.c`, which checksums the bitmap from the volume seed. The separate group-descriptor checksum includes the group number.
+- Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
 ## 2026-12-04 — Relicense: GPL-3.0-only → GPL-2.0-or-later
 
 The owner relicensed HATOS from `GPL-3.0-only` to `GPL-2.0-or-later`. Git

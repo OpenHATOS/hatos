@@ -79,7 +79,16 @@ pub(super) fn check(sb: &Ext4Super, options: MountOptions) -> Result<(), Error> 
         if sb.state & 2 != 0 {
             return Err(Error::HasErrors);
         }
-        return Err(Error::ReadOnly);
+        if options.no_recovery {
+            return Err(Error::BadOption);
+        }
+        if sb.block_size != 4096
+            || sb.inode_size != 256
+            || sb.ro_compat & METADATA_CSUM == 0
+            || sb.compat & (0x10 | 0x20) != 0
+        {
+            return Err(Error::Unsupported("writable volume profile"));
+        }
     }
     Ok(())
 }

@@ -1,0 +1,327 @@
+use std::{fs, process::Command};
+
+use kernel_core::ext4::{Ext4Fs, MountOptions, WriteTime};
+
+use super::{BLOCK, Error, Fixture, JournalDisk, ROOT_INO, checked, errno, mount};
+
+const TIME: WriteTime = WriteTime {
+    monotonic_ns: 0,
+    unix_seconds: 2_400_000_000,
+};
+
+fn disk(bytes: &mut [u8]) -> JournalDisk<'_> {
+    JournalDisk {
+        bytes,
+        flushes: 0,
+        writes: 0,
+    }
+}
+
+fn writable(bytes: &mut [u8]) -> Ext4Fs<JournalDisk<'_>> {
+    Ext4Fs::mount(disk(bytes), MountOptions::parse(false, "").unwrap())
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn fsck(fixture: &Fixture, bytes: &[u8]) {
+    fs::write(&fixture.image, bytes).unwrap();
+    let mut command = Command::new("e2fsck");
+    command.arg("-fn").arg(&fixture.image);
+    checked(command);
+}
+
+#[test]
+fn creates_writes_and_recovers_through_a_writable_mount() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    {
+        let mut fs = writable(&mut bytes);
+        let initial = fs.statfs();
+        let dir = fs
+            .mkdir(ROOT_INO, "persist", 0o750, (70000, 70001), TIME)
+            .unwrap();
+        let ino = fs.create(dir, "file", 0o640, (70000, 70001), TIME).unwrap();
+        assert_eq!(fs.lookup(dir, "file"), Ok(ino));
+        assert_eq!(
+            fs.create(dir, "file", 0o640, (0, 0), TIME),
+            Err(Error::Io(-errno::EEXIST))
+        );
+        assert_eq!(fs.statfs().f_ffree, initial.f_ffree - 2);
+        assert_eq!(fs.parent(dir), Ok(ROOT_INO));
+        let first = vec![0x42; BLOCK + 10];
+        assert_eq!(fs.write(ino, 0, &first, TIME), Ok(first.len()));
+        assert_eq!(fs.write(ino, (3 * BLOCK + 20) as u64, b"last", TIME), Ok(4));
+        assert_eq!(fs.write(ino, 13, b"patch", TIME), Ok(5));
+        let mut read = vec![0; 3 * BLOCK + 24];
+        assert_eq!(fs.read(ino, 0, &mut read), Ok(read.len()));
+        assert_eq!(&read[13..18], b"patch");
+        assert!(
+            read[BLOCK + 10..3 * BLOCK + 20]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+        assert_eq!(&read[3 * BLOCK + 20..], b"last");
+        fs.set_mode(ino, 0o600, TIME).unwrap();
+        assert_eq!(
+            fs.stat(ino, 0).unwrap().st_mtime,
+            i64::try_from(TIME.unix_seconds).unwrap()
+        );
+        fs.sync(TIME.unix_seconds).unwrap();
+        // Dropping the mount models a stop after the durable sync.
+    }
+    assert_ne!(bytes[1024 + 0x60] & 4, 0);
+    let mut fs = writable(&mut bytes);
+    let dir = fs.lookup(ROOT_INO, "persist").unwrap();
+    let file = fs.lookup(dir, "file").unwrap();
+    let stat = fs.stat(file, 0).unwrap();
+    assert_eq!(
+        (stat.st_uid, stat.st_gid, stat.st_mode & 0o777),
+        (70000, 70001, 0o600)
+    );
+    let mut last = [0u8; 4];
+    assert_eq!(fs.read(file, (3 * BLOCK + 20) as u64, &mut last), Ok(4));
+    assert_eq!(&last, b"last");
+    fs.unmount(TIME.unix_seconds).ok().unwrap();
+    assert_eq!(bytes[1024 + 0x60] & 4, 0);
+    fsck(&fixture, &bytes);
+}
+
+#[test]
+fn grows_a_directory_and_writes_fragmented_sparse_extents() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let mut fs = writable(&mut bytes);
+    let dir = fs.mkdir(ROOT_INO, "many", 0o755, (0, 0), TIME).unwrap();
+    for index in 0..40 {
+        let name = format!("entry-{index:03}-{}", "x".repeat(205));
+        assert!(fs.create(dir, &name, 0o644, (0, 0), TIME).is_ok());
+    }
+    assert_eq!(fs.readdir(dir).unwrap().len(), 42);
+    assert!(fs.stat(dir, 0).unwrap().st_size > i64::try_from(BLOCK).unwrap());
+    let ino = fs.create(dir, "sparse", 0o600, (0, 0), TIME).unwrap();
+    for index in (0..8u8).rev() {
+        let at = u64::from(index) * (2 * BLOCK) as u64;
+        assert_eq!(fs.write(ino, at, &[index + 1], TIME), Ok(1));
+    }
+    for index in 0..8u8 {
+        let at = u64::from(index) * (2 * BLOCK) as u64;
+        let mut value = [0];
+        assert_eq!(fs.read(ino, at, &mut value), Ok(1));
+        assert_eq!(value, [index + 1]);
+    }
+    assert_eq!(fs.stat(ino, 0).unwrap().st_blocks, 9 * 8);
+    fs.unmount(TIME.unix_seconds).ok().unwrap();
+    fsck(&fixture, &bytes);
+}
+
+#[test]
+fn stores_fast_and_block_backed_symlinks() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let mut fs = writable(&mut bytes);
+    let short = fs
+        .symlink(ROOT_INO, "fast", "sub/file", (1000, 100), TIME)
+        .unwrap();
+    let target = "part/".repeat(55);
+    let long = fs
+        .symlink(ROOT_INO, "slow", &target, (1000, 100), TIME)
+        .unwrap();
+    assert_eq!(fs.readlink(short), Ok("sub/file".into()));
+    assert_eq!(fs.readlink(long), Ok(target.clone()));
+    fs.unmount(TIME.unix_seconds).ok().unwrap();
+    fsck(&fixture, &bytes);
+    assert_eq!(mount(&bytes).unwrap().readlink(long), Ok(target));
+}
+
+#[test]
+fn a_large_extent_write_allocates_across_flex_block_groups() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let mut fs = writable(&mut bytes);
+    let ino = fs
+        .create(ROOT_INO, "large", 0o640, (1000, 100), TIME)
+        .unwrap();
+    let mut data = vec![0xab; 6 * 1024 * 1024];
+    data[4 * 1024 * 1024] = 0xdf;
+    assert_eq!(fs.write(ino, 0, &data, TIME), Ok(data.len()));
+    let mut observed = vec![0; data.len()];
+    assert_eq!(fs.read(ino, 0, &mut observed), Ok(data.len()));
+    assert_eq!(observed, data);
+    fs.unmount(TIME.unix_seconds).ok().unwrap();
+    fsck(&fixture, &bytes);
+}
+
+#[test]
+fn initializing_unwritten_blocks_splits_the_extent_and_keeps_other_blocks_zero() {
+    let fixture = Fixture::new();
+    fs::File::create(fixture.root.join("unwritten"))
+        .unwrap()
+        .set_len(4 * BLOCK as u64)
+        .unwrap();
+    fixture.mkfs("");
+    fixture.debugfs("fallocate /unwritten 0 3\n");
+    let mut bytes = fixture.load();
+    let mut fs = writable(&mut bytes);
+    let ino = fs.lookup(ROOT_INO, "unwritten").unwrap();
+    let original_sectors = fs.stat(ino, 0).unwrap().st_blocks;
+    assert_eq!(
+        fs.write(ino, BLOCK as u64 + 8, b"initialized", TIME),
+        Ok(11)
+    );
+    let mut data = vec![0x5a; 4 * BLOCK];
+    assert_eq!(fs.read(ino, 0, &mut data), Ok(data.len()));
+    assert!(data[..BLOCK + 8].iter().all(|byte| *byte == 0));
+    assert_eq!(&data[BLOCK + 8..BLOCK + 19], b"initialized");
+    assert!(data[BLOCK + 19..].iter().all(|byte| *byte == 0));
+    assert_eq!(fs.stat(ino, 0).unwrap().st_blocks, original_sectors);
+    fs.unmount(TIME.unix_seconds).ok().unwrap();
+    fsck(&fixture, &bytes);
+}
+
+#[derive(Default)]
+struct CutState {
+    sectors: usize,
+    remaining: Option<usize>,
+    error: Option<i64>,
+    committed_at: Option<usize>,
+}
+
+struct CutDisk<'a> {
+    disk: JournalDisk<'a>,
+    state: &'a std::cell::RefCell<CutState>,
+    journal: &'a [usize],
+}
+
+impl super::BlockDevice for CutDisk<'_> {
+    fn read_sector(&mut self, lba: u32, dst: &mut [u8; super::SECTOR_SIZE]) -> Result<(), i64> {
+        self.disk.read_sector(lba, dst)
+    }
+
+    fn write_sector(&mut self, lba: u32, data: &[u8; super::SECTOR_SIZE]) -> Result<(), i64> {
+        let mut state = self.state.borrow_mut();
+        let error = state.error.unwrap_or(-errno::EIO);
+        if let Some(remaining) = &mut state.remaining {
+            *remaining = remaining.checked_sub(1).ok_or(error)?;
+        }
+        self.disk.write_sector(lba, data)?;
+        state.sectors += 1;
+        let block = lba as usize / 8;
+        if lba.is_multiple_of(8)
+            && self.journal.contains(&block)
+            && data[..8] == [0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 2]
+        {
+            state.committed_at = Some(state.sectors);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.disk.flush()
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.disk.sector_count()
+    }
+}
+
+#[test]
+fn a_partial_ordered_write_with_a_timeout_disables_the_writable_mount() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let mut bytes = fixture.load();
+    let state = std::cell::RefCell::new(CutState::default());
+    let device = CutDisk {
+        disk: disk(&mut bytes),
+        state: &state,
+        journal: &[],
+    };
+    let mut fs = Ext4Fs::mount(device, MountOptions::parse(false, "").unwrap())
+        .ok()
+        .unwrap();
+    let ino = fs.create(ROOT_INO, "file", 0o600, (0, 0), TIME).unwrap();
+    fs.sync(TIME.unix_seconds).unwrap();
+    *state.borrow_mut() = CutState {
+        remaining: Some(1),
+        error: Some(-errno::ETIMEDOUT),
+        ..CutState::default()
+    };
+
+    assert_eq!(
+        fs.write(ino, 0, b"payload", TIME),
+        Err(Error::Io(-errno::ETIMEDOUT))
+    );
+    assert_eq!(state.borrow().sectors, 1);
+    assert_eq!(fs.stat(ino, 0).unwrap().st_size, 0);
+    assert_eq!(fs.set_mode(ino, 0o640, TIME), Err(Error::ReadOnly));
+    assert_eq!(
+        fs.sync(TIME.unix_seconds),
+        Err(Error::Io(-errno::ETIMEDOUT))
+    );
+}
+
+#[test]
+fn interrupted_namespace_commit_recovers_a_complete_tree_or_the_previous_root() {
+    let fixture = Fixture::new();
+    fixture.mkfs("");
+    let original = fixture.load();
+    let journal = super::image_blocks(&fixture, "<8>");
+    let commit = |bytes: &mut [u8], cut| {
+        let state = std::cell::RefCell::new(CutState::default());
+        let device = CutDisk {
+            disk: disk(bytes),
+            state: &state,
+            journal: &journal,
+        };
+        let mut fs = Ext4Fs::mount(device, MountOptions::parse(false, "").unwrap())
+            .ok()
+            .unwrap();
+        let dir = fs.mkdir(ROOT_INO, "home", 0o755, (0, 0), TIME).unwrap();
+        let ino = fs.create(dir, "persist", 0o600, (1000, 100), TIME).unwrap();
+        assert_eq!(fs.write(ino, 0, b"durable", TIME), Ok(7));
+        *state.borrow_mut() = CutState {
+            remaining: cut,
+            ..CutState::default()
+        };
+        let outcome = fs.sync(TIME.unix_seconds);
+        if outcome.is_err() {
+            assert_eq!(
+                fs.create(dir, "later", 0o640, (0, 0), TIME),
+                Err(Error::ReadOnly)
+            );
+        }
+        (outcome, state.into_inner())
+    };
+
+    let mut reference = original.clone();
+    let (result, trace) = commit(&mut reference, None);
+    result.unwrap();
+    let committed = trace.committed_at.unwrap();
+    for cut in [
+        0,
+        1,
+        committed - 1,
+        committed,
+        committed + 1,
+        trace.sectors - 1,
+        trace.sectors,
+    ] {
+        let mut image = original.clone();
+        let (result, _) = commit(&mut image, Some(cut));
+        assert_eq!(result.is_ok(), cut == trace.sectors);
+        let mut fs = Ext4Fs::mount(disk(&mut image), MountOptions::parse(true, "").unwrap())
+            .unwrap_or_else(|error| panic!("sector {cut}: {error}"));
+        if cut < committed {
+            assert_eq!(fs.lookup(ROOT_INO, "home"), Err(Error::Io(-errno::ENOENT)));
+        } else {
+            let dir = fs.lookup(ROOT_INO, "home").unwrap();
+            let ino = fs.lookup(dir, "persist").unwrap();
+            let mut data = [0; 7];
+            assert_eq!(fs.read(ino, 0, &mut data), Ok(7));
+            assert_eq!(&data, b"durable");
+        }
+        fsck(&fixture, &image);
+    }
+}

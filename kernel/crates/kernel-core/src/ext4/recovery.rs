@@ -4,7 +4,7 @@ use hatos_fsprobe::seal_superblock;
 use crate::{
     abi::{errno, file_mode},
     block::{BlockDevice, write_bytes},
-    jbd2::{BLOCK_SIZE, Journal},
+    jbd2::{BLOCK_SIZE, CommitPolicy, Journal},
 };
 
 use super::{
@@ -16,11 +16,11 @@ extern crate alloc;
 
 const HAS_JOURNAL: u32 = 4;
 const JOURNAL_INODE: u32 = 8;
-const LAST_ORPHAN: usize = 0xe8;
-const INCOMPAT: usize = 0x60;
+pub(super) const LAST_ORPHAN: usize = 0xe8;
+pub(super) const INCOMPAT: usize = 0x60;
 
 impl<D: BlockDevice> Ext4Fs<D> {
-    pub(super) fn recover(&mut self, options: MountOptions) -> Result<(), Error> {
+    fn open_journal(&mut self) -> Result<Journal, Error> {
         let sb = self.superblock();
         if sb.block_size as usize != BLOCK_SIZE
             || sb.journal_inum != JOURNAL_INODE
@@ -58,6 +58,55 @@ impl<D: BlockDevice> Ext4Fs<D> {
                 u64::from(JOURNAL_INODE),
             ));
         }
+        Ok(log)
+    }
+
+    pub(super) fn begin_writable(&mut self, options: MountOptions) -> Result<(), Error> {
+        let mut raw = [0; 1024];
+        read_exact(&mut self.device, SUPER_OFFSET, &mut raw)?;
+        if le32(&raw, LAST_ORPHAN) != 0 {
+            return Err(Error::Unsupported("orphan recovery"));
+        }
+        self.validate_writable_layout()?;
+        let log = self.open_journal()?;
+        let writer = log
+            .into_writer(
+                &mut self.device,
+                CommitPolicy {
+                    max_age_ns: u64::from(options.commit_seconds) * 1_000_000_000,
+                },
+            )
+            .map_err(Error::Io)?;
+        self.set_recovery_anchor(true)?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    pub(super) fn set_recovery_anchor(&mut self, dirty: bool) -> Result<(), Error> {
+        let mut raw = [0; 1024];
+        read_exact(&mut self.device, SUPER_OFFSET, &mut raw)?;
+        let mut state = super::le16(&raw, 0x3a);
+        let mut incompat = le32(&raw, INCOMPAT);
+        if dirty {
+            state &= !1;
+            incompat |= features::INCOMPAT_RECOVER;
+        } else {
+            state |= 1;
+            incompat &= !features::INCOMPAT_RECOVER;
+        }
+        raw[0x3a..0x3c].copy_from_slice(&state.to_le_bytes());
+        raw[INCOMPAT..INCOMPAT + 4].copy_from_slice(&incompat.to_le_bytes());
+        seal_superblock(&mut raw);
+        write_bytes(&mut self.device, SUPER_OFFSET, &raw).map_err(Error::Io)?;
+        self.device.flush().map_err(Error::Io)?;
+        self.geometry.superblock.incompat = incompat;
+        self.geometry.superblock.state = state;
+        Ok(())
+    }
+
+    pub(super) fn recover(&mut self, options: MountOptions) -> Result<(), Error> {
+        let fs_blocks = self.superblock().blocks;
+        let log = self.open_journal()?;
         let report = log.recover(&mut self.device).map_err(Error::Journal)?;
 
         // Replay may change the primary superblock and group descriptors.
