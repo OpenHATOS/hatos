@@ -1,0 +1,1 @@
+console=tty1 rdinit=/init hatos.root=LABEL=hatos-root hatos.target=graphical.target

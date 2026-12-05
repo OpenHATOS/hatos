@@ -50,3 +50,19 @@ update the versions in this README, `Cargo.toml` and
 `config/licenses/fff.txt`. The `git`, `git_recency` and `dbs` modules are
 replaced wholesale, so a merge there means porting upstream's behavior changes by
 hand.
+
+The content prefilter limits each dense bigram builder to 128 MiB; when either
+allocation would exceed that budget, indexing falls back to searching without
+the dense prefilter.
+
+With symlink following disabled, watcher admission rejects symlink components
+and paths outside the search root. Unix content reads open each path component relative to the previous
+directory descriptor with no-follow flags and require a regular file on Linux.
+Grep and index passes reuse their pinned root descriptor; other reads reopen the
+root by path and can be redirected if it is replaced. The HATOS Rust kernel
+currently does not enforce `O_NOFOLLOW` or anchor
+descriptor-relative opens against replacement, so these reads are not yet
+race-safe there. On
+non-Unix platforms the canonical-path fallback does not prevent replacement races.
+
+Watcher confinement on Windows is best effort and not race-safe.

@@ -42,7 +42,8 @@ publish = false
 workspace = true
 ```
 
-The root's wildcard membership discovers this directory. Confirm it with
+The `publish = false` setting is required for new HATOS-owned crates and exempts
+them from the dependency licence gate. The root's wildcard membership discovers this directory. Confirm it with
 `cargo metadata --no-deps --format-version 1`; do not add a second `[workspace]`
 table to the new crate.
 
@@ -176,9 +177,9 @@ launcher resumes one instance per app ID. Its current catalog lives in
 `hatos-apps`; built-ins are roles of `hatos-ui`, not separate executable paths.
 
 To add another built-in role, extend the shared catalog, supply its icon,
-implement the Slint view and Rust behavior, and update grid row count/keyboard
-bounds if the catalog grows. Run `just smoke-launcher` to verify focus and
-retention. The current grid geometry assumes six entries in two columns.
+implement the Iced view and Rust behavior, and run `just smoke-launcher` to
+verify focus and retention. The grid uses two columns. Its row count and
+keyboard bounds follow the application catalog.
 
 To launch a separate executable crate graphically, first package it, then extend
 the catalog/launch implementation to associate an allowed ID with that binary.

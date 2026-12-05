@@ -2,29 +2,35 @@
 //! and per-process file descriptor table.
 
 use crate::{
-    KERNEL_VERSION, arch, drivers,
+    drivers,
     ipc::{self, EpollInstance, EventFd, Pipe, PtyPair, UnixSocket},
-    mm,
-    net::{self, InetSocket},
+    net::InetSocket,
     sched,
     sync::{IrqSpinLock, SpinLock},
 };
 use alloc::{
-    collections::BTreeMap,
-    format,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     sync::Arc,
     vec::Vec,
 };
-use bitflags::bitflags;
-use core::{
-    fmt::Write,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 use kernel_core::{
-    abi::{Stat, StatFs, d_type, errno, file_mode, open_flags, poll, seek},
-    vfs::{DirEntry, InodeId, InodeKind, MemFs, normalize_path},
+    abi::{Stat, StatFs, d_type, errno, file_mode, mount_flags as ms, open_flags, poll, seek},
+    mount::{
+        FsId, FsQuery, Loc, MountFlags, MountId, MountSpec, MountTree, NodeKind, VnodeKey, walk,
+    },
+    vfs::{DirEntry, InodeId, InodeKind, MemFs},
 };
+
+mod backend;
+mod dev;
+mod ext4;
+mod proc;
+mod sd;
+mod sys;
+
+use backend::{Backend, Backends};
 
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const ROOTFS_MAGIC: u64 = 0x8584_58f6;
@@ -32,177 +38,311 @@ const PROC_MAGIC: u64 = 0x9fa0;
 const SYSFS_MAGIC: u64 = 0x6265_6572;
 const RUN_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Which backing filesystem owns a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountPoint {
-    Root,
-    Run,
-    Proc,
-    Sys,
-    Dev,
-}
+const ROOT_FS: FsId = FsId(1);
+const PROC_FS: FsId = FsId(3);
+const SYS_FS: FsId = FsId(4);
+const DEV_FS: FsId = FsId(5);
+const DEVPTS_FS: FsId = FsId(6);
+const DATA_FS: FsId = FsId(7);
 
-bitflags! {
-    /// Bitmask of mounted kernel virtual filesystems.
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct MountedFs: u8 {
-        const PROC   = 1 << 0;
-        const SYS    = 1 << 1;
-        const DEV    = 1 << 2;
-        const RUN    = 1 << 3;
-        const DEVPTS = 1 << 4;
-    }
-}
-
-/// Kernel-wide mounted filesystem state.
-pub struct VfsState {
-    pub root: MemFs,
-    pub run: MemFs,
-    pub bootargs: String,
-    pub mounted: MountedFs,
+struct VfsState {
+    filesystems: BTreeMap<FsId, Backend>,
+    mounts: MountTree,
+    refs: BTreeMap<MountId, Arc<()>>,
+    next_fs: u32,
+    bootargs: String,
 }
 
 impl VfsState {
-    fn new() -> Self {
+    fn new(root: MemFs, bootargs: &str) -> Self {
         Self {
-            root: MemFs::new(1, ROOTFS_MAGIC, None),
-            run: MemFs::new(2, TMPFS_MAGIC, Some(RUN_MAX_BYTES)),
-            bootargs: String::new(),
-            mounted: MountedFs::empty(),
+            filesystems: BTreeMap::from([(ROOT_FS, Backend::Mem(root))]),
+            mounts: MountTree::new(MountSpec {
+                fs: ROOT_FS,
+                root: VnodeKey::Ino(1),
+                flags: MountFlags::default(),
+                fstype: "rootfs".into(),
+                source: "rootfs".into(),
+                super_options: "rw".into(),
+            }),
+            refs: BTreeMap::from([(MountId(1), Arc::new(()))]),
+            next_fs: DATA_FS.0 + 1,
+            bootargs: bootargs.into(),
         }
     }
 
-    fn classify<'a>(&self, abs_path: &'a str) -> (MountPoint, &'a str) {
-        if self.mounted.contains(MountedFs::RUN)
-            && (abs_path == "/run" || abs_path.starts_with("/run/"))
-        {
-            let sub = abs_path.strip_prefix("/run").unwrap_or("");
-            return (MountPoint::Run, if sub.is_empty() { "/" } else { sub });
+    fn query(&self) -> Backends<'_> {
+        Backends {
+            filesystems: &self.filesystems,
+            bootargs: &self.bootargs,
         }
-        if self.mounted.contains(MountedFs::PROC)
-            && (abs_path == "/proc" || abs_path.starts_with("/proc/"))
-        {
-            let sub = abs_path.strip_prefix("/proc").unwrap_or("");
-            return (MountPoint::Proc, if sub.is_empty() { "/" } else { sub });
-        }
-        if self.mounted.contains(MountedFs::SYS)
-            && (abs_path == "/sys" || abs_path.starts_with("/sys/"))
-        {
-            let sub = abs_path.strip_prefix("/sys").unwrap_or("");
-            return (MountPoint::Sys, if sub.is_empty() { "/" } else { sub });
-        }
-        if self.mounted.contains(MountedFs::DEV)
-            && (abs_path == "/dev" || abs_path.starts_with("/dev/"))
-        {
-            let sub = abs_path.strip_prefix("/dev").unwrap_or("");
-            return (MountPoint::Dev, if sub.is_empty() { "/" } else { sub });
-        }
-        (MountPoint::Root, abs_path)
     }
 
-    fn memfs_mut(&mut self, mount: MountPoint) -> Option<&mut MemFs> {
-        match mount {
-            MountPoint::Root => Some(&mut self.root),
-            MountPoint::Run => Some(&mut self.run),
+    fn resolve(&self, path: &PathRequest, follow: bool) -> Result<Loc, i64> {
+        self.resolve_from(path, &path.raw, follow)
+    }
+
+    fn resolve_from(&self, request: &PathRequest, path: &str, follow: bool) -> Result<Loc, i64> {
+        let namespace_root = self.mounts.root();
+        let root = request
+            .root
+            .as_ref()
+            .map_or(&namespace_root, |path| &path.location);
+        let cwd = request.cwd.as_ref().map_or(root, |path| &path.location);
+        walk(&self.mounts, root, cwd, path, follow, &mut self.query())
+    }
+
+    fn filesystem(&self, location: &Loc) -> Result<FsId, i64> {
+        self.mounts
+            .spec(location.mount)
+            .map(|spec| spec.fs)
+            .ok_or(-errno::ENOENT)
+    }
+
+    fn entry(&self, request: &PathRequest) -> Result<(Loc, FsId, String), i64> {
+        let trimmed = request.raw.trim_end_matches('/');
+        let (parent, name) = match trimmed.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some(pair) => pair,
+            None => (".", trimmed),
+        };
+        if matches!(name, "" | "." | "..") {
+            return Err(-errno::EINVAL);
+        }
+        let directory = self.resolve_from(request, parent, true)?;
+        self.require_writable(directory.mount)?;
+        let fs = self.filesystem(&directory)?;
+        let mut query = self.query();
+        if query.kind(fs, &directory.vnode)? != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        if let Ok(vnode) = query.lookup(fs, &directory.vnode, name)
+            && self
+                .mounts
+                .overmount(&Loc {
+                    mount: directory.mount,
+                    vnode,
+                })
+                .is_some()
+        {
+            return Err(-errno::EBUSY);
+        }
+        if matches!(self.filesystems.get(&fs), Some(Backend::Ext4(_))) {
+            return Ok((directory, fs, name.into()));
+        }
+        let parent_path = query.path(fs, &directory.vnode)?;
+        Ok((directory, fs, backend::child_path(&parent_path, name)))
+    }
+
+    fn memfs_mut(&mut self, fs: FsId) -> Option<&mut MemFs> {
+        match self.filesystems.get_mut(&fs)? {
+            Backend::Mem(fs) => Some(fs),
             _ => None,
         }
     }
 
-    fn memfs(&self, mount: MountPoint) -> Option<&MemFs> {
-        match mount {
-            MountPoint::Root => Some(&self.root),
-            MountPoint::Run => Some(&self.run),
+    fn memfs(&self, fs: FsId) -> Option<&MemFs> {
+        match self.filesystems.get(&fs)? {
+            Backend::Mem(fs) => Some(fs),
             _ => None,
         }
+    }
+
+    fn hold(&self, location: Loc) -> Result<PathRef, i64> {
+        let lease = self
+            .refs
+            .get(&location.mount)
+            .ok_or(-errno::ENOENT)?
+            .clone();
+        Ok(PathRef { location, lease })
+    }
+
+    fn reap_detached(&mut self) {
+        for (&id, lease) in &self.refs {
+            if Arc::strong_count(lease) == 1
+                && let Some(fs) = self.mounts.release_detached(id)
+            {
+                self.filesystems.remove(&fs);
+            }
+        }
+        self.refs.retain(|id, _| self.mounts.spec(*id).is_some());
+    }
+
+    fn require_directory(&self, location: &Loc) -> Result<(), i64> {
+        if self
+            .query()
+            .kind(self.filesystem(location)?, &location.vnode)?
+            != NodeKind::Directory
+        {
+            return Err(-errno::ENOTDIR);
+        }
+        Ok(())
+    }
+
+    fn require_writable(&self, mount: MountId) -> Result<(), i64> {
+        let flags = self.mounts.spec(mount).ok_or(-errno::ENOENT)?.flags;
+        if flags.bits() & ms::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        Ok(())
+    }
+
+    fn allocate_fs(&mut self) -> Result<FsId, i64> {
+        let fs = FsId(self.next_fs);
+        self.next_fs = self.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        Ok(fs)
+    }
+
+    fn attach(
+        &mut self,
+        location: Loc,
+        fs: FsId,
+        backend: Backend,
+        fstype: &str,
+        source: &str,
+        mut flags: MountFlags,
+    ) -> Result<(), i64> {
+        self.require_directory(&location)?;
+        let (root, super_options) = match &backend {
+            Backend::Mem(_) => (VnodeKey::Ino(1), "rw"),
+            Backend::Ext4(volume) => {
+                let mode = if volume.is_writable() {
+                    "rw"
+                } else {
+                    flags = MountFlags::from_bits(flags.bits() | ms::MS_RDONLY);
+                    "ro"
+                };
+                (VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO)), mode)
+            }
+            _ => (VnodeKey::Path("/".into()), "rw"),
+        };
+        let id = self.mounts.attach(
+            location,
+            MountSpec {
+                fs,
+                root,
+                flags,
+                fstype: fstype.into(),
+                source: if source.is_empty() { fstype } else { source }.into(),
+                super_options: super_options.into(),
+            },
+        )?;
+        self.refs.insert(id, Arc::new(()));
+        self.filesystems.entry(fs).or_insert(backend);
+        Ok(())
     }
 }
 
 static VFS: IrqSpinLock<Option<VfsState>> = IrqSpinLock::new(None);
 
 /// Unpack the embedded CPIO initramfs into the root RAM filesystem and record `bootargs`.
-///
 /// # Panics
 /// Panics if the embedded CPIO archive is corrupted.
-pub fn init(initramfs: &[u8], bootargs: &str) -> usize {
-    let mut state = VfsState::new();
-    state.bootargs = bootargs.to_string();
-    let count = if initramfs.is_empty() {
-        0
+pub fn init(initramfs: &[u8], bootargs: &str, prepared: Option<(MemFs, usize)>) -> usize {
+    let (mut root, count) = if let Some(prepared) = prepared {
+        prepared
     } else {
-        state
-            .root
-            .unpack_cpio(initramfs)
-            .expect("embedded initramfs CPIO must be valid")
+        let mut root = MemFs::new(1, ROOTFS_MAGIC, None);
+        let count = if initramfs.is_empty() {
+            0
+        } else {
+            root.unpack_cpio(initramfs)
+                .expect("embedded initramfs CPIO must be valid")
+        };
+        (root, count)
     };
-    let _ = state.root.mkdir("/data", 0o755);
-    *VFS.lock() = Some(state);
+    let _ = root.mkdir("/data", 0o755);
+    *VFS.lock() = Some(VfsState::new(root, bootargs));
     count
 }
 
-fn strip_data_path(abs_path: &str) -> Option<&str> {
-    if !drivers::sdhost::is_mounted() {
-        return None;
-    }
-    if abs_path == "/data" {
-        Some("/")
-    } else {
-        abs_path.strip_prefix("/data")
+/// Register the SD volume detected by the legacy probe, if present.
+pub fn register_legacy_data() {
+    if let Some(fstype) = drivers::sdhost::mounted_fstype()
+        && let Some(vfs) = VFS.lock().as_mut()
+        && let Err(error) = vfs
+            .resolve(&PathRequest::absolute("/data"), true)
+            .and_then(|target| {
+                vfs.attach(
+                    target,
+                    DATA_FS,
+                    Backend::LegacyData,
+                    fstype,
+                    "",
+                    MountFlags::default(),
+                )
+            })
+    {
+        crate::kprintln!("vfs: cannot mount legacy storage at /data: {error}");
     }
 }
 
-/// Read an entire file from root/run `MemFs` (used by `execve` to load ELF64 executables).
-///
+/// Read an entire file using mount-aware resolution, for exec and firmware loading.
 /// # Errors
 /// Returns `-ENOENT` or `-EISDIR`.
 pub fn read_file_bytes(abs_path: &str) -> Result<Vec<u8>, i64> {
+    read_backing_file(&PathRequest::absolute(abs_path), false).map(|(bytes, _)| bytes)
+}
+
+pub fn read_exec(path: &PathRequest) -> Result<(Vec<u8>, String), i64> {
+    read_backing_file(path, true)
+}
+
+fn read_backing_file(path: &PathRequest, executable: bool) -> Result<(Vec<u8>, String), i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
-    let ino = fs.lookup(sub)?;
-    let inode = fs.inode(ino).ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, true)?;
+    if executable
+        && vfs
+            .mounts
+            .spec(node.mount)
+            .ok_or(-errno::ENOENT)?
+            .flags
+            .bits()
+            & ms::MS_NOEXEC
+            != 0
+    {
+        return Err(-errno::EACCES);
+    }
+    let fs = vfs.filesystem(&node)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let volume = Arc::clone(volume);
+        let ino = ext4::node_id(&node.vnode)?;
+        // ext4 file inodes can have several hardlink names. Retain the name
+        // the caller supplied, relative to its working directory if needed.
+        let name = if path.raw.starts_with('/') {
+            path.raw.clone()
+        } else {
+            let directory = path.cwd.as_ref().map_or_else(
+                || Ok(String::from("/")),
+                |cwd| vfs.mounts.path_of(&cwd.location, &mut vfs.query()),
+            )?;
+            backend::child_path(&directory, &path.raw)
+        };
+        drop(guard);
+        return Ok((volume.read_exec(ino, executable)?, name));
+    }
+    let fs = vfs.memfs(fs).ok_or(-errno::ENOENT)?;
+    let inode = fs
+        .inode(backend::inode(&node.vnode)?)
+        .ok_or(-errno::ENOENT)?;
     match &inode.kind {
-        InodeKind::File(data) => Ok(data.clone()),
+        InodeKind::File(data) => Ok((data.clone(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
         _ => Err(-errno::EISDIR),
     }
 }
 
-/// Handle Linux `mount(source, target, fstype, flags, data)`.
-///
-/// # Errors
-/// Returns `-ENOENT` or `-EINVAL`.
-pub fn mount(target: &str, fstype: &str, data: &str) -> Result<(), i64> {
-    let mut guard = VFS.lock();
-    let vfs = guard.as_mut().ok_or(-errno::EINVAL)?;
-    let norm = normalize_path("/", target);
-    match (fstype, norm.as_str()) {
-        ("proc", "/proc") => vfs.mounted.insert(MountedFs::PROC),
-        ("sysfs", "/sys") => vfs.mounted.insert(MountedFs::SYS),
-        ("devtmpfs", "/dev") => vfs.mounted.insert(MountedFs::DEV),
-        ("tmpfs", "/run") => {
-            let cap = parse_tmpfs_size(data).unwrap_or(RUN_MAX_BYTES);
-            vfs.run = MemFs::new(2, TMPFS_MAGIC, Some(cap));
-            vfs.mounted.insert(MountedFs::RUN);
-        }
-        ("devpts", "/dev/pts") => vfs.mounted.insert(MountedFs::DEVPTS),
-        _ => return Err(-errno::EINVAL),
-    }
-    Ok(())
-}
+mod namespace;
 
-fn parse_tmpfs_size(options: &str) -> Option<u64> {
-    for part in options.split(',') {
-        if let Some(val) = part.strip_prefix("size=") {
-            if let Some(num) = val.strip_suffix('m').or_else(|| val.strip_suffix('M')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024 * 1024);
-            }
-            if let Some(num) = val.strip_suffix('k').or_else(|| val.strip_suffix('K')) {
-                return num.parse::<u64>().ok().map(|n| n * 1024);
-            }
-            return val.parse::<u64>().ok();
-        }
-    }
-    None
+pub use namespace::{mount, pivot_root, umount2};
+
+/// Backing storage identity for an open directory descriptor.
+#[derive(Clone)]
+pub enum DirBacking {
+    MemFs(FsId, InodeId),
+    Data,
+    Ext4(Arc<ext4::Ext4Volume>, u32),
+    Synthetic,
 }
 
 /// Underlying open object referenced by a file descriptor.
@@ -224,6 +364,10 @@ pub enum FileObject {
     UsbBlock {
         offset: usize,
     },
+    SdBlock {
+        minor: u8,
+        offset: usize,
+    },
     GpioChip,
     I2c {
         addr: u16,
@@ -237,12 +381,17 @@ pub enum FileObject {
         index: u8,
     },
     MemFile {
-        mount: MountPoint,
+        mount: FsId,
         ino: InodeId,
         offset: usize,
     },
     FatFile {
         rel_path: String,
+        offset: usize,
+    },
+    Ext4File {
+        volume: Arc<ext4::Ext4Volume>,
+        ino: u32,
         offset: usize,
     },
     SyntheticFile {
@@ -254,7 +403,8 @@ pub enum FileObject {
         entries: Vec<DirEntry>,
         index: usize,
         stat: Stat,
-        abs_path: String,
+        location: Loc,
+        backing: DirBacking,
     },
     PipeRead(Arc<IrqSpinLock<Pipe>>),
     PipeWrite(Arc<IrqSpinLock<Pipe>>),
@@ -269,7 +419,11 @@ pub enum FileObject {
 impl Drop for FileObject {
     fn drop(&mut self) {
         match self {
-            Self::MemFile { mount, ino, .. } => {
+            Self::MemFile { mount, ino, .. }
+            | Self::Dir {
+                backing: DirBacking::MemFs(mount, ino),
+                ..
+            } => {
                 if let Some(vfs) = VFS.lock().as_mut()
                     && let Some(fs) = vfs.memfs_mut(*mount)
                 {
@@ -308,6 +462,11 @@ impl Drop for FileObject {
             Self::Video => {
                 drivers::mmal::close_session();
             }
+            Self::Ext4File { volume, ino, .. }
+            | Self::Dir {
+                backing: DirBacking::Ext4(volume, ino),
+                ..
+            } => volume.release(*ino),
             Self::Console
             | Self::Null
             | Self::Tty1
@@ -320,6 +479,7 @@ impl Drop for FileObject {
             | Self::Camera
             | Self::V3d
             | Self::UsbBlock { .. }
+            | Self::SdBlock { .. }
             | Self::GpioChip
             | Self::I2c { .. }
             | Self::Spi { .. }
@@ -337,9 +497,10 @@ impl Drop for FileObject {
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
     pub object: IrqSpinLock<FileObject>,
-    pub status_flags: IrqSpinLock<u32>,
+    pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
+    mount: Option<(MountId, Arc<()>)>,
 }
 
 impl OpenFile {
@@ -347,14 +508,32 @@ impl OpenFile {
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
             object: IrqSpinLock::new(object),
-            status_flags: IrqSpinLock::new(status_flags),
+            status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
+            mount: None,
         })
+    }
+
+    fn require_writable(&self, vfs: &VfsState) -> Result<(), i64> {
+        if let Some((mount, _)) = &self.mount {
+            vfs.require_writable(*mount)?;
+        }
+        Ok(())
+    }
+
+    fn require_backing_writable(&self) -> Result<(), i64> {
+        let guard = VFS.lock();
+        self.require_writable(guard.as_ref().ok_or(-errno::ENOENT)?)
     }
 
     #[must_use]
     pub fn is_nonblocking(&self) -> bool {
-        (*self.status_flags.lock() & open_flags::O_NONBLOCK) != 0
+        (self.status_flags.lock().get() & open_flags::O_NONBLOCK) != 0
+    }
+
+    #[must_use]
+    pub fn is_path_only(&self) -> bool {
+        self.status_flags.lock().get() & open_flags::O_PATH != 0
     }
 
     /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
@@ -374,6 +553,7 @@ pub struct FdEntry {
 #[derive(Clone)]
 pub struct FdTable {
     entries: BTreeMap<i32, FdEntry>,
+    reserved: BTreeSet<i32>,
 }
 
 impl FdTable {
@@ -391,13 +571,37 @@ impl FdTable {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            reserved: BTreeSet::new(),
+        }
+    }
+
+    /// Reserve an open descriptor before performing filesystem side effects.
+    pub fn reserve_open(&mut self) -> Option<i32> {
+        let fd =
+            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+        self.reserved.insert(fd);
+        Some(fd)
+    }
+
+    pub fn release_open(&mut self, fd: i32) {
+        self.reserved.remove(&fd);
+    }
+
+    pub fn install_open(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
+        assert!(self.reserved.remove(&fd));
+        self.entries.insert(fd, FdEntry { file, cloexec });
+    }
+
+    pub fn is_reserved(&self, fd: i32) -> bool {
+        self.reserved.contains(&fd)
     }
 
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
-        while self.entries.contains_key(&fd) {
+        while self.entries.contains_key(&fd) || self.reserved.contains(&fd) {
             fd += 1;
         }
         self.entries.insert(fd, FdEntry { file, cloexec });
@@ -437,39 +641,221 @@ impl FdTable {
     /// Clone table for `fork()`. Shared `Arc<OpenFile>` handles naturally track open-file-description lifetime.
     #[must_use]
     pub fn fork_clone(&self) -> Self {
-        self.clone()
+        Self {
+            entries: self.entries.clone(),
+            reserved: BTreeSet::new(),
+        }
     }
 }
 
-/// Resolve a path relative to `dirfd` (or `cwd` if `AT_FDCWD`).
-///
-/// # Errors
-/// Returns `-EBADF` if `dirfd` is invalid.
-pub fn resolve_at(fds: &FdTable, cwd: &str, dirfd: i32, raw_path: &str) -> Result<String, i64> {
-    if raw_path.starts_with('/') {
-        return Ok(normalize_path("/", raw_path));
+/// A vnode location with a reference that keeps its mount and backend alive.
+#[derive(Clone)]
+pub struct PathRef {
+    pub location: Loc,
+    lease: Arc<()>,
+}
+
+/// A path together with the root and working directory used to interpret it.
+pub struct PathRequest {
+    pub root: Option<PathRef>,
+    pub cwd: Option<PathRef>,
+    pub raw: String,
+}
+
+impl PathRequest {
+    pub fn absolute(raw: &str) -> Self {
+        Self {
+            root: None,
+            cwd: None,
+            raw: raw.into(),
+        }
     }
-    if dirfd == open_flags::AT_FDCWD {
-        return Ok(normalize_path(cwd, raw_path));
+}
+
+pub fn root_location() -> Result<PathRef, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    vfs.hold(vfs.mounts.root())
+}
+
+pub fn reap_mounts() {
+    if let Some(vfs) = VFS.lock().as_mut() {
+        vfs.reap_detached();
     }
-    let entry = fds.get(dirfd).ok_or(-errno::EBADF)?;
-    let obj = entry.file.object.lock();
-    let FileObject::Dir { abs_path, .. } = &*obj else {
+}
+
+pub fn path_of(path: &PathRef) -> Result<String, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    vfs.mounts.path_of(&path.location, &mut vfs.query())
+}
+
+pub fn directory_location(path: &PathRequest) -> Result<PathRef, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let location = vfs.resolve(path, true)?;
+    if vfs
+        .query()
+        .kind(vfs.filesystem(&location)?, &location.vnode)?
+        != NodeKind::Directory
+    {
         return Err(-errno::ENOTDIR);
-    };
-    Ok(normalize_path(abs_path, raw_path))
+    }
+    vfs.hold(location)
 }
 
-/// Open a file, directory, or device at normalized `abs_path`.
+pub fn fd_directory(fds: &FdTable, dirfd: i32) -> Result<PathRef, i64> {
+    let entry = fds.get(dirfd).ok_or(-errno::EBADF)?;
+    let object = entry.file.object.lock();
+    match &*object {
+        FileObject::Dir { location, .. } => {
+            let (_, lease) = entry.file.mount.as_ref().ok_or(-errno::ENOENT)?;
+            Ok(PathRef {
+                location: location.clone(),
+                lease: lease.clone(),
+            })
+        }
+        _ => Err(-errno::ENOTDIR),
+    }
+}
+
+/// Open a file, directory, or device by walking the requested path.
 ///
 /// # Errors
 /// Returns negated Linux errno on failure.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Direct lock-free dispatch for synthetic /proc and /dev nodes before VFS lock"
-)]
-pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
-    if abs_path == "/proc/self/stat" {
+pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
+    let flags = if flags & open_flags::O_PATH == 0 {
+        flags
+    } else {
+        flags & (open_flags::O_PATH | open_flags::O_DIRECTORY | open_flags::O_CLOEXEC)
+    };
+    let create = flags & open_flags::O_CREAT != 0;
+    let exclusive = create && flags & open_flags::O_EXCL != 0;
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    vfs.reap_detached();
+    let location = match vfs.resolve(path, !exclusive) {
+        Ok(node) => node,
+        Err(err) if err == -errno::ENOENT && create && !path.raw.ends_with('/') => {
+            let (parent, fs, sub) = vfs.entry(path)?;
+            if fs == DATA_FS {
+                let location = Loc {
+                    mount: parent.mount,
+                    vnode: VnodeKey::Path(sub.clone()),
+                };
+                let held = vfs.hold(location)?;
+                drop(guard);
+                let file = open_data(&sub, &held.location, flags)?;
+                return Ok(hold_open(file, held));
+            }
+            return create_open_file(vfs, &parent, fs, &sub, flags, mode);
+        }
+        Err(err) => return Err(err),
+    };
+    let fs = vfs.filesystem(&location)?;
+    let held = vfs.hold(location.clone())?;
+    if flags & (open_flags::O_ACCMODE | open_flags::O_TRUNC) != 0 {
+        vfs.require_writable(location.mount)?;
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        if exclusive {
+            return Err(-errno::EEXIST);
+        }
+        let volume = Arc::clone(volume);
+        drop(guard);
+        return Ok(hold_open(volume.open(&location, flags)?, held));
+    }
+    if let Some(memory) = vfs.memfs_mut(fs) {
+        if exclusive {
+            return Err(-errno::EEXIST);
+        }
+        let file = open_mem(
+            memory,
+            fs,
+            backend::inode(&location.vnode)?,
+            &location,
+            flags,
+        )?;
+        return Ok(hold_open(file, held));
+    }
+    let sub = backend::path(&location.vnode)?;
+    if fs == DATA_FS || is_live_device(fs, sub) {
+        drop(guard);
+        if fs == DATA_FS {
+            return Ok(hold_open(open_data(sub, &location, flags)?, held));
+        }
+        return Ok(hold_open(open_live_device(fs, sub, flags)?, held));
+    }
+
+    let file = match fs {
+        PROC_FS if let Some(detailed) = proc::mount_table_kind(sub) => {
+            let data = namespace::mount_table(vfs, detailed)?.into_bytes();
+            let stat = mount_table_stat(data.len());
+            Ok(OpenFile::new(
+                FileObject::SyntheticFile {
+                    data,
+                    offset: 0,
+                    stat,
+                },
+                flags,
+            ))
+        }
+        PROC_FS => proc::open(&vfs.bootargs, sub, &location, flags),
+        SYS_FS if sd::is_sys_path(sub) => sd::open_sys(sub, &location, flags),
+        SYS_FS => sys::open(sub, &location, flags),
+        DEV_FS => dev::open(
+            sub,
+            &location,
+            flags,
+            vfs.filesystems.contains_key(&DEVPTS_FS),
+        ),
+        DEVPTS_FS => dev::open(&dev::pts_path(sub), &location, flags, true),
+        _ => Err(-errno::ENOENT),
+    }?;
+    Ok(hold_open(file, held))
+}
+
+fn create_open_file(
+    vfs: &mut VfsState,
+    parent: &Loc,
+    fs: FsId,
+    sub: &str,
+    flags: u32,
+    mode: u32,
+) -> Result<Arc<OpenFile>, i64> {
+    let lease = vfs.hold(parent.clone())?.lease;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let (file, location) =
+            volume.create_file(parent, sub, flags, mode & !sched::current_umask())?;
+        return Ok(hold_open(file, PathRef { location, lease }));
+    }
+    let memory = vfs.memfs_mut(fs).ok_or(-errno::ENOENT)?;
+    let id = memory.create_file(sub, mode & 0o777 & !sched::current_umask(), false)?;
+    let cred = sched::current_cred();
+    memory.set_created_owner(id, cred.euid, cred.egid);
+    let location = Loc {
+        mount: parent.mount,
+        vnode: VnodeKey::Ino(id),
+    };
+    let file = open_mem(memory, fs, id, &location, flags)?;
+    Ok(hold_open(file, PathRef { location, lease }))
+}
+
+fn hold_open(mut file: Arc<OpenFile>, path: PathRef) -> Arc<OpenFile> {
+    // The backend has constructed a new description that has not reached an fd table.
+    Arc::get_mut(&mut file)
+        .expect("new open file description")
+        .mount = Some((path.location.mount, path.lease));
+    file
+}
+
+fn is_live_device(fs: FsId, sub: &str) -> bool {
+    (fs == PROC_FS && matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video"))
+        || (fs == DEV_FS && sub == "/video0")
+}
+
+fn open_live_device(fs: FsId, sub: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if fs == PROC_FS && sub == "/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -481,7 +867,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/wifi" {
+    if fs == PROC_FS && sub == "/wifi" {
         let data = drivers::cyw43::status_text().into_bytes();
         let stat = synthetic_stat(13, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -493,7 +879,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/vchiq" {
+    if fs == PROC_FS && sub == "/vchiq" {
         let data = drivers::vchiq::proc_status().into_bytes();
         let stat = synthetic_stat(14, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -505,7 +891,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/proc/video" {
+    if fs == PROC_FS && sub == "/video" {
         let data = drivers::mmal::proc_status().into_bytes();
         let stat = synthetic_stat(15, 3, file_mode::S_IFREG | 0o444, data.len());
         return Ok(OpenFile::new(
@@ -517,7 +903,7 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
             flags,
         ));
     }
-    if abs_path == "/dev/video0" {
+    if fs == DEV_FS && sub == "/video0" {
         if !drivers::mmal::is_ready() {
             return Err(-errno::ENOENT);
         }
@@ -530,94 +916,76 @@ pub fn open_path(abs_path: &str, flags: u32, mode: u32) -> Result<Arc<OpenFile>,
         })?;
         return Ok(OpenFile::new(FileObject::Video, flags));
     }
-    if let Some(rel) = strip_data_path(abs_path) {
-        return open_data(rel, abs_path, flags);
-    }
-    let mut guard = VFS.lock();
-    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-
-    match mount {
-        MountPoint::Proc => open_proc(vfs, sub, abs_path, flags),
-        MountPoint::Sys => open_sys(sub, abs_path, flags),
-        MountPoint::Dev => open_dev(vfs, sub, abs_path, flags),
-        MountPoint::Root | MountPoint::Run => {
-            let fs = vfs.memfs_mut(mount).ok_or(-errno::ENOENT)?;
-            let create = (flags & open_flags::O_CREAT) != 0;
-            let excl = (flags & open_flags::O_EXCL) != 0;
-            let trunc = (flags & open_flags::O_TRUNC) != 0;
-            let want_dir = (flags & open_flags::O_DIRECTORY) != 0;
-
-            let ino = match fs.lookup(sub) {
-                Ok(existing) => {
-                    if create && excl {
-                        return Err(-errno::EEXIST);
-                    }
-                    existing
-                }
-                Err(e) if e == -errno::ENOENT && create => {
-                    fs.create_file(sub, mode & 0o777, false)?
-                }
-                Err(err) => return Err(err),
-            };
-            let stat = fs.stat(ino)?;
-            let cred = sched::current_cred();
-            if cred.euid != 0 {
-                let acc = flags & open_flags::O_ACCMODE;
-                let want_read = acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR;
-                let want_write = acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR || trunc;
-                if !cred.can_access(
-                    stat.st_uid,
-                    stat.st_gid,
-                    stat.st_mode,
-                    want_read,
-                    want_write,
-                    false,
-                ) {
-                    return Err(-errno::EACCES);
-                }
-            }
-            let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
-            if want_dir && !kind_is_dir {
-                return Err(-errno::ENOTDIR);
-            }
-            if kind_is_dir {
-                let entries = fs.readdir(ino)?;
-                return Ok(OpenFile::new(
-                    FileObject::Dir {
-                        entries,
-                        index: 0,
-                        stat,
-                        abs_path: abs_path.to_string(),
-                    },
-                    flags,
-                ));
-            }
-            if let Some(InodeKind::CharDev { major, minor }) = fs.inode(ino).map(|i| &i.kind) {
-                return match (*major, *minor) {
-                    (5, 1) => Ok(OpenFile::new(FileObject::Console, flags)),
-                    (1, 3) => Ok(OpenFile::new(FileObject::Null, flags)),
-                    _ => Err(-errno::ENOENT),
-                };
-            }
-            if trunc {
-                fs.truncate(ino, 0)?;
-            }
-            let offset = if (flags & open_flags::O_APPEND) != 0 {
-                usize::try_from(fs.stat(ino)?.st_size.max(0)).unwrap_or(0)
-            } else {
-                0
-            };
-            fs.retain(ino);
-            Ok(OpenFile::new(
-                FileObject::MemFile { mount, ino, offset },
-                flags,
-            ))
-        }
-    }
+    Err(-errno::ENOENT)
 }
 
-fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+fn open_mem(
+    fs: &mut MemFs,
+    mount: FsId,
+    ino: InodeId,
+    location: &Loc,
+    flags: u32,
+) -> Result<Arc<OpenFile>, i64> {
+    let trunc = flags & open_flags::O_TRUNC != 0;
+    let want_dir = flags & open_flags::O_DIRECTORY != 0;
+    let stat = fs.stat(ino)?;
+    let cred = sched::current_cred();
+    if cred.euid != 0 {
+        let acc = flags & open_flags::O_ACCMODE;
+        let want_read = acc == open_flags::O_RDONLY || acc == open_flags::O_RDWR;
+        let want_write = acc == open_flags::O_WRONLY || acc == open_flags::O_RDWR || trunc;
+        if !cred.can_access(
+            stat.st_uid,
+            stat.st_gid,
+            stat.st_mode,
+            want_read,
+            want_write,
+            false,
+        ) {
+            return Err(-errno::EACCES);
+        }
+    }
+    let kind_is_dir = matches!(fs.inode(ino).map(|i| &i.kind), Some(InodeKind::Dir(_)));
+    if want_dir && !kind_is_dir {
+        return Err(-errno::ENOTDIR);
+    }
+    if kind_is_dir {
+        let entries = fs.readdir(ino)?;
+        fs.retain(ino);
+        return Ok(OpenFile::new(
+            FileObject::Dir {
+                entries,
+                index: 0,
+                stat,
+                location: location.clone(),
+                backing: DirBacking::MemFs(mount, ino),
+            },
+            flags,
+        ));
+    }
+    if let Some(InodeKind::CharDev { major, minor }) = fs.inode(ino).map(|i| &i.kind) {
+        return match (*major, *minor) {
+            (5, 1) => Ok(OpenFile::new(FileObject::Console, flags)),
+            (1, 3) => Ok(OpenFile::new(FileObject::Null, flags)),
+            _ => Err(-errno::ENOENT),
+        };
+    }
+    if trunc {
+        fs.truncate(ino, 0)?;
+    }
+    let offset = if (flags & open_flags::O_APPEND) != 0 {
+        usize::try_from(fs.stat(ino)?.st_size.max(0)).unwrap_or(0)
+    } else {
+        0
+    };
+    fs.retain(ino);
+    Ok(OpenFile::new(
+        FileObject::MemFile { mount, ino, offset },
+        flags,
+    ))
+}
+
+fn open_data(rel_path: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>, i64> {
     let create = (flags & open_flags::O_CREAT) != 0;
     let excl = (flags & open_flags::O_EXCL) != 0;
     let trunc = (flags & open_flags::O_TRUNC) != 0;
@@ -654,7 +1022,8 @@ fn open_data(rel_path: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>
                 entries,
                 index: 0,
                 stat,
-                abs_path: abs_path.to_string(),
+                location: location.clone(),
+                backing: DirBacking::Data,
             },
             flags,
         ));
@@ -688,751 +1057,58 @@ fn synthetic_stat(ino: u64, dev: u64, mode: u32, size: usize) -> Stat {
     }
 }
 
-fn generate_proc_bytes(vfs: &VfsState, sub: &str) -> Option<Vec<u8>> {
-    match sub {
-        "/cmdline" => Some(format!("{}\n", vfs.bootargs).into_bytes()),
-        "/version" => Some(format!("{KERNEL_VERSION}\n").into_bytes()),
-        "/cpuinfo" => {
-            let mut out = String::new();
-            let count = arch::smp::online_count().max(1);
-            for cpu in 0..count {
-                let _ = write!(
-                    out,
-                    "processor\t: {cpu}\nBogoMIPS\t: 125.00\nFeatures\t: fp asimd evtstrm crc32 cpuid\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\nCPU revision\t: 4\n\n"
-                );
-            }
-            Some(out.into_bytes())
-        }
-        "/meminfo" => {
-            let (total, free) = mm::memory_bytes();
-            let total_kb = total / 1024;
-            let free_kb = free / 1024;
-            Some(
-                format!(
-                    "MemTotal:       {total_kb:>8} kB\nMemFree:        {free_kb:>8} kB\nMemAvailable:   {free_kb:>8} kB\n"
-                )
-                .into_bytes(),
-            )
-        }
-        "/stat" => {
-            let total_ticks: u64 = (0..arch::smp::online_count().max(1))
-                .map(|c| arch::smp::cpu(c).timer_ticks.load(Ordering::Relaxed))
-                .sum();
-            let busy = total_ticks / 10;
-            let idle = total_ticks.saturating_sub(busy);
-            Some(format!("cpu  {busy} 0 0 {idle} 0 0 0 0 0 0\n").into_bytes())
-        }
-        "/uptime" => {
-            let ms = drivers::timer::uptime_ns() / 1_000_000;
-            let secs = ms / 1000;
-            let centis = (ms % 1000) / 10;
-            Some(format!("{secs}.{centis:02} {secs}.{centis:02}\n").into_bytes())
-        }
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn open_proc(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
-    if sub == "/" {
-        let entries = Vec::from([
-            DirEntry {
-                ino: 1,
-                name: ".".into(),
-                kind: d_type::DT_DIR,
-            },
-            DirEntry {
-                ino: 1,
-                name: "..".into(),
-                kind: d_type::DT_DIR,
-            },
-            DirEntry {
-                ino: 2,
-                name: "cmdline".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 3,
-                name: "version".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 4,
-                name: "cpuinfo".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 5,
-                name: "meminfo".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 6,
-                name: "stat".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 7,
-                name: "uptime".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 8,
-                name: "net".into(),
-                kind: d_type::DT_DIR,
-            },
-            DirEntry {
-                ino: 11,
-                name: "audio".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 12,
-                name: "storage".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 13,
-                name: "wifi".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 16,
-                name: "thermal".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 17,
-                name: "gpio".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 18,
-                name: "i2c".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 19,
-                name: "spi".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 20,
-                name: "bluetooth".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 21,
-                name: "usb".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 22,
-                name: "v3d".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 23,
-                name: "camera".into(),
-                kind: d_type::DT_REG,
-            },
-            DirEntry {
-                ino: 24,
-                name: "vmstat".into(),
-                kind: d_type::DT_REG,
-            },
-        ]);
-        return Ok(OpenFile::new(
-            FileObject::Dir {
-                entries,
-                index: 0,
-                stat: synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
-            },
-            flags,
-        ));
-    }
-    if sub == "/net" {
-        let entries = Vec::from([
-            DirEntry {
-                ino: 8,
-                name: ".".into(),
-                kind: d_type::DT_DIR,
-            },
-            DirEntry {
-                ino: 1,
-                name: "..".into(),
-                kind: d_type::DT_DIR,
-            },
-            DirEntry {
-                ino: 9,
-                name: "ip".into(),
-                kind: d_type::DT_REG,
-            },
-        ]);
-        return Ok(OpenFile::new(
-            FileObject::Dir {
-                entries,
-                index: 0,
-                stat: synthetic_stat(8, 3, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
-            },
-            flags,
-        ));
-    }
-    if sub == "/net/ip" {
-        let data = net::status_text().into_bytes();
-        let stat = synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/audio" {
-        let data = drivers::audio::status_text().into_bytes();
-        let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/storage" {
-        let data = drivers::sdhost::status_text().into_bytes();
-        let stat = synthetic_stat(12, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/thermal" {
-        let data = drivers::thermal::status_text().into_bytes();
-        let stat = synthetic_stat(16, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/gpio" {
-        let data = drivers::gpio::status_text().into_bytes();
-        let stat = synthetic_stat(17, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/i2c" {
-        let data = drivers::i2c::status_text().into_bytes();
-        let stat = synthetic_stat(18, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/spi" {
-        let data = drivers::spi::status_text().into_bytes();
-        let stat = synthetic_stat(19, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/bluetooth" {
-        let data = drivers::bt_hci::status_text().into_bytes();
-        let stat = synthetic_stat(20, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/usb" {
-        let data = drivers::usb_storage::usb_status_text().into_bytes();
-        let stat = synthetic_stat(21, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/v3d" {
-        let data = drivers::v3d::status_text().into_bytes();
-        let stat = synthetic_stat(22, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/camera" {
-        let data = drivers::camera::status_text().into_bytes();
-        let stat = synthetic_stat(23, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    if sub == "/vmstat" {
-        let data = crate::mm::vmstat_text().into_bytes();
-        let stat = synthetic_stat(24, 3, file_mode::S_IFREG | 0o444, data.len());
-        return Ok(OpenFile::new(
-            FileObject::SyntheticFile {
-                data,
-                offset: 0,
-                stat,
-            },
-            flags,
-        ));
-    }
-    let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
-    let stat = synthetic_stat(10, 3, file_mode::S_IFREG | 0o444, data.len());
-    Ok(OpenFile::new(
-        FileObject::SyntheticFile {
-            data,
-            offset: 0,
-            stat,
-        },
-        flags,
-    ))
-}
-
-fn open_sys(sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
-    let net_entries: &[(&str, u8)] = match (net::has_eth0(), net::has_wlan0()) {
-        (true, true) => &[
-            ("lo", d_type::DT_DIR),
-            ("eth0", d_type::DT_DIR),
-            ("wlan0", d_type::DT_DIR),
-        ],
-        (true, false) => &[("lo", d_type::DT_DIR), ("eth0", d_type::DT_DIR)],
-        (false, true) => &[("lo", d_type::DT_DIR), ("wlan0", d_type::DT_DIR)],
-        (false, false) => &[("lo", d_type::DT_DIR)],
-    };
-    let class_entries: &[(&str, u8)] = if drivers::hid::is_enabled() {
-        &[
-            ("thermal", d_type::DT_DIR),
-            ("net", d_type::DT_DIR),
-            ("input", d_type::DT_DIR),
-        ]
-    } else {
-        &[("thermal", d_type::DT_DIR), ("net", d_type::DT_DIR)]
-    };
-    let dir_entries: Option<&[(&str, u8)]> = match sub {
-        "/" => Some(&[("class", d_type::DT_DIR)]),
-        "/class" => Some(class_entries),
-        "/class/net" => Some(net_entries),
-        "/class/net/lo" => Some(&[]),
-        "/class/net/eth0" if net::has_eth0() => Some(&[]),
-        "/class/net/wlan0" if net::has_wlan0() => Some(&[]),
-        "/class/input" if drivers::hid::is_enabled() => {
-            Some(&[("event0", d_type::DT_DIR), ("event1", d_type::DT_DIR)])
-        }
-        "/class/input/event0" | "/class/input/event1" if drivers::hid::is_enabled() => {
-            Some(&[("device", d_type::DT_DIR)])
-        }
-        "/class/input/event0/device" | "/class/input/event1/device"
-            if drivers::hid::is_enabled() =>
-        {
-            Some(&[("name", d_type::DT_REG)])
-        }
-        "/class/thermal" => Some(&[("thermal_zone0", d_type::DT_DIR)]),
-        "/class/thermal/thermal_zone0" => {
-            Some(&[("type", d_type::DT_REG), ("temp", d_type::DT_REG)])
-        }
-        _ => None,
-    };
-    if let Some(items) = dir_entries {
-        let mut entries = Vec::with_capacity(items.len() + 2);
-        entries.push(DirEntry {
-            ino: 1,
-            name: ".".into(),
-            kind: d_type::DT_DIR,
-        });
-        entries.push(DirEntry {
-            ino: 1,
-            name: "..".into(),
-            kind: d_type::DT_DIR,
-        });
-        for (idx, &(name, kind)) in items.iter().enumerate() {
-            entries.push(DirEntry {
-                ino: (idx + 2) as u64,
-                name: name.into(),
-                kind,
-            });
-        }
-        return Ok(OpenFile::new(
-            FileObject::Dir {
-                entries,
-                index: 0,
-                stat: synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0),
-                abs_path: abs_path.to_string(),
-            },
-            flags,
-        ));
-    }
-    let data = match sub {
-        "/class/thermal/thermal_zone0/type" => b"cpu-thermal\n".to_vec(),
-        "/class/thermal/thermal_zone0/temp" => {
-            let temp = drivers::mailbox::get_temperature_millicelsius().unwrap_or(25_000);
-            format!("{temp}\n").into_bytes()
-        }
-        "/class/input/event0/device/name" if drivers::hid::is_enabled() => {
-            format!("{}\n", drivers::hid::device_name(0).unwrap_or("keyboard")).into_bytes()
-        }
-        "/class/input/event1/device/name" if drivers::hid::is_enabled() => {
-            format!("{}\n", drivers::hid::device_name(1).unwrap_or("pointer")).into_bytes()
-        }
-        _ => return Err(-errno::ENOENT),
-    };
-    let stat = synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, data.len());
-    Ok(OpenFile::new(
-        FileObject::SyntheticFile {
-            data,
-            offset: 0,
-            stat,
-        },
-        flags,
-    ))
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Flat synthetic /dev device-node dispatch table"
-)]
-fn open_dev(vfs: &VfsState, sub: &str, abs_path: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
-    match sub {
-        "/" => {
-            let mut entries = Vec::from([
-                DirEntry {
-                    ino: 1,
-                    name: ".".into(),
-                    kind: d_type::DT_DIR,
-                },
-                DirEntry {
-                    ino: 1,
-                    name: "..".into(),
-                    kind: d_type::DT_DIR,
-                },
-                DirEntry {
-                    ino: 2,
-                    name: "null".into(),
-                    kind: d_type::DT_CHR,
-                },
-                DirEntry {
-                    ino: 3,
-                    name: "console".into(),
-                    kind: d_type::DT_CHR,
-                },
-                DirEntry {
-                    ino: 4,
-                    name: "ttyAMA0".into(),
-                    kind: d_type::DT_CHR,
-                },
-                DirEntry {
-                    ino: 5,
-                    name: "tty1".into(),
-                    kind: d_type::DT_CHR,
-                },
-                DirEntry {
-                    ino: 7,
-                    name: "ptmx".into(),
-                    kind: d_type::DT_CHR,
-                },
-                DirEntry {
-                    ino: 9,
-                    name: "input".into(),
-                    kind: d_type::DT_DIR,
-                },
-            ]);
-            if drivers::fb::info().is_some() {
-                entries.push(DirEntry {
-                    ino: 8,
-                    name: "fb0".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::audio::is_ready() {
-                entries.push(DirEntry {
-                    ino: 10,
-                    name: "audio".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::hdmi_audio::is_ready() {
-                entries.push(DirEntry {
-                    ino: 16,
-                    name: "audio-hdmi".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::cyw43::is_ready() {
-                entries.push(DirEntry {
-                    ino: 11,
-                    name: "wifi".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::mmal::is_ready() {
-                entries.push(DirEntry {
-                    ino: 12,
-                    name: "video0".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            entries.push(DirEntry {
-                ino: 13,
-                name: "gpiochip0".into(),
-                kind: d_type::DT_CHR,
-            });
-            if drivers::i2c::is_ready() {
-                entries.push(DirEntry {
-                    ino: 14,
-                    name: "i2c-1".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::spi::is_ready() {
-                entries.push(DirEntry {
-                    ino: 15,
-                    name: "spidev0.0".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::bt_hci::is_ready() {
-                entries.push(DirEntry {
-                    ino: 17,
-                    name: "hci0".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::usb_storage::is_ready() {
-                entries.push(DirEntry {
-                    ino: 18,
-                    name: "sda".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::usb_audio::is_ready() {
-                entries.push(DirEntry {
-                    ino: 19,
-                    name: "audio-usb".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::v3d::is_ready() {
-                entries.push(DirEntry {
-                    ino: 22,
-                    name: "v3d".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if drivers::camera::is_ready() {
-                entries.push(DirEntry {
-                    ino: 23,
-                    name: "camera0".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            if vfs.mounted.contains(MountedFs::DEVPTS) {
-                entries.push(DirEntry {
-                    ino: 6,
-                    name: "pts".into(),
-                    kind: d_type::DT_DIR,
-                });
-            }
-            Ok(OpenFile::new(
-                FileObject::Dir {
-                    entries,
-                    index: 0,
-                    stat: synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
-                },
-                flags,
-            ))
-        }
-        "/pts" => {
-            let mut entries = Vec::from([
-                DirEntry {
-                    ino: 6,
-                    name: ".".into(),
-                    kind: d_type::DT_DIR,
-                },
-                DirEntry {
-                    ino: 1,
-                    name: "..".into(),
-                    kind: d_type::DT_DIR,
-                },
-            ]);
-            for idx in ipc::pty::active_indices() {
-                entries.push(DirEntry {
-                    ino: 100 + u64::from(idx),
-                    name: format!("{idx}"),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            Ok(OpenFile::new(
-                FileObject::Dir {
-                    entries,
-                    index: 0,
-                    stat: synthetic_stat(6, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
-                },
-                flags,
-            ))
-        }
-        "/null" => Ok(OpenFile::new(FileObject::Null, flags)),
-        "/console" | "/ttyAMA0" => Ok(OpenFile::new(FileObject::Console, flags)),
-        "/tty1" => Ok(OpenFile::new(FileObject::Tty1, flags)),
-        "/fb0" => {
-            if drivers::fb::info().is_some() {
-                Ok(OpenFile::new(FileObject::Framebuffer { offset: 0 }, flags))
-            } else {
-                Err(-errno::ENOENT)
-            }
-        }
-        "/audio" if drivers::audio::is_ready() => {
-            drivers::audio::reset_stream();
-            Ok(OpenFile::new(FileObject::Audio, flags))
-        }
-        "/audio-hdmi" if drivers::hdmi_audio::is_ready() => {
-            Ok(OpenFile::new(FileObject::HdmiAudio, flags))
-        }
-        "/audio-usb" if drivers::usb_audio::is_ready() => {
-            Ok(OpenFile::new(FileObject::UsbAudio, flags))
-        }
-        "/wifi" if drivers::cyw43::is_ready() => Ok(OpenFile::new(FileObject::Wifi, flags)),
-        "/hci0" if drivers::bt_hci::is_ready() => Ok(OpenFile::new(FileObject::BtHci, flags)),
-        "/sda" if drivers::usb_storage::is_ready() => {
-            Ok(OpenFile::new(FileObject::UsbBlock { offset: 0 }, flags))
-        }
-        "/v3d" if drivers::v3d::is_ready() => Ok(OpenFile::new(FileObject::V3d, flags)),
-        "/camera0" if drivers::camera::is_ready() => Ok(OpenFile::new(FileObject::Camera, flags)),
-        "/gpiochip0" => Ok(OpenFile::new(FileObject::GpioChip, flags)),
-        "/i2c-1" if drivers::i2c::is_ready() => {
-            Ok(OpenFile::new(FileObject::I2c { addr: 0 }, flags))
-        }
-        "/spidev0.0" if drivers::spi::is_ready() => Ok(OpenFile::new(
-            FileObject::Spi {
-                mode: 0,
-                speed_hz: 1_000_000,
-                bits: 8,
-            },
-            flags,
-        )),
-        "/input" => {
-            let mut entries = Vec::from([
-                DirEntry {
-                    ino: 9,
-                    name: ".".into(),
-                    kind: d_type::DT_DIR,
-                },
-                DirEntry {
-                    ino: 1,
-                    name: "..".into(),
-                    kind: d_type::DT_DIR,
-                },
-            ]);
-            if drivers::hid::is_enabled() {
-                entries.push(DirEntry {
-                    ino: 20,
-                    name: "event0".into(),
-                    kind: d_type::DT_CHR,
-                });
-                entries.push(DirEntry {
-                    ino: 21,
-                    name: "event1".into(),
-                    kind: d_type::DT_CHR,
-                });
-            }
-            Ok(OpenFile::new(
-                FileObject::Dir {
-                    entries,
-                    index: 0,
-                    stat: synthetic_stat(9, 5, file_mode::S_IFDIR | 0o755, 0),
-                    abs_path: abs_path.to_string(),
-                },
-                flags,
-            ))
-        }
-        "/input/event0" if drivers::hid::is_enabled() => {
-            Ok(OpenFile::new(FileObject::Evdev { index: 0 }, flags))
-        }
-        "/input/event1" if drivers::hid::is_enabled() => {
-            Ok(OpenFile::new(FileObject::Evdev { index: 1 }, flags))
-        }
-        "/ptmx" => Ok(OpenFile::new(
-            FileObject::PtyMaster(ipc::pty::alloc_pty()),
-            flags,
-        )),
-        other => {
-            if let Some(num_str) = other.strip_prefix("/pts/")
-                && let Ok(idx) = num_str.parse::<u32>()
-            {
-                let pty = ipc::pty::open_slave(idx)?;
-                return Ok(OpenFile::new(FileObject::PtySlave(pty), flags));
-            }
-            Err(-errno::ENOENT)
-        }
-    }
-}
-
 /// Stat any normalized path (following symlinks on the final component).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-pub fn stat_path(abs_path: &str) -> Result<Stat, i64> {
-    stat_path_ex(abs_path, true)
+pub fn stat_path(path: &PathRequest) -> Result<Stat, i64> {
+    stat_path_ex(path, true)
 }
 
 /// Stat any normalized path with optional final-symlink following (`AT_SYMLINK_NOFOLLOW`).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Flat synthetic stat dispatch across Root, Run, Proc, Sys, and Dev mounts"
-)]
-pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
-    if abs_path == "/proc/self/stat" {
+pub fn stat_path_ex(path: &PathRequest, follow_links: bool) -> Result<Stat, i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, follow_links)?;
+    let fs = vfs.filesystem(&node)?;
+    if let Some(memory) = vfs.memfs(fs) {
+        return memory.stat(backend::inode(&node.vnode)?);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let volume = Arc::clone(volume);
+        drop(guard);
+        return volume.stat(ext4::node_id(&node.vnode)?);
+    }
+    let sub = backend::path(&node.vnode)?;
+    if fs == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::stat(sub);
+    }
+    if fs == PROC_FS && is_live_device(fs, sub) {
+        drop(guard);
+        return stat_live_proc(sub);
+    }
+    match fs {
+        PROC_FS if let Some(detailed) = proc::mount_table_kind(sub) => {
+            namespace::mount_table(vfs, detailed).map(|table| mount_table_stat(table.len()))
+        }
+        PROC_FS => proc::stat(&vfs.bootargs, sub),
+        SYS_FS => sys::stat(sub),
+        DEV_FS => dev::stat(sub),
+        DEVPTS_FS => dev::stat(&dev::pts_path(sub)),
+        _ => Err(-errno::ENOENT),
+    }
+}
+
+fn mount_table_stat(len: usize) -> Stat {
+    synthetic_stat(26, 3, file_mode::S_IFREG | 0o444, len)
+}
+
+fn stat_live_proc(sub: &str) -> Result<Stat, i64> {
+    if sub == "/self/stat" {
         let data = sched::current_proc_stat();
         return Ok(synthetic_stat(
             11,
@@ -1441,7 +1117,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/wifi" {
+    if sub == "/wifi" {
         let data = drivers::cyw43::status_text();
         return Ok(synthetic_stat(
             13,
@@ -1450,7 +1126,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/vchiq" {
+    if sub == "/vchiq" {
         let data = drivers::vchiq::proc_status();
         return Ok(synthetic_stat(
             14,
@@ -1459,7 +1135,7 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if abs_path == "/proc/video" {
+    if sub == "/video" {
         let data = drivers::mmal::proc_status();
         return Ok(synthetic_stat(
             15,
@@ -1468,414 +1144,238 @@ pub fn stat_path_ex(abs_path: &str, follow_links: bool) -> Result<Stat, i64> {
             data.len(),
         ));
     }
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::stat(rel);
-    }
-    let guard = VFS.lock();
-    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    match mount {
-        MountPoint::Root | MountPoint::Run => {
-            let fs = vfs.memfs(mount).ok_or(-errno::ENOENT)?;
-            let ino = if follow_links {
-                fs.lookup(sub)?
-            } else {
-                fs.lookup_nofollow(sub)?
-            };
-            fs.stat(ino)
-        }
-        MountPoint::Proc => {
-            if sub == "/" || sub == "/net" || sub == "/self" {
-                Ok(synthetic_stat(1, 3, file_mode::S_IFDIR | 0o555, 0))
-            } else if sub == "/self/exe" {
-                Ok(synthetic_stat(8, 3, file_mode::S_IFLNK | 0o777, 16))
-            } else if sub == "/net/ip" {
-                let data = net::status_text();
-                Ok(synthetic_stat(9, 3, file_mode::S_IFREG | 0o444, data.len()))
-            } else if sub == "/audio" {
-                let data = drivers::audio::status_text();
-                Ok(synthetic_stat(
-                    11,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/storage" {
-                let data = drivers::sdhost::status_text();
-                Ok(synthetic_stat(
-                    12,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/thermal" {
-                let data = drivers::thermal::status_text();
-                Ok(synthetic_stat(
-                    16,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/gpio" {
-                let data = drivers::gpio::status_text();
-                Ok(synthetic_stat(
-                    17,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/i2c" {
-                let data = drivers::i2c::status_text();
-                Ok(synthetic_stat(
-                    18,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/spi" {
-                let data = drivers::spi::status_text();
-                Ok(synthetic_stat(
-                    19,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/bluetooth" {
-                let data = drivers::bt_hci::status_text();
-                Ok(synthetic_stat(
-                    20,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/usb" {
-                let data = drivers::usb_storage::usb_status_text();
-                Ok(synthetic_stat(
-                    21,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/v3d" {
-                let data = drivers::v3d::status_text();
-                Ok(synthetic_stat(
-                    22,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/camera" {
-                let data = drivers::camera::status_text();
-                Ok(synthetic_stat(
-                    23,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else if sub == "/vmstat" {
-                let data = crate::mm::vmstat_text();
-                Ok(synthetic_stat(
-                    24,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            } else {
-                let data = generate_proc_bytes(vfs, sub).ok_or(-errno::ENOENT)?;
-                Ok(synthetic_stat(
-                    10,
-                    3,
-                    file_mode::S_IFREG | 0o444,
-                    data.len(),
-                ))
-            }
-        }
-        MountPoint::Sys => match sub {
-            "/"
-            | "/class"
-            | "/class/net"
-            | "/class/net/lo"
-            | "/class/thermal"
-            | "/class/thermal/thermal_zone0" => {
-                Ok(synthetic_stat(1, 4, file_mode::S_IFDIR | 0o555, 0))
-            }
-            "/class/net/eth0" if net::has_eth0() => {
-                Ok(synthetic_stat(2, 4, file_mode::S_IFDIR | 0o555, 0))
-            }
-            "/class/net/wlan0" if net::has_wlan0() => {
-                Ok(synthetic_stat(4, 4, file_mode::S_IFDIR | 0o555, 0))
-            }
-            "/class/input"
-            | "/class/input/event0"
-            | "/class/input/event1"
-            | "/class/input/event0/device"
-            | "/class/input/event1/device"
-                if drivers::hid::is_enabled() =>
-            {
-                Ok(synthetic_stat(3, 4, file_mode::S_IFDIR | 0o555, 0))
-            }
-            "/class/input/event0/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
-                22,
-                4,
-                file_mode::S_IFREG | 0o444,
-                drivers::hid::device_name(0).map_or(0, |s| s.len() + 1),
-            )),
-            "/class/input/event1/device/name" if drivers::hid::is_enabled() => Ok(synthetic_stat(
-                23,
-                4,
-                file_mode::S_IFREG | 0o444,
-                drivers::hid::device_name(1).map_or(0, |s| s.len() + 1),
-            )),
-            "/class/thermal/thermal_zone0/type" => {
-                Ok(synthetic_stat(20, 4, file_mode::S_IFREG | 0o444, 12))
-            }
-            "/class/thermal/thermal_zone0/temp" => {
-                Ok(synthetic_stat(21, 4, file_mode::S_IFREG | 0o444, 6))
-            }
-            _ => Err(-errno::ENOENT),
-        },
-        MountPoint::Dev => match sub {
-            "/" | "/pts" | "/input" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
-            "/null" | "/console" | "/ttyAMA0" | "/tty1" | "/ptmx" => {
-                Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
-            }
-            "/fb0" if drivers::fb::info().is_some() => {
-                let mut st = synthetic_stat(8, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = 29 << 8;
-                Ok(st)
-            }
-            "/audio" if drivers::audio::is_ready() => {
-                let mut st = synthetic_stat(10, 5, file_mode::S_IFCHR | 0o666, 0);
-                st.st_rdev = (14 << 8) | 4;
-                Ok(st)
-            }
-            "/audio-hdmi" if drivers::hdmi_audio::is_ready() => {
-                let mut st = synthetic_stat(16, 5, file_mode::S_IFCHR | 0o666, 0);
-                st.st_rdev = (14 << 8) | 5;
-                Ok(st)
-            }
-            "/wifi" if drivers::cyw43::is_ready() => {
-                let mut st = synthetic_stat(11, 5, file_mode::S_IFCHR | 0o600, 0);
-                st.st_rdev = (10 << 8) | 0xc8;
-                Ok(st)
-            }
-            "/video0" if drivers::mmal::is_ready() => {
-                let mut st = synthetic_stat(12, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = 81 << 8;
-                Ok(st)
-            }
-            "/gpiochip0" => {
-                let mut st = synthetic_stat(13, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = 254 << 8;
-                Ok(st)
-            }
-            "/i2c-1" if drivers::i2c::is_ready() => {
-                let mut st = synthetic_stat(14, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = (89 << 8) | 1;
-                Ok(st)
-            }
-            "/spidev0.0" if drivers::spi::is_ready() => {
-                let mut st = synthetic_stat(15, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = 153 << 8;
-                Ok(st)
-            }
-            "/hci0" if drivers::bt_hci::is_ready() => {
-                let mut st = synthetic_stat(17, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = (10 << 8) | 0xc9;
-                Ok(st)
-            }
-            "/sda" if drivers::usb_storage::is_ready() => {
-                let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
-                let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
-                st.st_rdev = 8 << 8;
-                Ok(st)
-            }
-            "/audio-usb" if drivers::usb_audio::is_ready() => {
-                let mut st = synthetic_stat(19, 5, file_mode::S_IFCHR | 0o666, 0);
-                st.st_rdev = (14 << 8) | 6;
-                Ok(st)
-            }
-            "/v3d" if drivers::v3d::is_ready() => {
-                let mut st = synthetic_stat(22, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = 226 << 8;
-                Ok(st)
-            }
-            "/camera0" if drivers::camera::is_ready() => {
-                let mut st = synthetic_stat(23, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = (81 << 8) | 1;
-                Ok(st)
-            }
-            "/input/event0" if drivers::hid::is_enabled() => {
-                let mut st = synthetic_stat(20, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = (13 << 8) | 0x40;
-                Ok(st)
-            }
-            "/input/event1" if drivers::hid::is_enabled() => {
-                let mut st = synthetic_stat(21, 5, file_mode::S_IFCHR | 0o660, 0);
-                st.st_rdev = (13 << 8) | 0x41;
-                Ok(st)
-            }
-            other => {
-                if let Some(num_str) = other.strip_prefix("/pts/")
-                    && let Ok(idx) = num_str.parse::<u32>()
-                    && ipc::pty::exists(idx)
-                {
-                    let mut st =
-                        synthetic_stat(100 + u64::from(idx), 5, file_mode::S_IFCHR | 0o620, 0);
-                    st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
-                    return Ok(st);
-                }
-                Err(-errno::ENOENT)
-            }
-        },
-    }
+    Err(-errno::ENOENT)
 }
 
 /// Read symbolic link target from rootfs or `/run`.
 ///
 /// # Errors
 /// Returns `-ENOENT` or `-EINVAL`.
-pub fn readlink_path(abs_path: &str) -> Result<String, i64> {
+pub fn readlink_path(path: &PathRequest) -> Result<String, i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    let fs = vfs.memfs(mount).ok_or(-errno::EINVAL)?;
-    fs.readlink(sub)
+    let node = vfs.resolve(path, false)?;
+    let fs = vfs.filesystem(&node)?;
+    if fs == PROC_FS
+        && let Some(pid) = proc::root_link_pid(backend::path(&node.vnode)?)
+    {
+        let root = sched::task_root(pid).ok_or(-errno::ENOENT)?;
+        if path.root.as_ref().map(|task_root| &task_root.location) == Some(&root.location) {
+            return Ok("/".into());
+        }
+        return vfs.mounts.path_of(&root.location, &mut vfs.query());
+    }
+    vfs.query().readlink(fs, &node.vnode)
 }
 
-/// Create a symbolic link at normalized `abs_path`.
+/// Create a symbolic link at a requested path.
 ///
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
-pub fn symlink_path(abs_path: &str, target: &str) -> Result<(), i64> {
+pub fn symlink_path(path: &PathRequest, target: &str) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (parent, mount, sub) = vfs.entry(path)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.symlink(ext4::node_id(&parent.vnode)?, &sub, target);
+    }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.create_symlink(sub, target).map(|_| ())
+    let ino = fs.create_symlink(&sub, target)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
 /// Rename/move an entry within the same mount (`renameat` / `renameat2`).
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EINVAL`, or `-EACCES`.
-pub fn rename_path(old_abs: &str, new_abs: &str) -> Result<(), i64> {
-    if let (Some(old_rel), Some(new_rel)) = (strip_data_path(old_abs), strip_data_path(new_abs)) {
-        return drivers::sdhost::rename(old_rel, new_rel);
-    }
-    if strip_data_path(old_abs).is_some() || strip_data_path(new_abs).is_some() {
-        return Err(-errno::EINVAL);
-    }
+pub fn rename_path(old_path: &PathRequest, new_path: &PathRequest, flags: u64) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (old_m, old_sub) = vfs.classify(old_abs);
-    let (new_m, new_sub) = vfs.classify(new_abs);
-    if old_m != new_m {
-        return Err(-errno::EINVAL);
+    let (old_parent, fs, old_sub) = vfs.entry(old_path)?;
+    let (new_parent, _, new_sub) = vfs.entry(new_path)?;
+    if old_parent.mount != new_parent.mount {
+        return Err(-errno::EXDEV);
     }
-    let fs = vfs.memfs_mut(old_m).ok_or(-errno::EACCES)?;
-    fs.rename(old_sub, new_sub)
+    if fs == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::rename(&old_sub, &new_sub, flags);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        return volume.rename(
+            (ext4::node_id(&old_parent.vnode)?, &old_sub),
+            (ext4::node_id(&new_parent.vnode)?, &new_sub),
+            flags,
+        );
+    }
+    let fs = vfs.memfs_mut(fs).ok_or(-errno::EACCES)?;
+    fs.rename_with_flags(&old_sub, &new_sub, flags)
 }
 
 /// Return `StatFs` for a normalized path (reports 64 MiB bounded `/run` capacity).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the VFS is uninitialized.
-pub fn statfs_path(abs_path: &str) -> Result<StatFs, i64> {
-    if strip_data_path(abs_path).is_some() {
-        return Ok(drivers::sdhost::statfs());
-    }
+pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
     let guard = VFS.lock();
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
-    let (mount, _) = vfs.classify(abs_path);
-    match mount {
-        MountPoint::Run => Ok(vfs.run.statfs()),
-        MountPoint::Root => Ok(vfs.root.statfs()),
-        MountPoint::Proc => Ok(StatFs {
-            f_type: PROC_MAGIC,
-            f_bsize: 4096,
-            f_frsize: 4096,
-            f_namelen: 255,
-            ..StatFs::default()
-        }),
-        MountPoint::Sys | MountPoint::Dev => Ok(StatFs {
-            f_type: SYSFS_MAGIC,
-            f_bsize: 4096,
-            f_frsize: 4096,
-            f_namelen: 255,
-            ..StatFs::default()
-        }),
+    let node = vfs.resolve(path, true)?;
+    let mount = vfs.filesystem(&node)?;
+    if let Some(memory) = vfs.memfs(mount) {
+        return Ok(memory.statfs());
     }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return Ok(volume.fs.lock().statfs());
+    }
+    if mount == DATA_FS {
+        drop(guard);
+        return Ok(drivers::sdhost::statfs());
+    }
+    Ok(StatFs {
+        f_type: if mount == PROC_FS {
+            PROC_MAGIC
+        } else {
+            SYSFS_MAGIC
+        },
+        f_bsize: 4096,
+        f_frsize: 4096,
+        f_namelen: 255,
+        ..StatFs::default()
+    })
 }
 
-/// Create a directory at normalized `abs_path`.
+/// Create a directory at a requested path.
 ///
 /// # Errors
 /// Returns `-EEXIST`, `-ENOENT`, or `-EACCES`.
-pub fn mkdir_path(abs_path: &str, mode: u32) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::mkdir(rel);
-    }
+pub fn mkdir_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
-    if mount == MountPoint::Dev && sub == "/pts" {
+    let (parent, mount, sub) = match vfs.entry(path) {
+        Err(e) if e == -errno::EROFS && vfs.resolve(path, false).is_ok() => {
+            // mkdir(2) reports EEXIST for an existing entry on a read-only
+            // mount. create_dir_all relies on this for mountpoint setup.
+            return Err(-errno::EEXIST);
+        }
+        result => result?,
+    };
+    if mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::mkdir(&sub);
+    }
+    if mount == DEV_FS && sub == "/pts" {
         return Ok(());
     }
+    let mode = mode & !sched::current_umask();
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.mkdir(ext4::node_id(&parent.vnode)?, &sub, mode);
+    }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.mkdir(sub, mode).map(|_| ())
+    let ino = fs.mkdir(&sub, mode)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
 }
 
-/// Create a Unix socket node at normalized `abs_path`.
+/// Create a Unix socket node at a requested path.
 ///
 /// # Errors
 /// Returns `-EADDRINUSE`, `-ENOENT`, or `-EACCES`.
 pub fn create_socket_node(abs_path: &str) -> Result<(), i64> {
+    let path = &PathRequest::absolute(abs_path);
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (_, mount, sub) = vfs.entry(path)?;
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    match fs.create_socket(sub, 0o700) {
-        Ok(_) => Ok(()),
+    match fs.create_socket(&sub, 0o700) {
+        Ok(ino) => {
+            let cred = sched::current_cred();
+            fs.set_created_owner(ino, cred.euid, cred.egid);
+            Ok(())
+        }
         Err(e) if e == -errno::EEXIST => Err(-errno::EADDRINUSE),
         Err(err) => Err(err),
     }
 }
 
-/// Unlink a file, socket, or empty directory at normalized `abs_path`.
+/// Unlink a file, socket, or empty directory at a requested path.
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, or `-ENOTEMPTY`.
-pub fn unlink_path(abs_path: &str, rmdir: bool) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        return drivers::sdhost::unlink(rel, rmdir);
-    }
+pub fn unlink_path(path: &PathRequest, rmdir: bool) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let (parent, mount, sub) = vfs.entry(path)?;
+    if mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::unlink(&sub, rmdir);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.unlink(ext4::node_id(&parent.vnode)?, &sub, rmdir);
+    }
+    let socket_path = if rmdir {
+        None
+    } else {
+        let name = sub.rsplit('/').next().ok_or(-errno::EINVAL)?;
+        let directory = vfs.mounts.path_of(&parent, &mut vfs.query())?;
+        Some(backend::child_path(&directory, name))
+    };
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
-    fs.unlink(sub, rmdir)?;
-    if !rmdir {
-        ipc::unregister_unix_path(abs_path);
+    fs.unlink(&sub, rmdir)?;
+    if let Some(socket_path) = socket_path {
+        ipc::unregister_unix_path(&socket_path);
     }
     Ok(())
+}
+
+/// Update permissions of an open memory file using its inode identity.
+///
+/// # Errors
+/// Returns an error for unsupported file types or missing filesystem state.
+pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
+    let object = file.object.lock();
+    match &*object {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::MemFs(mount, ino),
+            ..
+        } => {
+            let mut guard = VFS.lock();
+            let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+            file.require_writable(vfs)?;
+            let fs = vfs.memfs_mut(*mount).ok_or(-errno::ENOENT)?;
+            fs.chmod(*ino, mode, &sched::current_cred())
+        }
+        FileObject::Ext4File { volume, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, ino),
+            ..
+        } => {
+            file.require_backing_writable()?;
+            volume.chmod(*ino, mode)
+        }
+        FileObject::FatFile { .. } => file.require_backing_writable(),
+        // FAT32 (/data) and synthetic directories have no mutable POSIX mode bits.
+        _ => Err(-errno::EINVAL),
+    }
 }
 
 /// Update permissions on a normalized path (`fchmodat`).
 ///
 /// # Errors
 /// Returns `-ENOENT` if the path does not exist.
-pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
-    if let Some(rel) = strip_data_path(abs_path) {
-        let _ = drivers::sdhost::stat(rel)?;
-        return Ok(());
-    }
+pub fn chmod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (mount, sub) = vfs.classify(abs_path);
+    let node = vfs.resolve(path, true)?;
+    vfs.require_writable(node.mount)?;
+    let mount = vfs.filesystem(&node)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.chmod(ext4::node_id(&node.vnode)?, mode);
+    }
     if let Some(fs) = vfs.memfs_mut(mount) {
-        let ino = fs.lookup(sub)?;
-        fs.chmod(ino, mode);
+        fs.chmod(backend::inode(&node.vnode)?, mode, &sched::current_cred())?;
     }
     Ok(())
 }
@@ -1885,6 +1385,9 @@ pub fn chmod_path(abs_path: &str, mode: u32) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EBADF`.
 pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
     let fat_path = {
         let guard = file.object.lock();
         if let FileObject::FatFile { rel_path, .. } = &*guard {
@@ -1903,7 +1406,14 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.read_at(*ino, offset, dst)
         }
+        FileObject::Ext4File { volume, ino, .. } => {
+            if file.status_flags.lock().get() & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                return Err(-errno::EBADF);
+            }
+            volume.read(*ino, offset, dst)
+        }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
+        FileObject::SdBlock { minor, .. } => drivers::sdhost::read_at(*minor, offset, dst),
         FileObject::SyntheticFile { data, .. } => {
             if offset >= data.len() {
                 return Ok(0);
@@ -1930,16 +1440,26 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
         }
     };
     if let Some(rel) = fat_path {
+        file.require_backing_writable()?;
         return drivers::sdhost::write_file(&rel, offset, src);
     }
     match &*file.object.lock() {
+        FileObject::Ext4File { volume, ino, .. } => {
+            let flags = ext4_write_flags(file)?;
+            file.require_backing_writable()?;
+            volume
+                .write(*ino, offset, src, flags)
+                .map(|(_, count)| count)
+        }
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+            file.require_writable(vfs)?;
             let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
             fs.write_at(*ino, offset, src)
         }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::write_at(offset, src)),
+        FileObject::SdBlock { .. } => Err(-errno::EBADF),
         _ => Err(-errno::ESPIPE),
     }
 }
@@ -1958,12 +1478,19 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
         }
     };
     if let Some(rel) = fat_path {
+        file.require_backing_writable()?;
         return drivers::sdhost::truncate_file(&rel, len);
     }
     match &*file.object.lock() {
+        FileObject::Ext4File { volume, ino, .. } => {
+            ext4_write_flags(file)?;
+            file.require_backing_writable()?;
+            volume.truncate(*ino, len)
+        }
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+            file.require_writable(vfs)?;
             let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
             fs.truncate(*ino, len)
         }
@@ -1976,6 +1503,9 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EINVAL`.
 pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
     let fat_info = {
         let guard = file.object.lock();
         if let FileObject::FatFile {
@@ -2021,9 +1551,22 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
                 usize::try_from(fs.stat(*ino)?.st_size.max(0)).unwrap_or(0),
             )
         }
+        FileObject::Ext4File {
+            volume,
+            ino,
+            offset: off,
+        } => (
+            *off,
+            usize::try_from(volume.stat(*ino)?.st_size).map_err(|_| -errno::EFBIG)?,
+        ),
         FileObject::Framebuffer { offset: off } => {
             (*off, drivers::fb::info().map_or(0, |f| f.size))
         }
+        FileObject::SdBlock { minor, offset: off } => (
+            *off,
+            usize::try_from(drivers::sdhost::geometry(*minor).ok_or(-errno::ENODEV)? * 512)
+                .map_err(|_| -errno::EIO)?,
+        ),
         FileObject::UsbBlock { offset: off } => (
             *off,
             usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX),
@@ -2046,7 +1589,9 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
     let next_usize = usize::try_from(next).map_err(|_| -errno::EINVAL)?;
     match &mut *obj {
         FileObject::MemFile { offset: off, .. }
+        | FileObject::Ext4File { offset: off, .. }
         | FileObject::SyntheticFile { offset: off, .. }
+        | FileObject::SdBlock { offset: off, .. }
         | FileObject::UsbBlock { offset: off }
         | FileObject::Framebuffer { offset: off } => {
             *off = next_usize;
@@ -2125,6 +1670,7 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = 226 << 8;
             Ok(st)
         }
+        FileObject::SdBlock { minor, .. } => sd::stat_device(*minor),
         FileObject::UsbBlock { .. } => {
             let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
             let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
@@ -2151,12 +1697,21 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (13 << 8) | (64 + u64::from(*index));
             Ok(st)
         }
-        FileObject::MemFile { mount, ino, .. } => {
+        FileObject::MemFile { mount, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::MemFs(mount, ino),
+            ..
+        } => {
             let guard = VFS.lock();
             let vfs = guard.as_ref().ok_or(-errno::EBADF)?;
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.stat(*ino)
         }
+        FileObject::Ext4File { volume, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, ino),
+            ..
+        } => volume.stat(*ino),
         FileObject::SyntheticFile { stat, .. } | FileObject::Dir { stat, .. } => Ok(*stat),
         FileObject::PipeRead(_) | FileObject::PipeWrite(_) => {
             Ok(synthetic_stat(100, 6, file_mode::S_IFIFO | 0o600, 0))
@@ -2185,6 +1740,10 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
 
 /// Check nonblocking poll readiness bits for an open descriptor (`ppoll` / `epoll`).
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatch readiness by open file type"
+)]
 pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
     enum SpinTarget {
         Inet(Arc<SpinLock<InetSocket>>),
@@ -2233,10 +1792,12 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::Camera
         | FileObject::V3d
         | FileObject::UsbBlock { .. }
+        | FileObject::SdBlock { .. }
         | FileObject::GpioChip
         | FileObject::I2c { .. }
         | FileObject::Spi { .. }
         | FileObject::MemFile { .. }
+        | FileObject::Ext4File { .. }
         | FileObject::FatFile { .. }
         | FileObject::SyntheticFile { .. }
         | FileObject::Dir { .. } => {
@@ -2333,6 +1894,9 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
         Inet(Arc<SpinLock<InetSocket>>),
         Fat(String, usize),
     }
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
     let fast = {
         let guard = file.object.lock();
         match &*guard {
@@ -2378,8 +1942,22 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             | FileObject::Video
             | FileObject::V3d
             | FileObject::GpioChip => Ok(0),
+            FileObject::Ext4File {
+                volume,
+                ino,
+                offset,
+            } => {
+                let count = volume.read(*ino, *offset, dst)?;
+                *offset += count;
+                Ok(count)
+            }
             FileObject::BtHci => drivers::bt_hci::read_hci(dst),
             FileObject::Camera => drivers::camera::read_frame(dst),
+            FileObject::SdBlock { minor, offset } => {
+                let count = drivers::sdhost::read_at(*minor, *offset, dst)?;
+                *offset += count;
+                Ok(count)
+            }
             FileObject::UsbBlock { offset } => {
                 let n = drivers::usb_storage::read_at(*offset, dst)?;
                 *offset += n;
@@ -2494,6 +2072,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FastWrite::Video => drivers::mmal::write_h264(src).map_err(|_| -errno::EIO),
             FastWrite::Inet(sock) => sock.lock().try_send(src, None),
             FastWrite::Fat(rel, off) => {
+                file.require_backing_writable()?;
                 let n = drivers::sdhost::write_file(&rel, off, src)?;
                 if let FileObject::FatFile { offset, .. } = &mut *file.object.lock() {
                     *offset += n;
@@ -2555,15 +2134,28 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
+            FileObject::Ext4File {
+                volume,
+                ino,
+                offset,
+            } => {
+                let flags = ext4_write_flags(file)?;
+                file.require_backing_writable()?;
+                let (start, count) = volume.write(*ino, *offset, src, flags)?;
+                *offset = start + count;
+                Ok(count)
+            }
             FileObject::MemFile { mount, ino, offset } => {
                 let mut guard = VFS.lock();
                 let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
+                file.require_writable(vfs)?;
                 let fs = vfs.memfs_mut(*mount).ok_or(-errno::EBADF)?;
                 let n = fs.write_at(*ino, *offset, src)?;
                 *offset += n;
                 Ok(n)
             }
-            FileObject::SyntheticFile { .. }
+            FileObject::SdBlock { .. }
+            | FileObject::SyntheticFile { .. }
             | FileObject::Dir { .. }
             | FileObject::PipeRead(_)
             | FileObject::Evdev { .. }
@@ -2590,4 +2182,113 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         file.bump_io_seq();
     }
     res
+}
+
+fn ext4_write_flags(file: &OpenFile) -> Result<u32, i64> {
+    let flags = file.status_flags.lock().get();
+    if flags & open_flags::O_PATH != 0 || flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+        Err(-errno::EBADF)
+    } else {
+        Ok(flags)
+    }
+}
+
+/// Flush pending writes on the filesystem backing an open descriptor.
+///
+/// # Errors
+/// Returns an error for an invalid descriptor or failed commit.
+pub fn sync_file(file: &OpenFile) -> Result<(), i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    match &*file.object.lock() {
+        FileObject::Ext4File { volume, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, _),
+            ..
+        } => volume.sync(),
+        FileObject::FatFile { .. }
+        | FileObject::SdBlock { .. }
+        | FileObject::Dir {
+            backing: DirBacking::Data,
+            ..
+        } => drivers::sdhost::sync(),
+        _ => Ok(()),
+    }
+}
+
+/// Commit pending ext4 data and flush the legacy SD backend.
+pub fn sync_all() {
+    if let Some(vfs) = VFS.lock().as_ref() {
+        for backend in vfs.filesystems.values() {
+            if let Backend::Ext4(volume) = backend
+                && let Err(error) = volume.sync()
+            {
+                crate::kprintln!("HATOS-kernel: ext4 sync failed: {error}");
+            }
+        }
+    }
+    if let Err(error) = drivers::sdhost::sync() {
+        crate::kprintln!("HATOS-kernel: SD sync failed: {error}");
+    }
+}
+
+/// Commit ext4 transactions that have exceeded their age limit.
+pub fn poll_periodic() {
+    let time = ext4::write_time();
+    if let Some(vfs) = VFS.lock().as_ref() {
+        for backend in vfs.filesystems.values() {
+            if let Backend::Ext4(volume) = backend
+                && let Some(mut fs) = volume.fs.try_lock()
+                && let Err(error) = fs.sync_if_due(time)
+            {
+                crate::kprintln!("HATOS-kernel: ext4 periodic sync failed: {error}");
+            }
+        }
+    }
+}
+
+/// Update timestamps by path on a writable ext4 mount.
+///
+/// # Errors
+/// Returns an error for an invalid path, permissions, or a timestamp update.
+pub fn set_times_path(
+    path: &PathRequest,
+    follow: bool,
+    times: [Option<kernel_core::abi::Timespec>; 2],
+    current: bool,
+) -> Result<(), i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, follow)?;
+    vfs.require_writable(node.mount)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&vfs.filesystem(&node)?) {
+        return volume.set_times(ext4::node_id(&node.vnode)?, times, current);
+    }
+    Err(-errno::EOPNOTSUPP)
+}
+
+/// Update timestamps by descriptor on a writable ext4 mount.
+///
+/// # Errors
+/// Returns an error for an invalid descriptor, permissions, or a timestamp update.
+pub fn set_times_fd(
+    file: &OpenFile,
+    times: [Option<kernel_core::abi::Timespec>; 2],
+    current: bool,
+) -> Result<(), i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    match &*file.object.lock() {
+        FileObject::Ext4File { volume, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, ino),
+            ..
+        } => {
+            file.require_backing_writable()?;
+            volume.set_times(*ino, times, current)
+        }
+        _ => Err(-errno::EOPNOTSUPP),
+    }
 }

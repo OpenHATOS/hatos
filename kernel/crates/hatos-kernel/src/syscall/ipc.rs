@@ -22,10 +22,6 @@ enum AnySocket {
     Inet(Arc<SpinLock<InetSocket>>),
 }
 
-fn current_cwd() -> String {
-    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
-}
-
 fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
     let len = usize::try_from(addrlen).unwrap_or(0);
     if len <= 2 || len > 110 {
@@ -46,7 +42,15 @@ fn read_sockaddr_un(addr_va: u64, addrlen: u64) -> Result<String, i64> {
     if text.is_empty() {
         return Err(-errno::EINVAL);
     }
-    Ok(normalize_path(&current_cwd(), text))
+    let directory = if text.starts_with('/') {
+        String::from("/")
+    } else {
+        sched::with_current(|task| task.cwd.clone())
+            .flatten()
+            .as_ref()
+            .map_or_else(|| Ok(String::from("/")), vfs::path_of)?
+    };
+    Ok(normalize_path(&directory, text))
 }
 
 fn write_sockaddr_un(addr_va: u64, addrlen_va: u64, path: Option<&str>) -> Result<(), i64> {
@@ -215,7 +219,7 @@ pub fn sys_bind(fd: u64, addr_va: u64, addrlen: u64) -> i64 {
                 return err;
             }
             if let Err(err) = u.lock().bind(&path) {
-                let _ = vfs::unlink_path(&path, false);
+                let _ = vfs::unlink_path(&vfs::PathRequest::absolute(&path), false);
                 return err;
             }
             0
@@ -559,7 +563,7 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             return -errno::EBADF;
         };
         let mut off = 0usize;
-        while off + 16 <= ctrl.len() {
+        while ctrl.len().saturating_sub(off) >= 16 {
             let cmsg_len = usize::try_from(u64::from_le_bytes(
                 ctrl[off..off + 8].try_into().unwrap_or_default(),
             ))
@@ -568,7 +572,7 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 i32::from_le_bytes(ctrl[off + 8..off + 12].try_into().unwrap_or_default());
             let cmsg_type =
                 i32::from_le_bytes(ctrl[off + 12..off + 16].try_into().unwrap_or_default());
-            if cmsg_len < 16 || off + cmsg_len > ctrl.len() {
+            if cmsg_len < 16 || cmsg_len > ctrl.len() - off {
                 break;
             }
             if cmsg_level == 1 && cmsg_type == sock::SCM_RIGHTS {
@@ -581,7 +585,10 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                     passed_fds.push(entry.file);
                 }
             }
-            off += cmsg_len.next_multiple_of(8);
+            let Some(step) = cmsg_len.checked_next_multiple_of(8) else {
+                break;
+            };
+            off = off.saturating_add(step);
         }
     }
 

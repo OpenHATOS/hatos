@@ -2,36 +2,117 @@ ssh_port := env("HATOS_SSH_PORT", "2222")
 # Select the active kernel backend: "rust" (default) or "linux" (upstream submodule fallback).
 kernel := env("HATOS_KERNEL", "rust")
 
-# Build the active ARM64 kernel (Rust by default; set HATOS_KERNEL=linux for Linux), userspace, and DTB.
+# Build the active kernel and install it on the persistent SD image.
 build:
-    @if [ "{{kernel}}" = "linux" ]; then just build-linux; else just build-rust-kernel; fi
+    python3 scripts/hatos_launch.py image "{{kernel}}"
 
-# Build and boot the active kernel in headless QEMU Raspberry Pi 3 B. Exit: Ctrl+A, X.
-run: build
-    just boot
+# Build and boot the active kernel from the persistent SD image.
+run:
+    python3 scripts/hatos_launch.py run "{{kernel}}" --port "{{ssh_port}}"
 
-# Boot existing build artifacts for the active kernel in headless QEMU.
+# Boot the existing SD image and the matching active kernel.
 boot:
-    @if [ "{{kernel}}" = "linux" ]; then just boot-linux; else just boot-rust-kernel; fi
+    python3 scripts/hatos_launch.py boot "{{kernel}}" --port "{{ssh_port}}"
 
-# Build and verify the active kernel in headless QEMU (PID 1, shell, four CPUs, memory).
-smoke: build
-    @if [ "{{kernel}}" = "linux" ]; then python3 scripts/smoke-qemu.py; else python3 scripts/smoke-rust-kernel.py; fi
+# Build and verify the active kernel using the full test initramfs.
+smoke:
+    @if [ "{{kernel}}" = "linux" ]; then just smoke-linux; else just smoke-rust-kernel; fi
 
-# Build and replace the graphical QEMU VM using the active kernel.
-gui: build
-    just boot-gui
+# Replace the graphical VM with a fresh build on the persistent SD image.
+gui:
+    python3 scripts/restart-gui.py python3 scripts/hatos_launch.py gui "{{kernel}}" --port "{{ssh_port}}"
 
-# Replace the graphical QEMU VM using existing build artifacts for the active kernel.
+# Replace the graphical VM using the existing SD image.
 boot-gui:
-    @if [ "{{kernel}}" = "linux" ]; then just boot-gui-linux; else just boot-gui-rust; fi
+    python3 scripts/restart-gui.py python3 scripts/hatos_launch.py boot-gui "{{kernel}}" --port "{{ssh_port}}"
 
-# Replace the graphical QEMU VM using the Rust kernel artifacts.
 boot-gui-rust:
-    python3 scripts/restart-gui.py qemu-system-aarch64 -name "HATOS (Rust kernel) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-mouse -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+    HATOS_KERNEL=rust just boot-gui
 
-# Format, lint, test, and document both the userspace workspace and the Rust kernel workspace.
-check: check-userspace check-kernel
+sd-image: build
+
+sd-image-rust:
+    HATOS_KERNEL=rust just build
+
+sd-image-linux:
+    HATOS_KERNEL=linux just build
+
+# Build the SD image with Pi firmware and the self-booting Rust kernel.
+sd-image-pi:
+    python3 scripts/hatos_launch.py image-pi rust
+
+# Recreate all partitions, discarding any saved data in the image.
+sd-reset:
+    HATOS_SD_RESET=1 just build
+
+sd-fsck:
+    python3 scripts/hatos_launch.py fsck repair
+
+sd-fsck-check:
+    python3 scripts/hatos_launch.py fsck check
+
+sd-fsck-rollback:
+    python3 scripts/hatos_launch.py fsck rollback
+
+# Inspect a removable card and print a token only when it is safe to flash.
+[positional-arguments]
+sd-flash-plan device:
+    bash scripts/sd-card-command.sh flash-plan "$1"
+
+# Write the staged SD image to the card approved by the token.
+[positional-arguments]
+sd-flash device token:
+    bash scripts/sd-card-command.sh flash "$1" --token "$2"
+
+# Verify the unmounted card against the image and its recorded fingerprint.
+[positional-arguments]
+sd-verify device image="build/hatos-sd.img":
+    cargo run --locked --release -p hatos-image -- verify-card --device "$1" --image "$2"
+
+# Exercise guarded flashing against a disposable loop device.
+sd-flash-selftest:
+    bash scripts/sd-flash-selftest.sh
+
+# Check QEMU and builder locking in writable and snapshot mode.
+smoke-image-lock:
+    python3 scripts/smoke-image-lock.py
+
+# Check the standard Rust and Linux launch recipes with a disposable SD image.
+smoke-sd-launch:
+    python3 scripts/smoke-sd-launch.py
+
+# Test SD journal replay between Rust and Linux in both directions.
+smoke-sdroot-interchange:
+    python3 scripts/smoke-sd-launch.py --journal-interchange
+
+alias smoke-sd-journal-interchange := smoke-sdroot-interchange
+
+# Exercise damaged data partitions and recovery on the selected kernel.
+smoke-sdroot-faults:
+    python3 scripts/smoke-sd-launch.py --storage-faults "{{kernel}}"
+
+# Boot malformed SD roots and verify the initramfs recovery console.
+smoke-sdroot-preflight:
+    python3 scripts/smoke-sd-launch.py --root-preflight "{{kernel}}"
+
+# Use the graphical Console over USB keyboard input while p4 is unavailable.
+smoke-sdroot-degraded-gui:
+    python3 scripts/smoke-sd-launch.py --degraded-gui "{{kernel}}"
+
+# Export host-rendered UI frames for side-by-side visual inspection.
+ui-snapshots:
+    cargo nextest run -p hatos-ui --run-ignored only snapshots
+
+# Check userspace, kernel, and dependency licences.
+check: check-userspace check-kernel check-licenses check-python
+
+# Test host-side smoke-script comparison logic.
+check-python:
+    python3 -m unittest discover -s tests -p "test_*.py"
+
+# Check dependency licence policy and its positive and negative fixtures.
+check-licenses:
+    ./scripts/check-licenses.sh
 
 # Format, lint, test, and document the userspace workspace crates.
 check-userspace:
@@ -43,14 +124,14 @@ check-userspace:
 
 # Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-git hatos-graphics hatos-init hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
 
 # Generate LCOV coverage for SonarCloud (needs cargo-nextest, cargo-llvm-cov, and llvm-tools-preview).
 coverage:
     mkdir -p build/sonar
     cargo llvm-cov nextest --workspace --locked --lcov --output-path build/sonar/lcov.info
 
-# Build and verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU using the active kernel.
+# Build and verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU using the active kernel.
 smoke-gui:
     @if [ "{{kernel}}" = "linux" ]; then just smoke-wayland; else just smoke-rust-gui; fi
 
@@ -76,21 +157,18 @@ smoke-ssh:
 build-linux:
     bash scripts/build-qemu.sh
 
-# Build and boot the Linux kernel in headless QEMU. Exit: Ctrl+A, X.
-run-linux: build-linux
-    just boot-linux
+# Build or boot the same persistent SD image with the Linux fallback.
+run-linux:
+    HATOS_KERNEL=linux just run
 
-# Boot existing Linux kernel artifacts in headless QEMU.
 boot-linux:
-    bash scripts/qemu-journal.sh qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    HATOS_KERNEL=linux just boot
 
-# Build and replace the graphical QEMU VM using the Linux kernel.
-gui-linux: build-linux
-    just boot-gui-linux
+gui-linux:
+    HATOS_KERNEL=linux just gui
 
-# Replace the graphical QEMU VM using existing Linux kernel artifacts.
 boot-gui-linux:
-    python3 scripts/restart-gui.py bash scripts/qemu-journal.sh qemu-system-aarch64 -name "HATOS Wayland POC (Linux) - Raspberry Pi 3 B" -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/linux-qemu/arch/arm64/boot/Image -dtb build/qemu-pi3-display.dtb -global bcm2835-fb.xres=1024 -global bcm2835-fb.yres=768 -device usb-kbd -device usb-tablet -append "console=tty1 rdinit=/init hatos.target=graphical.target" -display gtk -serial none -monitor none -daemonize
+    HATOS_KERNEL=linux just boot-gui
 
 # Boot and verify the Linux kernel in headless QEMU.
 smoke-linux: build-linux
@@ -115,6 +193,18 @@ ssh:
 # Build and verify SSH authentication, remote exec, PTY shell, and outbound TCP/UDP (Linux QEMU).
 smoke-ssh-linux: build-linux
     python3 scripts/smoke-ssh.py
+
+# Attach a disposable HATOS SD image and verify Linux SDHOST, filesystems, and swap.
+smoke-linux-sd: build-linux
+    python3 scripts/smoke-linux-sd.py
+
+# Verify PID 1 switching to a read-only SD root and recovering from an invalid root.
+smoke-linux-root-handoff: build-linux
+    python3 scripts/smoke-linux-sd.py --handoff
+
+# Verify persistent binds after a hard stop and keep a graphical session on data failure.
+smoke-linux-sd-persistence: build-linux
+    python3 scripts/smoke-linux-sd.py --persistence
 
 # Verify PID 1 dependencies, GUI isolation/cleanup, and SSH service lifecycle (Linux QEMU).
 smoke-services: build-linux
@@ -141,6 +231,11 @@ smoke-forwarding: build-linux
     cargo build --locked --release -p hatos-logd
     python3 scripts/smoke-forwarding.py
 
+# Check forwarding of SD-root preflight and storage teardown (Linux QEMU).
+smoke-forwarding-sdroot:
+    cargo build --locked --release -p hatos-logd
+    python3 scripts/smoke-forwarding.py --sdroot
+
 # Format, lint, test, and document the Rust kernel workspace.
 check-kernel:
     cargo fmt --manifest-path kernel/Cargo.toml --check
@@ -155,23 +250,35 @@ build-rust-kernel:
 
 # Fast kernel-only slim Image (~245 KiB, no embedded initramfs) for UART chainloader deploys.
 build-rust-kernel-slim:
-    mkdir -p build/rust-kernel
-    HATOS_INITRAMFS_CPIO="" cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
-    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel build/rust-kernel/Image-slim
+    python3 scripts/hatos_launch.py lock -- bash scripts/build-rust-slim.sh
 
 # Build the self-relocating AArch64 UART chainloader (installed once as kernel8.img on Pi 3 B SD).
 build-uartboot:
-    mkdir -p build/rust-kernel
-    cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-uartboot
-    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-uartboot build/rust-kernel/uartboot.img
+    python3 scripts/hatos_launch.py lock -- bash scripts/build-rust-slim.sh uartboot
 
-# Boot the existing Rust kernel build artifacts with serial output. Exit: Ctrl+A, X.
+# Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
-    qemu-system-aarch64 -M raspi3b -m 1G -smp 4 -device usb-net,netdev=net0,mac=52:54:00:12:34:56 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:{{ssh_port}}-10.0.2.15:22 -kernel build/rust-kernel/Image -dtb build/rust-kernel/qemu-raspi3b.dtb -append "console=ttyAMA0,115200 earlycon=pl011,mmio32,0x3f201000 rdinit=/init hatos.target=console.target" -display none -serial stdio -monitor none
+    HATOS_KERNEL=rust just boot
 
 # Build and verify the Rust kernel in headless QEMU.
 smoke-rust-kernel: build-rust-kernel
     python3 scripts/smoke-rust-kernel.py
+
+# Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.
+smoke-rust-mounts: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-mounts.py
+
+# Mount and execute from an ext4 HATOS SD image in a disposable QEMU guest.
+smoke-rust-ext4-ro: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-ext4-ro.py
+
+# Check journaled data persistence through the Rust guest VFS.
+smoke-rust-sd: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-sd.py
+
+# Exercise SD swap under real memory pressure in QEMU.
+smoke-rust-swap: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-sd.py --swap-pressure
 
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
@@ -189,11 +296,11 @@ smoke-rust-ssh: build-rust-kernel
 smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
     python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"
 
-# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Slint launcher) in QEMU.
+# Build and verify graphical.target (/dev/fb0, Wayland SCM_RIGHTS, Iced launcher) in QEMU.
 smoke-rust-gui: build-rust-kernel
     python3 scripts/smoke-rust-gui.py --target qemu
 
-# Verify graphical.target + Slint launcher on physical Pi 3 B HDMI via Flint capture card.
+# Verify graphical.target + Iced launcher on physical Pi 3 B HDMI via Flint capture card.
 smoke-pi3-gui host="192.168.1.91":
     python3 scripts/smoke-rust-gui.py --target pi3 --host "{{host}}" --boards
 
@@ -247,6 +354,10 @@ powercycle-pi3 relay="Office Work Light":
 deploy-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
     python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}"
 
+# Upload the generation-matched SD-root kernel to a Pi 3 B using the uartboot variant.
+deploy-pi3-sdroot relay="Office Work Light" baud="921600":
+    python3 scripts/hatos_launch.py lock python3 scripts/deploy-pi3.py --sdroot --relay "{{relay}}" --baud "{{baud}}" --wait-marker "HATOS PID 1 running from switched root" --boot-timeout 120
+
 # Build slim kernel, power-cycle Pi 3 B, upload over UART, and run Milestone 1 + burst smoke check.
 smoke-pi3 relay="Office Work Light" baud="921600": build-rust-kernel-slim
     python3 scripts/deploy-pi3.py --relay "{{relay}}" --baud "{{baud}}" --smoke
@@ -288,3 +399,11 @@ build-hid-injector:
 # Build and flash the ESP32-S3 HID injector over its UART bridge (the CH340 port).
 flash-hid-injector port="/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0": build-hid-injector
     espflash flash --chip esp32s3 --port "{{port}}" tools/esp32s3-hid-injector/target/xtensa-esp32s3-none-elf/release/esp32s3-hid-injector
+
+# Record the current Linux-kernel QEMU UI baseline.
+ui-baseline: build-linux
+    python3 scripts/smoke-launcher.py --record-ui
+
+# Compare the current Linux-kernel QEMU UI with the Slint baseline.
+ui-compare: build-linux
+    python3 scripts/smoke-launcher.py --compare

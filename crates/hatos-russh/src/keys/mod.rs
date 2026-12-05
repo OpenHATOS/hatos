@@ -287,6 +287,7 @@ mod test {
     use crate::keys::agent::AgentIdentity;
     use crate::keys::key::PublicKeyExt;
 
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const ED25519_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jYmMAAAAGYmNyeXB0AAAAGAAAABDLGyfA39
 J2FcJygtYqi5ISAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIN+Wjn4+4Fcvl2Jl
@@ -297,6 +298,7 @@ e+JpiSq66Z6GIt0801skPh20jxOO3F52SoX1IeO5D5PXfZrfSZlw6S8c7bwyp2FHxDewRx
 -----END OPENSSH PRIVATE KEY-----";
 
     // password is 'test'
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const ED25519_AESCTR_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABD1phlku5
 A2G7Q9iP+DcOc9AAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIHeLC1lWiCYrXsf/
@@ -307,6 +309,7 @@ sJWR7W+cGvJ/vLsw==
 -----END OPENSSH PRIVATE KEY-----";
 
     #[cfg(feature = "rsa")]
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const RSA_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
 NhAAAAAwEAAQAAAQEAuSvQ9m76zhRB4m0BUKPf17lwccj7KQ1Qtse63AOqP/VYItqEH8un
@@ -380,6 +383,7 @@ QR+u0AypRPmzHnOPAAAAEXJvb3RAMTQwOTExNTQ5NDBkAQ==
     }
 
     // Key from RFC 8410 Section 10.3. This is a key using PrivateKeyInfo structure.
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const RFC8410_ED25519_PRIVATE_ONLY_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
 -----END PRIVATE KEY-----";
@@ -397,6 +401,7 @@ MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
     }
 
     // Key from RFC 8410 Section 10.3. This is a key using OneAsymmetricKey structure.
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const RFC8410_ED25519_PRIVATE_PUBLIC_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC
 oB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrB
@@ -425,6 +430,7 @@ Z9w7lshQhqowtrbLDFw4rXAxZuE=
     #[test]
     fn test_decode_openssh_p256_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 256 -m rfc4716 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
 1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQQ/i+HCsmZZPy0JhtT64vW7EmeA1DeA
@@ -446,6 +452,7 @@ dgECAw==
     #[test]
     fn test_decode_openssh_p384_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 384 -m rfc4716 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAiAAAABNlY2RzYS
 1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQTkLnKPk/1NZD9mQ8XoebD7ASv9/svh
@@ -468,6 +475,7 @@ Ylv0h4Wyzto8NfLQAAAA1yb2JlcnRAYmJzZGV2AQID
     #[test]
     fn test_decode_openssh_p521_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 521 -m rfc4716 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAArAAAABNlY2RzYS
 1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQA7a9awmFeDjzYiuUOwMfXkKTevfQI
@@ -504,6 +512,7 @@ Ve0k2ddxoEsSE15H4lgNHM2iuYKzIqZJOReHRCTff6QGgMYPDqDfFfL1Hc1Ntql0pwAAAA
     #[test]
     fn test_parse_p256_public_key() {
         env_logger::try_init().unwrap_or(());
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBMxBTpMIGvo7CnordO7wP0QQRqpBwUjOLl4eMhfucfE1sjTYyK5wmTl1UqoSDS1PtRVTBdl+0+9pquFb46U7fwg=";
 
         assert!(
@@ -517,6 +526,7 @@ Ve0k2ddxoEsSE15H4lgNHM2iuYKzIqZJOReHRCTff6QGgMYPDqDfFfL1Hc1Ntql0pwAAAA
     #[test]
     fn test_parse_p384_public_key() {
         env_logger::try_init().unwrap_or(());
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBBVFgxJxpCaAALZG/S5BHT8/IUQ5mfuKaj7Av9g7Jw59fBEGHfPBz1wFtHGYw5bdLmfVZTIDfogDid5zqJeAKr1AcD06DKTXDzd2EpUjqeLfQ5b3erHuX758fgu/pSDGRA==";
 
         assert!(
@@ -530,6 +540,7 @@ Ve0k2ddxoEsSE15H4lgNHM2iuYKzIqZJOReHRCTff6QGgMYPDqDfFfL1Hc1Ntql0pwAAAA
     #[test]
     fn test_parse_p521_public_key() {
         env_logger::try_init().unwrap_or(());
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAAQepXEpOrzlX22r4E5zEHjhHWeZUe//zaevTanOWRBnnaCGWJFGCdjeAbNOuAmLtXc+HZdJTCZGREeSLSrpJa71QDCgZl0N7DkDUanCpHZJe/DCK6qwtHYbEMn28iLMlGCOrCIa060EyJHbp1xcJx4I1SKj/f/fm3DhhID/do6zyf8Cg==";
 
         assert!(
@@ -552,6 +563,7 @@ Ve0k2ddxoEsSE15H4lgNHM2iuYKzIqZJOReHRCTff6QGgMYPDqDfFfL1Hc1Ntql0pwAAAA
     #[test]
     fn test_nikao() {
         env_logger::try_init().unwrap_or(());
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN RSA PRIVATE KEY-----
 MIIEpQIBAAKCAQEAw/FG8YLVoXhsUVZcWaY7iZekMxQ2TAfSVh0LTnRuzsumeLhb
 0fh4scIt4C4MLwpGe/u3vj290C28jLkOtysqnIpB4iBUrFNRmEz2YuvjOzkFE8Ju
@@ -587,6 +599,7 @@ QaChXiDsryJZwsRnruvMRX9nedtqHrgnIsJLTXjppIhGhq5Kg4RQfOU=
     #[test]
     fn test_decode_pkcs8_rsa_secret_key() {
         // Generated using: ssh-keygen -t rsa -b 1024 -m pkcs8 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN PRIVATE KEY-----
 MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDTwWfiCKHw/1F6
 pvm6hZpFSjCVSu4Pp0/M4xT9Cec1+2uj/6uEE9Vh/UhlerkxVbrW/YaqjnlAiemZ
@@ -623,6 +636,7 @@ abw8VeY2goORjpBXsfydBETbgQ==
     #[test]
     fn test_decode_pkcs8_p256_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 256 -m pkcs8 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgE0C7/pyJDcZTAgWo
 ydj6EE8QkZ91jtGoGmdYAVd7LaqhRANCAATWkGOof7R/PAUuOr2+ZPUgB8rGVvgr
@@ -641,6 +655,7 @@ qa92U3p4fkJToKXku5eq/32OBj23YMtz76jO3yfMbtG3l1JWLowPA8tV
     #[test]
     fn test_decode_pkcs8_p384_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 384 -m pkcs8 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN PRIVATE KEY-----
 MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDCaqAL30kg+T5BUOYG9
 MrzeDXiUwy9LM8qJGNXiMYou0pVjFZPZT3jAsrUQo47PLQ6hZANiAARuEHbXJBYK
@@ -660,6 +675,7 @@ CI3WfCsQvVjoC7m8qRyxuvR3Rv8gGXR1coQciIoCurLnn9zOFvXCS2Y=
     #[test]
     fn test_decode_pkcs8_p521_secret_key() {
         // Generated using: ssh-keygen -t ecdsa -b 521 -m pkcs8 -f $file
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN PRIVATE KEY-----
 MIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIB1As9UBUsCiMK7Rzs
 EoMgqDM/TK7y7+HgCWzw5UujXvSXCzYCeBgfJszn7dVoJE9G/1ejmpnVTnypdKEu
@@ -698,6 +714,7 @@ Ow==
     fn test_o01eg() {
         env_logger::try_init().unwrap_or(());
 
+        // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
         let key = "-----BEGIN RSA PRIVATE KEY-----
 Proc-Type: 4,ENCRYPTED
 DEK-Info: AES-128-CBC,EA77308AAF46981303D8C44D548D097E
@@ -733,6 +750,7 @@ br8gXU8KyiY9sZVbmplRPF+ar462zcI2kt0a18mr0vbrdqp2eMjb37QDbVBJ+rPE
     }
 
     #[cfg(feature = "rsa")]
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     pub const PKCS8_RSA: &str = "-----BEGIN RSA PRIVATE KEY-----
 MIIEpAIBAAKCAQEAwBGetHjW+3bDQpVktdemnk7JXgu1NBWUM+ysifYLDBvJ9ttX
 GNZSyQKA4v/dNr0FhAJ8I9BuOTjYCy1YfKylhl5D/DiSSXFPsQzERMmGgAlYvU2U
@@ -771,6 +789,7 @@ xV/JrzLAwPoKk3bkqys3bUmgo6DxVC/6RmMwPQ0rmpw78kOgEej90g==
     }
 
     #[cfg(feature = "rsa")]
+    // test fixture key, not a secret (throwaway/public sample, test-only, never deployed)
     const PKCS8_ENCRYPTED: &str = "-----BEGIN ENCRYPTED PRIVATE KEY-----
 MIIFLTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQITo1O0b8YrS0CAggA
 MAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBtLH4T1KOfo1GGr7salhR8BIIE

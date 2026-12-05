@@ -161,6 +161,9 @@ pub struct SealingKey {
 }
 
 impl super::OpeningKey for OpeningKey {
+    // HATOS: AEAD aligns the encrypted body without the length field.
+    fn packet_alignment(&self) -> (usize, usize) { (16, 0) }
+
     fn decrypt_packet_length(
         &self,
         _sequence_number: u32,

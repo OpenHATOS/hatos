@@ -1048,6 +1048,165 @@ from the upstream Linux submodule to the bare-metal AArch64 Rust kernel
 
 ---
 
+## 2026-12-04 09:10 EST — Planning milestone: SD-card root plans, revisions 4–8 (owner decisions and five Sol reviews)
+
+Raw material for the blog series: how the SD-card-root plan (plan 1) and its
+prerequisite Rust-kernel storage plan (plan 1a) went from the Rust-kernel
+re-plan (revision 3, `371f7dc`) to the approved revision 8 (`5020202`). Only
+`docs/superpowers/` changed in these revisions; this entry is the single place
+the history reaches `worklog.md` (the plan rulings say to add it with PR A's
+first commit).
+
+**Owner decisions (2026-12-04):**
+
+- D1 a full ext4 journal in the Rust kernel (jbd2 replay and write, `metadata_csum`/crc32c), no no-journal format; D2 the root mounts read-only on both kernels;
+  D3 swap is in plan 1a; D4 (follows) dynamic loading and file-backed `mmap` stay future work; D5 a minimal initramfs (`hatos-init`, recovery console, coreutils applets) with the full system only on the SD root;
+  D6 use a physical SD card for HATOS, with a guarded `flash` and no agent ever running it without the owner's go-ahead in the session;
+  D7 the card's FAT partition boots the HATOS kernel by default (`HATOS_PI_KERNEL8=hatos`, `hatos.root=LABEL=hatos-root`), `uartboot` stays available for the bench.
+
+**Review rounds (codex gpt-6.2-sol against the plan text, five rounds):**
+
+- Rev 4 (`56bc7a4`): owner decisions plus the first review of rev 3 (5 critical, 13 important, 2 minor).
+- Rev 5 (`1545f84`): D7 and the second review. Findings applied: C2 repair on a staged clone published with one atomic `rename(2)` (no state file, no resume);
+  C3 a persistence contract (a torn 512-byte sector, the ext4 primary superblock anchored in sectors 2 and 3, detected and repaired by `sd-fsck`, never automatically);
+  C4 a loop-device `flash` self-test; C5 one owner per partition in the block layer; I4 a storage failure keeps the session running degraded instead of isolating `console.target` (the Rust kernel has no framebuffer text console);
+  I9 one build lock (exclusive for builders, shared for launch handshakes) and a per-kernel `generation` id; I13 host tools in CI.
+- Rev 6 (`126d775`): third review. C1 a disposable guest is proven by the `hatos.disposable_vm=1` command-line token (the Rust procfs has no `/proc/1/cmdline`); C3 `sd-fsck` has exactly one repair command, `e2fsck -f -y`, because preen mode does not fall back to a backup superblock; I3 one journal replay policy (any subset of `revoke` and `csum_v3`) instead of exact masks; I9 an SD launch compares the image's p1 `generation` with the kernel artifacts'.
+- Rev 7 (`f498a4f`): fourth review. I2 the Linux → Rust replay gate is a journal the host appends with e2fsprogs's journal writer (`debugfs` `jo`/`jw`/`jc`); Important 3 the rollback publication (`link` to `.pre-fsck.new-<pid>`, then rename over `.pre-fsck`) so no crash or failed call loses the older rollback; Ruling 26 a kernel handoff on one fixture is an ordinary `hatos-image build` update.
+- Rev 8 (`5020202`): fifth review. One `jo -c` session with exactly two `jw` commands (the second `-b X -r Y`) gives exactly two commit blocks; `probe --p1-only` so a torn p4 cannot hide the generation; `--check` never finalizes or touches a rollback; fixtures carry a `generation` file. A sixth look found one more string: the interrupted-publication diagnostic must name the recipe `just sd-fsck-rollback`, and the review loop stopped there at its cap with the plan approved at `5020202` plus that ruling.
+
+**Risks the plans accept** (each ruling states its cost if wrong): initramfs-only workflows need the separate full test initramfs (Ruling 1); a repair needs free space for the clone when the host cannot reflink (5); a storage failure may go unnoticed beyond the banner and the journal line (8); a Rust GUI VM is stopped with SIGTERM and may lose the last seconds of work (11); a Pi without the UART bridge shows a blank screen when the root cannot be mounted (16); a second Rust kernel build per build for `Image-sdroot` (17); a launch waits while a build runs (19); a hand-copied `hatos.disposable_vm=1` could run `kill(-1)` on a Pi (20); the interchange journal is encoded by e2fsprogs, not by Linux's jbd2 (24); after a crash between the two publication renames `.pre-fsck` names the older original until the next run (25).
+
+---
+
+## 2026-12-04 09:15 EST — Task 1: `hatos-fsprobe` and the host SD image builder `hatos-image`
+
+First code of PR A (the host SD image builder; no boot behavior changes).
+
+- **Crates.** `hatos-fsprobe` (no dependencies, C-free, guest-safe): `crc32c`, `Ext4Super::parse` with `checksum_ok`, `ext4_journal_incompat` (follows inode 8's first extent and verifies the journal checksum for `csum_v2`/`csum_v3`), `fat_label`, `swap_label`. `hatos-image` (host-only, `fatfs`, `libc`, `sha2`, `tempfile`): MBR layout, swap header, FAT32 boot volume, pinned `mke2fs` volumes with a `debugfs` ownership pass and verification, `F_OFD_SETLK` image lock, `decide`/`install` (updates write p1–p3 only), staged `fsck` with atomic publish, and the CLI. `scripts/build-qemu.sh` excludes `hatos-image` from the guest build; `hatos-fsprobe` joins `just check-no-c`; CI installs `e2fsprogs dosfstools` and logs `mke2fs -V` and the package versions.
+- **Layout.** Image 32 GiB (34,359,738,368 bytes), MBR, from LBA 2048: p1 FAT32 `HATOS-BOOT` 524,288 sectors; p2 ext4 `hatos-root` 16,777,216; p3 swap `hatos-swap` 2,097,152; p4 ext4 `hatos-data` from LBA 19,400,704 to exactly 60,817,408 (41,416,704 sectors = 31,138,512,896 bytes ends at 29 GiB, a multiple of 4096).
+- **Host tools found.** e2fsprogs 1.47.4 (6-Mar-2025) on Fedora 45. Observed superblock masks, read back through `hatos-fsprobe` for a 16 MiB fixture and for the full-size p2 (8 GiB) and p4 (31,138,512,896 − 19,400,704×512 bytes) slots made as sparse files with `-J size=64`: compat `0x0C`, incompat `0x242`, ro_compat `0x46B`, fresh journal incompat `0x0`. The full-size volumes take well under a second each (sparse files, `lazy_itable_init=0`).
+- **Discoveries.**
+  - The pinned `config/mke2fs.conf` needs `default_mntopts = ""` (a bare `default_mntopts =` is a syntax error) and a non-empty `[fs_types] hatos` block, else mke2fs warns that the type is undefined. With `-O none,<features>` and `-T hatos` the masks are exact.
+  - Stock `mke2fs -t ext4` on this host enables `64bit`; the pinned profile does not (`auto_64-bit_support = 0`), which is why p4 passes the Rust mount policy.
+  - `mke2fs -d` copies the host's `security.selinux` extended attribute (the staging directory's `user_home_t` label) into the image; the ownership pass removes it with `debugfs ea_rm`. `-d` also records the staging files' host uid (1000), so every entry's owner and mode is set with `debugfs sif` and then verified with `debugfs stat` (it exits 0 even when a command fails, so the output is parsed).
+  - `fatfs` 0.3.6 writes a created directory's `.` and `..` entries with long-name entries in front; `fsck.fat` (dosfstools 4.2) rejects it. `write_fat32` therefore takes plain names only for now; a subdirectory (Pi `overlays/`) is a later task's problem. Flat volumes pass `fsck.fat -n`.
+  - Real `e2fsck 1.47.4 -f -y` on a p4 whose primary superblock is torn between sectors 2 and 3, over a journal holding a committed `debugfs jo -c`/`jw`/`jc` transaction, falls back to the group-1 backup superblock **and replays the journal**: the journaled block survives and p4 probes `Clean` (`fsck_default_repairs_a_torn_primary_with_an_outstanding_journal` passes). The plan's "if e2fsck clears the journal, tell the owner" branch did not trigger. The test journals a free data block rather than a directory block, because e2fsck would rewrite a replaced directory block into something else and the block would no longer prove replay.
+  - `debugfs jo -c` then `jw -b Y` and `jw -b X -r Y` then `jc` gives exactly two `type 2 (commit block)` lines, a revoke table, journal incompat `0x11` and p4 state `NeedsRecovery`; `corrupt-for-test --debugfs-script` applies it to a bounded copy of p4 and writes back only p4.
+  - The slow repair tests were dominated by debug-build SHA-256 of whole fixtures; the workspace now sets `opt-level = 3` for `sha2` in the dev profile, and the full 89-test run dropped from 43 s to about 4 s.
+- **Tests.** 15 in `hatos-fsprobe`, 74 in `hatos-image` (positive, negative and robustness modules) covering every test the plan names, plus CLI, sparse-helper and identity-check cases. Controller ruling applied: the pending-publication diagnostic says `just sd-fsck-rollback`.
+- **Ideas / later.** `hatos-image` takes no lock for `probe` and `extract` (read-only); a smoke that must exclude a running VM should use `lock`. Hashing an 8 GiB root takes seconds; `ranges_equal` skips regions that both files report as holes, which is how `fsck` step 5 stays cheap on a 32 GiB image.
+- **Coverage (`just coverage`, new lines):** `hatos-fsprobe` 168 of 190 lines (88.4%), `hatos-image` 1,706 of 1,843 (92.6%) from `build/sonar/lcov.info`, which counts the crates' test code too (every new line is new in this branch). The uncovered `hatos-fsprobe` lines are mostly the `const fn` that builds the CRC table, which runs at compile time. SonarCloud's own new-code figure is checked on the pull request with `gh pr checks`.
+- **Guest builds.** `just build-rust-kernel` succeeds. `just build-linux` compiles the guest userspace workspace (`--exclude hatos-image`; `hatos-fsprobe` builds for musl, `hatos-image` is not compiled) and then stops at `make allnoconfig` because the `linux/` submodule is not checked out in this worktree (`git submodule status` shows `-c75c928...`); the Linux kernel itself was not built here.
+
+---
+
+## 2026-12-04 — Task 1 fix round 1: review findings on `hatos-image`
+
+The task review (codex gpt-6.2-sol) of commit `cbf6ede` found two Critical and nine Important problems. This entry corrects and extends the "Task 1" entry above; nothing earlier is edited.
+
+- **Extraction could destroy the image (C1).** `extract_range` truncated its output before checking the source length, and fsck staged through predictable names, so `--out <image>` or a hard link planted at `<image>.fsck-<pid>.p4` truncated the live image without its lock (and broke `--check`'s no-write promise). Now the bounds check comes first, staging copies are created with `create_new` (mode 0600; an existing name or planted link is an error, and the run's own leftover names are unlinked first), and the CLI `extract` compares the opened output's inode with the image's and refuses aliases and non-regular files before truncating.
+- **First creation could unlink another builder's image (C2).** `open_locked` dropped its `create_new` descriptor, then locked by path; a second builder that locked the new inode first lost it when the creator's lock failed and it `remove_file`d the path. The creator now locks the descriptor it created (`lock_open_file`) and undoes a failed create only while the path still names that locked inode (`unlink_if_still_named`). The `created` flag is no longer carried across a reopen. An existing empty image is now a truncated image (refused without `--reset`), not a fresh create.
+- **Lock first, build second.** `run_build` now takes the lock and runs `decide` plus the p4 identity check before building any slot image, so a held lock or a foreign p4 costs no `mke2fs`, and the lock refusal comes before input errors. Inputs are opened once, must be regular files within their slot, and the write loop copies at most the validated length from the open handle.
+- **Checksum gate (I1).** `Ext4Super::checksum_ok` is vacuously true without `metadata_csum`, so a p4 lacking the feature passed the "valid checksum" gate. The identity check now requires `metadata_csum` and refuses with the `sd-reset` hint.
+- **Durable publication (I3).** The sequence is now `fsync(clone)`, `link`, `fsync(dir)`, `rename(clone, image)`, `fsync(dir)`, `rename(link, .pre-fsck)`, `fsync(dir)`: the rollback name is durable before the image is replaced. This departs from the plan text's single directory sync after both renames and is flagged to the controller. The README describes what each commit point leaves.
+- **Stale cleanup and pending publication (I4).** Stale staging files are locked before removal and stay locked until unlinked (including the `.p4` copy). A leftover `.pre-fsck.new-*` link is abandoned whatever pid its name carries: a publisher holds the image path's lock (the original inode before the image rename, the clone after), so a process that holds the image lock knows none is active. That fixes a reused pid hiding a rollback and a library retry ignoring its own link. A simulated crash at the image rename now leaves the staged link, as a real crash would.
+- **Fixture damage (I5).** `corrupt-for-test` locks first, then validates the locked descriptor (regular file, one name, real path from `/proc/self/fd` under `build/fixtures/`) and that p4 and the backup superblock lie inside the file.
+- **Boot partition (I6).** Nested paths such as `overlays/x.dtbo` now work: parents are created component by component and the `.`/`..` long-name entries `fatfs` 0.3.6 writes are rewritten as plain short entries after unmount (`..` of a first-level directory gets cluster 0), found by their exact four-entry pattern. `fsck.fat -n` passes on a volume with `overlays/` and `overlays/sub/`, and fails without the rewrite.
+- **Test honesty (I7, I8).** The acceptance test now starts from a zeroed `/home` directory block and verifies the clone with the real `e2fsck -fn`; the real torn-primary test journals the blocks of a real directory rename (`debugfs` has no rename, so `ln` then `unlink` on a scratch copy; the changed blocks go through `jw`) and checks the new name after the repair. Zero-length comparisons and the string-length comparison in the bad-script test were replaced with real assertions. The debugfs runners now parse the transcript for failed commands (exit status is 0 or 1 regardless).
+- **Tool gates (I9).** `make_ext4` and `fsck_real` now check `mke2fs`, `debugfs` and `e2fsck` for 1.47.x at the public entry points before changing anything (`fsck --rollback` runs no tool and skips the gate).
+- **Minor.** The host-profile test now sets a competing `MKE2FS_CONFIG` in the environment of its own nextest process and checks the volume still has the exact masks. The brief's `Cargo.toml` members edit needs no hunk: the existing `crates/*` glob already includes both crates.
+- **Verification.** `cargo nextest run --locked -p hatos-fsprobe -p hatos-image`: 111 passed (was 92); clippy `-D warnings`, `cargo fmt --check` and `just check-no-c` clean. `just coverage` new-line figures (lcov, includes test code): `hatos-fsprobe` 168/190 = 88.4%, `hatos-image` 1,971/2,112 = 93.3%.
+
+---
+
+## 2026-12-04 — Task 1 fix round 2: re-review findings on `hatos-image`
+
+The scoped re-review (codex gpt-6.2-sol) of `fc42382` left I4, I5 and I9 open and added two Important findings. This entry refines the "fix round 1" entry above; nothing earlier is edited.
+
+- **I4 (own-pid staging).** Round 1 locked dead-pid staging files before unlinking them but removed this process's own `.fsck-<pid>` and `.p4` unlocked. They are now locked first and unlinked under the lock; a leftover another open file description holds is an error ("held by another process"), and `Staging::owned` keeps the final cleanup from removing a name this run never verified as its own. A symlink or hard-link alias of the image under a staging name is just unlinked (the image lock is ours; removing a name never writes the inode).
+- **I5 (fixture bounds).** The superblock edits reach byte 2047 of p4, but only `p4.end() <= file length` was checked, and the MBR decoder accepts a two-sector p4. `corrupt-for-test` now refuses a p4 under 2048 bytes.
+- **I9 (debugfs diagnostics).** debugfs 1.47.4 exits 0 after `sif / bogus 5` and prints `sif: invalid field specifier: bogus`, which none of the parser's markers matched, so a later valid edit was copied back. The parser now also treats any non-echo line of the form `<lowercase command>: <message>` as a failure.
+- **FAT normalization.** The rewrite of fatfs's `.`/`..` entries scanned every data cluster, so a boot file whose payload began with the same 128 bytes was rewritten. It now walks the directory entries from the root and touches only the first cluster of real subdirectories. A volume too small for FAT32 (fatfs lays 16 MiB out as FAT12/16 whatever type is asked) is left alone.
+- **Fixed order.** p4 was probed in planning, before slot and list validation. `plan_locked` now only decides; `write_locked` validates every input and list, then probes p4 for an update. In `run_build` the lists and boot inputs are validated, and the three slot images built, before the probe (p4 is still never built before it).
+- **Tests.** One failing-first regression per finding: `own_pid_staging_held_by_another_description_is_not_removed`, `corrupt_for_test_refuses_a_p4_too_small_for_a_superblock`, `a_script_that_fails_one_command_then_edits_changes_nothing` (plus parser cases in `debugfs_exit_zero_does_not_hide_a_failed_command`), `fat_normalization_leaves_file_payload_clusters_alone`, `inputs_are_validated_before_p4_is_probed`. 116 tests pass.
+
+
+### 2026-12-04 — debugfs failure detection moved to stderr (corrects the I9 parser entry above)
+
+The stdout-pattern heuristic missed `Couldn't parse 'nope' for field uid.` and rejected valid `stat /` output (`crtime:` lines). On debugfs 1.47.4 command errors go to stderr and normal output to stdout; the only legitimate stderr line is the `debugfs 1.47.x (date)` banner. `run_debugfs` now fails on a nonzero exit or any other stderr line, for the ownership pass, verification and `corrupt-for-test`. Tests run real debugfs for both cases.
+
+### 2026-12-04 — debugfs fixture scripts validated against an allowlist (refines the stderr entry above)
+
+The stderr-only check of fix round 3 missed a class of failure. debugfs 1.47.4 runs `ea_rm` with no arguments, prints `ea_rm: Usage: ea_rm <file> <attrs>...` on **stdout**, exits 0 and then applies a following `sif / uid 1234`; with only the banner on stderr, `corrupt-for-test --debugfs-script` copied that partly failed result back into p4. Other stdout-only failures seen on 1.47.4: `jw -b 100` with no file (`Need a file to read blocks from.`) and `jw` before `jo` (`Journal not open.`). An indented `# comment` is not a comment to debugfs (`Command not found`); only `#` in column 1 is.
+
+Round 2 classified stdout and round 3 classified stderr; both guessed from free-form output. Now the script is checked before debugfs runs: blank lines, column-1 comments, and only `jo [-c]`, `jw [-b LIST] [-r LIST] [-c] [FILE]`, `jc` (one open/close session), `sif FILE FIELD VALUE`, `stat FILE` and `ea_rm FILE ATTR...`, each with its argument count and syntax; quotes and backslashes are refused. The commands are those the plans name (the interchange journal writer, `sif`, `stat`) plus `ea_rm` for the ownership pass. Any other line refuses the script by line number before p4 is copied. The checked text is piped to `debugfs -w -f -`, so the file cannot change between check and run. The round-3 stderr check stays as a second guard, and an allowed command's `Usage:` line on stdout is also a failure. The generated ownership and verification scripts go through the same check (debug assertion plus a test). The plan's two-transaction interchange script (`jo -c`, `jw -b Y B`, `jw -b X -r Y A`, `jc`) is still accepted and gives two commits with a revoke.
+
+### 2026-12-04 — debugfs fixture scripts normalized and post-verified (refines the allowlist entry above)
+
+The allowlist entry above still passed the user's text to debugfs after checking it, and still trusted debugfs to report what went wrong. The fifth re-review found three gaps, each confirmed with debugfs 1.47.4 on a scratch image:
+
+- **Stdout-only journal refusal.** On a p4 whose journal already holds a committed transaction, the allowed script `jo -c`, `jc`, `sif / uid 1234` prints `Journal needs recovery, will not add csums.` on **stdout** only, exits 0 and applies the `sif`. A second `jo` session in one script does the same.
+- **Long comments.** debugfs reads its command file in 8,191-byte chunks. A `#` line of 8,191 bytes followed by `sif / uid 4321` on the same line runs the `sif`: the tail is read as a new line. The allowlist skipped the whole line as a comment.
+- **Escape characters.** The allowlist refused control characters, but the ownership pass's path builder accepts an ASCII escape in a file name, and debugfs takes it; the debug assertion on generated scripts would panic.
+
+Also found while testing: `sif <0> uid 9` prints nothing anywhere and changes nothing (silently ignored); out-of-range values (`Value '4294967296' exceeds field uid maximum`) and unparsable ones go to stderr; changing a directory's `generation` breaks its `metadata_csum` directory blocks (the checksum seed includes it); `jw -c` followed by `jc` commits nothing.
+
+`corrupt-for-test --debugfs-script` no longer depends on debugfs's diagnostics:
+
+1. The script is parsed into command values and a normalized script is rebuilt from them (no comments, no blank lines, single spaces, words up to 1,024 bytes, commands up to 4,096 bytes). Only that text is piped to debugfs. The split is on space and tab, as debugfs splits; NUL, quotes, backslashes and other whitespace are refused, and every other byte is allowed, so the ownership pass's names (escape included) pass. `sif` takes only fields that `stat` shows (`mode`, `uid`, `gid`, `links_count`, `flags`, `generation`) and numeric values as `strtoull(…, 0)` reads them. One `jo` session per script.
+2. Precondition: a script with `jo` is refused when p4 needs recovery or its journal's `s_start` is not 0. `hatos-fsprobe` now returns the journal superblock's `s_start` with its incompat mask (`ext4_journal_super`).
+3. Postconditions on the bounded p4 copy, before anything is written back: a `stat` of every `sif` target must show the last value set for that field; `logdump` must list exactly one more `type 2 (commit block)` per `jw` without `-c` than before the run; `jo -c` must leave `csum_v3` in the journal mask. The stderr guard and the stdout `Usage:` guard stay as extra checks.
+
+Tests (real debugfs): `a_journal_script_on_a_p4_needing_recovery_is_refused` (the re-review's exact script; image hash unchanged), `a_journal_script_on_a_journal_that_is_not_empty_is_refused`, `a_comment_longer_than_the_debugfs_read_chunk_runs_nothing` (the same text given raw to debugfs does set uid 4321; through corrupt-for-test the image hash is unchanged), `a_sif_that_debugfs_silently_ignores_is_caught_after_the_run` (`sif / uid 5`, `sif <0> uid 9`: refused, hash unchanged), `verified_sif_edits_are_kept`, `generated_scripts_accept_every_name_the_path_builder_accepts` (a name with ESC through `make_ext4` in a debug build). The interchange test `debugfs_script_is_applied_to_p4_only` still gives two commits with a revoke and mask `0x11`. Scripts using `sif` on other fields (for example `block[2]`) are now refused; no plan uses them.
+
+### 2026-12-04 — `hatos-mount`: label-aware fstab mounter (plan 1, Task 2)
+
+Added the guest crate `crates/hatos-mount` and `config/fstab` (the 8 shipped entries). Nothing in the initramfs or root image runs it yet, so no boot behaviour changes.
+
+- **Design.** All policy (`matches`, `apply`, `run`) sits behind a `Platform` trait; `LinuxPlatform` is the only code touching `/proc/self/mountinfo`, `/proc/swaps`, `mount(2)` and `swapon(2)`. Labels come from `hatos-fsprobe`. Every ext4 mount is preceded by a read-only primary-superblock check (magic, `metadata_csum`, label, size vs partition, feature masks, `ERROR_FS`; a read-only mount skips only the last). `needs_recovery` is allowed; the kernel replays it.
+- **Matching** is per entry type (block, tmpfs with `size=256m` equal to `size=262144k`, bind by backing device plus translated mount root, swap via `/proc/swaps`) plus the per-mount flags `ro nosuid nodev noexec noatime`. A difference is a conflict, never a remount.
+- **Failure rule.** A failed required entry skips later entries whose source lies below its target (transitively) and the independent ones still run; exit 1. With the shipped fstab a failed `/data` skips the four binds and still mounts `/tmp` and swap.
+- **Layout.** `ensure_layout` runs right after `/data` is mounted or matched, creates only missing directories and records the version in `/data/.hatos-layout` only when it grows. The layout parser is repeated in the guest because `hatos-image` is host-only.
+- **Measurements.** 48 crate tests (real `mke2fs`/`debugfs` volumes plus an in-memory platform); `just coverage` gives 710 of 763 lines (93%) for the crate's non-test sources (`main.rs` is 0 of 11).
+- **Smokes.** `just smoke-rust-kernel` passes. `just smoke-linux` could not run: `git submodule update --init linux` fails (`reference repository '/mnt/storage/projects/hatos/linux' is shallow`), also with `--depth 1`.
+
+### 2026-12-04 — `hatos-mount`: review round 1 fixes
+
+The review of `ccdc9fc` found real problems in the production mount path; all fixed (the earlier entry is unchanged, this corrects it).
+
+- **Flags were dropped on ordinary mounts.** `LinuxPlatform::mount` passed only `MS_BIND|MS_RDONLY` first, so the shipped `/data` lost `noatime`; a second run then saw a flag conflict and skipped the four dependent binds. The call sequence is now a pure `mount_plan` (ordinary mount: every per-mount flag in the one call) run through a `MountSys` seam, tested with a recording and a flag-modelling fake.
+- **Binds inherit flags.** Linux copies the source mount's flags to a new bind, so a plain `bind` of a `noatime` `/data` would mismatch its own entry. Every new bind is now followed by `MS_BIND|MS_REMOUNT` with exactly the requested flags; if that call fails the new bind is unmounted so the next run is not stuck on a conflict. Conflicts found during inspection are still never remounted.
+- **`nofail` and conflicts.** A foreign mount at the optional `/boot`, or a missing label for an already mounted target, used to fail the run or abort the loop. They are now that entry's skip (nofail) or failure (required); only an unreadable mount table stops the run, reported in `ApplyReport::inspection_error` (`apply` now returns the report, as in the brief).
+- **Layout marker.** `.hatos-layout` was read and truncated through links; it must now be a regular file (opened with `O_NOFOLLOW`) and is replaced by write-temp, `fsync`, `rename`.
+- **Journal.** The superblock check now requires `has_journal`; the crate README promised it. `hatos-image`'s probe does not require it (it fails later reading the journal); left as is.
+- Smaller: the geometry lookup follows a device alias to the kernel name; tmpfs `mode=` compares as octal; `parse_layout` returns `ParseError`; test fixtures moved to `build/fixtures/hatos-mount-tests/`.
+- The Rust kernel has no `MS_BIND`/`MS_REMOUNT` support (no match in `kernel/`), so the bind paths are only exercised on a model until the kernel plan lands.
+
+### 2026-12-04 — `hatos-mount`: review round 2 fixes
+
+Re-review of the round 1 fixes found four open items (this refines the round 1 entry; it is not rewritten).
+
+- **Atime on bind remounts.** Linux (`do_mount`, "the default atime for remount is preservation") keeps the inherited atime mode when a remount names none, so the round 1 `MS_BIND|MS_REMOUNT` left `noatime` on the plain binds of `/data` and a second run reported a conflict. The remount now names the mode: `MS_NOATIME` when requested, else `MS_RELATIME`. The kernel model in the tests now preserves atime on an unnamed remount; with the old plan `shipped_fstab_mounts_match_on_the_second_run` fails (checked by reverting the fix).
+- **Marker FIFO.** The marker is opened `O_NOFOLLOW|O_NONBLOCK`, so a FIFO in its place is refused instead of blocking PID-1-adjacent boot code. Tested with a real FIFO under a timeout.
+- **Marker publication.** The shared `.hatos-layout.tmp` let one run rename another's half-written file. Each run now creates `.hatos-layout.tmp.{pid}.{nanos}.{n}` exclusively, and re-reads the marker just before the rename, dropping its file when a version at least as new is already there. Tested with 8 writer threads, a failed rename (destination is a directory) and a newer concurrent marker. The recheck narrows the window, it is not a lock; a crash leaves a unique stale temp file.
+- **Device geometry.** `check_ext4` identifies the block device by the opened node's `st_rdev` through `/sys/dev/block/MAJOR:MINOR/size`, not by file name. The test uses a node whose name matches a decoy sysfs entry with the wrong size.
+
+### 2026-12-04 — `hatos-mount`: review round 3 fixes
+
+Refines the round 2 entry above (not rewritten).
+
+- **Marker lost update.** The round 2 recheck was not a lock: v2 could read v1, pause, let v3 publish, then rename over v3. The read, compare, write and rename now run under an exclusive `flock(2)` on `.hatos-layout.lock` (regular file, `O_NOFOLLOW|O_CLOEXEC`). A test seam pauses a v2 writer just before its rename while v3 starts; v3 waits for the lock and the final version is 3. With the lock disabled that test fails (checked).
+- **Geometry without `/sys/dev/block`.** The Rust-kernel storage plan exposes `/sys/class/block/NAME/{dev,size}`; `check_ext4` now scans those entries for the `dev` equal to the opened node's `st_rdev` and reads its `size`. The test uses a node and sysfs entry with different names plus a decoy.
+- **Non-block explicit source.** An explicit ext4 source is opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC`, `fstat`ed and must be a block device (regular files only through `LinuxPlatform::with_regular_files`, a test seam) before any read. A FIFO fails its entry and later fstab entries still run (tested with a bounded wait).
+
+### 2026-12-04 — `hatos-mount`: review round 4 fix (flock on the Rust kernel)
+
+Refines the round 3 entry above (not rewritten).
+
+- **`flock(2)` is `ENOSYS` on the Rust kernel.** Round 3 made marker publication take an exclusive `flock(2)`, but the Rust kernel sends that syscall to its unimplemented path (`kernel/crates/hatos-kernel/src/syscall/mod.rs`), so with writable `/data` mounted there the mounter would fail the layout step and exit 1. The initramfs smoke has no SD drive, so it could not catch this.
+- **Fix.** On `ENOSYS`, and only `ENOSYS`, the mounter logs `HATOS mount: flock unsupported; publishing the layout marker without a lock` and runs the same unlocked read, compare, write and rename. `storage.service` is the only writer by design, so the lost-update race needs a second writer that does not exist. Any other `flock` error still fails. The lock call is a seam: tests inject `ENOSYS` (publishes, logs the line) and `EIO` (fails, marker unchanged, no rename). A later plan adds `flock` to the Rust kernel.
+
 ## 2026-12-04 02:39 EST — Phase 1: `mremap`, QEMU USB CDC-Ethernet, Non-PTY SSH Stdin Fix, & Standalone SD Boot
 
 Completed all 4 Section 1 items from `todo.txt` on topic branch `kernel-todo`:
@@ -1229,7 +1388,6 @@ silicon drivers:
 - `spi: /dev/spidev0.0 ready (spi0=0x3f204000 1MHz cdiv=250)`
 - `hid: attached generic-hid addr=3 port=2 iface=1 ep=4 mps=64 interval=2ms` (non-boot HID interface enumerated cleanly alongside keyboard and mouse)
 
-
 ---
 
 ## 2026-12-04 10:29 EST — OS Standards, Compliance, and Certification Research (`docs/compliance.md`)
@@ -1307,3 +1465,1033 @@ false`, `zizmor`, weekly audit schedule, `deny.toml`, `global-min-publish-age`,
 `dependabot.yml`, `CODEOWNERS`, `bessemer.toml` exemptions, `hatos-logd`/
 `hatos-syslog` descriptions, `cargo-fuzz`, `cargo-mutants`, and
 `docs/security/threat-model.md`).
+
+---
+
+## 2026-12-04 — Dependency licence gate
+
+Added a cargo-deny allow-list for the root, kernel, and two standalone tool
+workspaces, with temporary Slint exceptions pending migration. The baseline
+checkout still identifies HATOS itself as GPL-3.0-only; the planned separate
+relicensing is not present on this branch. Marked the previously publishable
+hatos-uartboot private to exempt the HATOS crate from the dependency policy.
+A publishable GPL-3.0-only fixture is rejected and a GPL-2.0-only fixture is
+accepted. The first full run exposed hatos-uartboot as expected; after the fix,
+all four workspace checks and both fixtures passed. Removing the slint exception
+produced a rejection naming slint 1.19.1; restored it afterward. Cargo-deny warns
+about exceptions that are absent from individual workspaces.
+
+Verification: `just check` passed for userspace, kernel, and the licence gate.
+The gate's failure paths also rejected simulated unexpected GPL-3 fixture
+success, unrelated fixture failure, and GPL-2 fixture failure. This CI-only
+change does not alter guest runtime behavior, so no QEMU smoke test was run.
+
+## 2026-12-04 — Licence gate review fixes
+
+The ESP32-S3 binary requires the `firmware` feature, but the licence gate had
+checked its default dependency graph. A Cargo stub recorded that omission and
+showed all six invocations lacked `--locked`. Another stub made an unrelated
+rejection and a separate fixture mention pass the old two-grep check. The
+command reference, first-run setup, and Limits section also omitted licence
+information. After the fix, the stub confirmed firmware feature coverage and
+locked mode on all six calls; the split JSON diagnostic was rejected and a
+matching rejection was accepted. The negative fixture now verifies the rejected
+crate and GPL-3.0-only licence in the same cargo-deny JSON error.
+
+Verification: `just check-licenses` and `just check` passed. Bash syntax and
+`git diff --check` passed. The documentation now describes feature coverage,
+prerequisites, the standalone command, and the temporary Slint exceptions. This
+changes host CI policy only; no guest runtime or QEMU smoke test was needed.
+
+---
+
+## 2026-12-04 — SD-card root PR #36: bot review fix round 1 (`hatos-mount`, `hatos-image`, `hatos-fsprobe`)
+
+- **Correction to the "Layout" note above (p4 sizes).** That entry says p4's
+  41,416,704 sectors are 31,138,512,896 bytes. They are **21,205,352,448
+  bytes** (41,416,704 × 512). 31,138,512,896 is p4's *end offset* (LBA
+  60,817,408 × 512 = 29 GiB); p4 starts at byte 9,933,160,448 (LBA
+  19,400,704). The "full-size p4 slot" in the next bullet was therefore the
+  21,205,352,448-byte volume, which the expression given there
+  (31,138,512,896 − 19,400,704×512) correctly computes.
+- **Linux hides tmpfs defaults in mountinfo.** `shmem_show_options`
+  (`mm/shmem.c`) prints `mode=` only when it is not `01777` and `size=` only
+  when it is not half of RAM, so the shipped `/tmp` line never matched its own
+  mount. `hatos-mount` now treats a missing tmpfs `mode` as `1777`; a `size=`
+  equal to half of RAM is still a documented limit.
+- **Overmounts and subtree binds.** mountinfo lists a covered mount too, so the
+  mounter now drops any mount whose `(parent id, mount point)` is covered by a
+  later one, resolves symlinked targets before matching, parses mountinfo as
+  bytes (one non-UTF-8 mount point stopped the whole inspection), and needs a
+  block mount's root to be `/` (a bind of a subtree of the right device is a
+  conflict, not a match).
+- **Label candidates can block.** A FIFO named like a block device stalled the
+  label scan at `open`; candidates now open `O_NONBLOCK` and anything that is
+  not a block device is skipped.
+- **Image creation.** A new image is now built under a private
+  `.<image>.new-XXXXXX` name and published with `link(2)`, so a second builder
+  can no longer lock a zero-length file at the public path and refuse it as
+  truncated, and a failed build never unlinks a public path.
+- **ext4 superblock checksum seed.** A review claimed the superblock checksum
+  needs the UUID seed. It does not: `ext4_superblock_csum` is
+  `ext4_chksum(~0, es, offsetof(s_checksum))` (`fs/ext4/super.c`), and an
+  untouched `mke2fs` volume verifies under our probe.
+- Sonar S2612 (`.mode(0o644)` on the layout marker temp file): the marker is
+  only read by root, so it is now created `0600`; no suppression.
+
+## 2026-12-04 — PR #36 review round 3: names that hide sd-fsck state
+
+- **Aliases of the image.** The build lock follows a symlink, but the pending
+  `sd-fsck` link (`<image>.pre-fsck.new-<pid>`) is named after the image
+  file's own name. A build through a symlink or a second hard link took the
+  right lock and still missed the pending link, so a later rollback could
+  restore the pre-repair image over the build. A build now resolves the
+  operand to its real path (checking it still names the locked inode) and
+  refuses an existing image that has more than one hard link.
+- **Pid range.** Staging and pending names now match only pids 1..=2147483647
+  (a positive `pid_t`); `0` or `4294967295` can never come from the tool.
+- **FAT names before p4.** `fatfs` 0.3.6 `validate_long_name` rejects `:`,
+  `*`, names over 255 bytes and characters above U+FFFF, and `create_dir`
+  fails where a file of the same (case-folded) name exists. The pre-probe
+  check now mirrors those rules and opens every source, so a p4 refusal no
+  longer hides an input the writer would reject.
+
+## 2026-12-04 — PR #36 review round 4: durability order, modes and journal compat
+
+- **Rollback replaced before the image rename was durable.** After a failed
+  directory sync at commit point B, the next `sd-fsck` renamed the pending
+  link over `.pre-fsck` and synced only afterwards. A crash then could keep
+  the rollback rename and lose the image rename, which loses the older
+  rollback. The directory is now synced before any pending link is promoted.
+- **Mode of a repaired image.** The clone was created with the image's mode
+  through `open(2)`, so the umask narrowed it (`0664` became `0600` under
+  umask `077`). The clone is now `0600` while staged and gets the image's
+  bits by `fchmod` just before publication.
+- **Cleanup after the lock.** The clone's lock (or the restored rollback's)
+  was dropped before `.p4` cleanup, so a second call in the same process
+  could reuse the pid-derived names in between. The lock is now held until
+  cleanup is done.
+- **Dense fallback past EOF.** When `SEEK_DATA` returns `EINVAL`, the dense
+  extent reached past the end of the source and `read_exact_at` failed. The
+  fallback now stops at the file size; the rest is a hole.
+- **JBD2 compat `checksum`.** The mount check and the `hatos-image` identity
+  check read only the journal incompat mask. The storage plan refuses journal
+  compat `checksum` (`0x1`, v1 commit checksums), so `Jbd2Super` now carries
+  `s_feature_compat` (offset `0x24`) and both acceptors refuse that bit.
+- **`corrupt-for-test` verification.** `sif /home/root ...` followed by
+  `sif /home mode 0100644` was applied but then refused, because the check
+  looked the path up again after `/home` stopped being a directory. A `stat`
+  now runs before each `sif` in the same run, and the final values are read
+  by inode number.
+- **`hatos-mount`.** A `bind` entry with a relative source is now a parse
+  error (it would have been created below the cwd), and `/proc/swaps` is read
+  as bytes like mountinfo, so one non-UTF-8 swap path no longer stops the run.
+
+## 2026-12-04 — PR #36 review round 5: checker confinement, hidden mounts, broken layouts
+
+- **`e2fsck` looked for an external journal on the host.** A staged p4 is a
+  private file, but a superblock that names an external journal
+  (`s_journal_uuid`, `s_journal_inum = 0`) makes `e2fsck` search the host for
+  it. `strace -e openat` of `e2fsck -f -y` on such a 64 MiB test file opened
+  `/sys/block/*/dev` and `/dev/nvme*`, `/dev/sd*` and `/dev/zram0` partitions
+  (blkid by UUID, then `s_journal_dev`); a match is opened read-write before
+  `probe_data` can refuse the result. `-j /dev/null` limits the lookup to
+  `/dev/null`: the same file then exits 12 (nothing published), and the only
+  device opened is `/dev/null`. The option is read only on the external-journal
+  path, so an internal journal and backup-superblock recovery are unchanged
+  (300 MiB ext4 with a zeroed primary superblock: exit 1 and clean afterwards,
+  with and without `-j`). Both checker command lines now carry it.
+- **Cleanup could unlink a replacement.** A failed exclusive extraction removed
+  its output by name. It now removes it only while `lstat` of the name shows
+  the same device and inode as the descriptor it created. A small window
+  between that check and `unlink` remains (Linux has no unlink-by-descriptor);
+  only a process that can rename in that directory can use it.
+- **Mounts hidden by a later ancestor mount.** Mounting `/mnt` after
+  `/mnt/sub` (both children of `/`) hides `/mnt/sub`, and the kernel does not
+  reparent it. `hatos-mount` kept it visible because nothing was stacked on its
+  exact mount point. A mount is now also hidden when a sibling (same parent)
+  sits on a strict ancestor of its mount point; a new `/mnt/sub` mount on the
+  `/mnt` mount stays visible.
+- **A broken layout manifest let the binds run.** A malformed or unreadable
+  `/usr/share/hatos/data-layout` set the exit status but was passed on as "no
+  layout", so the binds below `/data` created their sources on an incomplete
+  layout. `apply` now takes `LayoutInput::{Absent, Loaded, Failed}`; `Failed`
+  fails the layout step after `/data` is mounted, which skips the binds and
+  still runs `/tmp` and swap.
+
+### 2026-12-04: Self-parented mount namespace root
+
+- A self-parented root was mistaken both for its own stacked overmount and for
+  an ancestor sibling of `/data`, hiding the reachable mount. Excluded the root
+  from both comparisons and added a regression fixture for this mount tree.
+
+## 2026-12-04 — Aikido kernel security findings (critical + high)
+
+Fixed ten Aikido pentest findings in `kernel/`:
+
+- `rt_sigreturn` forgery (critical): the kernel now records each signal frame it pushes
+  (`kernel_core::sigframe::SigFrameStack`, per task) and `sigreturn` only accepts an SP matching an
+  outstanding frame, consuming it once. The restored `SPSR` must be EL0t with only NZCV set and
+  `ELR`/`SP` must be below `USER_VA_LIMIT`; otherwise the task gets SIGSEGV. ESR/FAR stay
+  kernel-owned. Limit: a forked child starts with no outstanding frames, so returning from a
+  handler it inherited mid-signal is rejected.
+- Netboot: unauthenticated HTTP initramfs is now compiled in only with
+  `HATOS_ALLOW_INSECURE_NETBOOT=1` (default off). No hash/signature check yet (no SHA-256 crate).
+- ELF parser: all program-header offset arithmetic is checked (`phoff = u64::MAX` returns
+  `Truncated`); regression tests added.
+- `munmap`/`mprotect`: unaligned, overflowing or out-of-user-space ranges return `-EINVAL`; work
+  is proportional to mapped pages (BTreeMap range), not range size.
+- `mprotect` to writable on a fork-shared frame now marks the page copy-on-write instead of
+  granting a writable mapping of the shared frame.
+- `mount` requires `CAP_SYS_ADMIN`; tmpfs `size=` uses checked arithmetic and is clamped to the
+  `/run` cap (`kernel_core::vfs::parse_tmpfs_size`).
+- `kill(i32::MIN)` and `wait4(i32::MIN)` no longer negate (`-EINVAL` / no match).
+- `copy_to_user`: the exception-table entry pointed at the `ldrb`, not the faulting `sttrb`, so a
+  fault on the user store was unhandled; the label now sits on `sttrb`.
+- `sendmsg` SCM_RIGHTS parsing: `cmsg_len` bounds check no longer adds, and the aligned step is
+  checked.
+
+## 2026-12-04 — Aikido userspace findings: untrusted tree paths, argv hardening
+
+Triage of the Aikido critical/high userspace findings. Real bugs:
+`hgit checkout` flattened tree entries without validation and wrote
+`root.join(path)`, so a remote commit could carry `..`, absolute paths,
+`.git/hooks/*` or a symlink-then-file pair and write outside the worktree or
+plant a hook. Fix: `validate_tree_path` (also case-insensitive `.git`,
+trailing dot/space aliases, backslash, NUL, empty), applied to every flattened
+entry before any filesystem change, plus `check_parents` (no symlink
+ancestors) before each write and delete. `write_blob` (restore path) got the
+same guard. Tests: `crates/hatos-git/tests/checkout_safety.rs` builds hostile
+trees with `git hash-object --literally`.
+
+Reviewed, not changed in behaviour: `hatos-shell ls`, `hatos-sshd` key
+directory and `hgit clone DIR` take operator-typed paths (no privilege
+boundary), so they are intended behaviour and are commented in code. The
+`hatos-rg` preprocessor and compositor `Command` uses were already argv-style
+with no shell; hardened anyway (`./` prefix for dash-led relative paths,
+application id allowlist in `spawn_app`).
+
+## 2026-12-04 — Aikido findings: pinned Actions, russh fixture keys, rusqlite 0.42
+
+- Pinned every GitHub Actions `uses:` in `ci.yml`, `qemu-smoke.yml` and
+  `sonarcloud.yml` to a full commit SHA with a version comment (checkout
+  v4.4.0, cache v4.3.0, upload-artifact v4.6.2, install-action v2.90.13,
+  sonarqube-scan-action v5.3.2, rust-toolchain `stable` branch head). The
+  floating major tags were resolved to the commits they pointed to today.
+- Aikido "leaked secret" findings in `crates/hatos-russh/src/keys/` are test
+  fixtures (inside `#[cfg(test)]`, RFC 8410 samples, upstream russh vectors and
+  public keys). Nothing else in the repo references them and none is a deployed
+  host key. Added `// test fixture key, not a secret` comments; the SonarCloud
+  secrets rules S6706/S6693 were already path-scoped to `crates/hatos-russh/**`
+  in `sonar-project.properties`.
+- Bumped `rusqlite` 0.40 to 0.42 in `hatos-logd` (AIKIDO-2026-78633); no source
+  changes were needed. Also moved `libsqlite3-sys` 0.40.0.
+
+## 2026-12-04 — Aikido medium findings: integrated kernel, SSH, hgit, ff-search and dependency fixes
+
+Seven parallel parts (deps, kmm, kdrv, ksys, ssh, git, ffs) were reviewed by separate
+agents and merged into `sheepdog/aikido-med`. The only textual conflict was
+`docs/kernel-build.md` (kmm/kdrv/ksys each appended a section); all sections were kept.
+Deferred work is tracked as GitHub issues #20-#35.
+
+**Important discovery: the default Rust kernel ignores `O_NOFOLLOW` and resolves
+dirfd-relative opens by reconstructing a path string** (`kernel/crates/kernel-core/src/abi.rs`,
+`kernel/crates/hatos-kernel/src/syscall/fs.rs`; it also has no `O_PATH`). The new
+descriptor-relative protections in `hgit` (checkout, restore, mv) and `hatos-ff-search`
+(content, cache, sniff and watcher-overlay opens) are therefore only race-safe on the Linux
+fallback kernel. On the Rust kernel they still reject hostile trees and symlinks in the
+non-racing case, but a concurrent writer can win the check/use window. Tracked in #20.
+
+- **deps:** pinned the SonarQube scan action to v6.0.0 by tag SHA (two command-injection
+  advisories). Upgrades for moxcms, weezl, quick-xml and string_cache are blocked by upstream
+  image/gif/wayland-scanner/lalrpop constraints; the paths are build-time here. Accepted
+  advisories are recorded (#34).
+- **kmm:** ELF loading bounds PT_LOAD to the 39-bit user range and 128 MiB per image and loads
+  into a separate address space. Write-only mappings are normalized to read-write; shared owned
+  frames stay COW across permission upgrades; leaf replacement is break-before-make with
+  broadcast invalidation; empty page tables are reclaimed after shootdown; remap and anonymous
+  range allocation roll back and reserve bookkeeping fallibly. Translation faults during BBM
+  synchronize on the VM lock and retry; UXN is checked independently of AP so execute-only
+  leaves work. Host-tested only. Not verified: SMP fault paths, allocation-failure injection.
+  Deferred: OOM lock inversion and fork/clone rollback (#21, #22), IRQ-off latency (#23).
+- **kdrv:** FAT32 validates geometry, DATA root and chain intersections with the boot root,
+  and checks chains before unlink/rename deletes records. Reserved-memory nodes are no longer
+  allocatable RAM. VCHIQ receive queue, slot/length, TX recycle window and misaligned
+  producers are bounded or rejected; open reservations are token-owned; busy opens leave the
+  port cursor unchanged. The UART chainloader is documented as an unauthenticated development
+  loader. Deferred: port rollover and best-effort peer CLOSE (#28), physical VideoCore
+  verification (#29).
+- **ksys:** signal-return frames reject duplicates and reset on exec; sigreturn keeps
+  kernel-owned ESR/FAR. MemFs rename validates before unlinking and checks ancestry via parent
+  links. Entropy is request-bounded hardware polling; PID 1 retries the RNG for 2 s with a
+  monotonic deadline and halts with a message on failure (fail-closed `getrandom`/exec stay
+  EAGAIN). NET retries after the entropy wait; WLAN gets exactly one attachment attempt from
+  PID 1 after it (a periodic retry spun on the WLAN lock). openat reserves its descriptor slot
+  first; HTTP netboot is capped and CPIO plus an executable `/init` are validated before
+  selecting it; `renameat2` NOREPLACE; fallible tmpfs growth. Deferred: PTY/RLIMIT_NOFILE
+  (#24), SCM_RIGHTS (#25), netboot staging/auth (#26), FAT32/ext2 rename (#27).
+- **ssh:** channel request queue, receive window, no-reply request slots, undersized packets
+  and padding, and cipher-specific block alignment are enforced. Agent connections are capped
+  at 32 with 30 s frame and response deadlines. Agent-forwarding opens need a correlated
+  request; server-initiated channels, and pre-auth connections (64) are bounded, with 10 s
+  identification and 30 s authentication deadlines. Local close drops the channel reference
+  immediately while deferred output keeps its quota slot. KEX callbacks now expose the combined
+  hybrid secret, with a test against an independent digest. Deferred: DATA stall and quota
+  held until peer window or CLOSE (#33).
+- **git:** `hgit` checkout and restore walk no-follow directory handles, validate symlink
+  blobs, duplicate leaves and tree paths before deleting anything, and stage replacements in
+  the parent directory under random exclusive names; mv renames via `renameat`; diff output
+  escapes control characters. Checkout is still not transactional and concurrent worktree
+  writers are outside the trust boundary (#30).
+- **ffs:** the search index uses atomic OR for bigram writes and a 256 MiB cap; `StableVec`
+  and ownerless `ArenaPtr` are no longer public (picker-owned checked resolver); content
+  opens are root-pinned, `openat`+`O_NOFOLLOW` component walks (see the discovery above);
+  watcher admission rejects links and outside-root paths. Log archives use random exclusive
+  temp files. A `/proc` ancestry sweep for service stop was withdrawn because stale parent
+  IDs could signal unrelated processes; stop stays process-group based (#31). logd does not
+  enforce state directory ownership (#32). Windows watcher confinement and lossy non-UTF-8
+  names remain (#35).
+- **Smoke tests:** the physical video smoke server uses a per-run capability and file allowlist.
+- **Testing gaps:** guest tests for SMP abort retry, usercopy fixups, allocation-failure
+  injection, signal return, RNG timeout and FD reservation are missing (#29).
+- **Checks:** `just check` and `just check-no-c` pass on the merged tree.
+
+## 2026-12-04 — smoke-rust-ssh flakiness: exit_group status race fixed, output stall filed (#38)
+
+The merged Aikido tree passed `smoke-rust-ssh` 1 time in 3, failing with `rc=255` after the
+command's output had arrived. This looked like an SSH channel-close regression from the
+hatos-russh changes (see the entry above), but it is not one.
+
+- **Two independent failure modes.** A probe that boots QEMU once and runs 75 concurrent
+  3-way `echo` sessions separated them: (1) `exit-status 255` sent by sshd with correct
+  output, and (2) the 128 KiB download stalling at a multiple of 16 KiB.
+- **Mode 1 bisect.** It reproduced at the same rate with the baseline kernel, with the
+  baseline `hatos-russh`, and with the whole `aikido` baseline tree (1 to 4 failures per 75
+  concurrent sessions), so it existed before these changes. A temporary `eprintln!` in
+  hatos-sshd showed `ExitStatus(unix_wait_status(9))`: the shell was reported killed by
+  SIGKILL after a clean exit.
+- **Root cause.** `exit_impl` gives running sibling threads a pending SIGKILL on
+  `exit_group`. A sibling that took that SIGKILL called `exit_group(9)` itself, and its
+  sibling loop overwrote the leader's unreaped `Zombie(0)` with `Zombie(9)` and sent SIGCHLD
+  again. brush has a tokio runtime, so the race appears whenever the parent reaps later than a
+  sibling thread dies, which happens most under concurrent sessions. Fix: threads killed by a
+  group exit are marked `group_exit` and end as single threads, so the first group status
+  stays fixed (as with Linux `group_exit_code`). After the fix: 1 failure in 225 concurrent
+  sessions, and that one was the stall mode.
+- **Mode 2 (not fixed).** The download stall happened 8 times in 30 on the baseline and 5 in
+  30 on the fixed tree, so it is also pre-existing. The client window is 2 MiB, and
+  `epoll_pwait` re-polls every 1 ms. Suspects are the pipe/`EPOLLET` re-arm or the russh
+  writer wakeup. Filed as #38; `smoke-rust-ssh` stays flaky until it is fixed.
+- **Tooling note.** The smoke script only shows the last SSH result. Wrapping it to add
+  `ssh -vv`, to read the serial console after the ready line, and to fetch
+  `hatosctl logs` after a failure is what separated the two modes.
+
+## 2026-12-04 — correction: exit_group fix scope (follows the smoke-rust-ssh entry above)
+
+The entry above says that "the first group status stays fixed". That claim was broader than
+the first version of the fix. A Codex Sol review found that two threads could both read the
+unlocked `group_exit` flag before either took the scheduler lock, so a second group exit could
+still overwrite the status. The fix now rechecks the flag under the scheduler lock that
+serializes teardown. It also marks a leader whose status a sibling already published, so the
+leader's own exit keeps that status. With this version: 0 failures in 225 concurrent and 240
+sequential SSH sessions, and the rust-kernel, storage, video, gui and hid smokes pass. The
+smoke-hgit and smoke-services smokes (Linux kernel) pass too.
+
+The same review found older lifecycle races that this fix does not cover. A leader still
+executing on another CPU is published as `Zombie` (it can be reaped or stranded). `clone` and
+`exec` can race a group exit. Plain leader `exit` tears down the whole group, unlike Linux.
+Canceled syscall stacks are not unwound. All are filed as #39.
+
+Correction to the Aikido merge entry: the `docs/kernel-build.md` conflict in merge `50a1250`
+was between the kmm and kdrv additions at the end of the file. The ksys documentation arrived
+later in `18c0560`, and no content was lost.
+
+## 2026-12-04 — PR #18 CodeRabbit round: cross-model fix loop (CR3–CR10)
+
+CodeRabbit's PR #18 review raised ten findings. Codex Terra wrote each fix and Codex Sol
+reviewed it, read-only and in a private build directory, until every part passed. Each part
+took 2–6 rounds. The review rounds found real defects, not only style issues:
+
+- **Signal frames (CR3).** A new frame at an address that is already outstanding now
+  replaces that one-shot authorization, so repeated `siglongjmp` recovery to the same
+  target keeps working. Abandoned frames at distinct addresses still fill the 64-record
+  bound (#46): address order cannot show which frames are live.
+- **hgit / chmod (CR4, CR5).** hgit reuses its no-follow root descriptor. The Rust kernel
+  now implements `fchmod` on the open inode. The review then found three follow-on bugs:
+  chmod had no owner/`CAP_FOWNER` check, `F_SETFL` replaced the whole flag word (so
+  `O_PATH` could be cleared), and runtime memfs files always belonged to root (so an
+  unprivileged creator could not chmod its own file after the check was added). Open flags
+  now live in a kernel-core `OpenFlags` type whose only setter is masked. The hgit smoke
+  used `test -x`, but Brush implements that through `access()`, which HATOS stubs, so the
+  assertion could never fail. It now compares `stat -c %a` with 755, and the check also runs
+  in `smoke-rust-ssh` because `smoke-hgit` boots the Linux fallback.
+- **SSH EOF/CLOSE (CR6).** Awaiting queue capacity inside the packet handler stopped the
+  session loop, so a consumer that depended on that loop could deadlock. EOF and CLOSE now
+  go through per-channel deferred sends that keep their order. Duplicate EOF is ignored,
+  and session teardown aborts all pending sends.
+- **Netboot / getrandom / FAT (CR7–CR10).** The early netboot retry had called the Wi-Fi
+  path before its driver existed. It now retries only Ethernet, paced and bounded by the
+  DHCP deadline. Strict extraction first leaked into local boot, where an archive that
+  booted before would now panic; it now applies only to downloads. The temporary 64 MiB
+  cap is removed after validation. Blocking `getrandom` honours `GRND_INSECURE` and
+  returns `EINTR` only for signals that will be delivered. Two review rounds found that
+  ignored signals (first through the scheduler scan, then through the direct wake in
+  `sched::kill`) could cut its 2 ms retry delay short. The final fix keeps one deadline
+  across early wakes and leaves the `wait4` child-exit wake unchanged. FAT chains use Brent
+  cycle detection and a sparse 1,048,578-cluster fixture covers read, truncate and unlink.
+  Infallible metadata allocation during netboot validation stays open under #26.
+
+Lesson: when a reviewer could only check a decision helper, the useful fix was to move the
+state itself into kernel-core (`OpenFlags`, `wait_until`) so the syscall calls the tested
+code directly. A second wrapper around raw words did not close the gap.
+
+## 2026-12-04 — correction: no Rust-kernel hgit smoke (follows the CR3–CR10 entry above)
+
+The entry above says the executable-mode check "also runs in `smoke-rust-ssh`". It does not.
+In QEMU that check failed with `An IO error occurred while opening the index`. gix-index
+maps `.git/index` with `mmap(PROT_READ, MAP_PRIVATE, fd)`, and the Rust kernel returns
+`ENOSYS` for every file-backed mapping. So `hgit status`, `commit` and `restore` have never
+worked on the Rust kernel; `init` and `add` do.
+
+A copy-in snapshot for private file mappings made the smoke pass, but the Codex Sol review
+found four high-severity problems: incomplete writable pages are visible to sibling threads
+while the mapping is populated, non-fixed placement can reuse occupied pages (`mmap_anon`
+has the same bug), frame allocation under the VM spinlock can enter the OOM path in the
+wrong lock order, and `PROT_EXEC` lacks I-cache maintenance. That is a feature of its own,
+so it stays out of PR #18 and is tracked in #47 with the review findings as requirements.
+The Rust smoke check was removed. Executable restore is covered by `smoke-hgit` on the
+Linux fallback and by kernel-core host tests for `fchmod`.
+
+## 2026-12-04 — PR #18 round 2: kernel, userspace, and SSH backpressure fixes
+
+Round 2 of PR #18 review (Aikido + CodeRabbit) produced three focused sets of fixes across the Rust kernel, userspace (`hatos-ff-search` / `hgit`), and `hatos-russh`:
+
+- **Kernel (`r2k`, `b4bd54a` & `364f1e7`).** Validated the complete rounded extent against `USER_VA_LIMIT` for anonymous and device mappings (allowing extents ending exactly at the limit, and letting moving `mremap` grow fall through to relocation when `MAYMOVE` is set). Shared a bounded vacant-range placement helper starting at the cursor in the B-tree (`pages.range(start..)`) for non-fixed `mmap` and `mremap`. Preflighted permissions and COW faults across all pages before multi-page user writes so later faults cannot leave a partially cleared `clear_child_tid`, and made `SigFrameStack` growth for distinct addresses fallible (`try_reserve`). Directory descriptor `fchmod` initially re-resolved the stored pathname, which risked hitting a replacement entry or the hidden `/data` mountpoint; MemFs directory opens now retain and release their original mount and inode identity so `fchmod` and `fstat` operate on the retained inode (FAT and synthetic directories continue returning `EINVAL`). Updated `docs/commands.md` to limit retained-inode rename semantics to the Linux fallback and document the Rust kernel's pathname-based directory lookups. Signal allocation failure, moving-grow at the limit, and multi-page writes still lack direct guest failure-injection tests (`just check-kernel` passed 93 host tests). VM page-map metadata allocation and OOM reclaim under the VM lock remain deferred to #50.
+- **Userspace (`r2u`, `98e9a5c`).** Rejected outside-root paths in `hatos-ff-search` `add_new_file` even when `follow_symlinks` is enabled so admitted items never silently fail content reads. Opened unpinned no-follow roots with `O_DIRECTORY` so a FIFO root does not block waiting for a writer, and retried `EACCES` on Linux/Android intermediate directory opens with `O_PATH | O_DIRECTORY | O_NOFOLLOW` to support search-only parents. In the non-Unix no-follow fallback, checked every component below the root with `symlink_metadata` before canonical containment (explicitly retaining its non-atomic pathname caveat; Windows cross-compilation was unavailable). Restored `Worktree::classify` for the empty root path using its retained descriptor so `hgit mv dir/file .` works while `parents` still rejects empty mutation paths.
+- **SSH backpressure (`r2ssh`, `7239372` & `f86a5ff`).** Added packet-path validation rejecting `DATA` and `EXTENDED_DATA` larger than the channel's advertised maximum before debiting the window. Fixed a round-1/2 regression where routing `DATA` through per-message deferred tasks charged valid traffic against the control-message flood cap and broke flow control: restored awaited `DATA`/`EXTENDED_DATA` delivery after any deferred control tail so the bounded application queue applies backpressure to packet reading (the full-queue stall remains tracked in #33). Reserved two of the 18 per-channel pending task slots for `EOF` and `CLOSE` alongside 16 pending requests, while keeping the 256 session-wide task cap (including closed channels), finished-handle pruning, and teardown abort.
+
+## 2026-12-04 — PR #18 round 3: `/data` directory `fchmod` and local SSH channel close cleanup
+
+Aikido's check on `05b7fcd` flagged two remaining gaps:
+
+- **`/data` directory `fchmod` (`kernel/crates/hatos-kernel/src/vfs/mod.rs`).** `FileObject::Dir` previously stored `memfs: Option<(MountPoint, InodeId)>`, causing `open_data` directories on `/data` (FAT32) to fall into the `-EINVAL` branch of `chmod_file` while `FatFile` and `chmod_path` on `/data` succeeded as no-ops. Replaced `memfs` with `DirBacking::{MemFs(MountPoint, InodeId), Data, Synthetic}` so `/data` directories also return `Ok(())` in `chmod_file`, MemFs directories continue acting on their retained inode, and synthetic directories (`/proc`, `/sys`, `/dev`) still return `-EINVAL`.
+- **Local SSH channel close cleanup (`crates/hatos-russh/src/server/{session,encrypted}.rs`).** `Session::close` previously closed only the protocol-level channel entry, leaving deferred request/terminal delivery tasks, `ChannelRef`, and `terminal_eof` state intact until session drop and ignoring subsequent peer `CHANNEL_CLOSE` frames. Added `Session::cleanup_local_channel` to abort and remove deferred tasks, `ChannelRef`, and EOF tracking idempotently on `Session::close` and on peer `CHANNEL_CLOSE` after protocol removal, covered by `local_close_cancels_deferred_tasks_and_releases_session_quota`.
+- **Watcher overlay relative-path helper (`crates/hatos-ff-search/src/file_picker.rs`).** Extracted `relative_path_for_event` so both `find_file_index_with` and `handle_file_modify` share base-prefix stripping and the Windows canonical-relative fallback when updating the bigram overlay.
+- **Round 3 follow-up (`encrypted.rs`, `vfs/mod.rs`).** Preserved `ChannelRef` on premature peer `CHANNEL_CLOSE` for unconfirmed server-initiated opens (`!is_pending_channel_open` guard), and returned `-EINVAL` for `DirBacking::Data` in `chmod_file` so `/data` directories do not falsely report permission changes.
+- **`/run` tmpfs remount guard (`kernel/crates/hatos-kernel/src/vfs/mod.rs`).** `mount("tmpfs", "/run", ...)` now returns `-EBUSY` if `MountedFs::RUN` is already set so `vfs.run` cannot be replaced underneath open `MemFile`/`Dir` handles.
+
+
+
+### 2026-12-04 — UI I/O seams
+
+Added an injectable UI environment for launcher state and socket paths, proc
+readings, the Files initial directory, the Console shell, and serial output.
+The guest retains its existing defaults; an unavailable serial device falls
+back to a sink. The Files text field now takes its initial path from the same
+environment as its listing, and Console retries keep the configured shell.
+The three new environment tests initially failed to compile because `Env` did
+not exist; after implementation all 59 `hatos-ui` tests passed. GUI smoke and
+full project verification were started to check the guest and workspace.
+
+Verification completed: `just check` passed (1,074 userspace tests passed, one
+skipped; 44 kernel-core tests passed). `just smoke-gui` passed on QEMU with a
+1024×768 RGB565 framebuffer and launcher rendering (194 colors, 327 mint and
+132 text pixels).
+
+### 2026-12-04 — Slint characterization harness
+
+Added a test-only toolkit-neutral UI harness with a mock-clock Slint software
+platform, fixture environment, RGB565 frames, snapshots, input and geometry
+helpers. Extracted the production telemetry tick so the harness and guest use
+one implementation. The two harness self-tests first failed to compile because
+the harness and fixture did not exist, then passed after implementation.
+`just check` passed after fixing two Clippy warnings in the first run. The
+harness runs under nextest's process isolation and does not replace guest smoke
+coverage.
+
+QEMU verification: `just smoke-gui` passed with a 1024×768 RGB565 framebuffer,
+Wayland SCM_RIGHTS and SO_PEERCRED checks, and launcher rendering (194 colors,
+327 mint pixels, 132 text pixels).
+
+### 2026-12-04 — Retry UI serial markers
+
+The Task 2 review found that opening the UART during environment creation made
+an early failure suppress all later markers. The guest writer now opens, writes
+and closes the UART for each complete marker, silently dropping a failed open.
+A deterministic injected opener failed its first marker and accepted the next;
+the test failed to compile before the writer was added and passed afterward.
+The isolated run/proc fixture test first failed on the missing run files and then
+passed with distinct values. Notes UTF-8 byte-count and full Telemetry marker
+characterization tests passed on their first run because those formats were
+already correct. Environment tests no longer open the host UART. `cargo nextest
+run -p hatos-ui` passed, and `just check` passed after two test-only Clippy
+warnings were corrected.
+
+`just smoke-gui` passed on the Rust-kernel QEMU launcher (194 colors, 327 mint,
+132 text pixels). The Linux callback smoke sequence stopped before boot: this
+worktree's `linux/` submodule is uninitialized, so `just smoke-wayland` could
+not find `allnoconfig`; `just smoke-launcher` consequently did not run.
+
+## 2026-12-04 — UI harness review corrections
+
+The Task 3 review found that the shell fixture used Brush arguments, Console text bypassed its PTY, asynchronous workers could be starved by virtual-time polling, reactivation omitted the epoch and active event, Notes registered a separate callback, and damage reported redraw requests rather than rendered regions. The harness now configures `/bin/sh -i`, routes Console text through the existing input queue, paces `run_until`, mirrors activation and inactive timer pumping, shares the guest Notes callback, and reports nonempty rendered damage. The Slint platform is reused per thread for multi-role scenarios. An interactive shell test exercises startup, computed output and restart; existing marker tests cover the shared callback. Guest Brush arguments and behavior remain unchanged.
+
+## 2026-12-04 — Slint behavior parity scenarios
+
+Added generic launcher, chrome, app, Console and rendering scenarios, registered once for Slint so a future Iced harness can run the same bodies. The Console test waits for a `cat` I/O handshake and the returned shell prompt around Ctrl+C; sending input immediately after the interrupt races terminal flushing. The brief's proposed 500 bright pixels in every mode did not match Slint: an idle Console with its shell prompt rendered 177 pixels brighter than #a0a0a0. Its assertion uses a 100-pixel floor; other modes retain 500. Mint is counted with the smoke script's color predicate. The per-thread Slint platform now creates a fresh window per harness to avoid reusing renderer damage with a new pixel buffer. No guest UI behavior changed.
+
+Validation: five consecutive `cargo nextest run -p hatos-ui harness:: --retries 0` runs passed (38 tests each), as did `just check`. `just smoke-rust-gui` passed on QEMU: 1024×768 RGB565, 194 colors, 327 mint and 132 light-text samples; device-tree compilation emitted the existing `/soc` unit-address warning.
+
+## 2026-12-04 — UI layout probes and snapshots
+
+Added toolkit-neutral RGB565 region probes and an ignored PPM exporter for comparison with the future Iced UI. Slint's third launcher row is clipped by the initial viewport, so its probes check the visible tile fill and top border; the first two rows have four-edge checks. Thin lines and bars use narrow bands with three-pixel sampling insets, and gauge fractions are captured from the harness. The monitor divider is at y=264, while the other non-Console app dividers are at y=96. The probes describe the initial launcher viewport and do not claim to track arbitrary scrolling.
+
+Validation: synthetic probe and PPM tests passed, `layout_probes_hold_in_every_mode` passed on Slint, and `just ui-snapshots` generated all seven 1024×768 PPM files. `just check` passed, including the merged licence gate; cargo-deny reported unmatched exception warnings while its positive and negative fixtures passed.
+
+## 2026-12-04 — Stronger UI parity scenarios after Task 4 review
+
+Mutation checks confirmed that the former wheel and keyboard scenarios still passed with each scrolling path disabled, the Files busy scenario passed with a writable path, and the Files arrow scenario passed when all arrows were dropped. The strengthened scenarios now fail those mutations: the wheel click is at a point newly covered by the last row, the keyboard check finds both selected borders within the viewport using the mint palette predicate, and Files checks both text fields plus controlled request counts and distinct completions. Left and Right are verified by inserting text at different caret positions, with launch-socket checks after each arrow; a shared Wayland dispatch test records terminal byte sequences only for the active terminal sink. Slint moves the single-line path caret on Up/Down, so the test checks those before the Left/Right editing sequence.
+
+The old 200 ms `cat` delay was a scheduling assumption, not a readiness guarantee; removing it made the original test fail on this host. The replacement waits for a foreground command's output, interrupts it, and requires a new prompt before a follow-up command. The shell fixture clears startup hooks and fixes its prompt and locale. `run_until` now has a host-time watchdog independent of virtual timer steps and waits for PTY readiness; Files parity searches use controlled completion. Removing only the browse callback's busy guard did not make the strengthened UI scenario fail because Slint's read-only input consumes Enter while busy; the observable no-new-request behavior was unchanged in that mutation. Guest behavior is unchanged by the test seam and query observation property.
+
+Validation: five consecutive `cargo nextest run -p hatos-ui --retries 0` runs passed (106 tests each; one ignored snapshot test). `just check` and `just check-no-c` passed; the latter included `hatos-ui`, Brush and coreutils. `just smoke-rust-gui` passed on QEMU (194 colors, 327 mint and 132 light-text samples). `just smoke-launcher` could not build its Linux guest: the `linux` submodule is uninitialized and `make allnoconfig` had no target, so the Linux launcher/Files smoke did not run.
+
+## 2026-12-04 — Task 6 baseline attempt (incomplete)
+
+The Rust QEMU launcher reached its first frame, but the click-driven launcher
+smoke did not launch Console and repeatedly logged USB tablet transfer errors.
+The Linux QEMU launcher sequence completed with all seven roles; the recorded
+baseline uses that kernel, following the controller's subsequent update. A
+repeat comparison failed because Monitor cold-start latency exceeded 1.5 times
+its baseline, demonstrating that the timing gate needs further investigation.
+
+Host `cargo llvm-cov nextest -p hatos-ui --summary-only` ran 106 tests (one
+skipped) and reported line coverage below 70% in `harness/snapshots.rs`
+(69.81%), `main.rs` (31.48%), and `wayland.rs` (48.09%). The latter two include
+framebuffer and Wayland runtime/event-loop paths that the current host scenarios
+do not execute. Additional meaningful coverage is still required before Task 6
+can be committed; the UI comparison needs a repeatable latency method as well.
+
+## 2026-12-04 — Task 6 controller clarification
+
+The controller accepted Linux QEMU for the UI baseline and deferred the
+sub-70% `main.rs` and `wayland.rs` runtime loops to their Task 11 rewrite.
+The earlier single-sample latency comparison failure motivated three independent
+QEMU samples and median aggregation; a latency regression now requires both a
+1.5× increase and an absolute increase above 250 ms. Pixel limits are unchanged.
+
+The snapshot exporter was exercised against a temporary directory for all app
+roles: its line coverage increased from 69.81% to 93.75%. The refreshed host
+coverage run passed 107 tests (one skipped); overall line coverage was 82.50%.
+The three-sample Linux QEMU baseline was regenerated, two independent
+`just ui-compare` runs passed, and plain `just smoke-launcher` passed.
+
+## 2026-12-04 — Task 5 layout probe review fixes
+
+Reworked the UI probes to check visible border edges, thin cursor and divider
+shapes, continuous gauge and scrollbar runs, panel/control edges, and title
+glyph clusters. Whole-frame tests exercise translations of −2 and +2 pixels;
+the gauge transition permits antialiased pixels. Deterministic monitor fixtures
+cover nonzero values on every gauge plus zero, full and unavailable states.
+After keyboard scrolling the suite checks the selected tile border and clicks
+it to verify the About launch. The shell fixture now invokes `/bin/sh` with the
+temporary script as an argument, so the temporary directory need not be
+executable. Review finding 6 was intentionally left unchanged by controller
+instruction. The changed checker tests were observed failing before their fixes;
+three `cargo nextest run -p hatos-ui --retries 0` runs passed afterward.
+
+Correction to the preceding entry: the new checker variants, translated frames,
+invalid cursor, excluded divider, and wrong-tile tests were observed failing
+before their fixes. The additional zero/full gauge and misplaced-shape checks
+were added after those checker implementations and passed on their first run.
+
+An additional title-alignment test exposed that separated mint clusters could
+appear too far to the right and still pass. The checker now requires the first
+cluster near the expected left edge; the test failed before this change. The
+final three UI test runs each passed 123 tests with one ignored snapshot export.
+
+## 2026-12-04 — Slint baseline translation stability
+
+- The Linux QEMU UI baseline counted one phase of a 4×4 sampling grid, so a two-pixel translation of thin accents or text could change counts enough to fail comparison. Baseline measurements now count the full frame; the existing Rust GUI smoke analyzer still defaults to its original four-pixel grid and thresholds.
+- Added Python regression cases for translated thin mint accents and antialiased light text, plus truncated metric payloads. Restricted the synthetic translation scenario to Slint and retained the unshifted layout probe in the shared parity suite. The ordinary launcher smoke retains its initial screenshot without loading or running the metrics analyzer.
+- Regenerated the three-run Linux QEMU baseline with `just ui-baseline`; two independent `just ui-compare` runs and plain `just smoke-launcher` passed. `cargo nextest run -p hatos-ui --retries 0`, `just check`, and the Python comparison tests passed. The `linux/` checkout remained clean.
+## 2026-12-04 — Iced render surface
+
+Added a headless Iced tiny-skia surface for the ongoing Slint migration, with bundled fonts, layer-based damage, and RGB565 conversion. Iced 0.14.1 swaps red and blue in its tiny-skia output for softbuffer, so the conversion reverses that swap. Frame tests preserve the Iced UI cache across draws. The guest still runs Slint; the new surface is not wired into the session yet. Musl linking needs an empty libdl archive because the enabled Wayland softbuffer backend adds -ldl while musl provides dlopen in libc.
+
+The workspace-wide test build unifies softbuffer's `wayland-backend/client_system` feature with the compositor test client. Unlike the Rust backend, the libwayland backend returns an empty protocol error message (confirmed in `wayland-backend` 0.3.17). Adjusted the negative tests to verify message text when available while retaining object, interface, and error-code assertions for both backends.
+
+Verification: the six render tests passed, the release AArch64 musl binary built and `file` reported it statically linked, `just check-no-c` and `just check-licenses` passed, and `just check` passed after the workspace Wayland backend test adjustment. The surface is not yet connected to a guest launch path, so no new QEMU behavior was claimed.
+
+## 2026-12-04 — Correction: Iced backend and edge damage
+
+The earlier Iced render surface entry incorrectly concluded that softbuffer's Wayland feature and an empty libdl archive were safe. Review showed Cargo unifies `wayland-backend/client_system` into the live guest UI, which then tries to load libwayland at runtime and fails; the joint UI/compositor link also lacks the UI build script's stub. Replaced that feature with softbuffer 0.4.8's KMS feature, removed the stub, and restored the compositor's protocol-error text assertions. The headless renderer does not open a KMS device; the guest retains the Rust Wayland client. The previous note about accepting empty error messages no longer applies.
+
+The Iced damage grouping function drops subpixel rectangles before rounding. A quad clipped at x=1023.25 reproduced a stale rightmost pixel: the edge regression initially returned no damage. Intersecting and rounding outward before grouping makes it return the 1×10 edge rectangle and update the pixel.
+
+Verification: the guest feature tree has only `wayland-backend/default`, the joint UI/compositor release build linked both binaries statically, the combined UI/compositor suite passed 161 tests, `just check`, `just check-no-c`, and `just check-licenses` passed, and `just smoke-gui` passed in QEMU with Wayland launcher rendering (194 colors, 327 mint and 132 text sample pixels).
+
+## 2026-12-04 — Iced state and update logic
+
+Added an independent Iced UI state model and pure message-to-effect transitions. Launcher entries come from the existing application catalog; navigation clamps to the actual entry count. Note edits report UTF-8 byte lengths, and browse requests preserve their input while rejecting a second request during a search. Launch, file browsing, and serial work remain outside the update function. The live guest still uses Slint; this state layer is not wired into its session yet.
+
+Verification: all 11 state tests failed against the initial placeholders and passed after implementation. `just check` passed, including the userspace and kernel checks. No new QEMU run was needed for this unwired state layer; the prior Task 7 QEMU GUI smoke covered the unchanged guest path.
+
+### 2026-12-04 — Iced state review and headless views
+
+- Reviewed the Iced state and update commit independently. The merge retained both worklog histories, and `just check` passed on the merged tree.
+- Rendered all seven roles with Iced and ran the existing geometry and colour probes. The Iced scrollbar blends one scanline where its fractional thumb edge meets the track, so the probe allows the blended colour only near the transition. Solid regions still require the exact RGB565 colours.
+- The Notes editor produced no damage when the same layout drew a second time. The guest shell still needs to skip idle relayouts. The UI suite passed 147 tests, and the package passed Clippy with warnings denied.
+
+### 2026-12-04 — Iced input translation
+
+- Mapped evdev keys and Wayland pointer events to Iced and kept the Console's VT byte sequences on the same printable US key table.
+- Iced's single-line input consumes horizontal arrows but leaves vertical arrows unhandled. The Files wrapper captures both vertical arrows while focused. The UI test checks actual Iced event statuses for all four arrows, and the keyboard shortcut filter limits launcher navigation to launcher mode.
+
+### 2026-12-04 — Iced guest cutover
+
+- Both toolkits passed all shared scenarios before removal of the Slint dependency. The non-empty Notes scenario returned no damage on an immediate second frame. The split Iced shell now serves the Wayland and direct framebuffer paths, tracking widget redraw deadlines without laying out or drawing on idle passes.
+- The host Wayland integration test starts the actual compositor protocol implementation, checks a shared RGB565 presentation, and sends evdev navigation through the compositor to the launch socket. UI line coverage measured 96.10%, including 90.61% in Wayland. `just check-no-c` compiled no C.
+- The Rust QEMU GUI smoke passed. Linux QEMU completed all three launcher workloads, including Files and Notes resume, but the first comparison rejected excess mint title pixels in three roles. Reducing the non-Console title from 32 to 29 px brought the headless Files sample from 506 to 418 mint pixels versus 285 in the saved baseline. The header and existing thresholds kept their dimensions and values.
+- Iced removed the temporary GPL-3.0-only package exceptions. Its tiny-skia dependency uses softbuffer's KMS feature to keep the Rust Wayland backend available for static guest linking. Rendering uses application-owned memory and converts only damaged regions to RGB565.
+
+### 2026-12-04 — Iced verification on the updated main branch
+
+- Merged the SD-image and mount work from `origin/main` and retained all previous worklog entries. `just check` passed with 1,433 userspace tests, and `just check-no-c` passed for guest crates and tools.
+- `just ui-compare` passed across all seven roles after three Linux QEMU boots. Files' median mint coverage was 418 pixels versus 285 in the saved baseline. The Linux Wayland smoke completed a Console PTY, pipeline and four live Monitor gauges. Rust QEMU rendered the Iced launcher and its video smoke detected clean VCHIQ/MMAL degradation.
+- Side-by-side PPM review covered all roles. The snapshot exporter now waits for the Console prompt rather than the first cursor update, which can arrive separately. README screenshots come from the current QEMU guest.
+- Compared sequential Linux QEMU benchmark runs of Iced and the saved Slint image. Both idled at 25.00% host CPU. Median cached focus measured 6.08 ms on Iced and 5.97 ms on Slint. Iced's slowest sampled transition was 22.07 ms. The baseline launcher's median cold start was 2,842.72 ms, and Iced's was 1,645.70 ms. The stripped executable grew from 6,558,560 to 9,197,416 bytes.
+
+### 2026-12-04 — Iced launcher on the physical Raspberry Pi 3 B
+
+- UART-loaded the release's slim kernel and initramfs with CRC checks, booted to `sshd.service`, and activated `graphical.target` over pinned-key SSH.
+- `just smoke-pi3-gui` passed. The Flint 1920×1080 capture showed the Iced launcher with six app tiles and the selected Console border. The smoke measured 523 colours, 700 mint samples, and 283 light-text samples. `/dev/fb0` and the Wayland socket were present.
+
+### 2026-12-04 — Snapshot encoder review
+
+- Aikido flagged path traversal in the test-only RGB565 PPM helper. The existing destinations came from a test fixture and the built-in role catalog. The encoder now accepts an open writer, and its malformed-frame test checks that it writes zero bytes before returning an error.
+- The first SonarCloud coverage run timed out in the Console restart scenario after it sent a command before the new fixture shell reached its prompt. Both restart scenarios now wait for the prompt before sending input to each shell.
+
+### 2026-12-04 — SonarCloud review of launcher verification
+
+- The workspace and coverage jobs passed, but the quality gate flagged CLI-selected JSON paths and two complex test functions. The launcher smoke now passes each sample over standard output and uses the documented paths for the current report and saved baseline.
+- Split the layout probe dispatcher into separate cursor, scrollbar, glyph, gauge and border checks. The existing pixel tolerances remain in the individual checks and the 67 harness and view tests passed.
+- The updated launcher runner passed the three-boot comparison. The scroll check resamples within a deadline so it can observe frames delayed by host load. It still requires the original minimum visible delta.
+
+### 2026-12-04 — Notes and Files clipboard review
+
+- CodeRabbit traced a text-loss path from Iced Cut to the null clipboard. Notes and Files now retain clipboard data inside their shell process. Notes also applies each pending editor action before handling the next event, so a batched Select All and Cut sees the actual selection. Tests cover cut followed by paste in both roles.
+- The host harness now defers drawing hidden apps after their initial frame. A controlled Files search test verifies hidden completion and visible redraw after activation. Invalid panel and clipped-border bounds return probe failures before sampling, and the full-gauge and NaN cases are checked independently. The previously deferred multi-row gauge and gauge-fixture assertions remain recorded in the migration ledger.
+- `just check` passed with 1,437 userspace tests. The Rust QEMU launcher and three-boot Linux QEMU parity comparison passed. A Linux QEMU keyboard exercise cut a 13-byte note to zero bytes and pasted it back through the guest's USB and Wayland input path.
+
+### 2026-12-04 — Verification after merging the security updates from main
+
+- Integrated PR #18 from `origin/main` while keeping main's worklog as an exact prefix. `just check` passed all 1,510 userspace tests with four nextest workers and four Rayon threads after a concurrent run received SIGTERM. `just check-no-c` also passed.
+- Rust QEMU rendered the launcher and passed the video smoke. Linux QEMU passed the Console and telemetry smoke and repeated the three-boot launcher comparison across all seven roles.
+
+### 2026-12-04 — Protect journaled SD partitions from the legacy ext2 writer
+
+- The SDHOST probe previously treated ext magic as enough to select a writable ext2 volume. The probe and ext2 mount now enforce the same feature policy. A clean journal still requires the journal-aware driver, so the legacy probe reports `has_journal` and proceeds to FAT32. Directory-entry writes check the inode's HTree flag before allocating or writing, including both parents of a rename.
+- `just check` passed with 1,510 userspace and 96 kernel-core tests. The ext2 fixture uses e2fsprogs 1.47.4 to build an actual HTree, compares the filesystem byte-for-byte after refused mutations, and passes `e2fsck -fn` after allowed writes.
+- The QEMU storage smoke initially stalled while opening Brush through the serial prompt. Running guest commands over the existing pinned-key SSH path let both boots complete. On a 128 MiB virtual card the test verified the journaled ext4 partition byte-for-byte, recovered FAT32 long-name and 16 KiB files after restarting QEMU, and passed `fsck.vfat -n`. Physical Pi verification remains pending.
+
+### 2026-12-04 — Rust SDHOST block nodes and bounded I/O
+
+- Registered a shared SDHOST controller behind a bounded clean-sector cache. Legacy storage and the read-only MMC block nodes use the same driver. Partition views translate requests to bounded card offsets, and legacy ext2 now receives a bounded view of its own partition. Invalid partition ranges or overlap suppress the legacy auto-mount.
+- Data commands check the card response before transfer and carry one 500 ms deadline through card readiness. Acknowledged writes require a ready card in Transfer state. The cache records only successful writes, and SD sync errors propagate to `fsync` and are logged during reboot.
+- `just smoke-rust-storage` passed. The HATOS fixture exposed the whole disk and all four partitions, returned the ext4 label through p2, stopped at the partition boundary, refused raw writes, and skipped the legacy mount. The mixed FAT32 and ext4 fixture persisted its files through two boots without changing ext4. A separate plain ext2 fixture wrote to the selected partition and passed host `e2fsck -fn`.
+- `just check` passed. These tests covered QEMU and host fixtures. Direct physical SDHOST timing and Rust ext4 mounts remain unverified.
+
+## 2026-12-04 — Local Aikido SAST cleanup (`ci.yml`, `sonarcloud.yml`, `hatos-compositor`, `scripts/`)
+
+Addressed the actionable findings from the full local `aikido_scan_paths` sweep on `998181b` (one commit per file):
+
+- Set `persist-credentials: false` on `actions/checkout` in `.github/workflows/ci.yml` and `.github/workflows/sonarcloud.yml`.
+- Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
+- Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.
+
+### 2026-12-04 — Rust mount topology and vnode lookup
+
+- Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
+- `just check` passed with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests. The mount tests use MemFs and verify that retained directory references survive rename, move, and detach. `just smoke-rust-kernel` passed in QEMU. Live VFS integration and guest mount syscalls are still pending.
+
+### 2026-12-04 — Linux fallback SDHOST bring-up
+
+- Built an isolated Linux kernel with MBR, BCM2835 SDHOST DMA, VFAT, ext4/JBD2, and swap. With the stock board tree's secondary controller disabled and `mmc0` pointed at SDHOST, QEMU booted to the console and reported `sdhost-bcm2835 3f202000.mmc: loaded - DMA enabled (>1)` and `mmcblk0: mmc0:7048 QEMU! 64.0 MiB`. The preferred controller works, so this configuration does not need the SDHCI fallback.
+- The pinned Linux tree deliberately leaves `GENHD_FL_REMOVABLE` clear for MMC block devices because hotplug creates and deletes the device itself. The controller checker records the kernel's `removable` value and identifies the controller by its platform-driver and device-tree links. The DTB checker separately checks the absence of `non-removable`.
+- The normal Linux build generated and checked both QEMU DTBs without changing the upstream blob. The four-partition HATOS image smoke found one SDHOST card, verified FAT32 and read-only ext4 root contents, wrote to journaled ext4 data, and confirmed `/dev/mmcblk0p3` active in `/proc/swaps`. Linux console, SSH, and Wayland smokes passed against the same kernel build. `just check` passed with 1,510 userspace, 96 kernel-core, and 10 Python tests.
+
+### 2026-12-04 — PID 1 switches to a read-only SD root on Linux
+
+- Added `hatos.root=` selection with a ten-second wait, shared ext4 validation, root-contained preflight, and a rollback path for each virtual-mount move. The pinned Linux tree mounts initramfs on top of nullfs, so `pivot_root(".", ".")` can commit the handoff and the old mount can be detached. PID 1 re-execs with `--switched-root` and imports the stage-1 journal record once.
+- The first QEMU boot exposed a mismatch between the manager's runtime directory and the stage-1 log directory. The record step now creates its own parent in the movable `/run` tmpfs. The Linux handoff smoke proved that PID 1 re-executed from read-only `/dev/mmcblk0p2` and that the old root no longer appeared in its mount table. Selecting p4 as root then proved that failed preflight unmounted it and started `console.target` on the initramfs.
+- The Linux SD and Wayland regression smokes, Rust initramfs boot smoke, and `just check-no-c` passed. These tests use the existing full boot archives. Automatic persistent mounts, the minimal archive, and Rust SD-root support are still required.
+
+### 2026-12-04 — Persistent mounts and a graphical session without data
+
+- Added the fstab oneshot and ordered Console, SSH, and the compositor after storage. Storage has bounded retries. Its final failure remains visible through the service journal and the launcher's status until a retry succeeds. DNS now writes into the runtime filesystem, and the SSH and GUI shells use the persistent home when it resolves.
+- In Linux QEMU, verified all four bind mounts came from p4 and p3 was active as swap. Synced one file through each bind, sent SIGKILL to QEMU, and confirmed `NeedsRecovery` on p4. Rebuilt the image without writing p4. The next boot reported ext4 recovery complete and returned every marker from the new boot and root generation.
+- Booted a separate image whose data partition had the wrong label. After five storage attempts, PID 1 recorded the failure, started the compositor and sshd, and the launcher reported the storage banner. SSH remained usable, with a writable `/tmp` and no data binds.
+- `just check` passed with 1,522 userspace, 96 kernel-core, and 10 Python tests, and `just check-no-c` passed. Linux service lifecycle and the normal Rust boot and graphical smokes passed.
+
+### 2026-12-04 — Clean reboot and poweroff from the SD root
+
+- After services stop, switched-root PID 1 drains the remaining guest processes, skips kernel and runtime mounts, disables swap, unmounts the fstab targets and any remaining storage mounts, and syncs. It records each failure and the teardown result before the final shutdown journal entry. The host test verifies that the broadcast and mount operations cannot run outside PID 1.
+- The first guest reboot closed its SSH transport before the command response. The QEMU check now uses the emulator exit, kernel reboot or poweroff line, preceding clean teardown line, and the ext4 state as the completion evidence.
+- Linux QEMU recovered the journal after the hard stop, read all four markers after rebuilding, and then executed a guest reboot and poweroff. Both shutdowns unmounted p4 and left it clean. A host `hatos-image fsck --check` on the powered-off image passed with e2fsck 1.47.4. The degraded graphical boot passed again.
+- `just check` passed with 1,526 userspace, 96 kernel-core, and 10 Python tests. `just coverage` generated LCOV. A local intersection of the patch and instrumented Rust lines estimated 72.5% line coverage, with the runtime PID 1 paths accounting for most uncovered lines. The Rust full SSH smoke timed out during its large transfer, which matches the known limit in #38.
+
+### 2026-12-04 — Linux SD draft gate follow-up
+
+- SonarCloud reported 72.5% new coverage and flagged the caller-supplied DTB path flowing into a command argument. The checker now opens the file itself and invokes `fdtget` with a fixed-form descriptor path and an option terminator. A DTB named `-t` passed via that path.
+- Separated boot selection from PID 1's event loop and tested recovery decisions, stage-1 journal import, reaping, target fallback, and teardown with an unreadable mount table. `just check` passed with 1,532 userspace tests, and `just coverage` measured 951 of 1,182 added instrumented Rust lines locally (80.46%). The Linux QEMU root handoff and failed-preflight recovery smoke passed again. Hosted review checks must confirm the new results.
+
+### 2026-12-04 — Verify the generated Linux QEMU device trees by fixed path
+
+- SonarCloud accepted the new-code coverage at 80.5% but still flagged the command-line path passed to the DTB checker. The Linux build always produces the same two blobs. The checker opens those two paths from the repository root and uses their descriptors for property reads.
+- Both generated DTBs passed. A copied display DTB with its `mmc0` alias changed to the disabled SDHCI controller failed with the expected error. `bash -n scripts/build-qemu.sh` passed.
+- Merged the Rust SDHOST block-node update from `origin/main` and kept its worklog entries as an exact prefix. `just check` passed on the combined tree with 1,532 userspace, 104 kernel-core, and 10 Python tests.
+
+### 2026-12-04 — Rust VFS baseline and synthetic filesystem split
+
+- Before changing live VFS code, ran the Rust QEMU boot, GUI, HID, audio, video, SD storage, and UART boot smokes. All passed. The full SSH smoke timed out while reading the large stdin round-trip file, matching the existing QEMU transfer flake in #38.
+- Moved the procfs, sysfs, and device open and stat handlers into separate modules. Kept the existing synthetic entry names, modes, device numbers, and lock boundaries. The next VFS stage can resolve backend vnodes without moving hardware-facing handlers at the same time.
+- On the rebuilt kernel, the QEMU `ls -l /dev /proc` comparison matched modes, device numbers, and entry names. `head -n 1 /proc/vmstat` returned the same `nr_total_frames` value. The Rust boot, GUI, USB HID, audio, and video smokes passed again.
+- The rebuilt kernel also passed the Rust SD smoke with legacy FAT32 and ext2, bounded reads through the HATOS partition nodes, and the fixture's journaled ext4 preserved across boots.
+- `just check` passed after the split with 1,510 userspace tests, 114 kernel-core tests, and seven Python tests.
+
+### 2026-12-04 — Route live Rust VFS lookups through the mount tree
+
+- Replaced prefix routing with mount records for the in-memory filesystems, synthetic devices, and legacy SD data. Exec and firmware lookup now walk that tree. Tasks and directory descriptors carry a mount ID and vnode, and relative syscalls pass raw components to the walker. A QEMU guest test renamed its current directory and still opened a file both from that directory and through its pre-rename descriptor. It also traversed an absolute symlink across mounts before applying `..`.
+- The first storage regression run showed that SDHOST probed before the VFS existed. The namespace therefore lacked the legacy mount and wrote to RAM. Registration now follows VFS initialization. The full SD smoke then passed for FAT32 persistence across QEMU restarts, bounded ext2 writes, preservation of the journaled ext4 fixture, and the HATOS partition nodes.
+- `just check` passed with 1,511 userspace tests, 114 kernel-core tests, and 10 Python tests. QEMU boot, GUI, HID, audio, and video passed. The `/dev` and `/proc` names, modes, device numbers, and first `/proc/vmstat` value matched the baseline. The full SSH baseline and first live-tree run timed out during the large binary transfer from #38.
+- Open file operations still use their existing backend handles. Mount lifetime accounting, the new mount syscalls, and the Rust ext4 and swap backends remain to be integrated.
+- The UART chainloader loaded the slim kernel and its external test archive. The first full status probe returned `EAGAIN` and the retry passed the UART boot and interrupt-burst smoke. A later full SSH run timed out during its initial `hatosctl status` probe. SSH commands used by the SD persistence smoke completed successfully.
+
+### 2026-12-04 — Live Rust mount syscalls and root pivot
+
+- Added privileged tmpfs, bind and recursive bind, mount moves, per-mount remounts, ordinary and lazy unmount, and the dot-to-dot root pivot. Open descriptions and task paths hold mount references. A detached mount stays available to an existing directory descriptor, and its backend is reclaimed after the final reference is released and the namespace reaps it.
+- Added live mount tables and task-root links in procfs. Writes through read-only mounts fail, including writes through regular files opened before a tmpfs remount. Executable loading checks noexec on the resolved mount.
+- `just check` and `just smoke-rust-mounts` passed. The disposable QEMU fixture checked privilege, recursive bind, move, read-only writes, noexec, normal unmount with open descriptors or a cwd, and relative lookup through a detached directory. It moved the four virtual mounts, pivoted to tmpfs, detached the old root, read `/proc/1/root` as `/`, and re-executed from the new root. The initial fixture's 1 MiB tmpfs was too small for the executable used in the noexec check, so its verified fixture size is 8 MiB.
+- Rust SD-root boot still needs the ext4 and swap drivers. Advisory file locking and switched-root shutdown are still pending on the Rust kernel.
+- Integrated the merged Linux SD boot work and preserved its worklog as an exact prefix. `just check` passed on the combined tree with 1,533 userspace tests, 114 kernel-core tests, and 13 Python tests.
+- On the combined Linux and Rust tree, the Rust mount, boot, GUI, and SD storage smokes passed. The SD smoke verified legacy FAT32 persistence, bounded ext2 writes, read-only HATOS partition nodes, and an unchanged journaled ext4 fixture.
+
+### 2026-12-04 — Rust reads ext4 and switches to the SD root
+
+- Reused the host image probe's superblock parser and CRC-32C in the bare-metal kernel. The ext4 driver validates geometry, supported features, primary metadata, block mappings, and directory records before use. Eight e2fsprogs 1.47.4 fixtures verified these checks, including corrupted metadata, indexed directories, external extents, uninitialized blocks, and legacy indirect block maps.
+- Connected the reader to bounded SD partitions and the mount namespace. The device claim survives lazy detach and drops when the last open reference is closed. The QEMU fixture read 3 MiB from a detached volume, checked directory search and file read permissions, executed through an ext4 symlink, and rejected writes and duplicate mounts.
+- Rust PID 1 re-executed from the read-only `/dev/mmcblk0p2` root in QEMU using the full initramfs. A deliberately wrong data label left the requested console usable. Selecting that data partition as root failed preflight and started the recovery console. These scenarios use the same bootable image fixture generator as the Linux smoke.
+- `just check` passed with 1,533 userspace tests, 114 kernel-core unit tests, eight ext4 integration tests, and 13 Python tests. The read-only backend rejects recovery-required volumes until JBD2 replay is implemented. Writable data mounts and Rust swap remain pending.
+- The full `just smoke-rust-ext4-ro` recipe passed, followed by the Rust boot, GUI, and legacy SD storage smokes. Ext4 directory binds passed. Regular-file binds involving ext4 return `EOPNOTSUPP` because a file inode alone cannot identify a particular hardlink name for the mount table.
+
+### 2026-12-04 — ext4 path descriptors and directory bounds
+
+- Addressed the read-only ext4 review findings. Ext4 path-only directory opens skip enumeration. Read, positional read, and directory enumeration return `EBADF` for path-only descriptors while metadata remains available.
+- Reject repeated physical blocks in ext4 directory walks and bound each directory snapshot. A checksummed legacy block map with a duplicate block now fails before it can repeat entries.
+- The disposable QEMU fixture dropped privileges and verified metadata, read, pread, and getdents behavior on ext4 path-only descriptors. It uses the AArch64 openat syscall directly to preserve `O_PATH` through the musl test harness. Ext4 host tests, the kernel checks, and the full QEMU ext4 scenario set passed.
+
+### 2026-12-04 — Rust replays a dirty ext4 root
+
+- Added 4 KiB internal JBD2 recovery for read-only mounts on writable devices. The three passes scan committed transactions, collect revokes and restore eligible home blocks. The SD partition stays claimed through the final flush. A replay failure keeps the journal available, and a pending orphan list still requires Linux to finish recovery.
+- The host tests replayed e2fsprogs plain and checksum-v3 journals, including an escaped block, a committed revoke, a lost commit header, and a committed header with a stale second sector. A corrupt descriptor prevented home writes. A corrupt data block was skipped while a subsequent valid block was replayed. Both ordinary recovered images passed `e2fsck -fn`.
+- `just check` passed. QEMU booted the Rust kernel with the full initramfs from a root containing a deliberately dirty checksum-v3 journal. PID 1 switched to `/dev/mmcblk0p2` read-only and the console read the replayed marker. A missing data label still left the console running, and a bad root selection still entered recovery.
+- Rust read/write ext4, orphan processing, swap, the minimal initramfs, and physical card flashing remain open.
+- In the combined branch, `just check` and the QEMU ext4 scenarios passed with the directory and path-descriptor review fixes. The final kernel check also covered simultaneous wrap of the journal ring and transaction IDs, and preserved the log start as the next head when no commit survived.
+
+### 2026-12-04 — Rust writes JBD2 transactions
+
+- Added a kernel-core writer for empty 4 KiB journals. It enables checksum v3 before publishing a log, reserves credits for each metadata step, restores both newly staged and previously staged blocks after a failed step, and bounds a transaction to 256 metadata blocks and the available log space.
+- Commits flush ordered data, publish the journal position, write records and the commit checksum, then flush before checkpointing. Deferred checkpoints preserve the newest committed transaction and provide its metadata to reads. An I/O failure latches the writer's error so a retry cannot replace an uncertain transaction.
+- The host tests recovered a checksummed inode-table update to identical bytes through Rust and e2fsprogs. They also checked the full 256-block reservation across descriptor boundaries, recovery and upgrade of a plain journal, and ordered-data and commit-flush failures.
+- All 35 sector-cut positions for a single-block transaction recovered either the old or committed block, followed by a clean `e2fsck -fn`. The QEMU read-only ext4, dirty-root handoff, degraded storage and failed-root recovery scenarios passed. `just check` and the final kernel checks passed.
+- The journal writer is exercised in kernel-core fixtures. Ext4 mutation and VFS sync still need to call it before read/write SD mounts can be enabled.
+
+### 2026-12-04 — journalled ext4 allocation and file creation
+
+- Connected writable kernel-core mounts to the journal writer. Mounting and unmounting manage the ext4 recovery anchor. Reads of inode tables, extent blocks, and directory blocks see staged metadata. File data is written to its home blocks before the journal commit.
+- Added checksummed block and inode allocation for flex block groups. File and directory creation, inline and block-backed symlinks, mode changes, sparse writes, conversion of unwritten extents, and depth-one extent growth pass host tests. The QEMU VFS still keeps ext4 mounts read-only while the remaining namespace operations are implemented.
+- Tested a durable sync followed by a simulated hard stop, a multi-group 6 MiB write, directory growth, and seven cut positions surrounding the commit and checkpoint of a directory and file. Recovery produced either the old namespace or the complete committed subtree with its ordered data. e2fsprogs accepted the images.
+
+### 2026-12-04 — journal replay validates the volume and destinations
+
+- The read-only ext4 PR merged as `24c5418`, and the journal replay PR now targets `main`. Review prompted preflight checks for the internal journal UUID, unsupported tag flags and nonzero high destination words in the 32-bit journal format. The pinned Linux writer does not emit deleted tags. HATOS rejects them before replay.
+- Block zero is a valid ext4 replay destination because it contains the primary superblock. Replay checks its checksum, identity, geometry and recovery flag, and preserves the reserved bytes outside that structure. Tests cover a valid journalled superblock update and invalid updates to the reserved prefix or recovery flag.
+- The pinned Linux commit header stores eight checksum words beginning at byte 16. Its seconds field begins at byte 48. Added a regression check with distinct bytes at offsets 40 and 48.
+
+### 2026-12-04 — ext4 namespace edits and interrupted reclamation
+
+- Added rename, unlink, rmdir, truncate, timestamp updates, and inode holds in kernel-core. Directory moves update both parents and the child's dotdot entry. A rename over an open file preserves the old inode until its final release. Deletion handles Linux hard links and shared external xattr blocks.
+- Truncate commits the shorter size and links the inode on ext4's legacy orphan chain before zeroing the retained tail and reclaiming extents. Each reclaim step frees data in one block group and may remove an empty extent leaf. It commits before the freed blocks can be reused. Mount recovery resumes linked truncations and reclaims unlinked inodes. With no live clock, reclamation uses the inode's recorded time for its deletion stamp. Using a small nonzero stamp was rejected by e2fsck because it resembled a stale orphan pointer.
+- Host tests interrupted cross-directory replacement and multi-group truncation around durability boundaries. The resulting namespace and file bytes matched the last committed state, and every recovered image passed `e2fsck -fn`.
+- Added a disposable QEMU SD root with a checksummed pending journal and a legacy orphan. The first boot attempt exposed a kernel stack overrun when the release build kept the journal scan frame during reclamation. Separating the two phases reduced the mount frame from about 15 KiB to about 2 KiB in the AArch64 disassembly. The guest then switched roots and reported the expected increment in free inodes.
+- Primary-superblock replay now writes only sectors 2 and 3 after checking the surrounding bytes, the recovery flag, and the block and cluster geometry. The tests reject changes to the cluster geometry and check that a valid update writes only the intended sectors before final journal retirement. Deleted tags, nonzero high block words, and unknown flags are rejected explicitly before replay. The kernel checks, `just check`, and the disposable QEMU ext4 smoke passed.
+
+## 2026-12-04 — Writable SD data through the Rust guest VFS
+
+- The first Rust QEMU boot reached the read-only SD root and continued into the console, but `storage.service` could not mount its required entries. The storage journal showed `EROFS` from creating existing mount-point directories. The Rust kernel now reports `EEXIST` for an existing entry and still returns `EROFS` for a new entry on the read-only root. The guest persistence fixture asserts both results.
+- The next boot mounted the ext4 data partition and bound all four requested directories. The fixture wrote and synced sparse files, verified truncate and rename over a live file descriptor, and checked UID/GID ownership and sticky-directory permissions. Each persistent path reported block device 179:4.
+- A SIGKILL left p4 in `NeedsRecovery`. The host image builder preserved p4 during a rebuild, and the next guest saw the new root generation and all four saved payloads. Guest reboot and poweroff both reported clean storage teardown. The usual watchdog reset occurred under QEMU and the final host `hatos-image fsck --check` returned e2fsck exit 0.
+- `just check` and the Rust read-only ext4 and root recovery smoke passed. These QEMU runs used the full test initramfs. Rust swap, the minimal boot archive, and physical-card image verification remain separate milestones.
+
+## 2026-12-04 — Minimal SD initramfs on both kernels in QEMU
+
+- Both kernel build scripts now generate a boot archive from the guest manifest. It keeps PID 1, the mount and console tools, and recovery units. The full system marker, network daemons, SSH keys, and GUI binaries stay in the full archive. With the test userspace used here the boot archive was 29,757,404 bytes with 97 entries, down from 56,936,808 bytes and 120 entries.
+- Rust QEMU booted the slim kernel with this archive as its external initrd and repeated the four-path persistence check. Without a root selection, PID 1 logged the recovery decision and the serial console answered a command. With a valid SD root and a missing data label, the graphical target stayed active and the launcher reported the storage failure on the serial line.
+- A separate Linux build set `CONFIG_INITRAMFS_SOURCE` to the minimal list and used the pinned kernel source. In QEMU it switched to the read-only SD root and reported the active swap partition. Selecting the data partition as root instead caused preflight to fail and opened the recovery console. Default Linux and Rust build and launch recipes still use the full archive outside of the Rust SD smokes.
+- With that minimal Linux build, the full persistence smoke also passed after SIGKILL, rebuild, guest reboot, and poweroff. The data check returned e2fsck exit 0, and the missing-label case retained both the launcher and SSH. Two parallel Rust test runs reached the serial prompt but timed out waiting for a command response. The final Rust persistence and read-only smokes passed on retry. The persistence fixture now verifies the rebuilt generation during the same invocation that checks all four paths.
+
+### 2026-12-04 — Ordered ext4 failures keep the mount read-only
+
+- Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
+- The existing feature check rejects the read-only-compatible bigalloc bit before reaching the writable allocator. Tests now exercise writable mount rejection for all disallowed feature fixtures. The block and inode bitmap checksum code matches the pinned Linux `fs/ext4/bitmap.c`, which checksums the bitmap from the volume seed. The separate group-descriptor checksum includes the group number.
+
+### 2026-12-04 — Swap header validation is shared with the Rust kernel
+
+- Started Rust swap support by exposing the existing swap probe to no-std callers. The parser reads the 4 KiB little-endian version 1 header, including the last page, UUID, label, and bad-page table. It rejects an empty swap area, a table that extends into the signature, and bad-page indexes outside the area. The caller can compare the declared byte length against its opened partition.
+- Verified the parser against a real `mkswap` volume and malformed headers. The same validation now runs during guest label lookup. The Rust kernel still needs partition activation, page-out, page-in, and reclaim before the header can be used for swap.
+
+### 2026-12-04 — Linux recovers the same card after a Rust hard stop
+
+- Linux replayed the Rust-written data journal and verified payloads on all four binds, but the host still reported the volume as unchecked after Linux cleanly unmounted it. Rust had cleared `EXT4_VALID_FS` when setting the journal recovery bit. Linux preserves that flag on writable journaled mounts and restores the incoming state on clean unmount.
+- Rust now preserves the validation flag while making the journal recovery bit durable. The repeat run hard-stopped Rust, booted Linux from the same image, confirmed journal replay and all four payloads, and powered off. The host reported p4 clean and e2fsck exit 0. A subsequent Rust boot verified all payloads again. The kernel fixture now checks both superblock bits after a simulated hard stop.
+
+### 2026-12-04 — Rust activates and uses the SD swap partition
+
+- Rust now claims the swap partition through the same exclusion mask as ext4, validates swap v1 geometry against the opened partition, and allocates reference-counted page slots. The normal fstab boot exposes p3 in `/proc/swaps`. A disposable guest checks active capacity, `CAP_SYS_ADMIN`, duplicate activation and refusal to use the mounted root partition as swap.
+- Anonymous mmap and heap growth reserve demand-zero pages. Reclaim takes address spaces without blocking on busy ones, invalidates a leaf across CPUs before writing the page to SD, and restores the leaf if the write fails. The scheduler caches each task's immutable page-table root, takes snapshots before reading VM contents for OOM, and moves clone's TID writes out of the scheduler lock.
+- The snapshot pressure runs touched a 779,730,944-byte mapping and measured 17,156 to 17,396 KiB of swap in use. Remap and the child data check both passed. The first fork check then compared global swap counters across child exit. The guest transcript showed that assertion firing while the network service was restarting. The test now requires live slots before swapoff and verifies every retained parent page after the drain. A snapshot also avoids a host flush for every emulated SD sector during pressure tests.
+- The final snapshot smoke passed with 17,556 KiB swapped after writing the mapping and 17,032 KiB still live before the successful drain. Swapoff first returned `ENOMEM` under pressure, then returned success after release of the large allocation. The parent verified every page in its retained window after swapoff and after the child's private writes. The guest powered off with clean storage teardown. The Rust SD persistence, degraded-session, and recovery smoke also passed with the pager.
+## 2026-12-04 — Relicense: GPL-3.0-only → GPL-2.0-or-later
+
+The owner relicensed HATOS from `GPL-3.0-only` to `GPL-2.0-or-later`. Git
+history shows a single author, so no other contributor had to agree.
+`LICENSE` now holds the canonical GNU GPLv2 text (md5
+`751419260aa954499f7abaabaa882bbe`). `license` changed in `Cargo.toml`,
+`kernel/Cargo.toml` and both `tools/*` crates. The README badge and the License
+and Limits sections were updated. Vendored packages (`hatos-russh` Apache-2.0,
+`hatos-rg`, `hatos-ff-search`) keep their upstream licences.
+
+Why "or later" and not "only": a `cargo metadata` sweep found Apache-2.0-only
+crates in guest binaries: `ring`, `russh-cryptovec`/`russh-util`, the vendored
+`hatos-russh`, `gix-imara-diff`, `unicode-bom` and `borsh-derive`. It also found
+`unicode-linebreak`, which the planned Iced text stack needs. Apache-2.0 is
+incompatible with GPL-2.0-only, so a GPL-2.0-only HATOS would have to drop or
+isolate them. Issue #40 tracks a possible later move to GPL-2.0-only.
+
+This change also motivates the planned cargo-deny gate, which rejects
+GPLv3-family dependencies and allows GPLv2, LGPL-2.x, MPL and permissive
+licences, and the Slint→Iced migration (Slint is `GPL-3.0-only OR` proprietary).
+See `docs/superpowers/plans/2026-12-04-slint-to-iced.md`.
+
+## 2026-12-04 — Licence split: kernel GPL-2.0-or-later, userspace MIT OR Apache-2.0
+
+Follow-up to "Relicense: GPL-3.0-only → GPL-2.0-or-later" above, which set
+every package to `GPL-2.0-or-later`. The owner then chose to license by
+component: the kernel stays `GPL-2.0-or-later`, and the userspace crates become
+`MIT OR Apache-2.0`, the usual Rust convention.
+
+Changes:
+- Workspace `Cargo.toml` `license = "MIT OR Apache-2.0"`. Crates that inherit the
+  workspace licence follow it. `kernel/Cargo.toml` and `tools/` stay
+  `GPL-2.0-or-later`.
+- New `LICENSE-MIT` (Kerry Hatcher, 2026). `LICENSE-APACHE` is copied from
+  `crates/hatos-russh/LICENSE-APACHE`. Root `LICENSE` remains the GPLv2 text.
+- Vendored forks keep their upstream licences: `hatos-russh` Apache-2.0,
+  `hatos-ff-search` MIT, `hatos-rg` Unlicense OR MIT.
+- `scripts/build-rust-kernel.sh` and `scripts/build-qemu.sh` install
+  `/etc/hatos/licenses/HATOS-GPL-2.0.txt`, `HATOS-MIT.txt` and
+  `HATOS-Apache-2.0.txt` in the guest image.
+- README badge, License section and Limits bullet rewritten. `docs/development.md`
+  states which workspace carries which licence.
+
+Why the "or later" rationale changed: the earlier entry chose "or later" because
+Apache-2.0-only crates (`russh`, `gix`, `unicode-linebreak`) were linked into
+GPL guest binaries. Userspace is now permissive, so those crates no longer
+constrain the licence. The kernel links none of them. Its dependencies are
+MIT/Apache-2.0 or 0BSD, so `GPL-2.0-only` remains possible. Issue #40 still
+tracks that choice.
+
+Verification: `cargo metadata --no-deps` reports `MIT OR Apache-2.0` for the
+userspace workspace and `GPL-2.0-or-later` for `kernel/`. Not yet done:
+`just check`, the image build with the new licence files, and any QEMU/Pi
+smoke run.
+
+Open items:
+- `deny.toml` and `just check-licenses` are still planned, not built.
+- `docs/superpowers/plans/2026-12-03-esp32s3-hid-injector.md` still says
+  `GPL-3.0-only` for the injector crate, which is now `GPL-2.0-or-later`. It is a
+  historical plan, so it is not edited here.
+- brush-shell and coreutils (installed from crates.io by `scripts/guest-tools.sh`)
+  have not had their dependency licences checked.
+
+## 2026-12-04 — Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-licenses`
+
+Correction to "Licence split: kernel GPL-2.0-or-later, userspace MIT OR
+Apache-2.0" above, which kept `tools/` on `GPL-2.0-or-later`. The owner says the
+two firmware tools (`tools/esp32s3-hid-injector`, `tools/xiao-uart-bridge`) are
+firmware for the bench's debug hardware, so they are now `MIT OR Apache-2.0` too.
+Only `kernel/` stays `GPL-2.0-or-later`.
+
+Changes:
+- Both tool `Cargo.toml` files: `license = "MIT OR Apache-2.0"`. The README and
+  `docs/development.md` licence text is updated to match.
+- `deny.toml` added at the repository root. It sets the licence allow-list:
+  permissive licences (MIT, Apache-2.0, BSD, ISC, Zlib, 0BSD, Unicode, Unlicense,
+  CC0, BSL, CDLA-Permissive-2.0), MPL-2.0, and the GPLv2 and LGPLv2.1 families.
+  GPL-3.0, LGPL-3.0 and AGPL-3.0 are not listed, so they fail. Anything unlisted
+  also fails.
+- `just check-licenses` runs `cargo deny check licenses` against `deny.toml` for
+  the userspace, kernel, `xiao-uart-bridge` and `esp32s3-hid-injector` lockfiles.
+  It is not in `just check` yet.
+- The ESP32-S3 HID injector implementation plan
+  (`docs/superpowers/plans/2026-12-03-esp32s3-hid-injector.md`) is deleted. It
+  stays in git history. Its design spec,
+  `docs/superpowers/specs/2026-12-03-esp32s3-hid-injector-design.md`, is kept.
+
+Result of `just check-licenses` (cargo-deny 0.20.2):
+- `kernel/`, `tools/xiao-uart-bridge` and `tools/esp32s3-hid-injector`: licenses ok.
+- Userspace: fails on Slint. `hatos-ui` depends on `slint`, `slint-build` and
+  `slint-macros` 1.19.1, licensed `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0
+  OR LicenseRef-Slint-Software-3.0`. The GPLv3 option is rejected by policy. The two
+  LicenseRef options are not SPDX identifiers and are not on the allow-list. No
+  other userspace dependency fails.
+- The check is deliberately left strict. Adding an exception for Slint's
+  royalty-free option would need an owner decision. Until the Slint→Iced migration
+  removes Slint, the check fails and is not part of `just check`.
+
+Not covered: the brush-shell and coreutils guest tools installed from crates.io,
+which are outside the workspace graph.
+
+## 2026-12-04 — Correction: rebased onto main; Slint failure and duplicate gate
+
+This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-licenses`" and "Licence split" above. The entry above reported that the userspace licence gate failed on Slint. That result came from the stale base `ebca3bc`, which predates the Iced cutover.
+
+`main` (998181b, PR #51) already has the Iced migration, with Slint removed from the lockfile. `main` also has its own licence gate: `deny.toml`, `scripts/check-licenses.sh` with fixtures, and `check-licenses` in `just check`. The `deny.toml`, `just check-licenses` recipe, command-table row, README Slint limit and development-doc sentence that I added on the stale base are dropped in favour of `main`'s versions.
+
+The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
+
+Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
+
+### 2026-12-04 — Production SD root manifest boots
+
+- The kernel build scripts now produce the complete ext4 root manifest next to the minimal boot archive. It puts programs in `/usr/bin` and supplies the normal `/bin`, `/sbin/init`, and `/root` links. The fstab and data layout manifest are in the root, and persistent mount points stay empty until the data partition is mounted.
+- Built a card image from the production root manifest with the Rust slim kernel, minimal initramfs and DTB as FAT boot files. The Rust QEMU guest switched to that root and reported the SD swap partition active. The normal launch recipes still need to use and coordinate updates to this image.
+
+### 2026-12-04 — Standard QEMU recipes boot the partitioned SD image
+
+- The regular build recipes now update the boot, root and swap partitions while preserving data. Launch recipes check the generation on FAT before starting QEMU. They hold the build lock until QEMU confirms that it opened the image.
+- `just smoke-sd-launch` passed with a fresh disposable image. The Rust and Linux boots activated the same swap partition. Linux read the Rust marker under `/home` and wrote one under `/etc/local`. After rebuilding for Rust, both markers remained. Each guest reported clean storage teardown and powered off. The wrong-generation launch refused to boot, and the final data check returned e2fsck status 0.
+- The minimal CPIO measured 29,757,404 bytes on both builds. The full test archives measured 56,966,036 bytes (Rust) and 57,098,280 bytes (Linux). The persistent test image was 34,359,738,368 bytes apparent and used 85 MiB on the host. Runtime memory reclaimed during handoff was not measured.
+- Pi firmware staging supports direct firmware boot and UART chainloading. The physical card was not written or unmounted. The firmware directory and boot on the physical Pi remain to be verified.
+
+### 2026-12-04 — Merge the ext4 allocation checksum clarification
+
+- Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
+
+### 2026-12-04 — QEMU SD recovery and degraded sessions verified
+
+- `just smoke-rust-sd` checked all four persistent paths after a QEMU hard stop, an image rebuild, and guest reboot. The Rust launcher displayed its storage warning while running without the data partition. A separate boot opened an interactive recovery console from the minimal archive without an SD root.
+- The Linux SD persistence and handoff smokes passed. The four paths survived hard stop, rebuild and reboot. The graphical session and SSH remained available with the wrong data label. A Linux boot using only the embedded archive and an invalid root label opened a serial recovery console and executed `/bin/echo`.
+- `just check-no-c` passed for the guest crates and both crates.io guest tools.
+
+### 2026-12-04 — Physical-card identity and usage checks
+
+- Added descriptor-based Linux media checks for device number, disk sequence, size, and logical sector size. The card fingerprint includes the MBR layout, FAT volume ID and filesystem UUIDs. A test changes only the FAT ID and verifies that the same-size replacement is refused.
+- Added sysfs checks for removable USB and MMC devices, partitions and holders, and checks for mounts, swap and system disks. A regular-file fixture confirmed that an exclusive read/write open can read back through the same descriptor it wrote through. Clippy passed and all 180 tests for the two host image crates passed.
+- A read-only inventory showed the designated 31,914,983,424-byte USB card with 512-byte sectors and a mounted HATOS volume at `/run/media/kwhatcher/HATOS`. Its volume ID was 3030-CF8A. There was no physical write or unmount. The flash command, the durable fingerprint record, and physical boot verification remain to be wired up.
+
+### 2026-12-04 — Guarded flash, readback and Pi bench commands
+
+- Added `sd-flash-plan`, `sd-flash`, and `sd-verify`. The plan only issues a token for a matching, unused card. The writer validates the media again through its exclusive descriptor, checks the staged firmware and the clean source filesystems, zeroes sparse image holes, and writes a new MBR disk identifier. After partition refresh it verifies the bounded readback and publishes a private fingerprint record. The loop self-test runs in advisory CI and uses its own source, target and state directory.
+- The image and filesystem suites passed 185 tests, including a synthetic Pi image checked by dosfstools and e2fsprogs, protection of bytes outside the write boundary, mismatch refusals, and the record round trip. The Python suite passed 25 tests. A socket-based UART firmware fixture checked both uploads and their CRCs after the on-disk kernel file changed.
+- Added the Pi bench check for the flashed generation, read-only root, four persistent binds and swap across reboot, with clean serial shutdown confirmation. No real card was unmounted or written. Staging the physical image requires the owner's Pi firmware directory.
+
+### 2026-12-04 — Loop-device flash and serial staging verified
+
+- The advisory CI job for PR #68 exercised the real Linux block-device open, flash, record and full readback on a disposable loop device. It passed. The physical card remains untouched.
+- `just smoke-uartboot` passed in QEMU after the serial protocol split. A separate build using synthetic Pi firmware produced a 30,576,024-byte generation-matched `Image-sdroot` for the UART variant.
+- `just check` and `just coverage` passed locally. Workspace line coverage was 79.66% (53,805 of 67,540 instrumented lines). The initial hosted check found two assertions that the CI Clippy configuration requires to use equality. Those tests now report unexpected output on failure.
+
+### 2026-12-04 — Image locks and a mixed-kernel journal replay checked
+
+- QEMU and `hatos-image` each refused to open an image held by the other. The full fixture SHA-256 stayed unchanged in the writable and snapshot cases. The local QEMU reported `Failed to lock byte 100` when the writer held the image.
+- Linux created two files in p4. A debugfs fixture logged a replacement for each data block in two committed transactions, with a revoke in the second transaction. Rebuilding the image for Rust preserved the unreplayed p4 byte for byte. Rust booted, applied the first file's replacement and kept the revoked file's original contents. Clean poweroff and `e2fsck -fn` followed.
+- Added both checks to the QEMU CI job. The job can fetch the same pinned Linux commit through the stable maintainer's mirror after repeated kernel.org checkout failures. The root manifest generator now selects its source and output from the checkout using the requested kernel, removing the path inputs flagged by SonarCloud.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Include block-device coverage in the flash gate
+
+- The hosted unit suite passed. The first SonarCloud scan measured 54.1% coverage on the flash PR's new lines. Added the instrumented loop-device flash to the coverage job so it measures the actual descriptor, partition refresh, and readback code. Extended the loop script to check wrong geometry, a wrong token, and attempted override of a saved record.
+- The bench command takes an IPv4 address and uses the designated serial bridge, power relay, and card record. The Python tests and workflow lint passed. Hosted coverage for the revised job is pending.
+
+### 2026-12-04 — Bench marker fsync and sparse card readback
+
+- The physical verification script now creates its token and copies it with `dd conv=fsync` before requesting reboot. This uses the guest's installed applets and checks the reboot marker over SSH. A mocked bench run checks the write and shutdown sequence.
+- The block-device verifier compares each readback chunk with a zero buffer before copying it into the checker file. A bounded fixture verifies that it preserves sparse zero ranges, copies the final partial chunk and excludes bytes after the partition.
+
+### 2026-12-04 — Collect the loop test in the same coverage environment
+
+- The instrumented loop run reached full card readback and a matching saved fingerprint, but the reported new-line coverage stayed at 54.1%. The coverage job now uses the external-test setup from cargo-llvm-cov for both nextest and the device CLI, then reports from that shared environment.
+- SonarCloud continued to flag the SSH argument construction after the bench host was restricted to an IPv4 address. The rule is suppressed for that file alone. The remote commands come from literals and a hexadecimal nonce.
+
+- A local check reproduced the coverage directory mismatch. The workflow now uses the default report directory for both the instrumented CLI and nextest. A benign CLI invocation produced a nonzero execution count on the card-open line in the combined LCOV report.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Fixed paths for the boot manifest generator
+
+- The boot-archive PR's SonarCloud check flagged its path arguments. The generator now accepts a kernel choice and reads and writes the corresponding checkout build paths. Both paths produced identical recovery manifests in a host test.
+- The guest still gets its RAM-backed `/tmp`. The rule about host temporary directories is suppressed for this script alone because it writes an archive entry rather than accessing a host temporary directory.
+
+### 2026-12-04 — Linux replayed an outstanding Rust transaction
+
+- Added checkpoint deferral for writable p4 in a disposable headless Rust QEMU fixture. Normal build and FAT boot inputs refuse the test flags. Clean unmount and read-only remount checkpoint the latest transaction before retiring it.
+- The interchange smoke passed. After Rust used `dd conv=fsync`, the test stopped only its QEMU process. The data partition showed `NeedsRecovery` and a committed transaction. The file was absent from its home directory with journal replay bypassed. Rebuilding for Linux preserved the data partition hash. Linux recovered the exact file and kept both earlier files, then powered off with an `e2fsck -fn` exit of 0.
+- `just check` passed. A separate regression test checked rejection of both fixture flags from FAT boot configuration without modifying the image. A direct Rust image build also refused the flags before changing its generation file.
+
+### 2026-12-04 — The live Linux hard stop left a journal for Rust
+
+- Extended `just smoke-sdroot-interchange` to five boots. Linux created and removed a 300-entry directory, fsynced a file, and was hard-stopped. The pinned fallback omits the dirty writeback sysctls. With its configured timing the fixture left one committed transaction and the fsynced file was absent from the home directory.
+- The handoff preserved p4 byte for byte. Rust recovered the file, confirmed the directory remained deleted, then fsynced its own file before a hard stop. The final Linux boot verified all four files and powered off cleanly. `e2fsck -fn` returned 0.
+
+### 2026-12-04 — Both kernels recovered from malformed roots and refused damaged data
+
+- `just smoke-sdroot-faults` passed on Rust and Linux. Each kernel refused p4 with recorded errors, a torn primary superblock, or a filesystem larger than its partition. The read-only SD root, tmpfs, serial console, and SSH remained available. The test checks repair details in the storage service's captured stdout, where PID 1 records them.
+- The FAT-only probe still matched the boot generation with p4 torn. Offline repair restored a writable data mount and preserved the saved file in both repairable cases. The oversized case used a reset of the disposable fixture. All final read-only e2fsck checks returned 0.
+- `just smoke-sdroot-preflight` passed on both kernels. A missing init, malformed console unit, and truncated console executable each stopped the handoff before the root switch. The embedded initramfs reported the failing file, answered a serial command, and shut down.
+- `just check` passed. Updated the command and troubleshooting guides with the recovery consoles, repair workflow, and SSH-first GUI shutdown. These checks used QEMU images.
+
+### 2026-12-04 — Tracked the remaining SD-root platform limits
+
+- Opened #69 for mounting vfat at `/boot` on Rust, #70 for framebuffer text recovery, #71 for firmware sourcing in published images, and #72 for the Rust userland compatibility plan. The README links to the four issues.
+- The local flash self-test built its disposable image and stopped at `sudo losetup` because the host requires a password. The GitHub Actions loop-device run is the block-device verification path for this checkout.
+
+### 2026-12-04 — The collector received SD preflight and teardown in order
+
+- `just smoke-forwarding-sdroot` booted a disposable Linux SD image with the embedded archive and a separate TLS collector database. The collector received each boot's imported preflight record before its boot event. Guest reboot produced a new boot identity. Both reboot and poweroff forwarded clean storage teardown before their completion records.
+- The existing `just smoke-forwarding` path also passed. Both runs checked mutual TLS, delayed collector startup, standard syslog framing, FTS, and compressed retention. The SD smoke checks for a shutdown forwarding timeout in the guest serial log.
+- The workspace `just check` gate passed after adding the recipe.
+
+### 2026-12-04 — The degraded graphical Console accepts USB keyboard input
+
+- `just smoke-sdroot-degraded-gui` passed on both kernels with recorded filesystem errors on p4. The test uses the graphical launcher arguments and exposes serial diagnostics in headless QEMU. It checked the SD generation, root switch, warning banner, first presented frame, and USB keyboard discovery before opening Console with Enter.
+- SSH confirmed there was no p4 mount. The test typed `/bin/hatosctl poweroff` through the emulated USB device. Both guests reported clean storage teardown and exited. Rust exposes the keyboard as `HATOS USB Keyboard`, while Linux reports the QEMU device name.
+- `just check` passed, and the Python tests passed again after selecting the correct keyboard name for each kernel.
+
+### 2026-12-04 — Restored keyboard input on the Linux recovery console
+
+- With serial disabled, the Linux fallback displayed the recovery prompt on tty1, but the USB keyboard could not enter a shutdown command. The console wrapper passed zero to KDSKBMODE. The pinned Linux ABI defines zero as K_RAW and one as K_XLATE. The wrapper now selects translated input for the text console.
+- Linux QEMU powered off via a virtual USB keyboard both without an SD drive and with a valid SD image but no root selector. The smoke observed the guest shutdown state via QMP. Linux and Rust also passed the malformed-root serial cases and the degraded graphical Console check after the fix.
+- Separate Rust checks with no drive or no root selector verified that the recovery prompt stayed on serial with console=tty1. The prompt answered a command and powered off in both cases. The Rust kernel's tty1 mode ioctls remain compatibility no-ops. `just check` passed.
+
+### 2026-12-04 — Concurrent GUI replacement and build locking
+
+- Started two concurrent `restart-gui.py` calls using a private PID file and a paused Rust QEMU fixture. The second process waited through the first launch, then stopped the first fixture. Its own PID was the only live fixture PID at the end. The image SHA-256 stayed unchanged.
+- Paused QEMU startup before its monitor handshake during a Rust `run` build. A standalone `just build-linux` queued for the same checkout lock in `/proc/locks`. After release, the Rust guest reported the generation in p1 and switched root. Linux finished building and the Rust guest powered off cleanly. A subsequent standalone Rust rebuild made the fixture stale. Launch refused it before invoking QEMU and left its SHA-256 unchanged.
+- SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
+- Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
+- The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.

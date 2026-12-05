@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 out="$root/build/rust-kernel"
+# shellcheck source=scripts/sd-build-lock.sh
+source "$root/scripts/sd-build-lock.sh"
+rm -f -- "$out/generation"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
@@ -14,7 +17,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; the
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-console -p hatosctl -p hatos-net
+    -p hatos-init -p hatos-mount -p hatos-console -p hatosctl -p hatos-net
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -26,6 +29,7 @@ cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
 dir /etc/hatos 755 0 0
+file /etc/hatos/full-system $root/config/full-system 644 0 0
 dir /etc/hatos/units 755 0 0
 dir /etc/hatos/licenses 755 0 0
 file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
@@ -34,10 +38,13 @@ file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
 file /etc/hatos/licenses/ripgrep.txt $root/config/licenses/ripgrep.txt 644 0 0
 file /etc/hatos/licenses/russh.txt $root/config/licenses/russh.txt 644 0 0
 file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt 644 0 0
+file /etc/hatos/licenses/HATOS-GPL-2.0.txt $root/LICENSE 644 0 0
+file /etc/hatos/licenses/HATOS-MIT.txt $root/LICENSE-MIT 644 0 0
+file /etc/hatos/licenses/HATOS-Apache-2.0.txt $root/LICENSE-APACHE 644 0 0
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
-file /etc/resolv.conf $root/config/resolv.conf 644 0 0
+slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
 dir /tmp 1777 0 0
@@ -48,6 +55,7 @@ file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
+file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
 file /bin/hatos-net $root/target/aarch64-unknown-linux-musl/release/hatos-net 755 0 0
 file /bin/hatos-sshd $root/target/aarch64-unknown-linux-musl/release/hatos-sshd 755 0 0
@@ -56,6 +64,7 @@ dir /dev 755 0 0
 nod /dev/console 600 0 0 c 5 1
 dir /proc 755 0 0
 dir /sys 755 0 0
+dir /sysroot 755 0 0
 file /init $root/build/rootfs/init 755 0 0
 LIST
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -93,13 +102,16 @@ LIST
     fi
 fi
 
+python3 scripts/sd-root-manifest.py rust
+python3 scripts/sd-boot-manifest.py rust
+python3 scripts/pack-initramfs.py "$out/initramfs-boot.list" "$out/initramfs-boot.cpio"
 python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.cpio"
 
 # Compile the standalone BCM2837 QEMU device tree (requires no Linux checkout).
 dtc -I dts -O dtb -o "$out/qemu-raspi3b.dtb" "$root/kernel/dts/qemu-raspi3b.dts"
 
 # Build the bare-metal AArch64 Rust kernel with embedded initramfs and emit a Linux-format Image.
-HATOS_INITRAMFS_CPIO="$out/initramfs.cpio" \
+HATOS_INITRAMFS_CPIO="$out/initramfs-boot.cpio" \
     cargo build --manifest-path "$root/kernel/Cargo.toml" \
     --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
 
@@ -114,3 +126,5 @@ fi
 "$objcopy" -O binary \
     "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
     "$out/Image"
+
+python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

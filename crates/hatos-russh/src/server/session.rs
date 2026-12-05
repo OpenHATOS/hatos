@@ -19,6 +19,8 @@ use crate::{ChannelOpenFailure, map_err, msg};
 /// A connected server session. This type is unique to a client.
 #[derive(Debug)]
 pub struct Session {
+    // HATOS: Notify the admission wrapper after authentication.
+    pub(crate) auth_complete: Option<oneshot::Sender<()>>,
     pub(crate) common: CommonSession<Arc<Config>>,
     pub(crate) sender: Handle,
     pub(crate) priority_receiver: UnboundedReceiver<Msg>,
@@ -27,8 +29,21 @@ pub struct Session {
     pub(crate) pending_reads: Vec<Vec<u8>>,
     pub(crate) pending_len: u32,
     pub(crate) channels: HashMap<ChannelId, ChannelRef>,
+    // HATOS: Keep terminal delivery ordered without blocking the session.
+    pub(crate) terminal_tasks: HashMap<ChannelId, tokio::task::JoinHandle<()>>,
+    pub(crate) terminal_abort: Vec<(ChannelId, bool, tokio::task::AbortHandle)>,
+    pub(crate) terminal_eof: std::collections::HashSet<ChannelId>,
     pub(crate) open_global_requests: VecDeque<GlobalRequestResponse>,
     pub(crate) kex: SessionKexState<ServerKex>,
+}
+
+// HATOS: Cancel even terminal tasks detached when their channel closed.
+impl Drop for Session {
+    fn drop(&mut self) {
+        for (_, _, task) in &self.terminal_abort {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -744,6 +759,10 @@ impl Session {
                                 Ok(_) => {},
                                 Err(e) => return Err(e),
                             }
+                            // HATOS: Release pre-auth admission after success, including delayed compression.
+                            if self.common.encrypted.as_ref().is_some_and(|enc| Self::automatic_rekey_eligible(&enc.state)) {
+                                if let Some(tx) = self.auth_complete.take() { let _ = tx.send(()); }
+                            }
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
 
                             if kex_was_active && !self.kex.active() {
@@ -1147,8 +1166,26 @@ impl Session {
         Ok(())
     }
 
+    // HATOS: Cancel and remove all server-side delivery state for a locally closed channel.
+    pub(crate) fn cleanup_local_channel(&mut self, channel: ChannelId) {
+        self.terminal_abort.retain(|(id, _, task)| {
+            if *id == channel {
+                task.abort();
+                false
+            } else {
+                !task.is_finished()
+            }
+        });
+        if let Some(task) = self.terminal_tasks.remove(&channel) {
+            task.abort();
+        }
+        self.terminal_eof.remove(&channel);
+        self.channels.remove(&channel);
+    }
+
     /// Close a channel.
     pub fn close(&mut self, channel: ChannelId) -> Result<(), Error> {
+        self.cleanup_local_channel(channel);
         if let Some(ref mut enc) = self.common.encrypted {
             enc.close(channel)
         } else {
@@ -1628,6 +1665,8 @@ mod tests {
         };
 
         Session {
+            // HATOS: Unit-test sessions have no admission wrapper.
+            auth_complete: None,
             common: CommonSession {
                 auth_user: String::new(),
                 remote_sshid: b"SSH-2.0-test".to_vec(),
@@ -1670,6 +1709,10 @@ mod tests {
             pending_reads: Vec::new(),
             pending_len: 0,
             channels: HashMap::new(),
+            // HATOS: Track deferred terminal sends through session teardown.
+            terminal_abort: Vec::new(),
+            terminal_tasks: HashMap::new(),
+            terminal_eof: std::collections::HashSet::new(),
             open_global_requests: VecDeque::new(),
             kex: SessionKexState::Idle,
         }

@@ -19,12 +19,17 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::{
     fmt::Write as _,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use kernel_core::{
     abi::{Stat, StatFs, errno},
-    ext2::Ext2Fs,
-    fat32::{BlockDevice, Fat32Fs, Fat32MountInfo, FatDirEntry, SECTOR_SIZE, parse_mbr},
+    block::{
+        BlockDevice, CardLayout, MbrPartition, PartitionDevice, R1_READ_ERRORS, R1_WRITE_ERRORS,
+        ReadCache, SECTOR_SIZE, SdDeadline, check_sd_status, classify, hatos_root_label, parse_mbr,
+        read_bytes, sd_transfer_ready, validate_partitions,
+    },
+    ext2::{Ext2Fs, LegacyProbe, probe_legacy_partition},
+    fat32::{Fat32Fs, Fat32MountInfo, FatDirEntry},
 };
 
 const SDHOST_PA: u64 = 0x3f20_2000;
@@ -83,17 +88,16 @@ const SDEDM_FIFO_THRESHOLD: u32 = 4;
 
 const DEFAULT_CORE_CLK_HZ: u32 = 250_000_000;
 
-static SD_MOUNTED: AtomicBool = AtomicBool::new(false);
 static SECTORS_READ: AtomicU64 = AtomicU64::new(0);
 static SECTORS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 enum DataFs {
     Fat32 {
-        fs: Fat32Fs<SdHostDevice>,
+        fs: Fat32Fs<Disk>,
         info: Fat32MountInfo,
     },
     Ext2 {
-        fs: Ext2Fs<SdHostDevice>,
+        fs: Ext2Fs<PartitionDevice<Disk>>,
         part_index: u8,
         part_lba: u32,
         total_sectors: u64,
@@ -108,6 +112,154 @@ struct MountedStorage {
 }
 
 static STORAGE: SpinLock<Option<MountedStorage>> = SpinLock::new(None);
+
+const READ_CACHE_SECTORS: usize = 8192;
+static DISK: SpinLock<Option<ReadCache<SdHostDevice>>> = SpinLock::new(None);
+static CARD: SpinLock<Option<Card>> = SpinLock::new(None);
+
+struct Card {
+    disk: Disk,
+    parts: Vec<MbrPartition>,
+    layout: CardLayout,
+}
+
+/// A view of the entire card. Every view goes through the same controller lock.
+#[derive(Clone, Copy)]
+struct Disk {
+    sectors: u64,
+}
+
+impl BlockDevice for Disk {
+    fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        DISK.lock()
+            .as_mut()
+            .ok_or(-errno::ENODEV)?
+            .read_sector(lba, buf)
+    }
+
+    fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        DISK.lock()
+            .as_mut()
+            .ok_or(-errno::ENODEV)?
+            .write_sector(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        DISK.lock().as_mut().ok_or(-errno::ENODEV)?.flush()
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+}
+
+/// SD block-device geometry, indexed by Linux MMC minor (zero denotes the disk).
+pub fn geometry(minor: u8) -> Option<u64> {
+    let card = CARD.lock();
+    let card = card.as_ref()?;
+    if minor == 0 {
+        return Some(card.disk.sectors);
+    }
+    card.parts
+        .iter()
+        .find(|part| part.index == minor)
+        .map(|part| part.sector_count.into())
+}
+
+/// Disk and partition sizes for one procfs/sysfs snapshot.
+pub fn geometries() -> [Option<u64>; 5] {
+    let mut sectors = [None; 5];
+    if let Some(card) = CARD.lock().as_ref() {
+        sectors[0] = Some(card.disk.sectors);
+        for part in &card.parts {
+            sectors[usize::from(part.index)] = Some(u64::from(part.sector_count));
+        }
+    }
+    sectors
+}
+
+/// Read within the device or partition specified by the MMC minor.
+pub fn read_at(minor: u8, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
+    let (mut disk, part) = {
+        let card = CARD.lock();
+        let card = card.as_ref().ok_or(-errno::ENODEV)?;
+        (
+            card.disk,
+            card.parts.iter().find(|part| part.index == minor).copied(),
+        )
+    };
+    if minor == 0 {
+        return read_bytes(&mut disk, offset as u64, dst);
+    }
+    let part = part.ok_or(-errno::ENODEV)?;
+    let mut view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
+    read_bytes(&mut view, offset as u64, dst)
+}
+
+// Only one filesystem or swap area may own a physical partition. Every ClaimedPartition holds
+// this claim through probe, attached mounts, and retained detached mounts.
+static PARTITION_CLAIMS: SpinLock<u8> = SpinLock::new(0);
+
+pub struct ClaimedPartition {
+    view: PartitionDevice<Disk>,
+    bit: u8,
+}
+
+impl Drop for ClaimedPartition {
+    fn drop(&mut self) {
+        *PARTITION_CLAIMS.lock() &= !self.bit;
+    }
+}
+
+impl BlockDevice for ClaimedPartition {
+    fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.view.read_sector(lba, buf)
+    }
+
+    fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.view.write_sector(lba, buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        self.view.flush()
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.view.sector_count()
+    }
+}
+
+/// Claim a bounded SD partition for exclusive filesystem or swap use.
+pub fn claim_partition(minor: u8) -> Result<ClaimedPartition, i64> {
+    let (disk, part) = {
+        let card = CARD.lock();
+        let card = card.as_ref().ok_or(-errno::ENODEV)?;
+        let part = card
+            .parts
+            .iter()
+            .find(|part| part.index == minor)
+            .ok_or(-errno::ENODEV)?;
+        (card.disk, *part)
+    };
+    // Legacy storage is only installed at boot, before userspace can mount.
+    if let Some(storage) = STORAGE.lock().as_ref() {
+        let owned = match &storage.fs {
+            DataFs::Fat32 { info, .. } => info.partition_index,
+            DataFs::Ext2 { part_index, .. } => *part_index,
+        };
+        if owned == 0 || owned == minor {
+            return Err(-errno::EBUSY);
+        }
+    }
+    let view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
+    let bit = 1u8 << minor;
+    let mut claims = PARTITION_CLAIMS.lock();
+    if *claims & bit != 0 {
+        return Err(-errno::EBUSY);
+    }
+    *claims |= bit;
+    Ok(ClaimedPartition { view, bit })
+}
 
 fn base() -> usize {
     mm::phys_to_virt(SDHOST_PA)
@@ -163,35 +315,47 @@ impl SdHostDevice {
         }
     }
 
-    fn wait_cmd_done(timeout_us: u64) -> Result<(), i64> {
+    fn deadline(timeout_us: u64) -> SdDeadline {
         let freq = arch::cntfrq_el0().max(1);
-        let max_ticks = (freq.saturating_mul(timeout_us) / 1_000_000).max(1);
-        let start = arch::cntpct_el0();
-        loop {
+        SdDeadline::new(
+            arch::cntpct_el0(),
+            (freq.saturating_mul(timeout_us) / 1_000_000).max(1),
+        )
+    }
+
+    fn wait_cmd_done(timeout_us: u64) -> Result<(), i64> {
+        Self::wait_cmd_until(Self::deadline(timeout_us))
+    }
+
+    fn wait_cmd_until(deadline: SdDeadline) -> Result<(), i64> {
+        while deadline.remaining(arch::cntpct_el0()) != 0 {
             let cmd = read_reg(SDCMD);
             if (cmd & SDCMD_NEW_FLAG) == 0 {
                 let hsts = read_reg(SDHSTS);
                 if (cmd & SDCMD_FAIL_FLAG) != 0 || (hsts & SDHSTS_ERR_MASK) != 0 {
+                    write_reg(SDCMD, 0);
                     write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
                     return Err(-errno::EIO);
                 }
                 return Ok(());
             }
-            if arch::cntpct_el0().wrapping_sub(start) >= max_ticks {
-                return Err(-errno::ETIMEDOUT);
-            }
             core::hint::spin_loop();
         }
+        Err(-errno::ETIMEDOUT)
     }
 
-    fn send_cmd(cmd_idx: u32, arg: u32, flags: u32) -> Result<u32, i64> {
-        // Ensure prior command finished before issuing a new one.
-        let _ = Self::wait_cmd_done(50_000);
+    fn issue_cmd(cmd_idx: u32, arg: u32, flags: u32) {
         write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
         write_reg(SDARG, arg);
         arch::dsb_sy();
         write_reg(SDCMD, (cmd_idx & SDCMD_CMD_MASK) | flags | SDCMD_NEW_FLAG);
         arch::dsb_sy();
+    }
+
+    fn send_cmd(cmd_idx: u32, arg: u32, flags: u32) -> Result<u32, i64> {
+        // Ensure prior command finished before issuing a new one.
+        let _ = Self::wait_cmd_done(50_000);
+        Self::issue_cmd(cmd_idx, arg, flags);
         Self::wait_cmd_done(500_000)?;
         Ok(read_reg(SDRSP0))
     }
@@ -201,16 +365,64 @@ impl SdHostDevice {
         Self::send_cmd(acmd, arg, flags)
     }
 
-    fn wait_card_ready(&self) -> Result<(), i64> {
-        for _ in 0..2000 {
-            if let Ok(r1) = Self::send_cmd(13, self.rca, 0) {
-                let state = (r1 >> 9) & 0xf;
-                let ready = (r1 & (1 << 8)) != 0;
-                if ready && state == 4 {
-                    return Ok(());
+    fn wait_card_ready(&self, deadline: SdDeadline, errors: u32) -> Result<(), i64> {
+        let mut last_error = -errno::ETIMEDOUT;
+        while deadline.remaining(arch::cntpct_el0()) != 0 {
+            Self::issue_cmd(13, self.rca, 0);
+            match Self::wait_cmd_until(deadline) {
+                Ok(()) => {
+                    let status = read_reg(SDRSP0);
+                    check_sd_status(status, errors)?;
+                    if sd_transfer_ready(status) {
+                        return Ok(());
+                    }
                 }
+                Err(error) => last_error = error,
             }
-            delay_us(500);
+            let pause = Self::deadline(500);
+            while pause.remaining(arch::cntpct_el0()) != 0
+                && deadline.remaining(arch::cntpct_el0()) != 0
+            {
+                core::hint::spin_loop();
+            }
+        }
+        Err(last_error)
+    }
+
+    fn begin_transfer(&self, lba: u32, write: bool, deadline: SdDeadline) -> Result<(), i64> {
+        if u64::from(lba) >= self.sectors {
+            return Err(-errno::EIO);
+        }
+        let arg = if self.sdhc {
+            lba
+        } else {
+            lba.checked_mul(512).ok_or(-errno::EIO)?
+        };
+        Self::wait_cmd_until(deadline)?;
+        Self::drain_fifo();
+        write_reg(SDHBCT, 512);
+        write_reg(SDHBLC, 1);
+        let (command, flags, errors) = if write {
+            (24, SDCMD_WRITE_CMD, R1_WRITE_ERRORS)
+        } else {
+            (17, SDCMD_READ_CMD, R1_READ_ERRORS)
+        };
+        Self::issue_cmd(command, arg, flags);
+        Self::wait_cmd_until(deadline)?;
+        check_sd_status(read_reg(SDRSP0), errors)
+    }
+
+    fn wait_fifo(deadline: SdDeadline) -> Result<(), i64> {
+        while deadline.remaining(arch::cntpct_el0()) != 0 {
+            let status = read_reg(SDHSTS);
+            if status & SDHSTS_ERR_MASK != 0 {
+                write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
+                return Err(-errno::EIO);
+            }
+            if status & SDHSTS_DATA_FLAG != 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
         }
         Err(-errno::ETIMEDOUT)
     }
@@ -346,94 +558,35 @@ fn decode_csd_sectors(r3: u32, r2: u32, r1: u32) -> u64 {
 
 impl BlockDevice for SdHostDevice {
     fn read_sector(&mut self, lba: u32, buf: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
-        let _ = Self::wait_cmd_done(50_000);
-        Self::drain_fifo();
-        write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
-        write_reg(SDHBCT, 512);
-        write_reg(SDHBLC, 1);
-        let arg = if self.sdhc {
-            lba
-        } else {
-            lba.wrapping_mul(512)
-        };
-        write_reg(SDARG, arg);
-        arch::dsb_sy();
-        write_reg(SDCMD, 0x11 | SDCMD_READ_CMD | SDCMD_NEW_FLAG);
-        arch::dsb_sy();
-
-        let freq = arch::cntfrq_el0().max(1);
-        let max_ticks = (freq / 2).max(1); // 500 ms timeout
-        let start = arch::cntpct_el0();
-
+        let deadline = Self::deadline(500_000);
+        self.begin_transfer(lba, false, deadline)?;
         for chunk in buf.as_chunks_mut::<4>().0 {
-            loop {
-                let hsts = read_reg(SDHSTS);
-                if (hsts & SDHSTS_ERR_MASK) != 0 {
-                    write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
-                    Self::drain_fifo();
-                    return Err(-errno::EIO);
-                }
-                if (hsts & SDHSTS_DATA_FLAG) != 0 {
-                    break;
-                }
-                if arch::cntpct_el0().wrapping_sub(start) >= max_ticks {
-                    Self::drain_fifo();
-                    return Err(-errno::ETIMEDOUT);
-                }
-                core::hint::spin_loop();
-            }
-            let word = read_reg(SDDATA);
-            chunk.copy_from_slice(&word.to_le_bytes());
+            Self::wait_fifo(deadline)?;
+            *chunk = read_reg(SDDATA).to_le_bytes();
         }
-
-        Self::wait_cmd_done(500_000)?;
+        Self::wait_cmd_until(deadline)?;
+        self.wait_card_ready(deadline, R1_READ_ERRORS)?;
         SECTORS_READ.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     fn write_sector(&mut self, lba: u32, buf: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
-        let _ = Self::wait_cmd_done(50_000);
-        Self::drain_fifo();
-        write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
-        write_reg(SDHBCT, 512);
-        write_reg(SDHBLC, 1);
-        let arg = if self.sdhc {
-            lba
-        } else {
-            lba.wrapping_mul(512)
-        };
-        write_reg(SDARG, arg);
-        arch::dsb_sy();
-        write_reg(SDCMD, 0x18 | SDCMD_WRITE_CMD | SDCMD_NEW_FLAG);
-        arch::dsb_sy();
-
-        let freq = arch::cntfrq_el0().max(1);
-        let max_ticks = (freq / 2).max(1); // 500 ms timeout
-        let start = arch::cntpct_el0();
-
+        let deadline = Self::deadline(500_000);
+        self.begin_transfer(lba, true, deadline)?;
         for chunk in buf.as_chunks::<4>().0 {
-            loop {
-                let hsts = read_reg(SDHSTS);
-                if (hsts & SDHSTS_ERR_MASK) != 0 {
-                    write_reg(SDHSTS, SDHSTS_CLEAR_ALL);
-                    return Err(-errno::EIO);
-                }
-                if (hsts & SDHSTS_DATA_FLAG) != 0 {
-                    break;
-                }
-                if arch::cntpct_el0().wrapping_sub(start) >= max_ticks {
-                    return Err(-errno::ETIMEDOUT);
-                }
-                core::hint::spin_loop();
-            }
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            write_reg(SDDATA, word);
+            Self::wait_fifo(deadline)?;
+            write_reg(SDDATA, u32::from_le_bytes(*chunk));
         }
-
-        Self::wait_cmd_done(500_000)?;
-        self.wait_card_ready()?;
+        Self::wait_cmd_until(deadline)?;
+        self.wait_card_ready(deadline, R1_WRITE_ERRORS)?;
         SECTORS_WRITTEN.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), i64> {
+        let deadline = Self::deadline(500_000);
+        Self::wait_cmd_until(deadline)?;
+        self.wait_card_ready(deadline, R1_WRITE_ERRORS)
     }
 
     fn sector_count(&self) -> u64 {
@@ -450,29 +603,36 @@ fn with_fs<T>(f: impl FnOnce(&mut DataFs) -> Result<T, i64>) -> Result<T, i64> {
     res
 }
 
-fn probe_ext2_partition(dev: &mut SdHostDevice) -> Option<(u8, u32)> {
-    let mut mbr = [0u8; SECTOR_SIZE];
-    dev.read_sector(0, &mut mbr).ok()?;
-    let parts = parse_mbr(&mbr);
-    for p in parts {
-        if p.part_type == 0x83 {
-            let mut sb = [0u8; SECTOR_SIZE];
-            if dev
-                .read_sector(p.start_lba.saturating_add(2), &mut sb)
-                .is_ok()
-                && sb.len() >= 58
-                && u16::from_le_bytes([sb[56], sb[57]]) == 0xef53
-            {
-                return Some((p.index, p.start_lba));
+fn register(dev: SdHostDevice) -> (Disk, CardLayout) {
+    let disk = Disk {
+        sectors: dev.sectors,
+    };
+    *DISK.lock() = Some(ReadCache::new(dev, READ_CACHE_SECTORS));
+    let mut dev = disk;
+    let mut sector = [0; SECTOR_SIZE];
+    let (parts, layout) = match dev.read_sector(0, &mut sector) {
+        Ok(()) => {
+            let parts = parse_mbr(&sector);
+            if validate_partitions(disk.sectors, &parts).is_ok() {
+                let layout = classify(&parts, |root| hatos_root_label(&mut dev, root));
+                (parts, layout)
+            } else {
+                (Vec::new(), CardLayout::Invalid)
             }
         }
-    }
-    None
+        Err(_) => (Vec::new(), CardLayout::Invalid),
+    };
+    *CARD.lock() = Some(Card {
+        disk: dev,
+        parts,
+        layout,
+    });
+    (disk, layout)
 }
 
 /// Probe the BCM2835 SDHOST microSD card and mount its Linux `ext2` (`0x83`) or `FAT32` volume at `/data`.
 pub fn init() {
-    let Some(mut dev) = SdHostDevice::probe() else {
+    let Some(dev) = SdHostDevice::probe() else {
         kprintln!("sdhost: no microSD card detected (skipping /data mount)");
         return;
     };
@@ -482,36 +642,60 @@ pub fn init() {
     let total_sectors = dev.sectors;
     let total_mib = (total_sectors * 512) / (1024 * 1024);
 
-    if let Some((part_idx, part_lba)) = probe_ext2_partition(&mut dev) {
-        match Ext2Fs::mount(dev, part_lba) {
-            Ok(fs) => {
-                kprintln!(
-                    "sdhost: mounted /data (ext2 part{} lba={} {} MiB {} {}-bit {} MHz)",
-                    part_idx + 1,
-                    part_lba,
-                    total_mib,
-                    if sdhc { "SDHC" } else { "SDSC" },
-                    bus_width,
-                    clock_hz / 1_000_000,
-                );
-                *STORAGE.lock() = Some(MountedStorage {
-                    fs: DataFs::Ext2 {
-                        fs,
-                        part_index: part_idx,
-                        part_lba,
-                        total_sectors,
-                    },
-                    sdhc,
-                    bus_width,
-                    clock_hz,
-                });
-                SD_MOUNTED.store(true, Ordering::Release);
-            }
-            Err(err) => {
-                kprintln!("sdhost: ext2 probe failed: {err}");
-            }
-        }
+    let (mut dev, layout) = register(dev);
+    if layout == CardLayout::Hatos {
+        kprintln!(
+            "sdhost: HATOS card (MBR 0C/83/82/83, p2 label hatos-root); /data auto-mount skipped"
+        );
         return;
+    }
+
+    if layout == CardLayout::Invalid {
+        kprintln!("sdhost: unreadable or invalid partition table; /data auto-mount skipped");
+        return;
+    }
+
+    match probe_legacy_partition(&mut dev) {
+        LegacyProbe::Candidate(part) => {
+            let part_lba = part.start_lba;
+            let fs = PartitionDevice::new(dev, part_lba, part.sector_count)
+                .and_then(|view| Ext2Fs::mount(view, 0));
+            match fs {
+                Ok(fs) => {
+                    kprintln!(
+                        "sdhost: mounted /data (ext2 part{} lba={} {} MiB {} {}-bit {} MHz)",
+                        part.index,
+                        part_lba,
+                        total_mib,
+                        if sdhc { "SDHC" } else { "SDSC" },
+                        bus_width,
+                        clock_hz / 1_000_000,
+                    );
+                    *STORAGE.lock() = Some(MountedStorage {
+                        fs: DataFs::Ext2 {
+                            fs,
+                            part_index: part.index,
+                            part_lba,
+                            total_sectors,
+                        },
+                        sdhc,
+                        bus_width,
+                        clock_hz,
+                    });
+                }
+                Err(err) => {
+                    kprintln!("sdhost: ext2 probe failed: {err}");
+                }
+            }
+            return;
+        }
+        LegacyProbe::Refused(part, reason) => {
+            kprintln!(
+                "sdhost: part{} is not a legacy ext2 volume ({reason}); trying FAT32",
+                part.index
+            );
+        }
+        LegacyProbe::None => {}
     }
 
     match Fat32Fs::mount(dev) {
@@ -539,7 +723,6 @@ pub fn init() {
                 bus_width,
                 clock_hz,
             });
-            SD_MOUNTED.store(true, Ordering::Release);
         }
         Err(err) => {
             kprintln!(
@@ -550,10 +733,30 @@ pub fn init() {
     }
 }
 
-/// Return `true` if the persistent microSD volume (`/data`) is mounted.
-#[must_use]
-pub fn is_mounted() -> bool {
-    SD_MOUNTED.load(Ordering::Acquire)
+/// Filesystem detected by the legacy storage probe.
+pub fn mounted_fstype() -> Option<&'static str> {
+    Some(match &STORAGE.lock().as_ref()?.fs {
+        DataFs::Fat32 { .. } => "vfat",
+        DataFs::Ext2 { .. } => "ext2",
+    })
+}
+
+/// Read path metadata during VFS traversal without toggling the activity LED.
+pub fn lookup_stat(rel_path: &str) -> Result<Stat, i64> {
+    let mut storage = STORAGE.lock();
+    let mounted = storage.as_mut().ok_or(-errno::ENODEV)?;
+    match &mut mounted.fs {
+        DataFs::Fat32 { fs, .. } => fs.stat(rel_path),
+        DataFs::Ext2 { fs, .. } => fs.stat(rel_path),
+    }
+}
+
+pub fn readlink(rel_path: &str) -> Result<String, i64> {
+    let mut storage = STORAGE.lock();
+    match &mut storage.as_mut().ok_or(-errno::ENODEV)?.fs {
+        DataFs::Fat32 { .. } => Err(-errno::EINVAL),
+        DataFs::Ext2 { fs, .. } => fs.readlink(rel_path),
+    }
 }
 
 /// Format `/proc/storage` diagnostic text.
@@ -610,6 +813,14 @@ pub fn status_text() -> String {
         );
     } else {
         let _ = writeln!(out, "mounted=false driver=bcm2835-sdhost");
+    }
+    if let Some(card) = CARD.lock().as_ref() {
+        let layout = match card.layout {
+            CardLayout::Hatos => "hatos",
+            CardLayout::Legacy => "legacy",
+            CardLayout::Invalid => "invalid",
+        };
+        let _ = writeln!(out, "partitions={} layout={layout}", card.parts.len());
     }
     out
 }
@@ -709,10 +920,31 @@ pub fn unlink(rel_path: &str, rmdir: bool) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ENOENT`, `-EISDIR`, `-ENOTDIR`, `-ENOSPC`, or `-EIO`.
-pub fn rename(old_path: &str, new_path: &str) -> Result<(), i64> {
+pub fn rename(old_path: &str, new_path: &str, flags: u64) -> Result<(), i64> {
+    kernel_core::vfs::validate_rename_flags(flags)?;
     with_fs(|data| match data {
-        DataFs::Fat32 { fs, .. } => fs.rename(old_path, new_path),
-        DataFs::Ext2 { fs, .. } => fs.rename(old_path, new_path),
+        DataFs::Fat32 { fs, .. } => {
+            if flags == 1 {
+                fs.stat(old_path)?;
+                match fs.stat(new_path) {
+                    Ok(_) => return Err(-errno::EEXIST),
+                    Err(e) if e == -errno::ENOENT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            fs.rename(old_path, new_path)
+        }
+        DataFs::Ext2 { fs, .. } => {
+            if flags == 1 {
+                fs.stat(old_path)?;
+                match fs.stat(new_path) {
+                    Ok(_) => return Err(-errno::EEXIST),
+                    Err(e) if e == -errno::ENOENT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            fs.rename(old_path, new_path)
+        }
     })
 }
 
@@ -726,16 +958,12 @@ pub fn statfs() -> StatFs {
     .unwrap_or_default()
 }
 
-/// Serialize pending storage operations and confirm the microSD card is idle (`sync`/`fsync`/shutdown).
-#[must_use]
-pub fn sync() -> i64 {
-    let guard = STORAGE.lock();
-    if let Some(m) = guard.as_ref() {
-        let dev = match &m.fs {
-            DataFs::Fat32 { fs, .. } => fs.device(),
-            DataFs::Ext2 { fs, .. } => fs.device(),
-        };
-        let _ = dev.wait_card_ready();
+/// Serialize pending storage operations and confirm the microSD card is idle.
+pub fn sync() -> Result<(), i64> {
+    let _storage = STORAGE.lock();
+    let mut disk = DISK.lock();
+    if let Some(disk) = disk.as_mut() {
+        disk.flush()?;
     }
-    0
+    Ok(())
 }

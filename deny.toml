@@ -1,0 +1,16 @@
+# Licence policy (owner decision 2026-12-04): GPLv2, MIT, Apache, BSD and similar
+# permissive/weak-copyleft licences are allowed. The GPLv3 family is excluded.
+# HATOS's own publish=false crates are exempt via [licenses.private].
+[licenses]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+allow = [
+  "0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-1-Clause",
+  "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0",
+  "ISC", "MIT", "MIT-0", "Unicode-3.0", "Unlicense", "Zlib",
+  "MPL-2.0", "LGPL-2.0-only", "LGPL-2.0-or-later", "LGPL-2.1-only", "LGPL-2.1-or-later",
+  "GPL-2.0-only", "GPL-2.0-or-later",
+]
+
+[licenses.private]
+ignore = true

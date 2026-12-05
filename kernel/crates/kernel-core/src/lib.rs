@@ -2,18 +2,29 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod abi;
+pub mod block;
 pub mod bt_hci;
 pub mod cpio;
 pub mod cred;
 pub mod dtb;
 pub mod elf;
+pub mod entropy;
 pub mod ext2;
+pub mod ext4;
 pub mod fat32;
 pub mod frame;
 pub mod hid;
+pub mod jbd2;
+pub mod limits;
+pub mod mount;
 pub mod oom;
 pub mod periph;
+pub mod pmap;
+pub mod procfs;
+pub mod retry;
 pub mod ring;
+pub mod sigframe;
+pub mod swap;
 pub mod thermal;
 pub mod usb_class;
 pub mod v3d;

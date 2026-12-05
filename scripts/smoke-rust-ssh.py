@@ -49,6 +49,7 @@ def run_qemu_check() -> int:
             f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22",
             "-kernel",
             str(image),
+            "-initrd", str(image.with_name("initramfs.cpio")),
             "-dtb",
             str(dtb),
             "-append",
@@ -64,7 +65,8 @@ def run_qemu_check() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        raise RuntimeError("QEMU stdout pipe unavailable")
     buf = bytearray()
     try:
         read_until(proc, buf, b"net: eth0 dhcp ip=10.0.2.15/24", timeout=25.0)

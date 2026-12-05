@@ -1,0 +1,13 @@
+# HATOS fstab, applied by hatos-mount (label-aware; see crates/hatos-mount).
+# LABEL= specs are read from on-disk superblocks. nofail entries are skipped
+# with a log line when they cannot be mounted (/boot on the Rust kernel).
+# When a required entry fails, entries whose source lies below its target are
+# skipped and the independent ones still run.
+LABEL=HATOS-BOOT          /boot       vfat   defaults,nofail      0 2
+LABEL=hatos-data          /data       ext4   defaults,noatime     0 2
+/data/home                /home       none   bind                 0 0
+/data/var                 /var        none   bind                 0 0
+/var/lib/hatos/usr-local  /usr/local  none   bind                 0 0
+/var/lib/hatos/etc-local  /etc/local  none   bind                 0 0
+tmpfs                     /tmp        tmpfs  mode=1777,size=256m  0 0
+LABEL=hatos-swap          none        swap   defaults,nofail      0 0

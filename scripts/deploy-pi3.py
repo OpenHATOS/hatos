@@ -196,23 +196,26 @@ def upload_blob(io: Transport, label: str, addr: int, data: bytes) -> None:
     )
 
 
-def run_protocol(
-    io: Transport,
-    kernel_path: Path,
-    initrd_path: Path | None,
-    upload_baud: int,
-    smoke: bool,
-    boot_timeout: float = 20.0,
-    wait_marker: bytes = b"hatos> ",
-    already_synced: bool = False,
-) -> None:
-    if not already_synced:
-        print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
-        io.read_until(b"BOOT>\r\n", timeout_s=25.0, echo=True)
+class PromptTimeout(TimeoutError):
+    def __init__(self, marker: bytes, seconds: float):
+        super().__init__(f"no {marker.rstrip().decode()} within {seconds:g} s")
 
-        # Synchronize with chainloader.
-        io.write_all(b"HBT1")
-        io.read_until(b"RDY\n", timeout_s=5.0)
+
+def wait_and_sync(io: Transport, prompt_timeout_s: float) -> None:
+    print("[deploy-pi3] Waiting for HATOS-UARTBOOT beacon...", flush=True)
+    for marker, timeout in ((b"BOOT>\r\n", prompt_timeout_s), (b"RDY\n", 5.0)):
+        try:
+            io.read_until(marker, timeout_s=timeout, echo=marker.startswith(b"BOOT"))
+        except TimeoutError as error:
+            raise PromptTimeout(marker, timeout) from error
+        if marker.startswith(b"BOOT"):
+            io.write_all(b"HBT1")
+
+
+def upload_and_go(
+    io: Transport, kernel: bytes, label: str, initrd: bytes | None, upload_baud: int,
+    *, initrd_label: str = "initramfs.cpio",
+) -> None:
     print("[deploy-pi3] Chainloader synced.", flush=True)
 
     # Optionally negotiate higher upload baud rate on real serial ports.
@@ -232,15 +235,13 @@ def run_protocol(
         print(f"[deploy-pi3] Switched link to {upload_baud} baud.", flush=True)
 
     # Upload kernel image to 0x80000.
-    kernel_bytes = kernel_path.read_bytes()
-    upload_blob(io, kernel_path.name, KERNEL_LOAD_ADDR, kernel_bytes)
+    upload_blob(io, label, KERNEL_LOAD_ADDR, kernel)
 
     # Optionally upload a replacement initramfs to 0x0800_0000 and patch DTB in place.
-    if initrd_path is not None:
-        initrd_bytes = initrd_path.read_bytes()
-        upload_blob(io, initrd_path.name, INITRD_LOAD_ADDR, initrd_bytes)
+    if initrd is not None:
+        upload_blob(io, initrd_label, INITRD_LOAD_ADDR, initrd)
         io.write_all(
-            b"I" + struct.pack("<QQ", INITRD_LOAD_ADDR, INITRD_LOAD_ADDR + len(initrd_bytes))
+            b"I" + struct.pack("<QQ", INITRD_LOAD_ADDR, INITRD_LOAD_ADDR + len(initrd))
         )
         ack = io.read_exact(3, timeout_s=5.0)
         if ack != b"OK\n":
@@ -269,6 +270,26 @@ def run_protocol(
     if ack != b"GO\n":
         raise RuntimeError(f"boot command failed: {ack!r}")
     print("[deploy-pi3] Jumping to kernel at 0x80000 (115200 baud)...", flush=True)
+
+
+def run_protocol(
+    io: Transport,
+    kernel_path: Path,
+    initrd_path: Path | None,
+    upload_baud: int,
+    smoke: bool,
+    boot_timeout: float = 20.0,
+    wait_marker: bytes = b"hatos> ",
+    already_synced: bool = False,
+) -> None:
+    if not already_synced:
+        wait_and_sync(io, 25.0)
+    kernel = kernel_path.read_bytes()
+    initrd = initrd_path.read_bytes() if initrd_path is not None else None
+    upload_and_go(
+        io, kernel, kernel_path.name, initrd, upload_baud,
+        initrd_label=initrd_path.name if initrd_path else "initramfs.cpio",
+    )
 
     if smoke:
         io.read_until(b"HATOS-kernel 0.1.0 (aarch64-rust)", timeout_s=15.0, echo=True)
@@ -317,7 +338,7 @@ def main() -> int:
     parser.add_argument(
         "--kernel",
         type=Path,
-        default=Path("build/rust-kernel/Image-slim"),
+        default=None,
         help="Kernel Image binary to upload to 0x80000",
     )
     parser.add_argument(
@@ -326,6 +347,8 @@ def main() -> int:
         default=None,
         help="Optional replacement initramfs.cpio to upload to 0x08000000",
     )
+    parser.add_argument("--sdroot", action="store_true",
+                        help="Upload the SD-root kernel for a staged uartboot card without an initramfs")
     parser.add_argument(
         "--baud",
         type=int,
@@ -376,6 +399,22 @@ def main() -> int:
         help="Try fast SSH '/bin/hatosctl reboot' against this Pi IP before falling back to --relay",
     )
     args = parser.parse_args()
+    if args.sdroot:
+        if args.initrd or args.qemu or args.serve_dir or args.kernel:
+            parser.error("--sdroot uses the staged kernel with no external initramfs on the Pi")
+        from hatos_launch import IMAGE_TOOL
+        args.kernel = Path("build/rust-kernel/Image-sdroot")
+        companion = args.kernel.with_suffix(".generation")
+        image = os.environ.get("HATOS_SD_IMAGE", "build/hatos-sd.img")
+        if not args.kernel.is_file() or not companion.is_file():
+            parser.error("Stage an SD image with HATOS_PI_KERNEL8=uartboot just sd-image-pi first")
+        found = subprocess.check_output(
+            [*IMAGE_TOOL, "probe", "--image", image, "--p1-only"], text=True,
+        ).strip()
+        if found != f"generation={companion.read_text().strip()}":
+            parser.error("Image-sdroot does not match the staged SD image generation")
+    elif args.kernel is None:
+        args.kernel = Path("build/rust-kernel/Image-slim")
     boot_timeout = args.boot_timeout if args.boot_timeout is not None else (90.0 if args.serve_dir else 20.0)
     wait_marker = args.wait_marker.encode("utf-8")
 
@@ -417,7 +456,8 @@ def main() -> int:
             stderr=subprocess.STDOUT,
             bufsize=0,
         )
-        assert proc.stdin is not None and proc.stdout is not None
+        if proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("QEMU process pipes unavailable")
         try:
             io = Transport(proc.stdout.fileno(), proc.stdin.fileno(), is_tty=False)
             run_protocol(io, args.kernel, None, 115200, args.smoke)

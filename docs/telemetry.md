@@ -10,10 +10,10 @@ host test or native executable, the same absolute paths would describe the
 host. No host temperature or memory values are forwarded to HATOS.
 
 System Monitor owns a mutable `Sampler`, takes an initial sample, and schedules repeated
-sampling with a retained Slint timer. The configured interval is one second while the app is visible. Hidden app
+sampling through the shared Iced shell once per second while the app is visible. Hidden app
 sampling pauses; activation resets CPU history, so a fresh pair of samples is
 needed. A model conversion maps
-library `Reading` values into Slint `GaugeReading` records.
+library `Reading` values into UI `Gauge` records.
 
 ## Temperature
 
@@ -100,7 +100,7 @@ structure is read only after a successful system call.
 
 ## Extending the sampler
 
-Keep sensor discovery and parsing in the library, not in Slint declarations.
+Keep sensor discovery and parsing in the library, not in Iced views.
 Every reading has a title, formatted value, source/detail text, fraction, and
 availability flag. Preserve this distinction: an unknown source is not zero.
 

@@ -1,0 +1,188 @@
+//! The fixed four-partition MBR layout of the HATOS SD image.
+
+use std::io;
+
+/// Bytes per sector.
+pub const SECTOR: u64 = 512;
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// First partition starts here (1 MiB aligned).
+const FIRST_LBA: u32 = 2048;
+/// Smallest accepted image.
+pub const MIN_IMAGE_BYTES: u64 = 32 * GIB;
+/// The size of `build/hatos-sd.img`: exactly 32 GiB, a power of two for QEMU.
+pub const IMAGE_BYTES: u64 = MIN_IMAGE_BYTES;
+/// The data partition ends here, so the table fits a retail 32 GB card.
+const DATA_END_BYTES: u64 = 29 * GIB;
+
+/// MBR partition types used by HATOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    /// FAT32 with LBA (0x0C).
+    Fat32Lba,
+    /// Linux filesystem (0x83).
+    Linux,
+    /// Linux swap (0x82).
+    LinuxSwap,
+}
+
+impl PartKind {
+    /// The MBR type byte.
+    #[must_use]
+    pub fn type_byte(self) -> u8 {
+        match self {
+            Self::Fat32Lba => 0x0c,
+            Self::Linux => 0x83,
+            Self::LinuxSwap => 0x82,
+        }
+    }
+
+    fn from_type_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0x0c => Some(Self::Fat32Lba),
+            0x83 => Some(Self::Linux),
+            0x82 => Some(Self::LinuxSwap),
+            _ => None,
+        }
+    }
+}
+
+/// One primary partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partition {
+    /// First sector.
+    pub start_lba: u32,
+    /// Length in sectors.
+    pub sectors: u32,
+    /// Partition type.
+    pub kind: PartKind,
+}
+
+impl Partition {
+    /// Byte offset of the partition in the image.
+    #[must_use]
+    pub fn offset(&self) -> u64 {
+        u64::from(self.start_lba) * SECTOR
+    }
+
+    /// Length of the partition in bytes.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        u64::from(self.sectors) * SECTOR
+    }
+
+    /// Whether the partition has no sectors.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.sectors == 0
+    }
+
+    /// Byte offset one past the partition's last byte.
+    #[must_use]
+    pub fn end(&self) -> u64 {
+        self.offset() + self.len()
+    }
+}
+
+fn sectors_of(bytes: u64) -> u32 {
+    u32::try_from(bytes / SECTOR).expect("layout sizes are small constants")
+}
+
+/// The partition table of an image of `image_bytes`: p1 FAT32 256 MiB, p2 ext4
+/// 8 GiB, p3 swap 1 GiB, p4 ext4 up to exactly 29 GiB.
+///
+/// # Errors
+/// The size must be a power of two, at least 32 GiB, and its sector count must fit a `u32`.
+pub fn layout(image_bytes: u64) -> io::Result<[Partition; 4]> {
+    if !image_bytes.is_power_of_two() {
+        return Err(invalid(format!(
+            "image size {image_bytes} is not a power of two"
+        )));
+    }
+    if image_bytes < MIN_IMAGE_BYTES {
+        return Err(invalid(format!(
+            "image size {image_bytes} is below the 32 GiB minimum"
+        )));
+    }
+    if u32::try_from(image_bytes / SECTOR).is_err() {
+        return Err(invalid(format!(
+            "image size {image_bytes} needs more sectors than a u32 holds"
+        )));
+    }
+    let p1 = Partition {
+        start_lba: FIRST_LBA,
+        sectors: sectors_of(256 * MIB),
+        kind: PartKind::Fat32Lba,
+    };
+    let p2 = Partition {
+        start_lba: p1.start_lba + p1.sectors,
+        sectors: sectors_of(8 * GIB),
+        kind: PartKind::Linux,
+    };
+    let p3 = Partition {
+        start_lba: p2.start_lba + p2.sectors,
+        sectors: sectors_of(GIB),
+        kind: PartKind::LinuxSwap,
+    };
+    let p4_start = p3.start_lba + p3.sectors;
+    let p4 = Partition {
+        start_lba: p4_start,
+        sectors: sectors_of(DATA_END_BYTES) - p4_start,
+        kind: PartKind::Linux,
+    };
+    Ok([p1, p2, p3, p4])
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Encode a 512-byte MBR with the four entries and the `55 AA` signature.
+#[must_use]
+pub fn encode_mbr(parts: &[Partition; 4], disk_id: u32) -> [u8; 512] {
+    let mut sector = [0_u8; 512];
+    sector[0x1b8..0x1bc].copy_from_slice(&disk_id.to_le_bytes());
+    for (i, part) in parts.iter().enumerate() {
+        let at = 0x1be + i * 16;
+        sector[at] = 0;
+        sector[at + 1..at + 4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        sector[at + 4] = part.kind.type_byte();
+        sector[at + 5..at + 8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+        sector[at + 8..at + 12].copy_from_slice(&part.start_lba.to_le_bytes());
+        sector[at + 12..at + 16].copy_from_slice(&part.sectors.to_le_bytes());
+    }
+    sector[510] = 0x55;
+    sector[511] = 0xaa;
+    sector
+}
+
+/// Decode a HATOS MBR: the signature and exactly four known, non-empty,
+/// ascending, non-overlapping primary entries.
+#[must_use]
+pub fn decode_mbr(sector: &[u8; 512]) -> Option<[Partition; 4]> {
+    if sector[510] != 0x55 || sector[511] != 0xaa {
+        return None;
+    }
+    let mut parts = [Partition {
+        start_lba: 0,
+        sectors: 0,
+        kind: PartKind::Linux,
+    }; 4];
+    let mut previous_end = 0_u64;
+    for (i, part) in parts.iter_mut().enumerate() {
+        let at = 0x1be + i * 16;
+        let kind = PartKind::from_type_byte(sector[at + 4])?;
+        let start_lba = u32::from_le_bytes(sector[at + 8..at + 12].try_into().ok()?);
+        let sectors = u32::from_le_bytes(sector[at + 12..at + 16].try_into().ok()?);
+        if sectors == 0 || u64::from(start_lba) < previous_end {
+            return None;
+        }
+        previous_end = u64::from(start_lba) + u64::from(sectors);
+        *part = Partition {
+            start_lba,
+            sectors,
+            kind,
+        };
+    }
+    Some(parts)
+}

@@ -7,6 +7,7 @@ use crate::{
     abi::{Stat, StatFs, d_type, errno, file_mode},
     cpio,
     frame::PAGE_SIZE,
+    mount::NodeKind,
 };
 use alloc::{
     collections::BTreeMap,
@@ -31,6 +32,7 @@ pub enum InodeKind {
 #[derive(Debug, Clone)]
 pub struct Inode {
     pub id: InodeId,
+    parent: InodeId,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -151,6 +153,7 @@ impl MemFs {
             1,
             Inode {
                 id: 1,
+                parent: 1,
                 mode: file_mode::S_IFDIR | 0o755,
                 uid: 0,
                 gid: 0,
@@ -167,6 +170,11 @@ impl MemFs {
             next_ino: 2,
             inodes,
         }
+    }
+
+    /// Remove a temporary extraction limit after validation.
+    pub fn clear_byte_limit(&mut self) {
+        self.max_bytes = None;
     }
 
     /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
@@ -219,6 +227,78 @@ impl MemFs {
         Ok(count)
     }
 
+    /// Unpack a `newc` CPIO archive into this filesystem, creating intermediate directories.
+    ///
+    /// # Errors
+    /// Returns an error if the CPIO archive is malformed or extraction fails.
+    pub fn unpack_cpio_strict(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
+        let mut count = 0usize;
+        for entry in cpio::iter(bytes) {
+            let entry = entry?;
+            let path = normalize_path("/", entry.path);
+            if path == "/" {
+                continue;
+            }
+            let file_type = entry.mode & file_mode::S_IFMT;
+            match file_type {
+                file_mode::S_IFDIR => {
+                    self.mkdir_all(&path, entry.mode & 0o7777)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                }
+                file_mode::S_IFCHR => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        self.ensure_cpio_parent(parent)?;
+                    }
+                    self.create_char_dev(
+                        &path,
+                        entry.mode & 0o7777,
+                        entry.rdev_major,
+                        entry.rdev_minor,
+                    )
+                    .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                }
+                file_mode::S_IFLNK => {
+                    let target = core::str::from_utf8(entry.data)
+                        .map_err(|_| cpio::CpioError::InvalidUtf8)?;
+                    if let Some((parent, _)) = split_parent(&path) {
+                        self.ensure_cpio_parent(parent)?;
+                    }
+                    self.create_symlink(&path, target)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                }
+                _ => {
+                    if let Some((parent, _)) = split_parent(&path) {
+                        self.ensure_cpio_parent(parent)?;
+                    }
+                    let ino = self
+                        .create_file(&path, entry.mode & 0o7777, true)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                    self.write_at(ino, 0, entry.data)
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn ensure_cpio_parent(&mut self, path: &str) -> Result<(), cpio::CpioError> {
+        if self.mkdir_all(path, 0o755).is_ok() {
+            return Ok(());
+        }
+        let id = self
+            .lookup(path)
+            .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+        let stat = self
+            .stat(id)
+            .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+        if stat.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR {
+            Ok(())
+        } else {
+            Err(cpio::CpioError::ExtractionFailed)
+        }
+    }
+
     /// Look up a normalized path, following symbolic links (up to 16 hops).
     ///
     /// # Errors
@@ -248,11 +328,7 @@ impl MemFs {
         let mut current = 1u64;
         let mut prefix = String::new();
         for (idx, part) in parts.iter().enumerate() {
-            let inode = self.inodes.get(&current).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &inode.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            let next_id = *children.get(*part).ok_or(-errno::ENOENT)?;
+            let next_id = self.lookup_child(current, part)?;
             let is_last = idx + 1 == parts.len();
             if let Some(Inode {
                 kind: InodeKind::Symlink(target),
@@ -283,7 +359,41 @@ impl MemFs {
     /// # Errors
     /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL` (if not a symlink).
     pub fn readlink(&self, normalized: &str) -> Result<String, i64> {
-        let id = self.lookup_nofollow(normalized)?;
+        self.readlink_node(self.lookup_nofollow(normalized)?)
+    }
+
+    /// Look up a literal name in the directory identified by `dir`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or entry, or `-ENOTDIR` for a
+    /// non-directory parent.
+    pub fn lookup_child(&self, dir: InodeId, name: &str) -> Result<InodeId, i64> {
+        let InodeKind::Dir(entries) = &self.inodes.get(&dir).ok_or(-errno::ENOENT)?.kind else {
+            return Err(-errno::ENOTDIR);
+        };
+        entries.get(name).copied().ok_or(-errno::ENOENT)
+    }
+
+    /// Return the vnode type of an inode.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` if the inode does not exist.
+    pub fn node_kind(&self, id: InodeId) -> Result<NodeKind, i64> {
+        let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+        Ok(match inode.kind {
+            InodeKind::Dir(_) => NodeKind::Directory,
+            InodeKind::File(_) => NodeKind::Regular,
+            InodeKind::Symlink(_) => NodeKind::Symlink,
+            InodeKind::CharDev { .. } => NodeKind::Device,
+            InodeKind::Socket => NodeKind::Socket,
+        })
+    }
+
+    /// Read a symlink target by inode number.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EINVAL` for a non-symlink.
+    pub fn readlink_node(&self, id: InodeId) -> Result<String, i64> {
         let inode = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
         match &inode.kind {
             InodeKind::Symlink(target) => Ok(target.clone()),
@@ -291,36 +401,132 @@ impl MemFs {
         }
     }
 
+    /// Return the parent inode. The root inode is its own parent.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for an unknown inode.
+    pub fn parent_node(&self, id: InodeId) -> Result<InodeId, i64> {
+        Ok(self.inodes.get(&id).ok_or(-errno::ENOENT)?.parent)
+    }
+
+    /// Recover an inode's current absolute path within this filesystem.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` if the inode has no live path to the root.
+    pub fn node_path(&self, mut id: InodeId) -> Result<String, i64> {
+        let mut names = Vec::new();
+        while id != 1 {
+            let parent = self.parent_node(id)?;
+            let Some(Inode {
+                kind: InodeKind::Dir(entries),
+                ..
+            }) = self.inodes.get(&parent)
+            else {
+                return Err(-errno::ENOENT);
+            };
+            let (name, _) = entries
+                .iter()
+                .find(|(_, child)| **child == id)
+                .ok_or(-errno::ENOENT)?;
+            names.push(name);
+            id = parent;
+        }
+        let mut path = String::new();
+        for name in names.into_iter().rev() {
+            path.push('/');
+            path.push_str(name);
+        }
+        if path.is_empty() {
+            path.push('/');
+        }
+        Ok(path)
+    }
+
     /// Rename/move an entry within this filesystem (`renameat` / `renameat2`).
     ///
     /// # Errors
     /// Returns `-ENOENT`, `-ENOTDIR`, or `-EINVAL`.
     pub fn rename(&mut self, old_norm: &str, new_norm: &str) -> Result<(), i64> {
-        if old_norm == new_norm {
-            return Ok(());
-        }
+        self.rename_with_flags(old_norm, new_norm, 0)
+    }
+
+    /// Rename with optional `RENAME_NOREPLACE`.
+    ///
+    /// # Errors
+    /// Returns an errno for invalid flags or filesystem errors.
+    pub fn rename_with_flags(
+        &mut self,
+        old_norm: &str,
+        new_norm: &str,
+        flags: u64,
+    ) -> Result<(), i64> {
+        validate_rename_flags(flags)?;
         let (old_parent_path, old_name) = split_parent(old_norm).ok_or(-errno::EINVAL)?;
         let (new_parent_path, new_name) = split_parent(new_norm).ok_or(-errno::EINVAL)?;
         let old_parent_id = self.lookup(old_parent_path)?;
         let new_parent_id = self.lookup(new_parent_path)?;
-        let moved_id = {
-            let parent = self.inodes.get_mut(&old_parent_id).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &mut parent.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            children.remove(old_name).ok_or(-errno::ENOENT)?
+        let children = |id| match &self.inodes.get(&id).ok_or(-errno::ENOENT)?.kind {
+            InodeKind::Dir(children) => Ok(children),
+            _ => Err(-errno::ENOTDIR),
         };
-        let replaced = {
-            let parent = self.inodes.get_mut(&new_parent_id).ok_or(-errno::ENOENT)?;
-            let InodeKind::Dir(children) = &mut parent.kind else {
-                return Err(-errno::ENOTDIR);
-            };
-            children.insert(new_name.to_string(), moved_id)
-        };
+        let moved_id = *children(old_parent_id)?
+            .get(old_name)
+            .ok_or(-errno::ENOENT)?;
+        let replaced = children(new_parent_id)?.get(new_name).copied();
+        if flags == 1 && replaced.is_some() {
+            return Err(-errno::EEXIST);
+        }
+        if replaced == Some(moved_id) {
+            return Ok(());
+        }
+        let moved = self.inodes.get(&moved_id).ok_or(-errno::ENOENT)?;
+        let is_dir = matches!(moved.kind, InodeKind::Dir(_));
+        if is_dir {
+            let mut ancestor = new_parent_id;
+            loop {
+                if ancestor == moved_id {
+                    return Err(-errno::EINVAL);
+                }
+                let parent = self.inodes.get(&ancestor).ok_or(-errno::ENOENT)?.parent;
+                if parent == ancestor {
+                    break;
+                }
+                ancestor = parent;
+            }
+        }
+        if let Some(id) = replaced {
+            let target = self.inodes.get(&id).ok_or(-errno::ENOENT)?;
+            match (&moved.kind, &target.kind) {
+                (InodeKind::Dir(_), InodeKind::Dir(entries)) if !entries.is_empty() => {
+                    return Err(-errno::ENOTEMPTY);
+                }
+                (InodeKind::Dir(_), InodeKind::Dir(_)) => {}
+                (InodeKind::Dir(_), _) => return Err(-errno::ENOTDIR),
+                (_, InodeKind::Dir(_)) => return Err(-errno::EISDIR),
+                _ => {}
+            }
+        }
+        if let InodeKind::Dir(entries) = &mut self
+            .inodes
+            .get_mut(&old_parent_id)
+            .ok_or(-errno::ENOENT)?
+            .kind
+        {
+            entries.remove(old_name);
+        }
+        if let InodeKind::Dir(entries) = &mut self
+            .inodes
+            .get_mut(&new_parent_id)
+            .ok_or(-errno::ENOENT)?
+            .kind
+        {
+            entries.insert(new_name.to_string(), moved_id);
+        }
+        self.inodes.get_mut(&moved_id).ok_or(-errno::ENOENT)?.parent = new_parent_id;
         if let Some(old_id) = replaced {
             let should_drop = if let Some(inode) = self.inodes.get_mut(&old_id) {
-                inode.nlink = inode.nlink.saturating_sub(1);
-                inode.nlink == 0 && inode.open_count == 0
+                inode.nlink = 0;
+                inode.open_count == 0
             } else {
                 false
             };
@@ -579,6 +785,8 @@ impl MemFs {
             return Err(-errno::EISDIR);
         };
         if new_end > data.len() {
+            data.try_reserve(new_end - data.len())
+                .map_err(|_| -errno::ENOSPC)?;
             data.resize(new_end, 0);
             self.used_bytes = self.used_bytes.saturating_add(growth);
         }
@@ -602,21 +810,45 @@ impl MemFs {
             {
                 return Err(-errno::ENOSPC);
             }
+            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+                data.try_reserve(new_len - old_len)
+                    .map_err(|_| -errno::ENOSPC)?;
+                data.resize(new_len, 0);
+            }
             self.used_bytes = self.used_bytes.saturating_add(growth);
         } else {
+            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+                data.resize(new_len, 0);
+            }
             self.used_bytes = self.used_bytes.saturating_sub((old_len - new_len) as u64);
-        }
-        if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
-            data.resize(new_len, 0);
         }
         Ok(())
     }
 
-    /// Update permission bits on an inode (`fchmod`/`fchmodat`).
-    pub fn chmod(&mut self, id: InodeId, perm: u32) {
+    /// Assign ownership to a newly created inode before it becomes visible to other callers.
+    pub fn set_created_owner(&mut self, id: InodeId, uid: u32, gid: u32) {
         if let Some(inode) = self.inodes.get_mut(&id) {
-            inode.mode = (inode.mode & file_mode::S_IFMT) | (perm & 0o7777);
+            inode.uid = uid;
+            inode.gid = gid;
         }
+    }
+
+    /// Update permission bits on an inode (`fchmod`/`fchmodat`).
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EPERM` for an unauthorized caller.
+    pub fn chmod(
+        &mut self,
+        id: InodeId,
+        perm: u32,
+        cred: &crate::cred::Credentials,
+    ) -> Result<(), i64> {
+        let inode = self.inodes.get_mut(&id).ok_or(-errno::ENOENT)?;
+        if !cred.may_chmod(inode.uid) {
+            return Err(-errno::EPERM);
+        }
+        inode.mode = (inode.mode & file_mode::S_IFMT) | (perm & 0o7777);
+        Ok(())
     }
 
     /// Return Linux `stat` metadata for `id`.
@@ -711,6 +943,7 @@ impl MemFs {
             id,
             Inode {
                 id,
+                parent: parent_id,
                 mode,
                 uid: 0,
                 gid: 0,
@@ -727,8 +960,57 @@ impl MemFs {
     }
 }
 
+/// Parse the `size=` option of a tmpfs mount (`k`/`m` suffixes) using checked arithmetic.
+///
+/// Returns `None` when no `size=` option is present. Malformed or overflowing values and values
+/// above `max_bytes` are clamped to `max_bytes`, so a caller can never exceed the mount policy.
+#[must_use]
+pub fn parse_tmpfs_size(options: &str, max_bytes: u64) -> Option<u64> {
+    let val = options.split(',').find_map(|p| p.strip_prefix("size="))?;
+    let (digits, mult) = if let Some(n) = val.strip_suffix(['m', 'M']) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = val.strip_suffix(['k', 'K']) {
+        (n, 1024)
+    } else {
+        (val, 1)
+    };
+    let bytes = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .unwrap_or(max_bytes);
+    Some(bytes.min(max_bytes))
+}
+
+/// Check the supported renameat2 flags.
+///
+/// # Errors
+/// Returns `-EINVAL` for unsupported flags.
+pub const fn validate_rename_flags(flags: u64) -> Result<(), i64> {
+    if flags & !1 != 0 {
+        Err(-errno::EINVAL)
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tmpfs_size_is_clamped_and_checked() {
+        const MAX: u64 = 64 << 20;
+        assert_eq!(parse_tmpfs_size("mode=755", MAX), None);
+        assert_eq!(parse_tmpfs_size("size=1m", MAX), Some(1 << 20));
+        assert_eq!(parse_tmpfs_size("a,size=4K", MAX), Some(4096));
+        assert_eq!(parse_tmpfs_size("size=1048576", MAX), Some(1 << 20));
+        assert_eq!(parse_tmpfs_size("size=999999999m", MAX), Some(MAX));
+        assert_eq!(
+            parse_tmpfs_size("size=18446744073709551615m", MAX),
+            Some(MAX)
+        );
+        assert_eq!(parse_tmpfs_size("size=junk", MAX), Some(MAX));
+    }
+
     use super::*;
 
     #[test]
@@ -765,6 +1047,52 @@ mod tests {
     }
 
     #[test]
+    fn allocation_failure_does_not_change_file_or_accounting() {
+        let mut fs = MemFs::new(1, 0, None);
+        let id = fs.create_file("/f", 0o600, false).unwrap();
+        assert_eq!(fs.truncate(id, usize::MAX), Err(-errno::ENOSPC));
+        assert_eq!(fs.write_at(id, usize::MAX - 1, &[1]), Err(-errno::ENOSPC));
+        assert!(matches!(&fs.inode(id).unwrap().kind, InodeKind::File(data) if data.is_empty()));
+    }
+
+    #[test]
+    fn rename_validates_before_mutating_and_releases_replacements() {
+        let mut fs = MemFs::new(1, 0, None);
+        fs.mkdir("/a", 0o755).unwrap();
+        fs.mkdir("/a/child", 0o755).unwrap();
+        fs.mkdir("/target", 0o755).unwrap();
+        fs.create_file("/target/file", 0o600, false).unwrap();
+        fs.create_file("/file", 0o600, false).unwrap();
+        assert_eq!(fs.rename("/a", "/a/child/moved"), Err(-errno::EINVAL));
+        assert_eq!(fs.rename("/a", "/target"), Err(-errno::ENOTEMPTY));
+        assert_eq!(fs.rename("/a", "/file"), Err(-errno::ENOTDIR));
+        assert_eq!(fs.rename("/file", "/a"), Err(-errno::EISDIR));
+        assert_eq!(fs.rename_with_flags("/file", "/a", 1), Err(-errno::EEXIST));
+        assert_eq!(
+            fs.rename_with_flags("/file", "/new", 2),
+            Err(-errno::EINVAL)
+        );
+        assert!(fs.lookup("/a/child").is_ok());
+        assert!(fs.lookup("/target/file").is_ok());
+        assert!(fs.lookup("/file").is_ok());
+        fs.mkdir("/empty", 0o755).unwrap();
+        let old = fs.lookup("/empty").unwrap();
+        fs.rename("/a", "/empty").unwrap();
+        assert!(fs.inode(old).is_none());
+        assert!(fs.lookup("/empty/child").is_ok());
+        fs.create_symlink("/alias", "/empty/child").unwrap();
+        assert_eq!(fs.rename("/empty", "/alias/moved"), Err(-errno::EINVAL));
+        fs.mkdir("/other", 0o755).unwrap();
+        fs.rename("/empty/child", "/other/child").unwrap();
+        assert_eq!(
+            fs.rename("/other", "/other/child/moved"),
+            Err(-errno::EINVAL)
+        );
+        assert!(fs.lookup("/other/child").is_ok());
+        assert_eq!(fs.rename("/missing", "/missing"), Err(-errno::ENOENT));
+    }
+
+    #[test]
     fn resolves_relative_and_absolute_symlinks_and_detects_loops() {
         let mut fs = MemFs::new(1, 0x0102_1994, None);
         fs.mkdir("/bin", 0o755).unwrap();
@@ -780,5 +1108,106 @@ mod tests {
         fs.rename("/bin/uname", "/bin/cat").unwrap();
         assert_eq!(fs.lookup("/bin/uname"), Err(-errno::ENOENT));
         assert_eq!(fs.lookup("/bin/cat"), Ok(target));
+    }
+}
+
+/// Flags shared by an open file description. Open-time flags cannot be changed
+/// by descriptor operations.
+pub struct OpenFlags(u32);
+
+impl OpenFlags {
+    #[must_use]
+    pub const fn new(flags: u32) -> Self {
+        Self(flags)
+    }
+
+    #[must_use]
+    pub const fn get(&self) -> u32 {
+        self.0
+    }
+
+    /// Apply the flags mutable by `F_SETFL`.
+    pub const fn set_status_flags(&mut self, requested: u32) {
+        const MUTABLE: u32 = 0o2000 | 0o4000 | 0o20000 | 0o200_000 | 0o1_000_000;
+        self.0 = (self.0 & !MUTABLE) | (requested & MUTABLE);
+    }
+
+    /// Validate this open description for `fchmod`.
+    ///
+    /// # Errors
+    /// Returns `-EBADF` for a path-only descriptor.
+    pub const fn fchmod_open_target(&self) -> Result<(), i64> {
+        if self.0 & crate::abi::open_flags::O_PATH == 0 {
+            Ok(())
+        } else {
+            Err(-errno::EBADF)
+        }
+    }
+}
+
+#[cfg(test)]
+mod fchmod_fd_tests {
+    use super::*;
+    #[test]
+    fn chmod_checks_inode_owner_and_preserves_mode_on_failure() {
+        let mut fs = MemFs::new(1, 0, None);
+        let id = fs.create_file("/f", 0o600, false).unwrap();
+        let mut cred = crate::cred::Credentials::root();
+        cred.euid = 42;
+        cred.caps_effective = 0;
+        assert_eq!(fs.chmod(id, 0o755, &cred), Err(-errno::EPERM));
+        assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o600);
+        cred.caps_effective = crate::cred::CAP_FOWNER;
+        assert_eq!(fs.chmod(id, 0o755, &cred), Ok(()));
+        assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o755);
+        assert_eq!(fs.chmod(u64::MAX, 0, &cred), Err(-errno::ENOENT));
+    }
+}
+
+#[cfg(test)]
+mod status_flag_tests {
+    use super::*;
+    #[test]
+    fn creator_owns_new_inodes_for_chmod() {
+        let mut fs = MemFs::new(1, 0, None);
+        let file = fs.create_file("/file", 0o600, false).unwrap();
+        let dir = fs.mkdir("/dir", 0o700).unwrap();
+        let mut creator = crate::cred::Credentials::root();
+        creator.euid = 1000;
+        creator.egid = 1001;
+        creator.caps_effective = 0;
+        for ino in [file, dir] {
+            fs.set_created_owner(ino, creator.euid, creator.egid);
+            assert_eq!(fs.stat(ino).unwrap().st_uid, 1000);
+            assert_eq!(fs.stat(ino).unwrap().st_gid, 1001);
+            assert_eq!(fs.chmod(ino, 0o755, &creator), Ok(()));
+            let mut stranger = creator;
+            stranger.euid = 2000;
+            assert_eq!(
+                fs.chmod(ino, 0o700, &stranger),
+                Err(-crate::abi::errno::EPERM)
+            );
+            assert_eq!(
+                fs.chmod(ino, 0o700, &crate::cred::Credentials::root()),
+                Ok(())
+            );
+            stranger.caps_effective = crate::cred::CAP_FOWNER;
+            assert_eq!(fs.chmod(ino, 0o755, &stranger), Ok(()));
+        }
+    }
+
+    #[test]
+    fn path_flag_survives_setfl() {
+        let path = crate::abi::open_flags::O_PATH;
+        let nonblock = crate::abi::open_flags::O_NONBLOCK;
+        let mut path_flags = OpenFlags::new(path);
+        path_flags.set_status_flags(0);
+        assert_eq!(path_flags.get() & path, path);
+        assert_eq!(path_flags.fchmod_open_target(), Err(-errno::EBADF));
+
+        let mut ordinary = OpenFlags::new(0);
+        ordinary.set_status_flags(nonblock | path);
+        assert_eq!(ordinary.get(), nonblock);
+        assert_eq!(ordinary.fchmod_open_target(), Ok(()));
     }
 }

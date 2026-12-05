@@ -1,0 +1,14 @@
+# HATOS data partition layout (p4, label hatos-data), version 1.
+# `hatos-image` creates these directories when it builds p4; `hatos-mount`
+# creates any that are missing at every boot and records the version in
+# /data/.hatos-layout. A layout change bumps the version and only adds
+# directories. Format: `version N`, then `dir PATH MODE` (parents first).
+version 1
+dir /home 755
+dir /home/root 700
+dir /var 755
+dir /var/lib 755
+dir /var/lib/hatos 755
+dir /var/lib/hatos/usr-local 755
+dir /var/lib/hatos/etc-local 755
+dir /var/log 755

@@ -1,13 +1,13 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Slint on Raspberry Pi 3 B" width="100%">
+    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Iced on Raspberry Pi 3 B" width="100%">
   </picture>
 </p>
 
 <p align="center">
   <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue.svg"></a>
+  <a href="#-license"><img alt="License: kernel GPL-2.0-or-later, userspace MIT OR Apache-2.0" src="https://img.shields.io/badge/license-kernel%20GPL--2.0--or--later%20%7C%20userspace%20MIT%20OR%20Apache--2.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
   <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
   <img alt="Hardware: QEMU + Pi 3 B verified" src="https://img.shields.io/badge/hardware-QEMU%20%2B%20Pi%203%20B-brightgreen.svg">
@@ -17,15 +17,15 @@
 
 **HATOS** (the HATcher Operating System) is a Raspberry Pi 3 B operating system
 written in Rust from the bare-metal AArch64 kernel up through PID 1, a custom
-Wayland compositor, and a multi-app Slint GUI, with an optional Linux fallback.
+Wayland compositor, and a multi-app Iced GUI, with an optional Linux fallback.
 
 <p align="center">
-  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on Raspberry Pi 3 B" width="48%">
+  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on an emulated Raspberry Pi 3 B" width="48%">
   <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
 <p align="center"><sub>
-Real frames captured from the HATOS Wayland compositor and Slint apps.
+Iced frames captured from the HATOS Wayland compositor on QEMU.
 </sub></p>
 
 ## ✨ Features
@@ -98,8 +98,13 @@ Install Rust with [rustup](https://rustup.rs). Both `rust-toolchain.toml` and
 sudo dnf install just make gcc clang openssh-clients \
   gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
   flex bison bc dtc qemu-system-aarch64 python3 \
-  sqlite sqlite-devel pkgconf-pkg-config openssl
+  sqlite sqlite-devel pkgconf-pkg-config openssl \
+  e2fsprogs dosfstools
 ```
+
+`e2fsprogs` (1.47.x: `mke2fs`, `debugfs`, `e2fsck`) and `dosfstools` are used
+by the host SD-image builder `hatos-image` and its tests; `hatos-image` refuses
+other `e2fsprogs` versions.
 
 Clone the repository (add `--recurse-submodules` only if you also want the
 optional Linux fallback checkout):
@@ -121,16 +126,34 @@ All guest programs are statically linked. The guest needs no `libwayland`,
 ## 🕹️ Usage
 
 ```sh
-just build          # Build default Rust kernel, musl apps, initramfs, and DTB
+just build          # Build the Rust kernel and update the persistent SD image
 just gui            # Build and launch the graphical QEMU Raspberry Pi 3 B VM
 just boot-gui       # Replace the GUI VM using existing artifacts
 just run            # Build and start the headless serial shell
-just boot           # Start headless QEMU using existing artifacts
-just check          # Format, lint, test, and document userspace + Rust kernel
+just boot           # Start headless QEMU from the existing SD image
+just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
+just check-licenses # Check dependency licence policy and fixtures
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
 ```
 
-`just check` requires `cargo-nextest`; CI runs it with the nextest `ci` profile.
+`just build`, `just run` and `just gui` preserve the SD image's data partition.
+Files in `/home`, `/var`, `/usr/local` and `/etc/local` live on that
+partition. The default image is `build/hatos-sd.img`. Use `just sd-image-linux`
+and `just boot-linux` to boot the same image with the upstream Linux kernel.
+The SD system and its recovery console include `/bin/sync`. See the
+[storage guide](docs/storage.md) for recovery and maintenance.
+
+`just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
+`just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
+including Linux framebuffer recovery with a USB keyboard.
+`just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
+
+`just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
+The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
+licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
+owner policy. HATOS-owned crates are exempt when marked
+`publish = false`; new HATOS crates must use that setting. The gate also checks
+that GPL-3.0-only is rejected and GPL-2.0-only is accepted.
 Host line coverage on main before merge commit `9b584e1` measured 84.52% on
 2026-12-03, including test support;
 [testing](docs/testing.md#coverage-by-crate-measured-2026-12-03-new-code-tests) lists the files
@@ -164,10 +187,13 @@ HATOS_KERNEL=linux just run      # or: just run-linux
 HATOS_KERNEL=linux just smoke    # or: just smoke-linux
 just smoke-wayland               # Linux QEMU Wayland + keyboard smoke test
 just smoke-launcher              # Linux QEMU 6-app launcher + state smoke test
+just ui-baseline                 # Record the current Linux QEMU UI metrics
+just ui-compare                  # Compare Linux QEMU UI metrics with the baseline
 just smoke-ssh-linux             # Linux QEMU USB-net SSH smoke test
 just smoke-hgit                  # Linux QEMU hgit local + HTTP clone/fetch smoke test
 just smoke-services              # Linux QEMU PID 1 lifecycle smoke test
 just smoke-forwarding            # Linux QEMU mutual-TLS syslog smoke test
+just smoke-forwarding-sdroot     # Verify SD preflight and storage teardown in the forwarded journal
 just bench-ui                    # Linux QEMU multi-app performance measurements
 just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```
@@ -180,17 +206,22 @@ just ssh                         # Connect to a running Linux QEMU VM over SSH
 ```sh
 just check-no-c      # Verify guest crates and crates.io tools compile no C code
 just coverage        # Write LCOV host coverage to build/sonar/lcov.info
-just smoke-gui       # QEMU Rust kernel graphical.target + Slint screendump
+just smoke-gui       # QEMU Rust kernel graphical.target + Iced screendump
 just smoke-hid       # QEMU Rust kernel DWC2 USB HID keyboard -> compositor
 just smoke-ssh       # QEMU Rust kernel full OpenSSH, 128 KiB stdin pipe, TCP/UDP
 just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
 just smoke-storage   # QEMU Rust kernel SDHOST + FAT32 /data across 2 boots
+just smoke-linux-sd  # Linux QEMU mounts FAT32 and ext4, then activates swap
+just smoke-rust-sd   # Rust QEMU checks ext4 persistence across a hard stop, rebuild, and reboot
+just smoke-rust-swap # Rust QEMU checks swapped data under memory pressure
+just smoke-linux-root-handoff  # Linux QEMU switches root and tests console recovery
+just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded GUI session
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
-just smoke-pi3-gui   # Pi 3 B HDMI Slint launcher via Flint capture card
+just smoke-pi3-gui   # Pi 3 B HDMI Iced launcher via Flint capture card
 just smoke-pi3-hid   # Pi 3 B ESP32-S3 USB HID + LAN9514 hotplug check
 just smoke-pi3-audio # Pi 3 B 3.5 mm PWM+DMA stereo audio via C920 mic
 just smoke-pi3-storage # Pi 3 B microSD /data persistence across real reboot
@@ -241,7 +272,7 @@ hatosctl play --video http://192.168.1.199:18082/clip.h264 --audio http://192.16
 ```
 
 When playback ends, `/dev/video0` closes its HDMI overlay cleanly and restores
-the Slint launcher underneath.
+the Iced launcher underneath.
 
 </details>
 
@@ -257,7 +288,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 
 | Component | Responsibility |
 | --- | --- |
-| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, OOM/page-cache/swap tracking, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST FAT32 + `ext2` `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
+| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, partition-backed swap and OOM handling, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST block devices, journaled ext4, and legacy FAT32/ext2 `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
@@ -268,7 +299,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
-| `crates/hatos-ui` | Slint launcher and apps, software renderer |
+| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
@@ -300,12 +331,27 @@ HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
 - Default service units launch as `UID = 0`, while the kernel enforces `setuid`/`setgid`/DAC/capability checks once a process drops privileges
-- One fullscreen 1024×768 RGB565 surface per app; Slint uses software rendering on `/dev/fb0` (while `/dev/v3d` exposes bare-metal QPU job submission)
+- One fullscreen 1024×768 RGB565 surface per app. Iced renders in software, and the compositor presents frames on `/dev/fb0`.
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
+- UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
+- The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
+- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
+- `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing is available, and physical Pi SD-root boot still needs bench verification. [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
+- The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`. [Userland compatibility plan](https://github.com/kerryhatcher/hatos/issues/72)
+- The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
+- The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
+- The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))
+- `hgit` checkout and restore are not transactional, and concurrent writers inside the worktree are outside their trust boundary ([#30](https://github.com/kerryhatcher/hatos/issues/30))
+- `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31)); `hatos-logd` does not enforce state directory ownership ([#32](https://github.com/kerryhatcher/hatos/issues/32))
+- The Rust kernel has known open gaps in OOM lock ordering, fork rollback, IRQ-off latency, PTY and descriptor limits, SCM_RIGHTS, netboot (HTTP netboot is unauthenticated and opt-in), FAT32/ext2 rename and VCHIQ port reuse ([#21](https://github.com/kerryhatcher/hatos/issues/21)-[#28](https://github.com/kerryhatcher/hatos/issues/28)); the new hardening is host-tested but lacks guest and hardware tests ([#29](https://github.com/kerryhatcher/hatos/issues/29))
+- SSH DATA delivery can stall on a full application queue, and a locally closed channel with deferred output holds its quota slot until the peer grants window or closes ([#33](https://github.com/kerryhatcher/hatos/issues/33)); some build-time dependency advisories are accepted ([#34](https://github.com/kerryhatcher/hatos/issues/34)); Windows watcher confinement in `hatos-ff-search` is best effort ([#35](https://github.com/kerryhatcher/hatos/issues/35)); under QEMU, non-PTY SSH output can stall after 16–80 KiB, so `smoke-rust-ssh` is flaky ([#38](https://github.com/kerryhatcher/hatos/issues/38)); signal handlers that leave through `siglongjmp` at 64 distinct stack addresses exhaust the signal-frame record bound, and the next delivery raises SIGSEGV ([#46](https://github.com/kerryhatcher/hatos/issues/46)); netboot metadata allocation is infallible, so heap exhaustion while validating a downloaded initramfs panics instead of falling back ([#26](https://github.com/kerryhatcher/hatos/issues/26)); the Rust kernel has no file-backed `mmap`, so `hgit status`, `commit` and `restore` fail there ([#47](https://github.com/kerryhatcher/hatos/issues/47)); VM page-map metadata allocation and OOM reclaim under the VM lock can panic or deadlock the Rust kernel ([#50](https://github.com/kerryhatcher/hatos/issues/50))
+- The kernel is licensed `GPL-2.0-or-later`, not `GPL-2.0-only`; the kernel's dependencies are all permissive, so `GPL-2.0-only` remains possible, and the choice is tracked in [#40](https://github.com/kerryhatcher/hatos/issues/40)
 
 ## Host test notes
-The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. The launcher and UI helper tests run on the host with `cargo nextest run --locked -p hatos-ui`; see [testing](docs/testing.md).
+The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap header probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. `just smoke-linux-sd` exercises the builder and mounter together. See [hatos-image](crates/hatos-image/README.md) for the builder commands.
+
+The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Iced harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Iced frames to `build/ui-snapshots/iced/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
 
 The SSH server uses a shared configuration constructor for its authentication policy and a shared session-admission decision for channel-open replies. SSH subsystem requests receive a failure response. The SSH listener passes its configured shell to each connection; the guest uses `/bin/brush`. SSH-launched shells do not inherit the service readiness notification socket. The SSH server host tests cover key generation, authorization, PTY sizing, shell construction, and loopback SSH authentication, sessions, limits, cleanup, and output backpressure, plus the server-side pre-authentication admission and refusal reply; run `cargo nextest run --locked -p hatos-sshd`.
 
@@ -371,13 +417,31 @@ and rules live in [AGENTS.md](AGENTS.md).
 
 ## 📄 License
 
-HATOS is licensed under the [GNU GPL v3.0](LICENSE). Bundled fonts and
-their licenses are in `crates/hatos-ui/assets/`.
+HATOS is licensed by component:
+
+- The kernel (`kernel/`) is licensed under the [GNU GPL v2.0 or later](LICENSE)
+  (`GPL-2.0-or-later`).
+- The userspace crates (`crates/`) and the device firmware tools (`tools/`) are
+  licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE),
+  at your option (`MIT OR Apache-2.0`).
+
+Dependency licences are checked against [`deny.toml`](deny.toml) by
+`just check-licenses`.
+
+Userspace programs are separate ELF files in the guest initramfs; they are not
+linked into the kernel. The image installs all three licence texts under
+`/etc/hatos/licenses/` (`HATOS-GPL-2.0.txt`, `HATOS-MIT.txt`,
+`HATOS-Apache-2.0.txt`).
+
+Bundled fonts and their licenses are in `crates/hatos-ui/assets/`. Vendored and
+crates.io components keep their own licenses (see `config/licenses/`).
+`hatos-russh` stays Apache-2.0 because it is a modified fork of an Apache-2.0
+upstream.
 
 ## 🙏 Acknowledgements
 
 - [Rust](https://www.rust-lang.org) and [smoltcp](https://github.com/smoltcp-rs/smoltcp) for the kernel and network stack
-- [Slint](https://slint.dev) for the UI toolkit and software renderer
+- [Iced](https://iced.rs) (MIT) for widgets, input, and tiny-skia software rendering
 - [musl libc](https://musl.libc.org) for static userspace linking
 - [QEMU](https://www.qemu.org) for Raspberry Pi 3 B emulation
 - [Linux](https://kernel.org) for the ABI reference and optional fallback kernel

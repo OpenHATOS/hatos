@@ -2,6 +2,62 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+The ordinary `just boot` and `just boot-linux` commands use the minimal
+initramfs embedded in each kernel. Initramfs-only smoke tests pass a full
+external archive to QEMU. The Rust test archive is
+`build/rust-kernel/initramfs.cpio` and the Linux test archive is
+`build/linux-qemu/initramfs-test.cpio`. Use `HATOS_SD_IMAGE` to point the
+normal launch recipes at a disposable image when testing SD root changes.
+`just smoke-sd-launch` does this automatically. It boots Rust, switches to
+Linux, verifies that Rust refuses a mismatched build generation, and switches
+back to Rust. It checks swap, clean poweroff, and files retained across the
+image updates.
+
+`just smoke-image-lock` checks that QEMU and the image builder refuse a
+conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
+writable and snapshot drives. The QEMU CI job fetches the pinned Linux
+revision and retries through the stable maintainer's GitHub mirror if
+kernel.org fails.
+
+Run `just smoke-sdroot-faults` and
+`HATOS_KERNEL=linux just smoke-sdroot-faults` to test the same storage faults
+on both kernels. The smoke checks console and SSH access with p4 absent after
+a recorded filesystem error, a torn ext4 superblock, and a volume that
+claims to exceed its partition. It repairs the first two cases with
+`sd-fsck` and checks that the original data survives. For the oversized
+volume it resets the disposable image and checks the new filesystem. The
+smoke reads the guest mount table to verify that its `/tmp` still uses tmpfs.
+
+Run `just smoke-sdroot-degraded-gui` and
+`HATOS_KERNEL=linux just smoke-sdroot-degraded-gui` to test the graphical
+target with a recorded p4 error. The test checks the launcher warning and
+uses SSH to verify that p4 is absent from the mount table. QEMU USB keyboard
+input opens the graphical Console and requests a clean guest poweroff.
+
+Run `just smoke-sdroot-preflight` and
+`HATOS_KERNEL=linux just smoke-sdroot-preflight` to boot disposable images
+with a missing `/sbin/init`, a malformed console unit, or a truncated
+`hatos-console` executable. The launcher checks the image generation as
+usual. Each boot must report the failed preflight, run `/bin/sync` and answer from the
+initramfs recovery console, and power off without switching root. Linux also
+boots without a drive and without a root selector with serial disabled. In
+those cases the test powers off through the framebuffer console on `tty1`
+using the virtual USB keyboard.
+
+`just smoke-sdroot-interchange` writes two files while booted under
+Linux. The host builds two committed journal transactions and revokes one
+of their writes. The smoke verifies that rebuilding for Rust preserved the
+pending journal byte for byte, then checks the resulting contents after
+Rust boots and replays it. A second Linux boot creates and removes a
+directory, fsyncs a file, and stops without a shutdown. The smoke reports
+whether Linux had checkpointed that file and verifies it from Rust after the
+handoff. The pinned fallback currently omits the dirty writeback timing
+controls, so the live case uses its configured writeback behavior. The reverse handoff starts a disposable Rust guest with checkpoint deferral enabled, writes a file with `fsync`, and
+stops QEMU. The smoke checks that a committed transaction remains in the
+log and that the file's directory entry has not reached its home block.
+After rebuilding for Linux, it verifies both earlier files and the recovered
+file. Both kernels finish with a clean data filesystem check.
+
 ## Choose the right evidence
 
 | Change | Required evidence to consider |
@@ -16,6 +72,26 @@
 A host unit test does not establish ARM64 boot compatibility. A kernel log that
 reaches `/init` does not establish that the GUI rendered or accepted input.
 Use the smallest set of checks that establishes the behavior you changed.
+
+Run `just smoke-rust-mounts` for the live Rust mount namespace. It packages an
+AArch64 fixture in a separate test initramfs and starts QEMU without a drive.
+The fixture verifies permission checks, tmpfs, bind, moves, read-only and noexec
+remounts, busy unmount, lazy detach, and the dot-to-dot root pivot. It requires
+the disposable guest marker before making any mount changes. The serial log
+is saved in `build/rust-mount-smoke.log`.
+
+Run `just smoke-rust-ext4-ro` to exercise the Rust ext4 reader against a
+HATOS image built by `hatos-image`. The guest mounts the root partition
+read-only, checks directory search and file read permissions, executes
+through a symlink, and reads a 3 MiB file after lazy detach. It also
+verifies that the partition remains claimed until the last open file
+closes. A second fixture has a dirty journal, one orphan inode, and a wrong
+data label. It verifies that PID 1 switches to the SD root, reads the replayed
+marker, reports the recovered inode in the free count, and keeps the console
+available after storage fails. A final boot selects a partition that fails
+root preflight and checks that it starts the recovery console. The serial logs are
+`build/rust-ext4-smoke.log`, `build/rust-sd-readonly-handoff.log`, and
+`build/rust-sd-readonly-recovery.log`.
 
 ## Test classes and conventions
 
@@ -56,17 +132,31 @@ reaping can interfere between tests. Nextest isolates each test in a process.
 just check
 ```
 
-`just check` runs both `just check-userspace` and `just check-kernel`:
+`just check` runs `just check-userspace`, `just check-kernel`, and
+`just check-licenses`:
 formatting, Clippy on all workspace targets with warnings denied (host userspace,
 host `kernel-core`, and bare-metal `aarch64-unknown-none-softfloat`), workspace
 tests with `cargo-nextest`, doctests separately with `cargo test --doc`
 (excluding the vendored `hatos-russh`, whose upstream doc examples need fixtures
 and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
-rustdoc with warnings denied. Install `cargo-nextest` before running `just check`.
+rustdoc with warnings denied, and dependency licence checks. Install
+`cargo-nextest` and `cargo-deny` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
-process-global state. Tests taking more than two minutes are terminated. Both
+process-global state. The Iced UI harness creates a shell per app and advances
+its clock explicitly. Run its self-tests
+with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
+frame and exercise generic launcher, app, input, and rendering scenarios using temporary fixture files. The idle Console fixture has fewer than 500 pixels brighter than #a0a0a0 (177 observed); its parity threshold is 100, while other modes require 500. This is a host
+test, not a substitute for the QEMU GUI smoke test. Tests taking more than two minutes are terminated. Both
 workspaces use their committed lockfiles, and generated API pages are under
 `target/doc/` and `kernel/target/aarch64-unknown-none-softfloat/doc/`.
+
+Run `just check-licenses` alone to check the root and kernel workspaces and both
+standalone tool workspaces, enabling the ESP32-S3 `firmware` feature. All checks
+use committed lockfiles. The gate permits the GPLv2 family and the permissive
+and weak-copyleft licences in [deny.toml](../deny.toml); it excludes the GPLv3
+family by owner policy. Private (`publish = false`) HATOS crates are exempt, so
+all new HATOS crates must set `publish = false`. A publishable GPL-3.0-only
+fixture must be rejected and a GPL-2.0-only fixture must pass.
 
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
@@ -108,6 +198,17 @@ Collector host tests cover RFC 5424 parsing, field limits, deduplication for a
 recognized host and sequence, and batch atomicity: one invalid frame rolls back
 the entire batch and its full-text index entries.
 
+UI host tests read distinct files through injected run and proc directories,
+check missing-file defaults and serial retry after an injected open failure, and
+capture complete Notes and Telemetry markers in memory. The Iced harness uses
+a temporary Files root and `/bin/sh` for Console round trips and Files browsing
+scenarios. Parity search completion is controlled, so those scenarios do not
+exercise the background search worker. Guest defaults are
+`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+for each marker and an open failure drops that marker silently. Host tests do
+not establish guest boot or UART behavior. `just smoke-wayland` checks guest
+Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
+
 For a focused iteration:
 
 ```sh
@@ -124,8 +225,28 @@ cargo nextest run --locked -p hatos-telemetry
 cargo nextest run --locked -p hatos-shell
 cargo nextest run --locked -p hatos-syslog
 cargo nextest run --locked -p hatos-logd
+cargo nextest run --locked -p hatos-fsprobe -p hatos-image
+cargo nextest run --locked -p hatos-mount
 cargo fmt --check
 ```
+
+`hatos-fsprobe` and `hatos-image` need the host tools `e2fsprogs` 1.47.x
+(`mke2fs`, `debugfs`, `e2fsck`, `tune2fs`), `dosfstools` (`mkfs.fat`,
+`fsck.fat`) and `mkswap`; `hatos-mount` needs `mke2fs` and `debugfs`. Their
+fixtures live under `build/fixtures/` (`hatos-mount` uses
+`build/fixtures/hatos-mount-tests/`), never `/tmp` and never a block device. `hatos-image`'s repair tests inject the checker
+and the publication operations to record their order and to fail or "crash" at
+each step; `fsck_default_repairs_a_torn_primary_with_an_outstanding_journal`
+runs the real `e2fsck -f -y` over a journaled directory edit (a rename in
+`/home`) and checks the name after the repair; the acceptance test starts from a
+zeroed directory block and verifies the written-back clone with the real
+`e2fsck -fn`. The boot-partition test runs `fsck.fat -n` on a volume with
+nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
+`build/fixtures/` check to the locked file and refuses hard-link aliases. Its
+`--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
+needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
+chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
+before p4 is written back.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
@@ -218,7 +339,7 @@ scripts exercise, not every error branch in the range.
 | `hatos-syslog/src/lib.rs:46-89` TLS configuration and mutual authentication; `hatos-init/src/forward.rs:100-125` and `hatos-logd/src/main.rs:81-93` handshake | Configuration errors and framing are tested without certificates. | `just smoke-forwarding` exercises the handshake and mutual authentication. T1 rejected committed private keys, so there are no host handshake tests. |
 | `hatos-ui/src/terminal.rs:34-41,51-101,148-152` `Session::start` and PTY lifecycle | In-memory I/O and a recording child test direct-child kill and wait calls. | `just smoke-launcher` covers Console startup and I/O; real-child reap and PTY session drop/reap are gaps. D6 characterizes that background descendants can survive, depending on job group and SIGHUP disposition. |
 | `hatos-ui/src/files.rs:59-110` `install`, timer and worker | Browse decisions and result formatting are tested. | `just smoke-launcher` exercises Files browsing and search. |
-| `hatos-ui/src/apps.rs:6-8,57-118` runtime reads, Slint setters and callbacks | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
+| `hatos-ui/src/apps.rs` runtime reads, launcher status and process state | Socket request, parsing and formatting helpers are tested. | `just smoke-launcher` exercises app launching and switching. |
 | `hatos-ui/src/wayland.rs:54-82,378-459,461-519` registry binding, event-loop I/O and `install`; `hatos-ui/src/display.rs:4-17` `graphics_mode` | Input, frame and damage decisions are tested independently. | `just smoke-launcher` exercises the graphical session. |
 | `hatos-fff/src/lib.rs:19-36` external FFF engine call (pre-merge main) | Wrapper rejection and CLI error paths were tested; the merged vendored search engine also has host unit tests. | `just smoke-ssh` exercises successful CLI search; `just smoke-launcher` exercises Files search. |
 | `hatos-init/src/journal.rs:106,118` error and exhaustion of the four-read ordinary or 64-read final budget | LCOV reports these two lines uncovered; normal capture and paging are tested. The `limit == 0` panic at line 60 is an untested branch even though the line is covered. | `just smoke-services` exercises ordinary journal queries and follow; these error and boundary cases are gaps. |
@@ -324,7 +445,7 @@ The `qemu-smoke` job runs on a GitHub-hosted `ubuntu-24.04-arm` runner with
 QEMU software emulation. It runs the SSH, services, hgit and Wayland smoke
 recipes separately; launcher and forwarding are non-blocking steps. It runs on
 pushes to `main`, pull requests and manual dispatch. The workflow is advisory,
-not a required check. The job summary records all six outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
+not a required check. The job summary records the outcomes, cache-hit hints, and KVM availability. The kernel cache stores object files only, excluding the initramfs and linked outputs that embed the disposable SSH host key. Failure diagnostics are retained for seven days. The tests
 exercise QEMU, not physical Raspberry Pi hardware. The forwarding step creates
 ephemeral development certificates and starts its own collector without a user
 systemd service.
@@ -440,6 +561,32 @@ is cleaned up independently of the interactive GUI.
 The launcher test uses known tile positions for the current layout; update those
 positions deliberately when changing geometry, and verify the actual screenshots.
 
+The Iced launcher also passed `just smoke-pi3-gui` on the physical Pi 3 B
+after a UART deployment of the matching kernel and initramfs. The Flint
+capture showed the launcher at 1920×1080 with the compositor active.
+
+## Slint UI baseline
+
+Run `just ui-baseline` to build the Linux QEMU image, exercise the launcher,
+and save current metrics to `build/qemu-ui-current.json`. Run `just ui-compare`
+to save the same metrics and compare each app with the pre-migration
+`docs/baselines/qemu-ui-slint.json`. The script uses these paths directly.
+Each QEMU run emits one metrics sample to the parent process. The comparison
+requires mint and light-text pixel counts within 0.6–1.6 times the baseline
+and latency fails only when it exceeds both 1.5 times the baseline and the
+baseline plus 250 ms. Each value is the median of three independent QEMU runs.
+Baseline pixel counts cover the full frame; the Rust GUI smoke checks retain
+their four-pixel sampling grid. Latencies measure
+QMP input to the compositor's serial focus marker, not display presentation;
+the launcher cold start measures QEMU launch to its first focus marker. QEMU
+host scheduling and changing clock or monitor text can affect the results.
+The Rust kernel currently reports tablet transfer errors with this click-driven
+sequence, so these recipes use the Linux fallback. The baseline is specific to
+that QEMU setup and is not a physical Pi measurement.
+
+`docs/baselines/hatos-ui-coverage-slint.txt` records host line and region
+coverage from `cargo llvm-cov nextest -p hatos-ui --summary-only`.
+
 ## Visual verification
 
 Open `build/wayland-smoke.ppm` in an image viewer. If ImageMagick is installed,
@@ -501,7 +648,7 @@ outbound TCP/UDP round trips.
 `just smoke-rust-gui` runs [scripts/smoke-rust-gui.py](../scripts/smoke-rust-gui.py)
 against QEMU (`--target qemu`), booting `graphical.target`, asserting `/dev/fb0`
 and Wayland compositor/launcher readiness markers, and verifying a QEMU
-`screendump` PPM contains the rendered HATOS Slint launcher palette.
+`screendump` PPM contains the rendered HATOS Iced launcher palette.
 `just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --boards`), verifying active `graphical.target`,
 `compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
@@ -528,14 +675,73 @@ microphone baseline, streaming a real-time 48 kHz 1000 Hz stereo tone to
 pacing), and verifying clean return to baseline silence once playback stops.
 
 `just smoke-rust-storage` runs [scripts/smoke-rust-storage.py](../scripts/smoke-rust-storage.py)
-against QEMU (`--target qemu`) with an attached 64 MiB MBR + FAT32 virtual SD
-card, writing nested directories, VFAT long filenames, and a 16 KiB multi-cluster
-file, performing rename/unlink, rebooting into a fresh QEMU instance to verify
-persistence, and checking filesystem integrity with `fsck.vfat -n`.
+against QEMU (`--target qemu`) with a 128 MiB MBR virtual SD card. It needs
+`mke2fs` to create a journaled ext4 partition and checks that SDHOST refuses
+it, falls back to FAT32, and leaves all ext4 bytes intact. It also verifies
+that nested directories, VFAT long filenames, and a 16 KiB multi-cluster
+file survive a fresh QEMU boot, and checks the FAT32 partition with
+`fsck.vfat -n` when available.
+Additional fixture boots verify a writable legacy ext2 partition with
+`e2fsck -fn` and a four-partition HATOS image. The HATOS fixture checks
+the block device types, sysfs attributes, root label, partition-end
+short read, write refusal, and absence of a legacy mount.
+The ext2 tests in `just check-kernel` also use `mke2fs`, `debugfs`, and
+`e2fsck` from e2fsprogs to build and validate a real HTree directory.
 `just smoke-pi3-storage` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --reboot`), writing a timestamped token and 32 KiB binary blob to
 `/data/smoke/`, triggering a real BCM2835 watchdog reboot + netboot redeploy,
 and verifying both files survive intact.
+
+`just smoke-linux-sd` attaches a disposable HATOS image with QEMU
+snapshot writes. It checks that `mmcblk0` belongs to SDHOST and that
+`hatos-mount` can mount the two journaled ext4 volumes and FAT32 by
+label, write to the data volume, and activate the swap partition. The
+test enters the guest over SSH and records Linux serial output in
+`build/linux-sd-smoke.log`.
+
+`just smoke-linux-root-handoff` boots the Linux fallback with
+`hatos.root=LABEL=hatos-root` and checks that PID 1 re-executes from the
+read-only ext4 root. It checks the selected mount in `/proc/1/mountinfo`,
+the root image's generation marker, and the one-time import of the
+stage-1 journal record. A second boot selects the ext4 data partition as
+root to verify preflight rollback and activation of the recovery console.
+The serial logs are `build/linux-root-handoff.log` and
+`build/linux-root-recovery.log`.
+
+`just smoke-rust-sd` boots the Rust kernel from the read-only ext4 SD root.
+It supplies the minimal boot archive and uses a disposable writable QEMU
+image. The fixture creates and syncs files under
+all four persistent paths. The fixture checks sparse writes, truncate,
+rename over an open file, symlinks, and directory permissions. The smoke
+kills QEMU, checks that the data partition needs recovery, rebuilds the
+image, and verifies that the files survived. It requests a guest reboot and
+poweroff, checks that each leaves the data partition clean, and runs
+`hatos-image fsck --check`. UART logs are `build/rust-sd-write.log`,
+`build/rust-sd-rebuilt.log`, and `build/rust-sd-restarted.log`. A boot with
+a mismatched data label checks that the requested graphical launcher
+displays the storage warning. A boot without `hatos.root=` checks that the
+serial recovery console responds even when the requested target is graphical.
+Those logs are `build/rust-sd-degraded.log` and
+`build/rust-sd-boot-recovery.log`.
+
+`just smoke-rust-swap` uses a disposable QEMU SD snapshot. It writes a
+recognizable value on every page of a mapping larger than available RAM,
+checks nonzero swap usage, moves the mapping, and verifies those values.
+It checks that swapoff reports `ENOMEM` under pressure. It then releases
+most of the mapping, verifies fork and copy-on-write in the surviving
+window, and checks that successful swapoff restores the parent's data.
+The UART transcript is `build/rust-sd-swap.log`.
+
+`just smoke-linux-sd-persistence` writes and syncs a marker in each
+persistent directory. It sends SIGKILL to its QEMU process, checks that
+ext4 requires recovery, rebuilds the boot and root partitions, and checks
+all four markers after a fresh boot. It requests a guest reboot, checks
+the markers again, then requests guest poweroff. Both shutdowns must
+report clean teardown and leave the data partition clean. The smoke
+checks the final image with `e2fsck -fn` through `hatos-image fsck --check`.
+A separate
+fixture has a mismatched data label. Its GUI reaches the launcher and reports the failure while
+SSH can still write to `/tmp`.
 
 `just smoke-pi3-wifi` runs [scripts/smoke-rust-wifi.py](../scripts/smoke-rust-wifi.py)
 under `sops exec-env "$HOME/secrets/secrets.env"` against a live Raspberry Pi 3 B,
@@ -543,6 +749,10 @@ verifying CYW43438 `0xa9a6` readiness, active 2.4 GHz `escan` AP discovery,
 WPA2-PSK association (`psk_keyed=true`) via `/dev/wifi` without logging
 credentials, `wlan0` DHCPv4 lease acquisition, 5-packet ICMP ping, and a live
 OpenSSH command executed directly over the `wlan0` Wi-Fi IPv4 address.
+
+The physical Pi video smoke test serves the two selected media files over HTTP
+on the specified peer address using a per-run random URL capability. Use only a
+trusted isolated network: HTTP does not encrypt the capability or media.
 
 `just smoke-rust-video` runs [scripts/smoke-rust-video.py](../scripts/smoke-rust-video.py)
 against QEMU (`--target qemu`), confirming `VCHIQ`/`MMAL` cleanly degrade on
@@ -598,7 +808,7 @@ round trips to controlled host fixtures. It saves `build/ssh-smoke.log` and
 
 The SSH and hgit smoke checks share QEMU, SSH and readiness setup in
 `scripts/smoke_common.py`. These entry points disable Python bytecode writes for
-their shared import. `just smoke-hgit` boots a guest and runs hgit restore, rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested).
+their shared import. `just smoke-hgit` boots the Linux fallback guest and runs hgit restore (including executable mode on the guest memory filesystem), rm, mv, tag, `commit --amend`, `diff HEAD~1`, `show`, and `clone`/`remote add`/`fetch` against a host `git http-backend` reached at `http://10.0.2.2:PORT` (plain HTTP only; guest HTTPS is untested). The executable-mode check compares `stat -c %a` with 755, because Brush's `test -x` uses `access()`, which the Rust kernel does not check. hgit index commands cannot run on the Rust kernel yet because it lacks file-backed `mmap` ([#47](https://github.com/kerryhatcher/hatos/issues/47)); its `fchmod` is covered by kernel-core host tests.
 
 `just smoke-services` boots an isolated graphical-capable guest and controls PID 1
 through real SSH and the serial shell. It proves network-before-SSH readiness,
@@ -622,7 +832,14 @@ shutdown records with a shared boot identity, waits for QEMU to power off, and
 checks SQLite FTS and gzip archive rotation. Diagnostic logs are
 `build/forwarding-qemu.log` and `build/forwarding-collector.log`.
 
-Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the send path and TLS session have guest evidence only from `just smoke-forwarding` with ordinary entries. The largest-frame host test does not show collector ingestion.
+`just smoke-forwarding-sdroot` uses the same TLS and archive checks with a
+disposable image booted through `just boot-linux`. The collector must receive
+the initramfs preflight entry before each boot event. Clean storage teardown
+must arrive before the corresponding reboot and shutdown completion events.
+The reboot must create a distinct boot identity. Diagnostic logs use the
+`build/forwarding-sdroot-` prefix.
+
+Forwarder host tests cover message formatting, UTF-8 clipping, sequence wrapping, journal cursor and expiry decisions, and the shutdown wait using an injected clock; the forwarding smokes exercise the send path and TLS session with ordinary entries. The largest-frame host test does not show collector ingestion.
 
 Host syslog tests check the production boot hostname formatter with fixed identifiers.
 The collector deduplication regression uses that production formatter and inserts
@@ -669,6 +886,35 @@ The collector host tests cover argument parsing, batch and tail ingestion, and a
 
 The collector host test shows its acknowledgement decision for a timeout inside a frame. Loss of a page under the shipped client 2-second and server 5-second timeouts is an inference that no test shows.
 
-Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. The Slint timer and worker remain guest-only evidence from `just smoke-launcher`.
+Files host tests cover browse decisions, search-result formatting, and the root rejection through the wrapper. Host parity tests exercise shell polling with controlled search completions. The real search worker is exercised by the Linux QEMU `just smoke-launcher` test.
 
 The `hatos-ff` host tests cover successful search ranking, wrapper directory rejections, exit reporting, and CLI usage and error exits. The vendored `hatos-ff-search` engine also has host unit tests. `just smoke-ssh` and `just smoke-launcher` exercise search in the guest.
+
+The UI harness runs a controlled `/bin/sh -i` fixture. The Console restart tests wait for the shell prompt under a wall-clock deadline while advancing virtual timers in fixed steps. Files parity tests hold and complete search requests deterministically. The harness mirrors activation and renderer damage semantics; its Notes serial marker comes from the guest shell effect.
+
+The generic UI parity suite probes RGB565 layout, including launcher tiles,
+scrollbar, gauge bars, fields, divider, terminal cursor, and panel edges. It
+checks both signs of a two-pixel frame translation, visible sides of clipped
+tiles, and the complete selected tile after keyboard scrolling; clicking that
+highlight must launch the expected app. Deterministic gauge scenarios cover
+partial, empty, full and unavailable readings. Solid colors remain exact;
+title glyphs and gauge and scrollbar transitions tolerate antialiasing. The probes cover the
+initial viewport and the selected scrolled tile, not every scroll position.
+The test-only PPM encoder writes to a stream opened by its fixture.
+Run `just ui-snapshots` to write optional P6 PPM images under
+`build/ui-snapshots/iced/` for visual comparison. Generated images are not
+committed.
+
+The Iced surface can be tested separately with `cargo nextest run -p hatos-ui render::`. It covers RGB565 channel order, first-frame and incremental damage, and unchanged frames.
+
+The Iced surface selects softbuffer’s KMS backend at compile time, keeping the guest Wayland client on its Rust backend. Check the joint static guest link with `cargo build --locked --release --target aarch64-unknown-linux-musl -p hatos-ui -p hatos-compositor`. The headless surface does not open a KMS device.
+
+The Iced state transitions can be tested with `cargo nextest run -p hatos-ui ui::state`. Tests cover launcher selection and navigation, note edit byte counts, role mapping, and browse effects. Launching, file searches, and serial output run as shell effects.
+
+Run `cargo nextest run -p hatos-ui ui::view` to render all seven Iced roles headlessly and check the existing layout probes, launcher selection, Files clipping, and idle Notes damage. The scrollbar probe accepts antialiasing at the thumb edge and still checks the solid regions of the thumb and track.
+
+Run `cargo nextest run --locked -p hatos-ui -E 'test(input::) | test(terminal::)'` to check US-layout evdev translation, Wayland pointer events, VT byte sequences, and arrow-key capture by the focused Iced Files field.
+
+The host Wayland integration test connects the Iced launcher to the real compositor over a socket pair. It checks the initial shared RGB565 frame and a keyboard-driven launch. Run it with `cargo nextest run --locked -p hatos-ui wayland::tests::launcher_presents`.
+
+The shell tests exercise cut and paste in Notes and Files, including selection and cutting queued in the same frame. A Files harness test completes a search while hidden and checks that the updated pixels appear on reactivation.

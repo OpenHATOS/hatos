@@ -1,190 +1,130 @@
-use slint::{
-    ComponentHandle,
-    platform::{
-        Platform, WindowAdapter,
-        software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
-    },
-};
-use std::{
-    cell::RefCell,
-    fs::{File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
-    rc::Rc,
-    time::{Duration, Instant},
-};
-slint::include_modules!();
 mod apps;
 mod display;
+mod env;
 mod files;
+#[cfg(test)]
+mod harness;
+mod input;
+mod render;
+mod shell;
 mod terminal;
+mod ui;
 mod wayland;
-struct FramebufferPlatform {
-    window: Rc<MinimalSoftwareWindow>,
-    start: Instant,
-    framebuffer: RefCell<File>,
-}
-impl Platform for FramebufferPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.window.clone())
-    }
-    fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
-    }
-    fn run_event_loop(&self) -> Result<(), slint::PlatformError> {
-        let mut pixels = vec![Rgb565Pixel::default(); 1024 * 768];
-        let mut keys = Vec::new();
-        let mut modifiers = display::Modifiers::default();
-        loop {
-            slint::platform::update_timers_and_animations();
-            if keys.is_empty()
-                && let Ok(entries) = std::fs::read_dir("/dev/input")
-            {
-                keys = entries
-                    .flatten()
-                    .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
-                    .filter_map(|entry| {
-                        OpenOptions::new()
-                            .read(true)
-                            .custom_flags(2048)
-                            .open(entry.path())
-                            .ok()
-                    })
-                    .collect();
-            }
-            for file in &mut keys {
-                let mut event = [0u8; 24];
-                while let Ok(24) = file.read(&mut event) {
-                    let kind = u16::from_ne_bytes([event[16], event[17]]);
-                    let code = u16::from_ne_bytes([event[18], event[19]]);
-                    let value = i32::from_ne_bytes(event[20..24].try_into().unwrap_or_default());
-                    if kind != 1 {
-                        continue;
-                    }
-                    let down = value != 0;
-                    if modifiers.update(code, down)
-                        || terminal::key(code, modifiers.shift, modifiers.control, down)
-                    {
-                        continue;
-                    }
-                    if let Some(text) = display::key_text(code, modifiers.shift) {
-                        self.window.dispatch_event(if value == 0 {
-                            slint::platform::WindowEvent::KeyReleased { text: text.into() }
-                        } else {
-                            slint::platform::WindowEvent::KeyPressed { text: text.into() }
-                        });
-                    }
-                }
-            }
-            terminal::update();
-            self.window.draw_if_needed(|renderer| {
-                renderer.render(&mut pixels, 1024);
-                let bytes: Vec<u8> = pixels
-                    .iter()
-                    .flat_map(|pixel| pixel.0.to_le_bytes())
-                    .collect();
-                let mut fb = self.framebuffer.borrow_mut();
-                if let Err(error) = fb
-                    .seek(SeekFrom::Start(0))
-                    .and_then(|_| fb.write_all(&bytes))
-                {
-                    eprintln!("framebuffer: {error}");
-                }
-            });
-            std::thread::sleep(Duration::from_millis(16));
-        }
-    }
-}
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Gauge fractions are finite and clamped to 0..1 before conversion to Slint float"
-)]
-fn gauge_model(readings: [hatos_telemetry::Reading; 4]) -> slint::ModelRc<GaugeReading> {
-    let values: Vec<_> = readings
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    time::{Duration, Instant},
+};
+
+fn input_devices() -> Vec<File> {
+    std::fs::read_dir("/dev/input")
         .into_iter()
-        .map(|reading| GaugeReading {
-            title: reading.title.into(),
-            value: reading.value.into(),
-            detail: reading.detail.into(),
-            fraction: reading.fraction as f32,
-            available: reading.available,
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("event"))
+        .filter_map(|entry| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(entry.path())
+                .ok()
         })
-        .collect();
-    Rc::new(slint::VecModel::from(values)).into()
+        .collect()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::var("HATOS_UI_BACKEND").as_deref() == Ok("wayland") {
-        wayland::install()?;
-    } else {
-        display::graphics_mode()?;
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-        window.set_size(slint::PhysicalSize::new(1024, 768));
-        slint::platform::set_platform(Box::new(FramebufferPlatform {
-            window,
-            start: Instant::now(),
-            framebuffer: RefCell::new(OpenOptions::new().write(true).open("/dev/fb0")?),
-        }))?;
-    }
-    let app = App::new().map_err(|e| io::Error::other(e.to_string()))?;
-    let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
-    apps::install(&app, &role);
-    apps::update(&app, &role);
-    if role == "files" {
-        files::install(&app);
-    }
-    if role == "console" {
-        terminal::install(&app);
-    }
-    let mut sampler = hatos_telemetry::Sampler::default();
-    if role == "monitor" {
-        app.set_readings(gauge_model(sampler.sample()));
-    }
-    let telemetry_window = app.as_weak();
-    let telemetry_timer = slint::Timer::default();
-    let mut update_count = 0;
-    let mut activation = wayland::activation_epoch();
-    if matches!(role.as_str(), "monitor" | "clock" | "launcher") {
-        telemetry_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_secs(1),
-            move || {
-                if let Some(window) = telemetry_window.upgrade() {
-                    if !wayland::is_active() {
-                        return;
-                    }
-                    apps::update(&window, &role);
-                    if role != "monitor" {
-                        return;
-                    }
-                    let current = wayland::activation_epoch();
-                    if current != activation {
-                        sampler = hatos_telemetry::Sampler::default();
-                        activation = current;
-                    }
-                    let readings = sampler.sample();
-                    update_count += 1;
-                    if update_count == 2 || update_count == 3 {
-                        let report = readings
-                            .iter()
-                            .map(|r| format!("{}={} ({})", r.title, r.value, r.available))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0")
-                        {
-                            let _ = writeln!(serial, "TELEMETRY UPDATE {update_count}: {report}");
-                        }
-                    }
-                    window.set_readings(gauge_model(readings));
-                }
-            },
-        );
-    }
-    app.on_note_edited(|text| {
-        if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-            let _ = writeln!(serial, "NOTES EDIT: {} bytes", text.len());
+fn keyboard(bytes: [u8; 24]) -> Option<(u16, bool)> {
+    let kind = u16::from_ne_bytes([bytes[16], bytes[17]]);
+    let code = u16::from_ne_bytes([bytes[18], bytes[19]]);
+    let value = i32::from_ne_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    (kind == 1).then_some((code, value != 0))
+}
+
+fn write_damage(writer: &File, pixels: &[u16], regions: &[hatos_graphics::Rect]) -> io::Result<()> {
+    let width = render::WIDTH as usize;
+    for rect in regions {
+        for y in rect.y..rect.y + rect.height {
+            let start = y * width + rect.x;
+            writer.write_all_at(
+                bytemuck::cast_slice(&pixels[start..start + rect.width]),
+                (start * 2) as u64,
+            )?;
         }
-    });
-    app.run().map_err(|e| io::Error::other(e.to_string()))?;
-    Err(io::Error::other("GUI unexpectedly exited").into())
+    }
+    Ok(())
+}
+
+fn run_framebuffer(mut shell: shell::Shell) -> io::Result<()> {
+    display::graphics_mode()?;
+    let framebuffer = OpenOptions::new().write(true).open("/dev/fb0")?;
+    let mut keys = Vec::new();
+    let mut modifiers = display::Modifiers::default();
+    loop {
+        if keys.is_empty() {
+            keys = input_devices();
+        }
+        for file in &mut keys {
+            let mut event = [0; 24];
+            while let Ok(24) = file.read(&mut event) {
+                if let Some((code, down)) = keyboard(event) {
+                    shell.evdev_key(code, down, &mut modifiers);
+                }
+            }
+        }
+        shell.poll(Instant::now(), true, 0);
+        let damage = shell.frame();
+        write_damage(&framebuffer, shell.pixels(), &damage)?;
+        std::thread::sleep(Duration::from_millis(16));
+    }
+}
+
+fn main() -> io::Result<()> {
+    let role = std::env::var("HATOS_APP_ID").unwrap_or_else(|_| "console".into());
+    let shell = shell::Shell::new(&role);
+    if std::env::var("HATOS_UI_BACKEND").as_deref() == Ok("wayland") {
+        wayland::run(shell, &role)
+    } else {
+        run_framebuffer(shell)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn evdev_key_records_keep_repeat_and_release() {
+        let mut bytes = [0; 24];
+        bytes[18..20].copy_from_slice(&30_u16.to_ne_bytes());
+        assert_eq!(keyboard(bytes), None);
+        bytes[16..18].copy_from_slice(&1_u16.to_ne_bytes());
+        for (value, down) in [(0_i32, false), (1, true), (2, true)] {
+            bytes[20..24].copy_from_slice(&value.to_ne_bytes());
+            assert_eq!(keyboard(bytes), Some((30, down)));
+        }
+    }
+
+    #[test]
+    fn framebuffer_damage_writes_only_the_changed_columns() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&[0; 4096]).unwrap();
+        let mut pixels = vec![0; 2048];
+        pixels[1034] = 0x7738;
+        write_damage(
+            &file,
+            &pixels,
+            &[hatos_graphics::Rect {
+                x: 10,
+                y: 1,
+                width: 1,
+                height: 1,
+            }],
+        )
+        .unwrap();
+        let mut bytes = [0; 6];
+        file.read_exact_at(&mut bytes, 2066).unwrap();
+        assert_eq!(bytes, [0, 0, 0x38, 0x77, 0, 0]);
+    }
 }

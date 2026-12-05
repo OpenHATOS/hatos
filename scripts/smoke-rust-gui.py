@@ -3,7 +3,7 @@
 
 Targets:
   --target qemu : Boots build/rust-kernel/Image into graphical.target under QEMU raspi3b,
-                  verifies /dev/fb0 + Wayland SCM_RIGHTS + Slint launcher startup markers,
+                  verifies /dev/fb0 + Wayland SCM_RIGHTS + Iced launcher startup markers,
                   and checks a QEMU screendump PPM for non-blank rendered HATOS UI pixels.
   --target pi3  : Queries the live Pi 3 B over OpenSSH for active graphical.target and
                   compositor.service, captures physical HDMI via the Flint capture card
@@ -135,9 +135,8 @@ def read_png_rgb(path: Path) -> tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
-def analyze_hatos_ui_pixels(w: int, h: int, rgb: bytes) -> dict[str, int]:
+def analyze_hatos_ui_pixels(w: int, h: int, rgb: bytes, step: int = 4) -> dict[str, int]:
     """Sample rendered frame and verify non-blank HATOS launcher palette (dark slate + mint accents)."""
-    step = 4
     colors: set[tuple[int, int, int]] = set()
     non_black = 0
     mint_pixels = 0
@@ -196,6 +195,7 @@ def run_qemu(timeout_s: float) -> None:
             "raspi3b",
             "-kernel",
             str(image),
+            "-initrd", str(image.with_name("initramfs.cpio")),
             "-dtb",
             str(dtb),
             "-append",
@@ -225,7 +225,8 @@ def run_qemu(timeout_s: float) -> None:
         log_lines: list[str] = []
         t0 = time.monotonic()
         try:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise RuntimeError("QEMU stdout pipe unavailable")
             for line in proc.stdout:
                 log_lines.append(line.rstrip())
                 for marker in required:

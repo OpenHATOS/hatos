@@ -9,31 +9,57 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 
 | Command | Builds first? | Result |
 | --- | --- | --- |
-| `just build` | Yes | Builds default Rust kernel (`HATOS_KERNEL=rust`), musl apps, initramfs, and DTB (set `HATOS_KERNEL=linux` for Linux) |
+| `just build` | Yes | Builds the selected kernel and updates the persistent SD image. The default is Rust |
 | `just gui` | Yes | Builds and replaces the graphical QEMU session for the active kernel |
-| `just boot-gui` | No | Replaces the graphical QEMU session using existing artifacts for the active kernel |
+| `just boot-gui` | No | Replaces the graphical QEMU session using the existing SD image for the active kernel |
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
-| `just boot` | No | Starts serial shell using existing artifacts for the active kernel |
-| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, and `kernel/` checks (needs `cargo-nextest`; CI selects profile `ci`) |
+| `just boot` | No | Starts serial shell using the existing SD image for the active kernel |
+| `just sd-image` / `just sd-image-rust` / `just sd-image-linux` | Yes | Updates the SD image for the selected kernel and preserves the data partition |
+| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR` |
+| `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
+| `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
+| `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
+| `just sd-fsck-check` | No | Checks the data partition without writing |
+| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
+| `just sd-reset` | Yes | Recreates the image and discards its saved data |
+| `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
+| `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
-| `just smoke-gui` | Yes | Verifies `graphical.target` + Slint rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
+| `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
 | `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |
-| `just smoke-storage` | Yes | Verifies BCM2835 SDHOST + FAT32 `/data` persistence across two QEMU boots |
+| `just smoke-storage` | Yes | Checks Rust SDHOST block nodes, HATOS card detection, and legacy FAT32/ext2 persistence |
+| `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |
+| `just smoke-rust-ext4-ro` | Yes | Checks read-only ext4, access checks, execution, and partition lifetime on the Rust kernel |
+| `just smoke-sd-launch` | Yes (both kernels) | Checks the standard boot recipes, generation checks, clean poweroff and data kept across kernel switches |
+| `just smoke-image-lock` | Yes | Checks mutual lock refusal between QEMU and the image builder for writable and snapshot drives |
+| `just smoke-sdroot-faults` | Yes | Checks degraded console boots and offline p4 repair for the selected kernel |
+| `just smoke-sdroot-degraded-gui` | Yes | Uses virtual USB keyboard input in the graphical session after the selected kernel refuses p4 |
+| `just smoke-sdroot-preflight` | Yes | Checks the recovery console after the selected kernel refuses a malformed SD root |
+| `just smoke-sdroot-interchange` | Yes (both kernels) | Checks Rust replay of a Linux-volume revoke and Linux replay of an outstanding Rust commit |
+| `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
+| `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
+| `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
+| `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
+| `just smoke-linux-root-handoff` | Yes (Linux) | Checks read-only SD root handoff and recovery console after failed preflight |
+| `just smoke-linux-sd-persistence` | Yes (Linux) | Checks journal recovery after a hard stop, data across image rebuild, and a graphical session without data |
 | `just smoke-video` | Yes | Verifies VCHIQ/MMAL clean degradation in QEMU |
-| `just build-linux` / `just gui-linux` / `just run-linux` | Yes | Explicit upstream Linux v7.3.7 fallback recipes |
+| `just build-linux` | Yes | Builds the pinned upstream Linux kernel and guest artifacts |
+| `just gui-linux` / `just run-linux` | Yes | Builds and boots the SD image with the Linux fallback |
 | `just smoke-wayland` / `just smoke-launcher` / `just smoke-services` / `just smoke-hgit` / `just bench-ui` | Yes (Linux) | Linux QEMU Wayland, launcher, service lifecycle, `hgit` HTTP, and UI benchmark suites |
+| `just deploy-pi3-sdroot` | No | Uploads the staged SD-root kernel to the Pi 3 B using an uartboot card |
 | `just deploy-pi3` / `just smoke-pi3-*` / `just ssh-pi3` | Varies | Physical Raspberry Pi 3 B UART/HTTP deploy, bench smoke suites, and OpenSSH |
 
 Set `HATOS_KERNEL=linux` to swap `build`, `run`, `boot`, `gui`, `boot-gui`,
 `smoke`, `smoke-gui`, and `smoke-ssh` back to the pinned Linux submodule at any
 time. For Linux fallback builds, `JOBS=8 just build-linux` limits kernel make
-parallelism and `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool
-prefix; Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml)
-separately.
+parallelism. `CROSS_COMPILE=aarch64-linux-gnu-` selects the kernel tool prefix.
+Cargo uses the linker from [.cargo/config.toml](../.cargo/config.toml). See the
+[storage guide](storage.md) for SD image selection and recovery.
 
 The GUI recipes require a graphical host session. Headless tests use QEMU's
 `-display none`; they do not need a host display server. The GUI PID is written
@@ -74,6 +100,31 @@ supports `init`, `status`, `add`, `commit`, `log`, `diff`, `show`, `restore`,
 over HTTP(S), with no pull or push. Set the commit identity with `user.name` and
 `user.email` in the repository's `.git/config`, or with the `GIT_AUTHOR_NAME`,
 `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME` and `GIT_COMMITTER_EMAIL` variables.
+
+`hgit checkout` treats tree entries as untrusted. It refuses a commit whose
+tree has an empty, absolute, `.`, `..` or backslash component, or a component
+that names `.git` (case-insensitive, so `.git/hooks` cannot be planted). It
+checks the whole tree before any file changes. Checkout and restore walk parent
+directories using no-follow directory handles for worktree writes and removals;
+symbolic-link parents are refused, including when an ancestor is replaced before
+it is opened. On the Linux fallback, an already-open directory can be renamed
+elsewhere by a concurrent process and operations using its handle continue on
+that directory. On the Rust kernel, directory handles retain pathnames, so a
+rename is not followed for path-relative operations. Directory `fchmod` and
+`fstat` use the retained MemFs inode instead. These commands therefore require worktree parent directories to remain under the
+worktree while they run. Pruning can also act on a replacement directory at an
+old name if another process renames directories concurrently. `hgit mv` uses
+no-follow directory handles for both rename endpoints. Concurrent writers inside
+the worktree are outside the supported trust boundary, including changes to
+staging names between identity checks and rename or cleanup. Directory walks
+require read permission on each parent as well as search permission; the Rust
+kernel does not implement search-only `O_PATH` handles. Symlink targets must be
+nonempty UTF-8, contain no NUL, and be shorter than 4096 bytes.
+Checkout and worktree restore validate selected symlink targets before removing
+worktree paths. Staging uses
+random names when entropy is available and a process ID, counter, and time
+otherwise. Safety relies on exclusive creation and identity checks, not secrecy
+of the staging name.
 
 ```sh
 cd /tmp && hgit init demo && cd demo

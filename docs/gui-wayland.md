@@ -6,16 +6,16 @@
 
 | File | Purpose |
 | --- | --- |
-| [main.slint](../crates/hatos-ui/ui/main.slint) | Window, terminal screen, reusable gauge view |
+| [Iced views](../crates/hatos-ui/src/ui/view.rs) | Launcher and application layouts, terminal screen and gauges |
 | [App catalog](../crates/hatos-apps/src/lib.rs) | Allowed app IDs and metadata |
 | [App roles](../crates/hatos-ui/src/apps.rs) | Launcher requests, running badges, role behavior |
 | [Presentation](../crates/hatos-compositor/src/output.rs) | Damage reads, mapped framebuffer, cursor restoration |
 | [Shared graphics](../crates/hatos-graphics/src/lib.rs) | Clipped rectangle geometry and descriptor waits |
 | [Input dispatcher](../crates/hatos-compositor/src/input.rs) | USB tablet events, keyboard routing, Super, cursor |
-| [UI main](../crates/hatos-ui/src/main.rs) | Slint setup, callbacks, telemetry timer, direct-rendering fallback |
+| [UI main](../crates/hatos-ui/src/main.rs) | Backend selection and direct framebuffer loop |
 | [UI Wayland adapter](../crates/hatos-ui/src/wayland.rs) | Registry binding, configure/ack, shared buffer, keyboard dispatch |
 | [UI display adapter](../crates/hatos-ui/src/display.rs) | US key mapping and old direct-console setup |
-| [UI build script](../crates/hatos-ui/build.rs) | Slint compilation and embedded font resources |
+| [UI shell](../crates/hatos-ui/src/shell.rs) | Iced event dispatch, state transitions, effects and damage |
 | [compositor](../crates/hatos-compositor/src/main.rs) | Server globals, protocol dispatch, validation, presentation, client lifecycle |
 | [console wrapper](../crates/hatos-compositor/src/console.rs) | Console graphics mode and keyboard mode ioctls |
 
@@ -68,7 +68,7 @@ Current accepted buffers have:
 | Pool size | Positive and at most 16 MiB |
 
 The server validates format, dimensions, offset, and pool bounds before reading.
-Native clients render into a persistent RGB565 buffer and submit Slint's damage
+Native clients render into a persistent RGB565 buffer and submit Iced’s damage
 rectangles. The client transfers contiguous damaged row spans in bulk rather
 than converting and writing an entire RGBA image. The compositor updates its
 cache in place and copies only damaged display pixels into a retained framebuffer
@@ -91,40 +91,38 @@ devices, rescanning periodically so the later-enumerating USB tablet is found.
 The seat advertises keyboard and pointer capabilities. The tablet is QEMU's
 absolute-position USB device, with coordinates scaled from 0–32767 to the fixed
 display. Motion, left button, and vertical wheel events are forwarded over
-`wl_pointer`; the client maps those into Slint events.
+`wl_pointer`; the client maps those into Iced events.
 
 Keyboard input uses `NoKeymap` and the client's basic US mapping. Only the
 foreground client receives normal input. Super is consumed by the compositor
 to focus the launcher. Keyboard and pointer focus enter/leave events accompany
 switching, and held keyboard keys are suppressed across transitions. XKB,
-international layouts, touch, complete modifier/repeat support, and clipboard
-protocols remain absent.
+international layouts, touch and complete modifier/repeat support remain
+outside the protocol. Notes and Files keep their clipboard in the app process
+for cut, copy and paste. Clipboard contents do not cross app processes.
 
 The compositor draws its own cursor on the framebuffer without changing the
 client's cached frame. Cursor movement restores only the old/new small rectangles. The text console stays in graphics mode with its keyboard
 processing disabled to prevent double input delivery.
 
-## Editing the Slint view
+## Editing the Iced views
 
-`build.rs` compiles the view with `EmbedForSoftwareRenderer`, bundling fonts and
-raster resources. `slint` and `slint-build` are pinned to 1.19.1. Runtime features
-avoid native system font discovery and desktop backends. The embedded DejaVu
-font's license accompanies the font in `assets/`.
+The UI embeds DejaVu Sans and Liberation Mono from `crates/hatos-ui/assets/`.
+Their licences accompany the font files. The tiny-skia renderer draws widget
+layers and converts damaged pixels to RGB565. Check ARM64 screenshots when
+adding symbols or text in a new language.
 
-The compositor sends xdg toplevel Activated states when focus changes. The client
-allows one bootstrap frame before activation, then skips rendering and timer
-advancement while hidden. On activation it resumes from retained state. Visible
-apps service timers and animations; idle waits use socket polling with the next
-Slint timer deadline. Background sockets can sleep until activation or disconnect.
+The title uses 29 px outside Console and 18 px in Console. The 29 px size
+matches the pre-migration mint glyph coverage with Iced's text rasterizer,
+while the header keeps its 48 px height outside Console.
 
-Preserve the lifetime of timers used by the UI. Only roles requiring periodic
-updates start the application sampling timer. CPU sampling resets after activation
-to avoid averaging an extended hidden interval. Run callbacks on the event-loop
-thread; the Slint configuration uses `unsafe-single-threaded`.
-
-Dynamic text can require glyphs not included by the embedded font build.
-Verify the actual ARM64 screenshot when adding units, symbols, or new languages;
-use supported glyphs or extend font embedding, rather than accepting blank units.
+The compositor sends xdg toplevel Activated states when focus changes. The
+client allows one bootstrap frame before activation, then skips rendering and
+periodic updates while hidden. The shell resumes from retained state and resets
+the CPU sampler on activation so that readings exclude the hidden interval.
+Visible clients wait on the Wayland socket, the Console PTY if present, or the
+next telemetry or Files polling deadline. Idle passes skip Iced layout and
+drawing when no event or visible state change needs a frame.
 
 The Console opens a local PTY with a persistent Brush shell. Its event loop
 watches the PTY alongside the Wayland socket. The VT parser tracks the screen

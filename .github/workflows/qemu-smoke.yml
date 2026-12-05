@@ -14,6 +14,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  sd-flash-selftest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs dosfstools util-linux udev
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: just
+      - name: Exercise the guarded flash CLI
+        run: just sd-flash-selftest
+
   qemu-smoke:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
@@ -22,11 +40,17 @@ jobs:
       # The build script supplies its cross prefix for an empty value.
       CROSS_COMPILE: /usr/bin/
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          submodules: true
           fetch-depth: 1
           persist-credentials: false
+      - name: Fetch the pinned Linux submodule
+        run: |
+          if ! git submodule update --init --depth=1 -- linux; then
+            git -c url.https://github.com/gregkh/linux.git.insteadOf=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+              submodule update --init --depth=1 -- linux
+          fi
+          test "$(git -C linux rev-parse HEAD)" = "$(git rev-parse HEAD:linux)"
       - name: Inspect runner and Linux revision
         id: kernel
         run: |
@@ -43,16 +67,16 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison clang cpio device-tree-compiler flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
-      - uses: dtolnay/rust-toolchain@stable
+          sudo apt-get install -y bc bison clang cpio device-tree-compiler e2fsprogs flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-unknown-linux-musl, aarch64-unknown-none-softfloat
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just
       - name: Cache Cargo
         id: cargo-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -64,7 +88,7 @@ jobs:
             qemu-cargo-arm64-${{ hashFiles('Cargo.lock', 'scripts/guest-tools.sh') }}-
       - name: Cache kernel build objects
         id: kernel-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           # The initramfs and linked kernel contain the disposable SSH host key.
           path: |
@@ -77,6 +101,12 @@ jobs:
       - name: Smoke Rust kernel
         id: rust_kernel
         run: time just smoke
+      - name: Smoke SD image locking
+        id: sd_image_lock
+        run: time just smoke-image-lock
+      - name: Smoke SD journal interchange
+        id: sd_journal_interchange
+        run: time just smoke-sdroot-interchange
       - name: Smoke SSH (Linux fallback)
         id: ssh
         run: time just smoke-ssh-linux
@@ -107,11 +137,12 @@ jobs:
           time just smoke-forwarding
       - name: Upload diagnostics
         if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: qemu-smoke-diagnostics
           path: |
             build/*.log
+            build/fixtures/*-failure/*.log
             build/*-session.txt
             build/*.ppm
           if-no-files-found: ignore
@@ -120,6 +151,8 @@ jobs:
         if: always()
         env:
           RUST_KERNEL: ${{ steps.rust_kernel.outcome || 'skipped' }}
+          SD_IMAGE_LOCK: ${{ steps.sd_image_lock.outcome || 'skipped' }}
+          SD_JOURNAL_INTERCHANGE: ${{ steps.sd_journal_interchange.outcome || 'skipped' }}
           SSH: ${{ steps.ssh.outcome || 'skipped' }}
           SERVICES: ${{ steps.services.outcome || 'skipped' }}
           HGIT: ${{ steps.hgit.outcome || 'skipped' }}
@@ -144,6 +177,8 @@ jobs:
             echo '| Smoke | Outcome |'
             echo '| --- | --- |'
             echo "| Rust kernel (default) | $RUST_KERNEL |"
+            echo "| SD image locking | $SD_IMAGE_LOCK |"
+            echo "| SD journal interchange | $SD_JOURNAL_INTERCHANGE |"
             echo "| SSH (Linux fallback) | $SSH |"
             echo "| Services | $SERVICES |"
             echo "| hgit | $HGIT |"

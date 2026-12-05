@@ -8,10 +8,7 @@ use crate::{
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::{
-    abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc},
-    vfs::normalize_path,
-};
+use kernel_core::abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc};
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
 #[expect(
@@ -53,18 +50,24 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
-        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN => -errno::ENOSYS,
+        nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN | nr::CHROOT => {
+            -errno::ENOSYS
+        }
         nr::STATFS => fs::sys_statfs(args[0], args[1]),
         nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
         nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
         nr::SYMLINKAT => fs::sys_symlinkat(args[0], args[1], args[2]),
-        nr::RENAMEAT | nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3]),
+        nr::RENAMEAT => fs::sys_renameat(args[0], args[1], args[2], args[3], 0),
+        nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3], args[4]),
         nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
+        nr::FCHMOD => fs::sys_fchmod(args[0], args[1]),
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
         nr::READLINKAT => fs::sys_readlinkat(args[0], args[1], args[2], args[3]),
+        nr::UMOUNT2 => fs::sys_umount2(args[0], args[1]),
+        nr::PIVOT_ROOT => fs::sys_pivot_root(args[0], args[1]),
         nr::MOUNT => fs::sys_mount(args[0], args[1], args[2], args[3], args[4]),
         nr::DUP => fs::sys_dup(args[0]),
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
@@ -124,11 +127,15 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
         nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
-        nr::GETRANDOM => sys_getrandom(args[0], args[1]),
-        nr::UMASK => 0o022,
-        nr::SYNC | nr::FSYNC | nr::FDATASYNC => drivers::sdhost::sync(),
-        nr::FCHMOD
-        | nr::FCHOWN
+        nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
+        nr::UMASK => sched::set_umask(args[0]),
+        nr::SYNC => {
+            crate::vfs::sync_all();
+            0
+        }
+        nr::FSYNC | nr::FDATASYNC | nr::SYNCFS => fs::sys_fsync(args[0]),
+        nr::UTIMENSAT => fs::sys_utimensat(args[0], args[1], args[2], args[3]),
+        nr::FCHOWN
         | nr::FCHOWNAT
         | nr::FADVISE64
         | nr::PRCTL
@@ -163,17 +170,24 @@ pub fn dispatch(frame: &mut TrapFrame) {
             let code = (args[0] as i32) & 0xff;
             sched::exit_group(code << 8)
         }
+        nr::SWAPON => fs::sys_swapon(args[0], args[1]),
+        nr::SWAPOFF => fs::sys_swapoff(args[0]),
         nr::REBOOT => {
             if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_BOOT) {
                 const LINUX_REBOOT_CMD_RESTART: u64 = 0x0123_4567;
                 const LINUX_REBOOT_CMD_RESTART2: u64 = 0xa1b2_c3d4;
-                let _ = drivers::sdhost::sync();
+                const LINUX_REBOOT_CMD_POWER_OFF: u64 = 0x4321_fedc;
+                crate::vfs::sync_all();
                 let cmd = args[2] & 0xffff_ffff;
                 if cmd == LINUX_REBOOT_CMD_RESTART || cmd == LINUX_REBOOT_CMD_RESTART2 {
                     kprintln!("HATOS-kernel: rebooting via BCM2835 watchdog");
                     drivers::watchdog::reboot()
                 }
-                kprintln!("HATOS-kernel: poweroff/halt requested; halting");
+                if cmd == LINUX_REBOOT_CMD_POWER_OFF {
+                    kprintln!("HATOS-kernel: powering off");
+                    drivers::watchdog::poweroff();
+                }
+                kprintln!("HATOS-kernel: halt requested; halting");
                 arch::halt_forever()
             }
             -errno::EPERM
@@ -244,7 +258,7 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
 
 fn sys_munmap(addr: u64, len: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().munmap(addr, len);
+        return vm.lock().munmap(addr, len).map_or_else(|e| e, |()| 0);
     }
     0
 }
@@ -260,7 +274,10 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> i64 {
     if let Some(vm) = sched::current_vm() {
-        vm.lock().mprotect(addr, len, prot);
+        return vm
+            .lock()
+            .mprotect(addr, len, prot)
+            .map_or_else(|e| e, |()| 0);
     }
     0
 }
@@ -271,11 +288,10 @@ fn sys_clone(frame: &TrapFrame, flags: u64, stack: u64, ptid: u64, tls: u64, cti
 
 fn sys_execve(frame: &mut TrapFrame, path_va: u64, argv_va: u64, envp_va: u64) -> Result<(), i64> {
     let raw_path = uaccess::read_cstr(path_va, 4096)?;
-    let cwd = sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| "/".into());
-    let abs = normalize_path(&cwd, &raw_path);
+    let path = fs::current_path(raw_path);
     let argv = uaccess::read_cstr_array(argv_va, 64, 4096)?;
     let envp = uaccess::read_cstr_array(envp_va, 64, 4096)?;
-    sched::exec_current(frame, &abs, &argv, &envp)
+    sched::exec_current(frame, &path, &argv, &envp)
 }
 
 fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
@@ -680,10 +696,30 @@ fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
     uaccess::write_pod(tp_va, &ts).map_or_else(|e| e, |()| 0)
 }
 
-fn sys_getrandom(buf_va: u64, len: u64) -> i64 {
+fn sys_getrandom(buf_va: u64, len: u64, flags: u64) -> i64 {
+    use kernel_core::retry::{RandomFillError, fill_with_retry, valid_random_flags, wait_until};
+    if !valid_random_flags(flags) {
+        return -errno::EINVAL;
+    }
     let count = usize::try_from(len).unwrap_or(0).min(4096);
     let mut tmp = vec![0u8; count];
-    drivers::rng::fill_bytes(&mut tmp);
+    let result = fill_with_retry(&mut tmp, flags, drivers::rng::fill_bytes, || {
+        let deadline = drivers::timer::uptime_ns().saturating_add(2_000_000);
+        wait_until(
+            deadline,
+            drivers::timer::uptime_ns,
+            || {
+                sched::check_pending_signals();
+                sched::has_interrupting_signal()
+            },
+            sched::sleep_ns,
+        )
+    });
+    match result {
+        Err(RandomFillError::Again(e)) => return e,
+        Err(RandomFillError::Interrupted) => return -errno::EINTR,
+        Ok(()) => {}
+    }
     uaccess::copy_to_user(buf_va, &tmp)
         .map_or_else(|e| e, |()| i64::try_from(count).unwrap_or(i64::MAX))
 }

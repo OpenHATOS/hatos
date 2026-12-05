@@ -6,7 +6,7 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-license = "GPL-3.0-only"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/kerryhatcher/hatos"
 
 [workspace.lints.rust]
@@ -25,6 +25,10 @@ opt-level = "s"
 strip = true
 overflow-checks = true
 
+# Host tooling tests hash whole sparse images; keep the hasher fast in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Rendering and presentation prioritize latency over minimum executable size.
 [profile.release.package.hatos-ui]
 opt-level = 3
@@ -32,5 +36,8 @@ opt-level = 3
 [profile.release.package.hatos-compositor]
 opt-level = 3
 
-[profile.release.package.i-slint-renderer-software]
+[profile.release.package.iced_tiny_skia]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
 opt-level = 3

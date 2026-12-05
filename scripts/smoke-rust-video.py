@@ -6,16 +6,17 @@ Targets:
   --target pi3  : Stream an MP4 clip's H.264 Annex-B video + 48 kHz stereo PCM to a live
                   Raspberry Pi 3 B (`/dev/video0` + `/dev/audio`), capture HDMI frames via
                   Flint and room audio via the C920 mic, and verify animation, audio level,
-                  zero MMAL errors, and clean HDMI overlay teardown back to the Slint GUI.
+                  zero MMAL errors, and clean HDMI overlay teardown back to the Iced GUI.
 """
 
 from __future__ import annotations
 
 import argparse
-import functools
 import http.server
 import os
 import re
+import secrets
+import shlex
 import shutil
 import socketserver
 import struct
@@ -24,6 +25,7 @@ import sys
 import threading
 import time
 import wave
+from urllib.parse import quote
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -180,6 +182,7 @@ def run_qemu() -> int:
         "4",
         "-kernel",
         str(image),
+        "-initrd", str(image.with_name("initramfs.cpio")),
         "-dtb",
         str(dtb),
         "-append",
@@ -197,7 +200,8 @@ def run_qemu() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("QEMU process pipes unavailable")
     os.set_blocking(proc.stdout.fileno(), False)
 
     buf = bytearray()
@@ -225,18 +229,21 @@ def run_qemu() -> int:
 
     try:
         read_until(b"hatos> ", 25.0)
-        assert b"vchiq: unavailable" in buf, "expected clean vchiq: unavailable on QEMU"
+        if b"vchiq: unavailable" not in buf:
+            raise AssertionError("expected clean vchiq: unavailable on QEMU")
         send_paced("/bin/brush --noprofile --norc --no-config")
         read_until(b"brush-", 10.0)
         buf.clear()
         send_paced("cat /proc/vchiq && echo VCHIQ_END")
         out = read_until(b"VCHIQ_END\r\n", 10.0)
-        assert b"ready=false" in out and b"connected=false" in out, f"unexpected /proc/vchiq: {out!r}"
+        if b"ready=false" not in out or b"connected=false" not in out:
+            raise AssertionError(f"unexpected /proc/vchiq: {out!r}")
         read_until(b"brush-", 5.0)
         buf.clear()
         send_paced("cat /proc/video && test ! -e /dev/video0 && echo VIDEO_QEMU_OK")
         out = read_until(b"VIDEO_QEMU_OK\r\n", 10.0)
-        assert b"ready=false" in out, f"unexpected /proc/video: {out!r}"
+        if b"ready=false" not in out:
+            raise AssertionError(f"unexpected /proc/video: {out!r}")
         print("[smoke-video][qemu] PASS: VCHIQ/MMAL cleanly degrade on QEMU stub mailbox")
         return 0
     finally:
@@ -245,6 +252,32 @@ def run_qemu() -> int:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def media_handler(directory: Path, token: str, names: set[str]):
+    """Serve only the named files to holders of the per-run capability."""
+    allowed = {quote(name) for name in names}
+
+    class MediaHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(directory), **kwargs)
+
+        def do_GET(self):
+            prefix = f"/{token}/"
+            if not self.path.startswith(prefix) or self.path[len(prefix):] not in allowed:
+                self.send_error(404)
+                return
+            self.path = "/" + self.path[len(prefix):]
+            super().do_GET()
+
+        def do_HEAD(self):
+            self.send_error(405)
+
+        def log_message(self, format, *args):
+            # Do not print the capability in request logs.
+            pass
+
+    return MediaHandler
 
 
 def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: Path) -> int:
@@ -285,19 +318,20 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
     img_before = capture_hdmi("01_before")
     base_rms, _ = capture_audio("01_baseline", 2)
 
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(h264.parent))
+    token = secrets.token_urlsafe(32)
+    handler = media_handler(h264.parent, token, {h264.name, pcm.name})
 
     class MediaServer(socketserver.ThreadingTCPServer):
         allow_reuse_address = True
         daemon_threads = True
 
-    httpd = MediaServer(("0.0.0.0", port), handler)
+    httpd = MediaServer((peer, port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     try:
         play_cmd = (
-            f"hatosctl play --video http://{peer}:{port}/{h264.name} "
-            f"--audio http://{peer}:{port}/{pcm.name} --fps 30 --seconds {seconds}"
+            f"hatosctl play --video {shlex.quote(f'http://{peer}:{port}/{token}/{quote(h264.name)}')} "
+            f"--audio {shlex.quote(f'http://{peer}:{port}/{token}/{quote(pcm.name)}')} --fps 30 --seconds {seconds}"
         )
         proc = subprocess.Popen(
             ssh_base(host) + [play_cmd],
@@ -316,6 +350,7 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
             raise RuntimeError(f"hatosctl play failed ({proc.returncode}): {stderr}\n{stdout}")
         print(f"[smoke-video][pi3] player: {stdout.strip()}")
     finally:
+        httpd.shutdown()
         httpd.server_close()
 
     img_after = capture_hdmi("04_after")
@@ -346,7 +381,7 @@ def run_pi3(host: str, peer: str, clip: Path, seconds: int, port: int, out_dir: 
     if diff_mid1_mid2 < 0.02:
         raise RuntimeError(f"HDMI video appears frozen between captures (diff={diff_mid1_mid2:.3f})")
     if diff_before_after > 0.03:
-        raise RuntimeError(f"HDMI did not restore Slint launcher after close (diff={diff_before_after:.3f})")
+        raise RuntimeError(f"HDMI did not restore Iced launcher after close (diff={diff_before_after:.3f})")
     if audio_delta < 4.0:
         raise RuntimeError(
             f"C920 mic did not detect audible Crab Rave music (baseline={base_rms:.1f}, live={live_rms:.1f} dBFS)"

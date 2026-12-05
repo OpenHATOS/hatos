@@ -10,14 +10,34 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
-    """Start headless QEMU raspi3b running the default Rust kernel into console.target."""
-    image = ROOT / "build/rust-kernel/Image"
+def spawn_qemu_console(
+    *,
+    image: Path | None = None,
+    initrd: Path | None = None,
+    sdcard: Path | None = None,
+    snapshot_sd: bool = True,
+    no_reboot: bool = False,
+    target: str = "console.target",
+    extra_cmdline: str = "",
+) -> tuple[subprocess.Popen[bytes], bytearray]:
+    """Start headless QEMU raspi3b running the default Rust kernel to the selected target."""
+    if image is None:
+        image = ROOT / "build/rust-kernel/Image"
+        initrd = initrd or image.with_name("initramfs.cpio")
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
         raise RuntimeError(
             "Missing build/rust-kernel/Image or dtb; run just build-rust-kernel first"
         )
+    bootargs = f"console=ttyAMA0,115200 rdinit=/init hatos.target={target}"
+    if extra_cmdline:
+        bootargs += f" {extra_cmdline}"
+    fixture_args = ["-initrd", str(initrd)] if initrd is not None else []
+    if sdcard is not None:
+        storage = "snapshot=on" if snapshot_sd else "snapshot=off,cache=directsync"
+        fixture_args.extend(["-drive", f"if=sd,format=raw,{storage},file={sdcard}"])
+    if no_reboot:
+        fixture_args.append("-no-reboot")
     proc = subprocess.Popen(
         [
             "qemu-system-aarch64",
@@ -31,8 +51,9 @@ def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
             str(image),
             "-dtb",
             str(dtb),
+            *fixture_args,
             "-append",
-            "console=ttyAMA0,115200 rdinit=/init hatos.target=console.target",
+            bootargs,
             "-display",
             "none",
             "-serial",
@@ -44,7 +65,8 @@ def spawn_qemu_console() -> tuple[subprocess.Popen[bytes], bytearray]:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    assert proc.stdin is not None and proc.stdout is not None
+    if proc.stdin is None or proc.stdout is None:
+        raise RuntimeError("QEMU process pipes unavailable")
     return proc, bytearray()
 
 
@@ -53,11 +75,18 @@ def read_until(
     buf: bytearray,
     marker: bytes,
     timeout: float = 15.0,
+    *,
+    start: int = 0,
+    failure: bytes | None = None,
 ) -> None:
     """Read from `proc.stdout` into `buf` until `marker` appears or `timeout` elapses."""
-    assert proc.stdout is not None
+    if proc.stdout is None:
+        raise RuntimeError("QEMU stdout pipe unavailable")
     deadline = time.monotonic() + timeout
-    while marker not in buf:
+    while buf.find(marker, start) == -1:
+        if failure is not None and buf.find(failure, start) != -1:
+            tail = buf[-500:].decode("utf-8", "replace")
+            raise RuntimeError(f"Guest command failed while waiting for {marker!r}; tail={tail!r}")
         if time.monotonic() > deadline:
             tail = buf[-500:].decode("utf-8", "replace")
             raise RuntimeError(f"Timed out waiting for {marker!r}; tail={tail!r}")

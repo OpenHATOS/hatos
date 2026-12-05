@@ -1,0 +1,15 @@
+[package]
+name = "hatos-fsprobe"
+description = "Dependency-free, C-free probes for ext4, FAT32 and swap superblocks (labels, geometry, feature masks, checksums), shared by the host image builder and the guest mounter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true

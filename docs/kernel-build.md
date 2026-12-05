@@ -19,12 +19,13 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
    The host collector (`hatos-logd`) builds separately. No C compiler or sysroot is needed for the guest.
 2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
-3. Generate an initramfs manifest containing `/init`, binaries, keys, and all
-   `config/units/*` definitions under `/etc/hatos/units/`.
-4. Copy the maintained kernel fragment and append its absolute manifest path.
+3. Generate the production ext4 root manifest, the full test initramfs, and
+   the minimal boot initramfs.
+4. Copy the maintained kernel fragment and append the minimal archive path.
 5. Resolve that fragment through Linux's `allnoconfig` mechanism.
 6. Build the uncompressed ARM64 `Image` and the upstream Pi 3 B DTB.
-7. Generate a separate DTB describing QEMU's initialized framebuffer.
+7. Generate QEMU-only DTBs. Both route the SD card through SDHOST and
+   the display variant describes QEMU's initialized framebuffer.
 
 | Host path | Meaning |
 | --- | --- |
@@ -32,20 +33,39 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `config/qemu-pi3.config` | Maintained configuration input |
 | `target/aarch64-unknown-linux-musl/release/` | Cross-built Rust executables |
 | `build/rootfs/init` | Staging copy of PID 1 |
-| `build/initramfs.list` | Generated guest-file manifest |
+| `build/linux-qemu/rootfs.list` | Production ext4 root manifest |
+| `build/linux-qemu/initramfs-test.cpio` | Full external test initramfs |
+| `build/linux-qemu/initramfs-boot.cpio` | Minimal embedded boot initramfs |
 | `build/linux-qemu/seed.config` | Generated fragment with absolute initramfs path |
 | `build/linux-qemu/.config` | Fully resolved Linux configuration |
 | `build/linux-qemu/arch/arm64/boot/Image` | Bootable uncompressed kernel with initramfs |
 | `build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb` | Upstream board DTB |
-| `build/qemu-pi3-display.dtb` | Generated QEMU display DTB |
+| `build/qemu-pi3.dtb` | Generated Linux QEMU DTB with SDHOST as `mmc0` |
+| `build/qemu-pi3-display.dtb` | Linux QEMU SDHOST DTB plus framebuffer description |
 
 All Linux build commands use `O=build/linux-qemu` with an absolute path. Source
 files and generated objects remain separate. There is no post-boot installation
 step and no guest package database.
 
+The Linux fallback enables MBR, BCM2835 SDHOST with DMA, VFAT, ext4
+with JBD2, and swap in the kernel. The generated QEMU DTBs disable the
+secondary SDHCI controller and set `/aliases/mmc0` to
+`/soc/mmc@7e202000`, which uses GPIO 48–53 in SDHOST mode. The build
+checks `build/qemu-pi3.dtb` and `build/qemu-pi3-display.dtb` with
+`python3 scripts/check-qemu-dtb.py` from the repository root. The checker opens
+each DTB once and passes its descriptor to `fdtget` for each property read.
+The upstream board blob is kept for physical boot.
+
+Run `just smoke-linux-sd` to attach a disposable HATOS image to a Linux
+QEMU guest. The guest's `/bin/check-mmc-driver` resolves the platform
+controller behind `mmcblk0` and verifies its device-tree alias. Linux
+reports the card's block device as `removable 0` because it creates and
+removes the block device when the card appears and disappears. The
+smoke then checks FAT32, both ext4 volumes, and swap from the initramfs.
+
 ## Changing configuration
 
-Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build`.
+Edit [config/qemu-pi3.config](../config/qemu-pi3.config), then run `just build-linux`.
 Do not edit only the generated `.config`: the next build regenerates it from
 the maintained fragment. Kconfig may disable a requested symbol if its
 prerequisites are missing. Always inspect the resolved config after adding a
@@ -158,11 +178,35 @@ include:
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
   `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
   `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
-  `rt_sigprocmask`/`rt_sigreturn` trampoline). Verified on physical Pi 3 B with
+  `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
+  existing authorization at the same address; distinct addresses remain recorded
+  regardless of stack order. At the 64-record limit, delivery of a distinct
+  frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust
+  this limit. Verified on physical Pi 3 B with
   DHCP lease, ICMP ping, UDP/TCP probes, mutual-TLS RFC 5424/5425 syslog
   forwarding to Kudzu's `hatos-logd`, green `multi-user.target` &
   `console.target`, and full OpenSSH (`hatos-sshd` + `brush` + `coreutils`,
   PTYs, pipelines, 3 concurrent sessions, auth rejection, outbound TCP/UDP).
+
+  Signal returns accept only outstanding kernel-created frame addresses; a new
+  frame at an already-outstanding address replaces that one-shot authorization,
+  and exec invalidates old frames. Restored
+  state is limited to EL0t and user addresses. MemFs rename validates directory
+  types, empty replacement directories, and descendant moves before mutation.
+  These checks have host unit coverage; guest-level regression testing is pending.
+  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
+  growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
+  retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
+  and canonical input lines to 4096 bytes (excess input is discarded). `openat`
+  observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
+  initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
+  succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
+  and makes one Wi-Fi attachment attempt. If Wi-Fi attachment fails, it logs the failure
+  once and leaves Wi-Fi unattached for that boot; periodic polling does not retry either
+  initialization. Downloaded netboot archives
+  must contain an executable regular `/init` in the final extracted filesystem, including symlink-parent effects; invalid archives and archives exceeding the 64 MiB extracted file-data limit fall back locally. Successful validation reuses that filesystem and removes the temporary file-data limit. Download extraction rejects entry errors; local initramfs extraction retains its tolerant handling of optional entries. Metadata allocations are not included in that limit and can exhaust the heap before fallback (issue #26). These changes
+  have host unit coverage for shared validation logic, with guest verification pending.
 
 - **GUI & Wayland Compositor (Milestone 2A — QEMU & physical Raspberry Pi 3 B HDMI):**
   Linear `1024×768` 16-bit RGB565 `/dev/fb0` framebuffer allocated via VideoCore
@@ -198,8 +242,11 @@ include:
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
   `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
-  full `exit_group` sibling-thread teardown and `TaskState::Dead` subthread
-  reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
+  full `exit_group` sibling-thread teardown (threads killed by a group exit end
+  as single threads, checked under the scheduler lock, so a group-killed
+  sibling cannot replace the published status; races with a still-running
+  leader, `clone` and `exec` remain, see #39) and
+  `TaskState::Dead` subthread reaping (eliminating the ~320 MiB zombie/thread memory leak — `MemFree` now
   holds flat at ~720.5 MiB across repeated SSH suites and reclaims 64+ MiB on
   `compositor.service` restart), VideoCore Mailbox ARM clock boost
   (`600 → 1200 MHz`) + virtual GPIO expander (`EXPGPIO_ACT_LED` lighting the Pi's
@@ -231,8 +278,10 @@ include:
   (`kernel-core/src/fat32.rs`, maintaining mirrored FAT1/FAT2 and FSInfo free
   counts). Mounted at `/data` (with `/proc/storage` diagnostics): automatically
   mounts a dedicated second FAT32 partition if present, or safely scopes inside
-  `part1:/DATA` when only the boot partition exists so Pi firmware/boot files
-  cannot be modified. Verified across two full QEMU boots + `fsck.vfat -n` clean
+  `part1:/DATA` when only the boot partition exists. The mount rejects a DATA
+  chain overlapping the boot root, and directory walks reject chains overlapping
+  the boot root or an ancestor. Other cross-linked files and directories on a
+  corrupt volume are not a general filesystem integrity check. Verified across two full QEMU boots + `fsck.vfat -n` clean
   (`just smoke-rust-storage`) and on the physical Pi 3 B's 3,781 MiB SDHC card
   across a real BCM2835 watchdog reboot (`just smoke-pi3-storage`).
 
@@ -282,21 +331,178 @@ include:
     (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
     physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
     hardware bench testing; QEMU verifies host unit tests and clean degradation.
+- **SDHOST block devices:** `/dev/mmcblk0` and the valid MBR partition
+  nodes `/dev/mmcblk0p1` through `p4` expose bounded, root-only reads and
+  seeking. `/proc/partitions` reports sizes in KiB.
+  `/sys/class/block/mmcblk0*` provides the device number, sector count,
+  and partition index used for label discovery. A card with the
+  FAT/Unix/swap/Unix partition order and the `hatos-root` ext4 label
+  bypasses legacy `/data` auto-mounting. Unreadable, overlapping, or
+  out-of-range partition tables also bypass auto-mounting.
+- **SDHOST completion:** Disk and partition reads share a clean-sector
+  cache of up to 8,192 sectors. Writes pass through to the controller
+  before updating the cache. Data commands check the card's R1 status
+  and use a single 500 ms deadline through transfer completion. A
+  successful sector write requires a ready card in Transfer state.
+  The Rust kernel exposes raw device reads and allows its ext4 recovery
+  driver to write within the claimed partition.
+
+- **Read-only ext4 on Rust:** The kernel accepts HATOS ext4 volumes on
+  `/dev/mmcblk0p1` through `p4` with the supported feature masks. The
+  partition stays claimed until its last mount and open reference are gone.
+  The reader checks primary superblocks, group descriptors, inodes, external
+  extent blocks, and directory blocks when the volume uses
+  `metadata_csum`. It shares the superblock parser and CRC-32C routines
+  with `hatos-fsprobe`. Files can use extent trees or legacy block maps.
+  Sparse holes and uninitialized extents read as zero. Directory lookup
+  checks search permission, and opening and executing files checks the
+  corresponding access bits. An `O_PATH` descriptor supports metadata and
+  path resolution. Reading file data or directory entries through it returns
+  `EBADF`. Directory walks reject repeated physical blocks and are limited
+  to 65,536 blocks. Opening a directory materializes at most 4 MiB of
+  directory entries and names before returning `EFBIG`.
+  Run `just smoke-rust-ext4-ro` to verify
+  the mounted image in QEMU. That smoke also boots PID 1 from the read-only SD
+  root and checks the console after storage failure and failed root preflight.
+  The smoke writes a checksum-v3 journal with `debugfs` and checks that PID 1
+  reads the replayed generation marker after root handoff from the minimal SD
+  boot archive. Ext4 bind mounts support directories.
+
+- **SD boot archive:** Both kernel build scripts produce
+  `initramfs-boot.list` and `initramfs-boot.cpio` in their kernel build
+  directories. The generator selects the directory from the kernel choice.
+  The archive packages PID 1, the label-aware mounter, console and shell
+  tools, recovery units, and available Broadcom firmware. The full-system
+  marker, graphical binaries, network services, and SSH keys stay in the
+  full archive. The Rust SD smokes supply the boot archive as an external
+  initrd with the slim kernel. Existing default kernel images still embed
+  the full initramfs. Both kernel build directories also receive an ext4
+  `rootfs.list` for the SD image. It installs the full guest under
+  `/usr/bin`, links `/bin` and `/sbin/init`, and leaves the data-backed
+  directories empty for the fstab service.
+
+- **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
+  volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
+  committed transactions, collects revokes, then replays and flushes the home
+  blocks. It supports plain v2 journal records and checksum v3. Replaying the
+  internal journal requires the volume UUID to match, and descriptor tags must
+  use the 32-bit HATOS format. Primary superblock replay preserves the reserved
+  bytes around it and the volume geometry. It writes only the two superblock
+  sectors. A replay error preserves the journal
+  for another recovery attempt. A read-only device
+  requires `ro,norecovery` to mount a dirty volume without replay. A pending
+  orphan list is reclaimed before the recovery flag is cleared, including on a
+  read-only mount backed by writable media. The smoke tests orphan reclamation
+  on the SD root before PID 1 switches roots. Orphans using deeper extent
+  trees or legacy indirect block maps require Linux recovery.
+
+- **JBD2 write engine:** Kernel-core can initialize an empty journal with
+  checksum v3 and assemble transactions of up to 256 metadata blocks,
+  constrained by log capacity. Each operation reserves its block credits before
+  editing. A failed or abandoned step restores its previous metadata images.
+  Reads through the writer see the running transaction and then any deferred
+  commit. A filesystem caller can request a commit when a reservation would
+  exceed the bound or the transaction reaches its age limit (five seconds by
+  default). The engine flushes ordered data, publishes the journal start,
+  writes the descriptor and metadata blocks, then writes and flushes the
+  commit. Checkpointing flushes the home blocks before retiring the journal.
+  Deferred checkpointing retains the newest durable transaction. A commit
+  or checkpoint I/O failure disables further writes through that instance.
+  Kernel-core fixtures verify both Rust and e2fsprogs replay of Rust-written
+  transactions, and every sector cut through a single-block commit.
+
+- **Writable ext4 in kernel-core:** The HATOS profile can create files,
+  directories, and symlinks, write or extend files, rename and remove entries,
+  truncate files, and change modes and timestamps. Allocation updates checksummed group descriptors, bitmaps, inodes, and
+  directory entries in one journal step. Its extent writer handles sparse and
+  unwritten extents and grows trees to depth one. The core sync and unmount
+  paths commit changes and clear the recovery flag on clean unmount. Truncate
+  and removal reclaim space in bounded transactions using the legacy ext4
+  orphan chain. Unlinked open inodes survive until the last release. Host
+  tests check finished images with e2fsprogs and recover namespace changes
+  after interrupted commits. On the Rust kernel, `storage.service` uses these
+  operations on the SD data partition and binds its directories to `/home`,
+  `/var`, `/usr/local`, and `/etc/local`. Guest `fsync`, `fdatasync`,
+  `syncfs`, and `sync` flush the backing journal. The idle loop commits aged
+  transactions, and shutdown unmounts the persistent paths. The SD root
+  remains read-only. The journal recovery feature marks live writable mounts.
+  Keeping the ext4 validation flag lets Linux recognize the volume as checked
+  when it replays after a Rust hard stop.
+  An ordered file or symlink data write failure disables
+  further mutations and is reported by sync. The Linux fallback mounts the
+  FAT32 partition from this image. Allocation bitmap checksums use the
+  volume CRC32C seed. Group descriptor checksums also include the group
+  number.
+
+  The journal interchange smoke can hold the latest committed p4
+  transaction in the log for replay by Linux. This requires both disposable
+  QEMU command-line flags. A read-only remount and clean unmount checkpoint
+  the transaction before releasing the filesystem. The image builder refuses
+  these flags in FAT boot configuration.
+
+- **Rust swap:** The fstab service can activate one SD partition with a valid
+  4 KiB swap v1 header. The kernel checks the declared area against the
+  partition bounds and reserves the header and bad pages. Anonymous mmap and
+  heap growth use demand-zero pages. Under pressure, the kernel walks live
+  address spaces and evicts private frames. It invalidates the user mapping
+  across CPUs before writing a page. Data and executable faults restore the
+  image into a new frame. Fork preserves swapped references, and mremap
+  transfers them to the destination. Swapoff stops new evictions while it
+  brings data back and reports `ENOMEM` if there is insufficient RAM.
+  `/proc/swaps`, `/proc/meminfo`, and `/proc/vmstat` report active capacity
+  and use. Reclaim is synchronous and uses a rotating scan. The clean page
+  cache still has no producer.
+
+- **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
+  mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
+  `/sys`, `/dev`, `/dev/pts`, and the legacy `/data` mount when SDHOST finds
+  one. Tasks and directory descriptors carry a mount ID and vnode.
+  In-memory vnode identities survive renames, so relative lookup and
+  `getcwd` use the directory's current location. Exec and Wi-Fi firmware
+  loading also use the walker. The synthetic handlers live in `vfs/proc.rs`,
+  `vfs/sys.rs`, and `vfs/dev.rs`. Legacy FAT32 and ext2 keep their existing
+  path-based file handles. `mount` supports procfs, sysfs, devtmpfs, devpts,
+  tmpfs with `size=` and `mode=`, ordinary and recursive binds, moves, and
+  per-mount remounts. Read-only mounts refuse writes. `MS_NOEXEC` blocks
+  executable loading. Other recognized restriction bits appear in the mount
+  tables. `umount2` returns `EBUSY` for a mounted descendant or an open
+  reference. Lazy detach removes the mount from lookup immediately, and an
+  open file or working directory keeps the backend alive.
+
+- **Root pivot:** `mount`, `umount2`, and `pivot_root` require
+  `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
+  caller is at the root of an attached mount. It moves tasks referring to
+  the old namespace root to the new one, then the caller can detach the old
+  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
+  expose the live topology. `readlink /proc/<pid>/root` reports the task's
+  root. The QEMU mount smoke exercises the switch using tmpfs, and the ext4
+  smoke exercises it with a read-only SD root.
+
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
   - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
     checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
     signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
   - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
     automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
-  - `kernel-core/src/oom.rs` + `mm/mod.rs` add LRU `PageCache`, bitmap
-    `SwapSlots`, `oom_kill_largest()` on frame exhaustion, and `/proc/vmstat`.
+    The legacy writer refuses journaled volumes, including clean journals,
+    incompat features other than `filetype`, and read-only compatibility
+    features other than `sparse_super` and `large_file`. The SD probe logs
+    the first unsupported feature and tries FAT32. Ext2 directories carrying
+    an HTree index allow lookup and listing but return `EROFS` on entry
+    changes. File contents and linear directories remain writable.
+  - `kernel-core/src/oom.rs` and `mm/mod.rs` provide the LRU page cache,
+    OOM candidate selection on frame exhaustion, and `/proc/vmstat`.
 
 - **VideoCore IV Hardware H.264 Video Decoding & HDMI Overlay (Phase 5 — physical Raspberry Pi 3 B):**
   Bare-metal `VCHIQ` transport (`drivers/vchiq.rs`, `0x3f00_b840`, `BELL0`/`BELL2`
   doorbells, `TAG_VCHIQ_INIT = 0x0004_8010` over a 2 MiB `TTBR1_EL1` `Attr2`
   `Normal-NC` hardware-coherent block allocated via `mm::alloc_coherent_2m()`,
   65-slot TX/RX ring with immediate slot recycling, and contiguous
-  `PAGELIST_WRITE` `BULK_TX` transfers) paired with an `MMAL` client
+  `PAGELIST_WRITE` `BULK_TX` transfers). Invalid RX slot, length, or producer
+  metadata stops processing at the offending message until the metadata is
+  corrected; no malformed slot is recycled. Service opens are serialized and
+  the camera probe closes its temporary service. Paired with an `MMAL` client
   (`drivers/mmal.rs`, `"mmal"` VCHIQ service v16.1, `ril.video_decode` +
   `ril.video_render` connected via zero-copy `MMAL_ENCODING_OPAQUE` (`OPQV`)
   tunnel and fullscreen letterboxed `MMAL_PARAMETER_DISPLAYREGION` HDMI layer
@@ -339,6 +545,10 @@ Material limits of the current Rust kernel compared to Linux:
   Copy-on-Write `fork()`, `mremap` (`MREMAP_MAYMOVE` / `MREMAP_FIXED`), and
   `/proc/vmstat` OOM/page-cache/swap tracking are active; default service units in
   `config/units/` still spawn as `UID = 0`.
+- A moving `mremap` reserves page tables for resident destination leaves
+  before staging any mapping. Growth pages are demand-zero. Threads sharing
+  an address space can observe staging, and writes through a copied resident
+  leaf modify the same frame until the move completes.
 - Milestone 1 + Milestone 2A (GUI `/dev/fb0` + Wayland `SCM_RIGHTS` + Slint
   launcher) + Milestone 2B (DWC2 split transactions + hub hotplug + USB HID
   keyboard/mouse `evdev`) + copper Ethernet (SMSC9514 on Pi 3 B, USB CDC-ECM
@@ -351,22 +561,26 @@ Material limits of the current Rust kernel compared to Linux:
 ```sh
 just check-kernel           # fmt, clippy (host + aarch64-unknown-none-softfloat), host tests, docs
 just build-rust-kernel      # build userspace initramfs, compile standalone DTB, build Rust Image
-just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd)
+just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB or HTTP netboot initrd;
+                            # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
-just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU raspi3b
+just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
+just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
+just smoke-rust-sd          # verify Rust ext4 data persistence in QEMU
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
-just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Slint launcher) in QEMU
+just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU
 just smoke-rust-audio       # verify /dev/audio and /proc/audio in QEMU
-just smoke-rust-storage     # verify BCM2835 SDHOST + FAT32 /data persistence across two QEMU boots (+ fsck.vfat)
+just smoke-rust-storage     # SD block devices, legacy FAT32/ext2, and HATOS card recognition in QEMU
 just smoke-rust-video       # verify VCHIQ/MMAL clean degradation in QEMU
 just smoke-uartboot         # verify hatos-uartboot + slim kernel + external initrd in QEMU
 just install-pi3-sd         # stage standalone kernel8.img + initramfs.cpio + config.txt + cmdline.txt in build/pi3-sd/
 just deploy-pi3             # power-cycle Pi 3 B, upload slim kernel over UART, boot to hatos>
 just smoke-pi3              # deploy-pi3 + live Milestone 1 and 80-byte serial burst check
 just smoke-pi3-ssh          # run full OpenSSH/PTY/pipeline/concurrency suite against live Pi 3 B
-just smoke-pi3-gui          # verify graphical.target + Slint launcher on Pi 3 B HDMI via Flint capture
+just smoke-pi3-gui          # verify graphical.target + Iced launcher on Pi 3 B HDMI via Flint capture
 just smoke-pi3-hid          # verify ESP32-S3 USB HID keyboard/mouse + hotplug on Pi 3 B via Flint HDMI
 just smoke-pi3-audio        # verify 3.5 mm PWM+DMA analog audio on Pi 3 B via C920 microphone
 just smoke-pi3-storage      # verify persistent microSD /data storage across a real Pi 3 B reboot
@@ -376,17 +590,35 @@ just ssh-pi3                # open an interactive OpenSSH session on the live Pi
 ```
 
 [scripts/build-rust-kernel.sh](../scripts/build-rust-kernel.sh) packs the guest
-userspace binaries into `build/rust-kernel/initramfs.cpio` via
+userspace binaries into the full test archive `build/rust-kernel/initramfs.cpio` via
 [scripts/pack-initramfs.py](../scripts/pack-initramfs.py), compiles
 `kernel/dts/qemu-raspi3b.dts` with `dtc` (requiring no Linux checkout), and
-writes `build/rust-kernel/Image`. Set `HATOS_JOURNAL_TLS_DIR=<dir>` to embed
-`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` into `initramfs.cpio`,
+writes `build/rust-kernel/Image` with the embedded `initramfs-boot.cpio`. It
+also writes `build/rust-kernel/rootfs.list` for the SD image builder. Set
+`HATOS_JOURNAL_TLS_DIR=<dir>` to install
+`/etc/hatos/syslog/{ca.pem,client.pem,client.key}` in the SD root and test archive,
 `HATOS_RUST_KERNEL_HEADLESS=1` to omit the GUI binaries (`hatos-compositor`,
 `hatos-ui`) for faster UART initrd uploads (~4.8 MiB vs ~13 MiB), and
 `HATOS_EXTRA_CMDLINE="..."` when building `Image-slim` to append kernel
 arguments (such as `hatos.clock_unix=<epoch> hatos.journal_forward=<IP>:6514`)
 to `/proc/cmdline`. Requires the `aarch64-unknown-none-softfloat` Rust target
 (`kernel/rust-toolchain.toml`).
+
+## Insecure HTTP netboot is opt-in (`HATOS_ALLOW_INSECURE_NETBOOT`)
+
+The `hatos.net_initrd=IP:PORT/PATH` HTTP/1.0 initramfs download has no authentication or
+integrity check, and the downloaded archive becomes PID 1's filesystem. The kernel therefore
+ignores `hatos.net_initrd` (logging `netboot: ignored ...`) unless it was built with
+`HATOS_ALLOW_INSECURE_NETBOOT=1`:
+
+```sh
+HATOS_ALLOW_INSECURE_NETBOOT=1 just build-rust-kernel-slim   # trusted provisioning LAN only
+```
+
+Default builds never netboot. There is no signature or pinned-hash verification yet (no SHA-256
+dependency is vendored); use the flag only on a trusted provisioning network. HTTP headers
+are limited to 16 KiB and the body to 128 MiB. An invalid CPIO archive falls back to
+the local initramfs; these limits do not authenticate its contents.
 
 ## Physical Pi deployment (UART chainloader workflow)
 
@@ -422,3 +654,23 @@ UART chainloader attached, run `just install-pi3-sd` (or pass
 `config.txt`, and `cmdline.txt` alongside the Raspberry Pi firmware files.
 
 Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.md)
+
+Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
+space and limits the sum of page-aligned segment sizes to 128 MiB per image.
+Overlapping segment pages count toward this limit more than once.
+ELF loading builds a separate address space and publishes it only after the
+entire image has loaded; the destination must initially have no mapped pages.
+Write-only user mapping requests are normalized to read-write; mappings without
+read or write permission deny EL0 data access. Shared owned frames remain
+hardware read-only until copy-on-write resolves a writable fault, and replacement
+uses break-before-make. Anonymous range allocation and remap staging roll back
+on allocation failure. TID bookkeeping writes require a logically writable mapping.
+Empty intermediate user page tables are reclaimed after TLB invalidation.
+
+The UART chainloader is a development loader for physically trusted setups. It
+accepts commands from anyone with access to UART0 and provides no authentication
+or signature verification; CRC32 detects accidental upload corruption only. Do
+not install it on deployed or untrusted devices. Uploads are limited to the
+validated RAM ranges below 0x3c000000 and cannot overwrite the relocated loader.
+
+The camera probe retires its local VCHIQ service registration on close. Peer CLOSE is best-effort; a failed send is logged and firmware may retain the service.

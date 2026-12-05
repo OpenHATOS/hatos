@@ -71,6 +71,8 @@ fn execute(line: &str, pid1: bool) -> io::Result<()> {
         "pid" => println!("PID {}", std::process::id()),
         "pwd" => println!("{}", std::env::current_dir()?.display()),
         "cd" => std::env::set_current_dir(words.next().unwrap_or("/"))?,
+        // Reviewed (Aikido path traversal): the interactive shell lists whatever
+        // path its operator types, like any shell; there is no privilege boundary.
         "ls" => {
             let mut paths = fs::read_dir(words.next().unwrap_or("."))?
                 .map(|entry| entry.map(|entry| entry.path()))

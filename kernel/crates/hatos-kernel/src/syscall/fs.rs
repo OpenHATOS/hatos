@@ -9,23 +9,30 @@ use alloc::{string::String, vec};
 use kernel_core::{
     abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
     periph,
-    vfs::normalize_path,
 };
 
-fn current_cwd() -> String {
-    sched::with_current(|t| t.cwd.clone()).unwrap_or_else(|| String::from("/"))
+pub(super) fn current_path(raw: String) -> vfs::PathRequest {
+    let (root, cwd) =
+        sched::with_current(|task| (task.root.clone(), task.cwd.clone())).unwrap_or_default();
+    vfs::PathRequest { root, cwd, raw }
 }
 
-fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<String, i64> {
+fn resolve_user_path(dirfd: u64, path_va: u64) -> Result<vfs::PathRequest, i64> {
     let raw = uaccess::read_cstr(path_va, 4096)?;
-    let fds = sched::current_fds().ok_or(-errno::EBADF)?;
-    let cwd = current_cwd();
+    if raw.is_empty() {
+        return Err(-errno::ENOENT);
+    }
+    let mut request = current_path(raw);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Linux dirfd is a 32-bit signed file descriptor passed in x0"
     )]
-    let dirfd_i32 = dirfd as i32;
-    vfs::resolve_at(&fds.lock(), &cwd, dirfd_i32, &raw)
+    let dirfd = dirfd as i32;
+    if !request.raw.starts_with('/') && dirfd != open_flags::AT_FDCWD {
+        let fds = sched::current_fds().ok_or(-errno::EBADF)?;
+        request.cwd = Some(vfs::fd_directory(&fds.lock(), dirfd)?);
+    }
+    Ok(request)
 }
 
 pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
@@ -38,15 +45,22 @@ pub fn sys_openat(dirfd: u64, path_va: u64, flags: u64, mode: u64) -> i64 {
         reason = "Linux open flags and mode fit in 32 bits"
     )]
     let (flags_u32, mode_u32) = (flags as u32, mode as u32);
-    let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
-        Ok(f) => f,
-        Err(e) => return e,
-    };
-    let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    let Some(fd) = fds.lock().reserve_open() else {
+        return -errno::EMFILE;
+    };
+    let file = match vfs::open_path(&abs, flags_u32, mode_u32) {
+        Ok(f) => f,
+        Err(e) => {
+            fds.lock().release_open(fd);
+            return e;
+        }
+    };
+    let cloexec = (flags_u32 & open_flags::O_CLOEXEC) != 0;
+    fds.lock().install_open(fd, file, cloexec);
+    i64::from(fd)
 }
 
 pub fn sys_close(fd: u64) -> i64 {
@@ -56,7 +70,9 @@ pub fn sys_close(fd: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    fds.lock().close(fd_i32).map_or_else(|e| e, |()| 0)
+    let result = fds.lock().close(fd_i32);
+    vfs::reap_mounts();
+    result.map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
@@ -300,7 +316,7 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
+    let abs = current_path(raw);
     match vfs::statfs_path(&abs) {
         Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
         Err(e) => e,
@@ -317,6 +333,9 @@ pub fn sys_getdents64(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd_i32) else {
         return -errno::EBADF;
     };
+    if entry.file.is_path_only() {
+        return -errno::EBADF;
+    }
     let max_len = usize::try_from(count).unwrap_or(0).min(64 * 1024);
     let mut out = vec![0u8; 0];
     let mut obj = entry.file.object.lock();
@@ -372,6 +391,26 @@ pub fn sys_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64 {
     vfs::unlink_path(&abs, rmdir).map_or_else(|e| e, |()| 0)
 }
 
+pub fn sys_fchmod(fd: u64, mode: u64) -> i64 {
+    let Ok(fd) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd) else {
+        return -errno::EBADF;
+    };
+    if entry.file.status_flags.lock().fchmod_open_target().is_err() {
+        return -errno::EBADF;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "POSIX mode bits fit in u32"
+    )]
+    vfs::chmod_file(&entry.file, mode as u32).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
     let abs = match resolve_user_path(dirfd, path_va) {
         Ok(p) => p,
@@ -386,7 +425,14 @@ pub fn sys_fchmodat(dirfd: u64, path_va: u64, mode: u64) -> i64 {
 }
 
 pub fn sys_getcwd(buf_va: u64, size: u64) -> i64 {
-    let cwd = current_cwd();
+    let cwd = match current_path(String::new())
+        .cwd
+        .as_ref()
+        .map_or_else(|| Ok(String::from("/")), vfs::path_of)
+    {
+        Ok(cwd) => cwd,
+        Err(e) => return e,
+    };
     let bytes = cwd.as_bytes();
     let needed = bytes.len() + 1;
     if usize::try_from(size).unwrap_or(0) < needed {
@@ -401,16 +447,13 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
         return -errno::EFAULT;
     };
-    let abs = normalize_path(&current_cwd(), &raw);
-    let stat = match vfs::stat_path(&abs) {
-        Ok(s) => s,
+    let abs = current_path(raw);
+    let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
         Err(e) => return e,
     };
-    if (stat.st_mode & kernel_core::abi::file_mode::S_IFMT) != kernel_core::abi::file_mode::S_IFDIR
-    {
-        return -errno::ENOTDIR;
-    }
-    sched::with_current_mut(|t| t.cwd = abs);
+    sched::with_current_mut(|task| task.cwd = Some(directory));
+    vfs::reap_mounts();
     0
 }
 
@@ -419,13 +462,9 @@ pub fn sys_readlinkat(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
         Ok(p) => p,
         Err(e) => return e,
     };
-    let target = if abs == "/proc/self/exe" {
-        sched::with_current(|t| t.exe_path.clone()).unwrap_or_else(|| String::from("/init"))
-    } else {
-        match vfs::readlink_path(&abs) {
-            Ok(t) => t,
-            Err(e) => return e,
-        }
+    let target = match vfs::readlink_path(&abs) {
+        Ok(target) => target,
+        Err(e) => return e,
     };
     let bytes = target.as_bytes();
     let n = bytes.len().min(usize::try_from(bufsiz).unwrap_or(0));
@@ -452,7 +491,16 @@ pub fn sys_symlinkat(target_va: u64, newdirfd: u64, linkpath_va: u64) -> i64 {
     vfs::symlink_path(&abs, &target).map_or_else(|e| e, |()| 0)
 }
 
-pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u64) -> i64 {
+pub fn sys_renameat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    if let Err(e) = kernel_core::vfs::validate_rename_flags(flags) {
+        return e;
+    }
     let old_abs = match resolve_user_path(olddirfd, oldpath_va) {
         Ok(p) => p,
         Err(e) => return e,
@@ -461,22 +509,53 @@ pub fn sys_renameat(olddirfd: u64, oldpath_va: u64, newdirfd: u64, newpath_va: u
         Ok(p) => p,
         Err(e) => return e,
     };
-    vfs::rename_path(&old_abs, &new_abs).map_or_else(|e| e, |()| 0)
+    vfs::rename_path(&old_abs, &new_abs, flags).map_or_else(|e| e, |()| 0)
 }
 
-pub fn sys_mount(_src: u64, target_va: u64, fstype_va: u64, _flags: u64, data_va: u64) -> i64 {
-    let Ok(target) = uaccess::read_cstr(target_va, 4096) else {
-        return -errno::EFAULT;
-    };
-    let Ok(fstype) = uaccess::read_cstr(fstype_va, 256) else {
-        return -errno::EFAULT;
-    };
-    let data = if data_va == 0 {
-        String::new()
+fn mount_permission() -> Result<(), i64> {
+    if sched::current_cred().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
+        Ok(())
     } else {
-        uaccess::read_cstr(data_va, 4096).unwrap_or_default()
-    };
-    vfs::mount(&target, &fstype, &data).map_or_else(|e| e, |()| 0)
+        Err(-errno::EPERM)
+    }
+}
+
+fn optional_string(va: u64, length: usize) -> Result<String, i64> {
+    if va == 0 {
+        Ok(String::new())
+    } else {
+        uaccess::read_cstr(va, length)
+    }
+}
+
+pub fn sys_mount(src: u64, target: u64, fstype: u64, flags: u64, data: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        let path = current_path(uaccess::read_cstr(target, 4096)?);
+        let source = optional_string(src, 4096)?;
+        let fstype = optional_string(fstype, 256)?;
+        let data = optional_string(data, 4096)?;
+        vfs::mount(&source, &path, &fstype, flags, &data)
+    })()
+    .map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_umount2(target: u64, flags: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        vfs::umount2(&current_path(uaccess::read_cstr(target, 4096)?), flags)
+    })()
+    .map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_pivot_root(new_root: u64, put_old: u64) -> i64 {
+    (|| {
+        mount_permission()?;
+        let path = current_path(uaccess::read_cstr(new_root, 4096)?);
+        let old = uaccess::read_cstr(put_old, 4096)?;
+        vfs::pivot_root(&old, &path)
+    })()
+    .map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_dup(oldfd: u64) -> i64 {
@@ -507,6 +586,9 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     let Some(entry) = table.get(old) else {
         return -errno::EBADF;
     };
+    if table.is_reserved(new) {
+        return -errno::EBUSY;
+    }
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
     table.insert_at(new, entry.file, cloexec);
     i64::from(new)
@@ -536,14 +618,15 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
                 .set_cloexec(fd_i32, cloexec)
                 .map_or_else(|e| e, |()| 0)
         }
-        fcntl::F_GETFL => i64::from(*entry.file.status_flags.lock()),
+        fcntl::F_GETFL => i64::from(entry.file.status_flags.lock().get()),
         fcntl::F_SETFL => {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "Linux file status flags fit in u32"
             )]
             let new_flags = arg as u32;
-            *entry.file.status_flags.lock() = new_flags;
+            let mut flags = entry.file.status_flags.lock();
+            flags.set_status_flags(new_flags);
             0
         }
         _ => 0,
@@ -574,11 +657,13 @@ pub fn sys_ioctl(fd: u64, req: u64, arg: u64) -> i64 {
         };
         let nonblock = i32::from_le_bytes(raw) != 0;
         let mut flags = entry.file.status_flags.lock();
-        if nonblock {
-            *flags |= open_flags::O_NONBLOCK;
+        let current = flags.get();
+        let requested = if nonblock {
+            current | open_flags::O_NONBLOCK
         } else {
-            *flags &= !open_flags::O_NONBLOCK;
-        }
+            current & !open_flags::O_NONBLOCK
+        };
+        flags.set_status_flags(requested);
         return 0;
     }
     if req == 0x5451 || req == 0x5450 {
@@ -1022,4 +1107,102 @@ fn handle_net_ioctl(req: u64, arg: u64) -> i64 {
         }
         _ => -errno::ENOTTY,
     }
+}
+
+fn open_file_at_fd(fd: u64) -> Result<alloc::sync::Arc<vfs::OpenFile>, i64> {
+    let fd = i32::try_from(fd).map_err(|_| -errno::EBADF)?;
+    let table = sched::current_fds().ok_or(-errno::EBADF)?;
+    let entry = table.lock().get(fd).ok_or(-errno::EBADF)?;
+    Ok(entry.file)
+}
+
+pub fn sys_fsync(fd: u64) -> i64 {
+    open_file_at_fd(fd)
+        .and_then(|file| vfs::sync_file(&file))
+        .map_or_else(|error| error, |()| 0)
+}
+
+fn utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> Result<(), i64> {
+    use kernel_core::abi::Timespec;
+
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const UTIME_NOW: i64 = (1 << 30) - 1;
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 || (path == 0 && flags != 0) {
+        return Err(-errno::EINVAL);
+    }
+    let clock = crate::drivers::timer::realtime_ns();
+    let now = Timespec {
+        tv_sec: i64::try_from(clock / 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?,
+        tv_nsec: i64::try_from(clock % 1_000_000_000).map_err(|_| -errno::EOVERFLOW)?,
+    };
+    let mut stamps = [Some(now), Some(now)];
+    let mut current = true;
+    if times != 0 {
+        let raw = uaccess::read_user_bytes::<32>(times)?;
+        for (stamp, bytes) in stamps.iter_mut().zip(raw.as_chunks::<16>().0) {
+            let secs = i64::from_le_bytes(bytes[..8].try_into().map_err(|_| -errno::EFAULT)?);
+            let nsecs = i64::from_le_bytes(bytes[8..].try_into().map_err(|_| -errno::EFAULT)?);
+            match nsecs {
+                UTIME_NOW => *stamp = Some(now),
+                UTIME_OMIT => {
+                    *stamp = None;
+                    current = false;
+                }
+                0..=999_999_999 => {
+                    *stamp = Some(Timespec {
+                        tv_sec: secs,
+                        tv_nsec: nsecs,
+                    });
+                    current = false;
+                }
+                _ => return Err(-errno::EINVAL),
+            }
+        }
+    }
+    if stamps.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    if path == 0 {
+        let file = open_file_at_fd(dirfd)?;
+        vfs::set_times_fd(&file, stamps, current)
+    } else {
+        let path = resolve_user_path(dirfd, path)?;
+        vfs::set_times_path(&path, flags & AT_SYMLINK_NOFOLLOW == 0, stamps, current)
+    }
+}
+
+pub fn sys_utimensat(dirfd: u64, path: u64, times: u64, flags: u64) -> i64 {
+    utimensat(dirfd, path, times, flags).map_or_else(|error| error, |()| 0)
+}
+
+fn swap_minor(path_va: u64) -> Result<u8, i64> {
+    use kernel_core::{
+        abi::file_mode,
+        procfs::{MMC_MAJOR, MMC_NAMES, makedev},
+    };
+    mount_permission()?;
+    let path = current_path(uaccess::read_cstr(path_va, 4096)?);
+    let stat = vfs::stat_path(&path)?;
+    match stat.st_mode & file_mode::S_IFMT {
+        file_mode::S_IFREG => return Err(-errno::EINVAL),
+        file_mode::S_IFBLK => (),
+        _ => return Err(-errno::ENOTBLK),
+    }
+    (1..MMC_NAMES.len())
+        .filter_map(|minor| u8::try_from(minor).ok())
+        .find(|&minor| stat.st_rdev == makedev(MMC_MAJOR, u32::from(minor)))
+        .ok_or(-errno::EINVAL)
+}
+
+pub fn sys_swapon(path_va: u64, flags: u64) -> i64 {
+    swap_minor(path_va)
+        .and_then(|minor| crate::mm::swap::activate(minor, flags))
+        .map_or_else(|error| error, |()| 0)
+}
+
+pub fn sys_swapoff(path_va: u64) -> i64 {
+    swap_minor(path_va)
+        .and_then(crate::mm::swap::deactivate)
+        .map_or_else(|error| error, |()| 0)
 }

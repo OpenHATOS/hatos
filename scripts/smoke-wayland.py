@@ -16,6 +16,7 @@ log = log_path.open('wb')
 args = ['qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
         '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56', '-netdev', 'user,id=net0',
         '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+        '-initrd', 'build/linux-qemu/initramfs-test.cpio',
         '-dtb', 'build/qemu-pi3-display.dtb',
         '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',
         '-device', 'usb-kbd', '-device', 'usb-tablet', '-append', 'console=ttyAMA0,115200 rdinit=/init hatos.gui=1',
@@ -108,7 +109,7 @@ try:
             raise RuntimeError('Missing guest reading: ' + name + ': ' + value)
     time.sleep(0.4)
     command('screendump', {'filename': str(build / 'wayland-monitor-smoke.ppm')})
-    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Slint terminal command roundtrip, four live System Monitor gauges')
+    print('PASS: compositor socket, xdg-shell/wl_shm frame, USB→Wayland→Iced terminal command roundtrip, four live System Monitor gauges')
 finally:
     if qmp is not None:
         qmp.close()

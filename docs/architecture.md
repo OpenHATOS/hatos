@@ -30,7 +30,14 @@ flowchart TD
     Q[QEMU raspi3b / Pi 3 B] --> K[HATOS Rust Kernel Image or Linux fallback + DTB]
     K --> I[Embedded /init: hatos-init PID 1]
     I --> M[Mount procfs, sysfs, devtmpfs, /run tmpfs]
-    M --> T[Load unit graph and select target]
+    M --> RQ{SD root requested?}
+    RQ -->|No, full archive| T[Load unit graph and select target]
+    RQ -->|Yes| P[Mount and validate read-only SD root]
+    P -->|Success| V[Move virtual mounts and pivot root]
+    V --> T
+    RQ -->|No, boot archive| RC[Recovery console]
+    P -->|Failure| RC
+    T --> ST[storage.service: fstab and swap]
     T --> N[network.service: one-shot IPv4]
     N --> D[sshd.service: SSH readiness]
     D --> X[Brush on SSH]
@@ -51,7 +58,9 @@ executes `/init` (`hatos-init`, not a script).
 
 [PID 1](../crates/hatos-init/src/main.rs) mounts kernel filesystems, devpts,
 and a 64 MiB `/run` tmpfs, then loads declarative units from `/etc/hatos/units`.
-Its manager handles targets, dependencies, readiness, service restart/stop,
+On the SD root, the storage unit applies fstab before the session services
+start. Its retry limit allows a session to continue after a failed mount.
+The manager handles targets, dependencies, readiness, service restart/stop,
 process-group cleanup, and adopted-child reaping. The compositor and text console
 are separate services. The compositor owns GUI app lifecycle. PID 1 drains
 service output through nonblocking sockets into a bounded in-memory journal
@@ -62,7 +71,7 @@ background worker reads the retained journal and sends syslog over TLS.
 `hatos.target=` selects an explicit boot target. The legacy `hatos.gui=1` selects
 `graphical.target`; otherwise the default is `console.target`. SSH depends on
 successful one-shot network configuration. Daemons explicitly notify readiness.
-Mount or configuration failure keeps PID 1 alive without partial service startup.
+An unavailable or invalid SD root starts the recovery console. If the manager cannot start, PID 1 runs a recovery shell directly on the console.
 See [services and targets](services.md) for state transitions and limits.
 
 There is no account database, privilege separation, or cgroup containment yet. Applications inherit root privileges, including SSH
@@ -83,9 +92,12 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-compositor` | Binary | Wayland socket, app lifecycle, fullscreen focus, evdev input |
 | `hatos-graphics` | Library | Clipped damage geometry and blocking descriptor waits |
 | `hatos-apps` | Library | Application metadata and allowed launch IDs |
-| `hatos-ui` | Binary + build script | Slint view, client rendering loop, PTY terminal, sampling timer |
+| `hatos-ui` | Binary | Iced views, software rendering loop, PTY terminal, telemetry sampling |
 | `hatos-shell` | Binary | Built-in commands and external command execution |
 | `hatos-telemetry` | Library | Reading and interpreting guest kernel measurements |
+| `hatos-fsprobe` | Library | Dependency-free ext4/FAT32/swap superblock probes (labels, geometry, feature masks, checksums) for the host builder and the guest mounter |
+| `hatos-mount` | Binary + library | Label-aware fstab mounter (`LABEL=` through `hatos-fsprobe`, ext4 superblock checks before mount, bind/tmpfs/swap matching, dependent-entry skipping, `/data` layout upkeep); C-free, exercised by the Linux SD smoke from the full initramfs |
+| `hatos-image` | Host binary | SD image layout, `mke2fs`-built partitions, locked data-preserving updates, staged `fsck` with atomic publish; excluded from guest builds |
 
 The SSH server starts `/bin/brush` for interactive and remote commands.
 The guest image packages Brush and the uutils multicall binary alongside the
@@ -107,24 +119,24 @@ global compositor action that focuses the launcher.
 The launcher requests allowed app IDs through `/run/hatos/launch`, a private
 Unix datagram endpoint. Existing processes resume; missing ones are spawned.
 `/run/hatos/running` reports process IDs for launcher badges. Six built-in roles
-share one Slint binary but run as separate processes. They are not separate
+share one Iced binary but run as separate processes. They are not separate
 windows simulated within a single launcher process.
 
-Slint renders into client-owned memory and passes a file descriptor through
+Iced renders into client-owned memory and passes a file descriptor through
 `wl_shm`. Native clients supply RGB565, so the server updates its cache without color
 conversion. It presents only damaged regions of the active cache through a
 mapped framebuffer. XRGB/ARGB clients retain a compatibility conversion path.
 Input flows from USB keyboard/tablet → evdev → compositor → Wayland → active
-Slint client. See [launcher lifecycle](launcher.md) and [GUI and Wayland](gui-wayland.md).
+Iced client. See [launcher lifecycle](launcher.md) and [GUI and Wayland](gui-wayland.md).
 
 The Console role starts one Brush process on a controlling Linux PTY.
 Wayland keyboard events become terminal input. The Console polls the PTY
 alongside its Wayland socket and uses the `vt100` parser to turn output into
-screen rows and a cursor for Slint. Output is drained while the app is hidden,
+screen rows and a cursor for Iced. Output is drained while the app is hidden,
 so foreground jobs can keep running without blocking the GUI.
 
 Files runs each fuzzy query on a worker thread through the search library
-shared with the `fff` CLI. The Slint event loop polls for results while the
+shared with the `fff` CLI. The UI shell polls for results while the
 app is active.
 
 ## Filesystem ownership

@@ -58,10 +58,10 @@ HATOS Rust Kernel — Remaining Work
   read/write `ext2` (`kernel-core/src/ext2.rs`: `format_ext2`, `Ext2Fs::mount`,
   direct + single indirect blocks, POSIX `mode`/`uid`/`gid`, symlinks,
   directory CRUD) and auto-mount of Linux `0x83` `ext2` partitions in
-  `drivers/sdhost.rs` alongside FAT32 fallback.
-- [DONE] Swap / OOM Killer / Page Cache: Added `kernel-core/src/oom.rs`
-  (`OomCandidate`/`select_oom_victim` protecting PID 1, bounded LRU
-  `PageCache`, bitmap `SwapSlots`), wired `VmSpace::mapped_page_count`,
-  `sched::oom_kill_largest`, `mm::try_reclaim_or_oom` on frame exhaustion, and
-  `/proc/vmstat`.
+  `drivers/sdhost.rs` alongside FAT32 fallback. The legacy writer refuses
+  journaled or unsupported ext volumes. HTree directory entries are read-only.
+- [DONE] SD swap and OOM accounting: The Rust kernel activates one swap
+  partition, pages private frames in and out, and reports usage through
+  procfs. The OOM candidate selector protects PID 1. The bounded page cache
+  remains available for future file-backed use.
 - [DONE] PR #16 Review & Merge: https://github.com/kerryhatcher/hatos/pull/16 merged into `main`.

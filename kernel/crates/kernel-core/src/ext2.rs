@@ -17,7 +17,8 @@ extern crate alloc;
 
 use crate::{
     abi::{Stat, StatFs, d_type, errno, file_mode},
-    fat32::{BlockDevice, FatDirEntry, SECTOR_SIZE},
+    block::{BlockDevice, MbrPartition, SECTOR_SIZE, parse_mbr},
+    fat32::FatDirEntry,
 };
 use alloc::{
     string::{String, ToString},
@@ -30,6 +31,117 @@ pub const EXT2_SUPER_MAGIC: u64 = 0xef53;
 const EXT2_ROOT_INO: u32 = 2;
 const EXT2_FIRST_INO: u32 = 11;
 const EXT2_INODE_SIZE: usize = 128;
+
+const EXT2_INDEX_FL: u32 = 0x1000;
+const SUPERBLOCK_SIZE: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyRefusal {
+    HasJournal,
+    Incompat(u32),
+    RoCompat(u32),
+}
+
+impl core::fmt::Display for LegacyRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = match *self {
+            Self::HasJournal => "has_journal",
+            Self::Incompat(0x1) => "compression",
+            Self::Incompat(0x4) => "recover",
+            Self::Incompat(0x8) => "journal_dev",
+            Self::Incompat(0x10) => "meta_bg",
+            Self::Incompat(0x40) => "extents",
+            Self::Incompat(0x80) => "64bit",
+            Self::Incompat(0x100) => "mmp",
+            Self::Incompat(0x200) => "flex_bg",
+            Self::Incompat(0x400) => "ea_inode",
+            Self::Incompat(0x1000) => "dirdata",
+            Self::Incompat(0x2000) => "csum_seed",
+            Self::Incompat(0x4000) => "large_dir",
+            Self::Incompat(0x8000) => "inline_data",
+            Self::Incompat(0x10000) => "encrypt",
+            Self::Incompat(0x20000) => "casefold",
+            Self::RoCompat(0x4) => "btree_dir",
+            Self::RoCompat(0x8) => "huge_file",
+            Self::RoCompat(0x10) => "gdt_csum",
+            Self::RoCompat(0x20) => "dir_nlink",
+            Self::RoCompat(0x40) => "extra_isize",
+            Self::RoCompat(0x100) => "quota",
+            Self::RoCompat(0x200) => "bigalloc",
+            Self::RoCompat(0x400) => "metadata_csum",
+            Self::RoCompat(0x1000) => "readonly",
+            Self::RoCompat(0x2000) => "project",
+            Self::RoCompat(0x8000) => "verity",
+            Self::RoCompat(0x10000) => "orphan_present",
+            Self::Incompat(bit) => return write!(f, "incompat:0x{bit:x}"),
+            Self::RoCompat(bit) => return write!(f, "ro_compat:0x{bit:x}"),
+        };
+        f.write_str(name)
+    }
+}
+
+/// Report the first feature that the legacy writer cannot safely handle.
+///
+/// # Errors
+/// Returns the unsupported feature. The caller must separately check the magic.
+pub fn check_legacy_features(raw_sb: &[u8; SUPERBLOCK_SIZE]) -> Result<(), LegacyRefusal> {
+    let word =
+        |offset| u32::from_le_bytes(raw_sb[offset..offset + 4].try_into().unwrap_or_default());
+    if word(0x4c) == 0 {
+        return Ok(());
+    }
+    if word(0x5c) & 0x4 != 0 {
+        return Err(LegacyRefusal::HasJournal);
+    }
+    let incompat = word(0x60) & !0x2; // filetype
+    if incompat != 0 {
+        return Err(LegacyRefusal::Incompat(1 << incompat.trailing_zeros()));
+    }
+    let ro_compat = word(0x64) & !0x3; // sparse_super and large_file
+    if ro_compat != 0 {
+        return Err(LegacyRefusal::RoCompat(1 << ro_compat.trailing_zeros()));
+    }
+    Ok(())
+}
+
+fn has_ext_magic(raw_sb: &[u8; SUPERBLOCK_SIZE]) -> bool {
+    u64::from(u16::from_le_bytes([raw_sb[56], raw_sb[57]])) == EXT2_SUPER_MAGIC
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyProbe {
+    Candidate(MbrPartition),
+    Refused(MbrPartition, LegacyRefusal),
+    None,
+}
+
+/// Inspect the first Linux partition with an ext superblock on an MBR card.
+pub fn probe_legacy_partition<D: BlockDevice>(dev: &mut D) -> LegacyProbe {
+    let mut mbr = [0; SECTOR_SIZE];
+    if dev.read_sector(0, &mut mbr).is_err() {
+        return LegacyProbe::None;
+    }
+    for part in parse_mbr(&mbr) {
+        if part.part_type != 0x83
+            || part.sector_count < 4
+            || part
+                .start_lba
+                .checked_add(3)
+                .is_none_or(|last| u64::from(last) >= dev.sector_count())
+        {
+            continue;
+        }
+        let mut sb = [0; SUPERBLOCK_SIZE];
+        if read_sectors(dev, part.start_lba, SUPERBLOCK_SIZE, &mut sb).is_ok() && has_ext_magic(&sb)
+        {
+            return match check_legacy_features(&sb) {
+                Ok(()) => LegacyProbe::Candidate(part),
+                Err(feature) => LegacyProbe::Refused(part, feature),
+            };
+        }
+    }
+    LegacyProbe::None
+}
 
 const FT_REG_FILE: u8 = 1;
 const FT_DIR: u8 = 2;
@@ -66,6 +178,7 @@ struct Ext2Inode {
     gid: u16,
     links_count: u16,
     blocks_512: u32,
+    flags: u32,
     direct: [u32; 12],
     indirect: u32,
 }
@@ -84,6 +197,7 @@ impl Ext2Inode {
             gid: u16::from_le_bytes(raw[24..26].try_into().unwrap_or_default()),
             links_count: u16::from_le_bytes(raw[26..28].try_into().unwrap_or_default()),
             blocks_512: u32::from_le_bytes(raw[28..32].try_into().unwrap_or_default()),
+            flags: u32::from_le_bytes(raw[32..36].try_into().unwrap_or_default()),
             direct,
             indirect: u32::from_le_bytes(raw[88..92].try_into().unwrap_or_default()),
         }
@@ -96,6 +210,7 @@ impl Ext2Inode {
         raw[24..26].copy_from_slice(&self.gid.to_le_bytes());
         raw[26..28].copy_from_slice(&self.links_count.to_le_bytes());
         raw[28..32].copy_from_slice(&self.blocks_512.to_le_bytes());
+        raw[32..36].copy_from_slice(&self.flags.to_le_bytes());
         for (idx, val) in self.direct.iter().enumerate() {
             let off = 40 + idx * 4;
             raw[off..off + 4].copy_from_slice(&val.to_le_bytes());
@@ -263,6 +378,7 @@ pub fn format_ext2<D: BlockDevice>(
         gid: 0,
         links_count: 2,
         blocks_512: 2,
+        flags: 0,
         direct,
         indirect: 0,
     };
@@ -296,12 +412,12 @@ impl<D: BlockDevice> Ext2Fs<D> {
     /// Mount an existing `ext2` partition starting at `part_lba`.
     ///
     /// # Errors
-    /// Returns `-EINVAL` if the superblock magic is not `0xef53` or `-EIO` on device error.
+    /// Returns `-EINVAL` for an invalid magic or unsupported filesystem features,
+    /// or `-EIO` on device error.
     pub fn mount(mut dev: D, part_lba: u32) -> Result<Self, i64> {
-        let mut raw_sb = [0u8; 1024];
-        read_sectors(&mut dev, part_lba, 1024, &mut raw_sb)?;
-        let magic = u16::from_le_bytes(raw_sb[56..58].try_into().unwrap_or_default());
-        if u64::from(magic) != EXT2_SUPER_MAGIC {
+        let mut raw_sb = [0u8; SUPERBLOCK_SIZE];
+        read_sectors(&mut dev, part_lba, SUPERBLOCK_SIZE, &mut raw_sb)?;
+        if !has_ext_magic(&raw_sb) || check_legacy_features(&raw_sb).is_err() {
             return Err(-errno::EINVAL);
         }
         let log_bsize = u32::from_le_bytes(raw_sb[24..28].try_into().unwrap_or_default());
@@ -887,6 +1003,13 @@ impl<D: BlockDevice> Ext2Fs<D> {
         })
     }
 
+    fn check_dir_writable(&mut self, ino: u32) -> Result<(), i64> {
+        if self.read_inode(ino)?.flags & EXT2_INDEX_FL != 0 {
+            return Err(-errno::EROFS);
+        }
+        Ok(())
+    }
+
     /// Create an empty regular file with `mode` and `(uid, gid)`.
     ///
     /// # Errors
@@ -910,6 +1033,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             }
             return Ok(());
         }
+        self.check_dir_writable(parent_ino)?;
         let new_ino = self.alloc_inode(false)?;
         #[expect(
             clippy::cast_possible_truncation,
@@ -922,6 +1046,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             gid: gid as u16,
             links_count: 1,
             blocks_512: 0,
+            flags: 0,
             direct: [0; 12],
             indirect: 0,
         };
@@ -1070,6 +1195,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if self.lookup_in_dir(parent_ino, &leaf).is_ok() {
             return Err(-errno::EEXIST);
         }
+        self.check_dir_writable(parent_ino)?;
         let dir_ino = self.alloc_inode(true)?;
         let blk = self.alloc_block()?;
         let bsz = self.sb.block_size;
@@ -1097,6 +1223,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             gid: 0,
             links_count: 2,
             blocks_512: (bsz / 512) as u32,
+            flags: 0,
             direct,
             indirect: 0,
         };
@@ -1120,6 +1247,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if bytes.len() > self.sb.block_size {
             return Err(-errno::ENOTEMPTY);
         }
+        self.check_dir_writable(parent_ino)?;
         let sym_ino = self.alloc_inode(false)?;
         #[expect(clippy::cast_possible_truncation, reason = "symlink mode fits u16")]
         let mode = (file_mode::S_IFLNK | 0o777) as u16;
@@ -1130,6 +1258,7 @@ impl<D: BlockDevice> Ext2Fs<D> {
             gid: 0,
             links_count: 1,
             blocks_512: 0,
+            flags: 0,
             direct: [0; 12],
             indirect: 0,
         };
@@ -1192,8 +1321,14 @@ impl<D: BlockDevice> Ext2Fs<D> {
         if !node.is_dir() && rmdir {
             return Err(-errno::ENOTDIR);
         }
-        if node.is_dir() && !self.list_dir(rel_path)?.is_empty() {
-            return Err(-errno::ENOTEMPTY);
+        self.check_dir_writable(parent_ino)?;
+        if node.is_dir() {
+            if node.flags & EXT2_INDEX_FL != 0 {
+                return Err(-errno::EROFS);
+            }
+            if !self.list_dir(rel_path)?.is_empty() {
+                return Err(-errno::ENOTEMPTY);
+            }
         }
         let _ = self.remove_dir_entry(parent_ino, &leaf)?;
         if !(node.is_dir() || node.is_symlink() && node.blocks_512 == 0) {
@@ -1242,6 +1377,8 @@ impl<D: BlockDevice> Ext2Fs<D> {
         let (new_parent, new_leaf) = self.resolve_parent(new_path)?;
         let child_ino = self.lookup_in_dir(old_parent, &old_leaf)?;
         let child = self.read_inode(child_ino)?;
+        self.check_dir_writable(old_parent)?;
+        self.check_dir_writable(new_parent)?;
         if self.lookup_in_dir(new_parent, &new_leaf).is_ok() {
             let _ = self.unlink(new_path, child.is_dir());
         }
@@ -1308,6 +1445,175 @@ mod tests {
         fn sector_count(&self) -> u64 {
             self.sectors.len() as u64
         }
+    }
+
+    #[test]
+    fn legacy_feature_allowlist_and_precedence() {
+        let mut sb = [0; SUPERBLOCK_SIZE];
+        sb[0x5c] = 0xff;
+        assert_eq!(check_legacy_features(&sb), Ok(())); // Revision zero.
+
+        sb[0x4c] = 1;
+        sb[0x5c] = 0x20; // dir_index still allows writes to linear directories.
+        sb[0x60] = 0x2;
+        sb[0x64] = 0x3;
+        assert_eq!(check_legacy_features(&sb), Ok(()));
+
+        for (offset, bit, reason) in [
+            (0x5c, 0x4, LegacyRefusal::HasJournal),
+            (0x60, 0x4, LegacyRefusal::Incompat(0x4)),
+            (0x60, 0x40, LegacyRefusal::Incompat(0x40)),
+            (0x60, 0x80, LegacyRefusal::Incompat(0x80)),
+            (0x60, 0x200, LegacyRefusal::Incompat(0x200)),
+            (0x60, 0x8000_0000, LegacyRefusal::Incompat(0x8000_0000)),
+            (0x64, 0x8, LegacyRefusal::RoCompat(0x8)),
+            (0x64, 0x20, LegacyRefusal::RoCompat(0x20)),
+            (0x64, 0x40, LegacyRefusal::RoCompat(0x40)),
+            (0x64, 0x400, LegacyRefusal::RoCompat(0x400)),
+            (0x64, 0x8000_0000, LegacyRefusal::RoCompat(0x8000_0000)),
+        ] {
+            let mut unsupported = sb;
+            let allowed = u32::from_le_bytes(sb[offset..offset + 4].try_into().unwrap());
+            unsupported[offset..offset + 4].copy_from_slice(&(allowed | bit).to_le_bytes());
+            assert_eq!(check_legacy_features(&unsupported), Err(reason));
+        }
+
+        sb[0x5c] = 0x0c;
+        sb[0x60..0x64].copy_from_slice(&0x242u32.to_le_bytes());
+        sb[0x64..0x68].copy_from_slice(&0x46bu32.to_le_bytes());
+        assert_eq!(check_legacy_features(&sb), Err(LegacyRefusal::HasJournal));
+        sb[0x5c] &= !0x4;
+        assert_eq!(
+            check_legacy_features(&sb),
+            Err(LegacyRefusal::Incompat(0x40))
+        );
+        sb[0x60] |= 0x4;
+        assert_eq!(
+            check_legacy_features(&sb),
+            Err(LegacyRefusal::Incompat(0x4))
+        );
+    }
+
+    #[test]
+    fn probe_and_mount_refuse_a_clean_journaled_volume() {
+        let mut disk = MemDisk::new(512);
+        format_ext2(&mut disk, 1, 511).unwrap();
+        let mbr = &mut disk.sectors[0];
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        mbr[450] = 0x83;
+        mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+        mbr[458..462].copy_from_slice(&511u32.to_le_bytes());
+        let LegacyProbe::Candidate(part) = probe_legacy_partition(&mut disk) else {
+            panic!("expected plain ext2 candidate");
+        };
+
+        disk.sectors[3][0x5c] = 0x4;
+        assert_eq!(
+            probe_legacy_partition(&mut disk),
+            LegacyProbe::Refused(part, LegacyRefusal::HasJournal)
+        );
+        disk.sectors.truncate(5); // No group descriptors are readable.
+        assert!(matches!(Ext2Fs::mount(disk, 1), Err(e) if e == -errno::EINVAL));
+    }
+
+    #[test]
+    fn indexed_directory_rejects_entry_mutations_before_writing() {
+        use std::{fs, io::Write, process::Command};
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let fixture = std::env::temp_dir().join(format!(
+            "hatos-ext2-htree-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&fixture).unwrap();
+        let _cleanup = Cleanup(fixture.clone());
+        let image = fixture.join("card.img");
+        let run = |tool: &str, args: &[&str], corrected: bool| {
+            let output = Command::new(tool)
+                .current_dir(&fixture)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() || (corrected && output.status.code() == Some(1)),
+                "{tool} {args:?}: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(
+            "mke2fs",
+            &[
+                "-q",
+                "-F",
+                "-t",
+                "ext2",
+                "-b",
+                "1024",
+                "-O",
+                "none,filetype,sparse_super,large_file,dir_index",
+                "card.img",
+                "4096",
+            ],
+            false,
+        );
+        fs::write(fixture.join("payload"), b"fixture").unwrap();
+        let mut commands = fs::File::create(fixture.join("populate")).unwrap();
+        writeln!(commands, "mkdir /indexed\nmkdir /indexed/empty").unwrap();
+        writeln!(
+            commands,
+            "write payload /outside\nwrite payload /indexed/file"
+        )
+        .unwrap();
+        for n in 0..200 {
+            writeln!(commands, "write payload /indexed/filler-{n:03}").unwrap();
+        }
+        drop(commands);
+        run("debugfs", &["-w", "-f", "populate", "card.img"], false);
+        run("e2fsck", &["-fyD", "card.img"], true);
+
+        let bytes = fs::read(&image).unwrap();
+        let (sectors, tail) = bytes.as_chunks::<SECTOR_SIZE>();
+        assert_eq!(tail, []);
+        let mut fs = Ext2Fs::mount(
+            MemDisk {
+                sectors: sectors.to_vec(),
+            },
+            0,
+        )
+        .unwrap();
+        let ino = fs.resolve_path("indexed").unwrap();
+        assert_ne!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        let before = fs.dev.sectors.clone();
+
+        for result in [
+            fs.create_file("indexed/new", true),
+            fs.mkdir("indexed/new"),
+            fs.symlink("indexed/link", "file"),
+            fs.unlink("indexed/file", false),
+            fs.unlink("indexed/empty", true),
+            fs.rename("indexed/file", "outside"),
+            fs.rename("outside", "indexed/file"),
+        ] {
+            assert_eq!(result, Err(-errno::EROFS));
+        }
+        assert_eq!(fs.dev.sectors, before);
+        assert_eq!(fs.list_dir("indexed").unwrap().len(), 202);
+        assert_eq!(fs.write_file("indexed/file", 0, b"x"), Ok(1));
+        fs.create_file("linear", true).unwrap();
+        assert_ne!(fs.read_inode(ino).unwrap().flags & EXT2_INDEX_FL, 0);
+        fs::write(&image, fs.dev.sectors.as_flattened()).unwrap();
+        run("e2fsck", &["-fn", "card.img"], false);
     }
 
     #[test]

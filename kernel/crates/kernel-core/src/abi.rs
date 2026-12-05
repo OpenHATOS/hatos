@@ -14,8 +14,10 @@ pub mod errno {
     pub const ENOMEM: i64 = 12;
     pub const EACCES: i64 = 13;
     pub const EFAULT: i64 = 14;
+    pub const ENOTBLK: i64 = 15;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
+    pub const EXDEV: i64 = 18;
     pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
@@ -25,21 +27,29 @@ pub mod errno {
     pub const EFBIG: i64 = 27;
     pub const ENOSPC: i64 = 28;
     pub const ESPIPE: i64 = 29;
+    pub const EROFS: i64 = 30;
     pub const EPIPE: i64 = 32;
+    pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
     pub const ELOOP: i64 = 40;
+    pub const EBADMSG: i64 = 74;
+    pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
+    pub const EOPNOTSUPP: i64 = 95;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
     pub const ECONNRESET: i64 = 104;
+    pub const ENOBUFS: i64 = 105;
     pub const EISCONN: i64 = 106;
     pub const ENOTCONN: i64 = 107;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECONNREFUSED: i64 = 111;
     pub const EINPROGRESS: i64 = 115;
+    pub const EUCLEAN: i64 = 117;
 }
 
 /// Linux `AArch64` (asm-generic) syscall numbers passed in register `x8`.
@@ -57,11 +67,14 @@ pub mod nr {
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
     pub const RENAMEAT: u64 = 38;
+    pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
+    pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
     pub const FTRUNCATE: u64 = 46;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
+    pub const CHROOT: u64 = 51;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
     pub const FCHOWNAT: u64 = 54;
@@ -86,6 +99,8 @@ pub mod nr {
     pub const SYNC: u64 = 81;
     pub const FSYNC: u64 = 82;
     pub const FDATASYNC: u64 = 83;
+    pub const UTIMENSAT: u64 = 88;
+    pub const SYNCFS: u64 = 267;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const WAITID: u64 = 95;
@@ -149,6 +164,8 @@ pub mod nr {
     pub const EXECVE: u64 = 221;
     pub const MMAP: u64 = 222;
     pub const FADVISE64: u64 = 223;
+    pub const SWAPON: u64 = 224;
+    pub const SWAPOFF: u64 = 225;
     pub const MPROTECT: u64 = 226;
     pub const MLOCK: u64 = 228;
     pub const MUNLOCK: u64 = 229;
@@ -215,8 +232,25 @@ pub mod open_flags {
     pub const O_TRUNC: u32 = 512;
     pub const O_APPEND: u32 = 1024;
     pub const O_NONBLOCK: u32 = 2048;
+    pub const O_DSYNC: u32 = 0x1000;
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
+    pub const O_PATH: u32 = 0x0020_0000;
+}
+
+/// Linux mount and unmount flags.
+pub mod mount_flags {
+    pub const MS_RDONLY: u64 = 1;
+    pub const MS_NOSUID: u64 = 2;
+    pub const MS_NODEV: u64 = 4;
+    pub const MS_NOEXEC: u64 = 8;
+    pub const MS_REMOUNT: u64 = 32;
+    pub const MS_NOATIME: u64 = 1024;
+    pub const MS_BIND: u64 = 4096;
+    pub const MS_MOVE: u64 = 8192;
+    pub const MS_REC: u64 = 16384;
+    pub const MNT_FORCE: u64 = 1;
+    pub const MNT_DETACH: u64 = 2;
 }
 
 /// POSIX file type mode bits (`S_IFMT` and friends).
@@ -226,15 +260,18 @@ pub mod file_mode {
     pub const S_IFLNK: u32 = 0o120_000;
     pub const S_IFREG: u32 = 0o100_000;
     pub const S_IFDIR: u32 = 0o040_000;
+    pub const S_IFBLK: u32 = 0o060_000;
     pub const S_IFCHR: u32 = 0o020_000;
     pub const S_IFIFO: u32 = 0o010_000;
 }
 
 /// `getdents64` `d_type` constants.
 pub mod d_type {
+    pub const DT_UNKNOWN: u8 = 0;
     pub const DT_FIFO: u8 = 1;
     pub const DT_CHR: u8 = 2;
     pub const DT_DIR: u8 = 4;
+    pub const DT_BLK: u8 = 6;
     pub const DT_REG: u8 = 8;
     pub const DT_LNK: u8 = 10;
     pub const DT_SOCK: u8 = 12;
@@ -279,6 +316,7 @@ pub mod sock {
 /// Process creation, signal, and `wait4` constants.
 pub mod proc {
     pub const CLONE_VM: u64 = 0x0000_0100;
+    pub const CLONE_FS: u64 = 0x0000_0200;
     pub const CLONE_VFORK: u64 = 0x0000_4000;
     pub const CLONE_THREAD: u64 = 0x0001_0000;
     pub const CLONE_SETTLS: u64 = 0x0008_0000;

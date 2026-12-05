@@ -1,0 +1,23 @@
+[package]
+name = "hatos-image"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+fatfs = "0.3"
+hatos-fsprobe = { path = "../hatos-fsprobe" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11"
+tempfile = "3"
+toml = "1.2"
+
+[dev-dependencies]
+# The data-layout parity test runs each manifest through the guest parser too.
+hatos-mount = { path = "../hatos-mount" }

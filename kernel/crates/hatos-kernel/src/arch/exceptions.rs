@@ -14,11 +14,15 @@ const EC_DATA_ABORT_LOWER: u64 = 0x24;
 /// Exception Class for Data Abort from same EL (EL1 `uaccess` writing to `CoW` user page).
 const EC_DATA_ABORT_SAME: u64 = 0x25;
 
-fn is_cow_write_abort(esr: u64, far: u64) -> bool {
-    let is_write = (esr & (1 << 6)) != 0;
-    let dfsc = esr & 0x3f;
-    // AArch64 permission fault levels 0..=3 are DFSC 0x0c..=0x0f; user VA < 0x80_0000_0000.
-    is_write && (0x0c..=0x0f).contains(&dfsc) && far < 0x0000_0080_0000_0000
+const EC_INSN_ABORT_LOWER: u64 = 0x20;
+
+fn retry_user_abort(frame: &TrapFrame, execute: bool) -> Result<bool, i64> {
+    let esr = frame.esr_el1;
+    if !kernel_core::pmap::retryable_abort(esr & 0x3f, frame.far_el1, arch::uaccess::USER_VA_LIMIT)
+    {
+        return Ok(false);
+    }
+    sched::handle_user_fault(frame.far_el1, !execute && esr & (1 << 6) != 0, execute)
 }
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
@@ -79,10 +83,7 @@ fn lookup_fixup(pc: usize) -> Option<usize> {
 #[unsafe(no_mangle)]
 extern "C" fn handle_el1_sync(frame: &mut TrapFrame) {
     let ec = (frame.esr_el1 >> 26) & 0x3f;
-    if ec == EC_DATA_ABORT_SAME
-        && is_cow_write_abort(frame.esr_el1, frame.far_el1)
-        && sched::handle_cow_fault(frame.far_el1)
-    {
+    if ec == EC_DATA_ABORT_SAME && retry_user_abort(frame, false) == Ok(true) {
         return;
     }
     let pc = usize::try_from(frame.elr_el1).unwrap_or(0);
@@ -119,11 +120,25 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         let _ = arch::irq_save_disable();
         return;
     }
-    if ec == EC_DATA_ABORT_LOWER
-        && is_cow_write_abort(frame.esr_el1, frame.far_el1)
-        && sched::handle_cow_fault(frame.far_el1)
-    {
-        return;
+    if matches!(ec, EC_DATA_ABORT_LOWER | EC_INSN_ABORT_LOWER) {
+        match retry_user_abort(frame, ec == EC_INSN_ABORT_LOWER) {
+            Ok(true) => return,
+            Err(error) => {
+                kprintln!(
+                    "HATOS-kernel: user page fault failed (pid {}, errno {})",
+                    sched::current_pid(),
+                    -error
+                );
+                // Allocation exhaustion is fatal to this process. Failed backing
+                // I/O is reported as SIGBUS, retaining references in sibling VMs.
+                sched::exit_group(if error == -kernel_core::abi::errno::ENOMEM {
+                    9
+                } else {
+                    7
+                });
+            }
+            Ok(false) => (),
+        }
     }
     kprintln!(
         "EL0 FAULT pid={} cpu={} ec={:#x} esr={:#x} far={:#x} elr={:#x} sp_el0={:#x}",

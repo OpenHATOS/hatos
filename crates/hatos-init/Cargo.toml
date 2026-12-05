@@ -11,6 +11,7 @@ publish = false
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 hatos-syslog = { path = "../hatos-syslog" }
 hatos-service = { path = "../hatos-service" }
+hatos-mount = { path = "../hatos-mount" }
 libc = "0.2"
 serde_json = "1"
 

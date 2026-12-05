@@ -37,7 +37,7 @@ pub fn search(directory: &Path, query: &str, limit: usize) -> Result<Vec<String>
         .fuzzy_search(&query, None, options)
         .items
         .into_iter()
-        .map(|item| item.relative_path(&picker))
+        .filter_map(|item| picker.file_relative_path(item))
         .collect())
 }
 

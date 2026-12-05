@@ -149,11 +149,33 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
     let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
-    let net_initrd = net::fetch_http_initramfs(&full_cmdline);
-    let initramfs_bytes = if let Some(ref downloaded) = net_initrd {
-        downloaded.as_slice()
-    } else if !INITRAMFS.is_empty() {
-        INITRAMFS
+    // Netboot downloads an unauthenticated initramfs that becomes PID 1's filesystem, so it is
+    // compiled in only when the build explicitly sets `HATOS_ALLOW_INSECURE_NETBOOT=1`.
+    let net_initrd = if netboot_allowed(option_env!("HATOS_ALLOW_INSECURE_NETBOOT")) {
+        net::fetch_http_initramfs(&full_cmdline)
+    } else {
+        if full_cmdline
+            .split_whitespace()
+            .any(|tok| tok.starts_with("hatos.net_initrd="))
+        {
+            kprintln!(
+                "netboot: ignored hatos.net_initrd (build lacks HATOS_ALLOW_INSECURE_NETBOOT=1)"
+            );
+        }
+        None
+    };
+    let prepared = net_initrd.as_deref().and_then(|bytes| {
+        if let Ok(root) = kernel_core::cpio::prepare_boot_archive(bytes, Some(64 * 1024 * 1024)) {
+            Some(root)
+        } else {
+            kprintln!("netboot: invalid or oversized initramfs, falling back to local image");
+            None
+        }
+    });
+    // Release the download before unpacking the local fallback.
+    drop(net_initrd);
+    let initramfs_bytes = if prepared.is_some() {
+        &[]
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
         kprintln!(
             "vfs: using external initrd at {:#x} ({} KiB)",
@@ -162,21 +184,28 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         );
         ext
     } else {
-        &[]
+        if !INITRAMFS.is_empty() {
+            kprintln!("vfs: using embedded boot initramfs");
+        }
+        INITRAMFS
     };
-    let entries = vfs::init(initramfs_bytes, &full_cmdline);
-    drop(net_initrd);
+    let entries = vfs::init(initramfs_bytes, &full_cmdline, prepared);
+    vfs::register_legacy_data();
     kprintln!("vfs: unpacked {} initramfs entries", entries);
 
     // Initialize onboard CYW43438 Wi-Fi after VFS unpacks `/lib/firmware/brcm/*`.
     drivers::cyw43::init();
-    net::attach_wlan0();
 
     sched::init(empty_ttbr0);
     sched::spawn_init("/init", &["/init"], &["PATH=/bin"]);
     sched::mark_ready();
     kprintln!("sched: starting PID 1 (/init)");
     sched::run_scheduler_loop(0)
+}
+
+/// True only when the build opted in to insecure (unauthenticated) HTTP netboot.
+fn netboot_allowed(flag: Option<&str>) -> bool {
+    matches!(flag, Some("1" | "true"))
 }
 
 fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {

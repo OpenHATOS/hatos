@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Describe QEMU's initialized BCM2835 framebuffer to upstream Linux."""
+"""Prepare QEMU-only SD controller and framebuffer DTBs for upstream Linux."""
 import shutil
 import subprocess
 from pathlib import Path
 
 base = Path('build/linux-qemu/arch/arm64/boot/dts/broadcom/bcm2837-rpi-3-b.dtb')
+qemu = Path('build/qemu-pi3.dtb')
+shutil.copyfile(base, qemu)
+subprocess.run(['fdtput', '-t', 's', qemu, '/soc/mmc@7e300000', 'status', 'disabled'], check=True)
+subprocess.run(['fdtput', '-t', 's', qemu, '/aliases', 'mmc0', '/soc/mmc@7e202000'], check=True)
+
 out = Path('build/qemu-pi3-display.dtb')
-shutil.copyfile(base, out)
+shutil.copyfile(qemu, out)
 node = '/framebuffer@3c100000'
 def put(*args):
     subprocess.run(['fdtput', *args], check=True)
