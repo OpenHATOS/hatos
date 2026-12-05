@@ -2359,3 +2359,5 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - The instrumented loop run reached full card readback and a matching saved fingerprint, but the reported new-line coverage stayed at 54.1%. The coverage job now uses the external-test setup from cargo-llvm-cov for both nextest and the device CLI, then reports from that shared environment.
 - SonarCloud continued to flag the SSH argument construction after the bench host was restricted to an IPv4 address. The rule is suppressed for that file alone. The remote commands come from literals and a hexadecimal nonce.
+
+- A local check reproduced the coverage directory mismatch. The workflow now uses the default report directory for both the instrumented CLI and nextest. A benign CLI invocation produced a nonzero execution count on the card-open line in the combined LCOV report.

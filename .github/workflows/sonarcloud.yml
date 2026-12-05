@@ -36,15 +36,13 @@ jobs:
           mkdir -p build/sonar
           cargo clippy --locked --workspace --all-targets --message-format=json > build/sonar/clippy-report.json || true
       - name: Generate coverage report
-        env:
-          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-target
         run: |
           mkdir -p build/sonar
           source <(cargo llvm-cov show-env --sh)
-          export CARGO_TARGET_DIR="$CARGO_LLVM_COV_TARGET_DIR"
+          cargo llvm-cov clean --workspace
           cargo nextest run --profile ci --workspace --locked
           cargo build --locked -p hatos-image
-          HATOS_FLASH_SELFTEST_BIN="$CARGO_TARGET_DIR/debug/hatos-image" bash scripts/sd-flash-selftest.sh
+          HATOS_FLASH_SELFTEST_BIN="$CARGO_LLVM_COV_TARGET_DIR/debug/hatos-image" bash scripts/sd-flash-selftest.sh
           cargo llvm-cov report --lcov --output-path build/sonar/lcov.info
       - uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
         env:
