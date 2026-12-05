@@ -82,9 +82,10 @@ From the repository root on the **host**:
 just gui
 ```
 
-This compiles the Rust workspace for ARM64 musl, packs the initramfs, builds the
-default bare-metal Rust kernel and standalone QEMU DTB, and opens a QEMU window.
-The window continues running after the command returns. You should see the
+This compiles the Rust workspace for ARM64 musl, builds the default bare-metal
+Rust kernel with its minimal initramfs, updates the SD image, and opens a QEMU
+window. Updating the image keeps the data partition. The window continues
+running after the command returns. You should see the
 scrollable Applications grid. Click Console, type `help`, and press Enter. Press
 Super/Windows (or click Apps) to return and launch another app. See the
 [launcher guide](launcher.md).

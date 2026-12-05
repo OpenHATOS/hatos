@@ -52,6 +52,28 @@ that no build is still running. Rebuild; if object/archive corruption persists,
 remove or move aside only the generated `build/linux-qemu` tree and build again.
 Do not delete `linux/` or your source changes to repair generated output.
 
+## SD image, recovery console, and storage warnings
+
+If the host reports a generation mismatch, build the image for the kernel you
+intend to boot with `just sd-image-rust` or `just sd-image-linux`. If the image
+is in use, stop the guest before retrying. If the image changed while locking,
+let the other writer finish and retry. Image updates preserve partition 4. A
+layout mismatch may require backing up the data and recreating the image with
+`just sd-reset`, which erases the data partition.
+
+`starting recovery` means PID 1 is still in the boot initramfs. Read the preceding
+reason for a missing root or failed preflight. Preflight names the missing or
+invalid boot-critical file or service. Look on serial for Rust and for headless
+Linux. The Linux graphical QEMU recipe uses the emulated display (`tty1`).
+
+If the guest reached the SD root but the launcher shows a storage warning,
+run `hatosctl logs storage.service` in the guest. A pending journal normally
+replays on boot. Recorded filesystem errors and superblock checksum mismatches
+require an offline repair. Shut down the guest, then run `just sd-fsck-check`
+to inspect p4 or `just sd-fsck` to repair it. `just sd-fsck-rollback` restores the
+image saved by the previous repair. The Rust kernel skips the optional FAT
+mount at `/boot`. See [SD storage](storage.md).
+
 ## GUI will not open
 
 Check that the host has a graphical session and QEMU supports GTK:
@@ -66,9 +88,10 @@ renderer without opening a host window.
 
 Run `just gui` to build and replace this checkout’s GUI VM. The restart script
 checks that the process listed in `build/qemu-gui.pid` is QEMU and has that
-file open before sending SIGTERM. It waits up to ten seconds for QEMU to exit.
-If the PID-file lock or SSH port still conflicts, check for another QEMU
-instance using the file or port.
+file open. It tries `hatosctl poweroff` over SSH first. If the verified VM
+remains up, the script sends SIGTERM and waits up to ten seconds for QEMU to
+exit. If the PID-file lock or SSH port still conflicts, check for another
+QEMU instance using the file or port.
 
 ## Blank framebuffer or compositor restart loop
 

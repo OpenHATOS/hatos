@@ -2379,3 +2379,15 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - Extended `just smoke-sdroot-interchange` to five boots. Linux created and removed a 300-entry directory, fsynced a file, and was hard-stopped. The pinned fallback omits the dirty writeback sysctls. With its configured timing the fixture left one committed transaction and the fsynced file was absent from the home directory.
 - The handoff preserved p4 byte for byte. Rust recovered the file, confirmed the directory remained deleted, then fsynced its own file before a hard stop. The final Linux boot verified all four files and powered off cleanly. `e2fsck -fn` returned 0.
+
+### 2026-12-04 — Both kernels recovered from malformed roots and refused damaged data
+
+- `just smoke-sdroot-faults` passed on Rust and Linux. Each kernel refused p4 with recorded errors, a torn primary superblock, or a filesystem larger than its partition. The read-only SD root, tmpfs, serial console, and SSH remained available. The test checks repair details in the storage service's captured stdout, where PID 1 records them.
+- The FAT-only probe still matched the boot generation with p4 torn. Offline repair restored a writable data mount and preserved the saved file in both repairable cases. The oversized case used a reset of the disposable fixture. All final read-only e2fsck checks returned 0.
+- `just smoke-sdroot-preflight` passed on both kernels. A missing init, malformed console unit, and truncated console executable each stopped the handoff before the root switch. The embedded initramfs reported the failing file, answered a serial command, and shut down.
+- `just check` passed. Updated the command and troubleshooting guides with the recovery consoles, repair workflow, and SSH-first GUI shutdown. These checks used QEMU images.
+
+### 2026-12-04 — Tracked the remaining SD-root platform limits
+
+- Opened #69 for mounting vfat at `/boot` on Rust, #70 for framebuffer text recovery, #71 for firmware sourcing in published images, and #72 for the Rust userland compatibility plan. The README links to the four issues.
+- The local flash self-test built its disposable image and stopped at `sudo losetup` because the host requires a password. The GitHub Actions loop-device run is the block-device verification path for this checkout.

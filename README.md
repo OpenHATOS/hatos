@@ -142,6 +142,9 @@ partition. The default image is `build/hatos-sd.img`. Use `just sd-image-linux`
 and `just boot-linux` to boot the same image with the upstream Linux kernel.
 See the [storage guide](docs/storage.md) for recovery and maintenance.
 
+`just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
+`just smoke-sdroot-preflight` checks the initramfs recovery console with incomplete or invalid SD roots.
+
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
@@ -329,7 +332,9 @@ desktop distribution.
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
-- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root in QEMU and can run a graphical session with storage unavailable. The Rust SD smokes use the minimal boot archive and verify the serial recovery console. Both standard launch paths use an embedded minimal boot archive. Pi firmware staging is available through `just sd-image-pi`. The guarded SD flash recipes are available. The physical Pi SD-root boot still needs bench verification.
+- The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
+- `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing is available, and physical Pi SD-root boot still needs bench verification. [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
+- The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`. [Userland compatibility plan](https://github.com/kerryhatcher/hatos/issues/72)
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
 - The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))

@@ -87,6 +87,14 @@ smoke-sdroot-interchange:
 
 alias smoke-sd-journal-interchange := smoke-sdroot-interchange
 
+# Exercise damaged data partitions and recovery on the selected kernel.
+smoke-sdroot-faults:
+    python3 scripts/smoke-sd-launch.py --storage-faults "{{kernel}}"
+
+# Boot malformed SD roots and verify the initramfs recovery console.
+smoke-sdroot-preflight:
+    python3 scripts/smoke-sd-launch.py --root-preflight "{{kernel}}"
+
 # Export host-rendered UI frames for side-by-side visual inspection.
 ui-snapshots:
     cargo nextest run -p hatos-ui --run-ignored only snapshots

@@ -8,14 +8,17 @@ import socket
 import subprocess
 import tempfile
 
-from hatos_launch import IMAGE_TOOL
+from hatos_launch import IMAGE_TOOL, artifacts as kernel_artifacts
 from rust_smoke_common import read_until
 from smoke_common import ssh_base, wait_ready
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def boot(recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=False):
+def boot(
+    recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=False,
+    required_boot_lines=(), recovery_detail=None,
+):
     generation = subprocess.check_output(
         [*IMAGE_TOOL, "probe", "--p1-only", "--image", env["HATOS_SD_IMAGE"]],
         cwd=ROOT, timeout=30,
@@ -35,7 +38,15 @@ def boot(recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=Fals
     ) as guest:
         log = bytearray()
         try:
-            read_until(guest, log, b"HATOS PID 1 running from switched root", timeout=180)
+            switched = b"HATOS PID 1 running from switched root"
+            if recovery_detail is None:
+                read_until(guest, log, switched, timeout=180)
+            else:
+                recovery_end = b"; starting recovery"
+                read_until(guest, log, recovery_end, timeout=180)
+                _, prefix, reason = log.partition(recovery_end)[0].rpartition(b"HATOS root ")
+                if not prefix or b"Preflight:" not in reason or recovery_detail not in reason:
+                    raise RuntimeError(f"unexpected recovery reason: {reason!r}")
             if b"HATOS generation " + generation + b"\r\n" not in log:
                 raise RuntimeError(f"{kernel} did not report the generation from the SD image")
             if kernel == "rust" and b"vfs: using embedded boot initramfs" not in log:
@@ -43,6 +54,8 @@ def boot(recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=Fals
             read_until(guest, log, b"hatos> ", timeout=40)
             if power_cut and kernel == "rust":
                 read_until(guest, log, b"mmcblk0p4: deferring checkpoints for recovery test", timeout=20)
+            for marker in required_boot_lines:
+                read_until(guest, log, marker, timeout=30)
             if setup is not None:
                 setup(guest)
             for command, marker in commands:
@@ -65,11 +78,16 @@ def boot(recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=Fals
                 return
             guest.stdin.write(b"/bin/hatosctl poweroff\n")
             guest.stdin.flush()
-            read_until(guest, log, b"HATOS storage teardown (userspace): clean", timeout=40)
+            if recovery_detail is None:
+                read_until(guest, log, b"HATOS storage teardown (userspace): clean", timeout=40)
+            else:
+                read_until(guest, log, b"HATOS system shutdown complete", timeout=40)
             marker = b"HATOS-kernel: powering off" if kernel == "rust" else b"reboot: Power down"
             read_until(guest, log, marker, timeout=25)
             if guest.wait(timeout=15):
                 raise RuntimeError(f"just {recipe}: QEMU did not exit cleanly")
+            if recovery_detail is not None and switched in log:
+                raise RuntimeError(f"{kernel} switched to the invalid SD root")
         except BaseException:
             artifacts.mkdir(parents=True, exist_ok=True)
             (artifacts / f"{recipe}.log").write_bytes(log)
@@ -79,7 +97,138 @@ def boot(recipe, kernel, commands, env, artifacts, *, setup=None, power_cut=Fals
             if guest.poll() is None:
                 os.killpg(guest.pid, signal.SIGKILL)
                 guest.wait()
-    print(f"PASS: just {recipe} reached the {kernel} SD root and powered off", flush=True)
+    environment = "SD root" if recovery_detail is None else "initramfs recovery console"
+    print(f"PASS: just {recipe} reached the {kernel} {environment} and powered off", flush=True)
+
+
+def guest_shell(guest, env):
+    base = [*ssh_base(env["HATOS_SSH_PORT"], ROOT / "build/ssh"), "hatos@127.0.0.1"]
+
+    def ssh(command):
+        return subprocess.run([*base, command], cwd=ROOT, capture_output=True, text=True, timeout=45)
+
+    wait_ready(guest, ssh)
+
+    def checked(command):
+        result = ssh(command)
+        if result.returncode:
+            raise RuntimeError(f"{command}: {result.stderr}")
+        return result.stdout
+
+    return checked
+
+
+def storage_faults(kernel, image, env, artifacts, run):
+    recipe = "boot-rust-kernel" if kernel == "rust" else "boot-linux"
+    persistent = ("/data", "/home", "/var", "/usr/local", "/etc/local")
+    token = "sd-faults-before-repair"
+    marker = "/root/.hatos-sd-faults"
+
+    def tool(*arguments, check=True):
+        return subprocess.run([*IMAGE_TOOL, *arguments, "--image", image], cwd=ROOT,
+                              capture_output=True, check=check, text=True, timeout=120)
+
+    def mountinfo(shell):
+        return {row[4]: row for line in shell("/bin/cat /proc/self/mountinfo").splitlines()
+                if len(row := line.split()) >= 6}
+
+    def healthy(guest, *, write=False):
+        shell = guest_shell(guest, env)
+        mounts = mountinfo(shell)
+        for path in persistent:
+            row = mounts.get(path)
+            if row is None or row[2] != "179:4" or "rw" not in row[5].split(","):
+                raise RuntimeError(f"{path} is not writable on p4: {row}")
+        if write:
+            shell(f"/bin/printf %s {token} > {marker}")
+        elif shell(f"/bin/cat {marker}") != token:
+            raise RuntimeError("repair lost the persistent marker")
+
+    def degraded(guest, diagnosis):
+        shell = guest_shell(guest, env)
+        journal = shell("/bin/hatosctl logs storage.service --stream stdout")
+        if diagnosis not in journal:
+            raise RuntimeError(f"storage.service did not report {diagnosis!r}: {journal!r}")
+        mounts = mountinfo(shell)
+        if any(path in mounts for path in persistent):
+            raise RuntimeError("a damaged p4 is still mounted")
+        root = mounts.get("/")
+        tmp = mounts.get("/tmp")
+        if root is None or root[2] != "179:2" or "ro" not in root[5].split(","):
+            raise RuntimeError("degraded boot lost the read-only SD root")
+        if tmp is None or tmp[tmp.index("-") + 1] != "tmpfs":
+            raise RuntimeError("degraded boot lost its temporary filesystem")
+        if "storage.service" not in shell("/bin/cat /run/hatos/degraded"):
+            raise RuntimeError("degraded status did not name storage.service")
+
+    run(f"sd-image-{kernel}")
+    boot(recipe, kernel, [], env, artifacts / "initial", setup=lambda guest: healthy(guest, write=True))
+    generation = tool("probe", "--p1-only").stdout
+    for flag, diagnosis, repairable in (
+        ("--error-state", "errors recorded; run just sd-fsck", True),
+        ("--tear-superblock", "superblock checksum mismatch; run just sd-fsck", True),
+        ("--grow-blocks", "is larger than its partition", False),
+    ):
+        tool("corrupt-for-test", "--part", "4", flag)
+        if flag == "--tear-superblock":
+            probe = tool("probe", check=False)
+            if probe.returncode == 0 or "checksum" not in probe.stderr:
+                raise RuntimeError(f"full probe failed to diagnose torn superblock: {probe}")
+            if tool("probe", "--p1-only").stdout != generation:
+                raise RuntimeError("tearing p4 changed the FAT generation")
+        boot(
+            recipe, kernel, [(b"/bin/echo SD-FAULT  CONSOLE-READY", b"SD-FAULT CONSOLE-READY\r\n")],
+            env, artifacts / flag[2:], setup=lambda guest: degraded(guest, diagnosis),
+            required_boot_lines=(b"storage.service failed; console.target continues degraded",),
+        )
+        print(f"PASS [{kernel}]: {flag} left the console running without p4", flush=True)
+        if repairable:
+            run("sd-fsck")
+            boot(recipe, kernel, [], env, artifacts / f"{flag[2:]}-repair", setup=healthy)
+            run("sd-fsck-check")
+            print(f"PASS [{kernel}]: {flag} repaired and the marker survived", flush=True)
+        else:
+            run("sd-reset")
+            run("sd-fsck-check")
+
+
+def root_preflight(kernel, image, env, artifacts, run):
+    run(f"sd-image-{kernel}")
+    directory, binary, dtb = kernel_artifacts(kernel)
+    source = (directory / "rootfs.list").read_text().splitlines()
+    root_list = image.with_name("rootfs.list")
+    invalid_file = image.with_name("invalid-entry")
+    recipe = "boot-rust-kernel" if kernel == "rust" else "boot-linux"
+    reply = (b"/bin/echo SD-PREFLIGHT  RECOVERY", b"SD-PREFLIGHT RECOVERY\r\n")
+
+    for name, path, replacement, reason in (
+        ("missing-init", "/sbin/init", None, b"sbin/init"),
+        ("invalid-unit", "/etc/hatos/units/console.service", b"[service\n", b"console.service"),
+        ("truncated-console", "/usr/bin/hatos-console", b"\x7fELF", b"/bin/hatos-console"),
+    ):
+        manifest = []
+        found = 0
+        for line in source:
+            fields = line.split()
+            if len(fields) < 2 or fields[1] != path:
+                manifest.append(line)
+                continue
+            found += 1
+            if replacement is not None:
+                invalid_file.write_bytes(replacement)
+                fields[2] = str(invalid_file)
+                manifest.append(" ".join(fields))
+        if found != 1:
+            raise RuntimeError(f"expected one root manifest entry for {path}, found {found}")
+        root_list.write_text("\n".join(manifest) + "\n")
+        subprocess.run([
+            *IMAGE_TOOL, "build", "--image", image, "--rootfs-list", root_list,
+            "--data-layout", "config/data-layout", "--boot", f"Image={binary}",
+            "--boot", f"raspi3b.dtb={dtb}", "--boot", f"generation={directory / 'generation'}",
+            "--boot", "cmdline.txt=config/cmdline.txt",
+        ], cwd=ROOT, check=True, timeout=120)
+        boot(recipe, kernel, [reply], env, artifacts / name, recovery_detail=reason)
+        print(f"PASS [{kernel}]: {name} was refused before switching root", flush=True)
 
 
 def journal_interchange(image, env, artifacts, run):
@@ -96,24 +245,8 @@ def journal_interchange(image, env, artifacts, run):
     def digest(path):
         return subprocess.check_output(["openssl", "dgst", "-sha256", path], cwd=ROOT).split()[-1]
 
-    def guest_shell(guest):
-        base = [*ssh_base(env["HATOS_SSH_PORT"], ROOT / "build/ssh"), "hatos@127.0.0.1"]
-
-        def ssh(command):
-            return subprocess.run([*base, command], cwd=ROOT, capture_output=True, text=True, timeout=45)
-
-        wait_ready(guest, ssh)
-
-        def checked(command):
-            result = ssh(command)
-            if result.returncode:
-                raise RuntimeError(f"{command}: {result.stderr}")
-            return result.stdout
-
-        return checked
-
     def write_from_linux(guest):
-        shell = guest_shell(guest)
+        shell = guest_shell(guest, env)
         sizes = shell(
             "/bin/printf '%4096s' a | /bin/tr ' ' a > /root/jx; "
             "/bin/printf '%4096s' b | /bin/tr ' ' b > /root/jy; "
@@ -123,7 +256,7 @@ def journal_interchange(image, env, artifacts, run):
             raise RuntimeError(f"Linux could not write the journal fixture: {sizes}")
 
     def verify_from_rust(guest):
-        shell = guest_shell(guest)
+        shell = guest_shell(guest, env)
         for file, contents in (("jx", "A" * 4096), ("jy", "b" * 4096)):
             result = shell(f"/bin/cat /root/{file}")
             if result != contents:
@@ -179,7 +312,7 @@ def journal_interchange(image, env, artifacts, run):
             raise RuntimeError(f"could not create and fsync /root/{file}")
 
     def crash_from_linux(guest):
-        shell = guest_shell(guest)
+        shell = guest_shell(guest, env)
         shell(
             "set -e; "
             "if /bin/test -w /proc/sys/vm/dirty_expire_centisecs; then "
@@ -193,14 +326,14 @@ def journal_interchange(image, env, artifacts, run):
         write_durable(shell, "jl")
 
     def create_on_rust(guest):
-        shell = guest_shell(guest)
+        shell = guest_shell(guest, env)
         if shell("/bin/cat /root/jl") != durable_payload:
             raise RuntimeError("Rust did not see the file fsynced by the hard-stopped Linux guest")
         shell("/bin/test ! -e /root/rv")
         write_durable(shell, "jr")
 
     def verify_from_linux(guest):
-        shell = guest_shell(guest)
+        shell = guest_shell(guest, env)
         expected = {"jx": "A" * 4096, "jy": "b" * 4096, "jl": durable_payload, "jr": durable_payload}
         for file, contents in expected.items():
             if shell(f"/bin/cat /root/{file}") != contents:
@@ -251,7 +384,10 @@ def journal_interchange(image, env, artifacts, run):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--journal-interchange", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--journal-interchange", action="store_true")
+    mode.add_argument("--storage-faults", choices=("rust", "linux"))
+    mode.add_argument("--root-preflight", choices=("rust", "linux"))
     args = parser.parse_args()
     fixtures = ROOT / "build/fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
@@ -262,13 +398,21 @@ def main():
             reserve.bind(("127.0.0.1", 0))
             port = reserve.getsockname()[1]
         env = {**os.environ, "HATOS_SD_IMAGE": str(directory / "card.img"),
-               "HATOS_SSH_PORT": str(port), "HATOS_KERNEL": "rust"}
+               "HATOS_SSH_PORT": str(port), "HATOS_KERNEL": args.storage_faults or args.root_preflight or "rust"}
 
         def run(recipe):
             subprocess.run(["just", recipe], cwd=ROOT, env=env, check=True, timeout=900)
 
         if args.journal_interchange:
             journal_interchange(directory / "card.img", env, artifacts, run)
+            return
+
+        if args.storage_faults:
+            storage_faults(args.storage_faults, directory / "card.img", env, artifacts, run)
+            return
+
+        if args.root_preflight:
+            root_preflight(args.root_preflight, directory / "card.img", env, artifacts, run)
             return
 
         home = b"/home/sd-recipe-marker"
