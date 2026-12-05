@@ -296,3 +296,9 @@ that environment, so no test changes its own environment.
   over that build. Only a pending publication is refused (see Safety rules).
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.
+
+Physical-card support is under development. The Linux inspection code reads
+the media identity and geometry through an open device descriptor. Before a
+writer can use it, the card must match its approved fingerprint and have no
+mounts, swap users or kernel holders. The current CLI builds and maintains
+image files.

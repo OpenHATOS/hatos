@@ -7,6 +7,11 @@
 //! one atomic `rename(2)`. It shells out to `e2fsprogs` (`mke2fs`, `debugfs`,
 //! `e2fsck`) and is excluded from guest builds.
 
+#[cfg(target_os = "linux")]
+pub mod card;
+pub mod card_fingerprint;
+#[cfg(target_os = "linux")]
+pub mod card_sys;
 pub mod cli;
 pub mod debugfs_script;
 pub mod ext4;

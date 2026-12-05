@@ -2316,3 +2316,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - `just smoke-rust-sd` checked all four persistent paths after a QEMU hard stop, an image rebuild, and guest reboot. The Rust launcher displayed its storage warning while running without the data partition. A separate boot opened an interactive recovery console from the minimal archive without an SD root.
 - The Linux SD persistence and handoff smokes passed. The four paths survived hard stop, rebuild and reboot. The graphical session and SSH remained available with the wrong data label. A Linux boot using only the embedded archive and an invalid root label opened a serial recovery console and executed `/bin/echo`.
 - `just check-no-c` passed for the guest crates and both crates.io guest tools.
+
+### 2026-12-04 — Physical-card identity and usage checks
+
+- Added descriptor-based Linux media checks for device number, disk sequence, size, and logical sector size. The card fingerprint includes the MBR layout, FAT volume ID and filesystem UUIDs. A test changes only the FAT ID and verifies that the same-size replacement is refused.
+- Added sysfs checks for removable USB and MMC devices, partitions and holders, and checks for mounts, swap and system disks. A regular-file fixture confirmed that an exclusive read/write open can read back through the same descriptor it wrote through. Clippy passed and all 180 tests for the two host image crates passed.
+- A read-only inventory showed the designated 31,914,983,424-byte USB card with 512-byte sectors and a mounted HATOS volume at `/run/media/kwhatcher/HATOS`. Its volume ID was 3030-CF8A. There was no physical write or unmount. The flash command, the durable fingerprint record, and physical boot verification remain to be wired up.
