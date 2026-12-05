@@ -404,6 +404,8 @@ include:
   after interrupted commits. The running kernel still exposes ext4 as
   read-only. Rename, unlink, truncate, orphan cleanup, and VFS integration
   remain pending.
+  If a sector write fails during ordered file or symlink data output, the
+  mount refuses later mutations and sync reports the device error.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
