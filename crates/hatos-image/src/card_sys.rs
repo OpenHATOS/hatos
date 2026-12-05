@@ -136,15 +136,15 @@ fn device_number(metadata: &fs::Metadata) -> io::Result<DeviceNumber> {
     Ok(DeviceNumber(libc::major(rdev), libc::minor(rdev)))
 }
 
-/// Open the one read/write descriptor used for both a flash and its readback.
+/// Claim the block device exclusively for a flash or read-only recovery.
 /// The caller must validate its device identity before writing through it.
 ///
 /// # Errors
 /// Returns the open error, including a busy block device.
-pub fn open_exclusive(path: &Path) -> io::Result<File> {
+pub fn open_exclusive(path: &Path, write: bool) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(write)
         .custom_flags(libc::O_EXCL | libc::O_CLOEXEC)
         .open(path)
 }
@@ -232,23 +232,31 @@ pub fn sys_disk(device: DeviceNumber) -> io::Result<SysDisk> {
 }
 
 pub(crate) fn device_description(disk: &SysDisk) -> io::Result<[Option<String>; 3]> {
-    fn attr(path: &Path, name: &str) -> io::Result<Option<String>> {
-        for ancestor in path.ancestors() {
-            for folder in [ancestor.join("device"), ancestor.to_path_buf()] {
-                match fs::read_to_string(folder.join(name)) {
-                    Ok(value) => return Ok(Some(value.trim().to_owned())),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+    let read = |path: &Path| fs::read_to_string(path);
+    Ok([
+        description_attribute(&disk.path, "vendor", read)?,
+        description_attribute(&disk.path, "model", read)?,
+        description_attribute(&disk.path, "serial", read)?,
+    ])
+}
+
+fn description_attribute(
+    path: &Path,
+    name: &str,
+    read: impl Fn(&Path) -> io::Result<String>,
+) -> io::Result<Option<String>> {
+    for ancestor in path.ancestors() {
+        for folder in [ancestor.join("device"), ancestor.to_path_buf()] {
+            match read(&folder.join(name)) {
+                Ok(value) => return Ok(Some(value.trim().to_owned())),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // SCSI readers can expose a serial attribute without a serial value.
+                Err(error) if name == "serial" && error.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(error) => return Err(error),
             }
         }
-        Ok(None)
     }
-    Ok([
-        attr(&disk.path, "vendor")?,
-        attr(&disk.path, "model")?,
-        attr(&disk.path, "serial")?,
-    ])
+    Ok(None)
 }
 
 fn sys_holders(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -508,16 +516,8 @@ pub fn refresh_partitions(file: &File) -> io::Result<()> {
     for attempt in 0..5 {
         // SAFETY: BLKRRPART only uses the open block descriptor.
         if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 95)) } >= 0 {
-            let status = std::process::Command::new("udevadm")
-                .args(["settle", "--timeout=30"])
-                .status()?;
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(
-                    "udev did not settle after partition refresh",
-                ))
-            };
+            // Readback uses this descriptor and does not need udev's device nodes.
+            return Ok(());
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EBUSY) || attempt == 4 {
@@ -548,6 +548,39 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_scsi_serial_falls_back_to_the_usb_serial() {
+        let disk = Path::new("/sys/usb/scsi/block/sdc");
+        let read = |path: &Path| match path.to_str().unwrap() {
+            "/sys/usb/scsi/block/sdc/device/serial" => {
+                Err(io::Error::from_raw_os_error(libc::ENXIO))
+            }
+            "/sys/usb/serial" => Ok("reader-123\n".into()),
+            _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+        };
+        assert_eq!(
+            description_attribute(disk, "serial", read)
+                .unwrap()
+                .as_deref(),
+            Some("reader-123")
+        );
+        assert!(
+            description_attribute(disk, "serial", |_| Err(io::Error::from_raw_os_error(
+                libc::ENXIO
+            )))
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            description_attribute(disk, "serial", |_| Err(io::Error::from_raw_os_error(
+                libc::EIO
+            )))
+            .unwrap_err()
+            .raw_os_error(),
+            Some(libc::EIO)
+        );
+    }
+
+    #[test]
     fn parses_mounts_by_device_number_and_unescapes_paths() {
         let text = br"33 22 8:17 / /run/media/HATOS\040SD rw - vfat /dev/sdb1 rw";
         assert_eq!(
@@ -562,11 +595,22 @@ mod tests {
         use std::os::unix::fs::FileExt;
 
         let fixture = tempfile::NamedTempFile::new().unwrap();
-        let handle = open_exclusive(fixture.path()).unwrap();
+        let handle = open_exclusive(fixture.path(), true).unwrap();
         handle.write_all_at(b"readback", 512).unwrap();
         let mut block = [0; 8];
         handle.read_exact_at(&mut block, 512).unwrap();
         assert_eq!(&block, b"readback");
+
+        let reader = open_exclusive(fixture.path(), false).unwrap();
+        reader.read_exact_at(&mut block, 512).unwrap();
+        assert_eq!(&block, b"readback");
+        assert_eq!(
+            reader
+                .write_all_at(b"changed!", 512)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
     }
 
     #[test]

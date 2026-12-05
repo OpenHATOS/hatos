@@ -301,11 +301,16 @@ that environment, so no test changes its own environment.
 
 `flash-plan` inspects a whole removable device through its by-id path and
 prints a token only when the fingerprint matches and the device is unused.
+Reader serial numbers are optional descriptive metadata.
 `flash` repeats these checks through its exclusive read/write descriptor,
 writes the Pi image, verifies it, and publishes the fingerprint record.
 `verify-card` checks the fingerprint, generation, and filesystems on a
 released card. Add `--full` to compare the written range with the source
 image byte for byte, allowing the recorded MBR disk identifier.
+`recover-card` resumes readback after an interrupted first flash when the card
+is still attached and unmounted. It requires the original plan token and source
+image. It opens the card exclusively for reading and saves the fingerprint
+after a full byte comparison and filesystem checks.
 
 Use the repo's [storage guide](../../docs/storage.md) for `just` recipes,
 record locations, and first-flash fingerprint syntax.

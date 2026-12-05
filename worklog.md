@@ -2443,6 +2443,18 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
 - Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
 - The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.
+
+### 2026-12-04 — Physical flash plan reached a reader with no SCSI serial
+
+- The Generic USB reader exposed the designated 31,914,983,424-byte card with FAT volume ID `3030-CF8A` and no mounts. The privileged flash plan reached the matched fingerprint but stopped while reading optional descriptive metadata. Its SCSI serial attribute existed and returned `ENXIO`. No token was issued.
+- The diagnostic now continues looking for the parent USB serial when the SCSI serial is unavailable. The media fingerprint, disk sequence, mount checks, and write verification still govern the flash.
+- The release CLI built successfully. All 171 image tests passed through nextest, and the full workspace `just check` passed. The plain concurrent libtest run hit fixture lock conflicts, so verification used the repository's process-isolated nextest runner.
+
+### 2026-12-04 — Physical card write reached 100% before a host udev timeout
+
+- The first guarded write to the 31,914,983,424-byte target completed its data transfer. Linux refreshed the partition table and exposed the expected FAT boot, ext4 root, swap, and ext4 data partitions. The host-wide udev queue timed out after that refresh, so the command exited before verifying the card or publishing its fingerprint. The card stayed unmounted with disk sequence 152.
+- The guarded writer now starts descriptor readback when the kernel partition refresh succeeds. For an interrupted first flash, the new `recover-card` command claims the original attachment exclusively for reading and requires a full comparison against the original image and filesystem checks before publishing the fingerprint.
+- The release build, all 171 image tests, and `just check` passed. The loop-device CI exercise covers bad tokens, a changed byte, and the recovered record.
 ### 2026-12-04 — hatos-logd forwards logs to OpenObserve
 
 - Added `crates/hatos-logd/src/forward.rs`: after each batch commits to SQLite, a bounded queue hands it to a sender thread that posts JSON to `/api/default/hatos_logs/_json` with the OpenObserve credentials. Failures drop the batch and log once per streak; ingestion never waits. `_timestamp` is receive time because guest clocks (a stale Pi) can be wrong.

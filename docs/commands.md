@@ -19,6 +19,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
