@@ -146,9 +146,12 @@ def qemu_command(kernel, image, token, port, graphical, pidfile, *, defer_checkp
         cmdline += f" hatos.journal_forward={address} hatos.clock_unix={int(time.time())}"
     if not defer_checkpoint:
         # Development telemetry: empty when OpenObserve is not installed or HATOS_OTEL=off.
+        if kernel not in ("rust", "linux") or not 0 < int(port) < 65536:
+            raise ValueError("telemetry arguments need the rust or linux kernel and a TCP port")
         otel = subprocess.run(
-            ("bash", str(ROOT / "scripts/otel-env.sh"), "qemu", str(port)),
-            check=True, capture_output=True, text=True, env={**os.environ, "HATOS_KERNEL": kernel},
+            ("bash", str(ROOT / "scripts/otel-env.sh"), "qemu", str(int(port))),
+            check=True, capture_output=True, text=True,
+            env={**os.environ, "HATOS_KERNEL": "rust" if kernel == "rust" else "linux"},
         ).stdout.strip()
         if otel:
             cmdline += f" {otel}"
