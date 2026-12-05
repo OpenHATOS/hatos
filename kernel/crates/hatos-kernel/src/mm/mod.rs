@@ -4,6 +4,7 @@
     reason = "Direct physical-to-virtual mapping, zeroing raw frames, and GlobalAlloc require unsafe"
 )]
 
+pub mod swap;
 pub mod vm;
 
 use crate::sync::IrqSpinLock;
@@ -16,7 +17,7 @@ use core::{
 use kernel_core::{
     dtb::PhysRange,
     frame::{FrameAllocator, PAGE_SIZE},
-    oom::{PageCache, SwapSlots},
+    oom::PageCache,
 };
 use linked_list_allocator::Heap;
 
@@ -32,7 +33,6 @@ const MAX_REF_FRAMES: usize = 262_144;
 static FRAME_ALLOCATOR: IrqSpinLock<FrameAllocator> = IrqSpinLock::new(FrameAllocator::new());
 static FRAME_REFS: [AtomicU16; MAX_REF_FRAMES] = [const { AtomicU16::new(0) }; MAX_REF_FRAMES];
 static PAGE_CACHE: IrqSpinLock<PageCache> = IrqSpinLock::new(PageCache::new());
-static SWAP_SLOTS: IrqSpinLock<SwapSlots> = IrqSpinLock::new(SwapSlots::new());
 static OOM_KILLS: AtomicU64 = AtomicU64::new(0);
 
 struct KernelHeap(IrqSpinLock<Heap>);
@@ -99,12 +99,14 @@ pub fn init(memory: &[PhysRange], reserved: &[PhysRange]) {
 /// Allocate one 4 KiB physical frame with reference count `1` and zero its contents.
 #[must_use]
 pub fn alloc_zeroed_frame() -> Option<u64> {
-    let pa = if let Some(p) = FRAME_ALLOCATOR.lock().alloc_frame() {
-        p
-    } else {
+    try_alloc_zeroed_frame().or_else(|| {
         let _ = try_reclaim_or_oom();
-        FRAME_ALLOCATOR.lock().alloc_frame()?
-    };
+        try_alloc_zeroed_frame()
+    })
+}
+
+fn try_alloc_zeroed_frame() -> Option<u64> {
+    let pa = FRAME_ALLOCATOR.lock().alloc_frame()?;
     if let Ok(idx) = usize::try_from(pa / PAGE_SIZE as u64)
         && idx < MAX_REF_FRAMES
     {
@@ -116,6 +118,16 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
         va.write_bytes(0, PAGE_SIZE);
     }
     Some(pa)
+}
+
+/// Allocate a faulting user page outside its address-space lock. Reclaim
+/// starts before exhaustion to leave frames available for page tables.
+pub fn alloc_user_frame() -> Option<u64> {
+    const LOW_WATERMARK: u64 = 4 * 1024 * 1024;
+    if memory_bytes().1 < LOW_WATERMARK {
+        let _ = swap::reclaim();
+    }
+    alloc_zeroed_frame()
 }
 
 /// Increment the Copy-on-Write share count for physical frame `pa`.
@@ -182,7 +194,7 @@ pub fn try_reclaim_or_oom() -> bool {
 pub fn vmstat_text() -> String {
     let (total_bytes, free_bytes) = memory_bytes();
     let pg = PAGE_CACHE.lock().stats();
-    let swap = SWAP_SLOTS.lock();
+    let (swap_total, swap_used) = swap::counts();
     format!(
         "nr_total_frames {}\nnr_free_frames {}\npage_cache_pages {}\npage_cache_hits {}\npage_cache_misses {}\npage_cache_evictions {}\nswap_slots_used {}\nswap_slots_total {}\noom_kills {}\n",
         total_bytes / PAGE_SIZE as u64,
@@ -191,8 +203,8 @@ pub fn vmstat_text() -> String {
         pg.hits,
         pg.misses,
         pg.evictions,
-        swap.used(),
-        swap.total(),
+        swap_used,
+        swap_total,
         OOM_KILLS.load(Ordering::Relaxed),
     )
 }

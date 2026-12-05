@@ -200,6 +200,7 @@ just smoke-audio     # QEMU Rust kernel /dev/audio + /proc/audio check
 just smoke-storage   # QEMU Rust kernel SDHOST + FAT32 /data across 2 boots
 just smoke-linux-sd  # Linux QEMU mounts FAT32 and ext4, then activates swap
 just smoke-rust-sd   # Rust QEMU checks ext4 persistence across a hard stop, rebuild, and reboot
+just smoke-rust-swap # Rust QEMU checks swapped data under memory pressure
 just smoke-linux-root-handoff  # Linux QEMU switches root and tests console recovery
 just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded GUI session
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
@@ -274,7 +275,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 
 | Component | Responsibility |
 | --- | --- |
-| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, OOM/page-cache/swap tracking, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST block devices, journaled ext4, and legacy FAT32/ext2 `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
+| `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, partition-backed swap and OOM handling, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST block devices, journaled ext4, and legacy FAT32/ext2 `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
@@ -323,7 +324,7 @@ desktop distribution.
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
 - The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root in QEMU and can run a graphical session with storage unavailable. The Rust SD smokes use the minimal boot archive and verify the serial recovery console. The Linux SD smokes still use the full initramfs.
-- The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab skips the optional FAT32 boot mount and swap activation. The Linux fallback supports both.
+- The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
 - The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))
 - `hgit` checkout and restore are not transactional, and concurrent writers inside the worktree are outside their trust boundary ([#30](https://github.com/kerryhatcher/hatos/issues/30))
