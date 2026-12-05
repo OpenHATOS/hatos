@@ -185,7 +185,7 @@ fn initializing_unwritten_blocks_splits_the_extent_and_keeps_other_blocks_zero()
 pub(super) struct CutState {
     pub(super) sectors: usize,
     pub(super) remaining: Option<usize>,
-    error: Option<i64>,
+    pub(super) error: Option<i64>,
     pub(super) committed_at: Option<usize>,
 }
 
