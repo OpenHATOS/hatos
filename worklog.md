@@ -2334,3 +2334,18 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - The advisory CI job for PR #68 exercised the real Linux block-device open, flash, record and full readback on a disposable loop device. It passed. The physical card remains untouched.
 - `just smoke-uartboot` passed in QEMU after the serial protocol split. A separate build using synthetic Pi firmware produced a 30,576,024-byte generation-matched `Image-sdroot` for the UART variant.
 - `just check` and `just coverage` passed locally. Workspace line coverage was 79.66% (53,805 of 67,540 instrumented lines). The initial hosted check found two assertions that the CI Clippy configuration requires to use equality. Those tests now report unexpected output on failure.
+
+### 2026-12-04 — Image locks and a mixed-kernel journal replay checked
+
+- QEMU and `hatos-image` each refused to open an image held by the other. The full fixture SHA-256 stayed unchanged in the writable and snapshot cases. The local QEMU reported `Failed to lock byte 100` when the writer held the image.
+- Linux created two files in p4. A debugfs fixture logged a replacement for each data block in two committed transactions, with a revoke in the second transaction. Rebuilding the image for Rust preserved the unreplayed p4 byte for byte. Rust booted, applied the first file's replacement and kept the revoked file's original contents. Clean poweroff and `e2fsck -fn` followed.
+- Added both checks to the QEMU CI job. The job can fetch the same pinned Linux commit through the stable maintainer's mirror after repeated kernel.org checkout failures. The root manifest generator now selects its source and output from the checkout using the requested kernel, removing the path inputs flagged by SonarCloud.
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Merge notes from main
+
+### 2026-12-04 — Include block-device coverage in the flash gate
+
+- The hosted unit suite passed. The first SonarCloud scan measured 54.1% coverage on the flash PR's new lines. Added the instrumented loop-device flash to the coverage job so it measures the actual descriptor, partition refresh, and readback code. Extended the loop script to check wrong geometry, a wrong token, and attempted override of a saved record.
+- The bench command takes an IPv4 address and uses the designated serial bridge, power relay, and card record. The Python tests and workflow lint passed. Hosted coverage for the revised job is pending.

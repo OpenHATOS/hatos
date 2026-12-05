@@ -22,7 +22,7 @@ jobs:
       - name: Install host tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y e2fsprogs dosfstools
+          sudo apt-get install -y e2fsprogs dosfstools util-linux udev
           mke2fs -V
           dpkg-query -W -f='${Package} ${Version}\n' e2fsprogs dosfstools
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -36,9 +36,17 @@ jobs:
           mkdir -p build/sonar
           cargo clippy --locked --workspace --all-targets --message-format=json > build/sonar/clippy-report.json || true
       - name: Generate coverage report
+        env:
+          CARGO_LLVM_COV_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov-target
         run: |
           mkdir -p build/sonar
-          cargo llvm-cov nextest --profile ci --workspace --locked --lcov --output-path build/sonar/lcov.info
+          cargo llvm-cov nextest --profile ci --workspace --locked --no-report
+          (
+            source <(cargo llvm-cov show-env --sh)
+            cargo build --locked -p hatos-image --target-dir "$CARGO_LLVM_COV_TARGET_DIR"
+            HATOS_FLASH_SELFTEST_BIN="$CARGO_LLVM_COV_TARGET_DIR/debug/hatos-image" bash scripts/sd-flash-selftest.sh
+          )
+          cargo llvm-cov report --lcov --output-path build/sonar/lcov.info
       - uses: SonarSource/sonarqube-scan-action@fd88b7d7ccbaefd23d8f36f73b59db7a3d246602 # v6.0.0
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

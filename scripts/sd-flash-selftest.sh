@@ -30,8 +30,31 @@ for name in generation cmdline.txt; do
     boot_args+=(--boot "$name=$work/boot/$name")
 done
 
-cargo build --locked --release -p hatos-image
-binary=$(realpath "${CARGO_TARGET_DIR:-target}/release/hatos-image")
+if [[ -n ${HATOS_FLASH_SELFTEST_BIN:-} ]]; then
+    binary=$(realpath "$HATOS_FLASH_SELFTEST_BIN")
+else
+    cargo build --locked --release -p hatos-image
+    binary=$(realpath "${CARGO_TARGET_DIR:-target}/release/hatos-image")
+fi
+card_command() {
+    if [[ -n ${LLVM_PROFILE_FILE:-} ]]; then
+        sudo env LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" "$binary" "$@"
+    else
+        sudo "$binary" "$@"
+    fi
+}
+expect_refusal() {
+    local expected_status=$1 message=$2 output code
+    shift 2
+    if output=$(card_command "$@" 2>&1); then
+        printf 'Expected a refusal but command succeeded\n%s\n' "$output" >&2
+        return 1
+    else
+        code=$?
+    fi
+    printf '%s\n' "$output"
+    [[ "$code" == "$expected_status" && "$output" == *"$message"* && "$output" != *"token:"* ]]
+}
 "$binary" build --image "$image" --rootfs-list "$work/root.list" \
     --data-layout "$work/data-layout" "${boot_args[@]}"
 truncate -s 34359738368 "$target"
@@ -40,13 +63,17 @@ printf 'keep this' | dd of="$target" bs=1 seek=31138512896 conv=notrunc status=n
 device=$(sudo losetup --find --show --partscan "$target")
 common=(--device "$device" --image "$image" --state-dir "$work/state" --allow-loop-fixture)
 initial=(--initial-fingerprint size=34359738368,sector=512,parts=0)
-plan=$(sudo "$binary" flash-plan "${common[@]}" "${initial[@]}")
+expect_refusal 3 "MISMATCH size" flash-plan "${common[@]}" \
+    --initial-fingerprint size=34359738369,sector=512,parts=0
+plan=$(card_command flash-plan "${common[@]}" "${initial[@]}")
 printf '%s\n' "$plan"
 token=$(sed -n 's/^token: //p' <<< "$plan")
 [[ -n "$token" ]]
-sudo "$binary" flash "${common[@]}" "${initial[@]}" --token "$token"
-sudo "$binary" verify-card "${common[@]}" --full
+expect_refusal 1 "does not match this disk attachment" flash "${common[@]}" "${initial[@]}" --token wrong
+card_command flash "${common[@]}" "${initial[@]}" --token "$token"
+expect_refusal 1 "cannot override a recorded card" flash-plan "${common[@]}" "${initial[@]}"
+card_command verify-card "${common[@]}" --full
 [[ $(dd if="$target" bs=1 skip=31138512896 count=9 status=none) == 'keep this' ]]
-recorded=$(sudo "$binary" flash-plan "${common[@]}")
+recorded=$(card_command flash-plan "${common[@]}")
 printf '%s\n' "$recorded"
 grep -Fq 'fingerprint: match (recorded)' <<< "$recorded"

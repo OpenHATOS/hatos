@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import importlib.util
+from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import re
@@ -111,7 +112,7 @@ def request_shutdown(host, verb):
 
 def run(io, args, generation, payload):
     deadline = time.monotonic() + BOOT_TIMEOUT
-    subprocess.run(["just", "powercycle-pi3", args.relay], cwd=ROOT, check=True, timeout=25)
+    subprocess.run(["just", "powercycle-pi3"], cwd=ROOT, check=True, timeout=25)
     wait_boot(io, 1, deadline, generation, payload, args.baud)
     wait_ssh(args.host)
     check_guest(args.host)
@@ -149,20 +150,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     card = "usb-Generic_MassStorageClass_000000001538-0:1"
-    parser.add_argument("--record", type=Path, default=state / f"hatos/cards/{card}.toml")
-    parser.add_argument("--port", default=deploy.DEFAULT_PORT)
-    parser.add_argument("--host", default="192.168.1.91")
-    parser.add_argument("--relay", default="Office Work Light")
+    parser.add_argument("--host", type=IPv4Address, default="192.168.1.91")
     parser.add_argument("--baud", type=int, default=921600)
     variant = parser.add_mutually_exclusive_group()
     variant.add_argument("--uartboot", action="store_true")
     variant.add_argument("--hdmi", action="store_true")
     args = parser.parse_args()
-    generation = tomllib.loads(args.record.read_text())["generation"]
+    record = state / f"hatos/cards/{card}.toml"
+    generation = tomllib.loads(record.read_text())["generation"]
     if not isinstance(generation, str) or not re.fullmatch("[0-9a-f]{32}", generation):
         parser.error("the record does not contain a physical Pi build generation")
     payload = snapshot(ROOT / "build/rust-kernel/Image-sdroot", generation) if args.uartboot else None
-    fd = os.open(args.port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    fd = os.open(deploy.DEFAULT_PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     try:
         io = deploy.Transport(fd, fd, is_tty=True)
         io.set_baud(115200)

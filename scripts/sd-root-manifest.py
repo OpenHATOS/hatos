@@ -49,11 +49,12 @@ def root_manifest(full_manifest: Path, config: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("full_manifest", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("kernel", choices=("rust", "linux"))
     args = parser.parse_args()
-    config = Path(__file__).resolve().parent.parent / "config"
-    args.output.write_text(root_manifest(args.full_manifest, config))
+    root = Path(__file__).resolve().parent.parent
+    build = root / "build"
+    out = build / "rust-kernel/rootfs.list" if args.kernel == "rust" else build / "linux-qemu/rootfs.list"
+    out.write_text(root_manifest(build / "initramfs.list", root / "config"))
 
 
 if __name__ == "__main__":
