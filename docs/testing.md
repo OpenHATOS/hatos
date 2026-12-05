@@ -2,6 +2,17 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+The ordinary `just boot` and `just boot-linux` commands use the minimal
+initramfs embedded in each kernel. Initramfs-only smoke tests pass a full
+external archive to QEMU. The Rust test archive is
+`build/rust-kernel/initramfs.cpio` and the Linux test archive is
+`build/linux-qemu/initramfs-test.cpio`. Use `HATOS_SD_IMAGE` to point the
+normal launch recipes at a disposable image when testing SD root changes.
+`just smoke-sd-launch` does this automatically. It boots Rust, switches to
+Linux, verifies that Rust refuses a mismatched build generation, and switches
+back to Rust. It checks swap, clean poweroff, and files retained across the
+image updates.
+
 ## Choose the right evidence
 
 | Change | Required evidence to consider |

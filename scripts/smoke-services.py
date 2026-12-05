@@ -17,7 +17,8 @@ log_path = build / 'services-smoke.log'
 log = log_path.open('wb')
 vm = subprocess.Popen([
     'qemu-system-aarch64', '-M', 'raspi3b', '-m', '1G', '-smp', '4',
-    '-kernel', 'build/linux-qemu/arch/arm64/boot/Image', '-dtb', 'build/qemu-pi3-display.dtb',
+    '-kernel', 'build/linux-qemu/arch/arm64/boot/Image',
+    '-initrd', 'build/linux-qemu/initramfs-test.cpio', '-dtb', 'build/qemu-pi3-display.dtb',
     '-device', 'usb-net,netdev=net0,mac=52:54:00:12:34:56',
     '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{port}-10.0.2.15:22',
     '-global', 'bcm2835-fb.xres=1024', '-global', 'bcm2835-fb.yres=768',

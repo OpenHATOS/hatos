@@ -195,6 +195,7 @@ def run_qemu(timeout_s: float) -> None:
             "raspi3b",
             "-kernel",
             str(image),
+            "-initrd", str(image.with_name("initramfs.cpio")),
             "-dtb",
             str(dtb),
             "-append",

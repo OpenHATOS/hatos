@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 out="$root/build/rust-kernel"
+# shellcheck source=scripts/sd-build-lock.sh
+source "$root/scripts/sd-build-lock.sh"
+rm -f -- "$out/generation"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
@@ -108,7 +111,7 @@ python3 scripts/pack-initramfs.py "$root/build/initramfs.list" "$out/initramfs.c
 dtc -I dts -O dtb -o "$out/qemu-raspi3b.dtb" "$root/kernel/dts/qemu-raspi3b.dts"
 
 # Build the bare-metal AArch64 Rust kernel with embedded initramfs and emit a Linux-format Image.
-HATOS_INITRAMFS_CPIO="$out/initramfs.cpio" \
+HATOS_INITRAMFS_CPIO="$out/initramfs-boot.cpio" \
     cargo build --manifest-path "$root/kernel/Cargo.toml" \
     --locked --release --target aarch64-unknown-none-softfloat -p hatos-kernel
 
@@ -123,3 +126,5 @@ fi
 "$objcopy" -O binary \
     "$root/kernel/target/aarch64-unknown-none-softfloat/release/hatos-kernel" \
     "$out/Image"
+
+python3 -c 'import secrets; print(secrets.token_hex(16))' > "$out/generation"

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Stage a standalone Raspberry Pi 3 B FAT32 boot directory (no UART chainloader required)."""
+"""Stage boot files for the Raspberry Pi 3 B."""
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import shutil
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -15,29 +16,36 @@ def stage_sd_boot(
     *,
     target: str = DEFAULT_TARGET,
     cmdline_extra: str = "",
+    variant: str = "standalone",
+    generation: str | None = None,
 ) -> None:
-    kernel_src = ROOT / "build/rust-kernel/Image-slim"
-    initrd_src = ROOT / "build/rust-kernel/initramfs.cpio"
+    extra = cmdline_extra.split()
+    if any(arg.partition("=")[0] == "hatos.disposable_vm" for arg in extra):
+        raise ValueError("hatos.disposable_vm is reserved for disposable QEMU tests")
+    rust = ROOT / "build/rust-kernel"
+    kernel_path = {"standalone": "Image-slim", "sdroot": "Image", "uartboot": "uartboot.img"}
+    kernel_src = rust / kernel_path[variant]
     if not kernel_src.is_file():
-        raise FileNotFoundError(
-            f"Missing {kernel_src}; run `just build-rust-kernel-slim` first"
-        )
-    if not initrd_src.is_file():
-        raise FileNotFoundError(
-            f"Missing {initrd_src}; run `just build-rust-kernel` first"
-        )
+        raise FileNotFoundError(f"Missing {kernel_src}. Build the selected boot variant first.")
+    initrd_src = rust / "initramfs.cpio"
+    needs_initrd = variant == "standalone"
+    if needs_initrd and not initrd_src.is_file():
+        raise FileNotFoundError(f"Missing {initrd_src}. Run just build-rust-kernel first.")
+    if not needs_initrd and (generation is None or not re.fullmatch("[0-9a-f]{32}", generation)):
+        raise ValueError("The SD boot variant needs its kernel build generation")
 
     boot_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(kernel_src, boot_dir / "kernel8.img")
-    shutil.copy2(initrd_src, boot_dir / "initramfs.cpio")
+    if needs_initrd:
+        shutil.copy2(initrd_src, boot_dir / "initramfs.cpio")
 
     config_txt = (
         "arm_64bit=1\n"
         "enable_uart=1\n"
         "dtoverlay=disable-bt\n"
         "kernel=kernel8.img\n"
-        "initramfs initramfs.cpio followkernel\n"
-        "hdmi_force_hotplug=1\n"
+        + ("initramfs initramfs.cpio followkernel\n" if needs_initrd else "")
+        + "hdmi_force_hotplug=1\n"
     )
     (boot_dir / "config.txt").write_text(config_txt, encoding="utf-8")
 
@@ -54,19 +62,12 @@ def stage_sd_boot(
             "rdinit=/init",
             f"hatos.target={target}",
         ]
-    if cmdline_extra.strip():
-        cmdline_parts.extend(cmdline_extra.strip().split())
+    if variant == "sdroot":
+        cmdline_parts.extend(("hatos.root=LABEL=hatos-root", f"hatos.generation={generation}"))
+    cmdline_parts.extend(extra)
     (boot_dir / "cmdline.txt").write_text(" ".join(cmdline_parts) + "\n", encoding="utf-8")
 
-    print(
-        f"Staged standalone Pi 3 B boot files in {boot_dir}:\n"
-        f"  kernel8.img     ({(boot_dir / 'kernel8.img').stat().st_size // 1024} KiB)\n"
-        f"  initramfs.cpio  ({(boot_dir / 'initramfs.cpio').stat().st_size // 1024} KiB)\n"
-        f"  config.txt\n"
-        f"  cmdline.txt     ({(boot_dir / 'cmdline.txt').read_text(encoding='utf-8').strip()})\n"
-        f"Copy the Raspberry Pi firmware files (bootcode.bin, start.elf, fixup.dat,\n"
-        f"bcm2710-rpi-3-b.dtb, overlays/disable-bt.dtbo) alongside these onto a FAT32 SD card."
-    )
+    print(f"Staged {variant} Pi 3 B boot files in {boot_dir}")
 
 
 def main() -> int:
@@ -88,8 +89,12 @@ def main() -> int:
         default="",
         help="Extra kernel cmdline arguments appended to cmdline.txt",
     )
+    parser.add_argument("--variant", choices=("standalone", "sdroot", "uartboot"), default="standalone")
+    parser.add_argument("--generation", type=Path, help="File holding the SD kernel generation")
     args = parser.parse_args()
-    stage_sd_boot(args.boot_dir, target=args.target, cmdline_extra=args.cmdline_extra)
+    generation = args.generation.read_text().strip() if args.generation else None
+    stage_sd_boot(args.boot_dir, target=args.target, cmdline_extra=args.cmdline_extra,
+                  variant=args.variant, generation=generation)
     return 0
 
 

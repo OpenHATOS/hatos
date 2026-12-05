@@ -317,7 +317,7 @@ def main() -> int:
     parser.add_argument(
         "--kernel",
         type=Path,
-        default=Path("build/rust-kernel/Image-slim"),
+        default=None,
         help="Kernel Image binary to upload to 0x80000",
     )
     parser.add_argument(
@@ -326,6 +326,8 @@ def main() -> int:
         default=None,
         help="Optional replacement initramfs.cpio to upload to 0x08000000",
     )
+    parser.add_argument("--sdroot", action="store_true",
+                        help="Upload the SD-root kernel for a staged uartboot card without an initramfs")
     parser.add_argument(
         "--baud",
         type=int,
@@ -376,6 +378,22 @@ def main() -> int:
         help="Try fast SSH '/bin/hatosctl reboot' against this Pi IP before falling back to --relay",
     )
     args = parser.parse_args()
+    if args.sdroot:
+        if args.initrd or args.qemu or args.serve_dir or args.kernel:
+            parser.error("--sdroot uses the staged kernel with no external initramfs on the Pi")
+        from hatos_launch import IMAGE_TOOL
+        args.kernel = Path("build/rust-kernel/Image-sdroot")
+        companion = args.kernel.with_suffix(".generation")
+        image = os.environ.get("HATOS_SD_IMAGE", "build/hatos-sd.img")
+        if not args.kernel.is_file() or not companion.is_file():
+            parser.error("Stage an SD image with HATOS_PI_KERNEL8=uartboot just sd-image-pi first")
+        found = subprocess.check_output(
+            [*IMAGE_TOOL, "probe", "--image", image, "--p1-only"], text=True,
+        ).strip()
+        if found != f"generation={companion.read_text().strip()}":
+            parser.error("Image-sdroot does not match the staged SD image generation")
+    elif args.kernel is None:
+        args.kernel = Path("build/rust-kernel/Image-slim")
     boot_timeout = args.boot_timeout if args.boot_timeout is not None else (90.0 if args.serve_dir else 20.0)
     wait_marker = args.wait_marker.encode("utf-8")
 

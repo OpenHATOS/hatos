@@ -182,6 +182,7 @@ def run_qemu() -> int:
         "4",
         "-kernel",
         str(image),
+        "-initrd", str(image.with_name("initramfs.cpio")),
         "-dtb",
         str(dtb),
         "-append",

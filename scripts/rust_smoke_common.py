@@ -21,7 +21,9 @@ def spawn_qemu_console(
     extra_cmdline: str = "",
 ) -> tuple[subprocess.Popen[bytes], bytearray]:
     """Start headless QEMU raspi3b running the default Rust kernel to the selected target."""
-    image = image or ROOT / "build/rust-kernel/Image"
+    if image is None:
+        image = ROOT / "build/rust-kernel/Image"
+        initrd = initrd or image.with_name("initramfs.cpio")
     dtb = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
     if not image.is_file() or not dtb.is_file():
         raise RuntimeError(
