@@ -2310,3 +2310,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 ### 2026-12-04 — Merge the ext4 allocation checksum clarification
 
 - Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
+
+### 2026-12-04 — QEMU SD recovery and degraded sessions verified
+
+- `just smoke-rust-sd` checked all four persistent paths after a QEMU hard stop, an image rebuild, and guest reboot. The Rust launcher displayed its storage warning while running without the data partition. A separate boot opened an interactive recovery console from the minimal archive without an SD root.
+- The Linux SD persistence and handoff smokes passed. The four paths survived hard stop, rebuild and reboot. The graphical session and SSH remained available with the wrong data label. A Linux boot using only the embedded archive and an invalid root label opened a serial recovery console and executed `/bin/echo`.
+- `just check-no-c` passed for the guest crates and both crates.io guest tools.
