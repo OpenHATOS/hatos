@@ -2167,3 +2167,8 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 
 - Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
 - The existing feature check rejects the read-only-compatible bigalloc bit before reaching the writable allocator. Tests now exercise writable mount rejection for all disallowed feature fixtures. The block and inode bitmap checksum code matches the pinned Linux `fs/ext4/bitmap.c`, which checksums the bitmap from the volume seed. The separate group-descriptor checksum includes the group number.
+
+### 2026-12-04 — Swap header validation is shared with the Rust kernel
+
+- Started Rust swap support by exposing the existing swap probe to no-std callers. The parser reads the 4 KiB little-endian version 1 header, including the last page, UUID, label, and bad-page table. It rejects an empty swap area, a table that extends into the signature, and bad-page indexes outside the area. The caller can compare the declared byte length against its opened partition.
+- Verified the parser against a real `mkswap` volume and malformed headers. The same validation now runs during guest label lookup. The Rust kernel still needs partition activation, page-out, page-in, and reclaim before the header can be used for swap.

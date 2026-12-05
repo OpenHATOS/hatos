@@ -421,8 +421,10 @@ include:
   transactions, and shutdown unmounts the persistent paths. The SD root
   remains read-only. An ordered file or symlink data write failure disables
   further mutations and is reported by sync. FAT32 from this partitioned
-  image and swap activation
-  remain available through the Linux fallback.
+  image and swap activation remain available through the Linux fallback.
+  Both kernels' userspace label lookup validates the swap v1 header. The
+  shared parser also supplies the declared area length and bad-page indexes
+  to callers that need to validate or allocate the area.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
