@@ -25,11 +25,14 @@ pub const USAGE: &str = "usage:
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
+  hatos-image flash-plan --image P --device P [--initial-fingerprint SPEC] [--state-dir DIR]
+  hatos-image flash --image P --device P --token TOKEN [--initial-fingerprint SPEC] [--state-dir DIR]
+  hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 9] = [
+const VALUE_OPTIONS: [&str; 13] = [
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -39,6 +42,10 @@ const VALUE_OPTIONS: [&str; 9] = [
     "--out",
     "--hold-seconds",
     "--debugfs-script",
+    "--device",
+    "--token",
+    "--state-dir",
+    "--initial-fingerprint",
 ];
 
 /// Command-line arguments, read in one pass: each option is paired with its
@@ -151,6 +158,8 @@ fn usage(message: &str) -> io::Error {
 /// Any failure of the command; the caller prints it and exits non-zero.
 pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
     match command {
+        #[cfg(target_os = "linux")]
+        "flash-plan" | "flash" | "verify-card" => crate::card_cmd::run(command, args, out),
         "build" => cmd_build(args, out, err),
         "fsck" => cmd_fsck(args, out, err),
         "extract" => cmd_extract(args),

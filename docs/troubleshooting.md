@@ -156,6 +156,26 @@ switching; it does not survive app exit or VM shutdown. Inspect `APP START`,
 sequence indicate a lifecycle failure. The compositor's status file is
 `/run/hatos/running`, and the catalog is in `hatos-apps`.
 
+## Physical SD flash refused
+
+- A fingerprint mismatch means an on-disk identifier or device property
+  differs from the approved one. Check the by-id link and the physical card
+  before retrying. An initial fingerprint cannot override a saved record.
+- A busy device lists visible mount points or swap areas. The owner releases
+  them and runs `just sd-flash-plan` again for a fresh token.
+- A permission error means the owner needs an account that can open the
+  card and refresh its partition table. Use the command printed by the
+  refusal. Preserve any first-flash fingerprint environment setting.
+- A source image without Pi firmware or with a mismatched boot generation
+  needs `just sd-image-pi`. If the data filesystem has a pending journal,
+  boot it and shut it down cleanly. A recorded filesystem error requires
+  repair before writing the image to a card.
+- A failed write or readback preserves the previous fingerprint record.
+  Keep the card connected and inspect the error before attempting another
+  flash. A previous token alone cannot approve a changed fingerprint.
+
+See the [storage guide](storage.md) for staged firmware and bench checks.
+
 ## Reporting a problem
 
 Include the commit, host environment, exact recipe, first relevant error,

@@ -2,12 +2,12 @@
 
 use std::io;
 
-use hatos_fsprobe::{Ext4Super, FatIdentity, ProbeError, ReadAt, SwapHeader, fat_identity};
+use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt, SwapHeader, fat_identity};
 
 use crate::mbr::SECTOR;
 
 /// Data from the card itself, independent of the reader's USB serial number.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CardFingerprint {
     /// Device size returned by the block layer.
     pub size_bytes: u64,
@@ -20,7 +20,7 @@ pub struct CardFingerprint {
 }
 
 /// Physical layout and filesystem identity of a primary partition.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartFingerprint {
     /// Partition number, starting at 1.
     pub index: u8,
@@ -35,10 +35,15 @@ pub struct PartFingerprint {
 }
 
 /// The on-disk label and formatter-assigned identifier of a known volume.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FsFingerprint {
     /// FAT32 volume identity.
-    Fat(FatIdentity),
+    Fat {
+        /// FAT volume label.
+        label: String,
+        /// FAT volume ID.
+        volume_id: u32,
+    },
     /// ext4 volume identity.
     Ext4 {
         /// Volume label.
@@ -56,6 +61,38 @@ pub enum FsFingerprint {
 }
 
 impl CardFingerprint {
+    pub(crate) fn check_exact(&self, found: &Self) -> io::Result<()> {
+        compare("size", &self.size_bytes, &found.size_bytes)?;
+        compare("sector", &self.logical_block, &found.logical_block)?;
+        compare("disk_id", &self.disk_id, &found.disk_id)?;
+        compare("parts", &self.parts.len(), &found.parts.len())?;
+        for (expected, found) in self.parts.iter().zip(&found.parts) {
+            let index = expected.index;
+            compare(&format!("p{index}.index"), &index, &found.index)?;
+            compare(
+                &format!("p{index}.type"),
+                &expected.part_type,
+                &found.part_type,
+            )?;
+            compare(
+                &format!("p{index}.start"),
+                &expected.start_lba,
+                &found.start_lba,
+            )?;
+            compare(
+                &format!("p{index}.sectors"),
+                &expected.sectors,
+                &found.sectors,
+            )?;
+            compare(
+                &format!("p{index}.filesystem"),
+                &expected.filesystem,
+                &found.filesystem,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Read an MBR and its volume identities through the caller's open descriptor.
     ///
     /// # Errors
@@ -67,7 +104,7 @@ impl CardFingerprint {
         }
         let mut sector = [0; 512];
         device.read_exact_at_offset(&mut sector, 0)?;
-        if sector[510..] != [0x55, 0xaa] {
+        if sector[510..] != [0x55, 0xaa] && sector.iter().any(|byte| *byte != 0) {
             return Err(invalid("missing MBR boot signature"));
         }
         let disk_id = le32_at(&sector, 0x1b8);
@@ -145,8 +182,8 @@ impl std::str::FromStr for InitialFingerprint {
             }
         }
         let part_count = parts
-            .filter(|count| (1..=4).contains(count))
-            .ok_or_else(|| invalid("expected one to four partitions in fingerprint"))?;
+            .filter(|count| *count <= 4)
+            .ok_or_else(|| invalid("expected zero to four partitions in fingerprint"))?;
         if filesystems.iter().flatten().count() > part_count {
             return Err(invalid("fingerprint names more volumes than partitions"));
         }
@@ -181,17 +218,26 @@ impl InitialFingerprint {
                 .find(|part| usize::from(part.index) == index)
                 .and_then(|part| part.filesystem.as_ref());
             match (expected, actual) {
-                (FsFingerprint::Fat(a), Some(FsFingerprint::Fat(b))) => {
-                    compare(&format!("p{index}.label"), &a.label, &b.label)?;
-                    if a.volume_id != b.volume_id {
+                (
+                    FsFingerprint::Fat {
+                        label: a,
+                        volume_id: x,
+                    },
+                    Some(FsFingerprint::Fat {
+                        label: b,
+                        volume_id: y,
+                    }),
+                ) => {
+                    compare(&format!("p{index}.label"), a, b)?;
+                    if x != y {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
                                 "fingerprint: MISMATCH p{index}.volume_id: expected {:04X}-{:04X}, found {:04X}-{:04X}",
-                                a.volume_id >> 16,
-                                a.volume_id & 0xffff,
-                                b.volume_id >> 16,
-                                b.volume_id & 0xffff,
+                                x >> 16,
+                                x & 0xffff,
+                                y >> 16,
+                                y & 0xffff,
                             ),
                         ));
                     }
@@ -229,10 +275,10 @@ fn parse_fs(value: &str) -> io::Result<FsFingerprint> {
     };
     let label = label.to_owned();
     match kind {
-        "vfat" => Ok(FsFingerprint::Fat(FatIdentity {
+        "vfat" => Ok(FsFingerprint::Fat {
             label,
             volume_id: u32::from_be_bytes(parse_hex(id, &[4, 4])?),
-        })),
+        }),
         "ext4" | "swap" => {
             let uuid = parse_hex(id, &[8, 4, 4, 4, 12])?;
             if kind == "ext4" {
@@ -278,7 +324,10 @@ fn read_filesystem(
         0x0b | 0x0c if length >= SECTOR => {
             let mut sector = [0; 512];
             device.read_exact_at_offset(&mut sector, offset)?;
-            fat_identity(&sector).map(FsFingerprint::Fat)
+            fat_identity(&sector).map(|info| FsFingerprint::Fat {
+                label: info.label,
+                volume_id: info.volume_id,
+            })
         }
         0x83 if length >= 2048 => {
             let mut superblock = [0; 1024];
@@ -343,10 +392,10 @@ mod tests {
         assert_eq!(first.disk_id, Some(123));
         assert_eq!(
             first.parts[0].filesystem,
-            Some(FsFingerprint::Fat(FatIdentity {
+            Some(FsFingerprint::Fat {
                 label: "HATOS".into(),
                 volume_id: 0x3030_cf8a,
-            }))
+            })
         );
         approved[512 + 67..512 + 71].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
         let replacement = CardFingerprint::read(&mut approved, 4096, 512).unwrap();

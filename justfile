@@ -54,6 +54,25 @@ sd-fsck-check:
 sd-fsck-rollback:
     python3 scripts/hatos_launch.py fsck rollback
 
+# Inspect a removable card and print a token only when it is safe to flash.
+[positional-arguments]
+sd-flash-plan device:
+    bash scripts/sd-card-command.sh flash-plan "$1"
+
+# Write the staged SD image to the card approved by the token.
+[positional-arguments]
+sd-flash device token:
+    bash scripts/sd-card-command.sh flash "$1" --token "$2"
+
+# Verify the unmounted card against the image and its recorded fingerprint.
+[positional-arguments]
+sd-verify device image="build/hatos-sd.img":
+    cargo run --locked --release -p hatos-image -- verify-card --device "$1" --image "$2"
+
+# Exercise guarded flashing against a disposable loop device.
+sd-flash-selftest:
+    bash scripts/sd-flash-selftest.sh
+
 # Check the standard Rust and Linux launch recipes with a disposable SD image.
 smoke-sd-launch:
     python3 scripts/smoke-sd-launch.py

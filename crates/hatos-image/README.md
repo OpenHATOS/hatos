@@ -297,8 +297,15 @@ that environment, so no test changes its own environment.
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.
 
-Physical-card support is under development. The Linux inspection code reads
-the media identity and geometry through an open device descriptor. Before a
-writer can use it, the card must match its approved fingerprint and have no
-mounts, swap users or kernel holders. The current CLI builds and maintains
-image files.
+## Physical SD cards
+
+`flash-plan` inspects a whole removable device through its by-id path and
+prints a token only when the fingerprint matches and the device is unused.
+`flash` repeats these checks through its exclusive read/write descriptor,
+writes the Pi image, verifies it, and publishes the fingerprint record.
+`verify-card` checks the fingerprint, generation, and filesystems on a
+released card. Add `--full` to compare the written range with the source
+image byte for byte, allowing the recorded MBR disk identifier.
+
+Use the repo's [storage guide](../../docs/storage.md) for `just` recipes,
+record locations, and first-flash fingerprint syntax.

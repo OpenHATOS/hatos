@@ -50,6 +50,50 @@ Set `HATOS_PI_BOOT_DIR` to a directory containing `bootcode.bin`,
 `HATOS_PI_KERNEL8=hatos` packages the Rust kernel for direct firmware boot.
 `HATOS_PI_KERNEL8=uartboot` packages the UART chainloader and builds a
 generation-matched `build/rust-kernel/Image-sdroot` for `just deploy-pi3-sdroot`.
-The upload requires a Pi 3 B booting the uartboot card. The image recipe
-prepares an image file. Guarded card flashing and physical SD-root
-verification are pending.
+The upload requires a Pi 3 B booting the uartboot card.
+
+### Plan, flash and verify
+
+Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set
+`HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved fingerprint. The
+syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`. Later flashes use
+the recorded fingerprint.
+
+```sh
+just sd-flash-plan "$device"
+just sd-flash "$device" "$token"
+just sd-verify "$device"
+```
+
+Use the token printed by the plan for the current disk attachment. A
+mounted card or active swap prevents the plan from issuing a token. The owner
+must release every mount and swap user before running the plan again. Preserve
+`HATOS_CARD_INITIAL_FINGERPRINT` for both first-flash commands if the owner
+runs them with `sudo`. Hardware writes and partition refresh require root or
+equivalent privileges.
+
+The write replaces the first 29 GiB of the card, zeroes sparse image holes,
+and writes a new MBR disk identifier. It checks the boot generation,
+filesystem labels and identifiers, and runs `fsck.vfat -n` and `e2fsck -fn`
+on bounded copies from the same device descriptor. After successful
+verification it stores the fingerprint under
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/`. Under `sudo` it uses
+the invoking user's default state directory. The `hatos-image` card commands
+accept `--state-dir` to select another location explicitly.
+
+`just sd-verify "$device" "$image"` uses the specified source image. The
+CLI's `verify-card --full` also checks the written bytes against the image
+and accounts for the new disk identifier. Use the full comparison before
+booting the card because normal guest writes change the data partition.
+
+After the owner moves a verified card into the Pi, run
+`python3 scripts/pi3-sdroot-check.py --hdmi` for a direct firmware boot, or
+`python3 scripts/pi3-sdroot-check.py --uartboot` for the chainloader variant.
+The script uses the flashed generation record to check both boots, verifies
+the mounts and swap over SSH, and checks a persistent marker after reboot.
+It powers off through the guest and waits for the clean serial teardown
+message. The HDMI capture is optional. Physical SD-root verification is
+pending.
+
+`just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
+only a disposable loop device backed by a file under `build/fixtures/`.

@@ -95,6 +95,39 @@ pub fn linked_device(link: &Path) -> io::Result<DeviceNumber> {
     device_number(&fs::metadata(link)?)
 }
 
+pub(crate) fn card_name(path: &Path, allow_loop: bool) -> io::Result<(&str, bool)> {
+    if allow_loop
+        && path.parent() == Some(Path::new("/dev"))
+        && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        && name.strip_prefix("loop").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return Ok((name, true));
+    }
+    by_id_name(path).map(|name| (name, false))
+}
+
+pub(crate) fn path_device(path: &Path, loop_fixture: bool) -> io::Result<DeviceNumber> {
+    if loop_fixture {
+        return device_number(&fs::metadata(path)?);
+    }
+    linked_device(path)
+}
+
+pub(crate) fn check_loop_backing(path: &Path) -> io::Result<()> {
+    let raw = fs::read(path.join("loop/backing_file"))?;
+    let backing = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let backing = fs::canonicalize(PathBuf::from(OsString::from_vec(backing.to_vec())))?;
+    let fixtures = fs::canonicalize("build/fixtures")?;
+    if !backing.starts_with(fixtures) || !backing.is_file() {
+        return Err(crate::invalid(
+            "loop backing file must be under build/fixtures",
+        ));
+    }
+    Ok(())
+}
+
 fn device_number(metadata: &fs::Metadata) -> io::Result<DeviceNumber> {
     if !metadata.file_type().is_block_device() {
         return Err(crate::invalid("file is not a block device"));
@@ -196,6 +229,26 @@ pub fn sys_disk(device: DeviceNumber) -> io::Result<SysDisk> {
         partitions,
         holders,
     })
+}
+
+pub(crate) fn device_description(disk: &SysDisk) -> io::Result<[Option<String>; 3]> {
+    fn attr(path: &Path, name: &str) -> io::Result<Option<String>> {
+        for ancestor in path.ancestors() {
+            for folder in [ancestor.join("device"), ancestor.to_path_buf()] {
+                match fs::read_to_string(folder.join(name)) {
+                    Ok(value) => return Ok(Some(value.trim().to_owned())),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(None)
+    }
+    Ok([
+        attr(&disk.path, "vendor")?,
+        attr(&disk.path, "model")?,
+        attr(&disk.path, "serial")?,
+    ])
 }
 
 fn sys_holders(path: &Path) -> io::Result<Vec<PathBuf>> {
@@ -384,6 +437,96 @@ fn unescape_proc_path(raw: &[u8]) -> io::Result<PathBuf> {
     Ok(PathBuf::from(OsString::from_vec(decoded)))
 }
 
+pub(crate) fn can_refresh_partitions() -> io::Result<bool> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    let field = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .ok_or_else(|| {
+            crate::invalid("could not read effective block administration capability")
+        })?;
+    let caps = u64::from_str_radix(field.trim(), 16).map_err(io::Error::other)?;
+    // Linux CAP_SYS_ADMIN is required by BLKFLSBUF and BLKRRPART.
+    Ok(caps & (1 << 21) != 0)
+}
+
+/// Zero a block-device range, falling back to writing the supplied zeros.
+///
+/// # Errors
+/// Returns an ioctl error other than unsupported, or a write error.
+#[expect(
+    unsafe_code,
+    reason = "Linux BLKZEROOUT takes an aligned two-element u64 range"
+)]
+pub(crate) fn zero_range(
+    file: &File,
+    offset: u64,
+    length: u64,
+    zeros: &[u8],
+    loop_fixture: bool,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let range = [offset, length];
+    // The approved file-backed loop fixture reads punched holes as zeros. Use
+    // that path in CI so the 29 GiB fixture stays sparse. USB and MMC media
+    // always use explicit zeroing.
+    if loop_fixture
+        // SAFETY: Linux reads the two u64 values synchronously from this pointer.
+        && unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 119), range.as_ptr()) } >= 0
+    {
+        return Ok(());
+    }
+    // SAFETY: Linux reads the two u64 values synchronously from this pointer.
+    let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 127), range.as_ptr()) };
+    if result >= 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTTY | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL)
+    ) {
+        return file.write_all_at(zeros, offset);
+    }
+    Err(error)
+}
+
+/// Flush the block cache and ask Linux to refresh the partition table.
+///
+/// # Errors
+/// Returns the flush error or a partition-table refresh that remains busy.
+#[expect(
+    unsafe_code,
+    reason = "Linux block cache and partition ioctls take no arguments"
+)]
+pub fn refresh_partitions(file: &File) -> io::Result<()> {
+    file.sync_all()?;
+    // SAFETY: BLKFLSBUF only uses the open block descriptor.
+    if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 97)) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for attempt in 0..5 {
+        // SAFETY: BLKRRPART only uses the open block descriptor.
+        if unsafe { libc::ioctl(file.as_raw_fd(), libc::_IO(0x12, 95)) } >= 0 {
+            let status = std::process::Command::new("udevadm")
+                .args(["settle", "--timeout=30"])
+                .status()?;
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(
+                    "udev did not settle after partition refresh",
+                ))
+            };
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EBUSY) || attempt == 4 {
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    unreachable!("the last attempt returns")
+}
 #[cfg(test)]
 mod tests {
     use super::*;

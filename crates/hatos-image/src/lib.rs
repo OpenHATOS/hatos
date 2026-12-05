@@ -9,7 +9,13 @@
 
 #[cfg(target_os = "linux")]
 pub mod card;
+#[cfg(target_os = "linux")]
+mod card_cmd;
 pub mod card_fingerprint;
+#[cfg(target_os = "linux")]
+mod card_image;
+#[cfg(target_os = "linux")]
+mod card_record;
 #[cfg(target_os = "linux")]
 pub mod card_sys;
 pub mod cli;

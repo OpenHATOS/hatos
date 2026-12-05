@@ -2674,8 +2674,10 @@ dependencies = [
  "hatos-fsprobe",
  "hatos-mount",
  "libc",
+ "serde",
  "sha2",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -31,17 +31,22 @@ impl InspectedCard {
     ///
     /// # Errors
     /// Returns an error if any required identity or geometry check fails.
-    pub fn inspect(link: &Path, file: &File) -> io::Result<Self> {
-        let name = card_sys::by_id_name(link)?.to_owned();
+    pub fn inspect(link: &Path, file: &File, allow_loop: bool) -> io::Result<Self> {
+        let (name, loop_fixture) = card_sys::card_name(link, allow_loop)?;
+        let name = name.to_owned();
         let block = card_sys::block_info(file)?;
-        if card_sys::linked_device(link)? != block.device {
+        if card_sys::path_device(link, loop_fixture)? != block.device {
             return Err(crate::invalid("device changed after opening"));
         }
         let disk = card_sys::sys_disk(block.device)?;
         if disk.disk_sequence != block.disk_sequence {
             return Err(crate::invalid("device changed after opening"));
         }
-        if !disk.removable || !matches!(disk.transport, Some(Transport::Usb | Transport::Mmc)) {
+        if loop_fixture {
+            card_sys::check_loop_backing(&disk.path)?;
+        } else if !disk.removable
+            || !matches!(disk.transport, Some(Transport::Usb | Transport::Mmc))
+        {
             return Err(crate::invalid("expected a removable USB or MMC disk"));
         }
         let minimum = mbr::layout(IMAGE_BYTES)?[3].end();
@@ -56,6 +61,11 @@ impl InspectedCard {
         }
         let fingerprint =
             CardFingerprint::read(&mut &*file, block.size_bytes, block.logical_block)?;
+        if !loop_fixture && fingerprint.parts.is_empty() {
+            return Err(crate::invalid(
+                "a physical card must have an approved partition fingerprint",
+            ));
+        }
         Ok(Self {
             name,
             block,
@@ -81,23 +91,7 @@ impl InspectedCard {
         mounts: &[(DeviceNumber, PathBuf)],
         swaps: &[DeviceNumber],
     ) -> Vec<CardUse> {
-        let contains = |device| {
-            device == self.block.device
-                || self.disk.partitions.iter().any(|(_, part)| *part == device)
-        };
-        let mut uses: Vec<_> = mounts
-            .iter()
-            .filter(|(device, _)| contains(*device))
-            .map(|(device, point)| CardUse::Mount(*device, point.clone()))
-            .collect();
-        uses.extend(
-            swaps
-                .iter()
-                .filter(|device| contains(**device))
-                .copied()
-                .map(CardUse::Swap),
-        );
-        uses
+        live_uses(self.block.device, &self.disk, mounts, swaps)
     }
 
     /// Check the first-flash fingerprint and reject active kernel consumers.
@@ -136,6 +130,29 @@ impl InspectedCard {
         }
         Ok(())
     }
+}
+
+pub(crate) fn live_uses(
+    disk_device: DeviceNumber,
+    disk: &SysDisk,
+    mounts: &[(DeviceNumber, PathBuf)],
+    swaps: &[DeviceNumber],
+) -> Vec<CardUse> {
+    let contains =
+        |device| device == disk_device || disk.partitions.iter().any(|(_, part)| *part == device);
+    let mut uses: Vec<_> = mounts
+        .iter()
+        .filter(|(device, _)| contains(*device))
+        .map(|(device, point)| CardUse::Mount(*device, point.clone()))
+        .collect();
+    uses.extend(
+        swaps
+            .iter()
+            .filter(|device| contains(**device))
+            .copied()
+            .map(CardUse::Swap),
+    );
+    uses
 }
 
 /// A mount or swap user of the card, resolved by block-device number.
