@@ -2306,3 +2306,7 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - `just smoke-sd-launch` passed with a fresh disposable image. The Rust and Linux boots activated the same swap partition. Linux read the Rust marker under `/home` and wrote one under `/etc/local`. After rebuilding for Rust, both markers remained. Each guest reported clean storage teardown and powered off. The wrong-generation launch refused to boot, and the final data check returned e2fsck status 0.
 - The minimal CPIO measured 29,757,404 bytes on both builds. The full test archives measured 56,966,036 bytes (Rust) and 57,098,280 bytes (Linux). The persistent test image was 34,359,738,368 bytes apparent and used 85 MiB on the host. Runtime memory reclaimed during handoff was not measured.
 - Pi firmware staging supports direct firmware boot and UART chainloading. The physical card was not written or unmounted. The firmware directory and boot on the physical Pi remain to be verified.
+
+### 2026-12-04 — Merge the ext4 allocation checksum clarification
+
+- Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.

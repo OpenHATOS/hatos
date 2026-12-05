@@ -429,7 +429,9 @@ include:
   when it replays after a Rust hard stop.
   An ordered file or symlink data write failure disables
   further mutations and is reported by sync. The Linux fallback mounts the
-  FAT32 partition from this image.
+  FAT32 partition from this image. Allocation bitmap checksums use the
+  volume CRC32C seed. Group descriptor checksums also include the group
+  number.
 
 - **Rust swap:** The fstab service can activate one SD partition with a valid
   4 KiB swap v1 header. The kernel checks the declared area against the
