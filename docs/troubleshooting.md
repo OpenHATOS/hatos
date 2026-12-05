@@ -65,6 +65,7 @@ layout mismatch may require backing up the data and recreating the image with
 reason for a missing root or failed preflight. Preflight names the missing or
 invalid boot-critical file or service. Look on serial for Rust and for headless
 Linux. The Linux graphical QEMU recipe uses the emulated display (`tty1`).
+Type recovery commands there with the guest's USB keyboard.
 
 If the guest reached the SD root but the launcher shows a storage warning,
 run `hatosctl logs storage.service` in the guest. A pending journal normally

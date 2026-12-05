@@ -38,7 +38,10 @@ Run `just smoke-sdroot-preflight` and
 with a missing `/sbin/init`, a malformed console unit, or a truncated
 `hatos-console` executable. The launcher checks the image generation as
 usual. Each boot must report the failed preflight, answer a command on the
-initramfs recovery console, and power off without switching root.
+initramfs recovery console, and power off without switching root. Linux also
+boots without a drive and without a root selector with serial disabled. In
+those cases the test powers off through the framebuffer console on `tty1`
+using the virtual USB keyboard.
 
 `just smoke-sdroot-interchange` writes two files while booted under
 Linux. The host builds two committed journal transactions and revokes one
