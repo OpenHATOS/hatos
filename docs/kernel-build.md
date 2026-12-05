@@ -425,7 +425,9 @@ include:
   An ordered file or symlink data write failure disables
   further mutations and is reported by sync. FAT32 from this partitioned
   image and swap activation
-  remain available through the Linux fallback.
+  remain available through the Linux fallback. Allocation bitmap checksums
+  use the volume CRC32C seed. Group descriptor checksums also include the
+  group number.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,

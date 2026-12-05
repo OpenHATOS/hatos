@@ -35,6 +35,9 @@ file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
 file /etc/hatos/licenses/ripgrep.txt $root/config/licenses/ripgrep.txt 644 0 0
 file /etc/hatos/licenses/russh.txt $root/config/licenses/russh.txt 644 0 0
 file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt 644 0 0
+file /etc/hatos/licenses/HATOS-GPL-2.0.txt $root/LICENSE 644 0 0
+file /etc/hatos/licenses/HATOS-MIT.txt $root/LICENSE-MIT 644 0 0
+file /etc/hatos/licenses/HATOS-Apache-2.0.txt $root/LICENSE-APACHE 644 0 0
 dir /etc/ssh 700 0 0
 file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
 file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
