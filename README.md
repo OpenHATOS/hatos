@@ -143,7 +143,8 @@ and `just boot-linux` to boot the same image with the upstream Linux kernel.
 See the [storage guide](docs/storage.md) for recovery and maintenance.
 
 `just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
-`just smoke-sdroot-preflight` checks the initramfs recovery console with incomplete or invalid SD roots.
+`just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
+including Linux framebuffer recovery with a USB keyboard.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.

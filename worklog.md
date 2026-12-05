@@ -2403,3 +2403,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - `just smoke-sdroot-degraded-gui` passed on both kernels with recorded filesystem errors on p4. The test uses the graphical launcher arguments and exposes serial diagnostics in headless QEMU. It checked the SD generation, root switch, warning banner, first presented frame, and USB keyboard discovery before opening Console with Enter.
 - SSH confirmed there was no p4 mount. The test typed `/bin/hatosctl poweroff` through the emulated USB device. Both guests reported clean storage teardown and exited. Rust exposes the keyboard as `HATOS USB Keyboard`, while Linux reports the QEMU device name.
 - `just check` passed, and the Python tests passed again after selecting the correct keyboard name for each kernel.
+
+### 2026-12-04 — Restored keyboard input on the Linux recovery console
+
+- With serial disabled, the Linux fallback displayed the recovery prompt on tty1, but the USB keyboard could not enter a shutdown command. The console wrapper passed zero to KDSKBMODE. The pinned Linux ABI defines zero as K_RAW and one as K_XLATE. The wrapper now selects translated input for the text console.
+- Linux QEMU powered off via a virtual USB keyboard both without an SD drive and with a valid SD image but no root selector. The smoke observed the guest shutdown state via QMP. Linux and Rust also passed the malformed-root serial cases and the degraded graphical Console check after the fix.
+- Separate Rust checks with no drive or no root selector verified that the recovery prompt stayed on serial with console=tty1. The prompt answered a command and powered off in both cases. The Rust kernel's tty1 mode ioctls remain compatibility no-ops. `just check` passed.

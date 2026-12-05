@@ -199,6 +199,10 @@ def storage_faults(kernel, image, env, artifacts, run):
 
 def root_preflight(kernel, image, env, artifacts, run):
     run(f"sd-image-{kernel}")
+    if kernel == "linux":
+        for case in ("no-drive", "no-root-selector"):
+            framebuffer_recovery(case, image, env, artifacts / case)
+
     directory, binary, dtb = kernel_artifacts(kernel)
     source = (directory / "rootfs.list").read_text().splitlines()
     root_list = image.with_name("rootfs.list")
@@ -234,6 +238,75 @@ def root_preflight(kernel, image, env, artifacts, run):
         ], cwd=ROOT, check=True, timeout=120)
         boot(recipe, kernel, [reply], env, artifacts / name, recovery_detail=reason)
         print(f"PASS [{kernel}]: {name} was refused before switching root", flush=True)
+
+
+def qmp_key(stream, *codes):
+    qmp_request(stream, "send-key", {
+        "keys": [{"type": "qcode", "data": code} for code in codes], "hold-time": 40,
+    })
+    time.sleep(0.12)
+
+
+def gui_poweroff(stream):
+    codes = {" ": "spc", "/": "slash"}
+    for letter in "/bin/hatosctl poweroff":
+        qmp_key(stream, codes.get(letter, letter))
+    qmp_key(stream, "ret")
+
+
+def framebuffer_recovery(case, image, env, artifacts):
+    monitor = image.with_suffix(".qmp")
+    monitor.unlink(missing_ok=True)
+    with build_lock(False):
+        generation = checked_generation("linux", image)
+        command = qemu_command("linux", image, generation, env["HATOS_SSH_PORT"], True, None)
+        command[command.index("-serial") + 1] = "none"
+        command[command.index("-display") + 1] = "none"
+        command.remove("-daemonize")
+        if case == "no-drive":
+            drive = command.index("-drive")
+            del command[drive:drive + 2]
+        else:
+            append = command.index("-append") + 1
+            command[append] = command[append].replace(" hatos.root=LABEL=hatos-root", "")
+        # Keep QEMU open after the guest powers off so QMP can report its run state.
+        command.extend(("-no-shutdown", "-qmp", f"unix:{monitor},server=on,wait=off"))
+        guest = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL)
+        try:
+            wait_for_qemu(guest, monitor, False)
+        except BaseException:
+            guest.kill()
+            guest.wait()
+            raise
+    with guest:
+        try:
+            with socket.socket(socket.AF_UNIX) as connection:
+                connection.settimeout(10)
+                connection.connect(str(monitor))
+                with connection.makefile("rwb", buffering=0) as stream:
+                    if "QMP" not in json.loads(stream.readline()):
+                        raise RuntimeError("QEMU monitor did not identify itself")
+                    qmp_request(stream, "qmp_capabilities")
+                    deadline = time.monotonic() + 60
+                    while time.monotonic() < deadline:
+                        qmp_key(stream, "ctrl", "u")
+                        gui_poweroff(stream)
+                        if qmp_request(stream, "query-status")["status"] == "shutdown":
+                            qmp_request(stream, "quit")
+                            break
+                        time.sleep(0.5)
+                    else:
+                        artifacts.mkdir(parents=True, exist_ok=True)
+                        screen = artifacts / "tty1.ppm"
+                        qmp_request(stream, "screendump", {"filename": str(screen)})
+                        raise RuntimeError(f"{case}: recovery did not power off from USB input; see {screen}")
+            if guest.wait(timeout=15):
+                raise RuntimeError(f"{case}: failed to exit after guest poweroff")
+        finally:
+            if guest.poll() is None:
+                guest.kill()
+                guest.wait()
+    print(f"PASS [linux]: {case} recovered on tty1 and accepted USB poweroff with serial disabled", flush=True)
 
 
 def graphical_storage_failure(kernel, image, env, artifacts, run):
@@ -287,19 +360,10 @@ def graphical_storage_failure(kernel, image, env, artifacts, run):
                         raise RuntimeError("QEMU monitor did not identify itself")
                     qmp_request(stream, "qmp_capabilities")
 
-                    def key(code):
-                        qmp_request(stream, "send-key", {
-                            "keys": [{"type": "qcode", "data": code}], "hold-time": 40,
-                        })
-                        time.sleep(0.12)
-
-                    key("ret")
+                    qmp_key(stream, "ret")
                     read_until(guest, log, b"APP FOCUS: console", timeout=45)
                     time.sleep(0.3)
-                    codes = {" ": "spc", "/": "slash"}
-                    for letter in "/bin/hatosctl poweroff":
-                        key(codes.get(letter, letter))
-                    key("ret")
+                    gui_poweroff(stream)
             read_until(guest, log, b"HATOS storage teardown (userspace): clean", timeout=40)
             marker = b"HATOS-kernel: powering off" if kernel == "rust" else b"reboot: Power down"
             read_until(guest, log, marker, timeout=30)
