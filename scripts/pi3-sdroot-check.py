@@ -131,7 +131,9 @@ def run(io, args, generation, payload):
             print(f"HDMI capture unavailable: {error}")
     token = secrets.token_hex(16)
     marker = f"/root/.hatos-sdroot-check-{token}"
-    ssh(args.host, f"echo {token} > {marker} && /bin/sync")
+    scratch = marker + ".source"
+    ssh(args.host, f"/bin/printf %s {token} > {scratch}")
+    ssh(args.host, f"/bin/dd if={scratch} of={marker} conv=fsync status=none")
     deadline = time.monotonic() + BOOT_TIMEOUT
     request_shutdown(args.host, "reboot")
     wait_boot(io, 2, deadline, generation, payload, args.baud)
@@ -139,7 +141,7 @@ def run(io, args, generation, payload):
     check_guest(args.host)
     if ssh(args.host, f"/bin/cat {marker}").stdout.strip() != token:
         raise RuntimeError("the Pi's persistent marker did not survive reboot")
-    ssh(args.host, f"/bin/rm {marker} && /bin/sync")
+    ssh(args.host, f"/bin/rm -f {marker} {scratch}")
     request_shutdown(args.host, "poweroff")
     io.read_until(b"HATOS storage teardown (userspace): clean", timeout_s=60, echo=True)
     io.read_until(b"HATOS-kernel: powering off", timeout_s=20, echo=True)

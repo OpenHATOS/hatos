@@ -88,9 +88,12 @@ impl CardImage {
             || (has_any_root
                 && (!has_root
                     || !tokens.contains(&format!("hatos.generation={generation}").as_str())))
-            || tokens
-                .iter()
-                .any(|token| token.split('=').next() == Some("hatos.disposable_vm"))
+            || tokens.iter().any(|token| {
+                matches!(
+                    token.split('=').next(),
+                    Some("hatos.disposable_vm" | "hatos.ext4.defer_checkpoint")
+                )
+            })
         {
             return Err(crate::invalid(
                 "invalid Pi cmdline.txt; run just sd-image-pi",
@@ -341,14 +344,16 @@ fn check_partition(file: &File, part: &Partition, tool: &str) -> io::Result<()> 
 }
 
 fn copy_block_partition(file: &File, part: &Partition, copy: &File) -> io::Result<()> {
+    const BLOCK: usize = crate::sparse::BLOCK;
+    static ZERO_BLOCK: [u8; BLOCK] = [0; BLOCK];
     let mut data = vec![0; CHUNK];
     let mut offset = 0;
     while offset < part.len() {
         let len = chunk_size(part.len() - offset);
         file.read_exact_at(&mut data[..len], part.offset() + offset)?;
-        for (index, block) in data[..len].chunks(64 * 1024).enumerate() {
-            if block.iter().any(|&byte| byte != 0) {
-                copy.write_all_at(block, offset + index as u64 * 64 * 1024)?;
+        for (index, block) in data[..len].chunks(BLOCK).enumerate() {
+            if block != &ZERO_BLOCK[..block.len()] {
+                copy.write_all_at(block, offset + (index * BLOCK) as u64)?;
             }
         }
         offset += len as u64;
@@ -435,6 +440,29 @@ mod tests {
         target.write_all_at(&[255], 4096).unwrap();
         let mismatch = source.verify(&target, IMAGE_BYTES, id, true).unwrap_err();
         assert!(mismatch.to_string().contains("card contents differ"));
+    }
+
+    #[test]
+    fn block_partition_readback_copies_data_and_preserves_zero_ranges() {
+        let device = tempfile::tempfile().unwrap();
+        let copy = tempfile::tempfile().unwrap();
+        let part = Partition {
+            start_lba: 1,
+            sectors: 257,
+            kind: mbr::PartKind::Linux,
+        };
+        device.set_len(part.end() + 512).unwrap();
+        copy.set_len(part.len()).unwrap();
+        device.write_all_at(b"outside", part.end()).unwrap();
+        device.write_all_at(b"inside", part.end() - 6).unwrap();
+
+        copy_block_partition(&device, &part, &copy).unwrap();
+        let mut bytes = Vec::new();
+        (&copy).read_to_end(&mut bytes).unwrap();
+        let (zeros, tail) = bytes.split_last_chunk::<6>().unwrap();
+        assert_eq!(tail, b"inside");
+        assert!(zeros.iter().all(|&byte| byte == 0));
+        assert_eq!(bytes.len() as u64, part.len());
     }
 
     #[test]

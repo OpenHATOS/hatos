@@ -5,8 +5,9 @@ import socket
 import struct
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import zlib
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
@@ -94,6 +95,30 @@ class PiSdRootTests(unittest.TestCase):
             CHECK.check_mounts("\n".join(mounts[:-1]), swaps)
         with self.assertRaisesRegex(RuntimeError, "has not activated swap"):
             CHECK.check_mounts(mountinfo, "")
+
+    def test_bench_fsyncs_the_marker_before_reboot(self):
+        args = SimpleNamespace(host="192.0.2.1", hdmi=False, baud=115200)
+        transport = Mock()
+        guest = Mock(side_effect=[
+            SimpleNamespace(stdout=""),
+            SimpleNamespace(stdout=""),
+            SimpleNamespace(stdout="durable-marker"),
+            SimpleNamespace(stdout=""),
+        ])
+        with (patch.object(CHECK, "ssh", guest),
+              patch.object(CHECK.subprocess, "run"),
+              patch.object(CHECK, "wait_boot"),
+              patch.object(CHECK, "wait_ssh"),
+              patch.object(CHECK, "check_guest"),
+              patch.object(CHECK, "request_shutdown") as shutdown,
+              patch.object(CHECK.secrets, "token_hex", return_value="durable-marker")):
+            CHECK.run(transport, args, GENERATION, None)
+        commands = [call.args[1] for call in guest.call_args_list]
+        self.assertIn("printf %s durable-marker >", commands[0])
+        self.assertIn("of=/root/.hatos-sdroot-check-durable-marker conv=fsync", commands[1])
+        self.assertTrue(commands[1].startswith("/bin/dd if="))
+        self.assertEqual(shutdown.call_args_list[0].args, (args.host, "reboot"))
+        self.assertEqual(shutdown.call_args_list[1].args, (args.host, "poweroff"))
 
     def test_existing_uart_deploy_accepts_an_already_synced_chainloader(self):
         with tempfile.TemporaryDirectory() as directory:

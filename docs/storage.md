@@ -90,7 +90,7 @@ After the owner moves a verified card into the Pi, run
 `python3 scripts/pi3-sdroot-check.py --hdmi` for a direct firmware boot, or
 `python3 scripts/pi3-sdroot-check.py --uartboot` for the chainloader variant.
 The script uses the flashed generation record to check both boots, verifies
-the mounts and swap over SSH, and checks a persistent marker after reboot.
+the mounts and swap over SSH, and checks a file written with `fsync` before reboot.
 It powers off through the guest and waits for the clean serial teardown
 message. The HDMI capture is optional. Physical SD-root verification is
 pending.

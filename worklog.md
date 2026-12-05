@@ -2349,3 +2349,8 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - The hosted unit suite passed. The first SonarCloud scan measured 54.1% coverage on the flash PR's new lines. Added the instrumented loop-device flash to the coverage job so it measures the actual descriptor, partition refresh, and readback code. Extended the loop script to check wrong geometry, a wrong token, and attempted override of a saved record.
 - The bench command takes an IPv4 address and uses the designated serial bridge, power relay, and card record. The Python tests and workflow lint passed. Hosted coverage for the revised job is pending.
+
+### 2026-12-04 — Bench marker fsync and sparse card readback
+
+- The physical verification script now creates its token and copies it with `dd conv=fsync` before requesting reboot. This uses the guest's installed applets and checks the reboot marker over SSH. A mocked bench run checks the write and shutdown sequence.
+- The block-device verifier compares each readback chunk with a zero buffer before copying it into the checker file. A bounded fixture verifies that it preserves sparse zero ranges, copies the final partial chunk and excludes bytes after the partition.
