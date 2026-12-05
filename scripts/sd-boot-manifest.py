@@ -61,11 +61,13 @@ def boot_manifest(full_manifest: Path, units: Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("full_manifest", type=Path)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("kernel", choices=("rust", "linux"))
     args = parser.parse_args()
-    units = Path(__file__).resolve().parent.parent / "config" / "units-initramfs"
-    args.output.write_text(boot_manifest(args.full_manifest, units))
+    root = Path(__file__).resolve().parent.parent
+    build = root / "build"
+    output = build / "rust-kernel" if args.kernel == "rust" else build / "linux-qemu"
+    manifest = boot_manifest(build / "initramfs.list", root / "config/units-initramfs")
+    (output / "initramfs-boot.list").write_text(manifest)
 
 
 if __name__ == "__main__":
