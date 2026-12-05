@@ -379,8 +379,7 @@ include:
   orphan list is reclaimed before the recovery flag is cleared, including on a
   read-only mount backed by writable media. The smoke tests orphan reclamation
   on the SD root before PID 1 switches roots. Orphans using deeper extent
-  trees or legacy indirect block maps require Linux recovery. The Rust driver
-  currently rejects read/write guest mounts.
+  trees or legacy indirect block maps require Linux recovery.
 
 - **JBD2 write engine:** Kernel-core can initialize an empty journal with
   checksum v3 and assemble transactions of up to 256 metadata blocks,
@@ -406,11 +405,20 @@ include:
   and removal reclaim space in bounded transactions using the legacy ext4
   orphan chain. Unlinked open inodes survive until the last release. Host
   tests check finished images with e2fsprogs and recover namespace changes
-  after interrupted commits. Guest mounts remain read-only while VFS
-  integration is pending. A failed ordered file or symlink data write
-  disables further mutations and is reported by sync. Allocation bitmap
-  checksums use the volume CRC32C seed. Group descriptor checksums also
-  include the group number.
+  after interrupted commits. On the Rust kernel, `storage.service` uses these
+  operations on the SD data partition and binds its directories to `/home`,
+  `/var`, `/usr/local`, and `/etc/local`. Guest `fsync`, `fdatasync`,
+  `syncfs`, and `sync` flush the backing journal. The idle loop commits aged
+  transactions, and shutdown unmounts the persistent paths. The SD root
+  remains read-only. The journal recovery feature marks live writable mounts.
+  Keeping the ext4 validation flag lets Linux recognize the volume as checked
+  when it replays after a Rust hard stop.
+  An ordered file or symlink data write failure disables
+  further mutations and is reported by sync. FAT32 from this partitioned
+  image and swap activation
+  remain available through the Linux fallback. Allocation bitmap checksums
+  use the volume CRC32C seed. Group descriptor checksums also include the
+  group number.
 
 - **Rust kernel VFS:** `kernel-core/src/mount.rs` walks path components across
   mounts and symlinks. The booted kernel uses it for `/`, `/run`, `/proc`,
@@ -531,6 +539,7 @@ just boot-rust-kernel       # boot build/rust-kernel/Image in headless QEMU rasp
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
+just smoke-rust-sd          # verify Rust ext4 data persistence in QEMU
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU
 just smoke-rust-gui         # verify graphical.target (/dev/fb0, Wayland, Iced launcher) in QEMU
 just smoke-rust-hid         # verify DWC2 USB HID keyboard -> evdev -> compositor navigation in QEMU

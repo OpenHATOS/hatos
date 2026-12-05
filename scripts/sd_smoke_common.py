@@ -8,7 +8,14 @@ BUILD = ROOT / "build"
 DATA_MOUNTS = ("/data", "/home", "/var", "/usr/local", "/etc/local")
 
 
-def make_image(fixture: Path, bootable: bool, generation: str, data_label: str | None = None) -> Path:
+def make_image(
+    fixture: Path,
+    bootable: bool,
+    generation: str,
+    data_label: str | None = None,
+    *,
+    extra_root_entries: tuple[str, ...] = (),
+) -> Path:
     marker = fixture / "generation"
     marker.write_text(f"{generation}\n")
     manifest = fixture / "root.list"
@@ -32,6 +39,7 @@ def make_image(fixture: Path, bootable: bool, generation: str, data_label: str |
             f"file /etc/fstab {ROOT / 'config/fstab'} 644 0 0",
             f"file /usr/share/hatos/data-layout {ROOT / 'config/data-layout'} 644 0 0",
         ])
+    lines.extend(extra_root_entries)
     lines.append(f"file /etc/generation {marker} 644 0 0")
     manifest.write_text("\n".join(lines) + "\n")
     image = fixture / "card.img"

@@ -71,6 +71,15 @@ impl<D: BlockDevice> Ext4Fs<D> {
     /// # Errors
     /// Returns an error if committing or clearing the recovery anchor fails.
     pub fn unmount(mut self, unix_seconds: u64) -> Result<D, Error> {
+        self.finish_mount(unix_seconds)?;
+        Ok(self.device)
+    }
+
+    /// Retire and flush a writable mount before releasing the device.
+    ///
+    /// # Errors
+    /// Returns an error when the mount is busy or pending writes cannot be flushed.
+    pub fn finish_mount(&mut self, unix_seconds: u64) -> Result<(), Error> {
         if self.writer.is_some() {
             if !self.held.is_empty() {
                 return Err(Error::Io(-errno::EBUSY));
@@ -78,8 +87,25 @@ impl<D: BlockDevice> Ext4Fs<D> {
             self.recover_orphans()?;
             self.sync(unix_seconds)?;
             self.set_recovery_anchor(false)?;
+            self.writer = None;
         }
-        Ok(self.device)
+        Ok(())
+    }
+
+    /// Check the journal's age and commit when it is due.
+    ///
+    /// # Errors
+    /// Returns the first commit failure.
+    pub fn sync_if_due(&mut self, time: WriteTime) -> Result<(), Error> {
+        if self.write_error.is_none()
+            && self
+                .writer
+                .as_ref()
+                .is_some_and(|j| j.needs_commit(time.monotonic_ns, 0))
+        {
+            self.sync(time.unix_seconds)?;
+        }
+        Ok(())
     }
 
     pub(super) fn require_writer(&self) -> Result<(), Error> {

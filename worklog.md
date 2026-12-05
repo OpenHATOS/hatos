@@ -2149,10 +2149,25 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Added a disposable QEMU SD root with a checksummed pending journal and a legacy orphan. The first boot attempt exposed a kernel stack overrun when the release build kept the journal scan frame during reclamation. Separating the two phases reduced the mount frame from about 15 KiB to about 2 KiB in the AArch64 disassembly. The guest then switched roots and reported the expected increment in free inodes.
 - Primary-superblock replay now writes only sectors 2 and 3 after checking the surrounding bytes, the recovery flag, and the block and cluster geometry. The tests reject changes to the cluster geometry and check that a valid update writes only the intended sectors before final journal retirement. Deleted tags, nonzero high block words, and unknown flags are rejected explicitly before replay. The kernel checks, `just check`, and the disposable QEMU ext4 smoke passed.
 
+## 2026-12-04 — Writable SD data through the Rust guest VFS
+
+- The first Rust QEMU boot reached the read-only SD root and continued into the console, but `storage.service` could not mount its required entries. The storage journal showed `EROFS` from creating existing mount-point directories. The Rust kernel now reports `EEXIST` for an existing entry and still returns `EROFS` for a new entry on the read-only root. The guest persistence fixture asserts both results.
+- The next boot mounted the ext4 data partition and bound all four requested directories. The fixture wrote and synced sparse files, verified truncate and rename over a live file descriptor, and checked UID/GID ownership and sticky-directory permissions. Each persistent path reported block device 179:4.
+- A SIGKILL left p4 in `NeedsRecovery`. The host image builder preserved p4 during a rebuild, and the next guest saw the new root generation and all four saved payloads. Guest reboot and poweroff both reported clean storage teardown. The usual watchdog reset occurred under QEMU and the final host `hatos-image fsck --check` returned e2fsck exit 0.
+- `just check` and the Rust read-only ext4 and root recovery smoke passed. These QEMU runs used the full test initramfs. Rust swap, the minimal boot archive, and physical-card image verification remain separate milestones.
+
 ### 2026-12-04 — Ordered ext4 failures keep the mount read-only
 
 - Review identified that the writer latched only `EIO` from file writes. A device timeout after a sector update now latches that errno at the shared ordered-data write path, including for block-backed symlinks. The failed journal step rolls back staged metadata. Later mutations return `EROFS`, and sync returns the original error. Fault injection verified one successful sector, a timeout on the next sector, no change to the file's recorded length, and refusal of later mutations.
 - The existing feature check rejects the read-only-compatible bigalloc bit before reaching the writable allocator. Tests now exercise writable mount rejection for all disallowed feature fixtures. The block and inode bitmap checksum code matches the pinned Linux `fs/ext4/bitmap.c`, which checksums the bitmap from the volume seed. The separate group-descriptor checksum includes the group number.
+
+### 2026-12-04 — Linux recovers the same card after a Rust hard stop
+
+- Linux replayed the Rust-written data journal and verified payloads on all four binds, but the host still reported the volume as unchecked after Linux cleanly unmounted it. Rust had cleared `EXT4_VALID_FS` when setting the journal recovery bit. Linux preserves that flag on writable journaled mounts and restores the incoming state on clean unmount.
+- Rust now preserves the validation flag while making the journal recovery bit durable. The repeat run hard-stopped Rust, booted Linux from the same image, confirmed journal replay and all four payloads, and powered off. The host reported p4 clean and e2fsck exit 0. A subsequent Rust boot verified all payloads again. The kernel fixture now checks both superblock bits after a simulated hard stop.
+
+### 2026-12-04 — Merge notes from main
+
 - Moved the allocation-bitmap checksum into the checksum module used by the ext4 writer. This keeps the volume-seeded Linux bitmap formula next to the separate group-number-seeded descriptor calculation. `just check-kernel` passed, including the ext4 fixture checks through e2fsprogs.
 ## 2026-12-04 — Relicense: GPL-3.0-only → GPL-2.0-or-later
 

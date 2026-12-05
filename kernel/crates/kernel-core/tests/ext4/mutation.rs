@@ -70,6 +70,7 @@ fn creates_writes_and_recovers_through_a_writable_mount() {
         // Dropping the mount models a stop after the durable sync.
     }
     assert_ne!(bytes[1024 + 0x60] & 4, 0);
+    assert_eq!(bytes[1024 + 0x3a] & 1, 1);
     let mut fs = writable(&mut bytes);
     let dir = fs.lookup(ROOT_INO, "persist").unwrap();
     let file = fs.lookup(dir, "file").unwrap();

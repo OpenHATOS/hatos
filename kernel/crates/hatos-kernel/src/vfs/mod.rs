@@ -127,6 +127,9 @@ impl VfsState {
         {
             return Err(-errno::EBUSY);
         }
+        if matches!(self.filesystems.get(&fs), Some(Backend::Ext4(_))) {
+            return Ok((directory, fs, name.into()));
+        }
         let parent_path = query.path(fs, &directory.vnode)?;
         Ok((directory, fs, backend::child_path(&parent_path, name)))
     }
@@ -197,12 +200,20 @@ impl VfsState {
         backend: Backend,
         fstype: &str,
         source: &str,
-        flags: MountFlags,
+        mut flags: MountFlags,
     ) -> Result<(), i64> {
         self.require_directory(&location)?;
-        let (root, super_options) = match backend {
+        let (root, super_options) = match &backend {
             Backend::Mem(_) => (VnodeKey::Ino(1), "rw"),
-            Backend::Ext4(_) => (VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO)), "ro"),
+            Backend::Ext4(volume) => {
+                let mode = if volume.is_writable() {
+                    "rw"
+                } else {
+                    flags = MountFlags::from_bits(flags.bits() | ms::MS_RDONLY);
+                    "ro"
+                };
+                (VnodeKey::Ino(u64::from(kernel_core::ext4::ROOT_INO)), mode)
+            }
             _ => (VnodeKey::Path("/".into()), "rw"),
         };
         let id = self.mounts.attach(
@@ -326,11 +337,11 @@ mod namespace;
 pub use namespace::{mount, pivot_root, umount2};
 
 /// Backing storage identity for an open directory descriptor.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum DirBacking {
     MemFs(FsId, InodeId),
     Data,
-    Ext4,
+    Ext4(Arc<ext4::Ext4Volume>, u32),
     Synthetic,
 }
 
@@ -451,6 +462,11 @@ impl Drop for FileObject {
             Self::Video => {
                 drivers::mmal::close_session();
             }
+            Self::Ext4File { volume, ino, .. }
+            | Self::Dir {
+                backing: DirBacking::Ext4(volume, ino),
+                ..
+            } => volume.release(*ino),
             Self::Console
             | Self::Null
             | Self::Tty1
@@ -470,7 +486,6 @@ impl Drop for FileObject {
             | Self::Evdev { .. }
             | Self::SyntheticFile { .. }
             | Self::FatFile { .. }
-            | Self::Ext4File { .. }
             | Self::Dir { .. }
             | Self::InetSocket(_)
             | Self::EventFd(_)
@@ -709,6 +724,11 @@ pub fn fd_directory(fds: &FdTable, dirfd: i32) -> Result<PathRef, i64> {
 /// # Errors
 /// Returns negated Linux errno on failure.
 pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFile>, i64> {
+    let flags = if flags & open_flags::O_PATH == 0 {
+        flags
+    } else {
+        flags & (open_flags::O_PATH | open_flags::O_DIRECTORY | open_flags::O_CLOEXEC)
+    };
     let create = flags & open_flags::O_CREAT != 0;
     let exclusive = create && flags & open_flags::O_EXCL != 0;
     let mut guard = VFS.lock();
@@ -728,17 +748,7 @@ pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFi
                 let file = open_data(&sub, &held.location, flags)?;
                 return Ok(hold_open(file, held));
             }
-            let lease = vfs.hold(parent.clone())?.lease;
-            let memory = vfs.memfs_mut(fs).ok_or(-errno::ENOENT)?;
-            let id = memory.create_file(&sub, mode & 0o777, false)?;
-            let cred = sched::current_cred();
-            memory.set_created_owner(id, cred.euid, cred.egid);
-            let location = Loc {
-                mount: parent.mount,
-                vnode: VnodeKey::Ino(id),
-            };
-            let file = open_mem(memory, fs, id, &location, flags)?;
-            return Ok(hold_open(file, PathRef { location, lease }));
+            return create_open_file(vfs, &parent, fs, &sub, flags, mode);
         }
         Err(err) => return Err(err),
     };
@@ -803,6 +813,32 @@ pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFi
         _ => Err(-errno::ENOENT),
     }?;
     Ok(hold_open(file, held))
+}
+
+fn create_open_file(
+    vfs: &mut VfsState,
+    parent: &Loc,
+    fs: FsId,
+    sub: &str,
+    flags: u32,
+    mode: u32,
+) -> Result<Arc<OpenFile>, i64> {
+    let lease = vfs.hold(parent.clone())?.lease;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        let (file, location) =
+            volume.create_file(parent, sub, flags, mode & !sched::current_umask())?;
+        return Ok(hold_open(file, PathRef { location, lease }));
+    }
+    let memory = vfs.memfs_mut(fs).ok_or(-errno::ENOENT)?;
+    let id = memory.create_file(sub, mode & 0o777 & !sched::current_umask(), false)?;
+    let cred = sched::current_cred();
+    memory.set_created_owner(id, cred.euid, cred.egid);
+    let location = Loc {
+        mount: parent.mount,
+        vnode: VnodeKey::Ino(id),
+    };
+    let file = open_mem(memory, fs, id, &location, flags)?;
+    Ok(hold_open(file, PathRef { location, lease }))
 }
 
 fn hold_open(mut file: Arc<OpenFile>, path: PathRef) -> Arc<OpenFile> {
@@ -1139,7 +1175,10 @@ pub fn readlink_path(path: &PathRequest) -> Result<String, i64> {
 pub fn symlink_path(path: &PathRequest, target: &str) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (_, mount, sub) = vfs.entry(path)?;
+    let (parent, mount, sub) = vfs.entry(path)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.symlink(ext4::node_id(&parent.vnode)?, &sub, target);
+    }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
     let ino = fs.create_symlink(&sub, target)?;
     let cred = sched::current_cred();
@@ -1162,6 +1201,13 @@ pub fn rename_path(old_path: &PathRequest, new_path: &PathRequest, flags: u64) -
     if fs == DATA_FS {
         drop(guard);
         return drivers::sdhost::rename(&old_sub, &new_sub, flags);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&fs) {
+        return volume.rename(
+            (ext4::node_id(&old_parent.vnode)?, &old_sub),
+            (ext4::node_id(&new_parent.vnode)?, &new_sub),
+            flags,
+        );
     }
     let fs = vfs.memfs_mut(fs).ok_or(-errno::EACCES)?;
     fs.rename_with_flags(&old_sub, &new_sub, flags)
@@ -1206,13 +1252,24 @@ pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
 pub fn mkdir_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let mut guard = VFS.lock();
     let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
-    let (_, mount, sub) = vfs.entry(path)?;
+    let (parent, mount, sub) = match vfs.entry(path) {
+        Err(e) if e == -errno::EROFS && vfs.resolve(path, false).is_ok() => {
+            // mkdir(2) reports EEXIST for an existing entry on a read-only
+            // mount. create_dir_all relies on this for mountpoint setup.
+            return Err(-errno::EEXIST);
+        }
+        result => result?,
+    };
     if mount == DATA_FS {
         drop(guard);
         return drivers::sdhost::mkdir(&sub);
     }
     if mount == DEV_FS && sub == "/pts" {
         return Ok(());
+    }
+    let mode = mode & !sched::current_umask();
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.mkdir(ext4::node_id(&parent.vnode)?, &sub, mode);
     }
     let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
     let ino = fs.mkdir(&sub, mode)?;
@@ -1254,6 +1311,9 @@ pub fn unlink_path(path: &PathRequest, rmdir: bool) -> Result<(), i64> {
         drop(guard);
         return drivers::sdhost::unlink(&sub, rmdir);
     }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.unlink(ext4::node_id(&parent.vnode)?, &sub, rmdir);
+    }
     let socket_path = if rmdir {
         None
     } else {
@@ -1287,11 +1347,14 @@ pub fn chmod_file(file: &OpenFile, mode: u32) -> Result<(), i64> {
             let fs = vfs.memfs_mut(*mount).ok_or(-errno::ENOENT)?;
             fs.chmod(*ino, mode, &sched::current_cred())
         }
-        FileObject::Ext4File { .. }
+        FileObject::Ext4File { volume, ino, .. }
         | FileObject::Dir {
-            backing: DirBacking::Ext4,
+            backing: DirBacking::Ext4(volume, ino),
             ..
-        } => Err(-errno::EROFS),
+        } => {
+            file.require_backing_writable()?;
+            volume.chmod(*ino, mode)
+        }
         FileObject::FatFile { .. } => file.require_backing_writable(),
         // FAT32 (/data) and synthetic directories have no mutable POSIX mode bits.
         _ => Err(-errno::EINVAL),
@@ -1308,6 +1371,9 @@ pub fn chmod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
     let node = vfs.resolve(path, true)?;
     vfs.require_writable(node.mount)?;
     let mount = vfs.filesystem(&node)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.chmod(ext4::node_id(&node.vnode)?, mode);
+    }
     if let Some(fs) = vfs.memfs_mut(mount) {
         fs.chmod(backend::inode(&node.vnode)?, mode, &sched::current_cred())?;
     }
@@ -1340,7 +1406,12 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.read_at(*ino, offset, dst)
         }
-        FileObject::Ext4File { volume, ino, .. } => volume.read(*ino, offset, dst),
+        FileObject::Ext4File { volume, ino, .. } => {
+            if file.status_flags.lock().get() & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                return Err(-errno::EBADF);
+            }
+            volume.read(*ino, offset, dst)
+        }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
         FileObject::SdBlock { minor, .. } => drivers::sdhost::read_at(*minor, offset, dst),
         FileObject::SyntheticFile { data, .. } => {
@@ -1373,7 +1444,13 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
         return drivers::sdhost::write_file(&rel, offset, src);
     }
     match &*file.object.lock() {
-        FileObject::Ext4File { .. } => Err(-errno::EROFS),
+        FileObject::Ext4File { volume, ino, .. } => {
+            let flags = ext4_write_flags(file)?;
+            file.require_backing_writable()?;
+            volume
+                .write(*ino, offset, src, flags)
+                .map(|(_, count)| count)
+        }
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
@@ -1405,7 +1482,11 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
         return drivers::sdhost::truncate_file(&rel, len);
     }
     match &*file.object.lock() {
-        FileObject::Ext4File { .. } => Err(-errno::EROFS),
+        FileObject::Ext4File { volume, ino, .. } => {
+            ext4_write_flags(file)?;
+            file.require_backing_writable()?;
+            volume.truncate(*ino, len)
+        }
         FileObject::MemFile { mount, ino, .. } => {
             let mut guard = VFS.lock();
             let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
@@ -1422,6 +1503,9 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
 /// # Errors
 /// Returns `-ESPIPE` or `-EINVAL`.
 pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
     let fat_info = {
         let guard = file.object.lock();
         if let FileObject::FatFile {
@@ -1623,6 +1707,11 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             let fs = vfs.memfs(*mount).ok_or(-errno::EBADF)?;
             fs.stat(*ino)
         }
+        FileObject::Ext4File { volume, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, ino),
+            ..
+        } => volume.stat(*ino),
         FileObject::SyntheticFile { stat, .. } | FileObject::Dir { stat, .. } => Ok(*stat),
         FileObject::PipeRead(_) | FileObject::PipeWrite(_) => {
             Ok(synthetic_stat(100, 6, file_mode::S_IFIFO | 0o600, 0))
@@ -1645,7 +1734,6 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             st.st_rdev = (136 << 8) | u64::from(idx & 0xff);
             Ok(st)
         }
-        FileObject::Ext4File { volume, ino, .. } => volume.stat(*ino),
         FileObject::FatFile { .. } => unreachable!(),
     }
 }
@@ -2046,7 +2134,17 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
-            FileObject::Ext4File { .. } => Err(-errno::EROFS),
+            FileObject::Ext4File {
+                volume,
+                ino,
+                offset,
+            } => {
+                let flags = ext4_write_flags(file)?;
+                file.require_backing_writable()?;
+                let (start, count) = volume.write(*ino, *offset, src, flags)?;
+                *offset = start + count;
+                Ok(count)
+            }
             FileObject::MemFile { mount, ino, offset } => {
                 let mut guard = VFS.lock();
                 let vfs = guard.as_mut().ok_or(-errno::EBADF)?;
@@ -2084,4 +2182,113 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
         file.bump_io_seq();
     }
     res
+}
+
+fn ext4_write_flags(file: &OpenFile) -> Result<u32, i64> {
+    let flags = file.status_flags.lock().get();
+    if flags & open_flags::O_PATH != 0 || flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+        Err(-errno::EBADF)
+    } else {
+        Ok(flags)
+    }
+}
+
+/// Flush pending writes on the filesystem backing an open descriptor.
+///
+/// # Errors
+/// Returns an error for an invalid descriptor or failed commit.
+pub fn sync_file(file: &OpenFile) -> Result<(), i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    match &*file.object.lock() {
+        FileObject::Ext4File { volume, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, _),
+            ..
+        } => volume.sync(),
+        FileObject::FatFile { .. }
+        | FileObject::SdBlock { .. }
+        | FileObject::Dir {
+            backing: DirBacking::Data,
+            ..
+        } => drivers::sdhost::sync(),
+        _ => Ok(()),
+    }
+}
+
+/// Commit pending ext4 data and flush the legacy SD backend.
+pub fn sync_all() {
+    if let Some(vfs) = VFS.lock().as_ref() {
+        for backend in vfs.filesystems.values() {
+            if let Backend::Ext4(volume) = backend
+                && let Err(error) = volume.sync()
+            {
+                crate::kprintln!("HATOS-kernel: ext4 sync failed: {error}");
+            }
+        }
+    }
+    if let Err(error) = drivers::sdhost::sync() {
+        crate::kprintln!("HATOS-kernel: SD sync failed: {error}");
+    }
+}
+
+/// Commit ext4 transactions that have exceeded their age limit.
+pub fn poll_periodic() {
+    let time = ext4::write_time();
+    if let Some(vfs) = VFS.lock().as_ref() {
+        for backend in vfs.filesystems.values() {
+            if let Backend::Ext4(volume) = backend
+                && let Some(mut fs) = volume.fs.try_lock()
+                && let Err(error) = fs.sync_if_due(time)
+            {
+                crate::kprintln!("HATOS-kernel: ext4 periodic sync failed: {error}");
+            }
+        }
+    }
+}
+
+/// Update timestamps by path on a writable ext4 mount.
+///
+/// # Errors
+/// Returns an error for an invalid path, permissions, or a timestamp update.
+pub fn set_times_path(
+    path: &PathRequest,
+    follow: bool,
+    times: [Option<kernel_core::abi::Timespec>; 2],
+    current: bool,
+) -> Result<(), i64> {
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let node = vfs.resolve(path, follow)?;
+    vfs.require_writable(node.mount)?;
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&vfs.filesystem(&node)?) {
+        return volume.set_times(ext4::node_id(&node.vnode)?, times, current);
+    }
+    Err(-errno::EOPNOTSUPP)
+}
+
+/// Update timestamps by descriptor on a writable ext4 mount.
+///
+/// # Errors
+/// Returns an error for an invalid descriptor, permissions, or a timestamp update.
+pub fn set_times_fd(
+    file: &OpenFile,
+    times: [Option<kernel_core::abi::Timespec>; 2],
+    current: bool,
+) -> Result<(), i64> {
+    if file.is_path_only() {
+        return Err(-errno::EBADF);
+    }
+    match &*file.object.lock() {
+        FileObject::Ext4File { volume, ino, .. }
+        | FileObject::Dir {
+            backing: DirBacking::Ext4(volume, ino),
+            ..
+        } => {
+            file.require_backing_writable()?;
+            volume.set_times(*ino, times, current)
+        }
+        _ => Err(-errno::EOPNOTSUPP),
+    }
 }

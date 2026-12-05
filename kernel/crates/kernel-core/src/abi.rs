@@ -99,6 +99,8 @@ pub mod nr {
     pub const SYNC: u64 = 81;
     pub const FSYNC: u64 = 82;
     pub const FDATASYNC: u64 = 83;
+    pub const UTIMENSAT: u64 = 88;
+    pub const SYNCFS: u64 = 267;
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const WAITID: u64 = 95;
@@ -228,6 +230,7 @@ pub mod open_flags {
     pub const O_TRUNC: u32 = 512;
     pub const O_APPEND: u32 = 1024;
     pub const O_NONBLOCK: u32 = 2048;
+    pub const O_DSYNC: u32 = 0x1000;
     pub const O_DIRECTORY: u32 = 0x4000;
     pub const O_CLOEXEC: u32 = 0x80000;
     pub const O_PATH: u32 = 0x0020_0000;
@@ -311,6 +314,7 @@ pub mod sock {
 /// Process creation, signal, and `wait4` constants.
 pub mod proc {
     pub const CLONE_VM: u64 = 0x0000_0100;
+    pub const CLONE_FS: u64 = 0x0000_0200;
     pub const CLONE_VFORK: u64 = 0x0000_4000;
     pub const CLONE_THREAD: u64 = 0x0001_0000;
     pub const CLONE_SETTLS: u64 = 0x0008_0000;

@@ -55,6 +55,7 @@ pub struct Task {
     pub pgid: u32,
     pub sid: u32,
     pub cred: kernel_core::cred::Credentials,
+    umask: Arc<IrqSpinLock<u32>>,
     pub state: TaskState,
     pub ctx: CpuContext,
     _kernel_stack: Vec<u8>,
@@ -349,6 +350,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         pgid: pid,
         sid: pid,
         cred: kernel_core::cred::Credentials::root(),
+        umask: Arc::new(IrqSpinLock::new(0o022)),
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
@@ -394,6 +396,7 @@ pub fn clone_current(
         inherited_group,
         inherited_session,
         parent_cred,
+        inherited_creation_mask,
         parent_root,
         parent_cwd,
         parent_exe,
@@ -412,6 +415,7 @@ pub fn clone_current(
             parent.pgid,
             parent.sid,
             parent.cred,
+            parent.umask.clone(),
             parent.root.clone(),
             parent.cwd.clone(),
             parent.exe_path.clone(),
@@ -429,6 +433,11 @@ pub fn clone_current(
         Arc::new(IrqSpinLock::new(cloned))
     };
 
+    let child_umask = if flags & proc::CLONE_FS != 0 {
+        inherited_creation_mask
+    } else {
+        Arc::new(IrqSpinLock::new(*inherited_creation_mask.lock()))
+    };
     let child_fds = if share_vm {
         parent_fds
     } else {
@@ -483,6 +492,7 @@ pub fn clone_current(
         pgid: inherited_group,
         sid: inherited_session,
         cred: parent_cred,
+        umask: child_umask,
         state: TaskState::Ready,
         ctx,
         _kernel_stack: kernel_stack,
@@ -1113,6 +1123,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 crate::drivers::hid::poll_periodic();
                 crate::drivers::audio::poll_periodic();
                 crate::drivers::thermal::poll_periodic();
+                crate::vfs::poll_periodic();
             }
             arch::wfi();
         }
@@ -1227,4 +1238,17 @@ pub fn oom_kill_largest() -> Option<u32> {
         }
     }
     Some(victim_pid)
+}
+
+pub fn current_umask() -> u32 {
+    with_current(|task| task.umask.clone()).map_or(0o022, |mask| *mask.lock())
+}
+
+pub fn set_umask(value: u64) -> i64 {
+    with_current(|task| task.umask.clone()).map_or(0o022, |mask| {
+        i64::from(core::mem::replace(
+            &mut *mask.lock(),
+            u32::try_from(value & 0o777).unwrap_or(0),
+        ))
+    })
 }
