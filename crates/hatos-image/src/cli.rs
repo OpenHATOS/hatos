@@ -28,6 +28,7 @@ pub const USAGE: &str = "usage:
   hatos-image flash-plan --image P --device P [--initial-fingerprint SPEC] [--state-dir DIR]
   hatos-image flash --image P --device P --token TOKEN [--initial-fingerprint SPEC] [--state-dir DIR]
   hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
+  hatos-image recover-card --image P --device P --token TOKEN [--state-dir DIR]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
@@ -159,7 +160,9 @@ fn usage(message: &str) -> io::Error {
 pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
     match command {
         #[cfg(target_os = "linux")]
-        "flash-plan" | "flash" | "verify-card" => crate::card_cmd::run(command, args, out),
+        "flash-plan" | "flash" | "verify-card" | "recover-card" => {
+            crate::card_cmd::run(command, args, out)
+        }
         "build" => cmd_build(args, out, err),
         "fsck" => cmd_fsck(args, out, err),
         "extract" => cmd_extract(args),

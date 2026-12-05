@@ -116,7 +116,7 @@ impl CardImage {
     }
 
     pub(crate) fn check_tools() -> io::Result<()> {
-        for tool in ["fsck.vfat", "e2fsck", "udevadm"] {
+        for tool in ["fsck.vfat", "e2fsck"] {
             let status = Command::new(tool)
                 .arg(if tool == "fsck.vfat" { "--help" } else { "-V" })
                 .stdout(std::process::Stdio::null())
