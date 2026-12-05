@@ -2294,3 +2294,8 @@ This corrects "Tools relicensed to MIT OR Apache-2.0; deny.toml and `just check-
 The branch is rebased onto `main`. The relicense commit and the licence-split commit both apply cleanly. On the rebased tree `scripts/check-licenses.sh` exits 0: the three workspaces report "licenses ok", and the GPL-3.0-only fixture is rejected as expected.
 
 Still true after the rebase: the licence change is not on `main` yet. `main` still declares `GPL-3.0-only` in the workspace, `kernel/`, and the tool crates. The ESP32 plan deletion is kept, and the tools are `MIT OR Apache-2.0` as the owner directed.
+
+### 2026-12-04 — Production SD root manifest boots
+
+- The kernel build scripts now produce the complete ext4 root manifest next to the minimal boot archive. It puts programs in `/usr/bin` and supplies the normal `/bin`, `/sbin/init`, and `/root` links. The fstab and data layout manifest are in the root, and persistent mount points stay empty until the data partition is mounted.
+- Built a card image from the production root manifest with the Rust slim kernel, minimal initramfs and DTB as FAT boot files. The Rust QEMU guest switched to that root and reported the SD swap partition active. The normal launch recipes still need to use and coordinate updates to this image.

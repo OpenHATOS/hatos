@@ -373,7 +373,10 @@ include:
   marker, graphical binaries, network services, and SSH keys stay in the
   full archive. The Rust SD smokes supply the boot archive as an external
   initrd with the slim kernel. Existing default kernel images still embed
-  the full initramfs.
+  the full initramfs. Both kernel build directories also receive an ext4
+  `rootfs.list` for the SD image. It installs the full guest under
+  `/usr/bin`, links `/bin` and `/sbin/init`, and leaves the data-backed
+  directories empty for the fstab service.
 
 - **Ext4 journal recovery on Rust:** A read-only mount can refresh a dirty
   volume on writable media. Recovery scans the 4 KiB internal JBD2 log for
