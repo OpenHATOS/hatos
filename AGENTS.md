@@ -2,7 +2,7 @@
 
 ## Intent
 
-HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
+HATOS is a general-purpose operating system written in Rust from the bare-metal
 AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
 Wayland compositor, and a multi-app Iced GUI. Open-source crates and statically
 linked native libraries (including musl) are acceptable. The bare-metal Rust
@@ -10,8 +10,10 @@ kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
 (`linux/`) remains clean and ready to swap back in at any time via
 `HATOS_KERNEL=linux` or the `just *-linux` recipes.
 
-The core runtime targets both QEMU `raspi3b` and physical Raspberry Pi 3 Model B
-Rev 1.2 hardware. Keep UI, application logic, Wayland protocol handling, and
+The Raspberry Pi 3 Model B is the first supported board, not the only intended
+one. The core runtime currently targets both QEMU `raspi3b` and physical
+Raspberry Pi 3 Model B Rev 1.2 hardware; keep board-specific code behind board
+boundaries so more hardware can be added. Keep UI, application logic, Wayland protocol handling, and
 display/input access separate. This is a small purpose-built OS and compositor,
 not a full desktop environment.
 
