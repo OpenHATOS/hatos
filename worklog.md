@@ -2620,6 +2620,10 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Added `hbt.rs` using TDD (`SYNC_MAGIC = b"HBT1"`, `HbtLoadHeader::from_le_bytes`, RAM/bootloader bounds validation, IEEE CRC32 payload verification) and wired `loadhbt` into `hatos-boot` (`cmd.rs`, `main.rs`) for framed CRC32 UART binary uploads.
 - Updated `docs/architecture.md` and `docs/superpowers/plans/2026-12-05-hatos-boot-uboot-rust.md` to reflect all implemented subsystems (Phases 0–6).
 
+### 2026-12-06 — Cap logo in the header banners
+
+- Replaced the purple prompt tile in `assets/header.svg` and `assets/header-dark.svg` with the baseball-cap mark from `assets/hatos-hat.svg` (without its dark tile), scaled to 90% and centred in the old tile's slot. The wordmark, tagline, background gradient and grid are unchanged, and the unused `mark` gradient is gone. The same banners now head the OpenHATOS organization profile README (`OpenHATOS/.github`). Rendered both variants locally to check them; no code or build behavior changed, so `just check` was not rerun.
+
 ### 2026-12-06 — Safe cleanup of abandoned private new-image builds (#44)
 
 - Updated private new-image staging in `crates/hatos-image/src/install.rs` (`open_locked_with`) to use the canonical name `.<image>.new-<pid>-<rand6>` (`rand_bytes(6)`), reusing `parse_canonical_pid` and `pid_alive` extracted as `pub(crate)` helpers from `crates/hatos-image/src/repair.rs`.
