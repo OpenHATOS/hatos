@@ -14,9 +14,8 @@ use crate::{
     customize::{apply_customization, has_customizations},
     device::discover_devices,
     plan::{Customization, PlanRequest, build_plan, resolve_implemented_target},
-    rpi_sd::inspect_physical_sd,
     targets::{MediaKind, TargetRegistry},
-    writer::{ProgressUpdate, WriteReport, write_image},
+    writer::{ProgressUpdate, WriteReport, inspect_image_stream, write_image},
 };
 
 /// Request sent over stdin to the privileged write helper.
@@ -118,29 +117,26 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
         )]));
     }
 
-    if target.media_kind == MediaKind::SdCard
-        && let Some(expected_token) = &request.approval_token
-    {
-        let summary = inspect_physical_sd(&request.device_path, false)?;
-        if summary.approval_token != *expected_token {
-            return Err(ImagerError::UnsafeDevice(vec![format!(
-                "card approval token mismatch (expected {expected_token}, live device is {})",
-                summary.approval_token
-            )]));
-        }
-        if !summary.busy_uses.is_empty() {
-            return Err(ImagerError::UnsafeDevice(summary.busy_uses));
-        }
-    }
-
     let compression = request
         .compression
         .unwrap_or_else(|| Compression::detect_from_path(&request.image_path));
-    let expected_for_plan = if compression == Compression::Raw {
-        request.expected_sha256.as_deref()
-    } else {
-        None
-    };
+
+    // Pre-verify uncompressed size and optional expected SHA-256 BEFORE any destructive I/O.
+    let (uncompressed_bytes, preverified_sha) =
+        inspect_image_stream(&request.image_path, compression, |update| {
+            if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+        })?;
+    if let Some(expected) = &request.expected_sha256
+        && !expected.eq_ignore_ascii_case(&preverified_sha)
+    {
+        return Err(ImagerError::ChecksumMismatch {
+            expected: expected.to_ascii_lowercase(),
+            actual: preverified_sha,
+        });
+    }
 
     let plan = build_plan(
         &registry,
@@ -148,31 +144,47 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
             target_id: &request.target_id,
             image_path: &request.image_path,
             device_path: &request.device_path,
-            expected_sha256: expected_for_plan,
+            expected_sha256: None,
             device_candidate: candidate,
             verify: request.verify,
             customization: request.customization.clone(),
         },
     )?;
 
-    let report = write_image(
-        &plan.image_path,
-        &plan.device_path,
-        compression,
-        plan.verify,
-        |update| {
-            if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
-        },
-    )?;
+    let report = if target.media_kind == MediaKind::SdCard {
+        let expected_token = request.approval_token.as_deref().ok_or_else(|| {
+            ImagerError::UnsafeDevice(vec![
+                "physical SD card writes require an attachment-bound approval_token from `hatos-imager inspect-card`"
+                    .into(),
+            ])
+        })?;
+        write_physical_sd_exclusive(
+            &plan.image_path,
+            &plan.device_path,
+            compression,
+            uncompressed_bytes,
+            expected_token,
+            plan.verify,
+            out,
+        )?
+    } else {
+        write_image(
+            &plan.image_path,
+            &plan.device_path,
+            compression,
+            plan.verify,
+            |update| {
+                if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
+                    let _ = writeln!(out, "{line}");
+                    let _ = out.flush();
+                }
+            },
+        )?
+    };
 
-    if let Some(expected) = &request.expected_sha256
-        && !expected.eq_ignore_ascii_case(&report.source_sha256)
-    {
+    if report.source_sha256 != preverified_sha {
         return Err(ImagerError::ChecksumMismatch {
-            expected: expected.to_ascii_lowercase(),
+            expected: preverified_sha,
             actual: report.source_sha256,
         });
     }
@@ -182,4 +194,61 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
     }
 
     Ok(report)
+}
+
+#[cfg(target_os = "linux")]
+fn write_physical_sd_exclusive(
+    image_path: &std::path::Path,
+    device_path: &std::path::Path,
+    compression: Compression,
+    uncompressed_bytes: u64,
+    expected_token: &str,
+    verify: bool,
+    out: &mut dyn Write,
+) -> Result<WriteReport> {
+    use hatos_image::{card::InspectedCard, card_sys};
+
+    let mut exclusive_fd = card_sys::open_exclusive(device_path, true)?;
+    let card = InspectedCard::inspect(device_path, &exclusive_fd, false)?;
+    if card.token() != expected_token {
+        return Err(ImagerError::UnsafeDevice(vec![format!(
+            "card approval token mismatch (expected {expected_token}, live device is {})",
+            card.token()
+        )]));
+    }
+    card.check_unused()?;
+    if uncompressed_bytes > card.block.size_bytes {
+        return Err(ImagerError::UnsafeDevice(vec![format!(
+            "expanded image ({uncompressed_bytes} bytes) exceeds card capacity ({} bytes)",
+            card.block.size_bytes
+        )]));
+    }
+    crate::writer::write_image_to_file(
+        image_path,
+        &mut exclusive_fd,
+        compression,
+        Some(card.block.size_bytes),
+        verify,
+        |update| {
+            if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+        },
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_physical_sd_exclusive(
+    _image_path: &std::path::Path,
+    _device_path: &std::path::Path,
+    _compression: Compression,
+    _uncompressed_bytes: u64,
+    _expected_token: &str,
+    _verify: bool,
+    _out: &mut dyn Write,
+) -> Result<WriteReport> {
+    Err(ImagerError::UnsupportedTarget(
+        "exclusive physical SD card writing is currently implemented on Linux".into(),
+    ))
 }

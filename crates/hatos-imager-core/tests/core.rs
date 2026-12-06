@@ -773,3 +773,92 @@ fn cache_helpers_reject_http_and_handle_empty_extension() {
     );
     assert!(fetch_catalog_https("http://example.invalid/c.toml").is_err());
 }
+
+#[test]
+fn security_hardening_rejects_traversal_empty_verify_and_oversized_stream() {
+    use hatos_imager_core::{
+        rpi_sd::inspect_physical_sd,
+        writer::{inspect_image_stream, verify_image, write_image_to_file},
+    };
+
+    // Parent directory traversal rejected in catalog and physical SD inspection.
+    assert!(Catalog::load_file(Path::new("../escape.toml")).is_err());
+    assert!(inspect_physical_sd(Path::new("/dev/disk/by-id/../../etc/passwd"), false).is_err());
+
+    let tmp = TempDir::new().expect("tempdir");
+    let empty = write_sample_image(tmp.path(), "empty.img", &[]);
+    let dst = write_sample_image(tmp.path(), "dst.img", b"existing");
+    assert!(verify_image(&empty, &dst, Compression::Raw, |_| {}).is_err());
+
+    // Stream inspection and max_bytes capacity enforcement.
+    let src = write_sample_image(tmp.path(), "payload.img", &[0xab_u8; 256]);
+    let (len, digest) = inspect_image_stream(&src, Compression::Raw, |_| {}).expect("inspect");
+    assert_eq!(len, 256);
+    assert_eq!(digest.len(), 64);
+
+    let mut small_dst = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(tmp.path().join("capped.img"))
+        .expect("open capped");
+    let err = write_image_to_file(
+        &src,
+        &mut small_dst,
+        Compression::Raw,
+        Some(128),
+        true,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImagerError::UnsafeDevice(_)));
+}
+
+#[test]
+fn helper_preverifies_gzip_and_rejects_bad_sha_before_writing() {
+    use std::io::Write as _;
+
+    use flate2::{Compression as FlateLevel, write::GzEncoder};
+    use hatos_imager_core::helper::{HelperRequest, execute_helper_request};
+    use hatos_imager_core::writer::inspect_image_stream;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let raw = b"hatos-preverified-gzip-stream";
+    let gz_path = tmp.path().join("preverify.img.gz");
+    let mut enc = GzEncoder::new(fs::File::create(&gz_path).unwrap(), FlateLevel::fast());
+    enc.write_all(raw).unwrap();
+    enc.finish().unwrap();
+
+    let (len, digest) = inspect_image_stream(&gz_path, Compression::Gzip, |_| {}).expect("gzip");
+    assert_eq!(len, raw.len() as u64);
+    assert!(inspect_image_stream(&gz_path, Compression::Xz, |_| {}).is_err());
+
+    let dest = tmp.path().join("never-created.img");
+    let bad_req = HelperRequest {
+        target_id: "local-image".into(),
+        image_path: gz_path.clone(),
+        compression: Some(Compression::Gzip),
+        device_path: dest.clone(),
+        expected_sha256: Some("0".repeat(64)),
+        approval_token: None,
+        verify: true,
+        customization: Customization::default(),
+    };
+    let mut out = Vec::new();
+    let err = execute_helper_request(&bad_req, &mut out).unwrap_err();
+    assert!(matches!(err, ImagerError::ChecksumMismatch { .. }));
+    assert!(
+        !dest.exists(),
+        "destination must not be created on pre-write mismatch"
+    );
+
+    let good_req = HelperRequest {
+        expected_sha256: Some(digest),
+        ..bad_req
+    };
+    let mut good_out = Vec::new();
+    let report = execute_helper_request(&good_req, &mut good_out).expect("good gzip helper");
+    assert!(report.verified);
+    assert_eq!(fs::read(&dest).unwrap(), raw);
+}

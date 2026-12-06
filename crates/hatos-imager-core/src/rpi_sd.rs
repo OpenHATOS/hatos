@@ -31,10 +31,19 @@ pub struct PhysicalCardSummary {
 /// disk, has an unsupported geometry, or (on non-Linux hosts) is unsupported.
 #[cfg(target_os = "linux")]
 pub fn inspect_physical_sd(link: &Path, allow_loop: bool) -> Result<PhysicalCardSummary> {
-    use std::fs::File;
+    use std::{fs::File, path::Component};
 
     use hatos_image::{card::InspectedCard, card_sys};
 
+    if link
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(crate::ImagerError::InvalidInput(format!(
+            "device path {} must not contain parent directory traversal ('..')",
+            link.display()
+        )));
+    }
     let file = File::open(link)?;
     let card = InspectedCard::inspect(link, &file, allow_loop)?;
     let mounts = card_sys::mounts().unwrap_or_default();

@@ -3,7 +3,7 @@
 use std::{
     fmt::Write as _,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -101,17 +101,68 @@ pub fn write_raw_image(
     write_image(source, destination, Compression::Raw, verify, on_progress)
 }
 
-/// Stream an image (raw `.img` or gzip `.img.gz`) from `source` to
-/// `destination`, computing the uncompressed SHA-256 on the fly and optionally
-/// verifying the written range on readback.
+/// Compute the uncompressed byte length and lowercase hexadecimal SHA-256 of
+/// `source` without opening any destination device.
 ///
 /// # Errors
-/// Returns an error if the compression format is unsupported, the source is
-/// empty, I/O fails, or readback verification detects a checksum mismatch.
-pub fn write_image(
+/// Returns an error if the file cannot be read, is empty, or uses an
+/// unsupported compression format.
+pub fn inspect_image_stream(
     source: &Path,
-    destination: &Path,
     compression: Compression,
+    mut on_progress: impl FnMut(ProgressUpdate),
+) -> Result<(u64, String)> {
+    let src_file = File::open(source)?;
+    let file_len = src_file.metadata()?.len();
+    if file_len == 0 {
+        return Err(ImagerError::InvalidInput(format!(
+            "source image {} is empty",
+            source.display()
+        )));
+    }
+    let (bytes, digest) = match compression {
+        Compression::Raw => {
+            let mut reader = src_file;
+            let digest = hash_reader(
+                &mut reader,
+                file_len,
+                ProgressStage::Hashing,
+                &mut on_progress,
+            )?;
+            (file_len, digest)
+        }
+        Compression::Gzip => {
+            let mut decoder = GzDecoder::new(src_file);
+            hash_reader_counted(&mut decoder, ProgressStage::Hashing, &mut on_progress)?
+        }
+        Compression::Xz | Compression::Zstd => {
+            return Err(ImagerError::InvalidInput(format!(
+                "streaming decompression for {compression:?} is not yet enabled (use .img or .img.gz)"
+            )));
+        }
+    };
+    if bytes == 0 {
+        return Err(ImagerError::InvalidInput(format!(
+            "decompressed image {} is empty",
+            source.display()
+        )));
+    }
+    Ok((bytes, digest))
+}
+
+/// Stream an image (raw `.img` or gzip `.img.gz`) from `source` into an
+/// already-opened read/write destination `File` descriptor, enforcing an
+/// optional `max_bytes` ceiling and performing readback verification through
+/// the same descriptor.
+///
+/// # Errors
+/// Returns an error if the image is empty, exceeds `max_bytes`, I/O fails, or
+/// readback verification detects a checksum mismatch.
+pub fn write_image_to_file(
+    source: &Path,
+    dst: &mut File,
+    compression: Compression,
+    max_bytes: Option<u64>,
     verify: bool,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<WriteReport> {
@@ -124,15 +175,21 @@ pub fn write_image(
         )));
     }
 
-    let mut dst = open_destination_for_write(destination)?;
+    dst.seek(SeekFrom::Start(0))?;
     let (bytes_written, source_sha256) = match compression {
         Compression::Raw => {
             let mut reader = src_file;
-            stream_and_hash(&mut reader, &mut dst, Some(file_len), &mut on_progress)?
+            stream_and_hash(
+                &mut reader,
+                dst,
+                Some(file_len),
+                max_bytes,
+                &mut on_progress,
+            )?
         }
         Compression::Gzip => {
             let mut decoder = GzDecoder::new(src_file);
-            stream_and_hash(&mut decoder, &mut dst, None, &mut on_progress)?
+            stream_and_hash(&mut decoder, dst, None, max_bytes, &mut on_progress)?
         }
         Compression::Xz | Compression::Zstd => {
             return Err(ImagerError::InvalidInput(format!(
@@ -155,12 +212,11 @@ pub fn write_image(
     });
     dst.flush()?;
     dst.sync_all()?;
-    drop(dst);
 
     let verified_sha256 = if verify {
-        let mut readback = File::open(destination)?;
+        dst.seek(SeekFrom::Start(0))?;
         let digest = hash_exact_prefix(
-            &mut readback,
+            dst,
             bytes_written,
             ProgressStage::Verifying,
             &mut on_progress,
@@ -188,6 +244,24 @@ pub fn write_image(
         verified_sha256,
         verified: verify,
     })
+}
+
+/// Stream an image (raw `.img` or gzip `.img.gz`) from `source` to
+/// `destination`, computing the uncompressed SHA-256 on the fly and optionally
+/// verifying the written range on readback.
+///
+/// # Errors
+/// Returns an error if the compression format is unsupported, the source is
+/// empty, I/O fails, or readback verification detects a checksum mismatch.
+pub fn write_image(
+    source: &Path,
+    destination: &Path,
+    compression: Compression,
+    verify: bool,
+    on_progress: impl FnMut(ProgressUpdate),
+) -> Result<WriteReport> {
+    let mut dst = open_destination_for_write(destination)?;
+    write_image_to_file(source, &mut dst, compression, None, verify, on_progress)
 }
 
 /// Compare the SHA-256 of a raw `source` image against the prefix of
@@ -241,6 +315,13 @@ pub fn verify_image(
         }
     };
 
+    if total_bytes == 0 {
+        return Err(ImagerError::InvalidInput(format!(
+            "decompressed image {} is empty",
+            source.display()
+        )));
+    }
+
     let mut dst = File::open(destination)?;
     let destination_sha256 = hash_exact_prefix(
         &mut dst,
@@ -274,6 +355,7 @@ fn stream_and_hash(
     reader: &mut impl Read,
     writer: &mut impl Write,
     known_total: Option<u64>,
+    max_bytes: Option<u64>,
     on_progress: &mut impl FnMut(ProgressUpdate),
 ) -> Result<(u64, String)> {
     let mut buffer = vec![0_u8; CHUNK_BYTES];
@@ -285,10 +367,18 @@ fn stream_and_hash(
         if count == 0 {
             break;
         }
+        let next_total = bytes_written.saturating_add(count as u64);
+        if let Some(limit) = max_bytes
+            && next_total > limit
+        {
+            return Err(ImagerError::UnsafeDevice(vec![format!(
+                "expanded image exceeds destination capacity ({limit} bytes)"
+            )]));
+        }
         let chunk = &buffer[..count];
         hasher.update(chunk);
         writer.write_all(chunk)?;
-        bytes_written += count as u64;
+        bytes_written = next_total;
         on_progress(ProgressUpdate {
             stage: ProgressStage::Writing,
             bytes_done: bytes_written,
@@ -302,7 +392,7 @@ fn stream_and_hash(
 fn open_destination_for_write(path: &Path) -> Result<File> {
     let is_existing_regular = path.metadata().is_ok_and(|meta| meta.is_file());
     let mut opts = OpenOptions::new();
-    opts.write(true);
+    opts.read(true).write(true);
     if !path.exists() || is_existing_regular {
         opts.create(true).truncate(true);
     }

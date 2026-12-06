@@ -119,6 +119,15 @@ impl Catalog {
     /// # Errors
     /// Returns an I/O or validation error if the file cannot be read or parsed.
     pub fn load_file(path: &Path) -> Result<Self> {
+        if path
+            .components()
+            .any(|component| component == std::path::Component::ParentDir)
+        {
+            return Err(ImagerError::InvalidInput(format!(
+                "catalog path {} must not contain parent directory traversal ('..')",
+                path.display()
+            )));
+        }
         let text = fs::read_to_string(path)?;
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("json") => Self::from_json(&text),

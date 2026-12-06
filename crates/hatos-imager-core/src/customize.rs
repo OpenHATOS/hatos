@@ -154,7 +154,7 @@ pub fn apply_customization(
         .read(true)
         .write(true)
         .open(image_or_device)?;
-    let total_len = file.metadata()?.len();
+    let total_len = stream_capacity(&mut file)?;
     let (offset, len) = locate_fat32_partition(&mut file, total_len)?;
 
     let slice = SliceStream::new(file, offset, len)?;
@@ -271,6 +271,22 @@ fn decode_mbr_p1_fat32(sector0: &[u8; 512]) -> Option<(u64, u64)> {
         return None;
     }
     Some((u64::from(start_lba) * 512, u64::from(sector_count) * 512))
+}
+
+fn stream_capacity(file: &mut File) -> io::Result<u64> {
+    let meta_len = file.metadata()?.len();
+    if meta_len > 0 {
+        return Ok(meta_len);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = hatos_image::card_sys::block_info(file)
+            && info.size_bytes > 0
+        {
+            return Ok(info.size_bytes);
+        }
+    }
+    file.seek(SeekFrom::End(0))
 }
 
 /// Bounded `Read + Write + Seek` window over a partition inside a larger file.

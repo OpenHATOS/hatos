@@ -58,9 +58,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-pc-windows-msvc
-      - name: Install WiX v4
+      - name: Install WiX v5
         shell: pwsh
-        run: dotnet tool install --global wix
+        run: dotnet tool install --global wix --version 5.0.2
       - name: Build Windows ZIP and MSI
         shell: bash
         run: bash scripts/package-imager-windows.sh

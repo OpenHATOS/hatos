@@ -185,8 +185,12 @@ fn discover_block_devices() -> Vec<DeviceCandidate> {
         return Vec::new();
     };
 
-    let mounts = card_sys::mounts().unwrap_or_default();
-    let root_disks = card_sys::root_disks(&mounts).unwrap_or_default();
+    let Ok(mounts) = card_sys::mounts() else {
+        return Vec::new();
+    };
+    let Ok(root_disks) = card_sys::root_disks(&mounts) else {
+        return Vec::new();
+    };
     let mut seen: HashSet<DeviceNumber> = HashSet::new();
     let mut candidates = Vec::new();
 
