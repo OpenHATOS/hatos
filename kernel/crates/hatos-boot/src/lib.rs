@@ -17,6 +17,9 @@ pub mod boot;
 pub mod cmd;
 pub mod env;
 pub mod image;
+pub mod mem;
+pub mod mmu;
+pub mod wdt;
 
 pub use kernel_core::dtb;
 
