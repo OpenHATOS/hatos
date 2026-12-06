@@ -37,6 +37,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |
 | `just smoke-rust-ext4-ro` | Yes | Checks read-only ext4, access checks, execution, and partition lifetime on the Rust kernel |
 | `just smoke-sd-launch` | Yes (both kernels) | Checks the standard boot recipes, generation checks, clean poweroff and data kept across kernel switches |
+| `just smoke-sdroot-ssh` | Yes (headless Rust) | Checks that persistent SSH credentials take precedence after an SD root rebuild |
 | `just smoke-image-lock` | Yes | Checks mutual lock refusal between QEMU and the image builder for writable and snapshot drives |
 | `just smoke-sdroot-faults` | Yes | Checks degraded console boots and offline p4 repair for the selected kernel |
 | `just smoke-sdroot-degraded-gui` | Yes | Uses virtual USB keyboard input in the graphical session after the selected kernel refuses p4 |

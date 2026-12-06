@@ -630,8 +630,8 @@ fn register(dev: SdHostDevice) -> (Disk, CardLayout) {
     (disk, layout)
 }
 
-/// Probe the BCM2835 SDHOST microSD card and mount its Linux `ext2` (`0x83`) or `FAT32` volume at `/data`.
-pub fn init() {
+/// Register SD partitions and optionally mount a legacy volume at `/data`.
+pub fn init(explicit_root: bool) {
     let Some(dev) = SdHostDevice::probe() else {
         kprintln!("sdhost: no microSD card detected (skipping /data mount)");
         return;
@@ -652,6 +652,11 @@ pub fn init() {
 
     if layout == CardLayout::Invalid {
         kprintln!("sdhost: unreadable or invalid partition table; /data auto-mount skipped");
+        return;
+    }
+
+    if explicit_root {
+        kprintln!("sdhost: explicit system root; /data auto-mount skipped");
         return;
     }
 

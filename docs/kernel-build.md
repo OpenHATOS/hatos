@@ -337,8 +337,11 @@ include:
   `/sys/class/block/mmcblk0*` provides the device number, sector count,
   and partition index used for label discovery. A card with the
   FAT/Unix/swap/Unix partition order and the `hatos-root` ext4 label
-  bypasses legacy `/data` auto-mounting. Unreadable, overlapping, or
-  out-of-range partition tables also bypass auto-mounting.
+  bypasses legacy `/data` auto-mounting. The kernel also skips it when
+  the command line supplies `hatos.root=`, so the SD-root userspace can
+  mount the selected data volume even with a different partition order.
+  Unreadable, overlapping, or out-of-range partition tables also bypass
+  auto-mounting.
 - **SDHOST completion:** Disk and partition reads share a clean-sector
   cache of up to 8,192 sectors. Writes pass through to the controller
   before updating the cache. Data commands check the card's R1 status

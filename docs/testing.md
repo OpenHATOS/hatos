@@ -725,6 +725,12 @@ serial recovery console responds even when the requested target is graphical.
 Those logs are `build/rust-sd-degraded.log` and
 `build/rust-sd-boot-recovery.log`.
 
+`just smoke-sdroot-ssh` builds a headless Rust SD image in a disposable fixture.
+It provisions an alternate login key under `/etc/local/ssh` over SSH, powers off
+and rebuilds the root, then uses the provisioned key with strict host-key
+checking. It checks that SSH rejects the image's embedded login key after the
+rebuild. Serial logs on failure go under `build/fixtures/sd-launch-*-failure/`.
+
 `just smoke-rust-swap` uses a disposable QEMU SD snapshot. It writes a
 recognizable value on every page of a mapping larger than available RAM,
 checks nonzero swap usage, moves the mapping, and verifies those values.
