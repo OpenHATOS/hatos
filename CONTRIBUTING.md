@@ -72,6 +72,11 @@ same pull request when code, commands, interfaces, dependencies, or
 behavior change. Describe what you tested separately from what is planned.
 Remove stale instructions. Check that documented commands still work.
 
+Review the [GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki) during
+development and record affected pages in the pull request. Publish and verify
+the updates after the pull request merges into `main`. Follow the
+[wiki workflow](docs/development.md#live-github-wiki).
+
 ## Pull requests
 
 1. Open an issue first for large changes.

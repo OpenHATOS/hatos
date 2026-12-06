@@ -2,7 +2,7 @@
 
 ## Intent
 
-HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
+HATOS is a general-purpose operating system written in Rust from the bare-metal
 AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
 Wayland compositor, and a multi-app Iced GUI. Open-source crates and statically
 linked native libraries (including musl) are acceptable. The bare-metal Rust
@@ -10,8 +10,10 @@ kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
 (`linux/`) remains clean and ready to swap back in at any time via
 `HATOS_KERNEL=linux` or the `just *-linux` recipes.
 
-The core runtime targets both QEMU `raspi3b` and physical Raspberry Pi 3 Model B
-Rev 1.2 hardware. Keep UI, application logic, Wayland protocol handling, and
+The Raspberry Pi 3 Model B is the first supported board, not the only intended
+one. The core runtime currently targets both QEMU `raspi3b` and physical
+Raspberry Pi 3 Model B Rev 1.2 hardware; keep board-specific code behind board
+boundaries so more hardware can be added. Keep UI, application logic, Wayland protocol handling, and
 display/input access separate. This is a small purpose-built OS and compositor,
 not a full desktop environment.
 
@@ -27,6 +29,22 @@ Make documentation changes in the same task and commit as the code changes.
 Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
+
+### Live GitHub Wiki
+
+- Review the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki)
+  while working on a change. Identify pages and links affected by the work.
+  Draft any edits in the topic branch or pull request, and list the affected
+  pages and planned updates in the PR description. If no pages need changes,
+  record that result in the PR.
+- Keep drafts off the live wiki while the PR is open. After every PR merge
+  into `main`, the person or agent completing the merge must check the merged
+  changes against the current wiki. Publish any affected updates promptly in
+  the separate wiki repository, using the merged revision as the source.
+- Verify the published pages and links, and record the wiki page or revision
+  in the merged PR. If no update is needed, record the review result. If
+  publishing is blocked, record the outstanding pages and the blocker in the
+  merged PR so a maintainer can finish the update.
 
 ## Engineering journal (retired)
 
