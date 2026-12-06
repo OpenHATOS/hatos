@@ -212,7 +212,7 @@ pub fn real_e2fsck(path: &Path, mode: CheckerMode) -> io::Result<i32> {
 }
 
 #[expect(unsafe_code, reason = "kill(2) with signal 0 has no safe std wrapper")]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return true;
     };
@@ -239,6 +239,14 @@ fn parent_of(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Parse the canonical decimal spelling of a positive Linux `pid_t` (`1..=i32::MAX`, no leading zeros).
+pub(crate) fn parse_canonical_pid(digits: &str) -> Option<u32> {
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|p| p.to_string() == digits && *p > 0 && i32::try_from(*p).is_ok())
+}
+
 /// `{image}.<prefix><pid>[rest]` files in the image's directory: (path, pid, rest).
 ///
 /// Names are matched as bytes: two distinct Unix names never share a prefix
@@ -263,11 +271,7 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
         // HATOS: only the spelling `format!("{pid}")` produces (no leading
         // zeros) of a pid Linux can give (positive, fits a signed pid_t), so
         // a name this tool never generates is never matched.
-        let Some(pid) = digits
-            .parse::<u32>()
-            .ok()
-            .filter(|p| p.to_string() == digits && *p > 0 && i32::try_from(*p).is_ok())
-        else {
+        let Some(pid) = parse_canonical_pid(&digits) else {
             continue;
         };
         found.push((item.path(), pid, rest[digits.len()..].to_owned()));
