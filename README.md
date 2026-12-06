@@ -394,7 +394,10 @@ Host tests assert session rejection diagnostics for isolated invalid requests, s
 
 ## 📚 Documentation
 
-Start at the [documentation wiki](docs/README.md).
+Start with the [repository documentation](docs/README.md). Port plans and
+research are also available in the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki).
+See the [development workflow](docs/development.md#live-github-wiki) for how
+wiki changes are published after a pull request merges.
 
 | Your goal | Read |
 | --- | --- |

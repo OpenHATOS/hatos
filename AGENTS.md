@@ -30,6 +30,22 @@ Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
 
+### Live GitHub Wiki
+
+- Review the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki)
+  while working on a change. Identify pages and links affected by the work.
+  Draft any edits in the topic branch or pull request, and list the affected
+  pages and planned updates in the PR description. If no pages need changes,
+  record that result in the PR.
+- Keep drafts off the live wiki while the PR is open. After every PR merge
+  into `main`, the person or agent completing the merge must check the merged
+  changes against the current wiki. Publish any affected updates promptly in
+  the separate wiki repository, using the merged revision as the source.
+- Verify the published pages and links, and record the wiki page or revision
+  in the merged PR. If no update is needed, record the review result. If
+  publishing is blocked, record the outstanding pages and the blocker in the
+  merged PR so a maintainer can finish the update.
+
 ## Engineering journal (retired)
 
 `worklog.md` was removed; it remains in git history (`git log --follow -- worklog.md`).
