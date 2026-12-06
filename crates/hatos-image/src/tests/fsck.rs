@@ -13,8 +13,8 @@ use crate::{
     probe::{VolumeState, probe_data, read_generation_of},
     repair::{
         CHECK_ARGS, CheckerMode, PublishFs, REPAIR_ARGS, RealFs, RepairMode, RepairOutcome,
-        SimulatedCrash, checker_args, extract_partition, extract_range, fsck, fsck_real,
-        fsck_real_gated, real_e2fsck, remove_if_created,
+        SimulatedCrash, checker_args, extract_partition, extract_range, extract_range_with, fsck,
+        fsck_real, fsck_real_gated, real_e2fsck,
     },
     sparse::{ranges_equal, sha256_file},
     testing::{CorruptOp, corrupt_for_test},
@@ -860,6 +860,16 @@ mod positive {
         assert_eq!(hash_of(env.image()), before);
     }
 
+    fn no_extract_staging(env: &Env) {
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+    }
+
     #[test]
     fn an_exclusive_extract_that_fails_removes_its_own_file() {
         let env = fixture("extract-fail");
@@ -871,11 +881,13 @@ mod positive {
             .unwrap();
         assert!(extract_range(&write_only, &env.parts[3], &out).is_err());
         assert!(!out.exists(), "the partial copy is gone");
+        no_extract_staging(&env);
         // A name that already existed is never removed.
         fs::write(&out, "theirs").unwrap();
         let e = extract_range(&File::open(env.image()).unwrap(), &env.parts[3], &out).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&out).unwrap(), b"theirs");
+        no_extract_staging(&env);
     }
 
     #[test]
@@ -903,30 +915,66 @@ mod positive {
     }
 
     #[test]
-    fn cleanup_never_removes_a_name_replaced_after_creation() {
-        let env = fixture("extract-replaced");
+    fn extract_range_does_not_publish_if_destination_appears_before_publish() {
+        let env = fixture("extract-race-file");
         let out = env.dir.path("work.p4");
-        let ours = File::create_new(&out).unwrap();
-        // Another process renames its own file over the name.
-        let theirs = env.dir.path("theirs");
-        fs::write(&theirs, "theirs").unwrap();
-        fs::rename(&theirs, &out).unwrap();
-        remove_if_created(&out, &ours);
-        assert_eq!(fs::read(&out).unwrap(), b"theirs", "the replacement stays");
-        // A symlink in its place is not followed or removed either.
-        fs::remove_file(&out).unwrap();
-        let ours = File::create_new(&out).unwrap();
-        fs::remove_file(&out).unwrap();
-        std::os::unix::fs::symlink(env.image(), &out).unwrap();
-        remove_if_created(&out, &ours);
-        assert!(fs::symlink_metadata(&out).unwrap().is_symlink());
-        assert!(env.image().exists());
-        // The name this call created is removed; a missing name is no error.
-        fs::remove_file(&out).unwrap();
-        let ours = File::create_new(&out).unwrap();
-        remove_if_created(&out, &ours);
-        assert!(fs::symlink_metadata(&out).is_err());
-        remove_if_created(&out, &ours);
+        let file = File::open(env.image()).unwrap();
+        let e = extract_range_with(&file, &env.parts[3], &out, || {
+            assert!(!out.exists(), "destination must not exist before publish");
+            let stage_dirs: Vec<_> = names(&env.dir)
+                .into_iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .collect();
+            assert_eq!(stage_dirs.len(), 1);
+            let stage_mode = fs::metadata(env.dir.path(&stage_dirs[0])).unwrap().mode() & 0o777;
+            assert_eq!(stage_mode, 0o700);
+            fs::write(&out, "theirs").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&out).unwrap(), b"theirs");
+        no_extract_staging(&env);
+    }
+
+    #[test]
+    fn extract_range_preserves_aliases_and_symlinks_without_clobber() {
+        let env = fixture("extract-race-links");
+        let image = env.image().to_path_buf();
+        let before = hash_of(&image);
+        let file = File::open(&image).unwrap();
+
+        // Pre-existing hard link, symlink to image, and dangling symlink are preserved.
+        let hard = env.dir.path("pre-hard.p4");
+        fs::hard_link(&image, &hard).unwrap();
+        let sym = env.dir.path("pre-sym.p4");
+        std::os::unix::fs::symlink(&image, &sym).unwrap();
+        let dangling = env.dir.path("pre-dangling.p4");
+        std::os::unix::fs::symlink(env.dir.path("missing-target"), &dangling).unwrap();
+        for existing in [&hard, &sym, &dangling] {
+            let e = extract_range(&file, &env.parts[3], existing).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{existing:?}: {e}");
+            assert!(fs::symlink_metadata(existing).is_ok(), "{existing:?}");
+            no_extract_staging(&env);
+        }
+        assert!(fs::symlink_metadata(&sym).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+        assert_eq!(hash_of(&image), before);
+
+        // A symlink appearing after staging and before publication is not followed or removed.
+        let raced_sym = env.dir.path("raced-sym.p4");
+        let e = extract_range_with(&file, &env.parts[3], &raced_sym, || {
+            std::os::unix::fs::symlink(&image, &raced_sym).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert!(fs::symlink_metadata(&raced_sym).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_link(&raced_sym).unwrap(),
+            image,
+            "symlink target stays intact"
+        );
+        assert_eq!(hash_of(&image), before);
+        no_extract_staging(&env);
     }
 
     fn no_corrupt_leftovers(env: &Env) {
@@ -1261,12 +1309,24 @@ mod positive {
         let e = extract_range(&file, &env.parts[3], &sym).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!(hash_of(&image), before);
-        // The mode is private.
+        // The mode is private and the staging directory is cleaned up.
         let fresh = env.dir.path("fresh.out");
         extract_range(&file, &env.parts[3], &fresh).unwrap();
         assert_eq!(
             std::os::unix::fs::MetadataExt::mode(&fs::metadata(&fresh).unwrap()) & 0o777,
             0o600
+        );
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+        let p4 = env.parts[3];
+        assert_eq!(
+            hash_range(&File::open(&fresh).unwrap(), 0, p4.len()),
+            hash_range(&file, p4.offset(), p4.len())
         );
     }
 
