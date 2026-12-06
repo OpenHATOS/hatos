@@ -62,7 +62,7 @@ fn in_use(path: &Path) -> io::Error {
 }
 
 #[expect(unsafe_code, reason = "fcntl(2) F_OFD_SETLK has no safe std wrapper")]
-fn try_lock(file: &File) -> io::Result<bool> {
+pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
     // SAFETY: a zeroed `flock` is a valid initial value; every field the call reads is set below.
     let mut request: libc::flock = unsafe { std::mem::zeroed() };
     request.l_type = i16::try_from(libc::F_WRLCK).expect("a small constant");

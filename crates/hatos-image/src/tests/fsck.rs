@@ -1,20 +1,27 @@
 use std::{
     cell::Cell,
+    ffi::OsStr,
     fmt::Write as _,
     fs::{self, File},
     io::{self, ErrorKind},
-    os::unix::fs::MetadataExt,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Barrier, mpsc},
 };
 
 use super::support::{Env, MIB, TestDir, dead_pid, debugfs, env, env_with, ofd_lock, peek, poke};
 use crate::{
+    install::current_euid,
     probe::{VolumeState, probe_data, read_generation_of},
     repair::{
-        CHECK_ARGS, CheckerMode, PublishFs, REPAIR_ARGS, RealFs, RepairMode, RepairOutcome,
-        SimulatedCrash, checker_args, extract_partition, extract_range, extract_range_with, fsck,
-        fsck_real, fsck_real_gated, real_e2fsck,
+        CHECK_ARGS, CheckerMode, ExtractScopeKind, PublishFs, REPAIR_ARGS, RealFs, RepairMode,
+        RepairOutcome, SimulatedCrash, checker_args, extract_partition, extract_range,
+        extract_range_with, extract_scope_tag, fsck, fsck_real, fsck_real_gated,
+        parse_extract_stage_file_name, parse_extract_stage_name, real_e2fsck,
+        reclaim_stale_extract_stages_with,
     },
     sparse::{ranges_equal, sha256_file},
     testing::{CorruptOp, corrupt_for_test},
@@ -2125,6 +2132,510 @@ mod negative {
             hash_of(env.image()),
             before,
             "a failed script changes nothing"
+        );
+    }
+
+    fn mk_stage_dir(
+        parent: &TestDir,
+        kind: ExtractScopeKind,
+        scope_name: &OsStr,
+        pid: u32,
+        suffix: &str,
+    ) -> PathBuf {
+        let tag = extract_scope_tag(kind, scope_name).unwrap();
+        let dir = parent.path(&format!(".hatos-extract-{tag}-{pid}-{suffix}"));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn mk_stage_file(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let f = dir.join(name);
+        fs::write(&f, data).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        f
+    }
+
+    #[test]
+    fn extract_stage_name_parser_accepts_canonical_and_rejects_legacy_or_malformed() {
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("work.p4")).unwrap();
+        assert_eq!(out_tag.len(), 16);
+        assert!(
+            out_tag
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        // Domain separation: Output("x.fsck") != Fsck("x") != Corrupt("x") != Output("x").
+        let out_x_fsck = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("x.fsck")).unwrap();
+        let fsck_x = extract_scope_tag(ExtractScopeKind::Fsck, OsStr::new("x")).unwrap();
+        let corrupt_x = extract_scope_tag(ExtractScopeKind::Corrupt, OsStr::new("x")).unwrap();
+        let out_x = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("x")).unwrap();
+        assert_ne!(out_x_fsck, fsck_x);
+        assert_ne!(fsck_x, corrupt_x);
+        assert_ne!(out_x, fsck_x);
+        assert_ne!(out_x, corrupt_x);
+
+        // Non-UTF-8 basenames hash losslessly and stay distinct.
+        let raw_a =
+            extract_scope_tag(ExtractScopeKind::Output, OsStr::from_bytes(b"out-\xfe.p4")).unwrap();
+        let raw_b =
+            extract_scope_tag(ExtractScopeKind::Output, OsStr::from_bytes(b"out-\xff.p4")).unwrap();
+        assert_ne!(raw_a, raw_b);
+        assert!(extract_scope_tag(ExtractScopeKind::Output, OsStr::new("")).is_none());
+
+        for (candidate, expected) in [
+            (format!(".hatos-extract-{out_tag}-1-aB3dE9"), Some(1)),
+            (
+                format!(".hatos-extract-{out_tag}-2147483647-012345"),
+                Some(2_147_483_647),
+            ),
+            (".hatos-extract-aB12cD".to_owned(), None),
+            (format!(".hatos-extract-{out_tag}-0123-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-0-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-2147483648-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdE"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdEfG"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCd_f"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdEf.p4"), None),
+            (format!(".hatos-extract-{fsck_x}-123-AbCdEf"), None),
+            (format!("hatos-extract-{out_tag}-123-AbCdEf"), None),
+        ] {
+            assert_eq!(
+                parse_extract_stage_name(&out_tag, OsStr::new(&candidate)),
+                expected,
+                "{candidate}"
+            );
+        }
+        assert_eq!(
+            parse_extract_stage_name("", OsStr::new(".hatos-extract--123-AbCdEf")),
+            None
+        );
+        assert_eq!(
+            parse_extract_stage_name(
+                "not-hex-tag-1234",
+                OsStr::new(".hatos-extract-not-hex-tag-1234-123-AbCdEf")
+            ),
+            None
+        );
+        let mut raw_candidate = format!(".hatos-extract-{out_tag}-123-AbCd").into_bytes();
+        raw_candidate.push(0xff);
+        assert_eq!(
+            parse_extract_stage_name(&out_tag, OsStr::from_bytes(&raw_candidate)),
+            None
+        );
+
+        for (file_name, valid) in [
+            ("extract-AbCd12", true),
+            ("extract-012345", true),
+            ("extract-AbCd1", false),
+            ("extract-AbCd123", false),
+            ("extract-AbCd_2", false),
+            ("other-AbCd12", false),
+        ] {
+            assert_eq!(
+                parse_extract_stage_file_name(OsStr::new(file_name)),
+                valid,
+                "{file_name}"
+            );
+        }
+    }
+
+    fn seed_protected_extract_entries(
+        env: &Env,
+        dead: u32,
+        out_name: &OsStr,
+    ) -> (Vec<PathBuf>, File, PathBuf, PathBuf) {
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+        let mut kept = Vec::new();
+        for (kind, scope, pid, sfx, fname) in [
+            (
+                ExtractScopeKind::Output,
+                out_name,
+                std::os::unix::process::parent_id(),
+                "LiVe01",
+                "extract-LiVe01",
+            ),
+            (
+                ExtractScopeKind::Output,
+                out_name,
+                std::process::id(),
+                "SeLf01",
+                "extract-SeLf01",
+            ),
+            (
+                ExtractScopeKind::Output,
+                OsStr::new("other.p4"),
+                dead,
+                "OtHeR1",
+                "extract-OtHeR1",
+            ),
+            (
+                ExtractScopeKind::Fsck,
+                out_name,
+                dead,
+                "DoMaIn",
+                "extract-DoMaIn",
+            ),
+        ] {
+            let d = mk_stage_dir(&env.dir, kind, scope, pid, sfx);
+            mk_stage_file(&d, fname, b"keep");
+            kept.push(d);
+        }
+        let locked_dir = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "LoCk01");
+        let locked_open = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mk_stage_file(&locked_dir, "extract-LoCk01", b"locked"))
+            .unwrap();
+        ofd_lock(&locked_open, libc::F_WRLCK, 0, 0);
+        kept.push(locked_dir);
+
+        let legacy = env.dir.path(".hatos-extract-aB12cD");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("extract-LeG001"), b"legacy").unwrap();
+        kept.push(legacy);
+
+        let leading_zero = env
+            .dir
+            .path(&format!(".hatos-extract-{out_tag}-0{dead}-ZeRo01"));
+        fs::create_dir(&leading_zero).unwrap();
+        kept.push(leading_zero);
+
+        let real_target = env.dir.path("real-target-dir");
+        fs::create_dir(&real_target).unwrap();
+        fs::write(real_target.join("keep"), b"keep").unwrap();
+        kept.push(real_target.clone());
+        for (sfx, target) in [
+            ("SyMd01", real_target.clone()),
+            ("SyMd02", env.dir.path("no-such")),
+        ] {
+            let sym = env
+                .dir
+                .path(&format!(".hatos-extract-{out_tag}-{dead}-{sfx}"));
+            std::os::unix::fs::symlink(target, &sym).unwrap();
+            kept.push(sym);
+        }
+        let reg = env
+            .dir
+            .path(&format!(".hatos-extract-{out_tag}-{dead}-ReG001"));
+        fs::write(&reg, b"regular-not-dir").unwrap();
+        kept.push(reg);
+
+        let non_priv_dir =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "PuB755");
+        mk_stage_file(&non_priv_dir, "extract-PuB755", b"pub");
+        fs::set_permissions(&non_priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        kept.push(non_priv_dir);
+
+        let non_priv_file =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "ChM644");
+        let pub_child = mk_stage_file(&non_priv_file, "extract-ChM644", b"pub-child");
+        fs::set_permissions(&pub_child, fs::Permissions::from_mode(0o644)).unwrap();
+        kept.push(non_priv_file);
+
+        let sub = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "SuB001");
+        fs::create_dir(sub.join("extract-SuB001")).unwrap();
+        let sym_in = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "SyMiN1");
+        std::os::unix::fs::symlink(env.image(), sym_in.join("extract-SyMiN1")).unwrap();
+        let extra = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "ExTrA1");
+        mk_stage_file(&extra, "extract-ExTrA1", b"1");
+        mk_stage_file(&extra, "extract-ExTrA2", b"2");
+        let weird = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "WeIrD1");
+        fs::write(weird.join("notes.txt"), b"weird").unwrap();
+        kept.extend([sub, sym_in, extra, weird]);
+
+        let hard_other = env.dir.path("precious-alias");
+        fs::write(&hard_other, b"precious").unwrap();
+        let hard_dir = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "HaRd01");
+        fs::hard_link(&hard_other, hard_dir.join("extract-HaRd01")).unwrap();
+        kept.extend([hard_other.clone(), hard_dir]);
+        (kept, locked_open, hard_other, real_target)
+    }
+
+    #[test]
+    fn extract_range_reclaims_stale_stages_and_preserves_protected_entries() {
+        let env = fixture("extract-reclaim");
+        let dead = dead_pid();
+        let out_name = OsStr::new("work.p4");
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+        let stale_with_file =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "StAlE1");
+        mk_stage_file(&stale_with_file, "extract-PaRt01", b"partial");
+        let stale_empty =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "EmPtY1");
+        let (kept, locked_open, hard_other, real_target) =
+            seed_protected_extract_entries(&env, dead, out_name);
+
+        for (uid, alive) in [
+            (current_euid().wrapping_add(1), false),
+            (current_euid(), true),
+        ] {
+            reclaim_stale_extract_stages_with(&env.dir.0, &out_tag, None, uid, |_| alive).unwrap();
+            assert!(stale_with_file.exists() && stale_empty.exists());
+        }
+
+        let image_file = File::open(env.image()).unwrap();
+        extract_range(&image_file, &env.parts[3], &env.dir.path("work.p4")).unwrap();
+        assert!(!stale_with_file.exists() && !stale_empty.exists());
+        for p in &kept {
+            assert!(
+                fs::symlink_metadata(p).is_ok(),
+                "must remain: {}",
+                p.display()
+            );
+        }
+        assert_eq!(fs::read(&hard_other).unwrap(), b"precious");
+        assert_eq!(fs::metadata(&hard_other).unwrap().nlink(), 2);
+        assert_eq!(fs::read(real_target.join("keep")).unwrap(), b"keep");
+        drop(locked_open);
+    }
+
+    #[test]
+    fn reclaim_refuses_when_pid_becomes_alive_after_lock_or_before_rmdir() {
+        let dead = dead_pid();
+        let out_name = OsStr::new("work.p4");
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+
+        let dir_non_empty = TestDir::new("reclaim-pid-race-file");
+        let staged_dir = mk_stage_dir(
+            &dir_non_empty,
+            ExtractScopeKind::Output,
+            out_name,
+            dead,
+            "RaCe01",
+        );
+        let staged_file = mk_stage_file(&staged_dir, "extract-RaCe01", b"partial");
+        let checks = Cell::new(0_usize);
+        reclaim_stale_extract_stages_with(&dir_non_empty.0, &out_tag, None, current_euid(), |_| {
+            let n = checks.get();
+            checks.set(n + 1);
+            n > 0
+        })
+        .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert!(
+            staged_file.exists(),
+            "post-lock PID recheck must preserve child"
+        );
+        assert!(
+            staged_dir.exists(),
+            "post-lock PID recheck must preserve dir"
+        );
+
+        let dir_empty = TestDir::new("reclaim-pid-race-empty");
+        let empty_stage = mk_stage_dir(
+            &dir_empty,
+            ExtractScopeKind::Output,
+            out_name,
+            dead,
+            "RaCe02",
+        );
+        let empty_checks = Cell::new(0_usize);
+        reclaim_stale_extract_stages_with(&dir_empty.0, &out_tag, None, current_euid(), |_| {
+            let n = empty_checks.get();
+            empty_checks.set(n + 1);
+            n > 0
+        })
+        .unwrap();
+        assert_eq!(empty_checks.get(), 2);
+        assert!(
+            empty_stage.exists(),
+            "pre-rmdir PID recheck must preserve empty dir"
+        );
+    }
+
+    #[test]
+    fn extract_range_handles_long_and_non_utf8_output_names() {
+        let env = fixture("extract-long-raw");
+        let dead = dead_pid();
+        let image_file = File::open(env.image()).unwrap();
+
+        let long_name = format!("{}.p4", "a".repeat(235));
+        let long_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Output,
+            OsStr::new(&long_name),
+            dead,
+            "LoNg01",
+        );
+        mk_stage_file(&long_stale, "extract-LoNg01", b"long");
+        let long_out = env.dir.path(&long_name);
+        extract_range(&image_file, &env.parts[3], &long_out).unwrap();
+        assert!(!long_stale.exists() && long_out.exists());
+
+        let raw_name = OsStr::from_bytes(b"out-\xff-raw.p4");
+        let raw_stale = mk_stage_dir(&env.dir, ExtractScopeKind::Output, raw_name, dead, "RaW001");
+        mk_stage_file(&raw_stale, "extract-RaW001", b"raw");
+        let raw_out = env.dir.0.join(raw_name);
+        extract_range(&image_file, &env.parts[3], &raw_out).unwrap();
+        assert!(!raw_stale.exists() && raw_out.exists());
+    }
+
+    #[test]
+    fn fsck_and_corrupt_for_test_reclaim_scoped_orphan_extract_stages() {
+        let env = fixture("fsck-corrupt-reclaim");
+        let dead = dead_pid();
+        let img_name = env.image().file_name().unwrap();
+
+        let fsck_stale = mk_stage_dir(&env.dir, ExtractScopeKind::Fsck, img_name, dead, "FsCk01");
+        mk_stage_file(&fsck_stale, "extract-FsCk01", b"fsck-orphan");
+
+        let corrupt_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Corrupt,
+            img_name,
+            dead,
+            "CoRr01",
+        );
+        mk_stage_file(&corrupt_stale, "extract-CoRr01", b"corrupt-orphan");
+
+        let out_collision_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Output,
+            OsStr::new(&format!("{}.fsck", img_name.to_string_lossy())),
+            dead,
+            "OuT001",
+        );
+        mk_stage_file(&out_collision_stale, "extract-OuT001", b"out-orphan");
+
+        let other_img_fsck_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Fsck,
+            OsStr::new("other.img"),
+            dead,
+            "OtH001",
+        );
+        mk_stage_file(&other_img_fsck_stale, "extract-OtH001", b"other-fsck");
+
+        // Real fsck rerun across a synthetic dead prior PID reclaims only its own fsck-scoped dir.
+        let mut fake = |_p: &Path, _m: CheckerMode| Ok(0);
+        assert!(matches!(
+            fsck(env.image(), RepairMode::Check, &mut fake, &mut RealFs).unwrap(),
+            RepairOutcome::Checked { .. }
+        ));
+        assert!(!fsck_stale.exists(), "fsck reclaims its own orphan stage");
+        assert!(
+            corrupt_stale.exists(),
+            "fsck leaves corrupt-for-test orphan stage untouched"
+        );
+        assert!(
+            out_collision_stale.exists(),
+            "fsck leaves Output(<image>.fsck) orphan stage untouched"
+        );
+        assert!(
+            other_img_fsck_stale.exists(),
+            "fsck leaves other image's fsck orphan stage untouched"
+        );
+
+        // corrupt_for_test (DebugfsScript) reclaims its own corrupt-scoped orphan stage.
+        let fsck_stale_again =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Fsck, img_name, dead, "FsCk02");
+        mk_stage_file(&fsck_stale_again, "extract-FsCk02", b"fsck-orphan-2");
+
+        let script = env.dir.path("nop.script");
+        fs::write(&script, "sif / uid 0\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        assert!(
+            !corrupt_stale.exists(),
+            "corrupt-for-test reclaims its own orphan stage"
+        );
+        assert!(
+            fsck_stale_again.exists(),
+            "corrupt-for-test leaves fsck orphan stage untouched"
+        );
+    }
+
+    #[test]
+    fn extract_range_concurrent_operations_preserve_active_staging_and_no_clobber() {
+        let env = fixture("extract-concurrent");
+        let out_same = env.dir.path("shared.p4");
+        let out_other = env.dir.path("sibling.p4");
+        let image_path = env.image().to_path_buf();
+        let part = env.parts[3];
+
+        // Barrier pauses both threads after staging + locking, right before publish.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let img1 = image_path.clone();
+        let img2 = image_path.clone();
+        let out1 = out_same.clone();
+        let out2 = out_same.clone();
+
+        let t1 = std::thread::spawn(move || {
+            let f = File::open(img1).unwrap();
+            extract_range_with(&f, &part, &out1, || {
+                b1.wait();
+            })
+        });
+        let t2 = std::thread::spawn(move || {
+            let f = File::open(img2).unwrap();
+            extract_range_with(&f, &part, &out2, || {
+                b2.wait();
+            })
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        match (r1, r2) {
+            (Ok(()), Err(e)) | (Err(e), Ok(())) => {
+                assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+            }
+            other => panic!("expected one winner and one AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(
+            crate::sparse::sha256_range(&File::open(&out_same).unwrap(), 0, part.len()).unwrap(),
+            crate::sparse::sha256_range(
+                &File::open(&image_path).unwrap(),
+                part.offset(),
+                part.len()
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+
+        // Concurrent sibling extractions both succeed without interfering.
+        let out_a = env.dir.path("sib-a.p4");
+        let sib_barrier = Arc::new(Barrier::new(2));
+        let sb1 = Arc::clone(&sib_barrier);
+        let sb2 = Arc::clone(&sib_barrier);
+        let sa = std::thread::spawn({
+            let img = image_path.clone();
+            let out = out_a.clone();
+            move || {
+                let f = File::open(img).unwrap();
+                extract_range_with(&f, &part, &out, || {
+                    sb1.wait();
+                })
+            }
+        });
+        let sb = std::thread::spawn({
+            let img = image_path.clone();
+            let out = out_other.clone();
+            move || {
+                let f = File::open(img).unwrap();
+                extract_range_with(&f, &part, &out, || {
+                    sb2.wait();
+                })
+            }
+        });
+        sa.join().unwrap().unwrap();
+        sb.join().unwrap().unwrap();
+        assert!(out_a.exists());
+        assert!(out_other.exists());
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
         );
     }
 }
