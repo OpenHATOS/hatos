@@ -143,12 +143,7 @@ and dev-dependencies that are not vendored), `kernel-core` host unit tests, and
 rustdoc with warnings denied, and dependency licence checks. Install
 `cargo-nextest` and `cargo-deny` before running `just check`.
 Each nextest test runs in its own process, isolating process reaping and other
-process-global state. The SD-image checksum test flips a bit in the stored
-ext4 superblock checksum and checks that the rebuild reports the error without
-changing the image. Run the image tests with
-`cargo nextest run --profile ci --locked -p hatos-image`.
-
-The Iced UI harness creates a shell per app and advances
+process-global state. The Iced UI harness creates a shell per app and advances
 its clock explicitly. Run its self-tests
 with `cargo nextest run -p hatos-ui harness::`; they render a 1024×768 RGB565
 frame and exercise generic launcher, app, input, and rendering scenarios using temporary fixture files. The idle Console fixture has fewer than 500 pixels brighter than #a0a0a0 (177 observed); its parity threshold is 100, while other modes require 500. This is a host
@@ -267,7 +262,9 @@ nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
 `--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
 needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
 chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
-before p4 is written back.
+before p4 is written back. The checksum rejection test flips a bit in the
+fixture’s existing ext4 superblock byte. This guarantees the checksum is
+invalidated regardless of the fixture timestamp.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
