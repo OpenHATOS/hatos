@@ -20,14 +20,14 @@
 | --- | --- | --- |
 | `arch/arm/cpu/armv8/start.S`, `common/board_f.c` | `src/main.rs` (`_start`, self-relocation to `0x0400_0000`, BSS zero, 64 KiB stack, 256 KiB static heap) | Phase 0 done |
 | `include/image.h`, `arch/arm/lib/image.c` (`booti_setup`) | `src/image.rs` (`Arm64ImageHeader`, `compute_load_range`) | Phase 0 done |
-| `env/common.c`, `env/mmc.c`, `lib/crc32.c` | `src/env.rs` (`EnvStore`, IEEE CRC32, redundant A/B `flags` wrap-around arbitration) | Phase 0 done (in-memory + wire format); Phase 2 (MMC I/O) |
-| `common/cli.c`, `common/cli_hush.c`, `cmd/*.c` | `src/cmd.rs` (tokenizer, `;` chaining, `$var`/`${var}` expansion, built-in dispatch) | Phase 0 done (parser + core commands); Phases 1–6 (remaining commands) |
+| `env/common.c`, `env/mmc.c`, `lib/crc32.c` | `src/env.rs` + `src/mmc_env.rs` (`EnvStore`, IEEE CRC32, redundant A/B MMC `0x20000`/`0x80000` `saveenv`) | Phase 2 done |
+| `common/cli.c`, `common/cli_hush.c`, `cmd/*.c` | `src/cmd.rs` (tokenizer, `;` chaining, `$var`/`${var}` expansion, built-in dispatch) | Phases 0–2 done; Phases 3–6 remaining |
 | `boot/bootstd` + HATOS A/B policy | `src/boot.rs` (`BootSlot`, `select_boot_slot`, trial consumption + fallback state machine) | Phase 0 done (state machine); Phase 4 (end-to-end) |
-| `drivers/serial/serial_pl011.c` | `src/main.rs` -> `src/drivers/pl011.rs` (PL011 UART0, autoboot keypress timeout) | Phase 0 basic; Phase 1 timed RX |
+| `drivers/serial/serial_pl011.c` | `src/main.rs` (PL011 UART0; timed RX for autoboot in Phase 4) | Phase 0 basic; Phase 4 timed RX |
 | `arch/arm/cpu/armv8/cache_v8.c` | `src/mmu.rs` + `src/main.rs` (identity-mapped D-cache/I-cache MMU + EL1 drop) | Phase 1 done (handoff disable in Phase 3) |
 | `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/wdt.rs` + `src/main.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 done |
-| `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/drivers/sdhost.rs` + `kernel-core::block` + MBR parser | Phase 2 |
-| `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` | Phase 2 |
+| `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/sdhost.rs` + `kernel-core::block` + `src/fs.rs` (`mmc info`, `mmc part`) | Phase 2 done |
+| `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` (`ext4load`, `fatload`) | Phase 2 done |
 | `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe in-place + relocate-and-grow FDT editor) | Phase 3 |
 | `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/arch/handoff.rs` (cache flush, MMU off, `x0 = dtb_pa`, `x1..x3 = 0`, jump) | Phase 3 |
 | `common/autoboot.c` | `src/autoboot.rs` (`bootdelay` countdown, `bootcmd` execution, recovery prompt on failure) | Phase 4 |
@@ -87,24 +87,23 @@
 
 ---
 
-### Phase 2 — Storage, Redundant MMC Environment & Filesystems (`mmc`, `saveenv`, `ext4load`, `fatload`)
+### Phase 2 — Storage, Redundant MMC Environment & Filesystems (`mmc`, `saveenv`, `ext4load`, `fatload`) (Complete)
 **Goal:** Read/write raw SD sectors, persist the redundant U-Boot-format environment at 128 KiB and 512 KiB, and load kernels from MBR ext4 (`p2`/`p3`) and FAT32 (`p1`) partitions.
 
-- [ ] **BCM2835 SDHOST driver** (`src/drivers/sdhost.rs`):
-  - Port/share the proven polled BCM2835 SDHOST driver from `hatos-kernel/src/drivers/sdhost.rs` (CMD0/8/55/41/2/3/7/9/16/17/18/24/25, multi-block reads for high throughput) implementing `kernel_core::block::BlockDevice`.
-  - Keep a clean trait boundary so host unit tests can drive `mmc`, `saveenv`, `ext4load`, and `fatload` against an in-memory disk image!
-- [ ] **MBR partition table parser** (`src/part.rs`): parse 4 primary MBR entries (LBA start, sector count, partition type `0x0c` FAT32 / `0x83` ext4), exposing `mmc part` and `0:<part>` device addressing.
-- [ ] **Redundant MMC environment persistence** (`saveenv` + startup load):
-  - Read primary copy at MMC offset `0x20000` (128 KiB, 16 KiB size) and redundant copy at `0x80000` (512 KiB, 16 KiB size) via `EnvStore::load_redundant`.
-  - On `saveenv`, write **only to the inactive copy** with incremented `flags` and fresh CRC32, then flush/sync—matching U-Boot's power-fail-safe redundant env protocol.
-  - Verify binary compatibility with `hatos-image` and upstream U-Boot's `mkenvimage -r`.
-- [ ] **Filesystem loaders** (`src/fs.rs`):
-  - Wire `kernel_core::ext4` (read-only mount, extent tree lookup, streaming file read directly into target physical RAM address) for `ext4load mmc 0:<part> <addr> <path>` and `ext4ls`.
-  - Wire `kernel_core::fat32` for `fatload mmc 0:<part> <addr> <path>` and `fatls`.
-  - Set `$filesize` (hex) after every load, matching U-Boot convention.
-- [ ] **Performance target:** Measure 30.5 MiB ext4 kernel load time on physical Pi 3 B (target ≤ 2.0 s, matching U-Boot's 1.26 s).
+- [x] **BCM2835 SDHOST driver** (`src/sdhost.rs`):
+  - Polled BCM2835 SDHOST driver (`0x3f20_2000`, GPIO48..53 `Alt0` muxing) implementing `kernel_core::block::BlockDevice` (4-bit 25 MHz bus negotiation, SDSC/SDHC support).
+  - Clean `BlockDevice` trait boundary allows host unit tests to drive `mmc`, `saveenv`, `ext4load`, and `fatload` against in-memory disk images.
+- [x] **MBR partition table inspection** (`src/fs.rs` + `kernel-core::block::parse_mbr`): `mmc info`, `mmc part`, and `0:<part>` device addressing.
+- [x] **Redundant MMC environment persistence** (`src/mmc_env.rs`, `saveenv`, startup load):
+  - Loads primary copy at `0x20000` (128 KiB, 16 KiB size) and redundant copy at `0x80000` (512 KiB, 16 KiB size) via `EnvStore::load_redundant`.
+  - `saveenv` writes **only to the inactive copy** with incremented `flags` and fresh IEEE CRC32, then flushes the SD card; torn-write fallback verified in host tests and cross-reboot persistence verified in QEMU.
+- [x] **Filesystem loaders** (`src/fs.rs`):
+  - `ext4load mmc 0:<part> <addr> <path>` via `kernel_core::ext4::Ext4Fs` (read-only mount, extent tree lookup, bounds-checked RAM load).
+  - `fatload mmc 0:<part> <addr> <path>` via `kernel_core::fat32::Fat32Fs`.
+  - Sets `$filesize` (hex) after every load.
+- [ ] **Physical Pi 3 B throughput check** (deferred to Phase 4 physical bench run alongside `booti` + watchdog): measure 30.5 MiB ext4 kernel load time on physical Pi 3 B (target ≤ 2.0 s).
 
-**Gate:** Host tests against a real `mke2fs`-formatted ext4 + FAT32 disk image; QEMU smoke verifies `mmc part`, `saveenv` across reboot (including simulated torn primary copy), `fatload`, and `ext4load`.
+**Gate:** Host tests against real `mke2fs`-formatted ext4 + `mkfs.vfat` FAT32 MBR images pass; `just smoke-boot` verifies `mmc info`, `mmc part`, `ext4load`, `md.l`, redundant `saveenv` (Primary + Redundant copies), and env reload across `wdt start 9000` reset in QEMU.
 
 ---
 

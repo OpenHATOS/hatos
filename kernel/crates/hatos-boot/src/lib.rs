@@ -16,8 +16,10 @@
 pub mod boot;
 pub mod cmd;
 pub mod env;
+pub mod fs;
 pub mod image;
 pub mod mem;
+pub mod mmc_env;
 pub mod mmu;
 pub mod wdt;
 
