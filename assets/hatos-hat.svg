@@ -1,9 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
   <title id="title">HATOS baseball cap with a terminal prompt</title>
 
-  <rect x="12" y="12" width="232" height="232" rx="52" fill="#12192B"/>
-  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="#29364F" stroke-width="2"/>
-
   <!-- The curved bill and its underside. -->
   <path d="M134 150c21-9 43-12 57-7l35 13c6 2 8 8 4 13
            -11 15-44 23-70 20-23-3-41-11-57-21Z"

@@ -19,6 +19,7 @@ current limits.
 | Use the console and gauges | [User guide](user-guide.md) |
 | Manage services, boot targets, and restart policies | [Services and targets](services.md) |
 | Connect remotely and configure the VM network | [Networking and SSH](networking-ssh.md) |
+| Provision and recover Pi boot files over Ethernet | [U-Boot Ethernet](uboot-network.md) |
 | Look up a host or guest command | [Command reference](commands.md) |
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |
 | Add a Rust application or reusable library | [Creating crates](creating-crates.md) |
