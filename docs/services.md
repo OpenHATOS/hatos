@@ -473,4 +473,14 @@ Pattern references: [systemd services](https://www.freedesktop.org/software/syst
 
 ### hatosctl size
 
-Measured with the locked release build for aarch64-unknown-linux-musl (stripped with `aarch64-linux-gnu-strip`): `hatosctl` is 1,446,072 bytes with the log-query changes, against 463,016 bytes at the commit before them (4f7a863), about 983 KB larger.
+With Rust 1.100.0, the locked `aarch64-unknown-linux-musl` release build and
+`aarch64-linux-gnu-strip`, the full guest build previously produced a
+1,577,256-byte `hatosctl`; the isolated default-feature build was 1,446,184
+bytes. Building `hatosctl` separately with the complete Unicode features but
+without `regex` performance features produces 1,184,040 bytes, a 393,216-byte
+(24.9%) reduction from the full guest build. The 800,000-byte target is a
+working target, not a build limit. The Unicode tables and regex parser still
+have a material size cost; matching may be slower without the performance
+features. Separate Cargo invocations prevent `hatos-ff-search` and other guest
+packages from re-enabling those features through feature unification. Both
+kernel build paths check the isolated feature graph before packaging.

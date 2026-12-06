@@ -129,6 +129,16 @@ def _wait_for_sshd(base: list[str], host: str) -> None:
     journal = _require_ok(_run_ssh_cmd(base, host, "/bin/hatosctl logs"))
     if "NETWORK READY:" not in journal or "SSH READY:" not in journal:
         raise RuntimeError(f"Missing readiness markers in guest journal:\n{journal}")
+    for pattern, flags in (("SSH READY:", ""), ("ssh ready:", "-i"), (r"\p{Lu}SH READY:", "")):
+        result = _require_ok(_run_ssh_cmd(base, host, f"/bin/hatosctl logs {flags} --grep '{pattern}' -n 1"))
+        if "SSH READY:" not in result:
+            raise RuntimeError(f"Journal regex {pattern!r} missed SSH readiness: {result!r}")
+    no_match = _require_ok(_run_ssh_cmd(base, host, "/bin/hatosctl logs --grep '^HATOS-IMPOSSIBLE-MARKER-9F7D$'"))
+    if no_match:
+        raise RuntimeError(f"Journal regex returned unexpected entries: {no_match!r}")
+    invalid = _run_ssh_cmd(base, host, "/bin/hatosctl logs --grep '('")
+    if invalid.returncode == 0 or "regex parse error" not in invalid.stderr:
+        raise RuntimeError(f"Invalid journal regex was not rejected: {invalid!r}")
 
 
 def _check_basic_exec(base: list[str], host: str) -> None:

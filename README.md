@@ -335,6 +335,11 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- Unicode-capable journal regex matching keeps the guest `hatosctl` at about
+  1.18 MB stripped; its size-focused build disables regex acceleration, so
+  matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
+  and [#9](https://github.com/kerryhatcher/hatos/issues/9).
+
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
