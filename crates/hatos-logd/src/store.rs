@@ -3,6 +3,7 @@ use rusqlite::{Connection, params};
 use std::{
     fs::{self, File},
     io::{self, BufWriter, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -50,11 +51,94 @@ fn unix_seconds(time: SystemTime) -> i64 {
     .unwrap_or(i64::MAX)
 }
 
+fn current_euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn validate_directory(
+    path: &Path,
+    metadata: &fs::Metadata,
+    expected_uid: u32,
+    label: &str,
+) -> io::Result<()> {
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} directory {} must not be a symlink", path.display()),
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{label} path {} is not a directory", path.display()),
+        ));
+    }
+    if metadata.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{label} directory {} is owned by uid {}, expected {expected_uid}",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{label} directory {} has mode {mode:#05o}; group and other write bits must be clear",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_managed_dir(
+    path: &Path,
+    expected_uid: u32,
+    label: &str,
+    create_parents: bool,
+) -> io::Result<()> {
+    // Strip trailing slashes/dots so lstat checks the leaf itself rather than following a symlink.
+    let path = path.components().as_path();
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => validate_directory(path, &metadata, expected_uid, label),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if create_parents
+                && let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
+            let metadata = fs::symlink_metadata(path)?;
+            validate_directory(path, &metadata, expected_uid, label)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
-        let archives = directory.join("archives");
-        fs::create_dir_all(&archives)?;
-        let db = Connection::open(directory.join("recent.sqlite3"))?;
+        Self::open_for_uid(directory, current_euid())
+    }
+
+    fn open_for_uid(directory: &Path, expected_uid: u32) -> Result<Self> {
+        let state = directory.components().as_path();
+        ensure_managed_dir(state, expected_uid, "state", true)?;
+        let archives = state.join("archives");
+        ensure_managed_dir(&archives, expected_uid, "archive", false)?;
+        let db = Connection::open(state.join("recent.sqlite3"))?;
         db.execute_batch(include_str!("schema.sql"))?;
         Ok(Self { db, archives })
     }
@@ -749,6 +833,53 @@ pub(crate) mod tests {
             store.insert_at(&frames, 0).unwrap();
             assert_eq!(count(&store, "logs"), 2);
         }
+
+        #[test]
+        fn open_creates_new_state_and_archive_directories_with_private_mode() {
+            let dir = tempfile::tempdir().unwrap();
+            let nested = dir.path().join("nested");
+            let state = nested.join("state");
+            let _store = Store::open(&state).unwrap();
+            let uid = current_euid();
+            for path in [&nested, &state, &state.join("archives")] {
+                let meta = fs::symlink_metadata(path).unwrap();
+                assert!(meta.is_dir());
+                assert_eq!(meta.uid(), uid);
+                let mode = meta.permissions().mode() & 0o7777;
+                assert_eq!(mode & 0o077, 0, "{path:?} has group/other bits {mode:#o}");
+                assert_eq!(mode & 0o700, 0o700, "{path:?} missing owner rwx {mode:#o}");
+            }
+        }
+
+        #[test]
+        fn open_accepts_existing_non_writable_modes_without_chmod() {
+            for mode in [0o700, 0o750, 0o755] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = dir.path().join("state");
+                let archives = state.join("archives");
+                fs::create_dir_all(&archives).unwrap();
+                fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+                fs::set_permissions(&archives, fs::Permissions::from_mode(mode)).unwrap();
+
+                let _store = Store::open(&state).unwrap();
+
+                assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, mode);
+                assert_eq!(
+                    fs::symlink_metadata(&archives).unwrap().mode() & 0o777,
+                    mode
+                );
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            let _store = Store::open(&state).unwrap();
+            assert_eq!(fs::symlink_metadata(&state).unwrap().mode() & 0o777, 0o755);
+            let archives_mode =
+                fs::symlink_metadata(state.join("archives")).unwrap().mode() & 0o777;
+            assert_eq!(archives_mode & 0o077, 0);
+        }
     }
 
     mod negative {
@@ -764,6 +895,156 @@ pub(crate) mod tests {
                 error.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory
             ));
+        }
+
+        #[test]
+        fn open_rejects_group_or_other_writable_state_directory_without_touching_contents() {
+            for bad_mode in [0o770, 0o775, 0o702, 0o757, 0o777] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = dir.path().join("state");
+                fs::create_dir(&state).unwrap();
+                let sentinel = state.join("keep");
+                fs::write(&sentinel, b"intact").unwrap();
+                fs::set_permissions(&state, fs::Permissions::from_mode(bad_mode)).unwrap();
+
+                let error = Store::open(&state).err().unwrap();
+                assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(!state.join("archives").exists());
+                assert!(!state.join("recent.sqlite3").exists());
+                assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+                assert_eq!(
+                    fs::symlink_metadata(&state).unwrap().mode() & 0o777,
+                    bad_mode
+                );
+            }
+        }
+
+        #[test]
+        fn open_rejects_group_or_other_writable_archive_directory_without_touching_contents() {
+            for bad_mode in [0o770, 0o775, 0o702, 0o757, 0o777] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = dir.path().join("state");
+                let archives = state.join("archives");
+                fs::create_dir_all(&archives).unwrap();
+                fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+                let sentinel = archives.join("logs-0001.jsonl.gz");
+                fs::write(&sentinel, b"archive-bytes").unwrap();
+                fs::set_permissions(&archives, fs::Permissions::from_mode(bad_mode)).unwrap();
+
+                let error = Store::open(&state).err().unwrap();
+                assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert!(!state.join("recent.sqlite3").exists());
+                assert_eq!(fs::read(&sentinel).unwrap(), b"archive-bytes");
+                assert_eq!(
+                    fs::symlink_metadata(&archives).unwrap().mode() & 0o777,
+                    bad_mode
+                );
+            }
+        }
+
+        #[test]
+        fn open_rejects_symlink_state_directory_including_trailing_slash() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let link = dir.path().join("state-link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            for candidate in [link.clone(), PathBuf::from(format!("{}/", link.display()))] {
+                let error = Store::open(&candidate).err().unwrap();
+                assert_eq!(
+                    error.downcast_ref::<io::Error>().unwrap().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert!(!target.join("archives").exists());
+                assert!(!target.join("recent.sqlite3").exists());
+            }
+
+            let dangling = dir.path().join("dangling-link");
+            std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+            let error = Store::open(&dangling).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+
+        #[test]
+        fn open_rejects_symlink_or_non_directory_archive_path_without_opening_sqlite() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let target = dir.path().join("target-archives");
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+            let archives = state.join("archives");
+            std::os::unix::fs::symlink(&target, &archives).unwrap();
+
+            let error = Store::open(&state).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!state.join("recent.sqlite3").exists());
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+
+            fs::remove_file(&archives).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("missing"), &archives).unwrap();
+            let error = Store::open(&state).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert!(!state.join("recent.sqlite3").exists());
+
+            fs::remove_file(&archives).unwrap();
+            fs::write(&archives, b"not-a-dir").unwrap();
+            let error = Store::open(&state).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::NotADirectory
+            );
+            assert!(!state.join("recent.sqlite3").exists());
+            assert_eq!(fs::read(&archives).unwrap(), b"not-a-dir");
+        }
+
+        #[test]
+        fn open_rejects_foreign_owner_uid_without_creating_archives_or_sqlite() {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("state");
+            fs::create_dir(&state).unwrap();
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+            let sentinel = state.join("keep");
+            fs::write(&sentinel, b"intact").unwrap();
+            let foreign_uid = current_euid().wrapping_add(1);
+
+            let error = Store::open_for_uid(&state, foreign_uid).err().unwrap();
+            assert_eq!(
+                error.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert!(!state.join("archives").exists());
+            assert!(!state.join("recent.sqlite3").exists());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"intact");
+
+            let archives = state.join("archives");
+            fs::create_dir(&archives).unwrap();
+            fs::set_permissions(&archives, fs::Permissions::from_mode(0o700)).unwrap();
+            let archive_sentinel = archives.join("logs-0001.jsonl.gz");
+            fs::write(&archive_sentinel, b"archive-bytes").unwrap();
+            let error = ensure_managed_dir(&archives, foreign_uid, "archive", false).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(&archive_sentinel).unwrap(), b"archive-bytes");
         }
 
         #[test]
