@@ -256,9 +256,9 @@ smoke-forwarding-sdroot:
 # Format, lint, test, and document the Rust kernel workspace.
 check-kernel:
     cargo fmt --manifest-path kernel/Cargo.toml --check
-    cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --all-targets --locked -- -D warnings
+    cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core -p hatos-boot --all-targets --locked -- -D warnings
     cargo clippy --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --locked -- -D warnings
-    cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --locked
+    cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core -p hatos-boot --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --no-deps --locked
 
 # Build the ARM64 Rust kernel Image, embedded initramfs, and standalone QEMU DTB.
@@ -272,6 +272,17 @@ build-rust-kernel-slim:
 # Build the self-relocating AArch64 UART chainloader (installed once as kernel8.img on Pi 3 B SD).
 build-uartboot:
     python3 scripts/hatos_launch.py lock -- bash scripts/build-rust-slim.sh uartboot
+
+# Build the pure-Rust AArch64 second-stage bootloader binary (build/rust-kernel/hatos-boot.img).
+build-boot:
+    mkdir -p build/rust-kernel
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
+    cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-boot
+    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-boot build/rust-kernel/hatos-boot.img
+
+# Boot hatos-boot in headless QEMU raspi3b and verify Phase 1 (EL1, MMU, DTB, env, run, md/mw, wdt reset).
+smoke-boot: build-boot
+    python3 scripts/smoke-hatos-boot.py
 
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
