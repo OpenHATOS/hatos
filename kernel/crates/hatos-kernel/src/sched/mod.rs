@@ -28,7 +28,7 @@ use alloc::{
 };
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use kernel_core::{
     abi::{KernelSigAction, errno, proc, signal},
@@ -124,7 +124,6 @@ impl Scheduler {
 
 struct CpuSchedSlot {
     sched_ctx: UnsafeCell<CpuContext>,
-    saved_daif: AtomicU64,
     current_pid: AtomicU32,
 }
 
@@ -135,7 +134,6 @@ impl CpuSchedSlot {
     const fn new() -> Self {
         Self {
             sched_ctx: UnsafeCell::new(CpuContext::new()),
-            saved_daif: AtomicU64::new(0),
             current_pid: AtomicU32::new(0),
         }
     }
@@ -729,9 +727,6 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     // Release `dropped_vms` via `drop` safely on this kernel stack before switching out.
     drop(dropped_vms);
 
-    CPU_SLOTS[cpu_id]
-        .saved_daif
-        .store(saved_daif, Ordering::Relaxed);
     let sched_ctx = CPU_SLOTS[cpu_id].sched_ctx.get().cast_const();
     // SAFETY: `old_ctx` is pinned inside `Box<Task>` and `sched_ctx` is this CPU's scheduler context.
     unsafe {
@@ -1119,26 +1114,28 @@ fn switch_out_inner(next_state: TaskState, check_signals: bool) -> bool {
         return false;
     };
 
-    CPU_SLOTS[cpu_id]
-        .saved_daif
-        .store(saved_daif, Ordering::Relaxed);
     let sched_ctx = CPU_SLOTS[cpu_id].sched_ctx.get().cast_const();
     // SAFETY: Both `old_ctx` and `sched_ctx` are pinned; lock remains held across the switch.
     unsafe {
         switch_context(old_ctx, sched_ctx);
     }
-    sched_after_switch();
+    // SAFETY: `run_scheduler_loop` acquired `SCHEDULER` via `lock_raw()` before switching to us;
+    // restore this task's own `saved_daif`, never the scheduler's.
+    unsafe {
+        SCHEDULER.unlock_raw(saved_daif);
+    }
     false
 }
 
-/// Release the `SCHEDULER` spinlock handed off across `switch_context`.
+/// Release the `SCHEDULER` spinlock handed off across `switch_context` for a newly spawned/forked
+/// task before `child_ret_from_fork` executes `eret` to EL0 (`SPSR_EL1 = 0`).
 #[unsafe(no_mangle)]
 pub extern "C" fn sched_after_switch() {
-    let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
-    let saved_daif = CPU_SLOTS[cpu_id].saved_daif.load(Ordering::Relaxed);
-    // SAFETY: `run_scheduler_loop` acquired `SCHEDULER` via `lock_raw()` before switching to us.
+    const DAIF_IRQ_MASK: u64 = 1 << 7;
+    // SAFETY: `run_scheduler_loop` acquired `SCHEDULER` via `lock_raw()` before switching to us;
+    // keep IRQs masked until `child_ret_from_fork` runs `eret`.
     unsafe {
-        SCHEDULER.unlock_raw(saved_daif);
+        SCHEDULER.unlock_raw(DAIF_IRQ_MASK);
     }
 }
 
@@ -1167,9 +1164,6 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
 
         if let Some((pid, ttbr0, next_ctx)) = picked {
             CPU_SLOTS[slot].current_pid.store(pid, Ordering::Release);
-            CPU_SLOTS[slot]
-                .saved_daif
-                .store(saved_daif, Ordering::Relaxed);
             // Switch TTBR0_EL1 to the chosen process's address space before switching stacks.
             pmap::clear_boot_identity_map(ttbr0);
             let sched_ctx = CPU_SLOTS[slot].sched_ctx.get();
@@ -1191,10 +1185,10 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                     reaped.push(t);
                 }
             }
-            let returned_daif = CPU_SLOTS[slot].saved_daif.load(Ordering::Relaxed);
-            // SAFETY: The switched-out task handed `SCHEDULER` lock back to us.
+            // SAFETY: The switched-out task handed `SCHEDULER` lock back to us;
+            // restore the scheduler loop's own `saved_daif` (IRQs enabled), never the task's.
             unsafe {
-                SCHEDULER.unlock_raw(returned_daif);
+                SCHEDULER.unlock_raw(saved_daif);
             }
             drop(reaped);
         } else {
