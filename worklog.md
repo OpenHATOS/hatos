@@ -2596,6 +2596,30 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Follow-up: normal error cleanup removes only the private `.hatos-extract-*` staging directory, whereas abrupt termination (`SIGKILL`/power loss) can leave an orphan `.hatos-extract-*` directory (to be tracked in a linked issue).
 - Verification: `cargo nextest run --locked -p hatos-image -E 'test(extract)'` passed (6/6, including new regressions verifying `0700` staging cleanup on failure, destination file or symlink appearing before publication, and preservation of existing hard links and symlinks); `just check` passed on the synced branch, followed by `cargo fmt --check`, `RUSTDOCFLAGS="-D warnings" cargo doc -p hatos-image --no-deps --locked`, and `git diff --check` after the doc-only wording refinements.
 
+### 2026-12-06 — `hatos-boot` Phase 3 complete: FDT editor and `booti` handoff
+
+- Implemented `fdt_edit.rs` using TDD: pure-Rust, zero-`unsafe`, `FDT_NOP`-safe v17 Flattened Device Tree editor (`from_blob`, `get_prop`, `set_prop`, `set_bootargs`, `set_initrd`, `to_dtb`), verified in host tests against both `kernel_core::dtb::parse_dtb` and `dtc -I dtb -O dts`.
+- Wired `fdt addr`/`print`/`set`, `booti <kernel_addr> <initrd[:size]|-> [fdt_addr]`, and `go <addr>` into `hatos-boot` (`main.rs`), performing `dc cvac` cache cleaning, `SCTLR_EL1.{M,C}` disable without stack/RAM access, `ic iallu`, and Linux ARM64 register handoff (`x0 = dtb_pa, x1..x3 = 0`).
+- **Bug caught in QEMU (`-d int`):** `fdt set` initially triggered a Level-2 Translation Fault on `0x3f20_1018` (`PL011 UART_FR`) because the 64 KiB boot stack overflowed downward into `.bss` and overwrote `BOOT_L2_0`/`BOOT_L2_1`. Expanding `__boot_stack` in `linker.ld` from 64 KiB to 256 KiB resolved it cleanly.
+- Verified `just smoke-boot` end-to-end in QEMU `raspi3b`: `fdt set`/`fdt print` updated `/chosen/bootargs` (1936 bytes), `ext4load` loaded a 130-byte ARM64 `Image` from ext4 `p2` to `0x0008_0000`, and `booti 0x00080000 - $fdt_addr_r` launched the payload, which verified `[x0] == 0xd00dfeed` and printed `BOOTI-OK` over PL011.
+
+### 2026-12-06 — `hatos-boot` Phase 4 complete: autoboot, A/B slot selector, and Pi staging variant
+
+- Implemented `autoboot.rs` (`parse_bootdelay`, `slot_bootargs`, `slot_kernel_path`) using TDD, non-blocking PL011 `try_getc` + `CNTPCT_EL0` countdown (`wait_autoboot`), and the integrated `boot` / A/B selector (`exec_hatos_ab_boot`) in `main.rs`.
+- Added `--variant hatos-boot` to `scripts/install-pi3-sd.py` and unit-tested it in `tests/test_hatos_launch.py`.
+- Upgraded `scripts/smoke-hatos-boot.py` to a 128 MiB 3-partition MBR SD image (p1 FAT32, p2 Slot A, p3 Slot B). Verified in QEMU `raspi3b`: `boot` consumed trial Slot B into the Redundant MMC copy (`flags=2`), loaded Slot B, armed the 9000 ms BCM2837 watchdog, reset cleanly, reloaded `Some(Redundant) copy (flags=2)`, and automatically booted confirmed Slot A (`BOOTI-OK`).
+
+### 2026-12-06 — `hatos-boot` Phase 5 complete: FIT (`.itb`) parser, pure-Rust SHA-256, and `bootm`
+
+- Implemented `fit.rs` using TDD: zero-dependency, zero-`unsafe` FIPS 180-4 SHA-256 (verified against NIST vectors) and U-Boot FIT (`.itb`) parser (`verify_fit_image`) with constant-time `hash-1` SHA-256 verification.
+- Added `bootm <fit_addr> [config]` to `cmd.rs` and `main.rs`, verifying SHA-256 before copying the kernel to its load address and handing off via `booti`.
+- Extended `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to compile real `kernel.itb` and 1-bit-tampered `tampered.itb` FIT images with `dtc`: verified QEMU rejects `tampered.itb` (`HashMismatch`) and boots `kernel.itb` (`bootm: FIT sha256 verified` -> `BOOTI-OK`).
+
+### 2026-12-06 — `hatos-boot` Phase 6: `HBT1` UART recovery (`loadhbt`) and architecture docs
+
+- Added `hbt.rs` using TDD (`SYNC_MAGIC = b"HBT1"`, `HbtLoadHeader::from_le_bytes`, RAM/bootloader bounds validation, IEEE CRC32 payload verification) and wired `loadhbt` into `hatos-boot` (`cmd.rs`, `main.rs`) for framed CRC32 UART binary uploads.
+- Updated `docs/architecture.md` and `docs/superpowers/plans/2026-12-05-hatos-boot-uboot-rust.md` to reflect all implemented subsystems (Phases 0–6).
+
 ### 2026-12-06 — Cap logo in the header banners
 
 - Replaced the purple prompt tile in `assets/header.svg` and `assets/header-dark.svg` with the baseball-cap mark from `assets/hatos-hat.svg` (without its dark tile), scaled to 90% and centred in the old tile's slot. The wordmark, tagline, background gradient and grid are unchanged, and the unused `mark` gradient is gone. The same banners now head the OpenHATOS organization profile README (`OpenHATOS/.github`). Rendered both variants locally to check them; no code or build behavior changed, so `just check` was not rerun.

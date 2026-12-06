@@ -13,10 +13,14 @@
 //! on `x86_64-unknown-linux-gnu`.
 #![cfg_attr(not(test), no_std)]
 
+pub mod autoboot;
 pub mod boot;
 pub mod cmd;
 pub mod env;
+pub mod fdt_edit;
+pub mod fit;
 pub mod fs;
+pub mod hbt;
 pub mod image;
 pub mod mem;
 pub mod mmc_env;

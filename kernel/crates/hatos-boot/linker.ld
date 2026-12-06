@@ -35,7 +35,7 @@ SECTIONS
 
     . = ALIGN(4096);
     __boot_stack_bottom = .;
-    . += 0x10000; /* 64 KiB stack */
+    . += 0x40000; /* 256 KiB stack */
     __boot_stack_top = .;
 
     . = ALIGN(4096);

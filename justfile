@@ -280,7 +280,7 @@ build-boot:
     cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-boot
     aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-boot build/rust-kernel/hatos-boot.img
 
-# Boot hatos-boot in headless QEMU raspi3b and verify Phases 1-2 (EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv, wdt reset).
+# Boot hatos-boot in headless QEMU raspi3b and verify Phases 1-4 (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti).
 smoke-boot: build-boot
     python3 scripts/smoke-hatos-boot.py
 
