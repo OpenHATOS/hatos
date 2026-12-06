@@ -15,13 +15,12 @@ use hatos_imager_core::{
     ImagerError, Result,
     cache::fetch_catalog_https,
     catalog::{Catalog, Compression},
-    customize::{apply_customization, has_customizations},
     device::{DeviceCandidate, Eligibility, discover_devices, evaluate_device, format_bytes},
-    helper::{HelperEvent, HelperRequest, encode_event_line, execute_helper_request},
+    helper::{HelperRequest, execute_helper_request},
     plan::{Customization, KernelVariant, PlanRequest, build_plan, resolve_implemented_target},
     rpi_sd::inspect_physical_sd,
     targets::{MediaKind, TargetRegistry},
-    writer::{verify_image, write_image},
+    writer::verify_image,
 };
 use serde::Serialize;
 
@@ -130,6 +129,9 @@ pub enum Command {
         /// Optional expected SHA-256 checksum of the uncompressed image.
         #[arg(long)]
         sha256: Option<String>,
+        /// Attachment-bound approval token from `hatos-imager inspect-card` (required for physical SD targets).
+        #[arg(long)]
+        token: Option<String>,
         /// Skip post-write readback verification.
         #[arg(long)]
         no_verify: bool,
@@ -264,6 +266,7 @@ pub fn run_with_io(cli: Cli, input: &mut dyn Read, out: &mut dyn Write) -> Resul
             image,
             device,
             sha256,
+            token,
             no_verify,
             hostname,
             ssh_key,
@@ -289,14 +292,14 @@ pub fn run_with_io(cli: Cli, input: &mut dyn Read, out: &mut dyn Write) -> Resul
                 kernel_variant: kernel_variant.into(),
             };
             run_write(
-                &registry,
                 &target,
                 &image,
                 &device,
-                sha256.as_deref(),
+                sha256,
+                token,
                 !no_verify,
                 yes,
-                &customization,
+                customization,
                 output,
                 out,
             )
@@ -538,14 +541,14 @@ enum WriteOutput {
 
 #[allow(clippy::too_many_arguments)]
 fn run_write(
-    registry: &TargetRegistry,
     target_id: &str,
     image: &Path,
     device: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: Option<String>,
+    approval_token: Option<String>,
     verify: bool,
     confirmed: bool,
-    customization: &Customization,
+    customization: Customization,
     output: WriteOutput,
     out: &mut dyn Write,
 ) -> Result<()> {
@@ -555,83 +558,35 @@ fn run_write(
                 .into(),
         ));
     }
-    let target = resolve_implemented_target(registry, target_id)?;
-    let discovered = discover_devices(target);
-    let candidate = discovered.iter().find(|item| item.path == device);
-    if target.media_kind != MediaKind::LocalImageFile && candidate.is_none() {
-        return Err(ImagerError::UnsafeDevice(vec![format!(
-            "destination {} was not found among removable /dev/disk/by-id/ candidates for '{}'",
-            device.display(),
-            target.id
-        )]));
-    }
 
-    let compression = Compression::detect_from_path(image);
-    let expected_for_plan = if compression == Compression::Raw {
-        expected_sha256
-    } else {
-        None
+    let request = HelperRequest {
+        target_id: target_id.to_owned(),
+        image_path: image.to_path_buf(),
+        compression: Some(Compression::detect_from_path(image)),
+        device_path: device.to_path_buf(),
+        expected_sha256,
+        approval_token,
+        verify,
+        customization,
     };
 
-    let plan = build_plan(
-        registry,
-        &PlanRequest {
-            target_id,
-            image_path: image,
-            device_path: device,
-            expected_sha256: expected_for_plan,
-            device_candidate: candidate,
-            verify,
-            customization: customization.clone(),
-        },
-    )?;
-
-    let report = write_image(
-        &plan.image_path,
-        &plan.device_path,
-        compression,
-        plan.verify,
-        |update| {
-            if output == WriteOutput::Ndjson
-                && let Ok(line) = encode_event_line(&HelperEvent::Progress(update))
-            {
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            }
-        },
-    )?;
-
-    if let Some(expected) = expected_sha256
-        && !expected.eq_ignore_ascii_case(&report.source_sha256)
-    {
-        return Err(ImagerError::ChecksumMismatch {
-            expected: expected.to_ascii_lowercase(),
-            actual: report.source_sha256,
-        });
+    if output == WriteOutput::Ndjson {
+        execute_helper_request(&request, out)?;
+        return Ok(());
     }
 
-    if has_customizations(customization) {
-        apply_customization(&plan.device_path, customization)?;
-    }
-
-    match output {
-        WriteOutput::Ndjson => {
-            let line = encode_event_line(&HelperEvent::Completed(report))?;
-            writeln!(out, "{line}")?;
-            return Ok(());
-        }
-        WriteOutput::Json => {
-            write_json(out, &report)?;
-            return Ok(());
-        }
-        WriteOutput::Text => {}
+    let mut sink = io::sink();
+    let report = execute_helper_request(&request, &mut sink)?;
+    if output == WriteOutput::Json {
+        write_json(out, &report)?;
+        return Ok(());
     }
     writeln!(
         out,
         "Wrote {} ({} bytes) to {}",
-        plan.image_path.display(),
+        image.display(),
         report.bytes_written,
-        plan.device_path.display()
+        device.display()
     )?;
     writeln!(out, "Source SHA-256:   {}", report.source_sha256)?;
     if let Some(verified) = &report.verified_sha256 {

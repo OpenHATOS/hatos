@@ -101,38 +101,104 @@ pub fn write_raw_image(
     write_image(source, destination, Compression::Raw, verify, on_progress)
 }
 
-/// Compute the uncompressed byte length and lowercase hexadecimal SHA-256 of
-/// `source` without opening any destination device.
+/// Validate that `destination` is safe for a `local-image` target: rejects
+/// symlinks, block/character devices, directories, FIFOs, sockets, and any
+/// path or hard-link alias resolving to `source`.
 ///
 /// # Errors
-/// Returns an error if the file cannot be read, is empty, or uses an
-/// unsupported compression format.
-pub fn inspect_image_stream(
-    source: &Path,
+/// Returns [`ImagerError::InvalidInput`] or [`ImagerError::UnsafeDevice`] if
+/// `destination` is not a safe distinct regular file path.
+pub fn validate_local_destination(source: &Path, destination: &Path) -> Result<()> {
+    if source == destination {
+        return Err(ImagerError::InvalidInput(
+            "source image path and destination file path must be different".into(),
+        ));
+    }
+    if let Ok(dst_meta) = std::fs::symlink_metadata(destination) {
+        let ft = dst_meta.file_type();
+        if ft.is_symlink() {
+            return Err(ImagerError::UnsafeDevice(vec![format!(
+                "local-image destination {} must not be a symlink",
+                destination.display()
+            )]));
+        }
+        if !ft.is_file() {
+            return Err(ImagerError::UnsafeDevice(vec![format!(
+                "local-image destination {} must be a regular file, not a device or directory",
+                destination.display()
+            )]));
+        }
+        if let Ok(src_meta) = std::fs::metadata(source)
+            && same_file_identity(&src_meta, &dst_meta)
+        {
+            return Err(ImagerError::InvalidInput(
+                "source image path and destination file path refer to the same file".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn same_file_identity(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file_identity(_a: &std::fs::Metadata, _b: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Safely open a `local-image` regular file destination after verifying it is
+/// not a symlink, block device, or alias to `source`.
+///
+/// # Errors
+/// Returns an error if validation fails or the file cannot be opened.
+pub fn open_local_destination(source: &Path, destination: &Path) -> Result<File> {
+    validate_local_destination(source, destination)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW (0x20000 on x86_64/aarch64 Linux) prevents symlink races.
+        opts.custom_flags(0x20000);
+    }
+    let file = opts.open(destination)?;
+    let dst_meta = file.metadata()?;
+    if !dst_meta.is_file() {
+        return Err(ImagerError::UnsafeDevice(vec![format!(
+            "local-image destination {} is not a regular file",
+            destination.display()
+        )]));
+    }
+    Ok(file)
+}
+
+/// Compute the uncompressed byte length and lowercase hexadecimal SHA-256 of an
+/// already-opened source `File` descriptor, leaving the cursor at offset 0.
+///
+/// # Errors
+/// Returns an error if the file is empty, uses an unsupported compression
+/// format, or I/O fails.
+pub fn inspect_open_image(
+    src_file: &mut File,
     compression: Compression,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<(u64, String)> {
-    let src_file = File::open(source)?;
     let file_len = src_file.metadata()?.len();
     if file_len == 0 {
-        return Err(ImagerError::InvalidInput(format!(
-            "source image {} is empty",
-            source.display()
-        )));
+        return Err(ImagerError::InvalidInput("source image is empty".into()));
     }
+    src_file.seek(SeekFrom::Start(0))?;
     let (bytes, digest) = match compression {
         Compression::Raw => {
-            let mut reader = src_file;
-            let digest = hash_reader(
-                &mut reader,
-                file_len,
-                ProgressStage::Hashing,
-                &mut on_progress,
-            )?;
+            let digest = hash_reader(src_file, file_len, ProgressStage::Hashing, &mut on_progress)?;
             (file_len, digest)
         }
         Compression::Gzip => {
-            let mut decoder = GzDecoder::new(src_file);
+            let mut decoder = GzDecoder::new(&*src_file);
             hash_reader_counted(&mut decoder, ProgressStage::Hashing, &mut on_progress)?
         }
         Compression::Xz | Compression::Zstd => {
@@ -142,53 +208,57 @@ pub fn inspect_image_stream(
         }
     };
     if bytes == 0 {
-        return Err(ImagerError::InvalidInput(format!(
-            "decompressed image {} is empty",
-            source.display()
-        )));
+        return Err(ImagerError::InvalidInput(
+            "decompressed image is empty".into(),
+        ));
     }
+    src_file.seek(SeekFrom::Start(0))?;
     Ok((bytes, digest))
 }
 
-/// Stream an image (raw `.img` or gzip `.img.gz`) from `source` into an
-/// already-opened read/write destination `File` descriptor, enforcing an
-/// optional `max_bytes` ceiling and performing readback verification through
-/// the same descriptor.
+/// Compute the uncompressed byte length and lowercase hexadecimal SHA-256 of
+/// `source` without opening any destination device.
+///
+/// # Errors
+/// Returns an error if the file cannot be read, is empty, or uses an
+/// unsupported compression format.
+pub fn inspect_image_stream(
+    source: &Path,
+    compression: Compression,
+    on_progress: impl FnMut(ProgressUpdate),
+) -> Result<(u64, String)> {
+    let mut src_file = File::open(source)?;
+    inspect_open_image(&mut src_file, compression, on_progress)
+}
+
+/// Stream an image from an already-opened source `File` into an already-opened
+/// read/write destination `File` descriptor, enforcing an optional `max_bytes`
+/// ceiling and performing readback verification through the same destination fd.
 ///
 /// # Errors
 /// Returns an error if the image is empty, exceeds `max_bytes`, I/O fails, or
 /// readback verification detects a checksum mismatch.
-pub fn write_image_to_file(
-    source: &Path,
+pub fn write_open_image_to_file(
+    src_file: &mut File,
     dst: &mut File,
     compression: Compression,
     max_bytes: Option<u64>,
     verify: bool,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<WriteReport> {
-    let src_file = File::open(source)?;
     let file_len = src_file.metadata()?.len();
     if file_len == 0 {
-        return Err(ImagerError::InvalidInput(format!(
-            "source image {} is empty",
-            source.display()
-        )));
+        return Err(ImagerError::InvalidInput("source image is empty".into()));
     }
-
+    src_file.seek(SeekFrom::Start(0))?;
     dst.seek(SeekFrom::Start(0))?;
+
     let (bytes_written, source_sha256) = match compression {
         Compression::Raw => {
-            let mut reader = src_file;
-            stream_and_hash(
-                &mut reader,
-                dst,
-                Some(file_len),
-                max_bytes,
-                &mut on_progress,
-            )?
+            stream_and_hash(src_file, dst, Some(file_len), max_bytes, &mut on_progress)?
         }
         Compression::Gzip => {
-            let mut decoder = GzDecoder::new(src_file);
+            let mut decoder = GzDecoder::new(&*src_file);
             stream_and_hash(&mut decoder, dst, None, max_bytes, &mut on_progress)?
         }
         Compression::Xz | Compression::Zstd => {
@@ -199,10 +269,9 @@ pub fn write_image_to_file(
     };
 
     if bytes_written == 0 {
-        return Err(ImagerError::InvalidInput(format!(
-            "decompressed image {} is empty",
-            source.display()
-        )));
+        return Err(ImagerError::InvalidInput(
+            "decompressed image is empty".into(),
+        ));
     }
 
     on_progress(ProgressUpdate {
@@ -246,6 +315,33 @@ pub fn write_image_to_file(
     })
 }
 
+/// Stream an image (raw `.img` or gzip `.img.gz`) from `source` into an
+/// already-opened read/write destination `File` descriptor, enforcing an
+/// optional `max_bytes` ceiling and performing readback verification through
+/// the same descriptor.
+///
+/// # Errors
+/// Returns an error if the image is empty, exceeds `max_bytes`, I/O fails, or
+/// readback verification detects a checksum mismatch.
+pub fn write_image_to_file(
+    source: &Path,
+    dst: &mut File,
+    compression: Compression,
+    max_bytes: Option<u64>,
+    verify: bool,
+    on_progress: impl FnMut(ProgressUpdate),
+) -> Result<WriteReport> {
+    let mut src_file = File::open(source)?;
+    write_open_image_to_file(
+        &mut src_file,
+        dst,
+        compression,
+        max_bytes,
+        verify,
+        on_progress,
+    )
+}
+
 /// Stream an image (raw `.img` or gzip `.img.gz`) from `source` to
 /// `destination`, computing the uncompressed SHA-256 on the fly and optionally
 /// verifying the written range on readback.
@@ -260,8 +356,16 @@ pub fn write_image(
     verify: bool,
     on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<WriteReport> {
-    let mut dst = open_destination_for_write(destination)?;
-    write_image_to_file(source, &mut dst, compression, None, verify, on_progress)
+    let mut src_file = File::open(source)?;
+    let mut dst = open_local_destination(source, destination)?;
+    write_open_image_to_file(
+        &mut src_file,
+        &mut dst,
+        compression,
+        None,
+        verify,
+        on_progress,
+    )
 }
 
 /// Compare the SHA-256 of a raw `source` image against the prefix of
@@ -387,28 +491,6 @@ fn stream_and_hash(
     }
 
     Ok((bytes_written, encode_hex(&hasher.finalize())))
-}
-
-fn open_destination_for_write(path: &Path) -> Result<File> {
-    let is_existing_regular = path.metadata().is_ok_and(|meta| meta.is_file());
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    if !path.exists() || is_existing_regular {
-        opts.create(true).truncate(true);
-    }
-    opts.open(path).map_err(|err| {
-        if err.kind() == io::ErrorKind::PermissionDenied {
-            ImagerError::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "permission denied opening {} for writing (for physical SD cards, run with elevated privileges or use `just sd-flash-plan` / `just sd-flash`)",
-                    path.display()
-                ),
-            ))
-        } else {
-            ImagerError::Io(err)
-        }
-    })
 }
 
 fn hash_reader(

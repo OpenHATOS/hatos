@@ -862,3 +862,27 @@ fn helper_preverifies_gzip_and_rejects_bad_sha_before_writing() {
     assert!(report.verified);
     assert_eq!(fs::read(&dest).unwrap(), raw);
 }
+
+#[test]
+fn local_image_rejects_symlinks_directories_and_hardlink_aliases() {
+    use hatos_imager_core::writer::validate_local_destination;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let src = write_sample_image(tmp.path(), "src.img", b"alias-test-bytes");
+
+    // Directory destination rejected.
+    assert!(validate_local_destination(&src, tmp.path()).is_err());
+
+    // Hard link alias to source rejected.
+    let hardlink = tmp.path().join("hardlink.img");
+    fs::hard_link(&src, &hardlink).expect("create hard link");
+    assert!(validate_local_destination(&src, &hardlink).is_err());
+
+    // Symlink destination rejected.
+    #[cfg(unix)]
+    {
+        let symlink = tmp.path().join("sym.img");
+        std::os::unix::fs::symlink(&src, &symlink).expect("create symlink");
+        assert!(validate_local_destination(&src, &symlink).is_err());
+    }
+}

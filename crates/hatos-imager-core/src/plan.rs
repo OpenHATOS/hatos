@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ImagerError, Result,
-    catalog::validate_sha256_hex,
+    catalog::{Compression, validate_sha256_hex},
     device::{DeviceCandidate, Eligibility, evaluate_device},
     targets::{MediaKind, TargetProfile, TargetRegistry},
-    writer::hash_file,
+    writer::{inspect_image_stream, validate_local_destination},
 };
 
 /// Kernel boot mode for Raspberry Pi HATOS images.
@@ -104,8 +104,8 @@ pub fn build_plan(registry: &TargetRegistry, request: &PlanRequest<'_>) -> Resul
             request.image_path.display()
         )));
     }
-    let image_size_bytes = metadata.len();
-    if image_size_bytes == 0 {
+    let file_len = metadata.len();
+    if file_len == 0 {
         return Err(ImagerError::InvalidInput(format!(
             "source image {} is empty",
             request.image_path.display()
@@ -115,6 +115,10 @@ pub fn build_plan(registry: &TargetRegistry, request: &PlanRequest<'_>) -> Resul
     if let Some(expected) = request.expected_sha256 {
         validate_sha256_hex(expected)?;
     }
+
+    let compression = Compression::detect_from_path(request.image_path);
+    let (image_size_bytes, image_sha256) =
+        inspect_image_stream(request.image_path, compression, |_| {})?;
 
     if let Some(candidate) = request.device_candidate {
         if let Eligibility::Blocked { reasons } = evaluate_device(candidate, target) {
@@ -126,12 +130,8 @@ pub fn build_plan(registry: &TargetRegistry, request: &PlanRequest<'_>) -> Resul
                 candidate.size_bytes
             )]));
         }
-    } else if target.media_kind == MediaKind::LocalImageFile
-        && request.image_path == request.device_path
-    {
-        return Err(ImagerError::InvalidInput(
-            "source image path and destination file path must be different".into(),
-        ));
+    } else if target.media_kind == MediaKind::LocalImageFile {
+        validate_local_destination(request.image_path, request.device_path)?;
     }
 
     if let Some(key_path) = &request.customization.ssh_authorized_key_path
@@ -143,7 +143,6 @@ pub fn build_plan(registry: &TargetRegistry, request: &PlanRequest<'_>) -> Resul
         )));
     }
 
-    let image_sha256 = hash_file(request.image_path, |_| {})?;
     if let Some(expected) = request.expected_sha256
         && !expected.eq_ignore_ascii_case(&image_sha256)
     {

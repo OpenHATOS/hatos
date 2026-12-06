@@ -140,6 +140,23 @@ pub fn apply_customization(
     image_or_device: &Path,
     customization: &Customization,
 ) -> Result<CustomizationReport> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(image_or_device)?;
+    apply_customization_to_file(&mut file, customization)
+}
+
+/// Inject `customization` into the FAT32 boot partition through an already-open
+/// read/write `File` descriptor without reopening by path.
+///
+/// # Errors
+/// Returns an error if validation fails, no valid FAT32 boot volume is found,
+/// or FAT32 writing/syncing fails.
+pub fn apply_customization_to_file(
+    file: &mut File,
+    customization: &Customization,
+) -> Result<CustomizationReport> {
     let ssh_authorized_key = customization
         .ssh_authorized_key_path
         .as_deref()
@@ -150,14 +167,11 @@ pub fn apply_customization(
         validate_hostname(hostname)?;
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(image_or_device)?;
-    let total_len = stream_capacity(&mut file)?;
-    let (offset, len) = locate_fat32_partition(&mut file, total_len)?;
+    let total_len = stream_capacity(file)?;
+    let (offset, len) = locate_fat32_partition(file, total_len)?;
 
-    let slice = SliceStream::new(file, offset, len)?;
+    let cloned = file.try_clone()?;
+    let slice = SliceStream::new(cloned, offset, len)?;
     let fs = FileSystem::new(slice, FsOptions::new()).map_err(|err| {
         ImagerError::InvalidInput(format!(
             "failed to open FAT32 boot partition at offset {offset}: {err}"
@@ -203,11 +217,7 @@ pub fn apply_customization(
     }
 
     fs.unmount()?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(image_or_device)?
-        .sync_all()?;
+    file.sync_all()?;
 
     Ok(CustomizationReport {
         partition_offset: offset,

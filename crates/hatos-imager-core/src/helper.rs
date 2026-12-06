@@ -4,18 +4,21 @@
 //! [`HelperRequest`] to stdin of an elevated `hatos-imager internal-write-helper`
 //! process and read newline-delimited [`HelperEvent`] JSON records from stdout.
 
-use std::{io::Write, path::PathBuf};
+use std::{fs::File, io::Write, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ImagerError, Result,
     catalog::Compression,
-    customize::{apply_customization, has_customizations},
+    customize::{apply_customization_to_file, has_customizations},
     device::discover_devices,
     plan::{Customization, PlanRequest, build_plan, resolve_implemented_target},
     targets::{MediaKind, TargetRegistry},
-    writer::{ProgressUpdate, WriteReport, inspect_image_stream, write_image},
+    writer::{
+        ProgressUpdate, WriteReport, inspect_open_image, open_local_destination,
+        write_open_image_to_file,
+    },
 };
 
 /// Request sent over stdin to the privileged write helper.
@@ -121,9 +124,11 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
         .compression
         .unwrap_or_else(|| Compression::detect_from_path(&request.image_path));
 
-    // Pre-verify uncompressed size and optional expected SHA-256 BEFORE any destructive I/O.
+    // Open source ONCE, pre-verify uncompressed size & SHA-256 BEFORE any destructive I/O,
+    // and stream from that exact open descriptor so a concurrent replacement cannot slip in.
+    let mut src_file = File::open(&request.image_path)?;
     let (uncompressed_bytes, preverified_sha) =
-        inspect_image_stream(&request.image_path, compression, |update| {
+        inspect_open_image(&mut src_file, compression, |update| {
             if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();
@@ -159,19 +164,22 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
             ])
         })?;
         write_physical_sd_exclusive(
-            &plan.image_path,
+            &mut src_file,
             &plan.device_path,
             compression,
             uncompressed_bytes,
             expected_token,
             plan.verify,
+            &request.customization,
             out,
         )?
     } else {
-        write_image(
-            &plan.image_path,
-            &plan.device_path,
+        let mut dst_file = open_local_destination(&plan.image_path, &plan.device_path)?;
+        let report = write_open_image_to_file(
+            &mut src_file,
+            &mut dst_file,
             compression,
+            None,
             plan.verify,
             |update| {
                 if let Ok(line) = encode_event_line(&HelperEvent::Progress(update)) {
@@ -179,7 +187,11 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
                     let _ = out.flush();
                 }
             },
-        )?
+        )?;
+        if has_customizations(&request.customization) {
+            apply_customization_to_file(&mut dst_file, &request.customization)?;
+        }
+        report
     };
 
     if report.source_sha256 != preverified_sha {
@@ -189,21 +201,19 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
         });
     }
 
-    if has_customizations(&request.customization) {
-        apply_customization(&plan.device_path, &request.customization)?;
-    }
-
     Ok(report)
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn write_physical_sd_exclusive(
-    image_path: &std::path::Path,
+    src_file: &mut File,
     device_path: &std::path::Path,
     compression: Compression,
     uncompressed_bytes: u64,
     expected_token: &str,
     verify: bool,
+    customization: &Customization,
     out: &mut dyn Write,
 ) -> Result<WriteReport> {
     use hatos_image::{card::InspectedCard, card_sys};
@@ -223,8 +233,8 @@ fn write_physical_sd_exclusive(
             card.block.size_bytes
         )]));
     }
-    crate::writer::write_image_to_file(
-        image_path,
+    let report = write_open_image_to_file(
+        src_file,
         &mut exclusive_fd,
         compression,
         Some(card.block.size_bytes),
@@ -235,17 +245,24 @@ fn write_physical_sd_exclusive(
                 let _ = out.flush();
             }
         },
-    )
+    )?;
+    if has_customizations(customization) {
+        // Apply customization through the exact same O_EXCL descriptor before dropping it.
+        apply_customization_to_file(&mut exclusive_fd, customization)?;
+    }
+    Ok(report)
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn write_physical_sd_exclusive(
-    _image_path: &std::path::Path,
+    _src_file: &mut File,
     _device_path: &std::path::Path,
     _compression: Compression,
     _uncompressed_bytes: u64,
     _expected_token: &str,
     _verify: bool,
+    _customization: &Customization,
     _out: &mut dyn Write,
 ) -> Result<WriteReport> {
     Err(ImagerError::UnsupportedTarget(
