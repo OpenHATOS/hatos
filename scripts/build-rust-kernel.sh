@@ -17,7 +17,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; the
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-mount -p hatos-console -p hatosctl -p hatos-net
+    -p hatos-init -p hatos-mount -p hatos-console -p hatos-net
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -27,6 +27,8 @@ fi
 HATOS_BUILD_COMMIT=$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
 export HATOS_BUILD_COMMIT
 cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
+# Isolate hatosctl so hatos-ff-search cannot unify regex performance features into it.
+bash scripts/build-hatosctl.sh
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 
 cat > "$root/build/initramfs.list" <<LIST

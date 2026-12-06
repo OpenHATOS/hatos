@@ -523,6 +523,41 @@ mod tests {
         assert!(!Filter::new(&o, 0).unwrap().matches(&e));
     }
     #[test]
+    fn regex_unicode_contract() {
+        let mut e = entry(1);
+        for (pattern, message, ignore_case, expected) in [
+            (r"\p{Greek}", "λ", false, true),
+            (r"\w", "é", false, true),
+            (r"\d", "١", false, true),
+            (r"\s", "\u{2003}", false, true),
+            (r"\bélan\b", "élan", false, true),
+            ("é", "É", true, true),
+            ("straße", "STRASSE", true, false),
+        ] {
+            e.message = message.into();
+            let options = LogOptions {
+                grep: Some(pattern.into()),
+                ignore_case,
+                ..LogOptions::default()
+            };
+            assert_eq!(
+                Filter::new(&options, 0).unwrap().matches(&e),
+                expected,
+                "{pattern}"
+            );
+        }
+        let options = LogOptions {
+            grep: Some("(?=x)".into()),
+            ..LogOptions::default()
+        };
+        assert!(
+            Filter::new(&options, 0)
+                .err()
+                .unwrap()
+                .contains("regex parse error")
+        );
+    }
+    #[test]
     fn deadline_sampled_before_live_request() {
         use std::{cell::Cell, rc::Rc};
         struct SharedClock(Rc<Cell<u64>>);
