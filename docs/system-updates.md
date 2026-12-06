@@ -21,6 +21,19 @@ for a healthy trial are still pending.
 For manual boot-file recovery and provisioning on the bench, see the
 [U-Boot Ethernet procedure](uboot-network.md).
 
+## Tested so far: the A/B card image
+
+`HATOS_PI_LAYOUT=ab1 just sd-image-pi` builds the planned card layout (p1 boot
+with `hatos-boot` as `kernel8.img`, two ext4 slots, data, no swap, redundant
+boot environment below p1; see [storage](storage.md#the-ab-ab1-layout)), and
+the guarded flasher plans, writes, verifies and fingerprints it. `just
+smoke-ab1` boots such an image in QEMU through `hatos-boot` with a test kernel
+in both slots: autoboot loads confirmed slot A, a serial-staged trial loads slot
+B and consumes the trial, and the unconfirmed reset returns to slot A. Not
+tested: the HATOS kernel in the slots, a physical `ab1` card, and everything in
+the flow below (signed bundles, `hatosctl update`, watchdog takeover and
+confirmation).
+
 ## Proposed update flow
 
 HATOS would keep two complete releases on the SD card. Each release pairs the

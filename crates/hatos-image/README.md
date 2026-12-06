@@ -13,6 +13,13 @@ file-lock and sparse-file calls, so it runs on Linux hosts only.
 | p3 | swap (0x82) | `hatos-swap` | 1 GiB |
 | p4 | ext4 (0x83) | `hatos-data` | ends exactly at 29 GiB (60,817,408 sectors) |
 
+The A/B `ab1` layout (`build --layout ab1`) replaces p2 and p3 with two 4 GiB
+ext4 slots labelled `hatos-root-a` and `hatos-root-b`, has no swap, and keeps
+p1 and the 29 GiB end of p4. Two redundant 16 KiB `hatos-boot` environment
+copies are written below p1 at byte offsets `0x20000` and `0x80000`
+(`src/boot_env.rs`, tested byte for byte against
+`kernel/crates/hatos-boot/src/env.rs`). See [docs/storage.md](../../docs/storage.md).
+
 Every partition starts on a 1 MiB boundary from LBA 2048, every LBA and sector
 count fits a `u32`, and the 29 GiB end lets the table fit a retail 32 GB card.
 
@@ -28,6 +35,7 @@ requirement, at every entry point that formats or checks a filesystem (`build`,
 
 ```text
 hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
+      [--layout single|ab1 [--slot-kernel P] [--update-key P]]
 hatos-image fsck --image P [--check | --rollback]
 hatos-image extract --image P --part N --out F
 hatos-image probe --image P [--p1-only]
@@ -43,6 +51,17 @@ These are the commands of this first version. The `just` recipes that call them
 (`sd-image`, `sd-reset`, `sd-fsck`) and the card writer (`flash`) are separate,
 later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
 
+- `build --layout ab1` needs `--slot-kernel P` (stored as `/boot/Image` in both
+  slots; the root list may not name it) and `kernel8.img` (`hatos-boot.img`)
+  and `generation` among the `--boot` inputs. `--update-key P` (at most 4 KiB)
+  is stored in p4 at `var/lib/hatos/etc-local/update/trusted.pub` (the guest's
+  `/etc/local/update/trusted.pub`) when p4 is created. A create or reset writes
+  the initial environment pair; an update keeps a valid pair and restores the
+  initial one only if neither copy is valid. An image with the other layout is
+  refused (`just sd-reset` rebuilds it). The card commands detect the layout
+  from the image, print it in `flash-plan`, and store it in the card record;
+  `verify-card` refuses an image whose layout differs from the record and, for
+  `ab1`, requires one valid environment copy (`--full` compares every byte).
 - `build` creates the image, updates it, or with `--reset` rebuilds it. The boot
   inputs must include `generation=PATH` (the selected kernel's generation file,
   stored as p1's `generation`). The root list is `gen_init_cpio` syntax and may
