@@ -28,7 +28,7 @@ compiles against), the image/ELF tooling, and — next — the ARM stage-2 loade
 ```
 bootcode/
   crates/hatos-bootcode/   Rust: register map + image/ELF tooling (safe, host-only)
-  vc4/                     VPU stage-1: start.S, main.c, linker.ld
+  vc4/                     VPU stage-1: start.S, clock.c, timer.c, uart.c, main.c, vc4.h, linker.ld
   justfile                 build (needs vc4-elf-gcc) and check recipes
 ```
 
@@ -68,9 +68,9 @@ annotated entry path and `../worklog.md` for the investigation notes.
 
 - [x] Register map and C-header generation
 - [x] Image layout and ELF entry tooling
-- [x] Buildable stage-1 skeleton (GPIO + PL011 banner)
-- [ ] Clock / PLL bring-up (`CM_PLLC`, `A2W_PLLC_*`)
-- [ ] System timer (1 MHz) and `udelay`
+- [x] Buildable stage-1 image (GPIO + PL011 banner)
+- [x] System timer (1 MHz), UART clock (3 MHz) and `udelay`, all from the crystal
+- [ ] VPU PLL (PLLC) and the VPU clock (250 MHz)
 - [ ] LPDDR2 SDRAM bring-up
 - [ ] SD card (SDHOST) and FAT read
 - [ ] Load `armstub8` + kernel and start the ARM

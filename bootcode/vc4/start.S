@@ -18,5 +18,5 @@ _start:
 	di                          /* interrupts off; nothing here uses them */
 	version r0                  /* r0 = VPU version/CPU id (revision field) */
 	mov sp, 0x8001b000          /* stack grows down from just below vectors */
-	bl bootcode_main
+	bl bootcode_main            /* r0 = version, the first argument */
 1:	b 1b

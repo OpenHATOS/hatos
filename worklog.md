@@ -2620,3 +2620,20 @@ workspace (mirroring `kernel/`):
   justfile and added the `bootcode/` row to the README architecture table.
   Clock/PLL, system timer, SDRAM, SD/FAT and the ARM hand-off are not
   implemented yet.
+
+### 2026-12-04 — Bootcode stage 1: system timer, UART clock and delay
+
+- Split the VPU stage 1 into one file per block (`vc4/clock.c`, `timer.c`,
+  `uart.c`, `main.c`, `vc4.h`) and compile with `-Wall -Wextra`.
+- `clock_init()` brings up the system timer (1 MHz) and the PL011 UART clock
+  (3 MHz) from the 19.2 MHz crystal, through `CM_TIMERCTL`/`CM_TIMERDIV` and
+  `CM_UARTCTL`/`CM_UARTDIV`. The divider values are derived from the crystal
+  frequency (19 + 819/4096 and 6 + 26214/4096), not copied. The VPU PLL (PLLC)
+  is a documented no-op for now, so the VPU stays on the crystal and the stage
+  cannot hang on an unverified analog sequence.
+- `timer_us()`/`udelay()` read `ST_CLO`; the banner prints the VPU version, its
+  revision field (`(version >> 4) & 0xfff`), and a microsecond timestamp, then
+  prints an "alive" line each second.
+- Verified: `just bootcode-build` produces a 1248-byte image (entry
+  `0x80000200`, `elf32-vc4`), and `just bootcode-check` passes. Booting the
+  image on hardware is not tested yet; that needs the bench Pi.
