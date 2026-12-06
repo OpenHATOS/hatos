@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 fatfs = "0.3"
 hatos-fsprobe = { path = "../hatos-fsprobe" }
+hatos-release = { path = "../hatos-release" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

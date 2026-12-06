@@ -26,6 +26,7 @@ pub mod install;
 pub mod lock;
 pub mod mbr;
 pub mod probe;
+mod release_cmd;
 pub mod repair;
 pub mod sparse;
 pub mod swap;

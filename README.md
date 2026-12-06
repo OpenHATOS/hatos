@@ -292,7 +292,8 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
+| `crates/hatosctl` | Service control, journal queries, reboot/poweroff, `play` media player, and `update` (A/B release staging, host-tested only) |
+| `crates/hatos-release` | Signed release bundle format, boot-environment codec and slot-state transitions shared by `hatosctl update` and `hatos-image release` |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
 | `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
 | `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
@@ -336,6 +337,7 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- A/B update tooling (`hatosctl update`, `hatos-image release`) is tested on the host with fake devices only; it has not run in QEMU or on a Pi 3 B, the kernel device nodes it needs are not yet present, and the image builder does not yet provision `/etc/local/update/trusted.pub` ([#93](https://github.com/kerryhatcher/hatos/issues/93))
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
   matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)

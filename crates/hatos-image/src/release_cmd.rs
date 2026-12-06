@@ -1,0 +1,310 @@
+//! `hatos-image release keygen|build`: create update signing keys and signed
+//! release bundles. A small, self-contained hook so the layout work in the
+//! rest of this crate does not conflict with it. The format and signing code
+//! live in the shared `hatos-release` crate.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+use hatos_release::{
+    SigningKey,
+    bundle::{BuildParams, Manifest, build_bundle, parse_signing_key},
+    hex,
+};
+use sha2::{Digest, Sha256};
+
+use crate::cli::Args;
+
+const KEYGEN_USAGE: &str = "usage: hatos-image release keygen [--out-dir DIR] [--name NAME]";
+
+/// Default key directory, as provisioned into the image by the builder.
+pub const DEFAULT_KEY_DIR: &str = "build/update-keys";
+
+pub(crate) fn run(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    match args.word().as_deref() {
+        Some("keygen") => keygen(args, out),
+        Some("build") => build(args, out),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "release needs keygen or build",
+        )),
+    }
+}
+
+fn keygen(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let dir = args
+        .value_os("--out-dir")?
+        .map_or_else(|| PathBuf::from(DEFAULT_KEY_DIR), PathBuf::from);
+    let name = args.value("--name")?.unwrap_or_else(|| "update-dev".into());
+    args.finish()?;
+    if name.is_empty() || name.contains('/') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, KEYGEN_USAGE));
+    }
+    let mut seed = [0_u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let (key, public) = write_keypair(&dir, &name, &seed)?;
+    writeln!(out, "wrote {} (private, mode 0600)", key.display())?;
+    writeln!(
+        out,
+        "wrote {} (public, for /etc/local/update/trusted.pub)",
+        public.display()
+    )
+}
+
+/// Write `NAME.key` (hex seed, mode 0600) and `NAME.pub` (hex public key).
+/// Never overwrites an existing key.
+fn write_keypair(dir: &Path, name: &str, seed: &[u8; 32]) -> io::Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(dir)?;
+    let key_path = dir.join(format!("{name}.key"));
+    let pub_path = dir.join(format!("{name}.pub"));
+    let signing = SigningKey::from_bytes(seed);
+    let mut key_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key_path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} exists; refusing to overwrite a signing key",
+                        key_path.display()
+                    ),
+                )
+            } else {
+                e
+            }
+        })?;
+    writeln!(key_file, "{}", hex::encode(seed))?;
+    key_file.sync_all()?;
+    fs::write(
+        &pub_path,
+        format!("{}\n", hex::encode(&signing.verifying_key().to_bytes())),
+    )?;
+    Ok((key_path, pub_path))
+}
+
+fn number(args: &mut Args, flag: &str) -> io::Result<Option<u64>> {
+    args.value(flag)?
+        .map(|v| {
+            v.parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} wants a number"),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let image = args.required("--root-image")?;
+    let kernel = args.required("--kernel")?;
+    let key = args.required("--key")?;
+    let dest = args.required("--out")?;
+    let version = args
+        .value("--version")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--version is required"))?;
+    let generation = number(&mut args, "--generation")?.unwrap_or(1);
+    let min_slot_size = number(&mut args, "--min-slot-size")?;
+    let raw = args.flag("--raw");
+    args.finish()?;
+    let params = BuildParams {
+        version,
+        generation,
+        min_slot_size,
+        kernel_sha256: file_sha256(&kernel)?,
+        sparse: !raw,
+    };
+    let signing = parse_signing_key(&fs::read_to_string(&key)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    let manifest = write_release(&image, &dest, &signing, &params)?;
+    writeln!(
+        out,
+        "wrote {} (version {}, generation {}, {} image bytes, sha256 {})",
+        dest.display(),
+        manifest.version,
+        manifest.generation,
+        manifest.slot_image_len,
+        manifest.slot_image_sha256
+    )
+}
+
+/// Build the bundle next to `dest`, then rename it into place, so an
+/// interrupted build never leaves a half-written release under its final name.
+fn write_release(
+    image: &Path,
+    dest: &Path,
+    key: &SigningKey,
+    params: &BuildParams,
+) -> io::Result<Manifest> {
+    let mut partial = dest.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let result = (|| {
+        let mut file = File::create(&partial)?;
+        let mut writer = io::BufWriter::new(&mut file);
+        let manifest = build_bundle(&mut writer, key, params, &mut File::open(image)?)?;
+        writer.flush()?;
+        drop(writer);
+        file.sync_all()?;
+        Ok(manifest)
+    })();
+    match result {
+        Ok(manifest) => {
+            fs::rename(&partial, dest)?;
+            Ok(manifest)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&partial);
+            Err(e)
+        }
+    }
+}
+
+fn file_sha256(path: &Path) -> io::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    let mut file = File::open(path)?;
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buf[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hatos_release::bundle::{VerifiedBundle, parse_public_key, stream_image};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn args(words: &[&str]) -> Args {
+        Args::new(words.iter().map(|w| (*w).to_owned()))
+    }
+
+    #[test]
+    fn keygen_writes_a_private_key_once_and_a_matching_public_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_str().unwrap();
+        let mut out = Vec::new();
+        run(args(&["keygen", "--out-dir", d, "--name", "t"]), &mut out).unwrap();
+        let key = dir.path().join("t.key");
+        let public = dir.path().join("t.pub");
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let signing = parse_signing_key(&fs::read_to_string(&key).unwrap()).unwrap();
+        let verifying = parse_public_key(&fs::read_to_string(&public).unwrap()).unwrap();
+        assert_eq!(signing.verifying_key(), verifying);
+        let again = run(args(&["keygen", "--out-dir", d, "--name", "t"]), &mut out).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert!(run(args(&["keygen", "--out-dir", d, "--name", "a/b"]), &mut out).is_err());
+    }
+
+    fn build_args(d: &Path, extra: &[&str]) -> Args {
+        let mut v: Vec<String> = [
+            "build",
+            "--root-image",
+            d.join("root.ext4").to_str().unwrap(),
+            "--kernel",
+            d.join("Image").to_str().unwrap(),
+            "--key",
+            d.join("update-dev.key").to_str().unwrap(),
+            "--out",
+            d.join("rel.hrel").to_str().unwrap(),
+            "--version",
+            "0.9",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        Args::new(v)
+    }
+
+    #[test]
+    fn build_signs_a_bundle_the_guest_verifier_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut out = Vec::new();
+        run(
+            args(&["keygen", "--out-dir", d.to_str().unwrap()]),
+            &mut out,
+        )
+        .unwrap();
+        let mut image = vec![0_u8; 32 * 1024];
+        image[..100].fill(7);
+        fs::write(d.join("root.ext4"), &image).unwrap();
+        fs::write(d.join("Image"), b"kernel").unwrap();
+        run(
+            build_args(d, &["--generation", "4", "--min-slot-size", "65536"]),
+            &mut out,
+        )
+        .unwrap();
+        assert!(!d.join("rel.hrel.partial").exists());
+        let public =
+            parse_public_key(&fs::read_to_string(d.join("update-dev.pub")).unwrap()).unwrap();
+        let sparse_len = fs::metadata(d.join("rel.hrel")).unwrap().len();
+        let bundle =
+            VerifiedBundle::open(File::open(d.join("rel.hrel")).unwrap(), &public).unwrap();
+        let manifest = bundle.manifest().clone();
+        assert_eq!((manifest.generation, manifest.min_slot_size), (4, 65536));
+        assert_eq!(
+            manifest.kernel_sha256,
+            hex::encode(&Sha256::digest(b"kernel"))
+        );
+        let mut got = Vec::new();
+        stream_image(bundle.into_image(), &manifest, |_, d| {
+            got.extend_from_slice(d);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, image);
+        assert!(String::from_utf8(out).unwrap().contains("generation 4"));
+        // --raw replaces the file with the larger, unencoded body.
+        run(build_args(d, &["--raw"]), &mut Vec::new()).unwrap();
+        assert!(fs::metadata(d.join("rel.hrel")).unwrap().len() > sparse_len);
+    }
+
+    #[test]
+    fn build_reports_bad_input_and_leaves_no_partial_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let mut out = Vec::new();
+        assert!(run(args(&[]), &mut out).is_err());
+        assert!(run(args(&["bogus"]), &mut out).is_err());
+        let dest = d.join("x.hrel");
+        let a = |extra: &[&str]| {
+            let mut v: Vec<String> = [
+                "build",
+                "--root-image",
+                "/nonexistent",
+                "--kernel",
+                "/nonexistent",
+                "--key",
+                "/nonexistent",
+                "--out",
+                dest.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            Args::new(v)
+        };
+        assert!(run(a(&[]), &mut out).is_err(), "--version is required");
+        assert!(run(a(&["--version", "1"]), &mut out).is_err());
+        assert!(run(a(&["--version", "1", "--generation", "x"]), &mut out).is_err());
+        assert!(!dest.exists());
+        assert!(!d.join("x.hrel.partial").exists());
+    }
+}

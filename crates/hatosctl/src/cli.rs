@@ -1,9 +1,10 @@
 use crate::{logs::LogOptions, timespec::parse_time_arg};
-pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | poweroff | reboot";
+pub const USAGE: &str = "usage: hatosctl status [UNIT] | start/stop/restart UNIT | isolate TARGET | logs [UNIT] [-f|--follow] [-n N|--lines N] [--grep PATTERN [-i|--ignore-case]] [--stream LIST] [--since TIME] [--until TIME] | play --video <src> [--audio <src>] [--fps N] [--seconds N] | update status|stage [FILE|-]|trial|confirm|rollback | poweroff | reboot";
 #[derive(Debug)]
 pub enum Command {
     Logs(LogOptions),
     Play(Vec<String>),
+    Update(Vec<String>),
     Other {
         command: String,
         unit: Option<String>,
@@ -13,6 +14,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     let command = args.next().unwrap_or_else(|| "status".into());
     if command == "play" {
         return Ok(Command::Play(args.collect()));
+    }
+    if command == "update" {
+        return Ok(Command::Update(args.collect()));
     }
     let mut opts = LogOptions::default();
     let mut end = false;
@@ -139,9 +143,13 @@ mod tests {
                     assert_eq!(options.unit.as_deref(), expected_unit, "{input:?}");
                     assert!(!options.follow, "{input:?}");
                 }
-                Command::Play(_) => panic!("unexpected play variant for {input:?}"),
+                Command::Play(_) | Command::Update(_) => panic!("unexpected variant for {input:?}"),
             }
         }
+        let Command::Update(update_args) = p(&["update", "stage", "-"]).unwrap() else {
+            panic!("expected update command");
+        };
+        assert_eq!(update_args, vec!["stage", "-"]);
         let Command::Play(play_args) = p(&["play", "--video", "/data/clip.h264"]).unwrap() else {
             panic!("expected play command");
         };

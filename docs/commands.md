@@ -20,6 +20,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
+| `hatos-image release keygen` / `hatos-image release build ...` | No | Creates the update signing key under `build/update-keys/` and builds a signed release bundle from a slot image; see [system updates](system-updates.md#release-format-and-installer-track-c-host-tested) |
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
@@ -233,7 +234,7 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
 Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read, filter, or follow the current
-boot’s service journal. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
+boot’s service journal. Run `/bin/hatosctl update status|stage [FILE|-]|trial|confirm|rollback` to manage A/B releases (host-tested only; see [system updates](system-updates.md)). Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
 shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
 <path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
 H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.
