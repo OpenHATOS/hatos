@@ -132,9 +132,9 @@ mismatch reject the release.
 ### Commands
 
 ```text
-hatos-image release keygen [--out-dir build/update-keys] [--name update-dev]
+hatos-image release keygen [--out-dir build/update-keys] [--name update]
 hatos-image release build --root-image ROOT.ext4 --kernel Image \
-    --key build/update-keys/update-dev.key --out release.hrel --version 0.2.0 \
+    --key build/update-keys/update.key --out release.hrel --version 0.2.0 \
     [--generation N] [--min-slot-size BYTES] [--raw]
 
 hatosctl update status
@@ -153,7 +153,7 @@ leaves no release under its final name.
 
 `stage` order: verify the header and signature; for a named file, read the whole
 bundle once and check length and digest before any device is touched; take the
-lock (`/data/.hatos-update.lock`, `flock`); choose the slot that is neither the
+lock (`/data/.hatos-update.lock`, an exclusive lock file holding the owner PID; the Rust kernel has no `flock`, and a lock whose owner is gone is taken over); choose the slot that is neither the
 running nor the confirmed slot (refused if an unconfirmed trial is running);
 check `slot size >= max(min_slot_size, slot_image_len)`; clear
 `hatos_trial_slot`, `hatos_trial_left` and `hatos_staged_digest` in the boot
@@ -253,3 +253,25 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
   to the previous release over SSH. Repeat with power cut before and after
   the trial record is written, then confirm a healthy release and roll
   back on demand. Record observed timings and serial output.
+
+## Tested in QEMU: update, rejection and fallback
+
+`just smoke-ab-update` runs the real kernel from slot A of an `ab1` card
+through `hatos-boot`. It checks that `hatosctl update status` reports slot A
+as running and confirmed, that a truncated bundle and a bundle with a
+corrupted signature are rejected, and that a signed release streamed over SSH
+is written to slot B (the on-card bytes equal the signed image). `update
+trial` then loads slot B; QEMU resets the machine when the selector arms the
+watchdog, and the card falls back to slot A with the trial reported as failed.
+
+Limits found while testing:
+
+- The installer writes every byte of the slot image. Build releases from a
+  minimized ext4 image (`resize2fs -M`); the smoke test's release is 194 MB. A
+  4 GiB image with free space took more than 30 minutes through the emulated
+  SD controller.
+- The guest needs about 70 s to start sshd and about a minute more for the
+  first SSH handshake in QEMU.
+- The healthy-trial path (a slot B kernel that runs, `update confirm`, and the
+  real watchdog window) is not testable in QEMU and is still untested on
+  hardware.

@@ -39,7 +39,7 @@ fn keygen(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let dir = args
         .value_os("--out-dir")?
         .map_or_else(|| PathBuf::from(DEFAULT_KEY_DIR), PathBuf::from);
-    let name = args.value("--name")?.unwrap_or_else(|| "update-dev".into());
+    let name = args.value("--name")?.unwrap_or_else(|| "update".into());
     args.finish()?;
     if name.is_empty() || name.contains('/') {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, KEYGEN_USAGE));
@@ -218,7 +218,7 @@ mod tests {
             "--kernel",
             d.join("Image").to_str().unwrap(),
             "--key",
-            d.join("update-dev.key").to_str().unwrap(),
+            d.join("update.key").to_str().unwrap(),
             "--out",
             d.join("rel.hrel").to_str().unwrap(),
             "--version",
@@ -252,7 +252,7 @@ mod tests {
         .unwrap();
         assert!(!d.join("rel.hrel.partial").exists());
         let public =
-            parse_public_key(&fs::read_to_string(d.join("update-dev.pub")).unwrap()).unwrap();
+            parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
         let sparse_len = fs::metadata(d.join("rel.hrel")).unwrap().len();
         let bundle =
             VerifiedBundle::open(File::open(d.join("rel.hrel")).unwrap(), &public).unwrap();

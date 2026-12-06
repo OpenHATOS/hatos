@@ -16,6 +16,27 @@ use crate::device::{FileDevice, RawDevice};
 use crate::error::Error;
 use crate::state::{Slot, running_slot_from_cmdline};
 
+/// Removes the lock file when the update ends.
+struct LockGuard(PathBuf);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether the process that wrote `lock` still exists. An unreadable or
+/// unparsable lock counts as alive, so a half-written lock is never stolen.
+fn lock_owner_alive(lock: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(lock) else {
+        return true;
+    };
+    match text.trim().parse::<u32>() {
+        Ok(pid) => Path::new(&format!("/proc/{pid}")).exists(),
+        Err(_) => !text.trim().is_empty(),
+    }
+}
+
 /// Locations of the update-related device nodes and files.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -81,21 +102,34 @@ impl Paths {
 
     /// Take the exclusive update lock; it is released when the value drops.
     ///
+    /// HATOS: the lock is a file created with `O_EXCL` that records the owner's
+    /// process ID, not `flock(2)`, because the Rust kernel does not implement
+    /// `flock`. A lock whose owner no longer exists is taken over.
+    ///
     /// # Errors
-    /// The lock file cannot be opened, or another update holds the lock.
+    /// The lock file cannot be created, or another update holds the lock.
     pub fn lock(&self) -> io::Result<Box<dyn Any>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&self.lock)?;
-        file.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress")
+        for _ in 0..2 {
+            match OpenOptions::new().create_new(true).write(true).open(&self.lock) {
+                Ok(mut file) => {
+                    file.write_all(std::process::id().to_string().as_bytes())?;
+                    return Ok(Box::new(LockGuard(self.lock.clone())));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !lock_owner_alive(&self.lock) {
+                        // Stale: its owner died without releasing it.
+                        let _ = std::fs::remove_file(&self.lock);
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another update is in progress",
+                    ));
+                }
+                Err(e) => return Err(e),
             }
-            std::fs::TryLockError::Error(e) => e,
-        })?;
-        Ok(Box::new(file))
+        }
+        Err(io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress"))
     }
 
     /// Disarm the watchdog by writing `V`.
@@ -158,6 +192,17 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
         drop(held);
         assert!(p.lock().is_ok());
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_process_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        std::fs::write(&p.lock, u32::MAX.to_string()).unwrap();
+        assert!(p.lock().is_ok());
+        // A lock owned by a live process (this one) is respected.
+        std::fs::write(&p.lock, std::process::id().to_string()).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
     }
 
     #[test]

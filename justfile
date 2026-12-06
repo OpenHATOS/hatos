@@ -288,6 +288,10 @@ smoke-boot: build-boot
 smoke-ab1: build-boot
     python3 scripts/smoke-ab1-image.py
 
+# Real kernel on an ab1 card in QEMU: signed update over SSH into slot B, bad bundles, trial fallback (needs HATOS_PI_LAYOUT=ab1 just sd-image-pi first).
+smoke-ab-update:
+    python3 scripts/smoke-ab-update.py
+
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
     HATOS_KERNEL=rust just boot

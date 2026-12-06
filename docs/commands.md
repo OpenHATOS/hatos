@@ -22,6 +22,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
 | `hatos-image release keygen` / `hatos-image release build ...` | No | Creates the update signing key under `build/update-keys/` and builds a signed release bundle from a slot image; see [system updates](system-updates.md#release-format-and-installer-track-c-host-tested) |
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on disposable loop devices in CI, for the single and `ab1` layouts |
+| `just smoke-ab-update` | Yes (`ab1` card) | Boots the real kernel from slot A through `hatos-boot`, rejects a truncated and a badly signed bundle, stages a signed release into slot B over SSH, checks the bytes on the card, then runs a trial that falls back to slot A. Needs an `ab1` image (`HATOS_PI_LAYOUT=ab1 just sd-image-pi`) and `hatos-image release keygen`; takes about 15 minutes |
 | `just smoke-ab1` | Yes (`hatos-boot`) | Builds an `ab1` card image with `hatos-image` and boots slot A, a slot B trial and the rollback through `hatos-boot` in QEMU with a test kernel |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
