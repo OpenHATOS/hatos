@@ -72,7 +72,8 @@ run `hatosctl logs storage.service` in the guest. A pending journal normally
 replays on boot. Recorded filesystem errors and superblock checksum mismatches
 require an offline repair. Shut down the guest, then run `just sd-fsck-check`
 to inspect p4 or `just sd-fsck` to repair it. `just sd-fsck-rollback` restores the
-image saved by the previous repair. The Rust kernel skips the optional FAT
+image saved by the previous repair unless a later build or `just sd-reset`
+retired it. The Rust kernel skips the optional FAT
 mount at `/boot`. See [SD storage](storage.md).
 
 ## GUI will not open
