@@ -356,7 +356,7 @@ initramfs.
    boot, smokes, documentation audit), D (Task 9: physical card flashing).
    **1d. Rust-kernel userland compatibility (prerequisite of step 3, D4):**
    dynamic loading (`PT_INTERP`, `/lib/ld-musl-aarch64.so.1`) and file-backed
-   `mmap`. To be planned separately before step 3; not planned yet.
+   `mmap`. Planned in [2026-12-06-rust-kernel-dynamic-userspace.md](../plans/2026-12-06-rust-kernel-dynamic-userspace.md) ([#72](https://github.com/kerryhatcher/hatos/issues/72), building on [#47](https://github.com/kerryhatcher/hatos/issues/47) and [#50](https://github.com/kerryhatcher/hatos/issues/50), unblocking [#95](https://github.com/kerryhatcher/hatos/issues/95)).
 2. C ledger + allowlist check (before any C enters)
 3. On-device toolchain
 4. CLI/TUI tool suite + Console terminal upgrades
