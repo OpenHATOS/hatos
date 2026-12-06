@@ -256,6 +256,7 @@ fn plan_write_and_verify_roundtrip_with_progress_callbacks() {
         &PlanRequest {
             target_id: "local-image",
             image_path: &source,
+            compression: None,
             device_path: &dest,
             expected_sha256: Some(&expected_sha),
             device_candidate: None,
@@ -316,6 +317,7 @@ fn build_plan_rejects_bad_checksum_empty_image_and_same_path() {
         &PlanRequest {
             target_id: "local-image",
             image_path: &empty,
+            compression: None,
             device_path: &dest,
             expected_sha256: None,
             device_candidate: None,
@@ -331,6 +333,7 @@ fn build_plan_rejects_bad_checksum_empty_image_and_same_path() {
         &PlanRequest {
             target_id: "local-image",
             image_path: &source,
+            compression: None,
             device_path: &source,
             expected_sha256: None,
             device_candidate: None,
@@ -347,6 +350,7 @@ fn build_plan_rejects_bad_checksum_empty_image_and_same_path() {
         &PlanRequest {
             target_id: "local-image",
             image_path: &source,
+            compression: None,
             device_path: &dest,
             expected_sha256: Some(&wrong_sha),
             device_candidate: None,
@@ -633,6 +637,7 @@ fn plan_and_customize_validate_edge_cases() {
             &PlanRequest {
                 target_id: "local-image",
                 image_path: &tmp.path().join("missing.img"),
+                compression: None,
                 device_path: &dest,
                 expected_sha256: None,
                 device_candidate: None,
@@ -650,6 +655,7 @@ fn plan_and_customize_validate_edge_cases() {
             &PlanRequest {
                 target_id: "local-image",
                 image_path: tmp.path(),
+                compression: None,
                 device_path: &dest,
                 expected_sha256: None,
                 device_candidate: None,
@@ -668,6 +674,7 @@ fn plan_and_customize_validate_edge_cases() {
             &PlanRequest {
                 target_id: "local-image",
                 image_path: &src,
+                compression: None,
                 device_path: &dest,
                 expected_sha256: None,
                 device_candidate: None,
@@ -690,6 +697,7 @@ fn plan_and_customize_validate_edge_cases() {
             &PlanRequest {
                 target_id: "rpi3b-sd",
                 image_path: &src,
+                compression: None,
                 device_path: &blocked.path,
                 expected_sha256: None,
                 device_candidate: Some(&blocked),
@@ -709,6 +717,7 @@ fn plan_and_customize_validate_edge_cases() {
             &PlanRequest {
                 target_id: "local-image",
                 image_path: &src,
+                compression: None,
                 device_path: &dest,
                 expected_sha256: None,
                 device_candidate: Some(&tiny_file),

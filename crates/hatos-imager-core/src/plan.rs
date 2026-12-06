@@ -71,6 +71,8 @@ pub struct PlanRequest<'a> {
     pub target_id: &'a str,
     /// Path to the source image file.
     pub image_path: &'a Path,
+    /// Optional explicit compression override (`None` infers from extension).
+    pub compression: Option<Compression>,
     /// Destination path (block device or local file).
     pub device_path: &'a Path,
     /// Optional expected SHA-256 digest of the source image.
@@ -116,7 +118,9 @@ pub fn build_plan(registry: &TargetRegistry, request: &PlanRequest<'_>) -> Resul
         validate_sha256_hex(expected)?;
     }
 
-    let compression = Compression::detect_from_path(request.image_path);
+    let compression = request
+        .compression
+        .unwrap_or_else(|| Compression::detect_from_path(request.image_path));
     let (image_size_bytes, image_sha256) =
         inspect_image_stream(request.image_path, compression, |_| {})?;
 

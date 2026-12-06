@@ -507,6 +507,7 @@ fn run_plan(
         &PlanRequest {
             target_id,
             image_path: image,
+            compression: None,
             device_path: device,
             expected_sha256,
             device_candidate: candidate,

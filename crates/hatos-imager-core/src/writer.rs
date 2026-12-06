@@ -114,6 +114,24 @@ pub fn validate_local_destination(source: &Path, destination: &Path) -> Result<(
             "source image path and destination file path must be different".into(),
         ));
     }
+    if destination
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(ImagerError::InvalidInput(format!(
+            "local-image destination {} must not contain parent directory traversal ('..')",
+            destination.display()
+        )));
+    }
+    if let (Ok(canon_src), Ok(canon_dst)) = (
+        std::fs::canonicalize(source),
+        std::fs::canonicalize(destination),
+    ) && canon_src == canon_dst
+    {
+        return Err(ImagerError::InvalidInput(
+            "source image path and destination file path resolve to the same file".into(),
+        ));
+    }
     if let Ok(dst_meta) = std::fs::symlink_metadata(destination) {
         let ft = dst_meta.file_type();
         if ft.is_symlink() {

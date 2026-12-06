@@ -120,6 +120,13 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
         )]));
     }
 
+    if target.media_kind == MediaKind::LocalImageFile && is_running_elevated() {
+        return Err(ImagerError::UnsafeDevice(vec![
+            "refusing local-image write under elevated privileges (run unprivileged without sudo/pkexec)"
+                .into(),
+        ]));
+    }
+
     let compression = request
         .compression
         .unwrap_or_else(|| Compression::detect_from_path(&request.image_path));
@@ -148,6 +155,7 @@ fn run_helper_inner(request: &HelperRequest, out: &mut dyn Write) -> Result<Writ
         &PlanRequest {
             target_id: &request.target_id,
             image_path: &request.image_path,
+            compression: Some(compression),
             device_path: &request.device_path,
             expected_sha256: None,
             device_candidate: candidate,
@@ -268,4 +276,24 @@ fn write_physical_sd_exclusive(
     Err(ImagerError::UnsupportedTarget(
         "exclusive physical SD card writing is currently implemented on Linux".into(),
     ))
+}
+
+fn is_running_elevated() -> bool {
+    if std::env::var_os("PKEXEC_UID").is_some() || std::env::var_os("SUDO_UID").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("Uid:") {
+                    // Format: Uid:\treal\teffective\tsaved\tfs
+                    if rest.split_whitespace().nth(1) == Some("0") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
