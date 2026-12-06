@@ -549,7 +549,12 @@ pub(crate) fn retire_pre_fsck(
     ops: &mut impl PublishFs,
 ) -> io::Result<Option<(PathBuf, ImageLock)>> {
     let pre_fsck = crate::repair::with_suffix_pub(canonical_image, ".pre-fsck");
-    let Some(pre_lock) = crate::repair::open_and_lock_pre_fsck(canonical_image, &pre_fsck, lock)?
+    let Some(pre_lock) = crate::repair::open_and_lock_pre_fsck(
+        canonical_image,
+        &pre_fsck,
+        lock,
+        crate::repair::PreFsckLockMode::Retire,
+    )?
     else {
         ops.fsync_dir(parent_dir(&pre_fsck))?;
         return Ok(None);

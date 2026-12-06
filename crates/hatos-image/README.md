@@ -201,9 +201,15 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   hidden `.hatos-retired-<16hex>-<pid>-<6hex>` when the primary name would
   exceed `NAME_MAX`). If the host lacks `renameat2` `RENAME_NOREPLACE`,
   retirement fails closed before publishing or mutating the target image (no
-  unsafe `link`/`unlink` fallback). `.pre-fsck` must be openable read-write for
-  its exclusive `F_OFD_SETLK` write lock; a read-only `.pre-fsck` is refused
-  with a path-specific `PermissionDenied` error without mutating the image.
+  unsafe `link`/`unlink` fallback). When `.pre-fsck` is writable it takes an
+  exclusive `F_OFD_SETLK` write lock; if opening read-write fails with
+  `PermissionDenied`, `build`/`--reset` falls back (without changing file
+  permissions) to `O_RDONLY` (`O_NOFOLLOW | O_NONBLOCK`) with a shared
+  `F_OFD_SETLK` read lock (conflicting with `F_WRLCK` writers/rollbacks) plus a
+  non-blocking exclusive `flock(2)` (serializing concurrent read-only retirees),
+  preserving the backup's mode and bytes. An unreadable `.pre-fsck` (such as
+  mode `0000`) is still refused with a path-specific `PermissionDenied` error
+  without mutating the image.
   An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as
   absent (with parent `fsync_dir`) only when the `.pre-fsck` basename itself
   exceeds `NAME_MAX` (255 bytes; image basename >= 247 bytes), while path-level
