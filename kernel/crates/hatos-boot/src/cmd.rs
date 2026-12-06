@@ -32,6 +32,8 @@ pub enum BuiltinCmd {
     Boot,
     /// Boot an ARM64 Linux `Image` (`booti <kernel_addr> <initrd_addr|-> <fdt_addr>`).
     Booti,
+    /// Verify and boot a FIT (`.itb`) container (`bootm <fit_addr> [config]`).
+    Bootm,
     /// Jump directly to a raw binary address (`go <addr>`).
     Go,
     /// Hardware watchdog control (`wdt start <ms> | stop | expire`).
@@ -48,6 +50,8 @@ pub enum BuiltinCmd {
     Md,
     /// Write memory words (`mw[.b|.w|.l|.q] <addr> <val> [count]`).
     Mw,
+    /// Load a binary over PL011 UART using the `HBT1` framed CRC32 protocol (`loadhbt`).
+    Loadhbt,
     /// Reset the board via BCM2837 PM watchdog.
     Reset,
 }
@@ -66,6 +70,7 @@ impl BuiltinCmd {
             "run" => Some(Self::Run),
             "boot" => Some(Self::Boot),
             "booti" => Some(Self::Booti),
+            "bootm" => Some(Self::Bootm),
             "go" => Some(Self::Go),
             "wdt" => Some(Self::Wdt),
             "mmc" => Some(Self::Mmc),
@@ -74,6 +79,7 @@ impl BuiltinCmd {
             "fdt" => Some(Self::Fdt),
             "md" | "md.b" | "md.w" | "md.l" | "md.q" => Some(Self::Md),
             "mw" | "mw.b" | "mw.w" | "mw.l" | "mw.q" => Some(Self::Mw),
+            "loadhbt" => Some(Self::Loadhbt),
             "reset" => Some(Self::Reset),
             _ => None,
         }
@@ -92,6 +98,7 @@ impl BuiltinCmd {
             Self::Run => "run       - execute commands in an environment variable",
             Self::Boot => "boot      - run default boot sequence (bootcmd)",
             Self::Booti => "booti     - boot ARM64 Image from memory",
+            Self::Bootm => "bootm     - verify and boot FIT (.itb) image from memory",
             Self::Go => "go        - jump to raw address in memory",
             Self::Wdt => "wdt       - control BCM2837 hardware watchdog",
             Self::Mmc => "mmc       - SD/MMC block device inspection and I/O",
@@ -100,6 +107,7 @@ impl BuiltinCmd {
             Self::Fdt => "fdt       - inspect or patch Flattened Device Tree",
             Self::Md => "md        - memory display",
             Self::Mw => "mw        - memory write",
+            Self::Loadhbt => "loadhbt   - receive HBT1 CRC32 binary over PL011 UART",
             Self::Reset => "reset     - reset the CPU via PM watchdog",
         }
     }

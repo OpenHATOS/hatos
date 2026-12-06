@@ -25,7 +25,12 @@ def stage_sd_boot(
     if any(arg.partition("=")[0] in FIXTURE_FLAGS for arg in extra):
         raise ValueError("checkpoint and disposable VM flags are reserved for disposable QEMU tests")
     rust = ROOT / "build/rust-kernel"
-    kernel_path = {"standalone": "Image-slim", "sdroot": "Image", "uartboot": "uartboot.img"}
+    kernel_path = {
+        "standalone": "Image-slim",
+        "sdroot": "Image",
+        "uartboot": "uartboot.img",
+        "hatos-boot": "hatos-boot.img",
+    }
     kernel_src = rust / kernel_path[variant]
     if not kernel_src.is_file():
         raise FileNotFoundError(f"Missing {kernel_src}. Build the selected boot variant first.")
@@ -33,7 +38,8 @@ def stage_sd_boot(
     needs_initrd = variant == "standalone"
     if needs_initrd and not initrd_src.is_file():
         raise FileNotFoundError(f"Missing {initrd_src}. Run just build-rust-kernel first.")
-    if not needs_initrd and (generation is None or not re.fullmatch("[0-9a-f]{32}", generation)):
+    needs_generation = variant in ("sdroot", "uartboot")
+    if needs_generation and (generation is None or not re.fullmatch("[0-9a-f]{32}", generation)):
         raise ValueError("The SD boot variant needs its kernel build generation")
 
     boot_dir.mkdir(parents=True, exist_ok=True)
@@ -91,7 +97,11 @@ def main() -> int:
         default="",
         help="Extra kernel cmdline arguments appended to cmdline.txt",
     )
-    parser.add_argument("--variant", choices=("standalone", "sdroot", "uartboot"), default="standalone")
+    parser.add_argument(
+        "--variant",
+        choices=("standalone", "sdroot", "uartboot", "hatos-boot"),
+        default="standalone",
+    )
     parser.add_argument("--generation", type=Path, help="File holding the SD kernel generation")
     args = parser.parse_args()
     generation = args.generation.read_text().strip() if args.generation else None
