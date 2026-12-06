@@ -955,12 +955,14 @@ const fn is_default_ignored(sig: u32) -> bool {
 pub fn deliver_pending_signals(frame: &mut TrapFrame) {
     loop {
         let next = with_current_mut(|task| {
-            let Some(sig) = first_deliverable_signal(task) else {
+            let sig = if let Some(s) = first_deliverable_signal(task) {
+                s
+            } else {
                 kernel_core::select::restore_saved_sigmask(
                     &mut task.sig_mask,
                     &mut task.saved_sigmask,
                 );
-                return None;
+                first_deliverable_signal(task)?
             };
             task.pending_signals &= !(1u64 << (sig - 1));
             let mut actions = task.sig_actions.lock();

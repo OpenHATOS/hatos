@@ -17,6 +17,7 @@ const EINVAL: i32 = 22;
 
 const SIGUSR1: c_int = 10;
 const SIGUSR2: c_int = 12;
+const SIGTERM: c_int = 15;
 const SIG_BLOCK: c_int = 0;
 const SIG_SETMASK: c_int = 2;
 
@@ -387,7 +388,7 @@ fn test_fd_sets_priority_high_fds_and_closed() {
     assert!(bad_wfds.is_set(sv[0]));
     assert!(bad_wfds.is_set(closed_fd));
     assert!(
-        ebadf_ts.tv_sec < 1,
+        ebadf_ts.tv_sec < 1 && (ebadf_ts.tv_sec > 0 || ebadf_ts.tv_nsec > 0),
         "expected nonzero timeout remaining writeback on EBADF, got {}s {}ns",
         ebadf_ts.tv_sec,
         ebadf_ts.tv_nsec
@@ -614,8 +615,9 @@ fn test_atomic_sigmask_and_eintr_races() {
     assert_eq!(NESTED_RESTORE_OK.load(Ordering::SeqCst), 1);
     assert_eq!(current_sigmask(), blocked_both);
 
-    // Race 2: Child sends SIGUSR1 asynchronously while parent is sleeping inside pselect6
-    // under the temporary mask.
+    // Race 2: Child posts SIGUSR1 asynchronously while parent calls pselect6 under the temporary
+    // mask. Note: this exercises an independently posted asynchronous signal rather than
+    // guaranteeing the parent is already in the sleeping state at the exact instant kill() runs.
     // SAFETY: `getpid` is an FFI call with no memory-safety preconditions.
     let parent_pid = unsafe { getpid() };
     // SAFETY: `fork` creates child process.
@@ -720,6 +722,59 @@ fn test_atomic_sigmask_and_eintr_races() {
     );
     assert_eq!((ret, err), (0, 0));
     assert_eq!(current_sigmask(), blocked_both);
+
+    // Drain any pending ignored SIGUSR2 (signal 12 < SIGTERM 15) on EL0 return before queuing
+    // SIGTERM so SIGTERM is the lowest-numbered deliverable signal during the regression check.
+    set_sigmask(usr1_bit);
+
+    // Ready FD + newly unblocked fatal-default signal (SIGTERM): pselect6 must return readiness
+    // with the original mask restored rather than killing the process before checking FDs.
+    let term_bit = 1u64 << (SIGTERM - 1);
+    set_sigmask(blocked_both | term_bit);
+    // SAFETY: `kill(getpid(), SIGTERM)` queues SIGTERM while it is blocked.
+    assert_eq!(unsafe { kill(getpid(), SIGTERM) }, 0);
+    let mut sv = [0 as c_int; 2];
+    // SAFETY: `sv` is a 2-element array.
+    assert_eq!(
+        unsafe { socketpair(AF_UNIX, SOCK_STREAM, 0, sv.as_mut_ptr()) },
+        0
+    );
+    let mut ready_wfds = FdSet::empty();
+    ready_wfds.set(sv[0]);
+    let (ret, err) = raw_pselect6(
+        sv[0] + 1,
+        core::ptr::null_mut(),
+        &raw mut ready_wfds,
+        core::ptr::null_mut(),
+        &raw mut zero_ts,
+        &raw const argpack,
+    );
+    assert_eq!((ret, err), (1, 0));
+    assert!(ready_wfds.is_set(sv[0]));
+    assert_eq!(current_sigmask(), blocked_both | term_bit);
+
+    // Safely drain the pending SIGTERM by temporarily ignoring it and unblocking it, then restore
+    // SIG_DFL and the original mask.
+    let sa_dfl = Sigaction {
+        sa_handler: 0, // SIG_DFL
+        sa_mask: [0; 16],
+        sa_flags: 0,
+        sa_restorer: 0,
+    };
+    // SAFETY: Valid Sigaction structs for SIGTERM.
+    unsafe {
+        assert_eq!(
+            sigaction(SIGTERM, &raw const sa_ign, core::ptr::null_mut()),
+            0
+        );
+        set_sigmask(blocked_both);
+        assert_eq!(
+            sigaction(SIGTERM, &raw const sa_dfl, core::ptr::null_mut()),
+            0
+        );
+        let _ = close(sv[0]);
+        let _ = close(sv[1]);
+    }
 }
 
 fn main() {

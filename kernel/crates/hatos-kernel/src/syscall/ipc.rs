@@ -1100,7 +1100,6 @@ fn pselect6_core(
     }
 
     loop {
-        sched::check_pending_signals();
         let (ready, out_sets) = match evaluate_sets(nfds, &input_sets, |fd, ev| {
             poll_open_fd(&fd_table_arc, fd, ev)
         }) {
@@ -1115,6 +1114,7 @@ fn pselect6_core(
             return i64::try_from(ready).unwrap_or(0);
         }
 
+        sched::check_pending_signals();
         if sched::has_interrupting_signal() {
             return -errno::EINTR;
         }

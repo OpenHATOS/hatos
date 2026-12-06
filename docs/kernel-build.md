@@ -207,7 +207,9 @@ include:
   `0 <= nfds <= FD_SETSIZE` (1024, matching `RLIMIT_NOFILE`) and returns `EINVAL`
   above 1024. Upstream Linux instead clamps `nfds` to the process's open
   descriptor table (`max_fds`). No current HATOS file object emits `POLLPRI`
-  for `exceptfds`, waits wake on the 100 Hz scheduler tick (~10 ms tick
+  for `exceptfds` (a descriptor closed concurrently after prevalidation may still
+  report `POLLNVAL` in `exceptfds`, matching Linux), waits wake on the 100 Hz
+  scheduler tick (~10 ms tick
   granularity; ~1 ms sleep chunk), and the existing signal layer may treat some
   default job-control stop/continue signals as fatal (tracked separately in
   [#78](https://github.com/kerryhatcher/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;

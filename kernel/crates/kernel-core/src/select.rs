@@ -593,4 +593,21 @@ mod tests {
         assert_eq!(sig_mask, orig_mask);
         assert_eq!(saved_sigmask, None);
     }
+
+    #[test]
+    fn restoring_saved_sigmask_unblocks_pending_signal_for_reevaluation() {
+        let sigusr1_bit = 1u64 << 9;
+        let sigusr2_bit = 1u64 << 11;
+        // Original mask allows SIGUSR2, blocks SIGUSR1; temp mask blocks SIGUSR2 too.
+        let mut sig_mask = sigusr1_bit;
+        let mut saved_sigmask = None;
+        install_temporary_sigmask(&mut sig_mask, &mut saved_sigmask, sigusr1_bit | sigusr2_bit);
+        let pending = sigusr2_bit;
+        assert_eq!(pending & !sig_mask, 0);
+
+        restore_saved_sigmask(&mut sig_mask, &mut saved_sigmask);
+        assert_eq!(sig_mask, sigusr1_bit);
+        assert_eq!(saved_sigmask, None);
+        assert_eq!(pending & !sig_mask, sigusr2_bit);
+    }
 }

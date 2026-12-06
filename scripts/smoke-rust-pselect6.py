@@ -34,11 +34,12 @@ def build_pselect6_initrd(out: Path) -> Path:
     manifest.write_text(
         "dir /dev 755 0 0\n"
         "nod /dev/console 600 0 0 c 5 1\n"
-        f"file /init {fixture} 755 0 0\n"
+        f"file /init {fixture.name} 755 0 0\n"
     )
     archive = out / "initramfs.cpio"
     subprocess.run(
         [sys.executable, ROOT / "scripts/pack-initramfs.py", manifest, archive],
+        cwd=out,
         check=True,
     )
     return archive
