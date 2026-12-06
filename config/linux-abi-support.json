@@ -1,0 +1,741 @@
+{
+  "applicability": {
+    "target_architecture": "aarch64 (64-bit EL0 native Linux ABI)",
+    "aarch32_compat": {
+      "status": "out-of-scope",
+      "config_gate": "CONFIG_COMPAT",
+      "notes": "CONFIG_COMPAT is unset; 32-bit AArch32 execution (syscall_32.tbl) and time32/compat32 syscall variants are excluded."
+    },
+    "qemu_raspi3b": {
+      "rust_kernel": "Primary target (HATOS_KERNEL=rust); booted and smoke-tested in headless and graphical QEMU raspi3b.",
+      "linux_fallback": "Pinned Linux 7.3.7 fallback (HATOS_KERNEL=linux / just *-linux); booted and smoke-tested in headless and graphical QEMU raspi3b."
+    },
+    "physical_pi3b_rev1_2": {
+      "rust_kernel": "Verified on physical Raspberry Pi 3 Model B Rev 1.2 (guarded SD-root boot, UART chainloader, HDMI/HID/audio/storage/Wi-Fi/video smokes).",
+      "linux_fallback": "just sd-image-linux generates a Linux-kernel SD image, but physical Pi 3 B Linux fallback boot is untested."
+    }
+  },
+  "status_taxonomy": {
+    "verified": "Specific exercised behavior backed by executable tests or QEMU/Pi smoke runs; does not imply full Linux interface parity.",
+    "pending-test": "Dispatched in the Rust kernel without dedicated ABI verification evidence yet.",
+    "rust-gap": "Missing, stubbed, or returning ENOSYS in the Rust kernel while applicable in the Linux 7.3.7 reference configuration.",
+    "unreviewed": "Present in the native arm64 syscall table without a specific Rust dispatch or curated support classification yet (or gated by an unknown absent symbol).",
+    "reference-disabled": "Disabled in the pinned Linux 7.3.7 reference configuration (CONFIG_* = n or source-verified absent Kconfig dependency).",
+    "reference-enosys": "Mapped to sys_ni_syscall in upstream arch/arm64/tools/syscall_64.tbl.",
+    "out-of-scope": "Excluded from the HATOS native AArch64 ABI target (e.g., AArch32 compat)."
+  },
+  "deliberate_absent_config_gates": [
+    "CONFIG_BSD_PROCESS_ACCT",
+    "CONFIG_KEXEC",
+    "CONFIG_NAMESPACES",
+    "CONFIG_RSEQ_SLICE_EXTENSION",
+    "CONFIG_SECURITY_LANDLOCK"
+  ],
+  "curated_config_symbols": [
+    "CONFIG_64BIT",
+    "CONFIG_ADVISE_SYSCALLS",
+    "CONFIG_AIO",
+    "CONFIG_ARM64",
+    "CONFIG_ARM64_4K_PAGES",
+    "CONFIG_AUDIT",
+    "CONFIG_BINFMT_ELF",
+    "CONFIG_BPF",
+    "CONFIG_BPF_SYSCALL",
+    "CONFIG_BSD_PROCESS_ACCT",
+    "CONFIG_CGROUPS",
+    "CONFIG_CHECKPOINT_RESTORE",
+    "CONFIG_COMPAT",
+    "CONFIG_CROSS_MEMORY_ATTACH",
+    "CONFIG_EPOLL",
+    "CONFIG_EVENTFD",
+    "CONFIG_EXT4_FS",
+    "CONFIG_FANOTIFY",
+    "CONFIG_FB",
+    "CONFIG_FB_DEVICE",
+    "CONFIG_FHANDLE",
+    "CONFIG_FUTEX",
+    "CONFIG_HWMON",
+    "CONFIG_HW_RANDOM",
+    "CONFIG_INET",
+    "CONFIG_INOTIFY_USER",
+    "CONFIG_INPUT_EVDEV",
+    "CONFIG_IO_URING",
+    "CONFIG_IPV6",
+    "CONFIG_KCMP",
+    "CONFIG_KEXEC",
+    "CONFIG_KEXEC_FILE",
+    "CONFIG_KEYS",
+    "CONFIG_MEMBARRIER",
+    "CONFIG_MEMFD_CREATE",
+    "CONFIG_MMC",
+    "CONFIG_MODULES",
+    "CONFIG_MULTIUSER",
+    "CONFIG_NAMESPACES",
+    "CONFIG_NET",
+    "CONFIG_NETLINK_DIAG",
+    "CONFIG_NUMA",
+    "CONFIG_PACKET",
+    "CONFIG_PERF_EVENTS",
+    "CONFIG_POSIX_MQUEUE",
+    "CONFIG_POSIX_TIMERS",
+    "CONFIG_PROC_FS",
+    "CONFIG_QUOTA",
+    "CONFIG_RSEQ",
+    "CONFIG_SECCOMP",
+    "CONFIG_SECRETMEM",
+    "CONFIG_SECURITY_LANDLOCK",
+    "CONFIG_SHMEM",
+    "CONFIG_SIGNALFD",
+    "CONFIG_SMP",
+    "CONFIG_SWAP",
+    "CONFIG_SYSFS",
+    "CONFIG_SYSVIPC",
+    "CONFIG_THERMAL",
+    "CONFIG_TIMERFD",
+    "CONFIG_TMPFS",
+    "CONFIG_UNIX",
+    "CONFIG_UNIX98_PTYS",
+    "CONFIG_USERFAULTFD",
+    "CONFIG_VDSO_GETRANDOM",
+    "CONFIG_VFAT_FS",
+    "CONFIG_VT",
+    "CONFIG_WATCHDOG"
+  ],
+  "syscall_overrides": {
+    "pselect6": {
+      "status": "verified",
+      "tracking_issues": [83, 107],
+      "evidence": [
+        "tests/rust-pselect6.rs",
+        "scripts/smoke-rust-pselect6.py",
+        "just smoke-rust-pselect6"
+      ],
+      "verified_scope": "fd_set bitmask validation, nfds <= FD_SETSIZE (1024), timeout writeback, atomic sigmask, and EINTR handling in QEMU."
+    },
+    "mount": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "verified_scope": "tmpfs mount, MS_BIND, MS_MOVE, and vnode mount tree lookup in drive-less QEMU."
+    },
+    "umount2": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "verified_scope": "MNT_DETACH lazy unmount and busy mount rejection in QEMU."
+    },
+    "pivot_root": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "verified_scope": "Dot-to-dot pivot_root(\".\", \".\") root switch in QEMU."
+    },
+    "swapon": {
+      "status": "verified",
+      "tracking_issues": [107],
+      "evidence": [
+        "scripts/smoke-rust-sd.py",
+        "just smoke-rust-swap"
+      ],
+      "verified_scope": "Activating a single SD swap partition under memory pressure in QEMU."
+    },
+    "openat": {
+      "status": "verified",
+      "tracking_issues": [20, 99, 107],
+      "evidence": [
+        "tests/rust-ext4-read.rs",
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-ext4-ro",
+        "just smoke-rust-sd"
+      ],
+      "verified_scope": "Regular file/dir open, create, and O_RDONLY/O_RDWR on initramfs, tmpfs, and ext4; O_NOFOLLOW confinement tracked in #20."
+    },
+    "read": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-ext4-read.rs",
+        "just smoke-rust-ext4-ro"
+      ],
+      "verified_scope": "Reading initramfs, pipe, socket, and ext4 regular files in QEMU."
+    },
+    "write": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-sd"
+      ],
+      "verified_scope": "Writing to serial console, pipes, sockets, tmpfs, and journaled ext4 files in QEMU."
+    },
+    "fsync": {
+      "status": "verified",
+      "tracking_issues": [99, 107],
+      "evidence": [
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-sd"
+      ],
+      "verified_scope": "Journaled ext4 flush persistence across QEMU reboot."
+    },
+    "mmap": {
+      "status": "pending-test",
+      "tracking_issues": [47, 95, 141, 143],
+      "notes": "Anonymous mmap and /dev/fb0 device mmap are dispatched; file-backed mmap (#47), MAP_SHARED (#141), and address hints (#143) remain tracked."
+    },
+    "mprotect": {
+      "status": "pending-test",
+      "tracking_issues": [142, 107],
+      "notes": "Dispatched for anonymous/VM regions; EL0 cache maintenance gap tracked in #142."
+    },
+    "execve": {
+      "status": "pending-test",
+      "tracking_issues": [95, 98, 107],
+      "notes": "Static ELF64 AArch64 execve is exercised by guest boot; dynamic ELF/PT_INTERP (#95) and execveat (#98) remain tracked."
+    },
+    "clone": {
+      "status": "pending-test",
+      "tracking_issues": [22, 97, 98],
+      "notes": "Thread and process fork/clone dispatched; fork rollback and TID failure semantics tracked in #22."
+    },
+    "futex": {
+      "status": "pending-test",
+      "tracking_issues": [77, 97],
+      "notes": "Basic wait/wake dispatched; robust lists and full futex ops tracked in #97."
+    },
+    "set_robust_list": {
+      "status": "rust-gap",
+      "tracking_issues": [97],
+      "notes": "Currently returns 0 without registering robust list head."
+    },
+    "sigaltstack": {
+      "status": "rust-gap",
+      "tracking_issues": [77, 98],
+      "notes": "Currently returns 0 without storing alternate signal stack."
+    },
+    "prctl": {
+      "status": "rust-gap",
+      "tracking_issues": [98, 104],
+      "notes": "Currently returns 0 without per-command dispatch."
+    },
+    "memfd_create": {
+      "status": "rust-gap",
+      "config_gate": "CONFIG_MEMFD_CREATE",
+      "gate_source": "mm/Makefile:141 (obj-$(CONFIG_MEMFD_CREATE) += memfd.o)",
+      "tracking_issues": [141, 99]
+    },
+    "statx": {
+      "status": "rust-gap",
+      "tracking_issues": [99],
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch."
+    },
+    "splice": {
+      "status": "rust-gap",
+      "tracking_issues": [99],
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch."
+    },
+    "copy_file_range": {
+      "status": "rust-gap",
+      "tracking_issues": [99],
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch."
+    },
+    "pidfd_open": {
+      "status": "rust-gap",
+      "tracking_issues": [98],
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch."
+    },
+    "chroot": {
+      "status": "rust-gap",
+      "tracking_issues": [99, 104],
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch."
+    },
+    "signalfd4": {
+      "status": "rust-gap",
+      "config_gate": "CONFIG_SIGNALFD",
+      "gate_source": "fs/Makefile:27 (obj-$(CONFIG_SIGNALFD) += signalfd.o)",
+      "tracking_issues": [99]
+    },
+    "timerfd_create": {
+      "status": "rust-gap",
+      "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
+      "tracking_issues": [86, 100]
+    },
+    "timerfd_settime": {
+      "status": "rust-gap",
+      "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
+      "tracking_issues": [86, 100]
+    },
+    "timerfd_gettime": {
+      "status": "rust-gap",
+      "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
+      "tracking_issues": [86, 100]
+    },
+    "setns": {
+      "status": "rust-gap",
+      "tracking_issues": [104],
+      "notes": "Syscall entry is always built in kernel/nsproxy.c with no sys_ni fallback; CONFIG_NAMESPACES=n disables namespace features (see optional_and_compat)."
+    },
+    "unshare": {
+      "status": "rust-gap",
+      "tracking_issues": [104],
+      "notes": "Syscall entry is always built in kernel/fork.c with no sys_ni fallback; CONFIG_NAMESPACES=n disables namespace features (see optional_and_compat)."
+    }
+  },
+  "syscall_rules": [
+    {
+      "pattern": "io_uring_(setup|enter|register)",
+      "config_gate": "CONFIG_IO_URING",
+      "gate_source": "io_uring/Makefile:9 (obj-$(CONFIG_IO_URING))",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "io_(setup|destroy|submit|cancel|getevents|pgetevents)",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "mq_(open|unlink|timedsend|timedreceive|notify|getsetattr)",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "status": "rust-gap",
+      "tracking_issues": [88]
+    },
+    {
+      "pattern": "(msg|sem|shm)(get|ctl|rcv|snd|op|timedop|at|dt)",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "status": "rust-gap",
+      "tracking_issues": [88]
+    },
+    {
+      "pattern": "bpf",
+      "config_gate": "CONFIG_BPF_SYSCALL",
+      "gate_source": "kernel/bpf/Makefile:9 (obj-$(CONFIG_BPF_SYSCALL) += syscall.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "seccomp",
+      "config_gate": "CONFIG_SECCOMP",
+      "gate_source": "kernel/Makefile:108 (obj-$(CONFIG_SECCOMP) += seccomp.o)",
+      "status": "rust-gap",
+      "tracking_issues": [104]
+    },
+    {
+      "pattern": "inotify_(init1|add_watch|rm_watch)",
+      "config_gate": "CONFIG_INOTIFY_USER",
+      "gate_source": "fs/notify/inotify/Makefile:2 (obj-$(CONFIG_INOTIFY_USER))",
+      "status": "rust-gap",
+      "tracking_issues": [99]
+    },
+    {
+      "pattern": "fanotify_(init|mark)",
+      "config_gate": "CONFIG_FANOTIFY",
+      "gate_source": "fs/notify/fanotify/Makefile:2 (obj-$(CONFIG_FANOTIFY))",
+      "status": "rust-gap",
+      "tracking_issues": [99]
+    },
+    {
+      "pattern": "(name_to|open_by)_handle_at",
+      "config_gate": "CONFIG_FHANDLE",
+      "gate_source": "fs/Makefile:50 (obj-$(CONFIG_FHANDLE) += fhandle.o)",
+      "status": "rust-gap",
+      "tracking_issues": [99]
+    },
+    {
+      "pattern": "userfaultfd",
+      "config_gate": "CONFIG_USERFAULTFD",
+      "gate_source": "mm/Makefile:132 (obj-$(CONFIG_USERFAULTFD) += userfaultfd.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "memfd_secret",
+      "config_gate": "CONFIG_SECRETMEM",
+      "gate_source": "mm/Makefile:130 (obj-$(CONFIG_SECRETMEM) += secretmem.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "kexec_load",
+      "config_gate": "CONFIG_KEXEC",
+      "gate_source": "kernel/Makefile:85 (obj-$(CONFIG_KEXEC) += kexec.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "kexec_file_load",
+      "config_gate": "CONFIG_KEXEC_FILE",
+      "gate_source": "kernel/Makefile:86 (obj-$(CONFIG_KEXEC_FILE) += kexec_file.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "(add_key|request_key|keyctl)",
+      "config_gate": "CONFIG_KEYS",
+      "gate_source": "security/Makefile:6 (obj-$(CONFIG_KEYS) += keys/)",
+      "status": "rust-gap",
+      "tracking_issues": [104]
+    },
+    {
+      "pattern": "membarrier",
+      "config_gate": "CONFIG_MEMBARRIER",
+      "gate_source": "kernel/sched/build_utility.c:96 (#ifdef CONFIG_MEMBARRIER)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "rseq",
+      "config_gate": "CONFIG_RSEQ",
+      "gate_source": "kernel/Makefile:139 (obj-$(CONFIG_RSEQ) += rseq.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "rseq_slice_yield",
+      "config_gate": "CONFIG_RSEQ_SLICE_EXTENSION",
+      "gate_source": "kernel/rseq.c:812 (#ifdef CONFIG_RSEQ_SLICE_EXTENSION; init/Kconfig:2046 depends on RSEQ)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "process_vm_(readv|writev)",
+      "config_gate": "CONFIG_CROSS_MEMORY_ATTACH",
+      "gate_source": "mm/Makefile:43-44 (ifdef CONFIG_CROSS_MEMORY_ATTACH)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "kcmp",
+      "config_gate": "CONFIG_KCMP",
+      "gate_source": "kernel/Makefile:63 (obj-$(CONFIG_KCMP) += kcmp.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "quotactl(_fd)?",
+      "config_gate": "CONFIG_QUOTA",
+      "gate_source": "fs/quota/Makefile:2 (obj-$(CONFIG_QUOTA) += dquot.o)",
+      "status": "rust-gap",
+      "tracking_issues": [99]
+    },
+    {
+      "pattern": "perf_event_open",
+      "config_gate": "CONFIG_PERF_EVENTS",
+      "gate_source": "kernel/Makefile:130 (obj-$(CONFIG_PERF_EVENTS) += events/)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "(init|finit|delete)_module",
+      "config_gate": "CONFIG_MODULES",
+      "gate_source": "kernel/Makefile:61 (obj-$(CONFIG_MODULES) += module/)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "(fadvise64|madvise|process_madvise)",
+      "config_gate": "CONFIG_ADVISE_SYSCALLS",
+      "gate_source": "mm/fadvise.c:188 (#ifdef CONFIG_ADVISE_SYSCALLS) & mm/Makefile:75",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "landlock_.*",
+      "config_gate": "CONFIG_SECURITY_LANDLOCK",
+      "gate_source": "security/landlock/Makefile:1 (obj-$(CONFIG_SECURITY_LANDLOCK))",
+      "status": "rust-gap",
+      "tracking_issues": [104]
+    },
+    {
+      "pattern": "acct",
+      "config_gate": "CONFIG_BSD_PROCESS_ACCT",
+      "gate_source": "kernel/Makefile:78 (obj-$(CONFIG_BSD_PROCESS_ACCT) += acct.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "(migrate_pages|move_pages|mbind|set_mempolicy|get_mempolicy|set_mempolicy_home_node)",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "(setgroups|getgroups|setreuid|setregid|setfsuid|setfsgid)",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "status": "rust-gap",
+      "tracking_issues": [85]
+    },
+    {
+      "pattern": "(socket|socketpair|bind|listen|accept|accept4|connect|getsockname|getpeername|sendto|recvfrom|setsockopt|getsockopt|shutdown|sendmsg|recvmsg|sendmmsg|recvmmsg)",
+      "status": "pending-test",
+      "tracking_issues": [103, 147, 25]
+    },
+    {
+      "pattern": "(clock_.*|timer_.*|getitimer|setitimer|nanosleep|gettimeofday|settimeofday|adjtimex)",
+      "status": "pending-test",
+      "tracking_issues": [86, 100]
+    },
+    {
+      "pattern": "(rt_sig.*|kill|tkill|tgkill|sigaltstack|restart_syscall)",
+      "status": "pending-test",
+      "tracking_issues": [78, 80, 98, 139, 140]
+    },
+    {
+      "pattern": "(clone3|execveat|wait4|waitid|pidfd_.*|setpgid|getpgid|getsid|setsid|getpid|getppid|gettid|exit|exit_group|set_tid_address)",
+      "status": "pending-test",
+      "tracking_issues": [98, 107]
+    },
+    {
+      "pattern": "(getuid|geteuid|getgid|getegid|setuid|setgid|setresuid|setresgid|getresuid|getresgid|capget|capset|prlimit64|getrlimit|setrlimit|getrusage|umask)",
+      "status": "pending-test",
+      "tracking_issues": [84, 85, 87, 104]
+    },
+    {
+      "pattern": "(openat2|close|close_range|readv|writev|pread64|pwrite64|preadv|pwritev|preadv2|pwritev2|lseek|ftruncate|truncate|fstat|newfstatat|statfs|fstatfs|getdents64|mkdirat|unlinkat|symlinkat|linkat|renameat|renameat2|faccessat|faccessat2|fchmod|fchmodat|fchmodat2|fchown|fchownat|getcwd|chdir|fchdir|readlinkat|dup|dup3|fcntl|flock|ioctl|pipe2|eventfd2|epoll_.*|ppoll|fallocate|fdatasync|sync|syncfs|utimensat|.*xattr)",
+      "status": "pending-test",
+      "tracking_issues": [81, 82, 99, 147]
+    },
+    {
+      "pattern": "(brk|munmap|mremap|msync|mlock|mlock2|munlock|mlockall|munlockall|mincore|remap_file_pages)",
+      "status": "pending-test",
+      "tracking_issues": [47, 141, 142, 143, 146]
+    }
+  ],
+  "default_syscall_rule": {
+    "status": "unreviewed",
+    "tracking_issues": [105, 107]
+  },
+  "interface_groups": {
+    "procfs": [
+      {
+        "name": "/proc/{cmdline,version,cpuinfo,meminfo,stat,uptime,swaps,vmstat}",
+        "upstream_source": "fs/proc/",
+        "config_gate": "CONFIG_PROC_FS",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [101],
+        "notes": "Exposed in kernel/crates/hatos-kernel/src/vfs/proc.rs; format parity tracked in #101."
+      },
+      {
+        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/1/root",
+        "upstream_source": "fs/proc_namespace.c, fs/proc/base.c",
+        "config_gate": "CONFIG_PROC_FS",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "status": "verified",
+        "tracking_issues": [101, 107],
+        "evidence": [
+          "tests/rust-mount-namespace.rs",
+          "scripts/smoke-rust-mounts.py",
+          "just smoke-rust-mounts"
+        ],
+        "verified_scope": "/proc/self/mountinfo and /proc/1/root mount visibility during mount/pivot_root smoke in QEMU."
+      },
+      {
+        "name": "/proc/self/maps and /proc/<pid>/* (fd, status, stat, auxv)",
+        "upstream_source": "fs/proc/task_mmu.c, fs/proc/base.c, fs/proc/fd.c",
+        "config_gate": "CONFIG_PROC_FS",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "status": "rust-gap",
+        "tracking_issues": [101, 143]
+      }
+    ],
+    "sysfs": [
+      {
+        "name": "/sys/class, /sys/bus, /sys/devices discovery tree",
+        "upstream_source": "fs/sysfs/, drivers/base/",
+        "config_gate": "CONFIG_SYSFS",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "status": "pending-test",
+        "tracking_issues": [101, 102],
+        "notes": "Minimal sysfs tree implemented in kernel/crates/hatos-kernel/src/vfs/sys.rs; attribute parity tracked in #101."
+      },
+      {
+        "name": "/sys/class/hwmon & /sys/class/thermal",
+        "upstream_source": "drivers/hwmon/, drivers/thermal/thermal_sysfs.c",
+        "config_gate": "CONFIG_THERMAL_HWMON",
+        "qemu_applicability": "Linux QEMU exposes thermal/hwmon; QEMU raspi3b has limited sensor behavior",
+        "pi3_applicability": "Pi 3 B hardware BCM2835 SoC temperature sensor",
+        "status": "pending-test",
+        "tracking_issues": [101, 102]
+      }
+    ],
+    "device_ioctls": [
+      {
+        "name": "TTY / PTY ioctls (TCGETS, TCSETS, TIOCGWINSZ, TIOCSWINSZ, TIOCGPTN, FIONBIO)",
+        "upstream_source": "drivers/tty/tty_io.c, drivers/tty/pty.c, arch/arm64/include/uapi/asm/ioctls.h",
+        "config_gate": "CONFIG_TTY",
+        "qemu_applicability": "Both kernels (PL011 UART + UNIX98 PTY)",
+        "pi3_applicability": "Rust kernel verified via SSH PTY; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [24, 79, 102],
+        "notes": "Exercised by hatos-sshd PTY sessions; full termios/job-control parity tracked in #79 and #102."
+      },
+      {
+        "name": "Framebuffer /dev/fb0 (FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO, mmap)",
+        "upstream_source": "drivers/video/fbdev/core/fbmem.c, include/uapi/linux/fb.h",
+        "config_gate": "CONFIG_FB_DEVICE",
+        "qemu_applicability": "Both kernels (1024x768 RGB565)",
+        "pi3_applicability": "Rust kernel HDMI verified; Linux Pi untested",
+        "status": "verified",
+        "tracking_issues": [70, 102],
+        "evidence": [
+          "scripts/smoke-rust-gui.py",
+          "just smoke-rust-gui"
+        ],
+        "verified_scope": "/dev/fb0 open, screeninfo ioctl, and framebuffer mmap presentation in QEMU graphical session."
+      },
+      {
+        "name": "Input evdev /dev/input/event* (EVIOCGVERSION, EVIOCGID, input_event)",
+        "upstream_source": "drivers/input/evdev.c, include/uapi/linux/input.h",
+        "config_gate": "CONFIG_INPUT_EVDEV",
+        "qemu_applicability": "Both kernels (USB HID boot keyboard/mouse)",
+        "pi3_applicability": "Rust kernel HID verified; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [102]
+      },
+      {
+        "name": "BCM2835 Watchdog /dev/watchdog (WDIOC_GETSUPPORT, WDIOC_KEEPALIVE)",
+        "upstream_source": "drivers/watchdog/bcm2835_wdt.c, include/uapi/linux/watchdog.h",
+        "config_gate": "CONFIG_BCM2835_WDT",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Rust kernel reboot/rollback verified; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [102]
+      },
+      {
+        "name": "GPIO / I2C / SPI / VCHIQ / MMAL device interfaces",
+        "upstream_source": "drivers/gpio/, drivers/i2c/, drivers/spi/, drivers/staging/vc04_services/",
+        "qemu_applicability": "Rust kernel exposes /dev/gpiochip0, /dev/vchiq, and (when driver ready) /dev/i2c-1 and /dev/spidev0.0; Linux QEMU config disables I2C/SPI",
+        "pi3_applicability": "Pi 3 B hardware peripherals (video MMAL/VCHIQ verified on Rust kernel)",
+        "status": "pending-test",
+        "tracking_issues": [102]
+      }
+    ],
+    "sockets_netlink": [
+      {
+        "name": "AF_UNIX stream/datagram sockets and SCM_RIGHTS",
+        "upstream_source": "net/unix/af_unix.c, include/uapi/linux/un.h",
+        "config_gate": "CONFIG_UNIX",
+        "qemu_applicability": "Both kernels (Wayland compositor & hatosctl)",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "status": "verified",
+        "tracking_issues": [25, 103],
+        "evidence": [
+          "scripts/smoke-rust-gui.py",
+          "just smoke-rust-gui"
+        ],
+        "verified_scope": "AF_UNIX Wayland client connection and SCM_RIGHTS shm fd passing in QEMU; saturation/retention fix tracked in #25."
+      },
+      {
+        "name": "AF_INET TCP/UDP sockets",
+        "upstream_source": "net/ipv4/af_inet.c, include/uapi/linux/in.h",
+        "config_gate": "CONFIG_INET",
+        "qemu_applicability": "Both kernels (smsc95xx / user-mode slirp)",
+        "pi3_applicability": "Rust kernel Ethernet/Wi-Fi verified; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [38, 103]
+      },
+      {
+        "name": "AF_INET6 (IPv6)",
+        "upstream_source": "net/ipv6/af_inet6.c",
+        "config_gate": "CONFIG_IPV6",
+        "qemu_applicability": "Reference-disabled (CONFIG_IPV6=n)",
+        "pi3_applicability": "Reference-disabled",
+        "status": "reference-disabled",
+        "tracking_issues": [103]
+      },
+      {
+        "name": "AF_PACKET (raw packet sockets)",
+        "upstream_source": "net/packet/af_packet.c",
+        "config_gate": "CONFIG_PACKET",
+        "qemu_applicability": "Reference-disabled (CONFIG_PACKET=n)",
+        "pi3_applicability": "Reference-disabled",
+        "status": "reference-disabled",
+        "tracking_issues": [103]
+      },
+      {
+        "name": "AF_NETLINK (NETLINK_ROUTE / NETLINK_KOBJECT_UEVENT)",
+        "upstream_source": "net/netlink/af_netlink.c, include/uapi/linux/netlink.h",
+        "config_gate": "CONFIG_NET",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "status": "rust-gap",
+        "tracking_issues": [103]
+      }
+    ],
+    "auxv_vdso": [
+      {
+        "name": "ELF auxiliary vector (AT_PAGESZ, AT_PHDR, AT_ENTRY, AT_UID..AT_EGID, AT_SECURE, AT_RANDOM, AT_EXECFN, AT_HWCAP, AT_CLKTCK)",
+        "upstream_source": "fs/binfmt_elf.c, arch/arm64/include/uapi/asm/auxvec.h, include/uapi/linux/auxvec.h",
+        "config_gate": "CONFIG_BINFMT_ELF",
+        "qemu_applicability": "Both kernels",
+        "pi3_applicability": "Rust kernel static ELF64 boot verified; Linux Pi untested",
+        "status": "pending-test",
+        "tracking_issues": [95, 100, 107],
+        "notes": "Rust kernel populates core AT_* keys in abi::auxv; AT_BASE (dynamic linker) and AT_SYSINFO_EHDR (vDSO) tracked in #95 and #100."
+      },
+      {
+        "name": "arm64 vDSO (LINUX_2.6.39: __kernel_rt_sigreturn, __kernel_gettimeofday, __kernel_clock_gettime, __kernel_clock_getres, __kernel_getrandom)",
+        "upstream_source": "arch/arm64/kernel/vdso/vdso.lds.S, arch/arm64/kernel/vdso/",
+        "config_gate": "CONFIG_VDSO_GETRANDOM",
+        "qemu_applicability": "Linux kernel exposes vDSO; Rust kernel uses syscall fallback",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "status": "rust-gap",
+        "tracking_issues": [100]
+      }
+    ],
+    "optional_and_compat": [
+      {
+        "name": "AArch32 compat execution (arch/arm64/tools/syscall_32.tbl)",
+        "upstream_source": "arch/arm64/tools/syscall_32.tbl, arch/arm64/kernel/sys32.c",
+        "config_gate": "CONFIG_COMPAT",
+        "qemu_applicability": "Disabled in reference (CONFIG_COMPAT=n)",
+        "pi3_applicability": "Out of scope (native AArch64 EL0 only)",
+        "status": "out-of-scope",
+        "tracking_issues": [106]
+      },
+      {
+        "name": "Namespaces & cgroups v2 (CONFIG_NAMESPACES, CONFIG_CGROUPS)",
+        "upstream_source": "kernel/nsproxy.c, kernel/cgroup/cgroup.c",
+        "config_gate": "CONFIG_NAMESPACES",
+        "qemu_applicability": "Disabled in reference (CONFIG_NAMESPACES=n, CONFIG_CGROUPS=n)",
+        "pi3_applicability": "Reference-disabled",
+        "status": "reference-disabled",
+        "tracking_issues": [104]
+      },
+      {
+        "name": "Async I/O & optional subsystems (io_uring, AIO, BPF syscall, userfaultfd)",
+        "upstream_source": "io_uring/, fs/aio.c, kernel/bpf/syscall.c, mm/userfaultfd.c",
+        "config_gate": "CONFIG_IO_URING",
+        "qemu_applicability": "Disabled in reference (CONFIG_IO_URING=n, CONFIG_AIO=n, CONFIG_BPF_SYSCALL=n, CONFIG_USERFAULTFD=n)",
+        "pi3_applicability": "Reference-disabled",
+        "status": "reference-disabled",
+        "tracking_issues": [105]
+      }
+    ]
+  }
+}
