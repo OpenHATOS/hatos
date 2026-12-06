@@ -12,11 +12,11 @@ Put the files in a dedicated read-only TFTP export on a trusted Ethernet
 segment. The host and Pi need addresses on the same subnet. This host example
 starts a temporary dnsmasq TFTP server on UDP port 69 with DNS disabled.
 Replace the address and the absolute export path with the ones on your bench.
-`sudo` supplies permission to bind the port. Stop the foreground process
-with Ctrl+C after the transfer.
+`sudo` supplies permission to bind the port. dnsmasq then runs as your
+user and serves files you own. The foreground server stops after 10 minutes.
 
 ```sh
-sudo dnsmasq --conf-file=/dev/null --no-daemon --port=0 \
+sudo timeout 10m dnsmasq --conf-file=/dev/null --keep-in-foreground --pid-file --port=0 \
   --bind-interfaces --listen-address=192.168.1.199 \
   --enable-tftp --tftp-root=/absolute/path/to/boot-files \
   --tftp-secure --user="$(id -un)"
@@ -38,10 +38,12 @@ python3 -c 'from pathlib import Path; import zlib; b = Path("hatos-splash.bmp").
 ## Receive and check in RAM
 
 Open the Pi's UART at 115200 baud, reboot cleanly and press a key at the
-U-Boot countdown. Type these commands at the U-Boot prompt. Use an address
-reserved for the Pi, and confirm the Ethernet adapter appears in `net list`
-after `usb start`. The startup banner can report no Ethernet before USB
-enumeration.
+U-Boot countdown. Run each command separately and check its output before
+continuing. Stop on any transfer, read, or write error. A failed load can
+leave the previous contents in RAM and preserve the previous `filesize`.
+Use an address reserved for the Pi. Confirm the Ethernet adapter appears
+in `net list` after `usb start`. The startup banner can report no Ethernet
+before USB enumeration.
 
 ```text
 usb start
@@ -76,11 +78,19 @@ crc32 2000000 ${filesize}
 
 Compare the byte count and CRC32 again before activating the file.
 For a bootloader replacement, keep the existing bootloader and save the
-current configuration under an unused filename:
+current configuration under an unused filename. First load the current
+`config.txt` and record its byte count and CRC32. Continue only after the
+load succeeds and reports a nonzero byte count.
 
 ```text
 fatload mmc 0:1 2000000 config.txt
 crc32 2000000 ${filesize}
+```
+
+Write the backup and read it back. Check that both operations succeed before
+comparing the readback byte count and CRC32 with the values from `config.txt`.
+
+```text
 fatwrite mmc 0:1 2000000 config.bak ${filesize}
 fatload mmc 0:1 2000000 config.bak
 crc32 2000000 ${filesize}
