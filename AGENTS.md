@@ -52,6 +52,22 @@ customize it (for example to remove C dependencies), follow this pattern:
   section, saying plainly that it is based on upstream but modified.
 - Keep the diff from upstream small so upstream updates can be merged.
 
+## Backlog selection
+
+- Read the issue, its acceptance criteria, and its open blockers before
+  claiming it. Choose product features, accessibility, documentation,
+  packaging, or routine functional tests with a clear non-security scope.
+- Skip issues that call for cybersecurity research. This includes
+  investigating whether a vulnerability is exploitable, reproducing an
+  exploit, writing a proof of concept for an attack, or testing intrusion
+  or evasion techniques. Apply this rule to local and emulated targets too.
+- When a task's scope is ambiguous, choose a different issue. If work
+  shifts into cybersecurity research, stop that work. Preserve eligible
+  changes in a linked draft PR, record the progress and stated hold reason
+  on the issue, and reassess the backlog.
+- Leave issues held for ChatGPT Daybreak approval and their draft PRs on
+  hold until the maintainer confirms approval and asks to resume.
+
 ## Development
 
 - Use Cargo workspaces with Rust Edition 2024 and shared package/lint settings
