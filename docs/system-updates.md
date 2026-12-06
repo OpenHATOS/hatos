@@ -4,6 +4,13 @@ The current SD layout boots a single system root. Host rebuilds preserve its
 data partition. Network staging and boot rollback are tracked in
 [#93](https://github.com/kerryhatcher/hatos/issues/93).
 
+In an experimental QEMU image, U-Boot saved trial consumption to a
+redundant MMC environment before resetting and booting the confirmed
+ext4 slot. Both root slots mounted read-only in the Rust kernel, with
+the shared ext4 data mounted by userspace. The local QEMU build reset
+as soon as U-Boot armed the watchdog. Timing and handoff to a stalled
+kernel still need a physical Pi test.
+
 ## Proposed update flow
 
 HATOS would keep two complete releases on the SD card. Each release pairs the

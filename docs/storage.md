@@ -34,7 +34,9 @@ generation mismatch, rebuild the image for the kernel you want to run.
 `HATOS_KERNEL=linux` to select the Linux fallback.
 
 The embedded minimal initramfs mounts the SD root and transfers control to
-it. If it cannot mount or validate the root, it opens a recovery console on
+it. When the Rust kernel receives `hatos.root=`, it leaves `/data` for
+the selected system to mount. If the initramfs cannot mount or validate the
+root, it opens a recovery console on
 the serial port. If storage setup fails after the handoff, the requested
 session starts with a storage warning and without persistent data.
 The SD root and the recovery archive both include `/bin/sync`. It flushes
