@@ -404,6 +404,7 @@ Start at the [documentation wiki](docs/README.md).
 | Manage system services | [Services and targets](docs/services.md) |
 | Kernel & Pi 3 B build | [Kernel build](docs/kernel-build.md) |
 | Linux 7.3.7 arm64 ABI | [Linux ABI reference](docs/linux-abi-reference.md) |
+| Windows compatibility | [Windows compat](docs/wincompat.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |

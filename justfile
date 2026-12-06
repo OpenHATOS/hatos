@@ -516,3 +516,9 @@ check-imager-packaging:
     bash scripts/package-imager-deb.sh
     HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-appimage.sh --stage-only
     HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-flatpak.sh --stage-only
+
+# Lint, test, and verify the userspace Windows compatibility layer and oracle tests.
+check-wincompat:
+    cargo clippy -p hatos-pe -p hatos-winsrv -p hatos-win32 --all-targets --locked -- -D warnings
+    cargo nextest run -p hatos-pe -p hatos-winsrv -p hatos-win32 --locked
+    python3 -m unittest tests/test_wincompat_oracle.py -v

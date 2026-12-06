@@ -82,6 +82,14 @@ backlog campaigns and one-issue-at-a-time work.
   fallback).
 - Run `just check` (userspace + kernel checks) and the appropriate QEMU or
   physical Pi 3 B verification checks after relevant changes.
+- When the user asks to run all tests locally, run at least all of the same
+  checks and tests that GitHub Actions runs (`.github/workflows/ci.yml`,
+  `.github/workflows/qemu-smoke.yml`, and local equivalents of
+  `.github/workflows/sonarcloud.yml`, such as `just check` and relevant
+  smoke/coverage checks).
+- Run that same full local CI-equivalent test suite before pushing to GitHub.
+  If no code has changed since the last passing local test run, do not rerun it
+  before pushing.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project
