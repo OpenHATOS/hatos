@@ -508,12 +508,17 @@ just smoke          # default Rust kernel (scripts/smoke-rust-kernel.py)
 just smoke-linux    # upstream Linux fallback (scripts/smoke-qemu.py)
 ```
 
-With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`
-and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in
-headless QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to
-run [scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux
-submodule instead. Both check startup evidence, kernel output, four CPU entries,
-and memory information, and terminate their own emulator in cleanup.
+With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`,
+runs `just smoke-rust-enosys`
+([scripts/smoke-rust-enosys.py](../scripts/smoke-rust-enosys.py) using a
+3-entry disposable `-initrd` with [tests/rust-unimplemented-syscall.rs](../tests/rust-unimplemented-syscall.rs)
+as `/init` to verify 1,000 repeated unimplemented syscalls return `ENOSYS`
+without per-call UART log lines), and then runs
+[scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in headless
+QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to run
+[scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux submodule
+instead. Both check startup evidence, kernel output, four CPU entries, and
+memory information, and terminate their own emulator in cleanup.
 
 The shell is a child of PID 1. The `PID 1` startup evidence in the log belongs
 to init; do not interpret the shell's own PID command as proof it is init.
@@ -623,7 +628,8 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys)
+just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -639,13 +645,19 @@ host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
 ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
 rustdoc with warnings denied.
 
-`just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
-HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
-verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init` (`hatos-init` PID 1)
-activating `console.target`, spawning `hatos-console` → `hatos-shell`,
-interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`), four online
-CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating with PID 1
-over `/run/hatos-init/control.sock`. Logs are saved to
+`just smoke-rust-enosys` packs [tests/rust-unimplemented-syscall.rs](../tests/rust-unimplemented-syscall.rs)
+into a 3-entry disposable `-initrd` (`/dev`, `/dev/console`, `/init`) and runs
+[scripts/smoke-rust-enosys.py](../scripts/smoke-rust-enosys.py) against
+`build/rust-kernel/Image`, verifying 1,000 repeated calls to an unimplemented
+syscall (`nr=9999`) return `ENOSYS` with zero `syscall: unimplemented` UART log
+lines; its log is saved to `build/rust-enosys-smoke.log`.
+`just smoke-rust-kernel` runs `just smoke-rust-enosys` first and then runs
+[scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
+HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
+(`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
+`hatos-shell`, interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`),
+four online CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating
+with PID 1 over `/run/hatos-init/control.sock`. Logs are saved to
 `build/rust-kernel-smoke.log`.
 
 `just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
