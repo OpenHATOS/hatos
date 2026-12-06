@@ -60,8 +60,19 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   smokes and for `e2fsck`. It checks the partition against the image's length
   first, then opens the output without truncating, and refuses an output that is
   the image itself (the same inode through any name, hard link or symlink) or
-  not a regular file, before it truncates or writes anything. `fsck` staging
-  files are created exclusively (an existing name or planted link is an error).
+  not a regular file, before it truncates or writes anything. Exclusive range
+  extraction (`extract_range`, used for `corrupt-for-test`) stages a mode `0600`
+  file inside a private (`0700`) temporary directory in the destination's parent
+  directory on the same filesystem, verifies bounds and copies the range first,
+  and publishes with namespace-atomic no-clobber semantics (`renameat2`
+  `RENAME_NOREPLACE` or hard-link fallback, without `fsync`, so
+  namespace-atomic rather than power-loss durable) only after the copy
+  succeeds. Normal error cleanup removes only the private staging directory and
+  never unlinks the final output path (abrupt termination can leave an orphan
+  `.hatos-extract-*` directory); this assumes the destination's parent
+  directory is trusted and the host filesystem supports private subdirectories
+  plus `RENAME_NOREPLACE` or hard links. `fsck` staging files are created
+  exclusively (an existing name or planted link is an error).
 - `probe` prints p4's label, block count, state, feature masks and journal mask,
   and p1's `generation`. `--p1-only` prints only `generation=<id>` and succeeds
   when p4 cannot be probed (for example after a torn superblock).
@@ -118,10 +129,13 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   an ASCII escape). Both reach `debugfs` on its stdin, never through a script
   file, so concurrent builds share nothing. A symlink target is compared whole
   (only the quotes `debugfs` prints around it are removed), so a target that
-  contains a quote verifies. The working copy of p4 is created exclusively; if
-  the copy fails part-way, the file it created is removed, but only while the
-  name still refers to that file (same device and inode, symlinks not
-  followed), so a file renamed over the name meanwhile is kept.
+  contains a quote verifies. The working copy of p4 is staged exclusively in a
+  private (`0700`) temporary directory in the image's directory, filled with
+  mode `0600`, and published with namespace-atomic no-clobber semantics (no
+  `fsync`, not power-loss durable) only after the copy succeeds; on normal
+  error cleanup, only the private staging directory is removed and the final
+  output path is never unlinked (abrupt termination can leave an orphan
+  `.hatos-extract-*` directory).
 
 `probe` and `extract` open the image read-only and take no lock; `build`,
 `fsck` (including `--check`), `lock` and `corrupt-for-test` lock.
@@ -291,6 +305,9 @@ that environment, so no test changes its own environment.
   FAT32 (`fatfs` lays it out as FAT12/16) is left as `fatfs` wrote it.
 - A build that is killed before it publishes leaves its private
   `.<image>.new-XXXXXX` file (sparse) beside the image; remove it by hand.
+- An exclusive range extraction (`extract_range`) that is killed before it
+  publishes leaves its private `.hatos-extract-*` staging directory beside the
+  output; remove it by hand.
 - A finished `<image>.pre-fsck` is not tied to the image it was taken from:
   `--rollback` after a later `build` or `--reset` restores the pre-repair image
   over that build. Only a pending publication is refused (see Safety rules).
