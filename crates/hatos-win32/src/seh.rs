@@ -286,109 +286,13 @@ pub unsafe fn virtual_unwind(
 
         let mut i = 0usize;
         while i < count_codes {
-            let code_off = u64::from(codes[i * 2]);
-            let op_byte = codes[i * 2 + 1];
-            let op_code = op_byte & 0x0F;
-            let op_info = op_byte >> 4;
-            let active = prolog_off_now >= code_off;
-            match op_code {
-                0 => {
-                    // PUSH_NONVOL
-                    if active {
-                        // SAFETY: `ctx.rsp` points to the saved register slot on the guest stack.
-                        let val = unsafe { (ctx.rsp as *const u64).read_unaligned() };
-                        ctx.set_gpr(op_info, val);
-                        ctx.rsp = ctx.rsp.wrapping_add(8);
-                    }
-                    i += 1;
-                }
-                1 => {
-                    // ALLOC_LARGE
-                    if op_info == 0 {
-                        if i + 1 < count_codes && active {
-                            let sz = u64::from(u16::from_le_bytes([
-                                codes[(i + 1) * 2],
-                                codes[(i + 1) * 2 + 1],
-                            ])) * 8;
-                            ctx.rsp = ctx.rsp.wrapping_add(sz);
-                        }
-                        i += 2;
-                    } else {
-                        if i + 2 < count_codes && active {
-                            let sz = u64::from(u32::from_le_bytes([
-                                codes[(i + 1) * 2],
-                                codes[(i + 1) * 2 + 1],
-                                codes[(i + 2) * 2],
-                                codes[(i + 2) * 2 + 1],
-                            ]));
-                            ctx.rsp = ctx.rsp.wrapping_add(sz);
-                        }
-                        i += 3;
-                    }
-                }
-                2 => {
-                    // ALLOC_SMALL
-                    if active {
-                        let sz = u64::from(op_info) * 8 + 8;
-                        ctx.rsp = ctx.rsp.wrapping_add(sz);
-                    }
-                    i += 1;
-                }
-                3 => {
-                    // SET_FPREG
-                    if active && frame_reg != 0 {
-                        ctx.rsp = ctx.gpr(frame_reg).saturating_sub(frame_off);
-                    }
-                    i += 1;
-                }
-                4 => {
-                    // SAVE_NONVOL
-                    if i + 1 < count_codes && active {
-                        let off = u64::from(u16::from_le_bytes([
-                            codes[(i + 1) * 2],
-                            codes[(i + 1) * 2 + 1],
-                        ])) * 8;
-                        // SAFETY: `ctx.rsp + off` points to the saved register slot on the guest stack.
-                        let val = unsafe { ((ctx.rsp + off) as *const u64).read_unaligned() };
-                        ctx.set_gpr(op_info, val);
-                    }
-                    i += 2;
-                }
-                5 => {
-                    // SAVE_NONVOL_FAR
-                    if i + 2 < count_codes && active {
-                        let off = u64::from(u32::from_le_bytes([
-                            codes[(i + 1) * 2],
-                            codes[(i + 1) * 2 + 1],
-                            codes[(i + 2) * 2],
-                            codes[(i + 2) * 2 + 1],
-                        ]));
-                        // SAFETY: `ctx.rsp + off` points to the saved register slot on the guest stack.
-                        let val = unsafe { ((ctx.rsp + off) as *const u64).read_unaligned() };
-                        ctx.set_gpr(op_info, val);
-                    }
-                    i += 3;
-                }
-                6 => i += 1, // EPILOG (v2)
-                8 => i += 2, // SAVE_XMM128
-                9 => i += 3, // SAVE_XMM128_FAR
-                10 => {
-                    // PUSH_MACHFRAME
-                    if active {
-                        let skip = if op_info != 0 { 8u64 } else { 0 };
-                        // SAFETY: Machine frame on guest stack holds saved RIP and RSP.
-                        let mach_rip = unsafe { ((ctx.rsp + skip) as *const u64).read_unaligned() };
-                        // SAFETY: Machine frame on guest stack holds saved RSP at +24.
-                        let mach_rsp =
-                            unsafe { ((ctx.rsp + skip + 24) as *const u64).read_unaligned() };
-                        ctx.rip = mach_rip;
-                        ctx.rsp = mach_rsp;
-                        return (establisher_frame, handler_va, handler_data_va);
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
+            let (consumed, mach_done) =
+                // SAFETY: `codes` is within mapped `UNWIND_INFO` bounds and `ctx.rsp` is guest stack.
+                unsafe { apply_unwind_op(codes, i, count_codes, prolog_off_now, frame_reg, frame_off, ctx) };
+            if mach_done {
+                return (establisher_frame, handler_va, handler_data_va);
             }
+            i += consumed;
         }
 
         let tail_off = 4 + aligned_codes;
@@ -418,6 +322,106 @@ pub unsafe fn virtual_unwind(
     ctx.rip = ret_ip;
 
     (establisher_frame, handler_va, handler_data_va)
+}
+
+unsafe fn apply_unwind_op(
+    codes: &[u8],
+    i: usize,
+    count_codes: usize,
+    prolog_off_now: u64,
+    frame_reg: u8,
+    frame_off: u64,
+    ctx: &mut WinContext,
+) -> (usize, bool) {
+    let code_off = u64::from(codes[i * 2]);
+    let op_byte = codes[i * 2 + 1];
+    let op_code = op_byte & 0x0F;
+    let op_info = op_byte >> 4;
+    let active = prolog_off_now >= code_off;
+    match op_code {
+        0 => {
+            if active {
+                // SAFETY: `ctx.rsp` points to the saved register slot on the guest stack.
+                let val = unsafe { (ctx.rsp as *const u64).read_unaligned() };
+                ctx.set_gpr(op_info, val);
+                ctx.rsp = ctx.rsp.wrapping_add(8);
+            }
+            (1, false)
+        }
+        1 if op_info == 0 => {
+            if i + 1 < count_codes && active {
+                let sz = u64::from(u16::from_le_bytes([
+                    codes[(i + 1) * 2],
+                    codes[(i + 1) * 2 + 1],
+                ])) * 8;
+                ctx.rsp = ctx.rsp.wrapping_add(sz);
+            }
+            (2, false)
+        }
+        1 => {
+            if i + 2 < count_codes && active {
+                let sz = u64::from(u32::from_le_bytes([
+                    codes[(i + 1) * 2],
+                    codes[(i + 1) * 2 + 1],
+                    codes[(i + 2) * 2],
+                    codes[(i + 2) * 2 + 1],
+                ]));
+                ctx.rsp = ctx.rsp.wrapping_add(sz);
+            }
+            (3, false)
+        }
+        2 => {
+            if active {
+                ctx.rsp = ctx.rsp.wrapping_add(u64::from(op_info) * 8 + 8);
+            }
+            (1, false)
+        }
+        3 => {
+            if active && frame_reg != 0 {
+                ctx.rsp = ctx.gpr(frame_reg).saturating_sub(frame_off);
+            }
+            (1, false)
+        }
+        4 => {
+            if i + 1 < count_codes && active {
+                let off = u64::from(u16::from_le_bytes([
+                    codes[(i + 1) * 2],
+                    codes[(i + 1) * 2 + 1],
+                ])) * 8;
+                // SAFETY: `ctx.rsp + off` points to the saved register slot on the guest stack.
+                let val = unsafe { ((ctx.rsp + off) as *const u64).read_unaligned() };
+                ctx.set_gpr(op_info, val);
+            }
+            (2, false)
+        }
+        5 => {
+            if i + 2 < count_codes && active {
+                let off = u64::from(u32::from_le_bytes([
+                    codes[(i + 1) * 2],
+                    codes[(i + 1) * 2 + 1],
+                    codes[(i + 2) * 2],
+                    codes[(i + 2) * 2 + 1],
+                ]));
+                // SAFETY: `ctx.rsp + off` points to the saved register slot on the guest stack.
+                let val = unsafe { ((ctx.rsp + off) as *const u64).read_unaligned() };
+                ctx.set_gpr(op_info, val);
+            }
+            (3, false)
+        }
+        8 => (2, false),
+        9 => (3, false),
+        10 if active => {
+            let skip = if op_info != 0 { 8u64 } else { 0 };
+            // SAFETY: Machine frame on guest stack holds saved RIP and RSP.
+            let mach_rip = unsafe { ((ctx.rsp + skip) as *const u64).read_unaligned() };
+            // SAFETY: Machine frame on guest stack holds saved RSP at +24.
+            let mach_rsp = unsafe { ((ctx.rsp + skip + 24) as *const u64).read_unaligned() };
+            ctx.rip = mach_rip;
+            ctx.rsp = mach_rsp;
+            (1, true)
+        }
+        _ => (1, false),
+    }
 }
 
 /// Resume execution directly into a `WinContext` (never returns).
@@ -572,7 +576,11 @@ extern "C" fn raise_exception_with_ctx(
 }
 
 /// Perform `RtlUnwindEx`: run intermediate unwind handlers up to `target_frame`, then resume at `target_ip`.
-pub extern "win64" fn rtl_unwind_ex(
+///
+/// # Safety
+/// Non-null `exception_record` and `context_record` pointers must be valid, aligned structs,
+/// and `target_ip` (if non-zero) must be executable guest code.
+pub unsafe extern "win64" fn rtl_unwind_ex(
     target_frame: u64,
     target_ip: u64,
     exception_record: *mut ExceptionRecord,
@@ -675,7 +683,10 @@ pub extern "win64" fn rtl_unwind_ex(
 }
 
 /// `ntdll!RtlUnwind` (calls `RtlUnwindEx` with `ContextRecord = NULL`).
-pub extern "win64" fn rtl_unwind(
+///
+/// # Safety
+/// Non-null `exception_record` must point to a valid [`ExceptionRecord`], and `target_ip` must be executable.
+pub unsafe extern "win64" fn rtl_unwind(
     target_frame: u64,
     target_ip: u64,
     exception_record: *mut ExceptionRecord,
@@ -687,14 +698,17 @@ pub extern "win64" fn rtl_unwind(
     unsafe {
         capture_context(&mut ctx);
     }
-    rtl_unwind_ex(
-        target_frame,
-        target_ip,
-        exception_record,
-        return_value,
-        &raw mut ctx,
-        0,
-    )
+    // SAFETY: Caller guarantees valid `exception_record` and `target_ip`.
+    unsafe {
+        rtl_unwind_ex(
+            target_frame,
+            target_ip,
+            exception_record,
+            return_value,
+            &raw mut ctx,
+            0,
+        )
+    }
 }
 
 /// Dispatch an exception record + context through `.pdata` frames (signal-safe, no heap allocation).
@@ -754,7 +768,10 @@ pub fn dispatch_exception(rec: &mut ExceptionRecord, ctx: &mut WinContext) -> bo
 }
 
 /// Builtin `__C_specific_handler` for MSVC `-fms-extensions` `__try/__except/__finally`.
-pub extern "win64" fn c_specific_handler(
+///
+/// # Safety
+/// Non-null pointers must refer to valid Windows SEH `EXCEPTION_RECORD`, `CONTEXT`, and `DISPATCHER_CONTEXT` structs.
+pub unsafe extern "win64" fn c_specific_handler(
     exception_record: *mut ExceptionRecord,
     establisher_frame: u64,
     context_record: *mut WinContext,
@@ -797,14 +814,17 @@ pub extern "win64" fn c_specific_handler(
                 };
                 if decision > 0 {
                     let target_va = disp.image_base + u64::from(target);
-                    rtl_unwind_ex(
-                        establisher_frame,
-                        target_va,
-                        rec,
-                        u64::from(rec.exception_code),
-                        context_record,
-                        0,
-                    );
+                    // SAFETY: `establisher_frame`, `target_va`, `rec`, and `context_record` are validated SEH targets.
+                    unsafe {
+                        rtl_unwind_ex(
+                            establisher_frame,
+                            target_va,
+                            rec,
+                            u64::from(rec.exception_code),
+                            context_record,
+                            0,
+                        );
+                    }
                 } else if decision < 0 {
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }

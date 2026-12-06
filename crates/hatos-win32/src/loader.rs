@@ -115,7 +115,7 @@ pub fn load_pe_path(
 ) -> Result<LoadedModule, LoadError> {
     let file_name = path
         .file_name()
-        .and_then(|n| n.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("module.exe")
         .to_string();
 
@@ -186,31 +186,7 @@ pub fn load_pe_bytes(
 
     // Apply base relocations if mapped away from preferred ImageBase
     let delta = i128::from(base) - i128::from(pe.optional.image_base);
-    if delta != 0 {
-        for reloc in pe.relocations()? {
-            let slot_addr = base + u64::from(reloc.rva);
-            match reloc.kind {
-                RelocType::Dir64 => {
-                    // SAFETY: `reloc.rva < SizeOfImage` validated by `PeImage::parse`.
-                    unsafe {
-                        let p = slot_addr as *mut u64;
-                        let old = i128::from(p.read_unaligned());
-                        p.write_unaligned((old + delta) as u64);
-                    }
-                }
-                RelocType::HighLow => {
-                    // SAFETY: `reloc.rva < SizeOfImage` validated by `PeImage::parse`.
-                    unsafe {
-                        let p = slot_addr as *mut u32;
-                        let old = i128::from(p.read_unaligned());
-                        p.write_unaligned((old + delta) as u32);
-                    }
-                }
-                RelocType::Absolute => {}
-                RelocType::High | RelocType::Low | RelocType::ArmMov32 | RelocType::Other(_) => {}
-            }
-        }
-    }
+    apply_relocations(&pe, base, delta)?;
 
     // Resolve standard imports + delay-load imports
     for desc in pe.imports()? {
@@ -240,24 +216,7 @@ pub fn load_pe_bytes(
     );
 
     // Collect exports
-    let mut exports_by_name = HashMap::new();
-    let mut exports_by_ord = HashMap::new();
-    if let Some(exp_dir) = pe.exports()? {
-        for sym in exp_dir.exports {
-            let resolved_va = match sym.target {
-                ExportTarget::Rva(rva) => base + u64::from(rva),
-                ExportTarget::Forwarder(fwd) => {
-                    resolve_forwarder(plat, env, &fwd, search_dirs).unwrap_or(0)
-                }
-            };
-            if resolved_va != 0 {
-                exports_by_ord.insert(sym.ordinal, resolved_va);
-                if let Some(name) = sym.name {
-                    exports_by_name.insert(name, resolved_va);
-                }
-            }
-        }
-    }
+    let (exports_by_name, exports_by_ord) = collect_exports(&pe, plat, env, base, search_dirs)?;
 
     let entry_point = if pe.optional.address_of_entry_point != 0 {
         base + u64::from(pe.optional.address_of_entry_point)
@@ -526,4 +485,67 @@ fn locate_dll_on_disk(dll_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf
 
 const fn align_up(val: usize, align: usize) -> usize {
     (val + align - 1) & !(align - 1)
+}
+
+fn apply_relocations(pe: &PeImage<'_>, base: u64, delta: i128) -> Result<(), LoadError> {
+    if delta == 0 {
+        return Ok(());
+    }
+    for reloc in pe.relocations()? {
+        let slot_addr = base + u64::from(reloc.rva);
+        match reloc.kind {
+            RelocType::Dir64 => {
+                // SAFETY: `reloc.rva < SizeOfImage` validated by `PeImage::parse`.
+                unsafe {
+                    let p = slot_addr as *mut u64;
+                    let old = i128::from(p.read_unaligned());
+                    p.write_unaligned((old + delta) as u64);
+                }
+            }
+            RelocType::HighLow => {
+                // SAFETY: `reloc.rva < SizeOfImage` validated by `PeImage::parse`.
+                unsafe {
+                    let p = slot_addr as *mut u32;
+                    let old = i128::from(p.read_unaligned());
+                    p.write_unaligned((old + delta) as u32);
+                }
+            }
+            RelocType::Absolute
+            | RelocType::High
+            | RelocType::Low
+            | RelocType::ArmMov32
+            | RelocType::Other(_) => {}
+        }
+    }
+    Ok(())
+}
+
+type ExportMaps = (HashMap<String, u64>, HashMap<u32, u64>);
+
+fn collect_exports(
+    pe: &PeImage<'_>,
+    plat: &dyn Platform,
+    env: &mut ProcessEnvBlock,
+    base: u64,
+    search_dirs: &[PathBuf],
+) -> Result<ExportMaps, LoadError> {
+    let mut exports_by_name = HashMap::new();
+    let mut exports_by_ord = HashMap::new();
+    if let Some(exp_dir) = pe.exports()? {
+        for sym in exp_dir.exports {
+            let resolved_va = match sym.target {
+                ExportTarget::Rva(rva) => base + u64::from(rva),
+                ExportTarget::Forwarder(fwd) => {
+                    resolve_forwarder(plat, env, &fwd, search_dirs).unwrap_or(0)
+                }
+            };
+            if resolved_va != 0 {
+                exports_by_ord.insert(sym.ordinal, resolved_va);
+                if let Some(name) = sym.name {
+                    exports_by_name.insert(name, resolved_va);
+                }
+            }
+        }
+    }
+    Ok((exports_by_name, exports_by_ord))
 }

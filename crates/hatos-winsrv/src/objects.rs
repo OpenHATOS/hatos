@@ -326,34 +326,8 @@ impl ServerState {
                 obj_ids.push(id);
             }
 
-            if wait_all {
-                let all_ready = obj_ids.iter().all(|id| is_signaled(&st.objects, *id, tid));
-                if all_ready {
-                    let mut any_abandoned = false;
-                    for id in obj_ids {
-                        if acquire_object(&mut st.objects, id, tid) {
-                            any_abandoned = true;
-                        }
-                    }
-                    let status = if any_abandoned {
-                        WaitStatus::Abandoned
-                    } else {
-                        WaitStatus::Signaled
-                    };
-                    return Response::Wait(status, 0);
-                }
-            } else {
-                for (idx, id) in obj_ids.into_iter().enumerate() {
-                    if is_signaled(&st.objects, id, tid) {
-                        let abandoned = acquire_object(&mut st.objects, id, tid);
-                        let status = if abandoned {
-                            WaitStatus::Abandoned
-                        } else {
-                            WaitStatus::Signaled
-                        };
-                        return Response::Wait(status, u32::try_from(idx).unwrap_or(0));
-                    }
-                }
+            if let Some(resp) = try_satisfy_wait(&mut st.objects, &obj_ids, wait_all, tid) {
+                return resp;
             }
 
             if let Some(dl) = deadline {
@@ -553,4 +527,39 @@ fn acquire_object(objects: &mut HashMap<u64, ObjectEntry>, id: u64, tid: u32) ->
         }
         KernelObject::RegKey { .. } => false,
     }
+}
+
+fn try_satisfy_wait(
+    objects: &mut HashMap<u64, ObjectEntry>,
+    obj_ids: &[u64],
+    wait_all: bool,
+    tid: u32,
+) -> Option<Response> {
+    if wait_all {
+        if !obj_ids.iter().all(|id| is_signaled(objects, *id, tid)) {
+            return None;
+        }
+        let any_abandoned = obj_ids
+            .iter()
+            .fold(false, |acc, &id| acc | acquire_object(objects, id, tid));
+        let status = if any_abandoned {
+            WaitStatus::Abandoned
+        } else {
+            WaitStatus::Signaled
+        };
+        return Some(Response::Wait(status, 0));
+    }
+
+    for (idx, &id) in obj_ids.iter().enumerate() {
+        if is_signaled(objects, id, tid) {
+            let abandoned = acquire_object(objects, id, tid);
+            let status = if abandoned {
+                WaitStatus::Abandoned
+            } else {
+                WaitStatus::Signaled
+            };
+            return Some(Response::Wait(status, u32::try_from(idx).unwrap_or(0)));
+        }
+    }
+    None
 }
