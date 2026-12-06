@@ -132,7 +132,7 @@ just run            # Build and start the headless serial shell
 just boot           # Start headless QEMU from the existing SD image
 just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
 just check-licenses # Check dependency licence policy and fixtures
-just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
+just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
 
 `just build`, `just run` and `just gui` preserve the SD image's data partition.

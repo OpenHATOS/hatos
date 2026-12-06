@@ -476,7 +476,8 @@ include:
   `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
   caller is at the root of an attached mount. It moves tasks referring to
   the old namespace root to the new one, then the caller can detach the old
-  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  root with `umount2(".", MNT_DETACH)`. `chroot` and other unimplemented syscalls
+  return `-ENOSYS` without per-call UART logging.
   `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
   expose the live topology. `readlink /proc/<pid>/root` reports the task's
   root. The QEMU mount smoke exercises the switch using tmpfs, and the ext4
@@ -568,7 +569,8 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
                             # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
-just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-enosys       # verify 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-kernel      # run smoke-rust-enosys + Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
 just smoke-rust-sd          # verify Rust ext4 data persistence in QEMU

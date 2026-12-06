@@ -288,8 +288,12 @@ smoke-boot: build-boot
 boot-rust-kernel:
     HATOS_KERNEL=rust just boot
 
+# Verify 1000 repeated unimplemented syscalls return ENOSYS without per-call UART log lines.
+smoke-rust-enosys: build-rust-kernel
+    python3 scripts/smoke-rust-enosys.py
+
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: build-rust-kernel
+smoke-rust-kernel: smoke-rust-enosys
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.
