@@ -51,6 +51,7 @@ mod bare_metal {
         fs::{
             is_valid_load_range, list_partitions, parse_load_args, read_ext4_file, read_fat_file,
         },
+        hbt::{CHUNK_SIZE, HbtLoadHeader, SYNC_MAGIC, verify_payload},
         image::{ARM64_IMAGE_HEADER_SIZE, Arm64ImageHeader},
         mem::{
             AccessWidth, BOOTLOADER_RESERVED_END, BOOTLOADER_RESERVED_START, RAM_END, parse_md,
@@ -346,6 +347,12 @@ mod bare_metal {
             self.write_reg(UART_FBRD, 3);
             self.write_reg(UART_LCRH, LCRH_FEN | LCRH_WLEN_8);
             self.write_reg(UART_CR, CR_UARTEN | CR_TXE | CR_RXE);
+        }
+
+        fn write_raw(&self, bytes: &[u8]) {
+            for &b in bytes {
+                self.putc(b);
+            }
         }
 
         fn putc(&self, byte: u8) {
@@ -1062,6 +1069,63 @@ mod bare_metal {
         exec_booti(ctx, &[&k_str, "-", &fdt_str]);
     }
 
+    fn exec_loadhbt(ctx: &mut BootCtx<'_>) {
+        let _ = writeln!(ctx.uart, "loadhbt: waiting for HBT1 sync...");
+        let mut matched = 0usize;
+        while matched < SYNC_MAGIC.len() {
+            let b = ctx.uart.getc();
+            if b == SYNC_MAGIC[matched] {
+                matched += 1;
+            } else {
+                matched = usize::from(b == SYNC_MAGIC[0]);
+            }
+        }
+        ctx.uart.write_raw(b"OK\n");
+
+        let cmd = ctx.uart.getc();
+        if cmd != b'L' {
+            ctx.uart.write_raw(b"NO\n");
+            return;
+        }
+        let mut raw_hdr = [0u8; 16];
+        for slot in &mut raw_hdr {
+            *slot = ctx.uart.getc();
+        }
+        let hdr = HbtLoadHeader::from_le_bytes(&raw_hdr);
+        if !hdr.is_valid() {
+            ctx.uart.write_raw(b"NO\n");
+            return;
+        }
+        let Ok(base) = usize::try_from(hdr.addr) else {
+            ctx.uart.write_raw(b"NO\n");
+            return;
+        };
+        ctx.uart.write_raw(b"OK\n");
+
+        let total = hdr.len as usize;
+        // SAFETY: `hdr.is_valid()` verified `addr..addr+len` lies in RAM outside `hatos-boot`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, total) };
+        let mut offset = 0;
+        while offset < total {
+            let chunk = (total - offset).min(CHUNK_SIZE);
+            for slot in &mut dst[offset..offset + chunk] {
+                *slot = ctx.uart.getc();
+            }
+            offset += chunk;
+            ctx.uart.putc(b'K');
+        }
+
+        let (ok, actual_crc) = verify_payload(hdr, dst);
+        if ok {
+            ctx.uart.write_raw(b"OK\n");
+            let hex_size = format!("{total:x}");
+            let _ = ctx.env_state.env.set("filesize", &hex_size);
+        } else {
+            ctx.uart.write_raw(b"ER\n");
+        }
+        ctx.uart.write_raw(&actual_crc.to_le_bytes());
+    }
+
     fn exec_bootm(ctx: &mut BootCtx<'_>, args: &[&str]) {
         if args.is_empty() || args.len() > 2 {
             let _ = writeln!(ctx.uart, "usage: bootm <fit_addr> [config]");
@@ -1330,6 +1394,7 @@ mod bare_metal {
                     BuiltinCmd::Fdt,
                     BuiltinCmd::Md,
                     BuiltinCmd::Mw,
+                    BuiltinCmd::Loadhbt,
                     BuiltinCmd::Reset,
                 ] {
                     let _ = writeln!(ctx.uart, "  {}", cmd.summary());
@@ -1375,6 +1440,7 @@ mod bare_metal {
             Some(BuiltinCmd::FatLoad) => exec_fs_load(ctx, &args[1..count], false),
             Some(BuiltinCmd::Md) => exec_md(ctx.uart, args[0], &args[1..count]),
             Some(BuiltinCmd::Mw) => exec_mw(ctx.uart, args[0], &args[1..count]),
+            Some(BuiltinCmd::Loadhbt) => exec_loadhbt(ctx),
             Some(BuiltinCmd::Reset) => {
                 let _ = writeln!(ctx.uart, "resetting...");
                 reset_board(ctx.pm_base);

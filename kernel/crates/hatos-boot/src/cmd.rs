@@ -50,6 +50,8 @@ pub enum BuiltinCmd {
     Md,
     /// Write memory words (`mw[.b|.w|.l|.q] <addr> <val> [count]`).
     Mw,
+    /// Load a binary over PL011 UART using the `HBT1` framed CRC32 protocol (`loadhbt`).
+    Loadhbt,
     /// Reset the board via BCM2837 PM watchdog.
     Reset,
 }
@@ -77,6 +79,7 @@ impl BuiltinCmd {
             "fdt" => Some(Self::Fdt),
             "md" | "md.b" | "md.w" | "md.l" | "md.q" => Some(Self::Md),
             "mw" | "mw.b" | "mw.w" | "mw.l" | "mw.q" => Some(Self::Mw),
+            "loadhbt" => Some(Self::Loadhbt),
             "reset" => Some(Self::Reset),
             _ => None,
         }
@@ -104,6 +107,7 @@ impl BuiltinCmd {
             Self::Fdt => "fdt       - inspect or patch Flattened Device Tree",
             Self::Md => "md        - memory display",
             Self::Mw => "mw        - memory write",
+            Self::Loadhbt => "loadhbt   - receive HBT1 CRC32 binary over PL011 UART",
             Self::Reset => "reset     - reset the CPU via PM watchdog",
         }
     }

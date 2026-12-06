@@ -20,6 +20,7 @@ pub mod env;
 pub mod fdt_edit;
 pub mod fit;
 pub mod fs;
+pub mod hbt;
 pub mod image;
 pub mod mem;
 pub mod mmc_env;

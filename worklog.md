@@ -2593,3 +2593,8 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Implemented `fit.rs` using TDD: zero-dependency, zero-`unsafe` FIPS 180-4 SHA-256 (verified against NIST vectors) and U-Boot FIT (`.itb`) parser (`verify_fit_image`) with constant-time `hash-1` SHA-256 verification.
 - Added `bootm <fit_addr> [config]` to `cmd.rs` and `main.rs`, verifying SHA-256 before copying the kernel to its load address and handing off via `booti`.
 - Extended `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to compile real `kernel.itb` and 1-bit-tampered `tampered.itb` FIT images with `dtc`: verified QEMU rejects `tampered.itb` (`HashMismatch`) and boots `kernel.itb` (`bootm: FIT sha256 verified` -> `BOOTI-OK`).
+
+### 2026-12-06 — `hatos-boot` Phase 6: `HBT1` UART recovery (`loadhbt`) and architecture docs
+
+- Added `hbt.rs` using TDD (`SYNC_MAGIC = b"HBT1"`, `HbtLoadHeader::from_le_bytes`, RAM/bootloader bounds validation, IEEE CRC32 payload verification) and wired `loadhbt` into `hatos-boot` (`cmd.rs`, `main.rs`) for framed CRC32 UART binary uploads.
+- Updated `docs/architecture.md` and `docs/superpowers/plans/2026-12-05-hatos-boot-uboot-rust.md` to reflect all implemented subsystems (Phases 0–6).

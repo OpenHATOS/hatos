@@ -32,7 +32,7 @@
 | `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/main.rs` (`booti`, `go`, `dc cvac` clean, MMU/D-cache off, `ic iallu`, `x0 = dtb_pa`) | Phase 3 done |
 | `common/autoboot.c` | `src/autoboot.rs` + `src/main.rs` (`bootdelay` countdown, `bootcmd` / A/B `boot`, serial recovery on invalid MMC env) | Phase 4 done |
 | `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` + `bootm` (FIT `.itb` parser + pure-Rust FIPS 180-4 SHA-256 verification) | Phase 5 done |
-| `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/net.rs` (`smoltcp` over SMSC9514 / CDC-ECM) + `HBT1` UART upload | Phase 6 |
+| `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/hbt.rs` (`HBT1` UART recovery `loadhbt`); optional `smoltcp` netboot / HDMI splash deferred | Phase 6 (`loadhbt` done) |
 | `drivers/video/`, `drivers/usb/host/dwc2.c` | HDMI framebuffer boot splash + USB keyboard autoboot interrupt | Phase 6 |
 
 ---
@@ -155,12 +155,11 @@
 
 ---
 
-### Phase 6 — Extended U-Boot Parity (UART Chainload, Network Boot, Display/USB)
-**Goal:** Optional capabilities to retire `hatos-uartboot` and support headless/interactive recovery over network or HDMI.
+### Phase 6 — Built-in `HBT1` UART Recovery (`loadhbt`) & Extended Parity
+**Goal:** Allow `hatos-boot` to receive CRC32-verified UART uploads directly, with optional future network/display extensions tracked separately.
 
-- [ ] **Built-in `HBT1` UART recovery** (`loadhbt` command): absorb `hatos-uartboot`'s framed CRC32 + dynamic baud-rate protocol so a single `hatos-boot` binary serves both production SD boot and bench UART deploys (`just deploy-pi3`).
-- [ ] **Network boot (`dhcp`, `tftpboot`, `ping`)**: reuse `smoltcp` (already in `kernel/Cargo.toml`) over DWC2 + SMSC9514 (Pi 3 B) / CDC-ECM (QEMU) for PXE/TFTP kernel fetching.
-- [ ] **HDMI boot splash & USB HID keyboard**: reuse VideoCore Property Mailbox framebuffer init to show a minimal boot status banner and allow USB keyboard autoboot interruption on physical Pi 3 B.
+- [x] **Built-in `HBT1` UART recovery** (`src/hbt.rs`, `loadhbt` command): implements `hatos-uartboot`'s `HBT1` framed CRC32 load protocol (`SYNC_MAGIC`, 16-byte header validation, 4 KiB chunk `K` ACKs, IEEE CRC32 check, and `$filesize` update) with host unit tests.
+- [ ] **Optional future extensions** (not required for HATOS A/B SD boot): `smoltcp` DHCP/TFTP netboot (`dhcp`, `tftpboot`, `ping`) and HDMI framebuffer boot splash + USB HID keyboard interrupt.
 
 ---
 
