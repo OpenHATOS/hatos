@@ -44,6 +44,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-sdroot-preflight` | Yes | Checks the recovery console after the selected kernel refuses a malformed SD root |
 | `just smoke-sdroot-interchange` | Yes (both kernels) | Checks Rust replay of a Linux-volume revoke and Linux replay of an outstanding Rust commit |
 | `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
+| `just smoke-rust-update-nodes` | Yes | Checks `/dev/watchdog`, inactive-slot writes with running-slot refusal, and `/dev/hatos-bootenv` in a QEMU guest |
 | `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
 | `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |

@@ -84,6 +84,23 @@ identity and authorized keys on the device, using
 [`/etc/local/ssh`](networking-ssh.md#rust-ssh-server-and-keys). Published
 images must omit build-host SSH credentials and telemetry private keys.
 
+## Kernel interfaces for the update tooling
+
+The Rust kernel provides these interfaces for `hatosctl` (track K of #93).
+They are tested in QEMU by `just smoke-rust-update-nodes`; the real watchdog
+countdown and reset are not yet tested on hardware.
+
+| Node | Access | Contract |
+| --- | --- | --- |
+| `/dev/watchdog` | root | Read: `armed=<0\|1> remaining_ms=<N>\n`. Write any bytes: keep alive and restart the confirmation window. Write `V` or `V\n`: disarm (confirm). Unarmed boots: always `armed=0`, writes are no-ops. |
+| `/dev/mmcblk0p2`, `p3` | root | Open `O_WRONLY` or `O_RDWR` only for the slot that is not running and not mounted; otherwise `EBUSY`. One writer at a time. Writes stay inside the partition; a crossing write fails with `ENOSPC` and writes nothing. `write` completes in full or fails. `fsync` flushes the card. |
+| `/dev/mmcblk0p1`, `p4`, `/dev/mmcblk0` | root | Read only; write opens fail with `EACCES`. |
+| `/dev/hatos-bootenv` | root | 32768 bytes: offset `0..16384` is env copy 0 (card `0x20000`), `16384..32768` is copy 1 (card `0x80000`). Read, write, `lseek`, `fsync`. |
+
+The running slot comes from `hatos.root=LABEL=hatos-root-<a|b>` on the kernel
+command line. The confirmation window comes from `hatos.confirm_window=SECS`
+(default 120, maximum 600).
+
 ## Acceptance checks
 
 - On QEMU, exercise valid updates, an interrupted transfer, a corrupt or
