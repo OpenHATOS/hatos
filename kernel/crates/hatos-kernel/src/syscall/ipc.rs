@@ -1,4 +1,4 @@
-//! IPC and networking system calls (`pipe2`, `AF_UNIX`, `AF_INET`, `ppoll`).
+//! IPC and networking system calls (`pipe2`, `AF_UNIX`, `AF_INET`, `ppoll`, `pselect6`).
 
 use crate::{
     arch::uaccess,
@@ -7,12 +7,18 @@ use crate::{
     net::InetSocket,
     sched,
     sync::{IrqSpinLock, SpinLock},
-    vfs::{self, FileObject, OpenFile},
+    vfs::{self, FdTable, FileObject, OpenFile},
 };
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use kernel_core::{
     abi::{
-        CMsgHdr, EpollEvent, IoVec, MsgHdr, UCred, epoll, errno, eventfd, open_flags, poll, sock,
+        CMsgHdr, EpollEvent, IoVec, MsgHdr, Timespec, UCred, epoll, errno, eventfd, open_flags,
+        poll, sock,
+    },
+    select::{
+        FD_SET_WORDS, PselectSigmaskArg, SelectSets, SelectTimeout, decode_fd_set, encode_fd_set,
+        evaluate_sets, fd_set_bytes, parse_timeout, remaining_timeout, validate_nfds,
+        validate_open_fds, validate_sigmask_arg,
     },
     vfs::normalize_path,
 };
@@ -948,6 +954,236 @@ pub fn sys_shutdown(fd: u64) -> i64 {
     0
 }
 
+fn poll_open_fd(fd_table: &Arc<IrqSpinLock<FdTable>>, fd: i32, events: i16) -> Option<i16> {
+    let guard = fd_table.lock();
+    let entry = guard.get(fd)?;
+    Some(vfs::poll_file(&entry.file, events))
+}
+
+struct SavedSigmaskGuard {
+    active: bool,
+}
+
+impl SavedSigmaskGuard {
+    fn install(mask: Option<u64>) -> Self {
+        if let Some(new_mask) = mask {
+            sched::set_temporary_sigmask(new_mask);
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+
+    fn disarm_for_signal_delivery(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SavedSigmaskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            sched::restore_saved_sigmask();
+        }
+    }
+}
+
+fn read_pselect_sigmask_arg(sigmask_va: u64) -> Result<Option<PselectSigmaskArg>, i64> {
+    if sigmask_va == 0 {
+        return Ok(None);
+    }
+    Ok(Some(uaccess::read_pod::<PselectSigmaskArg>(sigmask_va)?))
+}
+
+fn read_pselect_user_sigmask(arg: Option<PselectSigmaskArg>) -> Result<Option<u64>, i64> {
+    let Some(arg) = arg else {
+        return Ok(None);
+    };
+    if !validate_sigmask_arg(arg)? {
+        return Ok(None);
+    }
+    let raw = uaccess::read_user_bytes::<8>(arg.ss_va)?;
+    Ok(Some(u64::from_le_bytes(raw)))
+}
+
+fn read_pselect_timeout(timeout_va: u64) -> Result<SelectTimeout, i64> {
+    if timeout_va == 0 {
+        return Ok(SelectTimeout::Infinite);
+    }
+    let raw = uaccess::read_user_bytes::<16>(timeout_va)?;
+    let ts = Timespec {
+        tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default()),
+        tv_nsec: i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()),
+    };
+    parse_timeout(ts, drivers::timer::uptime_ns())
+}
+
+fn write_pselect_timeout(timeout_va: u64, timeout: SelectTimeout) {
+    if timeout_va != 0
+        && let Some(rem) = remaining_timeout(timeout, drivers::timer::uptime_ns())
+    {
+        // Match Linux poll_select_finish: ignore EFAULT if userspace placed timespec in RO memory.
+        let _ = uaccess::write_pod(timeout_va, &rem);
+    }
+}
+
+fn read_fd_set(user_va: u64, nfds: usize) -> Result<[u64; FD_SET_WORDS], i64> {
+    let nbytes = fd_set_bytes(nfds);
+    if user_va == 0 || nbytes == 0 {
+        return Ok([0u64; FD_SET_WORDS]);
+    }
+    let mut buf = [0u8; FD_SET_WORDS * 8];
+    uaccess::copy_from_user(&mut buf[..nbytes], user_va)?;
+    Ok(decode_fd_set(&buf[..nbytes], nfds))
+}
+
+fn write_fd_sets(
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    nfds: usize,
+    sets: &SelectSets,
+) -> Result<(), i64> {
+    let nbytes = fd_set_bytes(nfds);
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; FD_SET_WORDS * 8];
+    for (va, words) in [
+        (readfds_va, &sets.read),
+        (writefds_va, &sets.write),
+        (exceptfds_va, &sets.except),
+    ] {
+        if va != 0 {
+            encode_fd_set(words, nfds, &mut buf[..nbytes]);
+            uaccess::copy_to_user(va, &buf[..nbytes])?;
+        }
+    }
+    Ok(())
+}
+
+fn pselect6_core(
+    nfds_raw: u64,
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    timeout: SelectTimeout,
+) -> i64 {
+    let nfds = match validate_nfds(nfds_raw) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+
+    let input_sets = SelectSets {
+        read: match read_fd_set(readfds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+        write: match read_fd_set(writefds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+        except: match read_fd_set(exceptfds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+    };
+
+    let Some(fd_table_arc) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+
+    {
+        let table = fd_table_arc.lock();
+        if let Err(e) = validate_open_fds(nfds, &input_sets, |fd| table.get(fd).is_some()) {
+            return e;
+        }
+    }
+
+    loop {
+        let (ready, out_sets) = match evaluate_sets(nfds, &input_sets, |fd, ev| {
+            poll_open_fd(&fd_table_arc, fd, ev)
+        }) {
+            Ok(res) => res,
+            Err(e) => return e,
+        };
+
+        if ready > 0 {
+            if let Err(e) = write_fd_sets(readfds_va, writefds_va, exceptfds_va, nfds, &out_sets) {
+                return e;
+            }
+            return i64::try_from(ready).unwrap_or(0);
+        }
+
+        sched::check_pending_signals();
+        if sched::has_interrupting_signal() {
+            return -errno::EINTR;
+        }
+
+        let timed_out = match timeout {
+            SelectTimeout::Zero => true,
+            SelectTimeout::Deadline(end) => drivers::timer::uptime_ns() >= end,
+            SelectTimeout::Infinite => false,
+        };
+        if timed_out {
+            if let Err(e) = write_fd_sets(
+                readfds_va,
+                writefds_va,
+                exceptfds_va,
+                nfds,
+                &SelectSets::default(),
+            ) {
+                return e;
+            }
+            return 0;
+        }
+
+        let chunk = match timeout {
+            SelectTimeout::Deadline(end) => {
+                let rem = end.saturating_sub(drivers::timer::uptime_ns());
+                if rem == 0 {
+                    continue;
+                }
+                rem.min(1_000_000)
+            }
+            SelectTimeout::Infinite => 1_000_000,
+            SelectTimeout::Zero => continue,
+        };
+        let _ = sched::sleep_interruptible_ns(chunk);
+    }
+}
+
+pub fn sys_pselect6(
+    nfds_raw: u64,
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    timeout_va: u64,
+    sigmask_va: u64,
+) -> i64 {
+    let sigmask_arg = match read_pselect_sigmask_arg(sigmask_va) {
+        Ok(arg) => arg,
+        Err(e) => return e,
+    };
+    let timeout = match read_pselect_timeout(timeout_va) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let temp_sigmask = match read_pselect_user_sigmask(sigmask_arg) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+
+    let mut sig_guard = SavedSigmaskGuard::install(temp_sigmask);
+    let ret = pselect6_core(nfds_raw, readfds_va, writefds_va, exceptfds_va, timeout);
+    if ret == -errno::EINTR {
+        sig_guard.disarm_for_signal_delivery();
+    } else {
+        drop(sig_guard);
+    }
+    write_pselect_timeout(timeout_va, timeout);
+    ret
+}
+
 pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
     let count = usize::try_from(nfds).unwrap_or(0).min(1024);
     let deadline = if timeout_va != 0 {
@@ -982,10 +1218,8 @@ pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
             let events = i16::from_le_bytes(raw[4..6].try_into().unwrap_or_default());
             let revents = if fd < 0 {
                 0
-            } else if let Some(entry) = fd_table_arc.lock().get(fd) {
-                vfs::poll_file(&entry.file, events)
             } else {
-                poll::POLLNVAL
+                poll_open_fd(&fd_table_arc, fd, events).unwrap_or(poll::POLLNVAL)
             };
             if revents != 0 {
                 ready += 1;

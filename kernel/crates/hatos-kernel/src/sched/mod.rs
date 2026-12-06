@@ -70,6 +70,8 @@ pub struct Task {
     /// Kernel-created signal frames awaiting `rt_sigreturn` (see `kernel_core::sigframe`).
     pub sig_frames: kernel_core::sigframe::SigFrameStack,
     pub sig_mask: u64,
+    /// Original signal mask saved during an atomic-sigmask wait (e.g. `pselect6`).
+    pub saved_sigmask: Option<u64>,
     pub sig_actions: Arc<IrqSpinLock<[KernelSigAction; 64]>>,
     pub clear_child_tid: u64,
     /// Set (under the scheduler lock) when another thread's group exit killed
@@ -383,6 +385,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: 0,
+        saved_sigmask: None,
         sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
         clear_child_tid: 0,
     });
@@ -530,6 +533,7 @@ pub fn clone_current(
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: parent_mask,
+        saved_sigmask: None,
         sig_actions: child_actions,
         clear_child_tid: if (flags & proc::CLONE_CHILD_CLEARTID) != 0 {
             child_tid_va
@@ -581,6 +585,7 @@ pub fn exec_current(
         task.exe_path = resolved_path;
         task.clear_child_tid = 0;
         task.sig_frames.clear();
+        task.saved_sigmask = None;
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {
@@ -909,6 +914,25 @@ pub fn rt_sigprocmask(how: u64, new_set: Option<u64>) -> Result<u64, i64> {
     .unwrap_or(Err(-errno::ESRCH))
 }
 
+/// Install a temporary signal mask for an atomic-sigmask syscall (`pselect6`),
+/// saving the caller's previous mask until [`restore_saved_sigmask`] or signal delivery.
+pub fn set_temporary_sigmask(new_mask: u64) {
+    let _ = with_current_mut(|task| {
+        kernel_core::select::install_temporary_sigmask(
+            &mut task.sig_mask,
+            &mut task.saved_sigmask,
+            new_mask,
+        );
+    });
+}
+
+/// Restore the signal mask saved by [`set_temporary_sigmask`], if still active.
+pub fn restore_saved_sigmask() {
+    let _ = with_current_mut(|task| {
+        kernel_core::select::restore_saved_sigmask(&mut task.sig_mask, &mut task.saved_sigmask);
+    });
+}
+
 /// Terminate the current task if an unmasked fatal signal with default action is pending.
 pub fn check_pending_signals() {
     let sig = with_current(|task| {
@@ -931,7 +955,15 @@ const fn is_default_ignored(sig: u32) -> bool {
 pub fn deliver_pending_signals(frame: &mut TrapFrame) {
     loop {
         let next = with_current_mut(|task| {
-            let sig = first_deliverable_signal(task)?;
+            let sig = if let Some(s) = first_deliverable_signal(task) {
+                s
+            } else {
+                kernel_core::select::restore_saved_sigmask(
+                    &mut task.sig_mask,
+                    &mut task.saved_sigmask,
+                );
+                first_deliverable_signal(task)?
+            };
             task.pending_signals &= !(1u64 << (sig - 1));
             let mut actions = task.sig_actions.lock();
             let act = actions[(sig - 1) as usize];
@@ -939,13 +971,17 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
                 actions[(sig - 1) as usize] = KernelSigAction::default();
             }
             drop(actions);
-            let old_mask = task.sig_mask;
-            if act.handler >= 2 {
-                task.sig_mask |= act.mask;
-                if (act.flags & signal::SA_NODEFER) == 0 {
-                    task.sig_mask |= 1u64 << (sig - 1);
-                }
-            }
+            let old_mask = if act.handler >= 2 {
+                kernel_core::select::deliver_handler_sigmask(
+                    &mut task.sig_mask,
+                    &mut task.saved_sigmask,
+                    sig,
+                    act.mask,
+                    (act.flags & signal::SA_NODEFER) != 0,
+                )
+            } else {
+                task.sig_mask
+            };
             Some((sig, act, old_mask))
         })
         .flatten();
@@ -1026,19 +1062,27 @@ pub fn sigreturn(frame: &mut TrapFrame) {
     frame.esr_el1 = esr;
     frame.far_el1 = far;
     let _ = with_current_mut(|task| {
-        task.sig_mask = uframe.saved_mask;
+        task.sig_mask = kernel_core::select::sanitize_sigreturn_mask(uframe.saved_mask);
     });
 }
 
 /// Yield the calling task back to the ready queue.
 pub fn yield_now() {
-    switch_out(TaskState::Ready);
+    let _ = switch_out_inner(TaskState::Ready, false);
 }
 
 /// Put the calling task to sleep for at least `duration_ns` nanoseconds.
 pub fn sleep_ns(duration_ns: u64) {
     let wake = drivers::timer::uptime_ns().saturating_add(duration_ns);
-    switch_out(TaskState::Sleeping(wake));
+    let _ = switch_out_inner(TaskState::Sleeping(wake), false);
+}
+
+/// Put the calling task to sleep for at most `duration_ns` nanoseconds, returning `true`
+/// immediately without sleeping if an interrupting signal is already pending.
+#[must_use]
+pub fn sleep_interruptible_ns(duration_ns: u64) -> bool {
+    let wake = drivers::timer::uptime_ns().saturating_add(duration_ns);
+    switch_out_inner(TaskState::Sleeping(wake), true)
 }
 
 /// Called from `handle_el0_irq` when a 100 Hz timer tick fires while in EL0.
@@ -1048,17 +1092,22 @@ pub fn on_timer_tick() {
     }
 }
 
-fn switch_out(next_state: TaskState) {
+fn switch_out_inner(next_state: TaskState, check_signals: bool) -> bool {
     let cpu_id = arch::cpu_id().min(MAX_CPUS - 1);
     let pid = CPU_SLOTS[cpu_id].current_pid.load(Ordering::Acquire);
     if pid == 0 {
-        return;
+        return false;
     }
 
     let (sched_ptr, saved_daif) = SCHEDULER.lock_raw();
     // SAFETY: We hold `SCHEDULER` exclusively via `lock_raw()`.
     let sched = unsafe { &mut *sched_ptr };
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        if check_signals && task_has_interrupting_signal(task) {
+            // SAFETY: Releasing lock before returning without sleeping.
+            unsafe { SCHEDULER.unlock_raw(saved_daif) };
+            return true;
+        }
         task.state = next_state;
         if next_state == TaskState::Ready {
             sched.ready.push_back(pid);
@@ -1067,7 +1116,7 @@ fn switch_out(next_state: TaskState) {
     } else {
         // SAFETY: Releasing lock before returning.
         unsafe { SCHEDULER.unlock_raw(saved_daif) };
-        return;
+        return false;
     };
 
     CPU_SLOTS[cpu_id]
@@ -1079,6 +1128,7 @@ fn switch_out(next_state: TaskState) {
         switch_context(old_ctx, sched_ctx);
     }
     sched_after_switch();
+    false
 }
 
 /// Release the `SCHEDULER` spinlock handed off across `switch_context`.

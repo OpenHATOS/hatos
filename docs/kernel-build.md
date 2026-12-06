@@ -177,7 +177,12 @@ include:
   plus `CLONE_THREAD` pthreads, `futex`, `CLOCK_SETTIME`/`CLOCK_REALTIME`,
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
   `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
-  `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
+  `waitid`, `uname`, `pselect6` ([#83](https://github.com/kerryhatcher/hatos/issues/83),
+  implementing `select`/`pselect` over the same `vfs::poll_file` readiness
+  helper as `ppoll`, with `FD_SETSIZE` bitsets, `poll_select_finish` remaining
+  timeout writeback, and atomic temporary signal masks whose `saved_sigmask` is
+  restored via `UserSignalFrame`/`rt_sigreturn` on `EINTR` or directly on
+  non-signal exits), and AArch64 user signal delivery (`rt_sigaction`/
   `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
   existing authorization at the same address; distinct addresses remain recorded
   regardless of stack order. At the 64-record limit, delivery of a distinct
@@ -198,7 +203,16 @@ include:
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded). `openat`
-  observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  observes the reported 1024 descriptor soft limit. `pselect6` enforces
+  `0 <= nfds <= FD_SETSIZE` (1024, matching `RLIMIT_NOFILE`) and returns `EINVAL`
+  above 1024. Upstream Linux instead clamps `nfds` to the process's open
+  descriptor table (`max_fds`). No current HATOS file object emits `POLLPRI`
+  for `exceptfds` (a descriptor closed concurrently after prevalidation may still
+  report `POLLNVAL` in `exceptfds`, matching Linux), waits wake on the 100 Hz
+  scheduler tick (~10 ms tick
+  granularity; ~1 ms sleep chunk), and the existing signal layer may treat some
+  default job-control stop/continue signals as fatal (tracked separately in
+  [#78](https://github.com/kerryhatcher/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
   blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
   initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization

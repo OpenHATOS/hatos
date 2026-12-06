@@ -23,6 +23,7 @@ pub mod pmap;
 pub mod procfs;
 pub mod retry;
 pub mod ring;
+pub mod select;
 pub mod sigframe;
 pub mod swap;
 pub mod thermal;
