@@ -48,9 +48,14 @@ Stop the guest before running an offline data filesystem check. Use
 `just sd-fsck-check` to inspect the data partition and `just sd-fsck` to
 repair it. The repair checks a copy and saves the preceding image so
 `just sd-fsck-rollback` can restore it. A later image build or `just sd-reset`
-retires any finished `.pre-fsck` backup to a unique retired file (preserving its
-bytes) so `just sd-fsck-rollback` cannot undo the newer build, while a
-subsequent `just sd-fsck` creates a new rollable backup.
+retires any finished `.pre-fsck` backup (including readable read-only backups,
+without changing their permissions) to a unique retired file (preserving its
+bytes and mode) so `just sd-fsck-rollback` cannot undo the newer build, while a
+subsequent `just sd-fsck` creates a new rollable backup; `just sd-fsck-rollback`
+still requires a writable `.pre-fsck`. Host tests verify read-only `.pre-fsck`
+retirement on local Linux ext4; the fallback requires exclusive `flock(2)` on a
+read-only descriptor and fails safely without modifying the image if the
+filesystem rejects that lock (for example, NFS lock emulation).
 
 ## Prepare a Pi 3 B image
 

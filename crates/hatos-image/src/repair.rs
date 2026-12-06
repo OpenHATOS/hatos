@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     invalid,
-    lock::{ImageLock, lock_image, lock_open_file, try_lock},
+    lock::{ImageLock, lock_image, lock_open_file, lock_open_file_readonly_retire, try_lock},
     mbr::{Partition, decode_mbr},
     probe::{VolumeState, probe_data},
     sparse::{ZeroMode, clone_file, copy_range, ranges_equal},
@@ -1205,6 +1205,16 @@ pub(crate) fn retired_backup_candidate(
     parent_of(canonical_image).join(format!("{}{suffix}", retired_short_prefix(image_name)))
 }
 
+/// Locking mode for [`open_and_lock_pre_fsck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreFsckLockMode {
+    /// Exclusive `F_OFD_SETLK` write lock on an `O_RDWR` descriptor (rollback).
+    ExclusiveWrite,
+    /// Exclusive write lock when writable, falling back on `PermissionDenied`
+    /// to `O_RDONLY` with shared `F_OFD_SETLK` read lock + exclusive `flock(2)`.
+    Retire,
+}
+
 /// Open and lock `pre_fsck` safely (`O_NOFOLLOW`, regular file, not an alias
 /// of `image_lock`). Returns `Ok(None)` when `pre_fsck` is absent or its name
 /// exceeds `NAME_MAX`.
@@ -1212,6 +1222,7 @@ pub(crate) fn open_and_lock_pre_fsck(
     canonical_image: &Path,
     pre_fsck: &Path,
     image_lock: &ImageLock,
+    mode: PreFsckLockMode,
 ) -> io::Result<Option<ImageLock>> {
     let sidecar_name_too_long = pre_fsck
         .file_name()
@@ -1223,41 +1234,59 @@ pub(crate) fn open_and_lock_pre_fsck(
             pre_fsck.display()
         ))
     };
+    let is_absent_err = |e: &io::Error| {
+        e.kind() == io::ErrorKind::NotFound
+            || (sidecar_name_too_long && e.raw_os_error() == Some(libc::ENAMETOOLONG))
+    };
     match fs::symlink_metadata(pre_fsck) {
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                || (sidecar_name_too_long && e.raw_os_error() == Some(libc::ENAMETOOLONG)) =>
-        {
-            return Ok(None);
-        }
+        Err(e) if is_absent_err(&e) => return Ok(None),
         Err(e) => return Err(e),
         Ok(lmeta) if !lmeta.file_type().is_file() => return Err(non_regular()),
         Ok(_) => {}
     }
-    let pre_file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(pre_fsck)
-    {
+    let open_pre = |write: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(pre_fsck)
+    };
+    let mut readonly_fallback = false;
+    let pre_file = match open_pre(true) {
         Ok(f) => f,
-        Err(e)
-            if e.kind() == io::ErrorKind::NotFound
-                || (sidecar_name_too_long && e.raw_os_error() == Some(libc::ENAMETOOLONG)) =>
-        {
-            return Ok(None);
-        }
+        Err(e) if is_absent_err(&e) => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(non_regular()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "HATOS image {} refused: rollback {} cannot be opened read-write for its exclusive lock ({e}); make it writable or move it aside first",
-                    canonical_image.display(),
-                    pre_fsck.display()
-                ),
-            ));
-        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match mode {
+            PreFsckLockMode::ExclusiveWrite => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "HATOS image {} refused: rollback {} cannot be opened read-write for its exclusive lock ({e}); make it writable or move it aside first",
+                        canonical_image.display(),
+                        pre_fsck.display()
+                    ),
+                ));
+            }
+            PreFsckLockMode::Retire => {
+                readonly_fallback = true;
+                match open_pre(false) {
+                    Ok(f) => f,
+                    Err(re) if is_absent_err(&re) => return Ok(None),
+                    Err(re) if re.raw_os_error() == Some(libc::ELOOP) => return Err(non_regular()),
+                    Err(re) if re.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "HATOS image {} refused: rollback {} cannot be opened for reading to retire it ({re}); make it readable or move it aside first",
+                                canonical_image.display(),
+                                pre_fsck.display()
+                            ),
+                        ));
+                    }
+                    Err(re) => return Err(re),
+                }
+            }
+        },
         Err(e) => return Err(e),
     };
     let pre_meta = pre_file.metadata()?;
@@ -1272,7 +1301,11 @@ pub(crate) fn open_and_lock_pre_fsck(
             pre_fsck.display()
         )));
     }
-    let pre_lock = lock_open_file(pre_file, pre_fsck)?;
+    let pre_lock = if readonly_fallback {
+        lock_open_file_readonly_retire(pre_file, pre_fsck)?
+    } else {
+        lock_open_file(pre_file, pre_fsck)?
+    };
     let lmeta_after = fs::symlink_metadata(pre_fsck)?;
     if !lmeta_after.file_type().is_file()
         || (lmeta_after.dev(), lmeta_after.ino()) != (pre_meta.dev(), pre_meta.ino())
@@ -1292,7 +1325,9 @@ fn rollback(
     held: &mut Option<ImageLock>,
     fs: &mut impl PublishFs,
 ) -> io::Result<RepairOutcome> {
-    let Some(pre_lock) = open_and_lock_pre_fsck(image, pre_fsck, lock)? else {
+    let Some(pre_lock) =
+        open_and_lock_pre_fsck(image, pre_fsck, lock, PreFsckLockMode::ExclusiveWrite)?
+    else {
         return Err(invalid(format!(
             "there is no rollback ({}); run just sd-fsck first",
             pre_fsck.display()
