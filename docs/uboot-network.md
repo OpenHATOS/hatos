@@ -14,7 +14,8 @@ segment. The host and Pi need addresses on the same subnet. This host example
 starts a temporary dnsmasq TFTP server on UDP port 69 with DNS disabled.
 Replace the address and the absolute export path with the ones on your bench.
 `sudo` supplies permission to bind the port. dnsmasq then runs as your
-user and serves files you own. The foreground server stops after 10 minutes.
+user and serves files you own. Run it in a dedicated host terminal. The
+foreground server stops after 10 minutes.
 
 ```sh
 sudo timeout 10m dnsmasq --conf-file=/dev/null --keep-in-foreground --pid-file --port=0 \
@@ -31,8 +32,8 @@ an approved transfer range in both the server command and the firewall rules.
 TFTP has no peer authentication. Verify the files against a trusted local
 copy before changing the SD card. CRC32 checks for transfer and storage errors.
 
-For each file, record its byte count and CRC32 on the host. For example,
-with `hatos-splash.bmp` in the current directory:
+In a second host terminal, record the byte count and CRC32 for each file.
+For example, with `hatos-splash.bmp` in the current directory:
 
 ```sh
 python3 -c 'from pathlib import Path; import zlib; b = Path("hatos-splash.bmp").read_bytes(); print(len(b), format(zlib.crc32(b), "08x"))'
