@@ -28,17 +28,11 @@ Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
 
-## Worklog (append-only engineering journal)
+## Engineering journal (retired)
 
-Keep [worklog.md](worklog.md) updated as we go with discoveries, hardware/QEMU
-bugs, root causes, actions taken, measurements, and ideas (it serves as raw
-material for a future blog series).
-
-- **Strictly append-only:** Never rewrite, edit, or delete prior entries in
-  `worklog.md`. If new evidence contradicts or refines an earlier note, append a
-  new dated entry explaining the correction and referencing the earlier entry.
-- Append new entries alongside code/hardware milestones and include `worklog.md`
-  in the corresponding commit.
+`worklog.md` was removed; it remains in git history (`git log --follow -- worklog.md`).
+Do not recreate it or append journal entries. Record discoveries, root causes and
+measurements in the relevant `docs/` page, the commit message, or a GitHub issue.
 
 ## Vendored and modified upstream code
 
