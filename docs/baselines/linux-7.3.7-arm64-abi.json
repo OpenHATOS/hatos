@@ -1,0 +1,5286 @@
+{
+  "applicability": {
+    "aarch32_compat": {
+      "config_gate": "CONFIG_COMPAT",
+      "notes": "CONFIG_COMPAT is unset; 32-bit AArch32 execution (syscall_32.tbl) and time32/compat32 syscall variants are excluded.",
+      "status": "out-of-scope"
+    },
+    "physical_pi3b_rev1_2": {
+      "linux_fallback": "just sd-image-linux generates a Linux-kernel SD image, but physical Pi 3 B Linux fallback boot is untested.",
+      "rust_kernel": "Verified on physical Raspberry Pi 3 Model B Rev 1.2 (guarded SD-root boot, UART chainloader, HDMI/HID/audio/storage/Wi-Fi/video smokes)."
+    },
+    "qemu_raspi3b": {
+      "linux_fallback": "Pinned Linux 7.3.7 fallback (HATOS_KERNEL=linux / just *-linux); booted and smoke-tested in headless and graphical QEMU raspi3b.",
+      "rust_kernel": "Primary target (HATOS_KERNEL=rust); booted and smoke-tested in headless and graphical QEMU raspi3b."
+    },
+    "target_architecture": "aarch64 (64-bit EL0 native Linux ABI)"
+  },
+  "config_provenance": {
+    "effective_config": {
+      "CONFIG_64BIT": "y",
+      "CONFIG_ADVISE_SYSCALLS": "n",
+      "CONFIG_AIO": "n",
+      "CONFIG_ARM64": "y",
+      "CONFIG_ARM64_4K_PAGES": "y",
+      "CONFIG_AUDIT": "n",
+      "CONFIG_BINFMT_ELF": "y",
+      "CONFIG_BPF": "y",
+      "CONFIG_BPF_SYSCALL": "n",
+      "CONFIG_BSD_PROCESS_ACCT": "absent",
+      "CONFIG_CGROUPS": "n",
+      "CONFIG_CHECKPOINT_RESTORE": "n",
+      "CONFIG_COMPAT": "n",
+      "CONFIG_CROSS_MEMORY_ATTACH": "n",
+      "CONFIG_EPOLL": "y",
+      "CONFIG_EVENTFD": "y",
+      "CONFIG_EXT4_FS": "y",
+      "CONFIG_FANOTIFY": "n",
+      "CONFIG_FB": "y",
+      "CONFIG_FB_DEVICE": "y",
+      "CONFIG_FHANDLE": "n",
+      "CONFIG_FUTEX": "y",
+      "CONFIG_HWMON": "y",
+      "CONFIG_HW_RANDOM": "y",
+      "CONFIG_INET": "y",
+      "CONFIG_INOTIFY_USER": "n",
+      "CONFIG_INPUT_EVDEV": "y",
+      "CONFIG_IO_URING": "n",
+      "CONFIG_IPV6": "n",
+      "CONFIG_KCMP": "n",
+      "CONFIG_KEXEC": "absent",
+      "CONFIG_KEXEC_FILE": "n",
+      "CONFIG_KEYS": "n",
+      "CONFIG_MEMBARRIER": "n",
+      "CONFIG_MEMFD_CREATE": "y",
+      "CONFIG_MMC": "y",
+      "CONFIG_MODULES": "n",
+      "CONFIG_MULTIUSER": "n",
+      "CONFIG_NAMESPACES": "absent",
+      "CONFIG_NET": "y",
+      "CONFIG_NETLINK_DIAG": "n",
+      "CONFIG_NUMA": "n",
+      "CONFIG_PACKET": "n",
+      "CONFIG_PERF_EVENTS": "n",
+      "CONFIG_POSIX_MQUEUE": "n",
+      "CONFIG_POSIX_TIMERS": "y",
+      "CONFIG_PROC_FS": "y",
+      "CONFIG_QUOTA": "n",
+      "CONFIG_RSEQ": "n",
+      "CONFIG_SECCOMP": "n",
+      "CONFIG_SECRETMEM": "n",
+      "CONFIG_SECURITY_LANDLOCK": "absent",
+      "CONFIG_SHMEM": "y",
+      "CONFIG_SIGNALFD": "y",
+      "CONFIG_SMP": "y",
+      "CONFIG_SWAP": "y",
+      "CONFIG_SYSFS": "y",
+      "CONFIG_SYSVIPC": "n",
+      "CONFIG_THERMAL": "y",
+      "CONFIG_TIMERFD": "y",
+      "CONFIG_TMPFS": "y",
+      "CONFIG_UNIX": "y",
+      "CONFIG_UNIX98_PTYS": "y",
+      "CONFIG_USERFAULTFD": "n",
+      "CONFIG_VDSO_GETRANDOM": "y",
+      "CONFIG_VFAT_FS": "y",
+      "CONFIG_VT": "y",
+      "CONFIG_WATCHDOG": "y"
+    },
+    "fragment_path": "config/qemu-pi3.config",
+    "fragment_sha256": "1b386e473838401fe194393a26527fb366421f0d7a7c98f95eed6cc1c44f4658"
+  },
+  "interface_groups": {
+    "auxv_vdso": [
+      {
+        "config_gate": "CONFIG_BINFMT_ELF",
+        "name": "ELF auxiliary vector (AT_PAGESZ, AT_PHDR, AT_ENTRY, AT_UID..AT_EGID, AT_SECURE, AT_RANDOM, AT_EXECFN, AT_HWCAP, AT_CLKTCK)",
+        "notes": "Rust kernel populates core AT_* keys in abi::auxv; AT_BASE (dynamic linker) and AT_SYSINFO_EHDR (vDSO) tracked in #95 and #100.",
+        "pi3_applicability": "Rust kernel static ELF64 boot verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels",
+        "status": "pending-test",
+        "tracking_issues": [
+          95,
+          100,
+          107
+        ],
+        "upstream_source": "fs/binfmt_elf.c, arch/arm64/include/uapi/asm/auxvec.h, include/uapi/linux/auxvec.h"
+      },
+      {
+        "config_gate": "CONFIG_VDSO_GETRANDOM",
+        "name": "arm64 vDSO (LINUX_2.6.39: __kernel_rt_sigreturn, __kernel_gettimeofday, __kernel_clock_gettime, __kernel_clock_getres, __kernel_getrandom)",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "qemu_applicability": "Linux kernel exposes vDSO; Rust kernel uses syscall fallback",
+        "status": "rust-gap",
+        "tracking_issues": [
+          100
+        ],
+        "upstream_source": "arch/arm64/kernel/vdso/vdso.lds.S, arch/arm64/kernel/vdso/"
+      }
+    ],
+    "device_ioctls": [
+      {
+        "config_gate": "CONFIG_TTY",
+        "name": "TTY / PTY ioctls (TCGETS, TCSETS, TIOCGWINSZ, TIOCSWINSZ, TIOCGPTN, FIONBIO)",
+        "notes": "Exercised by hatos-sshd PTY sessions; full termios/job-control parity tracked in #79 and #102.",
+        "pi3_applicability": "Rust kernel verified via SSH PTY; Linux Pi untested",
+        "qemu_applicability": "Both kernels (PL011 UART + UNIX98 PTY)",
+        "status": "pending-test",
+        "tracking_issues": [
+          24,
+          79,
+          102
+        ],
+        "upstream_source": "drivers/tty/tty_io.c, drivers/tty/pty.c, arch/arm64/include/uapi/asm/ioctls.h"
+      },
+      {
+        "config_gate": "CONFIG_FB_DEVICE",
+        "evidence": [
+          "scripts/smoke-rust-gui.py",
+          "just smoke-rust-gui"
+        ],
+        "name": "Framebuffer /dev/fb0 (FBIOGET_VSCREENINFO, FBIOGET_FSCREENINFO, mmap)",
+        "pi3_applicability": "Rust kernel HDMI verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels (1024x768 RGB565)",
+        "status": "verified",
+        "tracking_issues": [
+          70,
+          102
+        ],
+        "upstream_source": "drivers/video/fbdev/core/fbmem.c, include/uapi/linux/fb.h",
+        "verified_scope": "/dev/fb0 open, screeninfo ioctl, and framebuffer mmap presentation in QEMU graphical session."
+      },
+      {
+        "config_gate": "CONFIG_INPUT_EVDEV",
+        "name": "Input evdev /dev/input/event* (EVIOCGVERSION, EVIOCGID, input_event)",
+        "pi3_applicability": "Rust kernel HID verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels (USB HID boot keyboard/mouse)",
+        "status": "pending-test",
+        "tracking_issues": [
+          102
+        ],
+        "upstream_source": "drivers/input/evdev.c, include/uapi/linux/input.h"
+      },
+      {
+        "config_gate": "CONFIG_BCM2835_WDT",
+        "name": "BCM2835 Watchdog /dev/watchdog (WDIOC_GETSUPPORT, WDIOC_KEEPALIVE)",
+        "pi3_applicability": "Rust kernel reboot/rollback verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels",
+        "status": "pending-test",
+        "tracking_issues": [
+          102
+        ],
+        "upstream_source": "drivers/watchdog/bcm2835_wdt.c, include/uapi/linux/watchdog.h"
+      },
+      {
+        "config_gate": "CONFIG_I2C",
+        "name": "GPIO / I2C / SPI / VCHIQ / MMAL device interfaces",
+        "pi3_applicability": "Pi 3 B hardware peripherals (video MMAL/VCHIQ verified on Rust kernel)",
+        "qemu_applicability": "Rust kernel exposes /dev/{gpio,i2c,spi,vchiq}; Linux QEMU config disables I2C/SPI",
+        "status": "pending-test",
+        "tracking_issues": [
+          102
+        ],
+        "upstream_source": "drivers/gpio/, drivers/i2c/, drivers/spi/, drivers/staging/vc04_services/"
+      }
+    ],
+    "optional_and_compat": [
+      {
+        "config_gate": "CONFIG_COMPAT",
+        "name": "AArch32 compat execution (arch/arm64/tools/syscall_32.tbl)",
+        "pi3_applicability": "Out of scope (native AArch64 EL0 only)",
+        "qemu_applicability": "Disabled in reference (CONFIG_COMPAT=n)",
+        "status": "out-of-scope",
+        "tracking_issues": [
+          106
+        ],
+        "upstream_source": "arch/arm64/tools/syscall_32.tbl, arch/arm64/kernel/sys32.c"
+      },
+      {
+        "config_gate": "CONFIG_NAMESPACES",
+        "name": "Namespaces & cgroups v2 (CONFIG_NAMESPACES, CONFIG_CGROUPS)",
+        "pi3_applicability": "Reference-disabled",
+        "qemu_applicability": "Disabled in reference (CONFIG_NAMESPACES=n, CONFIG_CGROUPS=n)",
+        "status": "reference-disabled",
+        "tracking_issues": [
+          104
+        ],
+        "upstream_source": "kernel/nsproxy.c, kernel/cgroup/cgroup.c"
+      },
+      {
+        "config_gate": "CONFIG_IO_URING",
+        "name": "Async I/O & optional subsystems (io_uring, AIO, BPF syscall, userfaultfd)",
+        "pi3_applicability": "Reference-disabled",
+        "qemu_applicability": "Disabled in reference (CONFIG_IO_URING=n, CONFIG_AIO=n, CONFIG_BPF_SYSCALL=n, CONFIG_USERFAULTFD=n)",
+        "status": "reference-disabled",
+        "tracking_issues": [
+          105
+        ],
+        "upstream_source": "io_uring/, fs/aio.c, kernel/bpf/syscall.c, mm/userfaultfd.c"
+      }
+    ],
+    "procfs": [
+      {
+        "config_gate": "CONFIG_PROC_FS",
+        "name": "/proc/{cmdline,version,cpuinfo,meminfo,stat,uptime,swaps,vmstat}",
+        "notes": "Exposed in kernel/crates/hatos-kernel/src/vfs/proc.rs; format parity tracked in #101.",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels",
+        "status": "pending-test",
+        "tracking_issues": [
+          101
+        ],
+        "upstream_source": "fs/proc/"
+      },
+      {
+        "config_gate": "CONFIG_PROC_FS",
+        "evidence": [
+          "tests/rust-mount-namespace.rs",
+          "scripts/smoke-rust-mounts.py",
+          "just smoke-rust-mounts"
+        ],
+        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/self/root",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels",
+        "status": "verified",
+        "tracking_issues": [
+          101,
+          107
+        ],
+        "upstream_source": "fs/proc_namespace.c, fs/proc/base.c",
+        "verified_scope": "/proc/self/mountinfo and /proc/self/root mount visibility during mount/pivot_root smoke in QEMU."
+      },
+      {
+        "config_gate": "CONFIG_PROC_FS",
+        "name": "/proc/self/maps and /proc/<pid>/* (fd, status, stat, auxv)",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "qemu_applicability": "Both kernels",
+        "status": "rust-gap",
+        "tracking_issues": [
+          101,
+          143
+        ],
+        "upstream_source": "fs/proc/task_mmu.c, fs/proc/base.c, fs/proc/fd.c"
+      }
+    ],
+    "sockets_netlink": [
+      {
+        "config_gate": "CONFIG_UNIX",
+        "evidence": [
+          "scripts/smoke-rust-gui.py",
+          "just smoke-rust-gui"
+        ],
+        "name": "AF_UNIX stream/datagram sockets and SCM_RIGHTS",
+        "pi3_applicability": "Rust kernel verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels (Wayland compositor & hatosctl)",
+        "status": "verified",
+        "tracking_issues": [
+          25,
+          103
+        ],
+        "upstream_source": "net/unix/af_unix.c, include/uapi/linux/un.h",
+        "verified_scope": "AF_UNIX Wayland client connection and SCM_RIGHTS shm fd passing in QEMU; saturation/retention fix tracked in #25."
+      },
+      {
+        "config_gate": "CONFIG_INET",
+        "name": "AF_INET TCP/UDP sockets",
+        "pi3_applicability": "Rust kernel Ethernet/Wi-Fi verified; Linux Pi untested",
+        "qemu_applicability": "Both kernels (smsc95xx / user-mode slirp)",
+        "status": "pending-test",
+        "tracking_issues": [
+          38,
+          103
+        ],
+        "upstream_source": "net/ipv4/af_inet.c, include/uapi/linux/in.h"
+      },
+      {
+        "config_gate": "CONFIG_IPV6",
+        "name": "AF_INET6 (IPv6)",
+        "pi3_applicability": "Reference-disabled",
+        "qemu_applicability": "Reference-disabled (CONFIG_IPV6=n)",
+        "status": "reference-disabled",
+        "tracking_issues": [
+          103
+        ],
+        "upstream_source": "net/ipv6/af_inet6.c"
+      },
+      {
+        "config_gate": "CONFIG_PACKET",
+        "name": "AF_PACKET (raw packet sockets)",
+        "pi3_applicability": "Reference-disabled",
+        "qemu_applicability": "Reference-disabled (CONFIG_PACKET=n)",
+        "status": "reference-disabled",
+        "tracking_issues": [
+          103
+        ],
+        "upstream_source": "net/packet/af_packet.c"
+      },
+      {
+        "config_gate": "CONFIG_NET",
+        "name": "AF_NETLINK (NETLINK_ROUTE / NETLINK_KOBJECT_UEVENT)",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "qemu_applicability": "Both kernels",
+        "status": "rust-gap",
+        "tracking_issues": [
+          103
+        ],
+        "upstream_source": "net/netlink/af_netlink.c, include/uapi/linux/netlink.h"
+      }
+    ],
+    "sysfs": [
+      {
+        "config_gate": "CONFIG_SYSFS",
+        "name": "/sys/class, /sys/bus, /sys/devices discovery tree",
+        "notes": "Minimal sysfs tree implemented in kernel/crates/hatos-kernel/src/vfs/sys.rs; attribute parity tracked in #101.",
+        "pi3_applicability": "Both kernels (Linux Pi untested)",
+        "qemu_applicability": "Both kernels",
+        "status": "pending-test",
+        "tracking_issues": [
+          101,
+          102
+        ],
+        "upstream_source": "fs/sysfs/, drivers/base/"
+      },
+      {
+        "config_gate": "CONFIG_THERMAL_HWMON",
+        "name": "/sys/class/hwmon & /sys/class/thermal",
+        "pi3_applicability": "Pi 3 B hardware BCM2835 SoC temperature sensor",
+        "qemu_applicability": "Linux QEMU exposes thermal/hwmon; QEMU raspi3b has limited sensor behavior",
+        "status": "pending-test",
+        "tracking_issues": [
+          101,
+          102
+        ],
+        "upstream_source": "drivers/hwmon/, drivers/thermal/thermal_sysfs.c"
+      }
+    ]
+  },
+  "linux_source": {
+    "exact_tag": "v7.3.7",
+    "expected_gitlink_commit": "c75c928bb4af01748aa107d9fb254e7ac79c49a9",
+    "makefile_name": "Baby Opossum Posse",
+    "makefile_version": "7.3.7",
+    "matches_gitlink": true,
+    "observed_commit": "c75c928bb4af01748aa107d9fb254e7ac79c49a9",
+    "tag_status": "verified"
+  },
+  "rust_dispatch_audit": {
+    "abi_rs_sha256": "b3907a2175a8d013aaee82af3692d613f422a6454e404b270bdbf06647669bad",
+    "dispatch_rs_sha256": "c0c1cd2d0250923ba5c5450ec7fd626aa7c89d0b287abe470328af788d6f5d48"
+  },
+  "schema_version": 1,
+  "status_taxonomy": {
+    "out-of-scope": "Excluded from the HATOS native AArch64 ABI target (e.g., AArch32 compat).",
+    "pending-test": "Dispatched in the Rust kernel without dedicated ABI verification evidence yet.",
+    "reference-disabled": "Disabled in the pinned Linux 7.3.7 reference configuration (CONFIG_* = n or source-verified absent Kconfig dependency).",
+    "reference-enosys": "Mapped to sys_ni_syscall in upstream arch/arm64/tools/syscall_64.tbl.",
+    "rust-gap": "Missing, stubbed, or returning ENOSYS in the Rust kernel while applicable in the Linux 7.3.7 reference configuration.",
+    "unreviewed": "Present in the native arm64 syscall table without a specific Rust dispatch or curated support classification yet (or gated by an unknown absent symbol).",
+    "verified": "Specific exercised behavior backed by executable tests or QEMU/Pi smoke runs; does not imply full Linux interface parity."
+  },
+  "syscall_summary": {
+    "accepted_abis": [
+      "common",
+      "64",
+      "renameat",
+      "rlimit",
+      "memfd_secret"
+    ],
+    "compat32_table_count": 425,
+    "native_count": 328,
+    "nr_syscalls": 473,
+    "skipped_tag_counts": {
+      "32": 29,
+      "arc": 5,
+      "csky": 2,
+      "nios2": 1,
+      "or1k": 1,
+      "riscv": 2,
+      "stat64": 2,
+      "time32": 26
+    },
+    "status_counts": {
+      "pending-test": 101,
+      "reference-disabled": 73,
+      "reference-enosys": 2,
+      "rust-gap": 80,
+      "unreviewed": 63,
+      "verified": 9
+    },
+    "unassigned_count": 145,
+    "unassigned_gaps": [
+      {
+        "count": 16,
+        "end": 259,
+        "start": 244
+      },
+      {
+        "count": 129,
+        "end": 423,
+        "start": 295
+      }
+    ]
+  },
+  "syscalls": [
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_setup",
+      "native_entry": "sys_io_setup",
+      "nr": 0,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_destroy",
+      "native_entry": "sys_io_destroy",
+      "nr": 1,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_submit",
+      "native_entry": "sys_io_submit",
+      "nr": 2,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_cancel",
+      "native_entry": "sys_io_cancel",
+      "nr": 3,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_getevents",
+      "native_entry": "sys_io_getevents",
+      "nr": 4,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setxattr",
+      "native_entry": "sys_setxattr",
+      "nr": 5,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lsetxattr",
+      "native_entry": "sys_lsetxattr",
+      "nr": 6,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fsetxattr",
+      "native_entry": "sys_fsetxattr",
+      "nr": 7,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getxattr",
+      "native_entry": "sys_getxattr",
+      "nr": 8,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lgetxattr",
+      "native_entry": "sys_lgetxattr",
+      "nr": 9,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fgetxattr",
+      "native_entry": "sys_fgetxattr",
+      "nr": 10,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "listxattr",
+      "native_entry": "sys_listxattr",
+      "nr": 11,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "llistxattr",
+      "native_entry": "sys_llistxattr",
+      "nr": 12,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "flistxattr",
+      "native_entry": "sys_flistxattr",
+      "nr": 13,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "removexattr",
+      "native_entry": "sys_removexattr",
+      "nr": 14,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lremovexattr",
+      "native_entry": "sys_lremovexattr",
+      "nr": 15,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fremovexattr",
+      "native_entry": "sys_fremovexattr",
+      "nr": 16,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getcwd",
+      "native_entry": "sys_getcwd",
+      "nr": 17,
+      "rust_abi_const": "GETCWD",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lookup_dcookie",
+      "native_entry": "sys_ni_syscall",
+      "notes": "Upstream arm64 table maps slot to sys_ni_syscall.",
+      "nr": 18,
+      "rust_dispatch": "unmapped",
+      "status": "reference-enosys",
+      "tracking_issues": []
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "eventfd2",
+      "native_entry": "sys_eventfd2",
+      "nr": 19,
+      "rust_abi_const": "EVENTFD2",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "epoll_create1",
+      "native_entry": "sys_epoll_create1",
+      "nr": 20,
+      "rust_abi_const": "EPOLL_CREATE1",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "epoll_ctl",
+      "native_entry": "sys_epoll_ctl",
+      "nr": 21,
+      "rust_abi_const": "EPOLL_CTL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "epoll_pwait",
+      "native_entry": "sys_epoll_pwait",
+      "nr": 22,
+      "rust_abi_const": "EPOLL_PWAIT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "dup",
+      "native_entry": "sys_dup",
+      "nr": 23,
+      "rust_abi_const": "DUP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "dup3",
+      "native_entry": "sys_dup3",
+      "nr": 24,
+      "rust_abi_const": "DUP3",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "fcntl",
+      "native_entry": "sys_fcntl",
+      "nr": 25,
+      "rust_abi_const": "FCNTL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_INOTIFY_USER",
+      "gate_source": "fs/notify/inotify/Makefile:2 (obj-$(CONFIG_INOTIFY_USER))",
+      "name": "inotify_init1",
+      "native_entry": "sys_inotify_init1",
+      "nr": 26,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_INOTIFY_USER",
+      "gate_source": "fs/notify/inotify/Makefile:2 (obj-$(CONFIG_INOTIFY_USER))",
+      "name": "inotify_add_watch",
+      "native_entry": "sys_inotify_add_watch",
+      "nr": 27,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_INOTIFY_USER",
+      "gate_source": "fs/notify/inotify/Makefile:2 (obj-$(CONFIG_INOTIFY_USER))",
+      "name": "inotify_rm_watch",
+      "native_entry": "sys_inotify_rm_watch",
+      "nr": 28,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "ioctl",
+      "native_entry": "sys_ioctl",
+      "nr": 29,
+      "rust_abi_const": "IOCTL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "ioprio_set",
+      "native_entry": "sys_ioprio_set",
+      "nr": 30,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "ioprio_get",
+      "native_entry": "sys_ioprio_get",
+      "nr": 31,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "flock",
+      "native_entry": "sys_flock",
+      "nr": 32,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mknodat",
+      "native_entry": "sys_mknodat",
+      "nr": 33,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mkdirat",
+      "native_entry": "sys_mkdirat",
+      "nr": 34,
+      "rust_abi_const": "MKDIRAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "unlinkat",
+      "native_entry": "sys_unlinkat",
+      "nr": 35,
+      "rust_abi_const": "UNLINKAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "symlinkat",
+      "native_entry": "sys_symlinkat",
+      "nr": 36,
+      "rust_abi_const": "SYMLINKAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "linkat",
+      "native_entry": "sys_linkat",
+      "nr": 37,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "renameat",
+      "config_availability": "unaudited",
+      "name": "renameat",
+      "native_entry": "sys_renameat",
+      "nr": 38,
+      "rust_abi_const": "RENAMEAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "name": "umount2",
+      "native_entry": "sys_umount",
+      "nr": 39,
+      "rust_abi_const": "UMOUNT2",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "MNT_DETACH lazy unmount and busy mount rejection in QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "name": "mount",
+      "native_entry": "sys_mount",
+      "nr": 40,
+      "rust_abi_const": "MOUNT",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "tmpfs mount, MS_BIND, MS_MOVE, and vnode mount tree lookup in drive-less QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-mount-namespace.rs",
+        "scripts/smoke-rust-mounts.py",
+        "just smoke-rust-mounts"
+      ],
+      "name": "pivot_root",
+      "native_entry": "sys_pivot_root",
+      "nr": 41,
+      "rust_abi_const": "PIVOT_ROOT",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "Dot-to-dot pivot_root(\".\", \".\") root switch in QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "nfsservctl",
+      "native_entry": "sys_ni_syscall",
+      "notes": "Upstream arm64 table maps slot to sys_ni_syscall.",
+      "nr": 42,
+      "rust_dispatch": "unmapped",
+      "status": "reference-enosys",
+      "tracking_issues": []
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "statfs",
+      "native_entry": "sys_statfs",
+      "nr": 43,
+      "rust_abi_const": "STATFS",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "fstatfs",
+      "native_entry": "sys_fstatfs",
+      "nr": 44,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "truncate",
+      "native_entry": "sys_truncate",
+      "nr": 45,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "ftruncate",
+      "native_entry": "sys_ftruncate",
+      "nr": 46,
+      "rust_abi_const": "FTRUNCATE",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fallocate",
+      "native_entry": "sys_fallocate",
+      "nr": 47,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "faccessat",
+      "native_entry": "sys_faccessat",
+      "nr": 48,
+      "rust_abi_const": "FACCESSAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "chdir",
+      "native_entry": "sys_chdir",
+      "nr": 49,
+      "rust_abi_const": "CHDIR",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchdir",
+      "native_entry": "sys_fchdir",
+      "nr": 50,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "chroot",
+      "native_entry": "sys_chroot",
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch.",
+      "nr": 51,
+      "rust_abi_const": "CHROOT",
+      "rust_dispatch": "explicit_enosys",
+      "status": "rust-gap",
+      "tracking_issues": [
+        99,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchmod",
+      "native_entry": "sys_fchmod",
+      "nr": 52,
+      "rust_abi_const": "FCHMOD",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchmodat",
+      "native_entry": "sys_fchmodat",
+      "nr": 53,
+      "rust_abi_const": "FCHMODAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchownat",
+      "native_entry": "sys_fchownat",
+      "nr": 54,
+      "rust_abi_const": "FCHOWNAT",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchown",
+      "native_entry": "sys_fchown",
+      "nr": 55,
+      "rust_abi_const": "FCHOWN",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-ext4-read.rs",
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-ext4-ro",
+        "just smoke-rust-sd"
+      ],
+      "name": "openat",
+      "native_entry": "sys_openat",
+      "nr": 56,
+      "rust_abi_const": "OPENAT",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        20,
+        99,
+        107
+      ],
+      "verified_scope": "Regular file/dir open, create, and O_RDONLY/O_RDWR on initramfs, tmpfs, and ext4; O_NOFOLLOW confinement tracked in #20."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "close",
+      "native_entry": "sys_close",
+      "nr": 57,
+      "rust_abi_const": "CLOSE",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "vhangup",
+      "native_entry": "sys_vhangup",
+      "nr": 58,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pipe2",
+      "native_entry": "sys_pipe2",
+      "nr": 59,
+      "rust_abi_const": "PIPE2",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_QUOTA",
+      "gate_source": "fs/quota/Makefile:2 (obj-$(CONFIG_QUOTA) += dquot.o)",
+      "name": "quotactl",
+      "native_entry": "sys_quotactl",
+      "nr": 60,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getdents64",
+      "native_entry": "sys_getdents64",
+      "nr": 61,
+      "rust_abi_const": "GETDENTS64",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "lseek",
+      "native_entry": "sys_lseek",
+      "nr": 62,
+      "rust_abi_const": "LSEEK",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-ext4-read.rs",
+        "just smoke-rust-ext4-ro"
+      ],
+      "name": "read",
+      "native_entry": "sys_read",
+      "nr": 63,
+      "rust_abi_const": "READ",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "Reading initramfs, pipe, socket, and ext4 regular files in QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-sd"
+      ],
+      "name": "write",
+      "native_entry": "sys_write",
+      "nr": 64,
+      "rust_abi_const": "WRITE",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "Writing to serial console, pipes, sockets, tmpfs, and journaled ext4 files in QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "readv",
+      "native_entry": "sys_readv",
+      "nr": 65,
+      "rust_abi_const": "READV",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "writev",
+      "native_entry": "sys_writev",
+      "nr": 66,
+      "rust_abi_const": "WRITEV",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pread64",
+      "native_entry": "sys_pread64",
+      "nr": 67,
+      "rust_abi_const": "PREAD64",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pwrite64",
+      "native_entry": "sys_pwrite64",
+      "nr": 68,
+      "rust_abi_const": "PWRITE64",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "preadv",
+      "native_entry": "sys_preadv",
+      "nr": 69,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pwritev",
+      "native_entry": "sys_pwritev",
+      "nr": 70,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "sendfile",
+      "native_entry": "sys_sendfile64",
+      "nr": 71,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-pselect6.rs",
+        "scripts/smoke-rust-pselect6.py",
+        "just smoke-rust-pselect6"
+      ],
+      "name": "pselect6",
+      "native_entry": "sys_pselect6",
+      "nr": 72,
+      "rust_abi_const": "PSELECT6",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        83,
+        107
+      ],
+      "verified_scope": "fd_set bitmask validation, nfds <= FD_SETSIZE (1024), timeout writeback, atomic sigmask, and EINTR handling in QEMU."
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "ppoll",
+      "native_entry": "sys_ppoll",
+      "nr": 73,
+      "rust_abi_const": "PPOLL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "enabled",
+      "config_gate": "CONFIG_SIGNALFD",
+      "name": "signalfd4",
+      "native_entry": "sys_signalfd4",
+      "nr": 74,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "vmsplice",
+      "native_entry": "sys_vmsplice",
+      "nr": 75,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "splice",
+      "native_entry": "sys_splice",
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch.",
+      "nr": 76,
+      "rust_abi_const": "SPLICE",
+      "rust_dispatch": "explicit_enosys",
+      "status": "rust-gap",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "tee",
+      "native_entry": "sys_tee",
+      "nr": 77,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "readlinkat",
+      "native_entry": "sys_readlinkat",
+      "nr": 78,
+      "rust_abi_const": "READLINKAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "newfstatat",
+      "native_entry": "sys_newfstatat",
+      "nr": 79,
+      "rust_abi_const": "NEWFSTATAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "fstat",
+      "native_entry": "sys_newfstat",
+      "nr": 80,
+      "rust_abi_const": "FSTAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sync",
+      "native_entry": "sys_sync",
+      "nr": 81,
+      "rust_abi_const": "SYNC",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "tests/rust-ext4-persistence.rs",
+        "just smoke-rust-sd"
+      ],
+      "name": "fsync",
+      "native_entry": "sys_fsync",
+      "nr": 82,
+      "rust_abi_const": "FSYNC",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        99,
+        107
+      ],
+      "verified_scope": "Journaled ext4 flush persistence across QEMU reboot."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fdatasync",
+      "native_entry": "sys_fdatasync",
+      "nr": 83,
+      "rust_abi_const": "FDATASYNC",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sync_file_range",
+      "native_entry": "sys_sync_file_range",
+      "nr": 84,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "enabled",
+      "config_gate": "CONFIG_TIMERFD",
+      "name": "timerfd_create",
+      "native_entry": "sys_timerfd_create",
+      "nr": 85,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "enabled",
+      "config_gate": "CONFIG_TIMERFD",
+      "name": "timerfd_settime",
+      "native_entry": "sys_timerfd_settime",
+      "nr": 86,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "enabled",
+      "config_gate": "CONFIG_TIMERFD",
+      "name": "timerfd_gettime",
+      "native_entry": "sys_timerfd_gettime",
+      "nr": 87,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "utimensat",
+      "native_entry": "sys_utimensat",
+      "nr": 88,
+      "rust_abi_const": "UTIMENSAT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_BSD_PROCESS_ACCT",
+      "gate_source": "kernel/Makefile:78 (obj-$(CONFIG_BSD_PROCESS_ACCT) += acct.o)",
+      "name": "acct",
+      "native_entry": "sys_acct",
+      "nr": 89,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "capget",
+      "native_entry": "sys_capget",
+      "nr": 90,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "capset",
+      "native_entry": "sys_capset",
+      "nr": 91,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "personality",
+      "native_entry": "sys_personality",
+      "nr": 92,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "exit",
+      "native_entry": "sys_exit",
+      "nr": 93,
+      "rust_abi_const": "EXIT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "exit_group",
+      "native_entry": "sys_exit_group",
+      "nr": 94,
+      "rust_abi_const": "EXIT_GROUP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "waitid",
+      "native_entry": "sys_waitid",
+      "nr": 95,
+      "rust_abi_const": "WAITID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "set_tid_address",
+      "native_entry": "sys_set_tid_address",
+      "nr": 96,
+      "rust_abi_const": "SET_TID_ADDRESS",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "unshare",
+      "native_entry": "sys_unshare",
+      "notes": "Syscall entry is always built in kernel/fork.c with no sys_ni fallback; CONFIG_NAMESPACES=n disables namespace features (see optional_and_compat).",
+      "nr": 97,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "futex",
+      "native_entry": "sys_futex",
+      "notes": "Basic wait/wake dispatched; robust lists and full futex ops tracked in #97.",
+      "nr": 98,
+      "rust_abi_const": "FUTEX",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        77,
+        97
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "set_robust_list",
+      "native_entry": "sys_set_robust_list",
+      "notes": "Currently returns 0 without registering robust list head.",
+      "nr": 99,
+      "rust_abi_const": "SET_ROBUST_LIST",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        97
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "get_robust_list",
+      "native_entry": "sys_get_robust_list",
+      "nr": 100,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "nanosleep",
+      "native_entry": "sys_nanosleep",
+      "nr": 101,
+      "rust_abi_const": "NANOSLEEP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getitimer",
+      "native_entry": "sys_getitimer",
+      "nr": 102,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setitimer",
+      "native_entry": "sys_setitimer",
+      "nr": 103,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_KEXEC",
+      "gate_source": "kernel/Makefile:85 (obj-$(CONFIG_KEXEC) += kexec.o)",
+      "name": "kexec_load",
+      "native_entry": "sys_kexec_load",
+      "nr": 104,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MODULES",
+      "gate_source": "kernel/Makefile:61 (obj-$(CONFIG_MODULES) += module/)",
+      "name": "init_module",
+      "native_entry": "sys_init_module",
+      "nr": 105,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MODULES",
+      "gate_source": "kernel/Makefile:61 (obj-$(CONFIG_MODULES) += module/)",
+      "name": "delete_module",
+      "native_entry": "sys_delete_module",
+      "nr": 106,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "timer_create",
+      "native_entry": "sys_timer_create",
+      "nr": 107,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "timer_gettime",
+      "native_entry": "sys_timer_gettime",
+      "nr": 108,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "timer_getoverrun",
+      "native_entry": "sys_timer_getoverrun",
+      "nr": 109,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "timer_settime",
+      "native_entry": "sys_timer_settime",
+      "nr": 110,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "timer_delete",
+      "native_entry": "sys_timer_delete",
+      "nr": 111,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "clock_settime",
+      "native_entry": "sys_clock_settime",
+      "nr": 112,
+      "rust_abi_const": "CLOCK_SETTIME",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "clock_gettime",
+      "native_entry": "sys_clock_gettime",
+      "nr": 113,
+      "rust_abi_const": "CLOCK_GETTIME",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "clock_getres",
+      "native_entry": "sys_clock_getres",
+      "nr": 114,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "clock_nanosleep",
+      "native_entry": "sys_clock_nanosleep",
+      "nr": 115,
+      "rust_abi_const": "CLOCK_NANOSLEEP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "syslog",
+      "native_entry": "sys_syslog",
+      "nr": 116,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "ptrace",
+      "native_entry": "sys_ptrace",
+      "nr": 117,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_setparam",
+      "native_entry": "sys_sched_setparam",
+      "nr": 118,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_setscheduler",
+      "native_entry": "sys_sched_setscheduler",
+      "nr": 119,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_getscheduler",
+      "native_entry": "sys_sched_getscheduler",
+      "nr": 120,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_getparam",
+      "native_entry": "sys_sched_getparam",
+      "nr": 121,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_setaffinity",
+      "native_entry": "sys_sched_setaffinity",
+      "nr": 122,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_getaffinity",
+      "native_entry": "sys_sched_getaffinity",
+      "nr": 123,
+      "rust_abi_const": "SCHED_GETAFFINITY",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_yield",
+      "native_entry": "sys_sched_yield",
+      "nr": 124,
+      "rust_abi_const": "SCHED_YIELD",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_get_priority_max",
+      "native_entry": "sys_sched_get_priority_max",
+      "nr": 125,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_get_priority_min",
+      "native_entry": "sys_sched_get_priority_min",
+      "nr": 126,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "sched_rr_get_interval",
+      "native_entry": "sys_sched_rr_get_interval",
+      "nr": 127,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "restart_syscall",
+      "native_entry": "sys_restart_syscall",
+      "nr": 128,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "kill",
+      "native_entry": "sys_kill",
+      "nr": 129,
+      "rust_abi_const": "KILL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "tkill",
+      "native_entry": "sys_tkill",
+      "nr": 130,
+      "rust_abi_const": "TKILL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "tgkill",
+      "native_entry": "sys_tgkill",
+      "nr": 131,
+      "rust_abi_const": "TGKILL",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sigaltstack",
+      "native_entry": "sys_sigaltstack",
+      "notes": "Currently returns 0 without storing alternate signal stack.",
+      "nr": 132,
+      "rust_abi_const": "SIGALTSTACK",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        77,
+        98
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigsuspend",
+      "native_entry": "sys_rt_sigsuspend",
+      "nr": 133,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigaction",
+      "native_entry": "sys_rt_sigaction",
+      "nr": 134,
+      "rust_abi_const": "RT_SIGACTION",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigprocmask",
+      "native_entry": "sys_rt_sigprocmask",
+      "nr": 135,
+      "rust_abi_const": "RT_SIGPROCMASK",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigpending",
+      "native_entry": "sys_rt_sigpending",
+      "nr": 136,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "rt_sigtimedwait",
+      "native_entry": "sys_rt_sigtimedwait",
+      "nr": 137,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigqueueinfo",
+      "native_entry": "sys_rt_sigqueueinfo",
+      "nr": 138,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_sigreturn",
+      "native_entry": "sys_rt_sigreturn",
+      "nr": 139,
+      "rust_abi_const": "RT_SIGRETURN",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        78,
+        80,
+        98,
+        139,
+        140
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setpriority",
+      "native_entry": "sys_setpriority",
+      "nr": 140,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getpriority",
+      "native_entry": "sys_getpriority",
+      "nr": 141,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "reboot",
+      "native_entry": "sys_reboot",
+      "nr": 142,
+      "rust_abi_const": "REBOOT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "setregid",
+      "native_entry": "sys_setregid",
+      "nr": 143,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setgid",
+      "native_entry": "sys_setgid",
+      "nr": 144,
+      "rust_abi_const": "SETGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "setreuid",
+      "native_entry": "sys_setreuid",
+      "nr": 145,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setuid",
+      "native_entry": "sys_setuid",
+      "nr": 146,
+      "rust_abi_const": "SETUID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setresuid",
+      "native_entry": "sys_setresuid",
+      "nr": 147,
+      "rust_abi_const": "SETRESUID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getresuid",
+      "native_entry": "sys_getresuid",
+      "nr": 148,
+      "rust_abi_const": "GETRESUID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setresgid",
+      "native_entry": "sys_setresgid",
+      "nr": 149,
+      "rust_abi_const": "SETRESGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getresgid",
+      "native_entry": "sys_getresgid",
+      "nr": 150,
+      "rust_abi_const": "GETRESGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "setfsuid",
+      "native_entry": "sys_setfsuid",
+      "nr": 151,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "setfsgid",
+      "native_entry": "sys_setfsgid",
+      "nr": 152,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "times",
+      "native_entry": "sys_times",
+      "nr": 153,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setpgid",
+      "native_entry": "sys_setpgid",
+      "nr": 154,
+      "rust_abi_const": "SETPGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getpgid",
+      "native_entry": "sys_getpgid",
+      "nr": 155,
+      "rust_abi_const": "GETPGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getsid",
+      "native_entry": "sys_getsid",
+      "nr": 156,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setsid",
+      "native_entry": "sys_setsid",
+      "nr": 157,
+      "rust_abi_const": "SETSID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "getgroups",
+      "native_entry": "sys_getgroups",
+      "nr": 158,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MULTIUSER",
+      "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
+      "name": "setgroups",
+      "native_entry": "sys_setgroups",
+      "nr": 159,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        85
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "uname",
+      "native_entry": "sys_newuname",
+      "nr": 160,
+      "rust_abi_const": "UNAME",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sethostname",
+      "native_entry": "sys_sethostname",
+      "nr": 161,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setdomainname",
+      "native_entry": "sys_setdomainname",
+      "nr": 162,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "rlimit",
+      "config_availability": "unaudited",
+      "name": "getrlimit",
+      "native_entry": "sys_getrlimit",
+      "nr": 163,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "rlimit",
+      "config_availability": "unaudited",
+      "name": "setrlimit",
+      "native_entry": "sys_setrlimit",
+      "nr": 164,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getrusage",
+      "native_entry": "sys_getrusage",
+      "nr": 165,
+      "rust_abi_const": "GETRUSAGE",
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "umask",
+      "native_entry": "sys_umask",
+      "nr": 166,
+      "rust_abi_const": "UMASK",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "prctl",
+      "native_entry": "sys_prctl",
+      "notes": "Currently returns 0 without per-command dispatch.",
+      "nr": 167,
+      "rust_abi_const": "PRCTL",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getcpu",
+      "native_entry": "sys_getcpu",
+      "nr": 168,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "gettimeofday",
+      "native_entry": "sys_gettimeofday",
+      "nr": 169,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "settimeofday",
+      "native_entry": "sys_settimeofday",
+      "nr": 170,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "adjtimex",
+      "native_entry": "sys_adjtimex",
+      "nr": 171,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getpid",
+      "native_entry": "sys_getpid",
+      "nr": 172,
+      "rust_abi_const": "GETPID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getppid",
+      "native_entry": "sys_getppid",
+      "nr": 173,
+      "rust_abi_const": "GETPPID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getuid",
+      "native_entry": "sys_getuid",
+      "nr": 174,
+      "rust_abi_const": "GETUID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "geteuid",
+      "native_entry": "sys_geteuid",
+      "nr": 175,
+      "rust_abi_const": "GETEUID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getgid",
+      "native_entry": "sys_getgid",
+      "nr": 176,
+      "rust_abi_const": "GETGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getegid",
+      "native_entry": "sys_getegid",
+      "nr": 177,
+      "rust_abi_const": "GETEGID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "gettid",
+      "native_entry": "sys_gettid",
+      "nr": 178,
+      "rust_abi_const": "GETTID",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sysinfo",
+      "native_entry": "sys_sysinfo",
+      "nr": 179,
+      "rust_abi_const": "SYSINFO",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_open",
+      "native_entry": "sys_mq_open",
+      "nr": 180,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_unlink",
+      "native_entry": "sys_mq_unlink",
+      "nr": 181,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_timedsend",
+      "native_entry": "sys_mq_timedsend",
+      "nr": 182,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_timedreceive",
+      "native_entry": "sys_mq_timedreceive",
+      "nr": 183,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_notify",
+      "native_entry": "sys_mq_notify",
+      "nr": 184,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_POSIX_MQUEUE",
+      "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
+      "name": "mq_getsetattr",
+      "native_entry": "sys_mq_getsetattr",
+      "nr": 185,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "msgget",
+      "native_entry": "sys_msgget",
+      "nr": 186,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "msgctl",
+      "native_entry": "sys_msgctl",
+      "nr": 187,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "msgrcv",
+      "native_entry": "sys_msgrcv",
+      "nr": 188,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "msgsnd",
+      "native_entry": "sys_msgsnd",
+      "nr": 189,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "semget",
+      "native_entry": "sys_semget",
+      "nr": 190,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "semctl",
+      "native_entry": "sys_semctl",
+      "nr": 191,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "semtimedop",
+      "native_entry": "sys_semtimedop",
+      "nr": 192,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "semop",
+      "native_entry": "sys_semop",
+      "nr": 193,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "shmget",
+      "native_entry": "sys_shmget",
+      "nr": 194,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "shmctl",
+      "native_entry": "sys_shmctl",
+      "nr": 195,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "shmat",
+      "native_entry": "sys_shmat",
+      "nr": 196,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SYSVIPC",
+      "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
+      "name": "shmdt",
+      "native_entry": "sys_shmdt",
+      "nr": 197,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        88
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "socket",
+      "native_entry": "sys_socket",
+      "nr": 198,
+      "rust_abi_const": "SOCKET",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "socketpair",
+      "native_entry": "sys_socketpair",
+      "nr": 199,
+      "rust_abi_const": "SOCKETPAIR",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "bind",
+      "native_entry": "sys_bind",
+      "nr": 200,
+      "rust_abi_const": "BIND",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "listen",
+      "native_entry": "sys_listen",
+      "nr": 201,
+      "rust_abi_const": "LISTEN",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "accept",
+      "native_entry": "sys_accept",
+      "nr": 202,
+      "rust_abi_const": "ACCEPT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "connect",
+      "native_entry": "sys_connect",
+      "nr": 203,
+      "rust_abi_const": "CONNECT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getsockname",
+      "native_entry": "sys_getsockname",
+      "nr": 204,
+      "rust_abi_const": "GETSOCKNAME",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getpeername",
+      "native_entry": "sys_getpeername",
+      "nr": 205,
+      "rust_abi_const": "GETPEERNAME",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sendto",
+      "native_entry": "sys_sendto",
+      "nr": 206,
+      "rust_abi_const": "SENDTO",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "recvfrom",
+      "native_entry": "sys_recvfrom",
+      "nr": 207,
+      "rust_abi_const": "RECVFROM",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setsockopt",
+      "native_entry": "sys_setsockopt",
+      "nr": 208,
+      "rust_abi_const": "SETSOCKOPT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getsockopt",
+      "native_entry": "sys_getsockopt",
+      "nr": 209,
+      "rust_abi_const": "GETSOCKOPT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "shutdown",
+      "native_entry": "sys_shutdown",
+      "nr": 210,
+      "rust_abi_const": "SHUTDOWN",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sendmsg",
+      "native_entry": "sys_sendmsg",
+      "nr": 211,
+      "rust_abi_const": "SENDMSG",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "recvmsg",
+      "native_entry": "sys_recvmsg",
+      "nr": 212,
+      "rust_abi_const": "RECVMSG",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "readahead",
+      "native_entry": "sys_readahead",
+      "nr": 213,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "brk",
+      "native_entry": "sys_brk",
+      "nr": 214,
+      "rust_abi_const": "BRK",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "munmap",
+      "native_entry": "sys_munmap",
+      "nr": 215,
+      "rust_abi_const": "MUNMAP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mremap",
+      "native_entry": "sys_mremap",
+      "nr": 216,
+      "rust_abi_const": "MREMAP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_KEYS",
+      "gate_source": "security/Makefile:6 (obj-$(CONFIG_KEYS) += keys/)",
+      "name": "add_key",
+      "native_entry": "sys_add_key",
+      "nr": 217,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_KEYS",
+      "gate_source": "security/Makefile:6 (obj-$(CONFIG_KEYS) += keys/)",
+      "name": "request_key",
+      "native_entry": "sys_request_key",
+      "nr": 218,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_KEYS",
+      "gate_source": "security/Makefile:6 (obj-$(CONFIG_KEYS) += keys/)",
+      "name": "keyctl",
+      "native_entry": "sys_keyctl",
+      "nr": 219,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "clone",
+      "native_entry": "sys_clone",
+      "notes": "Thread and process fork/clone dispatched; fork rollback and TID failure semantics tracked in #22.",
+      "nr": 220,
+      "rust_abi_const": "CLONE",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        22,
+        97,
+        98
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "execve",
+      "native_entry": "sys_execve",
+      "notes": "Static ELF64 AArch64 execve is exercised by guest boot; dynamic ELF/PT_INTERP (#95) and execveat (#98) remain tracked.",
+      "nr": 221,
+      "rust_abi_const": "EXECVE",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        95,
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "mmap",
+      "native_entry": "sys_mmap",
+      "notes": "Anonymous mmap and /dev/fb0 device mmap are dispatched; file-backed mmap (#47), MAP_SHARED (#141), and address hints (#143) remain tracked.",
+      "nr": 222,
+      "rust_abi_const": "MMAP",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        47,
+        95,
+        141,
+        143
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_ADVISE_SYSCALLS",
+      "gate_source": "mm/fadvise.c:188 (#ifdef CONFIG_ADVISE_SYSCALLS) & mm/Makefile:75",
+      "name": "fadvise64",
+      "native_entry": "sys_fadvise64_64",
+      "nr": 223,
+      "rust_abi_const": "FADVISE64",
+      "rust_dispatch": "stub_zero",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "evidence": [
+        "scripts/smoke-rust-sd.py",
+        "just smoke-rust-swap"
+      ],
+      "name": "swapon",
+      "native_entry": "sys_swapon",
+      "nr": 224,
+      "rust_abi_const": "SWAPON",
+      "rust_dispatch": "dispatched",
+      "status": "verified",
+      "tracking_issues": [
+        107
+      ],
+      "verified_scope": "Activating a single SD swap partition under memory pressure in QEMU."
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "swapoff",
+      "native_entry": "sys_swapoff",
+      "nr": 225,
+      "rust_abi_const": "SWAPOFF",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mprotect",
+      "native_entry": "sys_mprotect",
+      "notes": "Dispatched for anonymous/VM regions; EL0 cache maintenance gap tracked in #142.",
+      "nr": 226,
+      "rust_abi_const": "MPROTECT",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        142,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "msync",
+      "native_entry": "sys_msync",
+      "nr": 227,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mlock",
+      "native_entry": "sys_mlock",
+      "nr": 228,
+      "rust_abi_const": "MLOCK",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "munlock",
+      "native_entry": "sys_munlock",
+      "nr": 229,
+      "rust_abi_const": "MUNLOCK",
+      "rust_dispatch": "stub_zero",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mlockall",
+      "native_entry": "sys_mlockall",
+      "nr": 230,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "munlockall",
+      "native_entry": "sys_munlockall",
+      "nr": 231,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mincore",
+      "native_entry": "sys_mincore",
+      "nr": 232,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_ADVISE_SYSCALLS",
+      "gate_source": "mm/fadvise.c:188 (#ifdef CONFIG_ADVISE_SYSCALLS) & mm/Makefile:75",
+      "name": "madvise",
+      "native_entry": "sys_madvise",
+      "nr": 233,
+      "rust_abi_const": "MADVISE",
+      "rust_dispatch": "stub_zero",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "remap_file_pages",
+      "native_entry": "sys_remap_file_pages",
+      "nr": 234,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "mbind",
+      "native_entry": "sys_mbind",
+      "nr": 235,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "get_mempolicy",
+      "native_entry": "sys_get_mempolicy",
+      "nr": 236,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "set_mempolicy",
+      "native_entry": "sys_set_mempolicy",
+      "nr": 237,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "migrate_pages",
+      "native_entry": "sys_migrate_pages",
+      "nr": 238,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "move_pages",
+      "native_entry": "sys_move_pages",
+      "nr": 239,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rt_tgsigqueueinfo",
+      "native_entry": "sys_rt_tgsigqueueinfo",
+      "nr": 240,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_PERF_EVENTS",
+      "gate_source": "kernel/Makefile:130 (obj-$(CONFIG_PERF_EVENTS) += events/)",
+      "name": "perf_event_open",
+      "native_entry": "sys_perf_event_open",
+      "nr": 241,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "accept4",
+      "native_entry": "sys_accept4",
+      "nr": 242,
+      "rust_abi_const": "ACCEPT4",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "recvmmsg",
+      "native_entry": "sys_recvmmsg",
+      "nr": 243,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "wait4",
+      "native_entry": "sys_wait4",
+      "nr": 260,
+      "rust_abi_const": "WAIT4",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "prlimit64",
+      "native_entry": "sys_prlimit64",
+      "nr": 261,
+      "rust_abi_const": "PRLIMIT64",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        84,
+        85,
+        87,
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_FANOTIFY",
+      "gate_source": "fs/notify/fanotify/Makefile:2 (obj-$(CONFIG_FANOTIFY))",
+      "name": "fanotify_init",
+      "native_entry": "sys_fanotify_init",
+      "nr": 262,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_FANOTIFY",
+      "gate_source": "fs/notify/fanotify/Makefile:2 (obj-$(CONFIG_FANOTIFY))",
+      "name": "fanotify_mark",
+      "native_entry": "sys_fanotify_mark",
+      "nr": 263,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_FHANDLE",
+      "gate_source": "fs/Makefile:50 (obj-$(CONFIG_FHANDLE) += fhandle.o)",
+      "name": "name_to_handle_at",
+      "native_entry": "sys_name_to_handle_at",
+      "nr": 264,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_FHANDLE",
+      "gate_source": "fs/Makefile:50 (obj-$(CONFIG_FHANDLE) += fhandle.o)",
+      "name": "open_by_handle_at",
+      "native_entry": "sys_open_by_handle_at",
+      "nr": 265,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "unaudited",
+      "name": "clock_adjtime",
+      "native_entry": "sys_clock_adjtime",
+      "nr": 266,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        86,
+        100
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "syncfs",
+      "native_entry": "sys_syncfs",
+      "nr": 267,
+      "rust_abi_const": "SYNCFS",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setns",
+      "native_entry": "sys_setns",
+      "notes": "Syscall entry is always built in kernel/nsproxy.c with no sys_ni fallback; CONFIG_NAMESPACES=n disables namespace features (see optional_and_compat).",
+      "nr": 268,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sendmmsg",
+      "native_entry": "sys_sendmmsg",
+      "nr": 269,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        103,
+        147,
+        25
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_CROSS_MEMORY_ATTACH",
+      "gate_source": "mm/Makefile:43-44 (ifdef CONFIG_CROSS_MEMORY_ATTACH)",
+      "name": "process_vm_readv",
+      "native_entry": "sys_process_vm_readv",
+      "nr": 270,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_CROSS_MEMORY_ATTACH",
+      "gate_source": "mm/Makefile:43-44 (ifdef CONFIG_CROSS_MEMORY_ATTACH)",
+      "name": "process_vm_writev",
+      "native_entry": "sys_process_vm_writev",
+      "nr": 271,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_KCMP",
+      "gate_source": "kernel/Makefile:63 (obj-$(CONFIG_KCMP) += kcmp.o)",
+      "name": "kcmp",
+      "native_entry": "sys_kcmp",
+      "nr": 272,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MODULES",
+      "gate_source": "kernel/Makefile:61 (obj-$(CONFIG_MODULES) += module/)",
+      "name": "finit_module",
+      "native_entry": "sys_finit_module",
+      "nr": 273,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_setattr",
+      "native_entry": "sys_sched_setattr",
+      "nr": 274,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "sched_getattr",
+      "native_entry": "sys_sched_getattr",
+      "nr": 275,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "renameat2",
+      "native_entry": "sys_renameat2",
+      "nr": 276,
+      "rust_abi_const": "RENAMEAT2",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SECCOMP",
+      "gate_source": "kernel/Makefile:108 (obj-$(CONFIG_SECCOMP) += seccomp.o)",
+      "name": "seccomp",
+      "native_entry": "sys_seccomp",
+      "nr": 277,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getrandom",
+      "native_entry": "sys_getrandom",
+      "nr": 278,
+      "rust_abi_const": "GETRANDOM",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "enabled",
+      "config_gate": "CONFIG_MEMFD_CREATE",
+      "name": "memfd_create",
+      "native_entry": "sys_memfd_create",
+      "nr": 279,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        141,
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_BPF_SYSCALL",
+      "gate_source": "kernel/bpf/Makefile:9 (obj-$(CONFIG_BPF_SYSCALL) += syscall.o)",
+      "name": "bpf",
+      "native_entry": "sys_bpf",
+      "nr": 280,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "execveat",
+      "native_entry": "sys_execveat",
+      "nr": 281,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_USERFAULTFD",
+      "gate_source": "mm/Makefile:132 (obj-$(CONFIG_USERFAULTFD) += userfaultfd.o)",
+      "name": "userfaultfd",
+      "native_entry": "sys_userfaultfd",
+      "nr": 282,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_MEMBARRIER",
+      "gate_source": "kernel/sched/build_utility.c:96 (#ifdef CONFIG_MEMBARRIER)",
+      "name": "membarrier",
+      "native_entry": "sys_membarrier",
+      "nr": 283,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mlock2",
+      "native_entry": "sys_mlock2",
+      "nr": 284,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        47,
+        141,
+        142,
+        143,
+        146
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "copy_file_range",
+      "native_entry": "sys_copy_file_range",
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch.",
+      "nr": 285,
+      "rust_abi_const": "COPY_FILE_RANGE",
+      "rust_dispatch": "explicit_enosys",
+      "status": "rust-gap",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "preadv2",
+      "native_entry": "sys_preadv2",
+      "nr": 286,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pwritev2",
+      "native_entry": "sys_pwritev2",
+      "nr": 287,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pkey_mprotect",
+      "native_entry": "sys_pkey_mprotect",
+      "nr": 288,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pkey_alloc",
+      "native_entry": "sys_pkey_alloc",
+      "nr": 289,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pkey_free",
+      "native_entry": "sys_pkey_free",
+      "nr": 290,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "statx",
+      "native_entry": "sys_statx",
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch.",
+      "nr": 291,
+      "rust_abi_const": "STATX",
+      "rust_dispatch": "explicit_enosys",
+      "status": "rust-gap",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "64",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_AIO",
+      "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
+      "name": "io_pgetevents",
+      "native_entry": "sys_io_pgetevents",
+      "nr": 292,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_RSEQ",
+      "gate_source": "kernel/Makefile:139 (obj-$(CONFIG_RSEQ) += rseq.o)",
+      "name": "rseq",
+      "native_entry": "sys_rseq",
+      "nr": 293,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_KEXEC_FILE",
+      "gate_source": "kernel/Makefile:86 (obj-$(CONFIG_KEXEC_FILE) += kexec_file.o)",
+      "name": "kexec_file_load",
+      "native_entry": "sys_kexec_file_load",
+      "nr": 294,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pidfd_send_signal",
+      "native_entry": "sys_pidfd_send_signal",
+      "nr": 424,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_IO_URING",
+      "gate_source": "io_uring/Makefile:9 (obj-$(CONFIG_IO_URING))",
+      "name": "io_uring_setup",
+      "native_entry": "sys_io_uring_setup",
+      "nr": 425,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_IO_URING",
+      "gate_source": "io_uring/Makefile:9 (obj-$(CONFIG_IO_URING))",
+      "name": "io_uring_enter",
+      "native_entry": "sys_io_uring_enter",
+      "nr": 426,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_IO_URING",
+      "gate_source": "io_uring/Makefile:9 (obj-$(CONFIG_IO_URING))",
+      "name": "io_uring_register",
+      "native_entry": "sys_io_uring_register",
+      "nr": 427,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "open_tree",
+      "native_entry": "sys_open_tree",
+      "nr": 428,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "move_mount",
+      "native_entry": "sys_move_mount",
+      "nr": 429,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fsopen",
+      "native_entry": "sys_fsopen",
+      "nr": 430,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fsconfig",
+      "native_entry": "sys_fsconfig",
+      "nr": 431,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fsmount",
+      "native_entry": "sys_fsmount",
+      "nr": 432,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fspick",
+      "native_entry": "sys_fspick",
+      "nr": 433,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pidfd_open",
+      "native_entry": "sys_pidfd_open",
+      "notes": "Explicitly returns -ENOSYS in Rust dispatch.",
+      "nr": 434,
+      "rust_abi_const": "PIDFD_OPEN",
+      "rust_dispatch": "explicit_enosys",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "clone3",
+      "native_entry": "sys_clone3",
+      "nr": 435,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "close_range",
+      "native_entry": "sys_close_range",
+      "nr": 436,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "openat2",
+      "native_entry": "sys_openat2",
+      "nr": 437,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "pidfd_getfd",
+      "native_entry": "sys_pidfd_getfd",
+      "nr": 438,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        98,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "faccessat2",
+      "native_entry": "sys_faccessat2",
+      "nr": 439,
+      "rust_abi_const": "FACCESSAT2",
+      "rust_dispatch": "dispatched",
+      "status": "pending-test",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_ADVISE_SYSCALLS",
+      "gate_source": "mm/fadvise.c:188 (#ifdef CONFIG_ADVISE_SYSCALLS) & mm/Makefile:75",
+      "name": "process_madvise",
+      "native_entry": "sys_process_madvise",
+      "nr": 440,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "epoll_pwait2",
+      "native_entry": "sys_epoll_pwait2",
+      "nr": 441,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mount_setattr",
+      "native_entry": "sys_mount_setattr",
+      "nr": 442,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_QUOTA",
+      "gate_source": "fs/quota/Makefile:2 (obj-$(CONFIG_QUOTA) += dquot.o)",
+      "name": "quotactl_fd",
+      "native_entry": "sys_quotactl_fd",
+      "nr": 443,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        99
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_SECURITY_LANDLOCK",
+      "gate_source": "security/landlock/Makefile:1 (obj-$(CONFIG_SECURITY_LANDLOCK))",
+      "name": "landlock_create_ruleset",
+      "native_entry": "sys_landlock_create_ruleset",
+      "nr": 444,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_SECURITY_LANDLOCK",
+      "gate_source": "security/landlock/Makefile:1 (obj-$(CONFIG_SECURITY_LANDLOCK))",
+      "name": "landlock_add_rule",
+      "native_entry": "sys_landlock_add_rule",
+      "nr": 445,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_SECURITY_LANDLOCK",
+      "gate_source": "security/landlock/Makefile:1 (obj-$(CONFIG_SECURITY_LANDLOCK))",
+      "name": "landlock_restrict_self",
+      "native_entry": "sys_landlock_restrict_self",
+      "nr": 446,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        104
+      ]
+    },
+    {
+      "abi": "memfd_secret",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_SECRETMEM",
+      "gate_source": "mm/Makefile:130 (obj-$(CONFIG_SECRETMEM) += secretmem.o)",
+      "name": "memfd_secret",
+      "native_entry": "sys_memfd_secret",
+      "nr": 447,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "process_mrelease",
+      "native_entry": "sys_process_mrelease",
+      "nr": 448,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "futex_waitv",
+      "native_entry": "sys_futex_waitv",
+      "nr": 449,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "disabled",
+      "config_gate": "CONFIG_NUMA",
+      "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
+      "name": "set_mempolicy_home_node",
+      "native_entry": "sys_set_mempolicy_home_node",
+      "nr": 450,
+      "rust_dispatch": "unmapped",
+      "status": "reference-disabled",
+      "tracking_issues": [
+        105
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "cachestat",
+      "native_entry": "sys_cachestat",
+      "nr": 451,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchmodat2",
+      "native_entry": "sys_fchmodat2",
+      "nr": 452,
+      "rust_dispatch": "unmapped",
+      "status": "rust-gap",
+      "tracking_issues": [
+        81,
+        82,
+        99,
+        147
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "map_shadow_stack",
+      "native_entry": "sys_map_shadow_stack",
+      "nr": 453,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "futex_wake",
+      "native_entry": "sys_futex_wake",
+      "nr": 454,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "futex_wait",
+      "native_entry": "sys_futex_wait",
+      "nr": 455,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "futex_requeue",
+      "native_entry": "sys_futex_requeue",
+      "nr": 456,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "statmount",
+      "native_entry": "sys_statmount",
+      "nr": 457,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "listmount",
+      "native_entry": "sys_listmount",
+      "nr": 458,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lsm_get_self_attr",
+      "native_entry": "sys_lsm_get_self_attr",
+      "nr": 459,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lsm_set_self_attr",
+      "native_entry": "sys_lsm_set_self_attr",
+      "nr": 460,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "lsm_list_modules",
+      "native_entry": "sys_lsm_list_modules",
+      "nr": 461,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "mseal",
+      "native_entry": "sys_mseal",
+      "nr": 462,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "setxattrat",
+      "native_entry": "sys_setxattrat",
+      "nr": 463,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "getxattrat",
+      "native_entry": "sys_getxattrat",
+      "nr": 464,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "listxattrat",
+      "native_entry": "sys_listxattrat",
+      "nr": 465,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "removexattrat",
+      "native_entry": "sys_removexattrat",
+      "nr": 466,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "open_tree_attr",
+      "native_entry": "sys_open_tree_attr",
+      "nr": 467,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "file_getattr",
+      "native_entry": "sys_file_getattr",
+      "nr": 468,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "file_setattr",
+      "native_entry": "sys_file_setattr",
+      "nr": 469,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "listns",
+      "native_entry": "sys_listns",
+      "nr": 470,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "rseq_slice_yield",
+      "native_entry": "sys_rseq_slice_yield",
+      "nr": 471,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    },
+    {
+      "abi": "common",
+      "config_availability": "unaudited",
+      "name": "fchroot",
+      "native_entry": "sys_fchroot",
+      "nr": 472,
+      "rust_dispatch": "unmapped",
+      "status": "unreviewed",
+      "tracking_issues": [
+        105,
+        107
+      ]
+    }
+  ],
+  "target_arch": "aarch64",
+  "uapi_constants": {
+    "AT_BASE": 7,
+    "AT_CLKTCK": 17,
+    "AT_EGID": 14,
+    "AT_ENTRY": 9,
+    "AT_EUID": 12,
+    "AT_EXECFN": 31,
+    "AT_FLAGS": 8,
+    "AT_GID": 13,
+    "AT_HWCAP": 16,
+    "AT_HWCAP2": 26,
+    "AT_NULL": 0,
+    "AT_PAGESZ": 6,
+    "AT_PHDR": 3,
+    "AT_PHENT": 4,
+    "AT_PHNUM": 5,
+    "AT_PLATFORM": 15,
+    "AT_RANDOM": 25,
+    "AT_SECURE": 23,
+    "AT_SYSINFO_EHDR": 33,
+    "AT_UID": 11,
+    "CLOCK_BOOTTIME": 7,
+    "CLOCK_MONOTONIC": 1,
+    "CLOCK_PROCESS_CPUTIME_ID": 2,
+    "CLOCK_REALTIME": 0,
+    "CLOCK_THREAD_CPUTIME_ID": 3,
+    "EPOLLET": 2147483648,
+    "EPOLLIN": 1,
+    "EPOLLOUT": 4,
+    "EVIOCGVERSION": 2147763457,
+    "FBIOGET_FSCREENINFO": 17922,
+    "FBIOGET_VSCREENINFO": 17920,
+    "FIONBIO": 21537,
+    "FUTEX_PRIVATE_FLAG": 128,
+    "FUTEX_WAIT": 0,
+    "FUTEX_WAKE": 1,
+    "MAP_ANONYMOUS": 32,
+    "MAP_FIXED": 16,
+    "MAP_FIXED_NOREPLACE": 1048576,
+    "MAP_PRIVATE": 2,
+    "MAP_SHARED": 1,
+    "NETLINK_GENERIC": 16,
+    "NETLINK_KOBJECT_UEVENT": 15,
+    "NETLINK_ROUTE": 0,
+    "SOL_SOCKET": 1,
+    "SO_PEERCRED": 17,
+    "SO_RCVBUF": 8,
+    "SO_REUSEADDR": 2,
+    "SO_SNDBUF": 7,
+    "TCGETS": 21505,
+    "TCSETS": 21506,
+    "TIOCGWINSZ": 21523,
+    "TIOCSWINSZ": 21524,
+    "WDIOC_GETSUPPORT": 2150127360
+  },
+  "uapi_layouts": {
+    "OFF_STAT_ST_MODE": 16,
+    "OFF_STAT_ST_SIZE": 48,
+    "SIZEOF_SIGINFO_T": 128,
+    "SIZEOF_STRUCT_EPOLL_EVENT": 16,
+    "SIZEOF_STRUCT_FB_FIX_SCREENINFO": 80,
+    "SIZEOF_STRUCT_FB_VAR_SCREENINFO": 160,
+    "SIZEOF_STRUCT_INPUT_EVENT": 24,
+    "SIZEOF_STRUCT_NEW_UTSNAME": 390,
+    "SIZEOF_STRUCT_RLIMIT64": 16,
+    "SIZEOF_STRUCT_SIGACTION": 32,
+    "SIZEOF_STRUCT_SOCKADDR_IN": 16,
+    "SIZEOF_STRUCT_SOCKADDR_NL": 12,
+    "SIZEOF_STRUCT_SOCKADDR_UN": 110,
+    "SIZEOF_STRUCT_STAT": 128,
+    "SIZEOF_STRUCT_STATFS": 120,
+    "SIZEOF_STRUCT_STATX": 256,
+    "SIZEOF_STRUCT_SYSINFO": 112,
+    "SIZEOF_STRUCT_TERMIOS": 36,
+    "SIZEOF_STRUCT_TIMESPEC": 16,
+    "SIZEOF_STRUCT_WINSIZE": 8
+  },
+  "vdso": {
+    "symbols": [
+      "__kernel_rt_sigreturn",
+      "__kernel_gettimeofday",
+      "__kernel_clock_gettime",
+      "__kernel_clock_getres",
+      "__kernel_getrandom"
+    ],
+    "version": "LINUX_2.6.39"
+  }
+}

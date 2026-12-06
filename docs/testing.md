@@ -831,6 +831,10 @@ README, then commit on the current branch as described in [development workflow]
 
 For failures, use [troubleshooting](troubleshooting.md).
 
+## Linux 7.3.7 AArch64 ABI reference
+
+`just abi-reference` regenerates [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from the pinned `linux/` submodule (`v7.3.7`), `build/linux-qemu/.config`, exported arm64 UAPI headers, and [config/linux-abi-support.json](../config/linux-abi-support.json); `just abi-reference-check` verifies byte-for-byte reproducibility (override paths with `HATOS_LINUX_SRC` and `HATOS_LINUX_CONFIG` in worktrees). `just check-python` runs the fixture-only ABI unit tests in [tests/test_linux_abi_reference.py](../tests/test_linux_abi_reference.py). See the [Linux ABI reference](linux-abi-reference.md) for status definitions, QEMU vs Pi 3 B applicability, and Linux version-bump delta review instructions.
+
 ## C-free guest check
 
 `just check-no-c` runs `cargo check` for the guest target with the target C

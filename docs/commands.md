@@ -35,6 +35,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `HATOS_LINUX_SRC` / `HATOS_LINUX_CONFIG` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
 | `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
