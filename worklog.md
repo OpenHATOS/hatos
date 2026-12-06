@@ -2524,6 +2524,19 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Fix: read the existing byte at `env.parts[3].offset() + 1024 + 0x30` with `peek` and write `original ^ 0x01` with `poke`, preserving the checksum refusal, `just sd-fsck` / `checksum` diagnostic, and unchanged-image hash assertions. Updated `docs/testing.md` to document the bit-flip behavior.
 - Verification: `cargo test --locked -p hatos-image p4_with_a_bad_checksum_is_refused_naming_sd_fsck` passed (`1 passed; 0 failed; 166 filtered out`), and passed under the colliding timestamp hook `E2FSPROGS_FAKE_TIME=1796531319` (`1 passed; 0 failed; 166 filtered out`; `cargo nextest` exit 0 for both). `just check` passed across userspace (`fmt`, `clippy`, `nextest`, doctests, `rustdoc`), kernel (`119` + `45` tests and `rustdoc`), licenses, and Python (`41` tests).
 
+### 2026-12-05 — `hatos-boot` crate scaffold and U-Boot Rust plan
+
+- Created `kernel/crates/hatos-boot` (part of the `kernel/` workspace, `GPL-2.0-or-later`, `publish = false`, zero-`unsafe` `#![no_std]` library + self-relocating AArch64 bare-metal binary at `0x0400_0000`) to reimplement the U-Boot subsystems HATOS needs in pure Rust.
+- Phase 0 implements host-tested ARM64 Linux `Image` header parsing (`image`), U-Boot-compatible IEEE CRC32 + redundant A/B environment blocks (`env`), U-Boot-style command tokenization and `$var`/`${var}` expansion (`cmd`), the two-slot A/B trial-consumption state machine (`boot`), and an initial PL011 serial console (`help`, `version`, `bdinfo`, `printenv`, `setenv`, `reset`).
+- Documented the phased reimplementation roadmap (Phases 0–6: early MMU/caches & BCM2837 watchdog, SDHOST + redundant MMC `saveenv` + `ext4load`/`fatload`, FDT editing + `booti`/`go`, autoboot + physical Pi 3 B A/B watchdog rollback, FIT verified boot, and UART/net/display extensions) in `docs/superpowers/plans/2026-12-05-hatos-boot-uboot-rust.md`.
+- Wired `hatos-boot` into `just check-kernel` and added `just build-boot`.
+
+### 2026-12-06 — `hatos-boot` Phase 1 complete and verified in QEMU
+
+- Implemented Phase 1 of `hatos-boot` using TDD: host-tested BCM2837 watchdog math and CLI parser (`wdt.rs`), `md`/`mw` width/alignment/bounds validation protecting the relocated bootloader window (`mem.rs`), and 39-bit AArch64 identity-mapped 2 MiB L2 page-table descriptors (`mmu.rs`).
+- Wired EL3/EL2 → EL1 drop, identity MMU + D/I-cache enable, ARM Generic Timer (`CNTFRQ_EL0`/`CNTPCT_EL0`), `wdt`, `md`/`mw`, and recursion-guarded `run` into `kernel/crates/hatos-boot/src/main.rs` (37 KiB raw image).
+- Added `scripts/smoke-hatos-boot.py` and `just smoke-boot`. QEMU `raspi3b` reached `EL1 mmu=on timer=62500000Hz` in 23 ms, verified `setenv`/`printenv`/`run` with `mw.l`/`md.l` (`00200000: cafebabe`), and verified `wdt start 9000` reset back to a second `hatos-boot>` prompt.
+
 ### 2026-12-05 — Physical U-Boot Ethernet transfer and bootsplash
 
 - The deployed probe reported a clean reboot but an SSH staging attempt hit an SD read error. U-Boot's YMODEM transfer later stalled around 0.5 MiB. The boot configuration still selected the previous loader at that point.
