@@ -45,6 +45,22 @@ void uart_puts(const char *s) {
 	}
 }
 
+void uart_put_u32(uint32_t value) {
+	char buf[10];
+	int n = 0;
+	if (value == 0) {
+		uart_putc('0');
+		return;
+	}
+	while (value != 0) {
+		buf[n++] = (char)('0' + (value % 10));
+		value /= 10;
+	}
+	while (n > 0) {
+		uart_putc(buf[--n]);
+	}
+}
+
 void uart_put_hex32(uint32_t value) {
 	static const char digits[] = "0123456789abcdef";
 	uart_puts("0x");

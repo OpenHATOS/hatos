@@ -72,7 +72,7 @@ annotated entry path and `../worklog.md` for the investigation notes.
 - [x] System timer (1 MHz), UART clock (3 MHz) and `udelay`, all from the crystal
 - [x] VPU PLL (PLLC, 250 MHz) with a lock-check fallback to the crystal
 - [x] LPDDR2 SDRAM bring-up (DDR PLL 398.4 MHz, timings, PVT calibration, self test) — untested on hardware
-- [ ] SD card (SDHOST) and FAT read
+- [x] SD card (SDHOST, SD/SDHC, 4-bit) and FAT16/32 reads (8.3 + long names) — untested on hardware
 - [ ] Load `armstub8` + kernel and start the ARM
 - [ ] Rust ARM stage-2 loader
 

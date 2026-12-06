@@ -54,7 +54,26 @@ void bootcode_main(uint32_t version) {
 		uart_puts("bring-up failed\n");
 	}
 
-	uart_puts("SD/FAT and the ARM hand-off are not implemented yet\n");
+	uart_puts("sd ");
+	if (sd_init()) {
+		uart_puts(g_sd.name);
+		uart_puts(" ");
+		uart_put_u32(g_sd.mb);
+		uart_puts(" MB ");
+		uart_puts(g_sd.high_capacity ? "SDHC" : "SDSC");
+		uart_puts(g_sd.wide ? " 4-bit\n" : " 1-bit\n");
+		uart_puts("fat ");
+		if (fat_mount()) {
+			uart_puts("mounted, root:\n");
+			(void)fat_list();
+		} else {
+			uart_puts("mount failed\n");
+		}
+	} else {
+		uart_puts("init failed\n");
+	}
+
+	uart_puts("the ARM hand-off is not implemented yet\n");
 
 	for (;;) {
 		udelay(1000000);

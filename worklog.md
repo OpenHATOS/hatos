@@ -2675,3 +2675,21 @@ workspace (mirroring `kernel/`):
 - Verified: `just bootcode-check` (fmt, clippy, 8 tests, docs) and
   `just bootcode-build` (3744-byte image, entry `0x80000200`, `elf32-vc4`,
   `-Wall -Wextra` clean). The image is not yet booted on the bench Pi.
+
+### 2026-12-04 — Bootcode stage 1: SD card (SDHOST) reads and FAT16/32
+
+- New `vc4/sd.c`: a read-only SDHOST driver. It powers GPIO 48-53 (ALT0,
+  pull-ups) and the controller, runs the SD identification sequence (CMD0,
+  CMD8, ACMD41, CMD2/3/9/7/16) and ACMD6 for the 4-bit bus, then reads through
+  CMD18 + CMD12. The data clock derives from the VPU clock (`g_vpu_hz`,
+  250 MHz after the PLL locks, otherwise the 19.2 MHz crystal); on a read
+  error the clock is halved and the run retried. SD and SDHC; the CMD6
+  high-speed switch is not implemented.
+- New `vc4/fat.c`: MBR + FAT16/FAT32 mount, a directory walk with 8.3 and
+  ASCII long names, path lookup, list, size and load.
+- `main` now lists the card's root directory after the SDRAM step. The register
+  map gained the SDHOST registers (SH_CMD, ARG, CDIV, HSTS, EDM, HCFG, HBCT,
+  DATA, HBLC, VDD, TOUT).
+- Verified: `just bootcode-check` (fmt, clippy, 8 tests, docs) and
+  `just bootcode-build` (7580-byte image, entry `0x80000200`, `elf32-vc4`,
+  `-Wall -Wextra` clean). Untested on hardware.

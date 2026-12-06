@@ -113,5 +113,7 @@ static bool vpu_pll_init(void) {
 bool clock_init(void) {
 	timer_clock_init();
 	uart_clock_init();
-	return vpu_pll_init();
+	bool locked = vpu_pll_init();
+	g_vpu_hz = locked ? 250000000u : 19200000u;
+	return locked;
 }

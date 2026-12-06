@@ -64,12 +64,35 @@ void udelay(uint32_t us);
 void uart_init(void);
 void uart_putc(char c);
 void uart_puts(const char *s);
+void uart_put_u32(uint32_t value);
 void uart_put_hex32(uint32_t value);
 
 /* sdram.c */
 extern uint32_t g_ram_bytes;
 extern uint32_t g_arm_mem;
 bool sdram_init(uint32_t cpuid);
+
+/* sd.c */
+#define SD_RUN_MAX 2048u
+struct sd_card {
+	bool ready;
+	bool high_capacity;
+	bool wide;
+	uint32_t mb;
+	uint32_t khz;
+	char name[6];
+};
+extern struct sd_card g_sd;
+extern uint32_t g_vpu_hz;
+bool sd_init(void);
+bool sd_read(uint32_t lba, uint32_t *buf);
+bool sd_read_blocks(uint32_t lba, uint32_t n, uint32_t *buf);
+
+/* fat.c */
+bool fat_mount(void);
+bool fat_list(void);
+int32_t fat_load(const char *name, uint32_t addr, uint32_t max);
+int32_t fat_size(const char *name);
 
 /* main.c */
 void panic(const char *msg);

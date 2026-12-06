@@ -319,7 +319,62 @@ pub const REGISTERS: &[Register] = &[
     Register {
         name: "SDHOST_BASE",
         address: 0x7e20_2000,
-        note: "SD host controller (SH_CMD)",
+        note: "SD host controller",
+    },
+    Register {
+        name: "SH_CMD",
+        address: 0x7e20_2000,
+        note: "SD host command/status",
+    },
+    Register {
+        name: "SH_ARG",
+        address: 0x7e20_2004,
+        note: "SD host command argument",
+    },
+    Register {
+        name: "SH_TOUT",
+        address: 0x7e20_2008,
+        note: "SD host data/command timeout",
+    },
+    Register {
+        name: "SH_CDIV",
+        address: 0x7e20_200c,
+        note: "SD host clock divider",
+    },
+    Register {
+        name: "SH_HSTS",
+        address: 0x7e20_2020,
+        note: "SD host interrupt/error status",
+    },
+    Register {
+        name: "SH_VDD",
+        address: 0x7e20_2030,
+        note: "SD host power control",
+    },
+    Register {
+        name: "SH_EDM",
+        address: 0x7e20_2034,
+        note: "SD host external data mode / FIFO count",
+    },
+    Register {
+        name: "SH_HCFG",
+        address: 0x7e20_2038,
+        note: "SD host config (bus width, slow card)",
+    },
+    Register {
+        name: "SH_HBCT",
+        address: 0x7e20_203c,
+        note: "SD host block count",
+    },
+    Register {
+        name: "SH_DATA",
+        address: 0x7e20_2040,
+        note: "SD host data FIFO",
+    },
+    Register {
+        name: "SH_HBLC",
+        address: 0x7e20_2050,
+        note: "SD host block size/count",
     },
     Register {
         name: "OTP_BASE",
