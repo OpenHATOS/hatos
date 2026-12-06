@@ -1,0 +1,72 @@
+name: Imager Packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "imager-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-deb-appimage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils appstream librsvg2-bin
+      - name: Build DEB and stage AppImage/Flatpak
+        run: |
+          bash scripts/package-imager-deb.sh
+          HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-appimage.sh --stage-only
+          HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-flatpak.sh --stage-only
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hatos-imager-linux-deb
+          path: build/packages/*.deb
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build macOS ARM64 DMG and tarball
+        run: bash scripts/package-imager-macos.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hatos-imager-macos-arm64
+          path: |
+            build/packages/*-macos-arm64.dmg
+            build/packages/*-macos-arm64.tar.gz
+
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Install WiX v4
+        shell: pwsh
+        run: dotnet tool install --global wix
+      - name: Build Windows ZIP and MSI
+        shell: bash
+        run: bash scripts/package-imager-windows.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hatos-imager-windows-x86_64
+          path: |
+            build/packages/*-windows-x86_64.zip
+            build/packages/*-windows-x86_64.msi

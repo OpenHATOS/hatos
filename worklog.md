@@ -2508,3 +2508,36 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Armed the BCM2837 watchdog for nine seconds before handing off to a self-branching payload. Tested both U-Boot `go` and the ARM64 kernel handoff `booti`. The first U-Boot banners returned in 12.25 and 12.26 seconds respectively, including firmware startup. HATOS returned to the console from the same root each time. UART transcripts are under `build/boot-selector/`.
 - The card remains on the single-slot probe with HATOS running. The original card image is available for restoration. The separate QEMU experiment covered two-slot selection. Physical two-slot selection, watchdog takeover by a healthy kernel and signed network staging remain in #93.
 - After the final watchdog reboot, SSH confirmed that the root was read-only ext4 on p2 and `/data` was writable ext4 on p4.
+
+### 2026-12-05 — `hatos-imager` crate and GUI/CLI architecture research
+
+- Researched Raspberry Pi Imager (v2.1+ unprivileged UI + privileged write helper, `os_list.json` catalog, opt-in customization) alongside Rust prior art (`bb-imager-rs` using Iced 0.14 + `clap` + multi-target flasher traits, and `caligula` for contextual privilege escalation). Documented the comparison, GUI framework evaluation (recommending feature-gated Iced 0.14 to match `hatos-ui` and `deny.toml`), security boundaries, and phased roadmap in `docs/imager-design.md`.
+- Added the host-only `crates/hatos-imager` crate (library + `clap` CLI) using existing workspace dependencies (`clap`, `hatos-image`, `serde`, `serde_json`, `sha2`, `toml`) and excluded it from guest musl builds in `scripts/build-qemu.sh`.
+- Implemented the target registry (`rpi3b-sd` and `local-image` ready; `rpi4-sd`, `usb-disk`, and `xiao-rp2040-uf2` reserved as planned), TOML/JSON catalog loading and workspace image discovery, deterministic device safety evaluation + Linux `/dev/disk/by-id/` discovery via `hatos-image::card_sys`, pre-flight `FlashPlan` validation, and streaming raw image write + SHA-256 readback verification (`targets`, `catalog`, `devices`, `plan`, `write`, `verify`).
+
+### 2026-12-06 — Split `hatos-imager` into `hatos-imager-core` and `hatos-imager-cli`
+
+- Split the initial single `crates/hatos-imager` crate into `crates/hatos-imager-core` (shared UI-free library) and `crates/hatos-imager-cli` (CLI crate producing the `hatos-imager` binary) so the planned `hatos-imager-gui` Iced crate can share the core without Cargo feature-unification bleed or pulling GUI dependencies into CLI/privileged-helper builds.
+- Updated `scripts/build-qemu.sh`, `docs/imager-design.md`, and `docs/architecture.md` to match the three-crate layout.
+
+### 2026-12-06 — Built out `hatos-imager-core`, `hatos-imager-cli`, and `hatos-imager-gui`
+
+- Expanded `hatos-imager-core` with streaming `.img.gz` decompression (`flate2` in `writer.rs`), pure-Rust HTTPS catalog fetching and SHA-256-verified atomic download caching (`ureq` + `rustls-rustcrypto` in `cache.rs`), the privilege-separated NDJSON helper protocol (`helper.rs`), and the Linux `hatos-image` physical SD card inspection bridge (`rpi_sd.rs`).
+- Extended `hatos-imager-cli` with `--repo` (file or `https://` URL), automatic `.img.gz` detection on `write`/`verify`, `--ndjson` progress streaming, and the hidden `internal-write-helper` subcommand.
+- Added `crates/hatos-imager-gui` implementing the Iced 0.14 Elm-architecture wizard (`ImagerApp`, `WizardStep`, `Message`, `view`) and privilege-elevation runner (`pkexec`/`sudo`/`run0`/`doas`/`direct`), excluded from guest musl builds in `scripts/build-qemu.sh`.
+
+### 2026-12-06 — Completed `hatos-imager` FAT32 customization, card token checks, and GUI worker
+
+- Added pure-Rust FAT32 first-boot customization injection (`crates/hatos-imager-core/src/customize.rs` using `fatfs` + `hatos-image::mbr`) that merges `hatos.target=` / `hatos.hostname=` into `cmdline.txt` and writes `hatos-imager.toml` with explicit opt-in SSH public key validation (rejecting private keys).
+- Wired physical SD approval-token verification into `helper.rs` and added `hatos-imager inspect-card` + customization flags to `hatos-imager-cli`.
+- Added the non-blocking background `FlashWorker` (`crates/hatos-imager-gui/src/worker.rs`), the `hatos-imager-gui` binary (`--self-check`), and an end-to-end test spawning the real `hatos-imager internal-write-helper` binary from `hatos-imager-gui`.
+- Added `imager-targets`, `imager-catalog`, `imager-devices`, and `check-imager` recipes to `justfile` and updated `docs/commands.md` and `docs/imager-design.md`.
+
+### 2026-12-06 — Linux packaging scripts and `just` recipes for HATOS Imager
+
+- Added shared freedesktop desktop entry, AppStream 1.0 metainfo XML, Polkit write-helper policy, RPM spec, and Flatpak manifest under `packaging/imager/`.
+- Added `scripts/imager-package-common.sh`, `scripts/package-imager-rpm.sh` (RPM + optional `createrepo_c` DNF repo), `scripts/package-imager-appimage.sh` (AppDir + `appimagetool`), and `scripts/package-imager-flatpak.sh` (`flatpak-builder` + `flatpak build-bundle`).
+- Added `imager-package-rpm`, `imager-package-dnf`, `imager-package-appimage`, `imager-package-flatpak`, `imager-packages`, and `check-imager-packaging` recipes to `justfile` and updated `docs/commands.md`.
+- Added Debian/Ubuntu `.deb` packaging (`scripts/package-imager-deb.sh`, `just imager-package-deb`, using `dpkg-deb` when available and a portable `ar` + `tar` fallback on non-Debian hosts).
+- Made `hatos-imager-core` and `hatos-imager-gui` portable to Windows and macOS ARM (`aarch64-apple-darwin`) by scoping `hatos-image` and `softbuffer(kms)` to `[target.'cfg(target_os = "linux")'.dependencies]` and replacing the MBR partition-1 lookup in `customize.rs` with pure-Rust parsing.
+- Added `scripts/publish-imager-rpm.sh` (`just imager-publish-rpm`, verified `--dry-run` against `https://rpm.kerryhatcher.com`), `scripts/package-imager-windows.sh` (`.zip` + WiX v4 `.msi`), `scripts/package-imager-macos.sh` (`.app` + `.tar.gz` + `.dmg` for `aarch64-apple-darwin`), and `.github/workflows/imager-release.yml`.

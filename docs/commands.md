@@ -19,6 +19,14 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `just imager-targets` / `just imager-catalog` / `just imager-devices` | No | Runs the `hatos-imager` CLI to list supported targets, images, and safe removable destinations |
+| `just check-imager` | No | Formats, lints, tests, documents, and runs the Iced GUI self-check across `hatos-imager-{core,cli,gui}` |
+| `just imager-package-rpm` / `just imager-package-dnf` | Yes (release) | Builds an `.rpm` under `build/packages/` (and a local DNF repo with `createrepo_c`) |
+| `just imager-package-deb` | Yes (release) | Builds a Debian/Ubuntu `.deb` under `build/packages/` (uses `dpkg-deb`, or `ar` + `tar` fallback) |
+| `just imager-package-appimage` / `just imager-package-flatpak` | Yes (release) | Stages and builds `.AppImage` (`appimagetool`) or `.flatpak` (`flatpak-builder`) bundles under `build/packages/` (supports `--stage-only`) |
+| `just imager-package-windows` / `just imager-package-macos-arm` | Yes (release) | Builds Windows x86_64 (`.zip` + `.msi` via WiX v4) and macOS ARM64 (`.app` + `.tar.gz` + `.dmg`) packages |
+| `just imager-publish-rpm` | No (uses built RPM) | Mirrors, signs (`kudzu-fedora`), and atomically publishes the RPM to `https://rpm.kerryhatcher.com` (supports `--dry-run`) |
+| `just check-imager-packaging` | Yes (release) | Validates `.desktop`, AppStream `.metainfo.xml`, Polkit/WiX/Info.plist XML, builds `.deb`, and stages AppImage/Flatpak payloads |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
 | `just sd-fsck-check` | No | Checks the data partition without writing |

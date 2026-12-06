@@ -2798,6 +2798,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-imager-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hatos-imager-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "hatos-imager-core"
+version = "0.1.0"
+dependencies = [
+ "fatfs",
+ "flate2",
+ "hatos-image",
+ "rustls",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "hatos-imager-gui"
+version = "0.1.0"
+dependencies = [
+ "hatos-imager-core",
+ "iced_core",
+ "iced_renderer",
+ "iced_widget",
+ "serde",
+ "serde_json",
+ "softbuffer",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-init"
 version = "0.1.0"
 dependencies = [
