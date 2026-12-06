@@ -21,7 +21,13 @@ fn main() {
 }
 
 #[cfg(target_os = "none")]
+mod sdhost;
+
+#[cfg(target_os = "none")]
 mod bare_metal {
+    extern crate alloc;
+
+    use alloc::format;
     use core::{
         alloc::{GlobalAlloc, Layout},
         arch::{asm, global_asm},
@@ -35,15 +41,25 @@ mod bare_metal {
         BANNER,
         cmd::{BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, split_statements, tokenize},
         env::EnvStore,
-        mem::{AccessWidth, parse_md, parse_mw},
+        fs::{list_partitions, parse_load_args, read_ext4_file, read_fat_file},
+        mem::{
+            AccessWidth, BOOTLOADER_RESERVED_END, BOOTLOADER_RESERVED_START, RAM_END, parse_md,
+            parse_mw,
+        },
+        mmc_env::{MmcEnvState, load_from_mmc, save_to_mmc},
         mmu::{MAIR_EL1_VALUE, TCR_EL1_IDENTITY, l1_table_entry, populate_identity_l2},
         wdt::{
             PM_PASSWORD, PM_RSTC, PM_RSTC_WRCFG_FULL_RESET, PM_WDOG, WdtAction, encode_start_regs,
             encode_stop_rstc, parse_wdt_args,
         },
     };
-    use kernel_core::dtb::{BoardInfo, DEFAULT_PL011_BASE, DEFAULT_PM_BASE};
+    use kernel_core::{
+        block::BlockDevice,
+        dtb::{BoardInfo, DEFAULT_PL011_BASE, DEFAULT_PM_BASE},
+    };
     use linked_list_allocator::Heap;
+
+    use crate::sdhost::SdHostDevice;
 
     const MAX_RUN_DEPTH: usize = 8;
 
@@ -102,7 +118,7 @@ mod bare_metal {
     #[global_allocator]
     static ALLOCATOR: BootAllocator = BootAllocator::empty();
 
-    const HEAP_SIZE: usize = 256 * 1024;
+    const HEAP_SIZE: usize = 512 * 1024;
     static mut BOOT_HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
     #[repr(C, align(4096))]
@@ -516,7 +532,8 @@ mod bare_metal {
 
     struct BootCtx<'a> {
         uart: &'a mut Pl011,
-        env: &'a mut EnvStore,
+        env_state: &'a mut MmcEnvState,
+        sd: &'a mut Option<SdHostDevice>,
         board: Option<&'a BoardInfo>,
         dtb_pa: u64,
         pm_base: usize,
@@ -568,7 +585,7 @@ mod bare_metal {
         }
         for &var_name in vars {
             let mut copy = [0u8; MAX_LINE_LEN];
-            let copied_len = ctx.env.get(var_name).map(|val| {
+            let copied_len = ctx.env_state.env.get(var_name).map(|val| {
                 let bytes = val.as_bytes();
                 let len = bytes.len().min(copy.len());
                 copy[..len].copy_from_slice(&bytes[..len]);
@@ -581,6 +598,107 @@ mod bare_metal {
             } else {
                 let _ = writeln!(ctx.uart, "## Error: \"{var_name}\" not defined");
                 break;
+            }
+        }
+    }
+
+    fn exec_mmc(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        let Some(sd) = ctx.sd.as_mut() else {
+            let _ = writeln!(ctx.uart, "mmc: no SD card detected");
+            return;
+        };
+        match args {
+            ["info"] | [] => {
+                let mib = (sd.sector_count() * 512) / (1024 * 1024);
+                let _ = writeln!(
+                    ctx.uart,
+                    "mmc0: {} {} sectors ({} MiB) {}-bit {} Hz",
+                    if sd.is_sdhc() { "SDHC" } else { "SDSC" },
+                    sd.sector_count(),
+                    mib,
+                    sd.bus_width(),
+                    sd.clock_hz()
+                );
+            }
+            ["part"] => match list_partitions(sd) {
+                Ok(parts) => {
+                    for p in parts {
+                        let _ = writeln!(
+                            ctx.uart,
+                            "  part {}: type={:#04x} start={} sectors={}",
+                            p.index, p.part_type, p.start_lba, p.sector_count
+                        );
+                    }
+                }
+                Err(err) => {
+                    let _ = writeln!(ctx.uart, "mmc part failed: {err:?}");
+                }
+            },
+            _ => {
+                let _ = writeln!(ctx.uart, "usage: mmc info | part");
+            }
+        }
+    }
+
+    fn exec_saveenv(ctx: &mut BootCtx<'_>) {
+        let Some(sd) = ctx.sd.as_mut() else {
+            let _ = writeln!(ctx.uart, "saveenv: no SD card detected");
+            return;
+        };
+        match save_to_mmc(sd, ctx.env_state) {
+            Ok(copy) => {
+                let _ = writeln!(
+                    ctx.uart,
+                    "saveenv: wrote {copy:?} copy (flags={})",
+                    ctx.env_state.env.flags()
+                );
+            }
+            Err(err) => {
+                let _ = writeln!(ctx.uart, "saveenv failed: {err:?}");
+            }
+        }
+    }
+
+    fn exec_fs_load(ctx: &mut BootCtx<'_>, args: &[&str], is_ext4: bool) {
+        let Some(sd) = ctx.sd.as_mut() else {
+            let _ = writeln!(ctx.uart, "load: no SD card detected");
+            return;
+        };
+        let Ok(req) = parse_load_args(args) else {
+            let _ = writeln!(
+                ctx.uart,
+                "usage: {} mmc 0:<part> <addr> <path>",
+                if is_ext4 { "ext4load" } else { "fatload" }
+            );
+            return;
+        };
+
+        let limit = if req.addr < BOOTLOADER_RESERVED_START {
+            BOOTLOADER_RESERVED_START
+        } else if req.addr >= BOOTLOADER_RESERVED_END {
+            RAM_END
+        } else {
+            let _ = writeln!(ctx.uart, "load: address overlaps hatos-boot");
+            return;
+        };
+        let max_len = usize::try_from(limit.saturating_sub(req.addr)).unwrap_or(0);
+        let dst_ptr = usize::try_from(req.addr).unwrap_or(0) as *mut u8;
+        // SAFETY: `req.addr..req.addr+max_len` lies strictly inside identity-mapped RAM outside `hatos-boot`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, max_len) };
+
+        let result = if is_ext4 {
+            read_ext4_file(sd, req.dev_part.part, req.path, dst)
+        } else {
+            read_fat_file(sd, req.dev_part.part, req.path, dst)
+        };
+        match result {
+            Ok(bytes) => {
+                let hex_size = format!("{bytes:x}");
+                let _ = ctx.env_state.env.set("filesize", &hex_size);
+                let _ = writeln!(ctx.uart, "{bytes} bytes read ({:#x})", req.addr);
+            }
+            Err(err) => {
+                let _ = writeln!(ctx.uart, "load failed: {err:?}");
             }
         }
     }
@@ -610,7 +728,7 @@ mod bare_metal {
 
     fn run_command(ctx: &mut BootCtx<'_>, stmt: &str, depth: usize) {
         let mut expanded = [0u8; MAX_LINE_LEN];
-        let Ok(line) = expand_vars(stmt, ctx.env, &mut expanded) else {
+        let Ok(line) = expand_vars(stmt, &ctx.env_state.env, &mut expanded) else {
             let _ = writeln!(ctx.uart, "error: variable expansion failed");
             return;
         };
@@ -654,12 +772,12 @@ mod bare_metal {
             Some(BuiltinCmd::Bdinfo) => exec_bdinfo(ctx),
             Some(BuiltinCmd::Printenv) => {
                 if count == 1 {
-                    for (k, v) in ctx.env.iter() {
+                    for (k, v) in ctx.env_state.env.iter() {
                         let _ = writeln!(ctx.uart, "{k}={v}");
                     }
                 } else {
                     let key = args[1];
-                    if let Some(val) = ctx.env.get(key) {
+                    if let Some(val) = ctx.env_state.env.get(key) {
                         let _ = writeln!(ctx.uart, "{key}={val}");
                     } else {
                         let _ = writeln!(ctx.uart, "## Error: \"{key}\" not defined");
@@ -670,13 +788,17 @@ mod bare_metal {
                 if count < 2 {
                     let _ = writeln!(ctx.uart, "usage: setenv <name> [value]");
                 } else if count == 2 {
-                    let _ = ctx.env.unset(args[1]);
-                } else if let Err(err) = ctx.env.set(args[1], args[2]) {
+                    let _ = ctx.env_state.env.unset(args[1]);
+                } else if let Err(err) = ctx.env_state.env.set(args[1], args[2]) {
                     let _ = writeln!(ctx.uart, "setenv failed: {err:?}");
                 }
             }
+            Some(BuiltinCmd::Saveenv) => exec_saveenv(ctx),
             Some(BuiltinCmd::Run) => exec_run(ctx, &args[1..count], depth),
             Some(BuiltinCmd::Wdt) => exec_wdt(ctx, &args[1..count]),
+            Some(BuiltinCmd::Mmc) => exec_mmc(ctx, &args[1..count]),
+            Some(BuiltinCmd::Ext4Load) => exec_fs_load(ctx, &args[1..count], true),
+            Some(BuiltinCmd::FatLoad) => exec_fs_load(ctx, &args[1..count], false),
             Some(BuiltinCmd::Md) => exec_md(ctx.uart, args[0], &args[1..count]),
             Some(BuiltinCmd::Mw) => exec_mw(ctx.uart, args[0], &args[1..count]),
             Some(BuiltinCmd::Reset) => {
@@ -684,7 +806,7 @@ mod bare_metal {
                 reset_board(ctx.pm_base);
             }
             Some(_) => {
-                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 1", args[0]);
+                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 2", args[0]);
             }
             None => {
                 let _ = writeln!(ctx.uart, "Unknown command '{}' - try 'help'", args[0]);
@@ -720,11 +842,32 @@ mod bare_metal {
             if mmu_enabled() { "on" } else { "off" }
         );
 
-        let mut env = EnvStore::new();
-        let _ = env.set("kernel_addr_r", "0x00080000");
-        let _ = env.set("fdt_addr_r", "0x02600000");
-        let _ = env.set("ramdisk_addr_r", "0x08000000");
-        let _ = env.set("hatos_confirmed_slot", "a");
+        let mut sd = SdHostDevice::probe();
+        let mut env_state = if let Some(card) = sd.as_mut() {
+            let mib = (card.sector_count() * 512) / (1024 * 1024);
+            let _ = writeln!(
+                uart,
+                "MMC:   {} ({} MiB, {}-bit)",
+                if card.is_sdhc() { "SDHC" } else { "SDSC" },
+                mib,
+                card.bus_width()
+            );
+            if let Ok(loaded) = load_from_mmc(card) {
+                let _ = writeln!(
+                    uart,
+                    "Env:   loaded {:?} copy (flags={})",
+                    loaded.active,
+                    loaded.env.flags()
+                );
+                loaded
+            } else {
+                let _ = writeln!(uart, "Env:   no valid MMC env; using defaults");
+                default_env_state()
+            }
+        } else {
+            let _ = writeln!(uart, "MMC:   none");
+            default_env_state()
+        };
 
         let mut line_buf = [0u8; 256];
         loop {
@@ -733,7 +876,8 @@ mod bare_metal {
             if let Ok(line) = core::str::from_utf8(&line_buf[..len]) {
                 let mut ctx = BootCtx {
                     uart: &mut uart,
-                    env: &mut env,
+                    env_state: &mut env_state,
+                    sd: &mut sd,
                     board: board.as_ref(),
                     dtb_pa,
                     pm_base,
@@ -741,6 +885,15 @@ mod bare_metal {
                 run_line(&mut ctx, line, 0);
             }
         }
+    }
+
+    fn default_env_state() -> MmcEnvState {
+        let mut env = EnvStore::new();
+        let _ = env.set("kernel_addr_r", "0x00080000");
+        let _ = env.set("fdt_addr_r", "0x02600000");
+        let _ = env.set("ramdisk_addr_r", "0x08000000");
+        let _ = env.set("hatos_confirmed_slot", "a");
+        MmcEnvState::new(env)
     }
 
     #[panic_handler]
