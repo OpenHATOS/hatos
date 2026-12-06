@@ -8,8 +8,15 @@ In an experimental QEMU image, U-Boot saved trial consumption to a
 redundant MMC environment before resetting and booting the confirmed
 ext4 slot. Both root slots mounted read-only in the Rust kernel, with
 the shared ext4 data mounted by userspace. The local QEMU build reset
-as soon as U-Boot armed the watchdog. Timing and handoff to a stalled
-kernel still need a physical Pi test.
+as soon as U-Boot armed the watchdog.
+
+On a physical Pi 3 B Rev 1.2, a single-slot probe booted HATOS from ext4
+through U-Boot 2026.10. U-Boot armed the BCM2837 watchdog for nine seconds
+and called `booti` on an ARM64 image that looped at entry. The next
+U-Boot banner appeared 12.26 seconds after arming, including firmware
+startup. HATOS then booted from the same ext4 slot and reached its console.
+Physical tests of two-slot selection and the kernel's watchdog takeover
+for a healthy trial are still pending.
 
 ## Proposed update flow
 
@@ -53,9 +60,9 @@ inactive slot.
 Raspberry Pi firmware's `tryboot` can select an alternate configuration
 once, with the default returning after reset. The Pi 3 B still needs a way
 to reset itself if the trial stalls before userspace. The EEPROM bootloader
-watchdog option applies to newer Pi models. Verify the BCM2837 watchdog
-across the loader-to-kernel handoff on the physical Pi before choosing the
-boot mechanism. The kernel must take over the short hardware timeout early
+watchdog option applies to newer Pi models. The physical probe verified
+that U-Boot can hand off to a kernel with the BCM2837 watchdog still armed.
+The kernel must take over the short hardware timeout early
 and enforce a finite confirmation window. [Pi tryboot](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#tryboot) · [Pi watchdog settings](https://www.raspberrypi.com/documentation/computers/config_txt.html#kernel_watchdog_timeout) · [U-Boot Pi support](https://docs.u-boot.org/en/latest/board/broadcom/raspberrypi.html)
 
 Start with a separately provisioned card and retain the existing card as
@@ -80,8 +87,9 @@ images must omit build-host SSH credentials and telemetry private keys.
   wrong-board bundle, mounted-slot refusal, torn boot records, failed root
   handoff, successful confirmation, and explicit rollback. Check both the
   running kernel and the actual root mount, as well as data survival.
-- On the Pi 3 B, test from a spare SD card. Intentionally hang a trial
-  kernel before it reaches PID 1. Observe the watchdog reset and reconnect
+- On the Pi 3 B, use a spare SD card or verify a full image of the existing
+  card before reflashing it. Intentionally hang a trial kernel before it
+  reaches PID 1. Observe the watchdog reset and reconnect
   to the previous release over SSH. Repeat with power cut before and after
   the trial record is written, then confirm a healthy release and roll
   back on demand. Record observed timings and serial output.

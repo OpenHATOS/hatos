@@ -2501,6 +2501,14 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - The original kernel recognized the trial MBR as legacy and mounted FAT32 `/data` from p1. Changed SDHOST to skip legacy auto-mount when `hatos.root=` selects the system root. Verified `/proc/self/mountinfo` on both slots: the selected p2 or p3 was read-only and `/data` was writable ext4 on p4. The legacy ext2 and FAT32 paths still passed `just smoke-rust-storage`, and `just check` passed.
 - The A/B prototype is an unflashed local fixture. Its immediate QEMU reset proves persisted fallback logic but leaves watchdog timing and handoff for a spare-card hardware check.
 
+### 2026-12-05 — Physical Pi 3 B watchdog handoff
+
+- After a clean HATOS shutdown, made a read-only image of all 31,914,983,424 bytes of the installed card and compared the image byte for byte against a second read from the same attachment. Both passes averaged 98.8 MB/s. Saved a SHA-256 sidecar and verified it before replacing the card contents.
+- The guarded flasher wrote the single-slot U-Boot probe, checked the filesystems and recorded the new fingerprint. On the Pi 3 B Rev 1.2, U-Boot v2026.10 loaded the 30,580,120-byte HATOS kernel from ext4 in about 1.26 seconds (23.2 MiB/s) and PID 1 switched to the read-only SD root.
+- Armed the BCM2837 watchdog for nine seconds before handing off to a self-branching payload. Tested both U-Boot `go` and the ARM64 kernel handoff `booti`. The first U-Boot banners returned in 12.25 and 12.26 seconds respectively, including firmware startup. HATOS returned to the console from the same root each time. UART transcripts are under `build/boot-selector/`.
+- The card remains on the single-slot probe with HATOS running. The original card image is available for restoration. The separate QEMU experiment covered two-slot selection. Physical two-slot selection, watchdog takeover by a healthy kernel and signed network staging remain in #93.
+- After the final watchdog reboot, SSH confirmed that the root was read-only ext4 on p2 and `/data` was writable ext4 on p4.
+
 ### 2026-12-05 — Isolating `hatosctl` regex features (#9)
 
 - The full guest Cargo invocation unified `regex` features with `hatos-ff-search` and other packages, so changing `hatosctl` alone would not change the packaged binary. Both kernel build paths now build `hatosctl` in a separate locked invocation after the other guest packages and check its target-specific production feature graph. The graph keeps `std`, every Unicode feature, and the PikeVM, without `perf` features.
