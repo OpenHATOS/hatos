@@ -2574,3 +2574,16 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
   - `fs.rs`: MBR partition listing/opening (`list_partitions`, `open_partition`) and bounds-checked `ext4load`/`fatload` reusing `kernel-core::{block, ext4, fat32}`, host-tested against real `mke2fs` ext4 (`config/ext4-features.conf`) + `mkfs.vfat` FAT32 MBR images.
   - `sdhost.rs`: polled BCM2835 SDHOST (`0x3f20_2000`, GPIO48..53 `Alt0`) block driver implementing `BlockDevice` (100 KiB raw `hatos-boot.img`).
 - Upgraded `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to attach a 64 MiB disposable MBR SD image (p1 FAT32 + p2 ext4). Verified in QEMU `raspi3b`: `mmc info` (SDSC 4-bit 25 MHz), `mmc part`, `ext4load mmc 0:2 0x00200000 /boot/payload.bin` (`00200000: deadbeef`, `filesize=11`), alternating `saveenv` (`Primary` `flags=1` -> `Redundant` `flags=2`), and automatic reload of `Some(Redundant) copy (flags=2)` with `persist_marker=hatos_phase2_v2` after `wdt start 9000` reset.
+
+### 2026-12-06 — UI benchmark and CI verification (#11)
+
+- `just bench-ui` passed on `main` `1c05a1a`: Linux QEMU TCG with all six apps open, idle host CPU `24.0%`, median/max focus latency `6.20/22.19 ms`, `5 ms` sampling, control-plane timing.
+- Launcher/forwarding CI passed on `main` `c558989` (run `47610299426`).
+- Coverage CI passed on `main` `1c05a1a` (run `47612554388`).
+
+### 2026-12-06 — D4 dynamic userspace compatibility plan (#72)
+
+- Authored `docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md` for step 1d (D4) of `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, grounding the plan in the current Rust kernel implementation (`kernel/crates/kernel-core/src/elf.rs`, `abi.rs`, `pmap.rs`, and `kernel/crates/hatos-kernel/src/mm/vm.rs`, `mm/mod.rs`, `syscall/mod.rs`, `sched/mod.rs`, `vfs/mod.rs`, `arch/context.rs`, `arch/exceptions.rs`).
+- Separated the current Linux v7.3.7 fallback and Rust static ELF64 baseline (`MAP_ANONYMOUS` + `/dev/fb0` `mmap` only; `PT_INTERP` skipped; `ElfError` mapped to `-EINVAL`) from the planned AArch64 musl `PT_INTERP` handoff, `auxv`/stack layout, regular-file `mmap` lock-ordering/identity/permission/error/`SIGBUS` contract (`#47`, `#50`, `#88`), phased delivery, and dual-kernel verification fixtures (`#95`), leaving `#96` (glibc) and `#84` (set-ID exec) explicitly out of scope.
+- Linked Plan D4 from `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, `docs/kernel-build.md`, `docs/README.md`, and `README.md`.
+- Verification: `git diff --check` passed cleanly on the Markdown-only deliverable; `just check` passed on the `1c05a1a` source baseline (controller task `t9yg`, exit 0).
