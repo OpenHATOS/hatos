@@ -112,7 +112,12 @@ When updating the `linux/` submodule to a new Linux release:
 1. Generate a candidate baseline with `--allow-head-mismatch` into a temporary
    path (e.g. `build/abi-candidate.json`). The generator automatically resolves
    [config/qemu-pi3.config](../config/qemu-pi3.config) out-of-tree against the
-   candidate `linux/` checkout before extracting UAPI headers and layouts:
+   candidate `linux/` checkout before extracting UAPI headers and layouts. If
+   the candidate kernel enables or disables a gated non-syscall interface, the
+   validator rejects stale `interface_groups` classifications; either update a
+   candidate copy of [config/linux-abi-support.json](../config/linux-abi-support.json)
+   and pass it with `--support` (keeping the pinned baseline inputs unchanged)
+   or resolve the reported conflicts and re-run before diffing:
 
    ```sh
    # host
