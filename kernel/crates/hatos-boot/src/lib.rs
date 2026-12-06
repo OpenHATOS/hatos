@@ -16,6 +16,7 @@
 pub mod boot;
 pub mod cmd;
 pub mod env;
+pub mod fdt_edit;
 pub mod fs;
 pub mod image;
 pub mod mem;
