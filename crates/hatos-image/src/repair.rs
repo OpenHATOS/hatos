@@ -6,11 +6,14 @@
 //! and one `rename(2)` makes it the image. The original stays reachable as
 //! `{image}.pre-fsck` for `--rollback`. A crash at any step leaves the original
 //! image at its path unchanged; the next `fsck` run cleans its PID-named
-//! staging files (`{image}.fsck-<pid>` and `{image}.fsck-<pid>.p4`), whereas
-//! abrupt termination during exclusive range extraction can leave an orphan
-//! `.hatos-extract-*` directory. There is no state file and no resume.
+//! staging files (`{image}.fsck-<pid>` and `{image}.fsck-<pid>.p4`) and
+//! reclaims stale canonical `.hatos-extract-<scope-hash>-<pid>-XXXXXX`
+//! directories scoped to that image's `fsck` operation. There is no state file
+//! and no resume.
 
 use std::{
+    ffi::{CStr, CString, OsStr},
+    fmt::Write as _,
     fs::{self, File, OpenOptions},
     io,
     os::unix::{
@@ -21,9 +24,12 @@ use std::{
     process::Command,
 };
 
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, openat, statat, unlinkat};
+use sha2::{Digest, Sha256};
+
 use crate::{
     invalid,
-    lock::{ImageLock, lock_image},
+    lock::{ImageLock, lock_image, try_lock},
     mbr::{Partition, decode_mbr},
     probe::{VolumeState, probe_data},
     sparse::{ZeroMode, clone_file, copy_range, ranges_equal},
@@ -212,7 +218,7 @@ pub fn real_e2fsck(path: &Path, mode: CheckerMode) -> io::Result<i32> {
 }
 
 #[expect(unsafe_code, reason = "kill(2) with signal 0 has no safe std wrapper")]
-fn pid_alive(pid: u32) -> bool {
+pub(crate) fn pid_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return true;
     };
@@ -239,6 +245,14 @@ fn parent_of(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Parse the canonical decimal spelling of a positive Linux `pid_t` (`1..=i32::MAX`, no leading zeros).
+pub(crate) fn parse_canonical_pid(digits: &str) -> Option<u32> {
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|p| p.to_string() == digits && *p > 0 && i32::try_from(*p).is_ok())
+}
+
 /// `{image}.<prefix><pid>[rest]` files in the image's directory: (path, pid, rest).
 ///
 /// Names are matched as bytes: two distinct Unix names never share a prefix
@@ -263,11 +277,7 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
         // HATOS: only the spelling `format!("{pid}")` produces (no leading
         // zeros) of a pid Linux can give (positive, fits a signed pid_t), so
         // a name this tool never generates is never matched.
-        let Some(pid) = digits
-            .parse::<u32>()
-            .ok()
-            .filter(|p| p.to_string() == digits && *p > 0 && i32::try_from(*p).is_ok())
-        else {
+        let Some(pid) = parse_canonical_pid(&digits) else {
             continue;
         };
         found.push((item.path(), pid, rest[digits.len()..].to_owned()));
@@ -276,8 +286,9 @@ fn staged(image: &Path, prefix: &str) -> io::Result<Vec<(PathBuf, u32, String)>>
     Ok(found)
 }
 
-/// Remove `{image}.fsck-<pid>` clones and their `{image}.fsck-<pid>.p4`
-/// copies left by processes that are gone; no other name is touched.
+/// Remove `{image}.fsck-<pid>` clones, their `{image}.fsck-<pid>.p4`
+/// copies, and stale `.hatos-extract-<scope-hash>-<pid>-XXXXXX` staging
+/// directories left by processes that are gone; no other name is touched.
 ///
 /// Each file is locked first and stays locked until it is unlinked, so a file
 /// that another process still holds is never removed from under it.
@@ -295,6 +306,10 @@ fn remove_stale_staging(image: &Path) -> io::Result<()> {
         };
         let _ = fs::remove_file(&path);
         drop(guard);
+    }
+    if let Some(scope_tag) = fsck_extract_scope(image) {
+        let image_id = fs::metadata(image).ok().map(|m| (m.dev(), m.ino()));
+        reclaim_stale_extract_stages(parent_of(image), &scope_tag, image_id)?;
     }
     Ok(())
 }
@@ -424,17 +439,354 @@ pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()
     fill_extract(image, &p, out, &target, &source)
 }
 
+const EXTRACT_STAGE_DIR_PREFIX: &str = ".hatos-extract-";
+const EXTRACT_STAGE_FILE_PREFIX: &str = "extract-";
+const EXTRACT_RAND_LEN: usize = 6;
+const EXTRACT_SCOPE_TAG_BYTES: usize = 8;
+const EXTRACT_SCOPE_TAG_LEN: usize = EXTRACT_SCOPE_TAG_BYTES * 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractScopeKind {
+    Output,
+    Fsck,
+    Corrupt,
+}
+
+/// Compute a fixed-width, domain-separated scope tag (16 lowercase hex chars)
+/// from the operation kind and raw basename bytes so long or non-UTF-8 output
+/// names stay well below `NAME_MAX` and operation-kind domains are hashed
+/// separately.
+pub(crate) fn extract_scope_tag(kind: ExtractScopeKind, name: &OsStr) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    let domain: &[u8] = match kind {
+        ExtractScopeKind::Output => b"hatos-extract:output\0",
+        ExtractScopeKind::Fsck => b"hatos-extract:fsck\0",
+        ExtractScopeKind::Corrupt => b"hatos-extract:corrupt\0",
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(EXTRACT_SCOPE_TAG_LEN);
+    for b in &digest[..EXTRACT_SCOPE_TAG_BYTES] {
+        let _ = write!(tag, "{b:02x}");
+    }
+    Some(tag)
+}
+
+/// Parse a canonical extraction stage directory name:
+/// `.hatos-extract-<16-hex-scope-tag>-<canonical_pid>-<6 alnum>`.
+pub(crate) fn parse_extract_stage_name(scope_tag: &str, candidate: &OsStr) -> Option<u32> {
+    if scope_tag.len() != EXTRACT_SCOPE_TAG_LEN
+        || !scope_tag
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let rest = std::str::from_utf8(candidate.as_bytes())
+        .ok()?
+        .strip_prefix(EXTRACT_STAGE_DIR_PREFIX)?
+        .strip_prefix(scope_tag)?
+        .strip_prefix('-')?;
+    let (pid_str, rand_str) = rest.split_once('-')?;
+    let pid = parse_canonical_pid(pid_str)?;
+    (rand_str.len() == EXTRACT_RAND_LEN && rand_str.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(pid)
+}
+
+/// Match a canonical extraction stage file name: `extract-<6 alnum>`.
+pub(crate) fn parse_extract_stage_file_name(candidate: &OsStr) -> bool {
+    let Some(rand_bytes) = candidate
+        .as_bytes()
+        .strip_prefix(EXTRACT_STAGE_FILE_PREFIX.as_bytes())
+    else {
+        return false;
+    };
+    rand_bytes.len() == EXTRACT_RAND_LEN && rand_bytes.iter().all(u8::is_ascii_alphanumeric)
+}
+
+fn extract_stage_prefix(scope_tag: &str, pid: u32) -> String {
+    format!("{EXTRACT_STAGE_DIR_PREFIX}{scope_tag}-{pid}-")
+}
+
+fn fsck_extract_scope(image: &Path) -> Option<String> {
+    extract_scope_tag(ExtractScopeKind::Fsck, image.file_name()?)
+}
+
+/// Non-owner permission bits (`0o077`): owner-only staging (`0700` dir / `0600` file,
+/// independent of process umask) must have no group or other bits set.
+const NON_OWNER_PERMS: Mode = Mode::RWXG.union(Mode::RWXO);
+
+fn is_owner_only_mode(raw_mode: u32) -> bool {
+    !Mode::from_raw_mode(raw_mode).intersects(NON_OWNER_PERMS)
+}
+
+fn is_private_owned_dir(meta: &fs::Metadata, owner_uid: u32, dev: u64) -> bool {
+    meta.is_dir() && meta.uid() == owner_uid && is_owner_only_mode(meta.mode()) && meta.dev() == dev
+}
+
+fn is_private_owned_stage_file(
+    meta: &fs::Metadata,
+    owner_uid: u32,
+    dev: u64,
+    protected_id: Option<(u64, u64)>,
+) -> bool {
+    meta.file_type().is_file()
+        && meta.uid() == owner_uid
+        && is_owner_only_mode(meta.mode())
+        && meta.nlink() == 1
+        && meta.dev() == dev
+        && protected_id != Some((meta.dev(), meta.ino()))
+}
+
+fn stat_is_private_file(
+    st: &Stat,
+    owner_uid: u32,
+    dev: u64,
+    protected_id: Option<(u64, u64)>,
+) -> bool {
+    FileType::from_raw_mode(st.st_mode) == FileType::RegularFile
+        && st.st_uid == owner_uid
+        && is_owner_only_mode(st.st_mode)
+        && st.st_nlink == 1
+        && st.st_dev == dev
+        && protected_id != Some((st.st_dev, st.st_ino))
+}
+
+struct StageReclaimCtx<'a, F> {
+    parent_dev: u64,
+    owner_uid: u32,
+    protected_id: Option<(u64, u64)>,
+    is_pid_alive: &'a F,
+}
+
+struct VerifiedStageDir<'a> {
+    path: &'a Path,
+    file: &'a File,
+    id: (u64, u64),
+    pid: u32,
+}
+
+enum StageDirContent {
+    Empty,
+    One(CString),
+    Unexpected,
+}
+
+fn read_single_stage_entry(dir_file: &File) -> StageDirContent {
+    let Ok(mut dir) = Dir::read_from(dir_file) else {
+        return StageDirContent::Unexpected;
+    };
+    let mut single: Option<CString> = None;
+    for entry in &mut dir {
+        let Ok(entry) = entry else {
+            return StageDirContent::Unexpected;
+        };
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        if single.is_some() {
+            return StageDirContent::Unexpected;
+        }
+        single = Some(name.to_owned());
+    }
+    match single {
+        Some(name) => StageDirContent::One(name),
+        None => StageDirContent::Empty,
+    }
+}
+
+fn dir_matches_id(dir_path: &Path, dir_id: (u64, u64), owner_uid: u32, parent_dev: u64) -> bool {
+    fs::symlink_metadata(dir_path).is_ok_and(|meta| {
+        is_private_owned_dir(&meta, owner_uid, parent_dev) && (meta.dev(), meta.ino()) == dir_id
+    })
+}
+
+fn try_reclaim_extract_stage<F: Fn(u32) -> bool>(
+    dir_path: &Path,
+    pid: u32,
+    ctx: &StageReclaimCtx<'_, F>,
+) {
+    let Ok(lmeta) = fs::symlink_metadata(dir_path) else {
+        return;
+    };
+    if !is_private_owned_dir(&lmeta, ctx.owner_uid, ctx.parent_dev) {
+        return;
+    }
+    let Ok(dir_file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir_path)
+    else {
+        return;
+    };
+    let Ok(dmeta) = dir_file.metadata() else {
+        return;
+    };
+    let dir_id = (dmeta.dev(), dmeta.ino());
+    if !is_private_owned_dir(&dmeta, ctx.owner_uid, ctx.parent_dev)
+        || dir_id != (lmeta.dev(), lmeta.ino())
+    {
+        return;
+    }
+    let child_cstr = match read_single_stage_entry(&dir_file) {
+        StageDirContent::Unexpected => return,
+        StageDirContent::Empty => {
+            // Revalidate directory pathname against its verified inode before rmdir (never follows final symlinks).
+            if dir_matches_id(dir_path, dir_id, ctx.owner_uid, ctx.parent_dev)
+                && !(ctx.is_pid_alive)(pid)
+            {
+                let _ = fs::remove_dir(dir_path);
+            }
+            return;
+        }
+        StageDirContent::One(name) => name,
+    };
+    if !parse_extract_stage_file_name(OsStr::from_bytes(child_cstr.to_bytes())) {
+        return;
+    }
+    let stage_dir = VerifiedStageDir {
+        path: dir_path,
+        file: &dir_file,
+        id: dir_id,
+        pid,
+    };
+    try_reclaim_extract_stage_file(&stage_dir, &child_cstr, ctx);
+}
+
+fn try_reclaim_extract_stage_file<F: Fn(u32) -> bool>(
+    stage_dir: &VerifiedStageDir<'_>,
+    child_name: &CStr,
+    ctx: &StageReclaimCtx<'_, F>,
+) {
+    let Ok(st_before) = statat(stage_dir.file, child_name, AtFlags::SYMLINK_NOFOLLOW) else {
+        return;
+    };
+    if !stat_is_private_file(&st_before, ctx.owner_uid, ctx.parent_dev, ctx.protected_id) {
+        return;
+    }
+    let child_id = (st_before.st_dev, st_before.st_ino);
+    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(file) = openat(stage_dir.file, child_name, flags, Mode::empty()).map(File::from) else {
+        return;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return;
+    };
+    if !is_private_owned_stage_file(&fmeta, ctx.owner_uid, ctx.parent_dev, ctx.protected_id)
+        || (fmeta.dev(), fmeta.ino()) != child_id
+    {
+        return;
+    }
+    if !matches!(try_lock(&file), Ok(true)) {
+        return;
+    }
+    let (Ok(st_after), Ok(fmeta_after)) = (
+        statat(stage_dir.file, child_name, AtFlags::SYMLINK_NOFOLLOW),
+        file.metadata(),
+    ) else {
+        return;
+    };
+    if !dir_matches_id(stage_dir.path, stage_dir.id, ctx.owner_uid, ctx.parent_dev)
+        || !stat_is_private_file(&st_after, ctx.owner_uid, ctx.parent_dev, ctx.protected_id)
+        || (st_after.st_dev, st_after.st_ino) != child_id
+        || !is_private_owned_stage_file(
+            &fmeta_after,
+            ctx.owner_uid,
+            ctx.parent_dev,
+            ctx.protected_id,
+        )
+        || (fmeta_after.dev(), fmeta_after.ino()) != child_id
+        || (ctx.is_pid_alive)(stage_dir.pid)
+    {
+        return;
+    }
+    if unlinkat(stage_dir.file, child_name, AtFlags::empty()).is_ok() {
+        drop(file);
+        // Revalidate directory pathname against its verified inode before rmdir (never follows final symlinks).
+        if dir_matches_id(stage_dir.path, stage_dir.id, ctx.owner_uid, ctx.parent_dev)
+            && !(ctx.is_pid_alive)(stage_dir.pid)
+        {
+            let _ = fs::remove_dir(stage_dir.path);
+        }
+    }
+}
+
+fn reclaim_stale_extract_stages(
+    parent: &Path,
+    scope_tag: &str,
+    protected_id: Option<(u64, u64)>,
+) -> io::Result<()> {
+    reclaim_stale_extract_stages_with(
+        parent,
+        scope_tag,
+        protected_id,
+        crate::install::current_euid(),
+        pid_alive,
+    )
+}
+
+/// Reclaim abandoned `.hatos-extract-<scope-hash>-<pid>-XXXXXX` staging
+/// directories in `parent` whose owning process is dead, owned by `owner_uid`,
+/// private (`0700` / no group or other permissions), on the same device as
+/// `parent`, and holding at most one canonical private unlocked `extract-XXXXXX`
+/// regular file.
+pub(crate) fn reclaim_stale_extract_stages_with(
+    parent: &Path,
+    scope_tag: &str,
+    protected_id: Option<(u64, u64)>,
+    owner_uid: u32,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> io::Result<()> {
+    if scope_tag.is_empty() {
+        return Ok(());
+    }
+    let parent_dev = fs::metadata(parent)?.dev();
+    let my_pid = std::process::id();
+    let ctx = StageReclaimCtx {
+        parent_dev,
+        owner_uid,
+        protected_id,
+        is_pid_alive: &is_pid_alive,
+    };
+    for item in fs::read_dir(parent)? {
+        let item = item?;
+        let Some(pid) = parse_extract_stage_name(scope_tag, &item.file_name()) else {
+            continue;
+        };
+        if pid == my_pid || is_pid_alive(pid) {
+            continue;
+        }
+        try_reclaim_extract_stage(&item.path(), pid, &ctx);
+    }
+    Ok(())
+}
+
 /// Copy `p`'s range of `image` to the **new** plain file `out`.
 ///
 /// The copy is staged in a private (`0700`) temporary directory inside `out`'s
-/// parent directory as a mode `0600` file, filled with a sparse bounded copy,
-/// and published with namespace-atomic no-clobber semantics (`renameat2` with
+/// parent directory (`.hatos-extract-<scope-hash>-<pid>-XXXXXX/extract-XXXXXX`,
+/// where `<scope-hash>` is a 16-hex-char domain-separated SHA-256 tag over the
+/// operation kind and raw basename bytes) as a mode `0600` file under an
+/// exclusive `F_OFD_SETLK` write lock, filled with a sparse bounded copy, and
+/// published with namespace-atomic no-clobber semantics (`renameat2` with
 /// `RENAME_NOREPLACE` on Linux, or `hard_link` and `unlink` fallback) only
 /// after the copy succeeds. `extract_range` does not `fsync` the file or parent
 /// directory, so publication is namespace-atomic rather than power-loss
 /// durable. On normal error cleanup, only the private staging directory and
-/// staged file are removed (`out` is never unlinked); abrupt termination
-/// (`SIGKILL` or power loss) can leave an orphan `.hatos-extract-*` directory.
+/// staged file are removed (`out` is never unlinked).
+///
+/// Before creating a new staging directory (and only after source bounds and
+/// `out` non-existence checks pass), `extract_range` reclaims stale canonical
+/// staging directories in `out`'s parent for the same scope whose owning PID is
+/// dead and whose staged file is unlocked. Legacy `.hatos-extract-XXXXXX`
+/// directories, live or reused PIDs (unless proven dead), foreign-UID entries,
+/// symlinks, extra hard links, and directories with unexpected or non-private
+/// contents are left untouched.
 ///
 /// # Guarantees and trust boundary
 /// - An existing name, symlink, or source alias at `out` is never overwritten
@@ -462,6 +814,33 @@ pub(crate) fn extract_range_with(
     out: &Path,
     before_publish: impl FnOnce(),
 ) -> io::Result<()> {
+    let out_name = out
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| invalid("output path has no file name"))?;
+    let scope_tag = extract_scope_tag(ExtractScopeKind::Output, out_name)
+        .ok_or_else(|| invalid("output path has no file name"))?;
+    extract_range_scoped_with(image, p, out, &scope_tag, true, before_publish)
+}
+
+pub(crate) fn extract_range_scoped(
+    image: &File,
+    p: &Partition,
+    out: &Path,
+    scope_tag: &str,
+    reclaim: bool,
+) -> io::Result<()> {
+    extract_range_scoped_with(image, p, out, scope_tag, reclaim, || {})
+}
+
+pub(crate) fn extract_range_scoped_with(
+    image: &File,
+    p: &Partition,
+    out: &Path,
+    scope_tag: &str,
+    reclaim: bool,
+    before_publish: impl FnOnce(),
+) -> io::Result<()> {
     let source = check_extract_bounds(image, p)?;
     match fs::symlink_metadata(out) {
         Ok(_) => {
@@ -473,16 +852,33 @@ pub(crate) fn extract_range_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    let parent = parent_of(out);
+    if reclaim {
+        reclaim_stale_extract_stages(parent, scope_tag, Some((source.dev(), source.ino())))?;
+    }
     let stage_dir = tempfile::Builder::new()
-        .prefix(".hatos-extract-")
+        .prefix(&extract_stage_prefix(scope_tag, std::process::id()))
+        .rand_bytes(EXTRACT_RAND_LEN)
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent_of(out))?;
+        .tempdir_in(parent)?;
     let stage = tempfile::Builder::new()
-        .prefix("extract-")
+        .prefix(EXTRACT_STAGE_FILE_PREFIX)
+        .rand_bytes(EXTRACT_RAND_LEN)
         .tempfile_in(stage_dir.path())?;
+    if !try_lock(stage.as_file())? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "extraction staging file {} is held by another process",
+                stage.path().display()
+            ),
+        ));
+    }
     fill_extract(image, p, stage.path(), stage.as_file(), &source)?;
     before_publish();
-    stage.persist_noclobber(out).map_err(|e| e.error)?;
+    let published = stage.persist_noclobber(out).map_err(|e| e.error)?;
+    drop(stage_dir);
+    drop(published);
     Ok(())
 }
 
@@ -511,14 +907,14 @@ fn fill_extract(
     copy_range(image, p.offset(), target, 0, p.len(), ZeroMode::Skip)
 }
 
-/// [`extract_range`] over a staging name this run owns: an earlier copy is removed first.
-fn extract_fresh(image: &File, p: &Partition, out: &Path) -> io::Result<()> {
+/// [`extract_range_scoped`] over a staging name this run owns: an earlier copy is removed first.
+fn extract_fresh(image: &File, p: &Partition, out: &Path, scope_tag: &str) -> io::Result<()> {
     match fs::remove_file(out) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    extract_range(image, p, out)
+    extract_range_scoped(image, p, out, scope_tag, false)
 }
 
 /// Staging bookkeeping for cleanup after a failure.
@@ -646,8 +1042,10 @@ fn fsck_locked(
 
     // Step 3: p4 as a plain file, checked or repaired there, so no offset or
     // geometry can reach outside p4.
+    let extract_scope =
+        fsck_extract_scope(image).ok_or_else(|| invalid("image path has no file name"))?;
     let p4 = p4_of(clone)?;
-    extract_fresh(clone, &p4, &staging.p4)?;
+    extract_fresh(clone, &p4, &staging.p4, &extract_scope)?;
     let checker_mode = if mode == RepairMode::Check {
         CheckerMode::Check
     } else {
@@ -673,7 +1071,7 @@ fn fsck_locked(
     fs.step_done(4)?;
 
     // Step 5: verify the clone.
-    extract_fresh(clone, &p4, &staging.p4)?;
+    extract_fresh(clone, &p4, &staging.p4, &extract_scope)?;
     let verify = run_e2fsck(&staging.p4, CheckerMode::Check)?;
     if verify != 0 {
         return Err(io::Error::other(format!(

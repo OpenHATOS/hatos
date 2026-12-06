@@ -1,9 +1,13 @@
 //! Creating, updating and resetting the SD image under the image lock.
 
 use std::{
-    fs::{self, File},
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -175,6 +179,8 @@ fn validate_inputs(parts: &[Partition; 4], inputs: &Inputs) -> io::Result<Slots>
     Ok(slots)
 }
 
+const PRIVATE_NEW_RAND_LEN: usize = 6;
+
 /// Open and lock `image`. When it does not exist, create and lock a private
 /// file beside it instead; the second value is then the path to publish it at.
 ///
@@ -200,9 +206,10 @@ pub(crate) fn open_locked_with(
     let parent = parent_dir(image);
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(image.file_name().unwrap_or_default());
-    prefix.push(".new-");
+    prefix.push(format!(".new-{}-", std::process::id()));
     let (file, private) = tempfile::Builder::new()
         .prefix(&prefix)
+        .rand_bytes(PRIVATE_NEW_RAND_LEN)
         .tempfile_in(parent)?
         .keep()
         .map_err(|e| e.error)?;
@@ -214,6 +221,183 @@ pub(crate) fn open_locked_with(
             Err(e)
         }
     }
+}
+
+/// Parse a canonical abandoned private new-image filename:
+/// `.<image_name>.new-<canonical_pid>-<6 alnum>`.
+pub(crate) fn parse_private_new_name(image_name: &OsStr, candidate: &OsStr) -> Option<u32> {
+    if image_name.is_empty() {
+        return None;
+    }
+    let rest = candidate
+        .as_bytes()
+        .strip_prefix(b".")?
+        .strip_prefix(image_name.as_bytes())?
+        .strip_prefix(b".new-")?;
+    let rest = std::str::from_utf8(rest).ok()?;
+    let (pid_str, rand_str) = rest.split_once('-')?;
+    let pid = crate::repair::parse_canonical_pid(pid_str)?;
+    (rand_str.len() == PRIVATE_NEW_RAND_LEN && rand_str.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(pid)
+}
+
+#[expect(unsafe_code, reason = "geteuid(2) has no safe std wrapper")]
+pub(crate) fn current_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
+fn remove_stale_private_builds(image: &Path, lock: &ImageLock, created: bool) -> io::Result<()> {
+    remove_stale_private_builds_with(
+        image,
+        lock,
+        created,
+        current_euid(),
+        crate::repair::pid_alive,
+    )
+}
+
+fn try_reclaim_crash_link(
+    image: &Path,
+    path: &Path,
+    lock: &ImageLock,
+    locked_id: (u64, u64),
+    owner_uid: u32,
+) {
+    if path == image {
+        return;
+    }
+    let Ok(held_before) = lock.file().metadata() else {
+        return;
+    };
+    if !held_before.file_type().is_file()
+        || (held_before.dev(), held_before.ino()) != locked_id
+        || held_before.uid() != owner_uid
+        || held_before.nlink() <= 1
+    {
+        return;
+    }
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return;
+    };
+    if !fmeta.file_type().is_file()
+        || fmeta.uid() != owner_uid
+        || fmeta.nlink() <= 1
+        || (fmeta.dev(), fmeta.ino()) != locked_id
+    {
+        return;
+    }
+    let (Ok(held_after), Ok(pub_after), Ok(lmeta_after)) = (
+        lock.file().metadata(),
+        fs::symlink_metadata(image),
+        fs::symlink_metadata(path),
+    ) else {
+        return;
+    };
+    if !held_after.file_type().is_file()
+        || !pub_after.file_type().is_file()
+        || !lmeta_after.file_type().is_file()
+        || (held_after.dev(), held_after.ino()) != locked_id
+        || held_after.uid() != owner_uid
+        || held_after.nlink() <= 1
+        || (pub_after.dev(), pub_after.ino()) != locked_id
+        || (lmeta_after.dev(), lmeta_after.ino()) != locked_id
+        || lmeta_after.uid() != owner_uid
+    {
+        return;
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn try_remove_standalone_private(path: &Path, locked_id: (u64, u64), owner_uid: u32) {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return;
+    };
+    let Ok(fmeta) = file.metadata() else {
+        return;
+    };
+    if !fmeta.file_type().is_file()
+        || fmeta.uid() != owner_uid
+        || fmeta.nlink() != 1
+        || (fmeta.dev(), fmeta.ino()) == locked_id
+    {
+        return;
+    }
+    let Ok(guard) = lock_open_file(file, path) else {
+        return;
+    };
+    let (Ok(lmeta_after), Ok(fmeta_after)) = (fs::symlink_metadata(path), guard.file().metadata())
+    else {
+        return;
+    };
+    if !lmeta_after.file_type().is_file()
+        || !fmeta_after.file_type().is_file()
+        || (lmeta_after.dev(), lmeta_after.ino()) != (fmeta_after.dev(), fmeta_after.ino())
+        || fmeta_after.uid() != owner_uid
+        || fmeta_after.nlink() != 1
+        || (fmeta_after.dev(), fmeta_after.ino()) == locked_id
+    {
+        return;
+    }
+    let _ = fs::remove_file(path);
+    drop(guard);
+}
+
+/// Remove abandoned `.<image>.new-<pid>-<rand6>` staging files whose owning
+/// process is dead: both standalone private files (`nlink == 1`, verified under
+/// an exclusive OFD write lock) and, on existing-image builds (`!created`),
+/// leftover private links equal to the already-locked public image inode from
+/// a crash between `link` and private `unlink`.
+pub(crate) fn remove_stale_private_builds_with(
+    image: &Path,
+    lock: &ImageLock,
+    created: bool,
+    owner_uid: u32,
+    is_pid_alive: impl Fn(u32) -> bool,
+) -> io::Result<()> {
+    let Some(image_name) = image.file_name() else {
+        return Ok(());
+    };
+    let held = lock.file().metadata()?;
+    let locked_id = (held.dev(), held.ino());
+    let my_pid = std::process::id();
+
+    for item in fs::read_dir(parent_dir(image))? {
+        let item = item?;
+        let Some(pid) = parse_private_new_name(image_name, &item.file_name()) else {
+            continue;
+        };
+        if pid == my_pid || is_pid_alive(pid) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !lmeta.file_type().is_file() {
+            continue;
+        }
+        if (lmeta.dev(), lmeta.ino()) == locked_id {
+            if !created {
+                try_reclaim_crash_link(image, &path, lock, locked_id, owner_uid);
+            }
+        } else {
+            try_remove_standalone_private(&path, locked_id, owner_uid);
+        }
+    }
+    Ok(())
 }
 
 /// Publish a completed private image at `image`; never replaces a file that
@@ -270,7 +454,11 @@ pub(crate) fn publish_new(
 /// image is looked up through its resolved path (a symlink operand takes the
 /// lock of its target), and an image with a second hard-linked name is
 /// refused: from that other name its sidecars cannot be found.
-fn refuse_pending_repair(image: &Path, lock: &ImageLock, created: bool) -> io::Result<()> {
+pub(crate) fn refuse_pending_repair(
+    image: &Path,
+    lock: &ImageLock,
+    created: bool,
+) -> io::Result<()> {
     let real = if created {
         image.to_path_buf()
     } else {
@@ -293,9 +481,11 @@ fn refuse_pending_repair(image: &Path, lock: &ImageLock, created: bool) -> io::R
             link.display()
         )));
     }
+    remove_stale_private_builds(&real, lock, created)?;
     let names = if created {
         1
     } else {
+        resolved_image(image, lock)?;
         lock.file().metadata()?.nlink()
     };
     if names > 1 {
@@ -336,8 +526,9 @@ fn with_image(
     body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
 ) -> io::Result<Outcome> {
     let (lock, publish_to) = open_locked(image)?;
-    let result = refuse_pending_repair(image, &lock, publish_to.is_some())
-        .and_then(|()| body(&lock, publish_to.is_some()))
+    let created = publish_to.is_some();
+    let result = refuse_pending_repair(image, &lock, created)
+        .and_then(|()| body(&lock, created))
         .and_then(|outcome| {
             if let Some(target) = &publish_to {
                 before_publish();
@@ -345,7 +536,7 @@ fn with_image(
             }
             Ok(outcome)
         });
-    if result.is_err() && publish_to.is_some() {
+    if result.is_err() && created {
         let _ = lock.unlink_if_still_named();
     }
     result

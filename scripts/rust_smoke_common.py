@@ -10,6 +10,11 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def musl_linker() -> str:
+    """Return the AArch64 musl C linker, honoring Cargo's native-runner override."""
+    return os.environ.get("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER") or "aarch64-linux-gnu-gcc"
+
+
 def spawn_qemu_console(
     *,
     image: Path | None = None,

@@ -1,7 +1,11 @@
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::ErrorKind,
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -11,8 +15,9 @@ use super::support::{Env, MIB, TestDir, dead_pid, env, env_with, ofd_lock, peek,
 use crate::{
     ext4,
     install::{
-        Inputs, Outcome, Plan, Slot, decide, decide_with, install_with, open_locked_with,
-        publish_new, run_build, write_slots,
+        Inputs, Outcome, Plan, Slot, current_euid, decide, decide_with, install_with,
+        open_locked_with, parse_private_new_name, publish_new, refuse_pending_repair,
+        remove_stale_private_builds_with, run_build, write_slots,
     },
     lock::{lock_image, lock_image_with},
     mbr::{PartKind, Partition, decode_mbr, encode_mbr, layout},
@@ -1226,4 +1231,301 @@ fn test_dirs_are_always_fresh() {
     let b = TestDir::new("fresh");
     assert_ne!(a.0, b.0);
     assert_eq!(fs::read_dir(&a.0).unwrap().count(), 0);
+}
+
+#[test]
+fn private_new_image_name_uses_canonical_pid_and_random_suffix() {
+    let dir = TestDir::new("private-name-format");
+    let image = dir.path("hatos-sd.img");
+    let (lock, publish_to) = open_locked_with(&image, || {}).unwrap();
+    assert_eq!(publish_to.as_deref(), Some(image.as_path()));
+    assert_eq!(
+        parse_private_new_name(OsStr::new("hatos-sd.img"), lock.path().file_name().unwrap()),
+        Some(std::process::id())
+    );
+    drop(lock);
+
+    let img = OsStr::new("hatos-sd.img");
+    for (name, expected) in [
+        (".hatos-sd.img.new-1-aB3dE9", Some(1)),
+        (".hatos-sd.img.new-2147483647-012345", Some(2_147_483_647)),
+        (".hatos-sd.img.new-aB12cD", None),
+        (".hatos-sd.img.new-0123-AbCdEf", None),
+        (".hatos-sd.img.new-0-AbCdEf", None),
+        (".hatos-sd.img.new-2147483648-AbCdEf", None),
+        (".hatos-sd.img.new-123-AbCdE", None),
+        (".hatos-sd.img.new-123-AbCdEfG", None),
+        (".hatos-sd.img.new-123-AbCd_f", None),
+        (".hatos-sd.img.new-123-AbCdEf.p4", None),
+        ("hatos-sd.img.new-123-AbCdEf", None),
+        (".other.img.new-123-AbCdEf", None),
+        (".hatos-extract-123456", None),
+    ] {
+        assert_eq!(
+            parse_private_new_name(img, OsStr::new(name)),
+            expected,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        parse_private_new_name(img, OsStr::from_bytes(b".hatos-sd.img.new-123-AbCd\xff")),
+        None
+    );
+    assert_eq!(
+        parse_private_new_name(OsStr::new(""), OsStr::new("..new-123-AbCdEf")),
+        None
+    );
+}
+
+fn lock_write(path: &Path) -> File {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    ofd_lock(&file, libc::F_WRLCK, 0, 0);
+    file
+}
+
+fn assert_kept(paths: &[PathBuf]) {
+    for p in paths {
+        assert!(
+            fs::symlink_metadata(p).is_ok(),
+            "protected entry must remain: {}",
+            p.display()
+        );
+    }
+}
+
+#[test]
+fn update_cleans_abandoned_private_builds_and_preserves_protected_files() {
+    let env = env("update-stale-private");
+    assert_eq!(env.build().unwrap(), Outcome::Created);
+    let dead = dead_pid();
+    let stale = env.dir.path(&format!(".hatos-sd.img.new-{dead}-AbCd12"));
+    fs::write(&stale, b"stale").unwrap();
+
+    let mut kept = Vec::new();
+    for (name, data) in [
+        (
+            format!(
+                ".hatos-sd.img.new-{}-Live01",
+                std::os::unix::process::parent_id()
+            ),
+            b"live".as_slice(),
+        ),
+        (
+            format!(".hatos-sd.img.new-{}-Self01", std::process::id()),
+            b"self",
+        ),
+        (".hatos-sd.img.new-aB12cD".to_owned(), b"legacy"),
+        (format!(".hatos-sd.img.new-0{dead}-AbCd12"), b"zero"),
+        (format!(".hatos-sd.img.new-{dead}-AbCd1"), b"short"),
+    ] {
+        let p = env.dir.path(&name);
+        fs::write(&p, data).unwrap();
+        kept.push(p);
+    }
+
+    let locked = env.dir.path(&format!(".hatos-sd.img.new-{dead}-Lock01"));
+    fs::write(&locked, b"locked").unwrap();
+    let _guard = lock_write(&locked);
+    kept.push(locked);
+
+    for d in [
+        ".hatos-extract-abc123".to_owned(),
+        format!(".hatos-sd.img.new-{dead}-Dir001"),
+    ] {
+        let p = env.dir.path(&d);
+        fs::create_dir(&p).unwrap();
+        kept.push(p);
+    }
+
+    let sym_target = env.dir.path("real-target.bin");
+    fs::write(&sym_target, b"keep-target").unwrap();
+    kept.push(sym_target.clone());
+    for (name, target) in [
+        (format!(".hatos-sd.img.new-{dead}-Sym001"), &sym_target),
+        (
+            format!(".hatos-sd.img.new-{dead}-Sym002"),
+            &env.dir.path("missing-target"),
+        ),
+    ] {
+        let p = env.dir.path(&name);
+        std::os::unix::fs::symlink(target, &p).unwrap();
+        kept.push(p);
+    }
+
+    let hlk_other = env.dir.path("hardlink-other");
+    fs::write(&hlk_other, b"hardlink").unwrap();
+    let hlk_private = env.dir.path(&format!(".hatos-sd.img.new-{dead}-Hlk001"));
+    fs::hard_link(&hlk_other, &hlk_private).unwrap();
+    kept.extend([hlk_other.clone(), hlk_private]);
+
+    assert_eq!(env.build().unwrap(), Outcome::Updated);
+    assert!(!stale.exists(), "stale canonical file must be removed");
+    assert_kept(&kept);
+    assert_eq!(fs::read(&sym_target).unwrap(), b"keep-target");
+    assert_eq!(fs::metadata(&hlk_other).unwrap().nlink(), 2);
+}
+
+#[test]
+fn create_flow_cleans_abandoned_private_builds_without_public_lock() {
+    let env = env("create-stale-private");
+    assert!(!env.image().exists());
+    let dead = dead_pid();
+    let stale = env.dir.path(&format!(".hatos-sd.img.new-{dead}-AbCd12"));
+    fs::write(&stale, b"stale").unwrap();
+
+    let live = env.dir.path(&format!(
+        ".hatos-sd.img.new-{}-Live01",
+        std::os::unix::process::parent_id()
+    ));
+    let locked = env.dir.path(&format!(".hatos-sd.img.new-{dead}-Lock01"));
+    let legacy = env.dir.path(".hatos-sd.img.new-aB12cD");
+    for (p, data) in [
+        (&live, b"live".as_slice()),
+        (&locked, b"locked"),
+        (&legacy, b"legacy"),
+    ] {
+        fs::write(p, data).unwrap();
+    }
+    let _guard = lock_write(&locked);
+
+    let sym = env.dir.path(&format!(".hatos-sd.img.new-{dead}-Sym001"));
+    std::os::unix::fs::symlink(&legacy, &sym).unwrap();
+    let hlk_other = env.dir.path("hardlink-other");
+    fs::write(&hlk_other, b"hardlink").unwrap();
+    let hlk_private = env.dir.path(&format!(".hatos-sd.img.new-{dead}-Hlk001"));
+    fs::hard_link(&hlk_other, &hlk_private).unwrap();
+
+    assert_eq!(env.build().unwrap(), Outcome::Created);
+    assert!(env.image().exists());
+    assert!(!stale.exists(), "stale canonical file must be removed");
+    assert_kept(&[live, locked, legacy, sym, hlk_other, hlk_private]);
+    let my_prefix = format!(".hatos-sd.img.new-{}-", std::process::id());
+    assert!(
+        !names_in(&env.dir).iter().any(|n| n.starts_with(&my_prefix)),
+        "creator's own private file must be removed on publish"
+    );
+}
+
+#[test]
+fn update_reclaims_abandoned_private_link_after_crash_before_unlink() {
+    let env = env("crash-after-link");
+    assert_eq!(env.build().unwrap(), Outcome::Created);
+    let dead = dead_pid();
+
+    let crash_link = env.dir.path(&format!(".hatos-sd.img.new-{dead}-AbCd12"));
+    fs::hard_link(env.image(), &crash_link).unwrap();
+    assert_eq!(fs::metadata(env.image()).unwrap().nlink(), 2);
+
+    assert_eq!(env.build().unwrap(), Outcome::Updated);
+    assert!(!crash_link.exists(), "crash-after-link alias reclaimed");
+    assert_eq!(fs::metadata(env.image()).unwrap().nlink(), 1);
+
+    // An unrelated extra hard link still causes refusal while the dead-PID private link is reclaimed.
+    let extra_alias = env.dir.path("extra-alias.img");
+    fs::hard_link(env.image(), &extra_alias).unwrap();
+    let crash_link2 = env.dir.path(&format!(".hatos-sd.img.new-{dead}-XyZ987"));
+    fs::hard_link(env.image(), &crash_link2).unwrap();
+    assert_eq!(fs::metadata(env.image()).unwrap().nlink(), 3);
+
+    let e = env.build().unwrap_err();
+    assert!(e.to_string().contains("2 names"), "{e}");
+    assert!(!crash_link2.exists(), "dead-PID private link reclaimed");
+    assert!(extra_alias.exists(), "unrelated hard link preserved");
+    assert_eq!(fs::metadata(env.image()).unwrap().nlink(), 2);
+}
+
+#[test]
+fn crash_link_reclaim_preserves_last_link_when_public_name_vanishes() {
+    let dir = TestDir::new("crash-link-last-link");
+    let image = dir.path("hatos-sd.img");
+    fs::write(&image, b"img").unwrap();
+    let lock = lock_image(&image).unwrap();
+    let last_link = dir.path(&format!(".hatos-sd.img.new-{}-Last01", dead_pid()));
+    fs::hard_link(&image, &last_link).unwrap();
+    fs::remove_file(&image).unwrap();
+    assert_eq!(fs::metadata(&last_link).unwrap().nlink(), 1);
+
+    remove_stale_private_builds_with(&image, &lock, false, current_euid(), |_| false).unwrap();
+    assert!(last_link.exists(), "last remaining link must be preserved");
+    assert_eq!(fs::metadata(&last_link).unwrap().nlink(), 1);
+    assert_eq!(
+        refuse_pending_repair(&image, &lock, false)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn stale_private_build_cleanup_refuses_foreign_owner_uid() {
+    let dir = TestDir::new("foreign-owner-uid");
+    let image = dir.path("hatos-sd.img");
+    fs::write(&image, b"img").unwrap();
+    let lock = lock_image(&image).unwrap();
+    let dead = dead_pid();
+    let stale = dir.path(&format!(".hatos-sd.img.new-{dead}-AbCd12"));
+    fs::write(&stale, b"stale").unwrap();
+    let crash_link = dir.path(&format!(".hatos-sd.img.new-{dead}-CrsH01"));
+    fs::hard_link(&image, &crash_link).unwrap();
+
+    let foreign = current_euid().wrapping_add(1);
+    remove_stale_private_builds_with(&image, &lock, false, foreign, |_| false).unwrap();
+    assert!(stale.exists(), "foreign owner standalone file preserved");
+    assert!(crash_link.exists(), "foreign owner crash link preserved");
+
+    remove_stale_private_builds_with(&image, &lock, false, current_euid(), |_| false).unwrap();
+    assert!(!stale.exists(), "same owner standalone file removed");
+    assert!(!crash_link.exists(), "same owner crash link reclaimed");
+}
+
+#[test]
+fn stale_private_build_cleanup_respects_symlink_aliases_and_locked_public_image() {
+    let env = env("alias-and-lock");
+    env.build().unwrap();
+    let dead = dead_pid();
+
+    // Locked existing image refuses before cleaning stale files.
+    let target_stale = env.dir.path(&format!(".hatos-sd.img.new-{dead}-AbCd12"));
+    fs::write(&target_stale, b"stale").unwrap();
+    let holder = lock_write(env.image());
+    let e = env.build().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::WouldBlock);
+    assert!(target_stale.exists());
+    drop(holder);
+
+    // Updating through a symlink cleans stale files named after the resolved target,
+    // leaving files beside the symlink untouched.
+    let other_dir = TestDir::new("symlink-alias-dir");
+    let alias = other_dir.path("alias.img");
+    std::os::unix::fs::symlink(env.image(), &alias).unwrap();
+    let alias_stale = other_dir.path(&format!(".alias.img.new-{dead}-AbCd12"));
+    fs::write(&alias_stale, b"keep-alias-side").unwrap();
+
+    let mut alias_args = env.args.clone();
+    alias_args.image = alias;
+    assert_eq!(
+        run_build(&alias_args, &env.parts, env.size, 4, &mut |_| {}).unwrap(),
+        Outcome::Updated
+    );
+    assert!(!target_stale.exists());
+    assert!(alias_stale.exists());
+
+    // Attempted create through a dangling alias cleans standalone names beside it
+    // while preserving the dangling symlink itself.
+    let dangling_dir = TestDir::new("dangling-symlink-create");
+    let dangling = dangling_dir.path("alias.img");
+    std::os::unix::fs::symlink(dangling_dir.path("missing-target.img"), &dangling).unwrap();
+    let dangling_stale = dangling_dir.path(&format!(".alias.img.new-{dead}-AbCd12"));
+    fs::write(&dangling_stale, b"stale").unwrap();
+
+    let mut dangling_args = env.args.clone();
+    dangling_args.image = dangling.clone();
+    let e = run_build(&dangling_args, &env.parts, env.size, 4, &mut |_| {}).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    assert!(!dangling_stale.exists());
+    assert!(fs::symlink_metadata(&dangling).is_ok());
 }

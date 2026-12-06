@@ -192,17 +192,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             }
             -errno::EPERM
         }
-        _ => {
-            kprintln!(
-                "syscall: unimplemented pid={} nr={syscall_nr} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
-                sched::current_pid(),
-                args[0],
-                args[1],
-                args[2],
-                args[3]
-            );
-            -errno::ENOSYS
-        }
+        _ => -errno::ENOSYS,
     };
     frame.regs[0] = ret.cast_unsigned();
 }
