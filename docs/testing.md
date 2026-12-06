@@ -637,8 +637,9 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -650,7 +651,7 @@ just smoke-uartboot
 
 `just check-kernel` formats, lints (`kernel-core` on the host and the full
 `kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
-host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
+host unit tests (ABI struct sizes, `pselect6` bitsets/timeout/sigmask state machine, CPIO, DTB including `/chosen/linux,initrd-*`,
 ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
 rustdoc with warnings denied.
 
@@ -660,7 +661,13 @@ into a 3-entry disposable `-initrd` (`/dev`, `/dev/console`, `/init`) and runs
 `build/rust-kernel/Image`, verifying 1,000 repeated calls to an unimplemented
 syscall (`nr=9999`) return `ENOSYS` with zero `syscall: unimplemented` UART log
 lines; its log is saved to `build/rust-enosys-smoke.log`.
-`just smoke-rust-kernel` runs `just smoke-rust-enosys` first and then runs
+`just smoke-rust-pselect6` packs [tests/rust-pselect6.rs](../tests/rust-pselect6.rs)
+into a 3-entry disposable `-initrd` and runs
+[scripts/smoke-rust-pselect6.py](../scripts/smoke-rust-pselect6.py) against
+`build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
+high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
+`EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
