@@ -262,7 +262,9 @@ nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
 `--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
 needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
 chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
-before p4 is written back.
+before p4 is written back. The checksum rejection test flips a bit in the
+fixture’s existing ext4 superblock byte. This guarantees the checksum is
+invalidated regardless of the fixture timestamp.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes

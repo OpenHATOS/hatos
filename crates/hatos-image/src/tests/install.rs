@@ -607,7 +607,9 @@ mod negative {
     fn p4_with_a_bad_checksum_is_refused_naming_sd_fsck() {
         let env = env("badsum");
         env.build().unwrap();
-        poke(env.image(), env.parts[3].offset() + 1024 + 0x30, &[0x77]);
+        let offset = env.parts[3].offset() + 1024 + 0x30;
+        let original = peek(env.image(), offset, 1)[0];
+        poke(env.image(), offset, &[original ^ 0x01]);
         let before = env.hash();
         let e = env.build().unwrap_err();
         assert!(
