@@ -14,6 +14,9 @@ Linux and e2fsprogs 1.47.x.
 HATOS bind-mounts `/home`, `/var`, `/usr/local` and `/etc/local` from
 `/data`. Image updates preserve partition 4. `just sd-reset` discards it.
 
+The current layout has a single system root. See the [Pi 3 B system update
+design](system-updates.md) for network staging and rollback.
+
 ## Build and boot
 
 ```sh

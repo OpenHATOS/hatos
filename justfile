@@ -81,6 +81,10 @@ smoke-image-lock:
 smoke-sd-launch:
     python3 scripts/smoke-sd-launch.py
 
+# Verify that provisioned SSH credentials survive rebuilding a disposable Rust SD root.
+smoke-sdroot-ssh:
+    HATOS_RUST_KERNEL_HEADLESS=1 python3 scripts/smoke-sd-launch.py --persistent-ssh
+
 # Test SD journal replay between Rust and Linux in both directions.
 smoke-sdroot-interchange:
     python3 scripts/smoke-sd-launch.py --journal-interchange

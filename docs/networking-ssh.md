@@ -96,6 +96,32 @@ development credentials, generated per checkout; they are not committed.
 To rotate them, stop VMs using those credentials, remove `build/ssh`, rebuild,
 and start a new VM. Old running images retain their old identity.
 
+On an SD-root system, provision `/etc/local/ssh` to keep the device's SSH
+identity and login policy across root rebuilds. The directory takes precedence
+as a pair. It must contain both `host_key` and `authorized_keys`. A missing,
+invalid, or empty credentials file in that directory prevents SSH startup.
+If the directory is absent, including when the data partition is unavailable,
+development images use their embedded credentials.
+
+To retain an installed device's current identity and login keys, run these
+commands in its HATOS shell while persistent storage is mounted. For first
+provisioning, use a fresh staging directory and an unused destination.
+
+```sh
+set -e
+umask 077
+test ! -e /etc/local/ssh
+mkdir /etc/local/.ssh-stage
+cat /etc/ssh/host_key > /etc/local/.ssh-stage/host_key
+cat /etc/ssh/authorized_keys > /etc/local/.ssh-stage/authorized_keys
+mv -T /etc/local/.ssh-stage /etc/local/ssh
+sync
+```
+
+SSH reads the pair on its next start. Reboot to activate it and use
+`hatosctl logs` to check for `SSH credentials: /etc/local/ssh`. A root rebuild
+that preserves the data partition preserves the pair.
+
 Startup loads the authorized keys and rejects an empty list before reading the host key or opening the listener. Only username `hatos` and authorized keys are accepted. Password login, SFTP,
 port forwarding, and account management are not implemented. `hatos` is a login
 label: sessions currently run with root privileges, as do other HATOS processes.

@@ -2487,3 +2487,10 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - After reboot, SSH found the same generation, all four intact markers, and the expected mounts and swap. The markers were removed. HDMI again showed the launcher, and the Pi was left running.
 - A physical SSH readiness command took 12.6 seconds. The bench script's previous eight-second per-attempt limit could time out on a working Pi, so the script now allows 25 seconds per command within the existing two-minute readiness deadline. The Python regression test covers the observed latency.
 - The updated readiness function succeeded on the physical Pi in 10.1 seconds. The focused Python suite and `just check` passed.
+
+### 2026-12-05 — Network update and rollback groundwork
+
+- The current SD image has one root slot and the Rust kernel exposes raw SD block nodes read-only. Documented a two-slot design in `docs/system-updates.md`. The trial attempt must be consumed durably before kernel handoff so a hang before PID 1 can return to the previous complete release. Signed staging, separate boot state and the physical rollback tests are tracked in #93.
+- Added `/etc/local/ssh` as the device credential directory. A provisioned directory replaces the image credentials as a pair. Both development boot paths continue to use their embedded pair when that directory is absent. This allows a root rebuild to retain the device identity and authorized keys.
+- `just check` passed. `HATOS_OTEL=off just smoke-sdroot-ssh` used strict host-key checking to verify a separately provisioned host key after a real root rebuild in QEMU. The new authorized key worked and the embedded login key was refused. No physical card was written.
+- Built U-Boot v2026.10 at `5508406582f6` with the BCM2835 watchdog for a disposable QEMU experiment. It reached the Pi 3 B serial prompt and read a sector from the emulated SD card. With local QEMU 11.1.3, `wdt start 9000` reset the guest in about 21 ms before the next command could run. This did not establish watchdog handoff or a timed fallback. Repeat on physical hardware using a spare card before relying on this path.

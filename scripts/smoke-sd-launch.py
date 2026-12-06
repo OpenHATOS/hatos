@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
@@ -115,21 +116,72 @@ def boot(
     print(f"PASS: just {recipe} reached the {kernel} {environment} and powered off", flush=True)
 
 
-def guest_shell(guest, env):
-    base = [*ssh_base(env["HATOS_SSH_PORT"], ROOT / "build/ssh"), "hatos@127.0.0.1"]
+def guest_shell(guest, env, keys=ROOT / "build/ssh"):
+    base = [*ssh_base(env["HATOS_SSH_PORT"], keys), "hatos@127.0.0.1"]
 
-    def ssh(command):
-        return subprocess.run([*base, command], cwd=ROOT, capture_output=True, text=True, timeout=45)
+    def ssh(command, input_text=None):
+        return subprocess.run(
+            [*base, command], cwd=ROOT, input=input_text, capture_output=True, text=True, timeout=45,
+        )
 
     wait_ready(guest, ssh)
 
-    def checked(command):
-        result = ssh(command)
+    def checked(command, input_text=None):
+        result = ssh(command, input_text)
         if result.returncode:
             raise RuntimeError(f"{command}: {result.stderr}")
         return result.stdout
 
     return checked
+
+
+def persistent_ssh(directory, env, artifacts, run):
+    image_keys = ROOT / "build/ssh"
+    local_keys = directory / "ssh"
+    local_keys.mkdir(mode=0o700)
+    for name in ("id_ed25519", "host_key"):
+        subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", local_keys / name],
+            check=True, timeout=10,
+        )
+    host_public_key = (local_keys / "host_key.pub").read_text().strip()
+    (local_keys / "known_hosts").write_text(f"hatos {host_public_key}\n")
+    public_key = (local_keys / "id_ed25519.pub").read_text().strip()
+    stages = (
+        "umask 077",
+        f"/bin/printf '%s\\n' {shlex.quote(public_key)} > /etc/local/.ssh-stage/authorized_keys",
+        "/bin/mv -T /etc/local/.ssh-stage /etc/local/ssh",
+        "/bin/sync",
+    )
+
+    def provision(guest):
+        shell = guest_shell(guest, env)
+        shell(
+            "umask 077 && /bin/mkdir /etc/local/.ssh-stage && "
+            "/bin/cat > /etc/local/.ssh-stage/host_key",
+            (local_keys / "host_key").read_text(),
+        )
+        shell(" && ".join(stages))
+
+    def verify(guest):
+        shell = guest_shell(guest, env, local_keys)
+        journal = shell("/bin/hatosctl logs")
+        if "SSH credentials: /etc/local/ssh" not in journal:
+            raise RuntimeError("sshd did not load the persistent credentials")
+        base = ssh_base(env["HATOS_SSH_PORT"], local_keys)
+        base[base.index("-i") + 1] = str(image_keys / "id_ed25519")
+        response = subprocess.run(
+            [*base, "hatos@127.0.0.1", "/bin/true"],
+            cwd=ROOT, capture_output=True, text=True, timeout=45,
+        )
+        if response.returncode != 255 or "Permission denied (publickey)" not in response.stderr:
+            raise RuntimeError(f"sshd did not reject the image's login key: {response.stderr}")
+
+    run("sd-image-rust")
+    boot("boot", "rust", [], env, artifacts, setup=provision)
+    run("sd-image-rust")
+    boot("boot", "rust", [], env, artifacts, setup=verify)
+    print("PASS: the provisioned SSH credentials survived the SD root rebuild", flush=True)
 
 
 def storage_faults(kernel, image, env, artifacts, run):
@@ -553,6 +605,7 @@ def main():
     mode.add_argument("--storage-faults", choices=("rust", "linux"))
     mode.add_argument("--root-preflight", choices=("rust", "linux"))
     mode.add_argument("--degraded-gui", choices=("rust", "linux"))
+    mode.add_argument("--persistent-ssh", action="store_true")
     args = parser.parse_args()
     fixtures = ROOT / "build/fixtures"
     fixtures.mkdir(parents=True, exist_ok=True)
@@ -582,6 +635,10 @@ def main():
 
         if args.degraded_gui:
             graphical_storage_failure(args.degraded_gui, directory / "card.img", env, artifacts, run)
+            return
+
+        if args.persistent_ssh:
+            persistent_ssh(directory, env, artifacts, run)
             return
 
         home = b"/home/sd-recipe-marker"
