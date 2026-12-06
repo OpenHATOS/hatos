@@ -199,10 +199,16 @@ just run-forwarding
 just gui-forwarding
 ```
 
-The collector's state and archive directories must be owned by the collector
-user and must not be writable by other users; this deployment requirement is
-not yet enforced at startup. Archive staging uses exclusively created random
-temporary files in the archive directory.
+The collector's state and archive directories must be real directories owned by
+the collector's effective UID with group and other write bits clear (for example,
+`0700`, `0750`, or `0755`). Startup rejects symlinks and non-directories at
+either path, reports invalid directories before opening SQLite, and does not
+automatically `chmod` or `chown` existing directories. It creates missing state
+and archive directories (and any missing ancestors created along the state path)
+with mode `0700` subject to `umask`. Configure both paths beneath trusted
+ancestors; existing ancestor directories are trusted and left unvalidated.
+Archive staging uses exclusively created random temporary files in the archive
+directory.
 
 `hatos-logd.service` runs under the current user's systemd manager. By default
 it listens on `127.0.0.1:6514`. QEMU user networking exposes that host address

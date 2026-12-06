@@ -2863,6 +2863,7 @@ dependencies = [
  "hatos-syslog",
  "proptest",
  "rusqlite",
+ "rustix 1.1.6",
  "serde_json",
  "tempfile",
  "ureq",
