@@ -4,7 +4,8 @@ The Pi 3 B Rev 1.2 bench booted U-Boot 2026.10, pulled files over its onboard
 SMSC95xx Ethernet, and saved and verified them on the SD card. This is a
 manual recovery and provisioning procedure for a card that already boots
 U-Boot. The standard `just sd-image-pi` image boots HATOS directly by default.
-Follow [system updates](system-updates.md) for signed deployments and rollback.
+The [system update design](system-updates.md) describes planned signed
+deployments and rollback.
 
 ## Serve the file
 
