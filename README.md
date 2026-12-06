@@ -36,8 +36,8 @@ Iced frames captured from the HATOS Wayland compositor on QEMU.
 - **🖥️ Verified on Pi 3 B** — HDMI framebuffer, USB HID, Ethernet, Wi-Fi, audio, microSD, and 1080p H.264 decode
 - **🔒 C-free guest packages** — `just check-no-c` enforces zero C builds across HATOS guest crates (`hff`, `hgit`, `hrg`, `hatos-russh`, `hatos-syslog`)
 - **⚙️ Service units and targets** — dependencies, readiness, restart policies, TLS syslog forwarding, and `hatosctl`
-- **🪟 Custom Wayland compositor** — fullscreen apps with `SCM_RIGHTS` shared buffers and damage-based drawing
-- **🚀 Multi-app launcher** — six apps, each its own process; press Super to return
+- **🪟 Custom Wayland compositor** — fullscreen apps with `SCM_RIGHTS` shared buffers, damage-based drawing, and `Ctrl+Alt+=/-/0` screen magnification
+- **🚀 Multi-app launcher** — six apps, each its own process, with Light/Dark/High-Contrast themes, 100%–200% text scaling, reduced motion, and visible keyboard focus; press Super to return
 - **📡 Dual-stack networking** — SMSC9514 Ethernet, CYW43438 WPA2-PSK Wi-Fi, DHCPv4, and OpenSSH on both
 - **🎵 Audio and 1080p video** — 48 kHz PWM+DMA stereo `/dev/audio` and VideoCore IV MMAL `/dev/video0`
 - **💾 Boot-safe microSD storage** — BCM2835 SDHOST + pure-Rust FAT32/LFN mounted at `/data`

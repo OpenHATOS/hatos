@@ -6,7 +6,7 @@ use crate::{
     files, input,
     render::Surface,
     terminal,
-    ui::{self, Effect, Gauge, Message, Mode, State, view},
+    ui::{self, Effect, FocusControl, Gauge, Message, Mode, State, view},
 };
 use iced_core::{
     Event, Size, Theme, clipboard, event, keyboard, mouse, renderer, widget::operation, window,
@@ -58,6 +58,7 @@ pub struct Shell {
     update_count: u32,
     activation: u64,
     env: Env,
+    last_focus_rect: Option<hatos_graphics::Rect>,
     dirty: bool,
     first: bool,
 }
@@ -69,6 +70,7 @@ impl Shell {
 
     pub fn with_env(role: &str, env: Env) -> Self {
         let mut state = State::new(Mode::from_role(role));
+        state.accessibility = env.load_accessibility();
         apps::install(&mut state, &env);
         apps::update(&mut state, &env);
         let mut sampler = hatos_telemetry::Sampler::default();
@@ -80,6 +82,8 @@ impl Shell {
         }
         let terminal = (state.mode == Mode::Console)
             .then(|| terminal::Console::new(&mut state.terminal, &env));
+        let focus_rect = view::focus_rect(&state);
+        env.write_focus(focus_rect);
         Self {
             state,
             surface: Surface::new(),
@@ -95,6 +99,7 @@ impl Shell {
             update_count: 0,
             activation: 0,
             env,
+            last_focus_rect: Some(focus_rect),
             dirty: true,
             first: true,
         }
@@ -109,8 +114,17 @@ impl Shell {
             self.push(Event::Keyboard(keyboard::Event::ModifiersChanged(
                 input::modifiers(modifiers),
             )));
+        } else if down && code == 60 && self.state.mode == Mode::Launcher {
+            let _ = self.apply(vec![Message::ToggleA11yPanel]);
+            self.dirty = true;
         } else if let Some(terminal) = &mut self.terminal {
-            if down {
+            if self.state.focus_target == FocusControl::HomeButton
+                || (down && code == 15 && modifiers.shift)
+            {
+                if let Some(event) = input::keyboard_event(code, down, modifiers) {
+                    self.push(event);
+                }
+            } else if down {
                 self.dirty |= terminal.key(
                     &mut self.state.terminal,
                     code,
@@ -132,19 +146,30 @@ impl Shell {
             self.dirty = true;
             self.redraw_at = None;
         }
-        if !matches!(
-            self.state.mode,
-            Mode::Launcher | Mode::Clock | Mode::Monitor
-        ) {
-            return;
+        if active && activation != self.activation {
+            self.sync_accessibility();
         }
         let deadline = self.next_tick.get_or_insert(now + TICK);
         if active && now >= *deadline {
             *deadline = now + TICK;
-            self.dirty |= apps::update(&mut self.state, &self.env);
-            if self.state.mode == Mode::Monitor {
-                self.sample(activation);
+            self.sync_accessibility();
+            if matches!(
+                self.state.mode,
+                Mode::Launcher | Mode::Clock | Mode::Monitor
+            ) {
+                self.dirty |= apps::update(&mut self.state, &self.env);
+                if self.state.mode == Mode::Monitor {
+                    self.sample(activation);
+                }
             }
+        }
+    }
+
+    fn sync_accessibility(&mut self) {
+        let latest = self.env.load_accessibility();
+        if latest != self.state.accessibility {
+            self.state.accessibility = latest;
+            self.dirty = true;
         }
     }
 
@@ -203,37 +228,31 @@ impl Shell {
                 &mut self.clipboard,
                 &mut messages,
             );
-            if statuses == [event::Status::Ignored] {
-                if let Some(message) = input::keyboard_message(mode, &event) {
-                    messages.push(message);
-                } else if mode == Mode::Files {
-                    tab(&mut ui, self.surface.renderer(), &event);
-                }
+            if statuses == [event::Status::Ignored]
+                && let Some(message) = input::keyboard_message_for_state(&self.state, &event)
+            {
+                messages.push(message);
             }
-            // The editor reads selection and text from the model on the next event.
-            if mode == Mode::Notes && !messages.is_empty() {
+            // The editor reads selection and text from the model on the next event,
+            // and focus changes must apply before subsequent keystrokes in the same batch.
+            let apply_now = !messages.is_empty()
+                && (mode == Mode::Notes
+                    || messages
+                        .iter()
+                        .any(|m| matches!(m, Message::FocusNext | Message::FocusPrev)));
+            if apply_now {
                 self.cache = ui.into_cache();
-                self.apply(std::mem::take(&mut messages));
+                let outcome = self.apply(std::mem::take(&mut messages));
                 ui = build_ui(&self.state, &mut self.surface, &mut self.cache);
+                apply_focus(&mut ui, self.surface.renderer(), outcome.focus_widget);
             }
         }
 
         if !messages.is_empty() {
             self.cache = ui.into_cache();
-            let scroll = self.apply(messages);
+            let outcome = self.apply(messages);
             ui = build_ui(&self.state, &mut self.surface, &mut self.cache);
-            if let Some(row) = scroll {
-                ui.operate(
-                    self.surface.renderer(),
-                    &mut operation::scrollable::scroll_to(
-                        view::LAUNCHER_SCROLL.into(),
-                        operation::scrollable::AbsoluteOffset {
-                            x: None,
-                            y: Some(row * view::ROW_HEIGHT),
-                        },
-                    ),
-                );
-            }
+            apply_outcome(&mut ui, self.surface.renderer(), outcome, &self.state);
         }
         let (status, _) = ui.update(
             &[Event::Window(
@@ -244,12 +263,16 @@ impl Shell {
             &mut self.clipboard,
             &mut Vec::new(),
         );
-        self.redraw_at = match status {
-            iced_runtime::user_interface::State::Updated {
-                redraw_request: window::RedrawRequest::At(deadline),
-                ..
-            } => Some(deadline),
-            _ => None,
+        self.redraw_at = if self.state.accessibility.reduced_motion {
+            None
+        } else {
+            match status {
+                iced_runtime::user_interface::State::Updated {
+                    redraw_request: window::RedrawRequest::At(deadline),
+                    ..
+                } => Some(deadline),
+                _ => None,
+            }
         };
         ui.draw(
             self.surface.renderer(),
@@ -258,15 +281,21 @@ impl Shell {
             self.cursor,
         );
         self.cache = ui.into_cache();
-        self.surface.present(ui::style::BG)
+        let rect = view::focus_rect(&self.state);
+        if self.last_focus_rect != Some(rect) {
+            self.last_focus_rect = Some(rect);
+            self.env.write_focus(rect);
+        }
+        self.surface
+            .present(ui::style::palette(self.state.accessibility.theme).bg)
     }
 
     #[expect(
         clippy::cast_precision_loss,
         reason = "the launcher has a fixed, small catalog"
     )]
-    fn apply(&mut self, messages: Vec<Message>) -> Option<f32> {
-        let mut scroll = None;
+    fn apply(&mut self, messages: Vec<Message>) -> ApplyOutcome {
+        let mut outcome = ApplyOutcome::default();
         for message in messages {
             match ui::update(&mut self.state, message) {
                 Effect::None => {}
@@ -285,10 +314,21 @@ impl Shell {
                 Effect::Browse { path, query } => {
                     self.search = files::start_search(&mut self.state, &self.env, &path, &query);
                 }
-                Effect::ScrollToRow(row) => scroll = Some(row as f32),
+                Effect::ScrollToRow(row) => outcome.scroll_row = Some(row as f32),
+                Effect::SaveAccessibility(settings) => {
+                    if let Err(error) = self.env.save_accessibility(settings) {
+                        eprintln!("accessibility: {error}");
+                    }
+                }
+                Effect::FocusWidget(id) => {
+                    outcome.focus_widget = match id {
+                        Some(name) => FocusChange::Widget(name),
+                        None => FocusChange::Clear,
+                    };
+                }
             }
         }
-        scroll
+        outcome
     }
 
     pub fn pixels(&self) -> &[u16] {
@@ -344,6 +384,55 @@ impl Shell {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+enum FocusChange {
+    #[default]
+    Unchanged,
+    Clear,
+    Widget(&'static str),
+}
+
+#[derive(Default, Clone, Copy)]
+struct ApplyOutcome {
+    scroll_row: Option<f32>,
+    focus_widget: FocusChange,
+}
+
+fn apply_outcome(
+    ui: &mut UserInterface<'_, Message, Theme, crate::render::Renderer>,
+    renderer: &crate::render::Renderer,
+    outcome: ApplyOutcome,
+    state: &State,
+) {
+    apply_focus(ui, renderer, outcome.focus_widget);
+    if let Some(row) = outcome.scroll_row {
+        let y = row * view::row_height(state.accessibility.text_scale_percent);
+        ui.operate(
+            renderer,
+            &mut operation::scrollable::scroll_to(
+                view::LAUNCHER_SCROLL.into(),
+                operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            ),
+        );
+    }
+}
+
+fn apply_focus(
+    ui: &mut UserInterface<'_, Message, Theme, crate::render::Renderer>,
+    renderer: &crate::render::Renderer,
+    change: FocusChange,
+) {
+    let id = match change {
+        FocusChange::Unchanged => return,
+        FocusChange::Clear => "__none__",
+        FocusChange::Widget(name) => name,
+    };
+    ui.operate(renderer, &mut operation::focusable::focus(id.into()));
+}
+
 fn build_ui<'a>(
     state: &'a State,
     surface: &mut Surface,
@@ -355,33 +444,6 @@ fn build_ui<'a>(
         std::mem::take(cache),
         surface.renderer(),
     )
-}
-
-fn tab(
-    ui: &mut UserInterface<'_, Message, Theme, crate::render::Renderer>,
-    renderer: &crate::render::Renderer,
-    event: &Event,
-) {
-    if let Event::Keyboard(keyboard::Event::KeyPressed {
-        key: keyboard::Key::Named(keyboard::key::Named::Tab),
-        modifiers,
-        ..
-    }) = event
-    {
-        let mut change: Box<dyn operation::Operation> = if modifiers.shift() {
-            Box::new(operation::focusable::focus_previous())
-        } else {
-            Box::new(operation::focusable::focus_next())
-        };
-        loop {
-            ui.operate(renderer, change.as_mut());
-            if let operation::Outcome::Chain(next) = change.finish() {
-                change = next;
-            } else {
-                break;
-            }
-        }
-    }
 }
 
 #[expect(
@@ -512,6 +574,55 @@ mod tests {
             shell.state.details.contains("beta/gamma.rs"),
             "{}",
             shell.state.details
+        );
+    }
+
+    #[test]
+    fn launcher_accessibility_panel_persists_and_propagates_to_other_roles() {
+        use hatos_graphics::accessibility::ContrastTheme;
+        let dir = tempfile::tempdir().unwrap();
+        let (env, _) = fixture_env(dir.path());
+        let mut launcher = Shell::with_env("launcher", env.clone());
+        // F2 opens the Accessibility panel.
+        let mut modifiers = Modifiers::default();
+        launcher.evdev_key(60, true, &mut modifiers);
+        launcher.frame();
+        assert!(launcher.state.a11y_panel_open);
+
+        // Cycle theme, scale to 200%, and enable reduced motion.
+        launcher.apply(vec![
+            Message::CycleTheme,
+            Message::ScaleUp,
+            Message::ScaleUp,
+            Message::ScaleUp,
+            Message::ScaleUp,
+            Message::ToggleReducedMotion,
+        ]);
+        assert_eq!(launcher.state.accessibility.theme, ContrastTheme::Light);
+        assert_eq!(launcher.state.accessibility.text_scale_percent, 200);
+        assert!(launcher.state.accessibility.reduced_motion);
+
+        // Another role picks up the persisted runtime settings on startup, poll, and activation.
+        let mut notes = Shell::with_env("notes", env);
+        assert_eq!(notes.state.accessibility, launcher.state.accessibility);
+        notes.frame();
+        // Reduced motion suppresses blinking caret redraw timers.
+        assert_eq!(notes.redraw_at, None);
+
+        let start = Instant::now();
+        notes.poll(start, true, 0);
+        launcher.apply(vec![Message::SetTheme(ContrastTheme::HighContrastDark)]);
+        notes.poll(start + Duration::from_secs(2), true, 0);
+        assert_eq!(
+            notes.state.accessibility.theme,
+            ContrastTheme::HighContrastDark
+        );
+
+        launcher.apply(vec![Message::SetTheme(ContrastTheme::HighContrastLight)]);
+        notes.poll(start + Duration::from_secs(2), true, 1);
+        assert_eq!(
+            notes.state.accessibility.theme,
+            ContrastTheme::HighContrastLight
         );
     }
 }

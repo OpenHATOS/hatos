@@ -105,6 +105,24 @@ The compositor draws its own cursor on the framebuffer without changing the
 client's cached frame. Cursor movement restores only the old/new small rectangles. The text console stays in graphics mode with its keyboard
 processing disabled to prevent double input delivery.
 
+## Visual accessibility and magnification
+
+`hatos-compositor` provides software screen magnification (`1.0x`, `1.5x`, `2.0x`,
+`3.0x`, `4.0x`) over the active client's 1024×768 RGB565 cache:
+
+- `Ctrl+Alt+=` zooms in, `Ctrl+Alt+-` zooms out, and `Ctrl+Alt+0` resets to `1.0x`.
+  The compositor consumes these key edges so they are not delivered to apps.
+- While zoomed in, USB tablet motion pans proportionally across the full 1024×768
+  logical display, keeping the cursor drawn at the exact magnified pixel matching
+  the logical `wl_pointer` coordinates delivered to the active client.
+- Active `hatos-ui` processes write their current keyboard focus rectangle to
+  `/run/hatos/focus`, which the compositor reads to pan the magnified viewport
+  to keep focused controls and the Console cursor in view.
+- Shared visual preferences (theme preset, `100%`–`200%` text scale, and reduced
+  motion) are stored atomically in `/run/hatos/accessibility` (and persisted
+  best-effort under `/etc/local/hatos/accessibility` when writable) without a
+  separate settings daemon or custom Wayland protocol.
+
 ## Editing the Iced views
 
 The UI embeds DejaVu Sans and Liberation Mono from `crates/hatos-ui/assets/`.
