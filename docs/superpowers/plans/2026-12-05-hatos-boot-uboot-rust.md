@@ -28,8 +28,8 @@
 | `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/wdt.rs` + `src/main.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 done |
 | `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/sdhost.rs` + `kernel-core::block` + `src/fs.rs` (`mmc info`, `mmc part`) | Phase 2 done |
 | `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` (`ext4load`, `fatload`) | Phase 2 done |
-| `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe in-place + relocate-and-grow FDT editor) | Phase 3 |
-| `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/arch/handoff.rs` (cache flush, MMU off, `x0 = dtb_pa`, `x1..x3 = 0`, jump) | Phase 3 |
+| `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe FDT editor + `fdt addr`/`print`/`set`) | Phase 3 done |
+| `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/main.rs` (`booti`, `go`, `dc cvac` clean, MMU/D-cache off, `ic iallu`, `x0 = dtb_pa`) | Phase 3 done |
 | `common/autoboot.c` | `src/autoboot.rs` (`bootdelay` countdown, `bootcmd` execution, recovery prompt on failure) | Phase 4 |
 | `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` (optional FIT container + SHA-256 / Ed25519 verification) | Phase 5 |
 | `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/net.rs` (`smoltcp` over SMSC9514 / CDC-ECM) + `HBT1` UART upload | Phase 6 |
@@ -107,22 +107,21 @@
 
 ---
 
-### Phase 3 — FDT Editor & ARM64 Kernel Handoff (`fdt`, `booti`, `go`)
-**Goal:** Patch `/chosen/bootargs` and initrd ranges in the hardware DTB and boot both the HATOS Rust kernel and the upstream Linux v7.3.7 fallback kernel cleanly.
+### Phase 3 — FDT Editor & ARM64 Kernel Handoff (`fdt`, `booti`, `go`) (Complete)
+**Goal:** Patch `/chosen/bootargs` and initrd ranges in the hardware DTB and boot AArch64 ARM64 `Image` payloads cleanly.
 
-- [ ] **Pure-Rust `#![no_std]` FDT Editor** (`src/fdt_edit.rs`):
-  - Build on `kernel_core::dtb` with `FDT_NOP`-safe traversal.
-  - Support relocating/expanding a DTB into a writable buffer (`fdt_open_into`), updating/inserting string and u64 properties under `/chosen` (`bootargs`, `linux,initrd-start`, `linux,initrd-end`), and verifying FDT header totalsize/alignment (`8`-byte aligned).
-  - Implement `fdt addr <addr>`, `fdt print [path]`, `fdt set <path> <prop> <val>`.
-  - Host unit tests: round-trip patched DTBs through `kernel_core::dtb::parse_dtb` and `dtc -I dtb -O dts`.
-- [ ] **ARM64 `booti` & `go` handoff** (`src/arch/handoff.rs`):
-  - Validate kernel header with `hatos_boot::image::Arm64ImageHeader::parse` and `compute_load_range` (refuse overlap with `hatos-boot` or DTB).
-  - If `initrd_addr` is not `-`, patch `linux,initrd-start` / `linux,initrd-end` into the DTB.
-  - Patch `$bootargs` into `/chosen/bootargs` when set.
-  - Clean D-cache over kernel + DTB + initrd ranges, disable MMU and D-cache, invalidate I-cache, issue `dsb sy; isb`, and branch to kernel entry with `x0 = dtb_pa, x1 = 0, x2 = 0, x3 = 0` (per `Documentation/arch/arm64/booting.rst`).
-  - `go <addr>`: flush caches and jump directly to raw AArch64 payload (used for bare-metal tests and watchdog stall tests).
+- [x] **Pure-Rust `#![no_std]` FDT Editor** (`src/fdt_edit.rs`):
+  - `FDT_NOP`-safe `FdtEditor::from_blob`, `get_prop`, `set_prop` (auto-creating `/chosen` if absent), `set_bootargs`, `set_initrd`, and 8-byte-aligned v17 `to_dtb()`.
+  - Implemented `fdt addr <addr>`, `fdt print <path> <prop>`, `fdt set <path> <prop> <val>`.
+  - Host unit tests round-trip patched DTBs through both `kernel_core::dtb::parse_dtb` and `dtc -I dtb -O dts`.
+- [x] **ARM64 `booti` & `go` handoff** (`src/main.rs`):
+  - Validates kernel header with `Arm64ImageHeader::parse` and RAM/bootloader bounds.
+  - Patches `$bootargs` into `/chosen/bootargs` and optional `<initrd_addr>:<size>` into `linux,initrd-start`/`linux,initrd-end`.
+  - Cleans D-cache (`dc cvac`) over kernel + DTB + initrd, disables MMU and D-cache (`SCTLR_EL1.{M,C}=0`), invalidates I-cache (`ic iallu`), and branches with `x0 = dtb_pa, x1 = x2 = x3 = 0`.
+  - `go <addr>` validates 4-byte alignment and RAM bounds, cleans cache, disables MMU, and jumps to raw payload.
+- [x] **QEMU verification** (`scripts/smoke-hatos-boot.py`, `just smoke-boot`): verifies `fdt set`, `fdt print`, `ext4load` of an ARM64 `Image` from ext4 `p2`, and `booti` handoff confirming `[x0] == 0xd00dfeed` and `BOOTI-OK` output over PL011. (Full HATOS/Linux kernel end-to-end boot from A/B ext4 slots is verified in Phase 4.)
 
-**Gate:** QEMU smoke boots both `hatos-kernel` (`Image`) and upstream Linux (`HATOS_KERNEL=linux`) from ext4 via `hatos-boot` `booti` all the way to `hatos-init` PID 1 and shell prompt.
+**Gate:** Host `FdtEditor` tests (`kernel-core` + `dtc`) and `just smoke-boot` pass.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot hatos-boot on QEMU raspi3b and verify Phase 1 + Phase 2 (EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv, wdt reset)."""
+"""Boot hatos-boot on QEMU raspi3b and verify Phases 1-3 (EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv, wdt reset, fdt, booti)."""
 import os
 import selectors
 import shutil
@@ -17,14 +17,24 @@ SD_IMG = Path("build/hatos-boot-smoke-sd.img")
 STAGING_DIR = Path("build/hatos-boot-smoke-stage")
 
 
+# 130-byte ARM64 Linux Image: verifies [x0] == FDT_MAGIC (0xd00dfeed) and prints "BOOTI-OK\n" to PL011 (0x3f201000).
+TEST_KERNEL_IMAGE = bytes.fromhex(
+    "1000001400000000000008000000000000100000000000000a00000000000000"
+    "00000000000000000000000000000000000000000000000041524d6400000000"
+    "010040b902ba8152c2bfbd723f00026b01010054030082d203e4a7f2e4000010"
+    "8514403865000034650000b9fdffff175f2003d5ffffff17424f4f54492d4f4b0a00"
+)
+
+
 def build_disposable_sd_image() -> None:
-    """Build a 64 MiB raw MBR SD image with p1=FAT32 and p2=ext4 (/boot/payload.bin)."""
+    """Build a 64 MiB raw MBR SD image with p1=FAT32 and p2=ext4 (/boot/payload.bin, /boot/test-kernel.img)."""
     if STAGING_DIR.exists():
         shutil.rmtree(STAGING_DIR)
     ext4_root = STAGING_DIR / "ext4-root"
     (ext4_root / "boot").mkdir(parents=True)
     # 0xdeadbeef little-endian = ef be ad de
     (ext4_root / "boot" / "payload.bin").write_bytes(b"\xef\xbe\xad\xdeHATOS-EXT4-OK")
+    (ext4_root / "boot" / "test-kernel.img").write_bytes(TEST_KERNEL_IMAGE)
 
     p1_path = STAGING_DIR / "p1.vfat"
     p2_path = STAGING_DIR / "p2.ext4"
@@ -121,7 +131,14 @@ boot1_cmds = (
     b"wdt start 9000\n"
 )
 
-boot2_cmds = b"printenv persist_marker\n"
+boot2_cmds = (
+    b"printenv persist_marker\n"
+    b"fdt set /chosen bootargs 'console=ttyAMA0,115200 hatos.root=LABEL=hatos-root-b'\n"
+    b"fdt print /chosen bootargs\n"
+    b"setenv bootargs 'console=ttyAMA0,115200 hatos.root=LABEL=hatos-root-a'\n"
+    b"ext4load mmc 0:2 0x00080000 /boot/test-kernel.img\n"
+    b"booti 0x00080000 - $fdt_addr_r\n"
+)
 
 required = [
     BANNER,
@@ -137,6 +154,9 @@ required = [
     b"wdt: armed for 9000 ms (589824 ticks)",
     b"Env:   loaded Some(Redundant) copy (flags=2)",
     b"persist_marker=hatos_phase2_v2",
+    b'/chosen/bootargs = "console=ttyAMA0,115200 hatos.root=LABEL=hatos-root-b"',
+    b"Starting kernel at 0x00080000",
+    b"BOOTI-OK",
 ]
 
 sent_boot1 = False
@@ -163,8 +183,8 @@ try:
                 passed = True
                 Path("build/hatos-boot-smoke.log").write_bytes(log)
                 print(
-                    "PASS: hatos-boot Phase 1+2 verified in QEMU "
-                    "(EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv across wdt reset)"
+                    "PASS: hatos-boot Phases 1-3 verified in QEMU "
+                    "(EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv, wdt reset, fdt, booti)"
                 )
                 raise SystemExit(0)
     raise RuntimeError("hatos-boot smoke test timed out")
