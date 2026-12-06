@@ -16,8 +16,10 @@ completion target and scope, including any pause on physical Pi testing.
 1. Reconcile any active issue with GitHub, its branch, and its PR. Check the
    issue and PR for a hold before resuming, even when the Roadmap says
    **In Progress**. Follow [Handle a hold](#handle-a-hold) if the hold still
-   applies. Otherwise continue unfinished work there and verify reports of a
-   merge or a blocker against current GitHub state.
+   applies. Before continuing, apply the cybersecurity research restriction in
+   `AGENTS.md` to the remaining work. If it falls outside that scope, follow
+   the hold procedure. Verify reports of a merge or a blocker against current
+   GitHub state.
 2. When ready to select, read open issues, Roadmap status, dependencies, and
    open PRs. Read a candidate's acceptance criteria and blockers before
    claiming it. Prefer useful, clearly scoped work that can be verified with
