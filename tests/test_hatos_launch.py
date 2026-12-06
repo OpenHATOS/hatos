@@ -98,17 +98,24 @@ class SdLaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(pi, "ROOT", Path(tmp)):
             rust = Path(tmp) / "build/rust-kernel"
             rust.mkdir(parents=True)
-            for name in ("Image", "uartboot.img", "Image-slim", "initramfs.cpio"):
+            for name in ("Image", "uartboot.img", "hatos-boot.img", "Image-slim", "initramfs.cpio"):
                 (rust / name).write_text(name)
-            for variant, kernel in (("sdroot", "Image"), ("uartboot", "uartboot.img")):
+            for variant, kernel in (
+                ("sdroot", "Image"),
+                ("uartboot", "uartboot.img"),
+                ("hatos-boot", "hatos-boot.img"),
+            ):
                 boot = Path(tmp) / variant
-                token = "1" * 32
+                token = "1" * 32 if variant != "hatos-boot" else None
                 pi.stage_sd_boot(boot, variant=variant, generation=token)
                 self.assertEqual((boot / "kernel8.img").read_text(), kernel)
                 self.assertNotIn("initramfs", (boot / "config.txt").read_text())
                 cmdline = (boot / "cmdline.txt").read_text()
                 self.assertEqual("hatos.root=LABEL=hatos-root" in cmdline, variant == "sdroot")
-                self.assertEqual(f"hatos.generation={token}" in cmdline, variant == "sdroot")
+                if variant == "sdroot":
+                    self.assertIn(f"hatos.generation={token}", cmdline)
+                else:
+                    self.assertNotIn("hatos.generation=", cmdline)
             boot = Path(tmp) / "standalone"
             pi.stage_sd_boot(boot)
             self.assertIn("initramfs initramfs.cpio followkernel", (boot / "config.txt").read_text())

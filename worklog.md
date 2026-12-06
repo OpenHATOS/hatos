@@ -2581,3 +2581,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Wired `fdt addr`/`print`/`set`, `booti <kernel_addr> <initrd[:size]|-> [fdt_addr]`, and `go <addr>` into `hatos-boot` (`main.rs`), performing `dc cvac` cache cleaning, `SCTLR_EL1.{M,C}` disable without stack/RAM access, `ic iallu`, and Linux ARM64 register handoff (`x0 = dtb_pa, x1..x3 = 0`).
 - **Bug caught in QEMU (`-d int`):** `fdt set` initially triggered a Level-2 Translation Fault on `0x3f20_1018` (`PL011 UART_FR`) because the 64 KiB boot stack overflowed downward into `.bss` and overwrote `BOOT_L2_0`/`BOOT_L2_1`. Expanding `__boot_stack` in `linker.ld` from 64 KiB to 256 KiB resolved it cleanly.
 - Verified `just smoke-boot` end-to-end in QEMU `raspi3b`: `fdt set`/`fdt print` updated `/chosen/bootargs` (1936 bytes), `ext4load` loaded a 130-byte ARM64 `Image` from ext4 `p2` to `0x0008_0000`, and `booti 0x00080000 - $fdt_addr_r` launched the payload, which verified `[x0] == 0xd00dfeed` and printed `BOOTI-OK` over PL011.
+
+### 2026-12-06 — `hatos-boot` Phase 4 complete: autoboot, A/B slot selector, and Pi staging variant
+
+- Implemented `autoboot.rs` (`parse_bootdelay`, `slot_bootargs`, `slot_kernel_path`) using TDD, non-blocking PL011 `try_getc` + `CNTPCT_EL0` countdown (`wait_autoboot`), and the integrated `boot` / A/B selector (`exec_hatos_ab_boot`) in `main.rs`.
+- Added `--variant hatos-boot` to `scripts/install-pi3-sd.py` and unit-tested it in `tests/test_hatos_launch.py`.
+- Upgraded `scripts/smoke-hatos-boot.py` to a 128 MiB 3-partition MBR SD image (p1 FAT32, p2 Slot A, p3 Slot B). Verified in QEMU `raspi3b`: `boot` consumed trial Slot B into the Redundant MMC copy (`flags=2`), loaded Slot B, armed the 9000 ms BCM2837 watchdog, reset cleanly, reloaded `Some(Redundant) copy (flags=2)`, and automatically booted confirmed Slot A (`BOOTI-OK`).

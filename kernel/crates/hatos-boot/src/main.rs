@@ -39,6 +39,8 @@ mod bare_metal {
 
     use hatos_boot::{
         BANNER,
+        autoboot::{BootDelay, parse_bootdelay, slot_bootargs, slot_kernel_path},
+        boot::{BootSlot, select_boot_slot},
         cmd::{
             BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, parse_hex_or_dec, split_statements,
             tokenize,
@@ -57,7 +59,7 @@ mod bare_metal {
         mmu::{MAIR_EL1_VALUE, TCR_EL1_IDENTITY, l1_table_entry, populate_identity_l2},
         wdt::{
             PM_PASSWORD, PM_RSTC, PM_RSTC_WRCFG_FULL_RESET, PM_WDOG, WdtAction, encode_start_regs,
-            encode_stop_rstc, parse_wdt_args,
+            encode_stop_rstc, parse_wdt_args, ticks_for_ms,
         },
     };
     use kernel_core::{
@@ -350,6 +352,14 @@ mod bare_metal {
                 core::hint::spin_loop();
             }
             self.write_reg(UART_DR, u32::from(byte));
+        }
+
+        fn try_getc(&self) -> Option<u8> {
+            if (self.read_reg(UART_FR) & FR_RXFE) != 0 {
+                None
+            } else {
+                Some((self.read_reg(UART_DR) & 0xff) as u8)
+            }
         }
 
         fn getc(&self) -> u8 {
@@ -864,6 +874,206 @@ mod bare_metal {
         handoff_arm64(kernel_addr, fdt_addr);
     }
 
+    fn wait_autoboot(uart: &mut Pl011, delay: BootDelay) -> bool {
+        match delay {
+            BootDelay::Disabled => false,
+            BootDelay::NoInterrupt => true,
+            BootDelay::Immediate => uart.try_getc().is_none(),
+            BootDelay::Seconds(secs) => {
+                let _ = write!(uart, "Hit any key to stop autoboot: {secs}");
+                for rem in (1..=secs).rev() {
+                    if rem != secs {
+                        let _ = write!(uart, "\rHit any key to stop autoboot: {rem} ");
+                    }
+                    let start = get_timer_ms();
+                    while get_timer_ms().saturating_sub(start) < 1_000 {
+                        if uart.try_getc().is_some() {
+                            let _ = writeln!(uart, "\nautoboot stopped");
+                            return false;
+                        }
+                        core::hint::spin_loop();
+                    }
+                }
+                let _ = writeln!(uart, "\rHit any key to stop autoboot: 0 ");
+                true
+            }
+        }
+    }
+
+    fn load_slot_kernel(
+        sd: &mut SdHostDevice,
+        slot: BootSlot,
+        kernel_addr: u64,
+        kernel_path: &str,
+    ) -> Result<usize, &'static str> {
+        if kernel_addr >= BOOTLOADER_RESERVED_START {
+            return Err("kernel_addr_r overlaps bootloader");
+        }
+        let max_len = usize::try_from(BOOTLOADER_RESERVED_START - kernel_addr).unwrap_or(0);
+        let dst_ptr = usize::try_from(kernel_addr).unwrap_or(0) as *mut u8;
+        // SAFETY: `kernel_addr..BOOTLOADER_RESERVED_START` is identity-mapped RAM outside `hatos-boot`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, max_len) };
+        let bytes = read_ext4_file(sd, slot.mbr_partition(), kernel_path, dst)
+            .map_err(|_| "ext4load failed")?;
+        if bytes < ARM64_IMAGE_HEADER_SIZE {
+            return Err("kernel image too short");
+        }
+        Arm64ImageHeader::parse(&dst[..ARM64_IMAGE_HEADER_SIZE])
+            .map_err(|_| "invalid ARM64 Image header")?;
+        Ok(bytes)
+    }
+
+    fn load_slot_with_fallback(
+        ctx: &mut BootCtx<'_>,
+        active_slot: &mut BootSlot,
+        fallback: Option<BootSlot>,
+        watchdog_ms: &mut Option<u32>,
+        kernel_addr: u64,
+        kernel_path: &str,
+    ) -> Option<usize> {
+        let first = ctx
+            .sd
+            .as_mut()
+            .ok_or("no SD card")
+            .and_then(|sd| load_slot_kernel(sd, *active_slot, kernel_addr, kernel_path));
+        match first {
+            Ok(n) => Some(n),
+            Err(err) => {
+                let Some(fb) = fallback.filter(|&f| f != *active_slot) else {
+                    let _ = writeln!(
+                        ctx.uart,
+                        "boot: slot {} failed ({err})",
+                        active_slot.as_str()
+                    );
+                    return None;
+                };
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: slot {} failed ({err}); falling back to confirmed slot {}",
+                    active_slot.as_str(),
+                    fb.as_str()
+                );
+                *active_slot = fb;
+                *watchdog_ms = None;
+                match ctx
+                    .sd
+                    .as_mut()
+                    .ok_or("no SD card")
+                    .and_then(|sd| load_slot_kernel(sd, *active_slot, kernel_addr, kernel_path))
+                {
+                    Ok(n) => Some(n),
+                    Err(fb_err) => {
+                        let _ = writeln!(ctx.uart, "boot: fallback slot failed ({fb_err})");
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    fn exec_hatos_ab_boot(ctx: &mut BootCtx<'_>) {
+        if ctx.sd.is_none() || ctx.env_state.active.is_none() {
+            let _ = writeln!(ctx.uart, "boot: no valid MMC env; entering serial recovery");
+            return;
+        }
+        let Ok(decision) = select_boot_slot(&mut ctx.env_state.env) else {
+            let _ = writeln!(ctx.uart, "boot: slot selection failed");
+            return;
+        };
+
+        let mut active_slot = decision.target;
+        let mut watchdog_ms = decision.watchdog_ms;
+
+        if decision.is_trial {
+            let saved = ctx
+                .sd
+                .as_mut()
+                .is_some_and(|sd| save_to_mmc(sd, ctx.env_state).is_ok());
+            if saved {
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: trial slot {} consumed (saved {:?} copy, flags={})",
+                    active_slot.as_str(),
+                    ctx.env_state.active,
+                    ctx.env_state.env.flags()
+                );
+            } else if let Some(fb) = decision.fallback {
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: failed saving trial state; falling back to slot {}",
+                    fb.as_str()
+                );
+                active_slot = fb;
+                watchdog_ms = None;
+            } else {
+                let _ = writeln!(ctx.uart, "boot: failed saving trial state");
+                return;
+            }
+        }
+
+        let kernel_addr = ctx
+            .env_state
+            .env
+            .get("kernel_addr_r")
+            .and_then(parse_hex_or_dec)
+            .unwrap_or(0x0008_0000);
+        let kernel_path = alloc::string::String::from(slot_kernel_path(&ctx.env_state.env));
+
+        let Some(bytes) = load_slot_with_fallback(
+            ctx,
+            &mut active_slot,
+            decision.fallback,
+            &mut watchdog_ms,
+            kernel_addr,
+            &kernel_path,
+        ) else {
+            return;
+        };
+
+        let hex_size = format!("{bytes:x}");
+        let _ = ctx.env_state.env.set("filesize", &hex_size);
+        let extra = ctx
+            .env_state
+            .env
+            .get("hatos_bootargs_extra")
+            .map(alloc::string::String::from);
+        let bootargs = slot_bootargs(active_slot, extra.as_deref());
+        let _ = ctx.env_state.env.set("bootargs", &bootargs);
+        let _ = writeln!(
+            ctx.uart,
+            "boot: loaded slot {} ({bytes} bytes from {kernel_path})",
+            active_slot.as_str()
+        );
+
+        if let Some(ms) = watchdog_ms
+            && let Ok(ticks) = ticks_for_ms(ms)
+        {
+            let _ = writeln!(
+                ctx.uart,
+                "boot: arming watchdog for {ms} ms ({ticks} ticks)"
+            );
+            ctx.uart.flush_tx();
+            wdt_start(ctx.pm_base, ticks);
+        }
+
+        let k_str = format!("{kernel_addr:#010x}");
+        let fdt_str = format!("{:#010x}", ctx.dtb_pa);
+        exec_booti(ctx, &[&k_str, "-", &fdt_str]);
+    }
+
+    fn exec_boot(ctx: &mut BootCtx<'_>, depth: usize) {
+        if let Some(cmd) = ctx
+            .env_state
+            .env
+            .get("bootcmd")
+            .map(alloc::string::String::from)
+        {
+            run_line(ctx, &cmd, depth + 1);
+        } else {
+            exec_hatos_ab_boot(ctx);
+        }
+    }
+
     fn exec_go(ctx: &mut BootCtx<'_>, args: &[&str]) {
         if args.len() != 1 {
             let _ = writeln!(ctx.uart, "usage: go <addr>");
@@ -1076,6 +1286,7 @@ mod bare_metal {
             }
             Some(BuiltinCmd::Saveenv) => exec_saveenv(ctx),
             Some(BuiltinCmd::Run) => exec_run(ctx, &args[1..count], depth),
+            Some(BuiltinCmd::Boot) => exec_boot(ctx, depth),
             Some(BuiltinCmd::Booti) => exec_booti(ctx, &args[1..count]),
             Some(BuiltinCmd::Go) => exec_go(ctx, &args[1..count]),
             Some(BuiltinCmd::Fdt) => exec_fdt(ctx, &args[1..count]),
@@ -1088,9 +1299,6 @@ mod bare_metal {
             Some(BuiltinCmd::Reset) => {
                 let _ = writeln!(ctx.uart, "resetting...");
                 reset_board(ctx.pm_base);
-            }
-            Some(_) => {
-                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 3", args[0]);
             }
             None => {
                 let _ = writeln!(ctx.uart, "Unknown command '{}' - try 'help'", args[0]);
@@ -1156,6 +1364,26 @@ mod bare_metal {
         let fdt_hex = format!("{dtb_pa:#010x}");
         if env_state.env.get("fdt_addr_r").is_none() || env_state.active.is_none() {
             let _ = env_state.env.set("fdt_addr_r", &fdt_hex);
+        }
+
+        // Autoboot only when a valid redundant MMC environment is present AND either
+        // `bootcmd` or `hatos_autoboot=1` is configured. Invalid/absent MMC env enters recovery.
+        let should_autoboot = env_state.active.is_some()
+            && (env_state.env.get("bootcmd").is_some()
+                || env_state.env.get("hatos_autoboot") == Some("1"));
+        if should_autoboot {
+            let delay = parse_bootdelay(&env_state.env);
+            if wait_autoboot(&mut uart, delay) {
+                let mut ctx = BootCtx {
+                    uart: &mut uart,
+                    env_state: &mut env_state,
+                    sd: &mut sd,
+                    board: board.as_ref(),
+                    dtb_pa,
+                    pm_base,
+                };
+                exec_boot(&mut ctx, 0);
+            }
         }
 
         let mut line_buf = [0u8; 256];

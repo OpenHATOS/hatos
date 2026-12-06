@@ -22,15 +22,15 @@
 | `include/image.h`, `arch/arm/lib/image.c` (`booti_setup`) | `src/image.rs` (`Arm64ImageHeader`, `compute_load_range`) | Phase 0 done |
 | `env/common.c`, `env/mmc.c`, `lib/crc32.c` | `src/env.rs` + `src/mmc_env.rs` (`EnvStore`, IEEE CRC32, redundant A/B MMC `0x20000`/`0x80000` `saveenv`) | Phase 2 done |
 | `common/cli.c`, `common/cli_hush.c`, `cmd/*.c` | `src/cmd.rs` (tokenizer, `;` chaining, `$var`/`${var}` expansion, built-in dispatch) | Phases 0–2 done; Phases 3–6 remaining |
-| `boot/bootstd` + HATOS A/B policy | `src/boot.rs` (`BootSlot`, `select_boot_slot`, trial consumption + fallback state machine) | Phase 0 done (state machine); Phase 4 (end-to-end) |
-| `drivers/serial/serial_pl011.c` | `src/main.rs` (PL011 UART0; timed RX for autoboot in Phase 4) | Phase 0 basic; Phase 4 timed RX |
+| `boot/bootstd` + HATOS A/B policy | `src/boot.rs` + `src/autoboot.rs` + `src/main.rs` (`boot`, `bootdelay`, A/B trial consumption + watchdog + fallback) | Phase 4 done |
+| `drivers/serial/serial_pl011.c` | `src/main.rs` (PL011 UART0 + non-blocking `try_getc` for autoboot countdown) | Phase 4 done |
 | `arch/arm/cpu/armv8/cache_v8.c` | `src/mmu.rs` + `src/main.rs` (identity-mapped D-cache/I-cache MMU + EL1 drop) | Phase 1 done (handoff disable in Phase 3) |
 | `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/wdt.rs` + `src/main.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 done |
 | `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/sdhost.rs` + `kernel-core::block` + `src/fs.rs` (`mmc info`, `mmc part`) | Phase 2 done |
 | `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` (`ext4load`, `fatload`) | Phase 2 done |
 | `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe FDT editor + `fdt addr`/`print`/`set`) | Phase 3 done |
 | `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/main.rs` (`booti`, `go`, `dc cvac` clean, MMU/D-cache off, `ic iallu`, `x0 = dtb_pa`) | Phase 3 done |
-| `common/autoboot.c` | `src/autoboot.rs` (`bootdelay` countdown, `bootcmd` execution, recovery prompt on failure) | Phase 4 |
+| `common/autoboot.c` | `src/autoboot.rs` + `src/main.rs` (`bootdelay` countdown, `bootcmd` / A/B `boot`, serial recovery on invalid MMC env) | Phase 4 done |
 | `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` (optional FIT container + SHA-256 / Ed25519 verification) | Phase 5 |
 | `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/net.rs` (`smoltcp` over SMSC9514 / CDC-ECM) + `HBT1` UART upload | Phase 6 |
 | `drivers/video/`, `drivers/usb/host/dwc2.c` | HDMI framebuffer boot splash + USB keyboard autoboot interrupt | Phase 6 |
@@ -125,26 +125,20 @@
 
 ---
 
-### Phase 4 — Autoboot, A/B Slot Selector & Physical Pi 3 B Watchdog Verification
+### Phase 4 — Autoboot, A/B Slot Selector & Pi Staging Integration (Complete; physical card bench run manual)
 **Goal:** Full drop-in replacement for U-Boot in HATOS's two-slot update flow (`docs/system-updates.md`, #93).
 
-- [ ] **Autoboot loop** (`src/autoboot.rs`):
-  - Read `bootdelay` (default `2` s; `0` skips wait; `-2` disables interrupt).
-  - Print `Hit any key to stop autoboot: N` with 1-second ticks via `CNTPCT_EL0`; any UART byte drops to `hatos-boot>`.
-- [ ] **Integrated A/B boot flow**:
-  - Load redundant MMC env; if both copies fail CRC32, log a clear error and enter serial recovery (`hatos-boot>`) rather than booting an unknown slot (per `docs/system-updates.md`).
-  - Call `hatos_boot::boot::select_boot_slot(&mut env)`.
-  - If `decision.is_trial`: persist `hatos_trial_left=0` to the inactive MMC env copy **before** loading/jumping. If saving fails, fall back immediately to `confirmed`.
-  - Load `/boot/Image` from `decision.target.mbr_partition()` (`p2` or `p3`), set `hatos.root=LABEL=hatos-root-a|b`, arm BCM2837 watchdog if `decision.watchdog_ms` is `Some(ms)`, and `booti`.
-  - On any load/header error for a trial slot, disarm watchdog (or keep safe), switch to `decision.fallback`, and boot the confirmed slot.
-- [ ] **`hatos-image` & `just` integration**:
-  - Add `HATOS_PI_KERNEL8=hatos-boot` option to `scripts/install-pi3-sd.py` and `hatos-image` so `hatos-boot.img` can be installed as `kernel8.img` on p1.
-- [ ] **Physical Pi 3 B bench verification** (spare/backed-up card):
-  - Verify `hatos-boot` loads HATOS from ext4, reaches SSH, and confirms read-only root + writable `/data`.
-  - Intentionally stall a trial slot payload before PID 1 with 9 s watchdog armed; verify BCM2837 resets the Pi, `hatos-boot` returns in ~12 s, sees `hatos_trial_left=0`, and boots the confirmed slot cleanly.
-  - Record exact timings and UART transcripts in `worklog.md`.
+- [x] **Autoboot loop** (`src/autoboot.rs`, `src/main.rs`):
+  - `parse_bootdelay`: supports `bootdelay` (`0` = immediate, `-1` = disabled, `-2` = no interrupt, `1..=30` = countdown).
+  - Prints `Hit any key to stop autoboot: N` with 1-second ticks via `CNTPCT_EL0`; any UART byte drops to `hatos-boot>`.
+- [x] **Integrated A/B boot flow** (`boot` command, `exec_hatos_ab_boot`):
+  - Invalid/absent redundant MMC env enters serial recovery (`hatos-boot>`) rather than booting an unknown slot.
+  - Trial boots durably persist `hatos_trial_left=0` to the inactive MMC env copy via `save_to_mmc` **before** loading/arming/jumping.
+  - Load/header failure on a trial slot falls back immediately to the confirmed slot; watchdog reset after trial consumption boots confirmed slot A automatically on the next boot.
+- [x] **`install-pi3-sd.py` integration**: added `--variant hatos-boot` (`kernel8.img` = `hatos-boot.img`) with unit test coverage in `tests/test_hatos_launch.py`.
+- [ ] **Physical Pi 3 B bench verification** (manual owner-approved step on a spare/backed-up card; agents never flash physical media without explicit per-session permission).
 
-**Gate:** QEMU A/B fallback smoke + physical Pi 3 B watchdog rollback test pass.
+**Gate:** `just smoke-boot` verifies 3-partition MBR (p1 FAT32, p2 Slot A, p3 Slot B), trial consumption (`Primary` -> `Redundant`), watchdog arm + reset, automatic confirmed Slot A autoboot, and `booti` handoff in QEMU.
 
 ---
 

@@ -217,7 +217,7 @@ just smoke-linux-root-handoff  # Linux QEMU switches root and tests console reco
 just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded GUI session
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
-just smoke-boot      # QEMU hatos-boot (EL1, MMU, SDHOST, MBR, ext4load, saveenv, wdt, fdt, booti)
+just smoke-boot      # QEMU hatos-boot (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti)
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
