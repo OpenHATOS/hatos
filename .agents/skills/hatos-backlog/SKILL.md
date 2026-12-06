@@ -21,10 +21,12 @@ completion target and scope, including any pause on physical Pi testing.
    claiming it. Prefer useful, clearly scoped work that can be verified with
    the available host or QEMU tests. Skip cybersecurity research per
    `AGENTS.md`, issues on hold, and work already owned by another PR.
-3. Set the selected item to **In Progress** and use a separate topic worktree
-   based on current `origin/main`. Keep the user's checkout and worktrees
-   belonging to other issues out of the change. Record the issue, branch,
-   worktree, and next verification step so a later turn can resume.
+3. Set the selected item to **In Progress**. Use the assigned checkout.
+   When the maintainer directs separate worktrees, base the issue's topic
+   worktree on current `origin/main`. Follow the [repository's branch and
+   worktree convention](../../../docs/README.md#documentation-conventions).
+   Record the issue, branch, worktree, and next verification step so a
+   later turn can resume.
 
 Use native GitHub dependency links when an issue must land before another can
 proceed. Use ordinary cross-references for related work. Check for duplicates
