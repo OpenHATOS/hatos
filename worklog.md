@@ -2566,3 +2566,11 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - Clarified that the port 1069 bench command requires a separate TFTP listener. The dnsmasq example uses port 69.
 - Documented when to restore the saved boot configuration after a failed activation or boot. The procedure checks the backup against the original configuration and verifies the restored file after remounting the card.
+
+### 2026-12-06 — `hatos-boot` Phase 2 complete and verified in QEMU
+
+- Implemented Phase 2 of `hatos-boot` using TDD:
+  - `mmc_env.rs`: power-fail-safe redundant U-Boot MMC environment persistence at `0x20000` (128 KiB) and `0x80000` (512 KiB), alternating writes to the inactive copy with IEEE CRC32 and torn-write fallback.
+  - `fs.rs`: MBR partition listing/opening (`list_partitions`, `open_partition`) and bounds-checked `ext4load`/`fatload` reusing `kernel-core::{block, ext4, fat32}`, host-tested against real `mke2fs` ext4 (`config/ext4-features.conf`) + `mkfs.vfat` FAT32 MBR images.
+  - `sdhost.rs`: polled BCM2835 SDHOST (`0x3f20_2000`, GPIO48..53 `Alt0`) block driver implementing `BlockDevice` (100 KiB raw `hatos-boot.img`).
+- Upgraded `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to attach a 64 MiB disposable MBR SD image (p1 FAT32 + p2 ext4). Verified in QEMU `raspi3b`: `mmc info` (SDSC 4-bit 25 MHz), `mmc part`, `ext4load mmc 0:2 0x00200000 /boot/payload.bin` (`00200000: deadbeef`, `filesize=11`), alternating `saveenv` (`Primary` `flags=1` -> `Redundant` `flags=2`), and automatic reload of `Some(Redundant) copy (flags=2)` with `persist_marker=hatos_phase2_v2` after `wdt start 9000` reset.
