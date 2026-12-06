@@ -152,7 +152,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   (compared without case) a directory, and each source must be a regular file that the builder can open. For an
   update, `build` probes p4 before it builds any slot image, so a p4 refusal
   costs no `mke2fs` run either. A new image is built under a private exclusive
-  name beside it (`.<image>.new-XXXXXX`), locked through the descriptor that
+  name beside it (`.<image>.new-<pid>-XXXXXX`, where `<pid>` is a canonical
+  positive signed `pid_t` without leading zeros and `XXXXXX` is six ASCII
+  alphanumeric characters), locked through the descriptor that
   created it, and published with `link(2)` only when it is complete, then the
   private name is removed and the directory synced. If removing the private
   name or syncing fails after the link, the error says the image is published
@@ -160,8 +162,26 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   (or lock) a half-built or empty file at the public path; a build that fails
   removes only its own private file; and if another builder published an image
   meanwhile, the link fails, nothing is replaced, and the build reports
-  `created meanwhile`. An existing empty image is a truncated one and is
-  refused without `--reset`. Under the lock, `build` (with or without
+  `created meanwhile`. Both create and update/reset flows clean abandoned
+  `.<image>.new-<pid>-XXXXXX` files in the resolved image's directory once the
+  build holds its own lock (the image lock on updates/resets, after resolving
+  symlinks and checking for pending `sd-fsck` links and before refusing
+  remaining extra hard links; or the new private file's lock on creates,
+  including cleaning standalone names beside a dangling symlink while
+  preserving the symlink itself). Assuming a trusted parent directory, cleanup
+  only touches regular files matching that exact canonical name whose owning
+  process is dead and owned by the current effective UID: standalone files
+  (`nlink == 1`, not the locked inode) are unlinked only after acquiring an
+  exclusive `F_OFD_SETLK` write lock and re-verifying `lstat`/`fstat` under the
+  lock, and on existing-image builds any canonical dead-PID private link equal
+  to the already-locked public image inode (left by a crash between `link` and
+  private `unlink`) is re-verified under the held image lock and unlinked
+  before refusing unrelated extra hard links. Active builders, legacy
+  `.<image>.new-XXXXXX` or unrecognized names, non-regular files, symlinks,
+  unrelated hard-linked aliases, and `.hatos-extract-*` directories (tracked
+  separately in [#150](https://github.com/kerryhatcher/hatos/issues/150)) are
+  left untouched. An existing empty image is a truncated one and is refused
+  without `--reset`. Under the lock, `build` (with or without
   `--reset`) refuses while an interrupted `fsck` publication is pending
   (a `<image>.pre-fsck.new-<pid>` link): the next `fsck` would promote that
   pre-repair image and a rollback would restore it over the new build. Run
@@ -303,8 +323,13 @@ that environment, so no test changes its own environment.
   subdirectory (found by walking the directory entries from the root); file
   payload clusters are never scanned or rewritten. A volume too small for
   FAT32 (`fatfs` lays it out as FAT12/16) is left as `fatfs` wrote it.
-- A build that is killed before it publishes leaves its private
-  `.<image>.new-XXXXXX` file (sparse) beside the image; remove it by hand.
+- A killed build leaves its canonical `.<image>.new-<pid>-XXXXXX` file (sparse,
+  or still hard-linked to the published image if killed between `link` and
+  private `unlink`) beside the image, and the next create/update/reset build
+  removes or reclaims it automatically under the dead-PID, ownership,
+  lock/inode, and `F_OFD_SETLK` checks above; legacy `.<image>.new-XXXXXX`,
+  unrecognized, foreign, or unrelated aliased leftovers are left untouched for
+  manual cleanup.
 - An exclusive range extraction (`extract_range`) that is killed before it
   publishes leaves its private `.hatos-extract-*` staging directory beside the
   output; remove it by hand.
