@@ -343,6 +343,22 @@ pub fn write_c_header(out: &mut impl std::io::Write) -> std::io::Result<()> {
         )?;
     }
     writeln!(out)?;
+    writeln!(
+        out,
+        "/* Crystal and derived clock dividers (see the Rust `clock` module). */"
+    )?;
+    writeln!(out, "#define HATOS_XOSC_HZ      {}u", crate::clock::XOSC_HZ)?;
+    writeln!(
+        out,
+        "#define HATOS_CM_TIMERDIV  0x{:05x}u /* XOSC / 1 MHz */",
+        crate::clock::timer_divider().value()
+    )?;
+    writeln!(
+        out,
+        "#define HATOS_CM_UARTDIV   0x{:05x}u /* XOSC / 3 MHz */",
+        crate::clock::uart_divider().value()
+    )?;
+    writeln!(out)?;
     writeln!(out, "#endif /* HATOS_VC4_REGS_H */")?;
     Ok(())
 }

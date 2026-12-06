@@ -2637,3 +2637,15 @@ workspace (mirroring `kernel/`):
 - Verified: `just bootcode-build` produces a 1248-byte image (entry
   `0x80000200`, `elf32-vc4`), and `just bootcode-check` passes. Booting the
   image on hardware is not tested yet; that needs the bench Pi.
+
+### 2026-12-04 — Clock dividers computed in Rust, consumed by the VPU C
+
+- Moved the clock-divider math into the Rust crate (`clock` module): the system
+  timer (1 MHz) and UART (3 MHz) dividers are computed from the 19.2 MHz
+  crystal with three unit tests, and `hatos-bootcode regs --c-header` now emits
+  `HATOS_CM_TIMERDIV` (0x13333) and `HATOS_CM_UARTDIV` (0x6666).
+- `vc4/clock.c` consumes the generated constants instead of hard-coding them,
+  so the divider math has a single tested source. The generated header is
+  gitignored and produced by the build.
+- Verified: `just bootcode-check` (fmt, clippy, 8 tests, docs) and
+  `just bootcode-build` (1248-byte image, entry 0x80000200, `elf32-vc4`).

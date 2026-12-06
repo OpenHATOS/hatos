@@ -17,17 +17,15 @@
 
 #include "vc4.h"
 
-#define XOSC_HZ 19200000u
-
 static void timer_clock_init(void) {
-	/* 1 MHz system timer: integer 19, fraction 819 (819/4096 = 0.2). */
-	VC4_MMIO(CM_TIMERDIV) = CM_PASSWORD | (19u << 12) | 819u;
+	/* 1 MHz system timer; HATOS_CM_TIMERDIV is computed in the Rust `clock` module. */
+	VC4_MMIO(CM_TIMERDIV) = CM_PASSWORD | HATOS_CM_TIMERDIV;
 	VC4_MMIO(CM_TIMERCTL) = CM_PASSWORD | CM_SRC_OSC | CM_ENAB;
 }
 
 static void uart_clock_init(void) {
-	/* 3 MHz UART clock: integer 6, fraction 26214 (26214/4096 = 6.4). */
-	VC4_MMIO(CM_UARTDIV) = CM_PASSWORD | (6u << 12) | 26214u;
+	/* 3 MHz UART clock; HATOS_CM_UARTDIV is computed in the Rust `clock` module. */
+	VC4_MMIO(CM_UARTDIV) = CM_PASSWORD | HATOS_CM_UARTDIV;
 	VC4_MMIO(CM_UARTCTL) = CM_PASSWORD | CM_SRC_OSC | CM_FRAC_SET | CM_ENAB;
 }
 
@@ -51,7 +49,6 @@ static void vpu_pll_init(void) {
 }
 
 void clock_init(void) {
-	(void)XOSC_HZ;
 	timer_clock_init();
 	uart_clock_init();
 	vpu_pll_init();

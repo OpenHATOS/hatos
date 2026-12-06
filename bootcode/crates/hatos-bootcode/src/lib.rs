@@ -20,5 +20,6 @@
 //! The ARM-side stage-2 loader (a `no_std` `aarch64` crate) is the next piece
 //! of Rust in this directory.
 
+pub mod clock;
 pub mod image;
 pub mod regs;
