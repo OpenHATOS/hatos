@@ -24,8 +24,8 @@
 | `common/cli.c`, `common/cli_hush.c`, `cmd/*.c` | `src/cmd.rs` (tokenizer, `;` chaining, `$var`/`${var}` expansion, built-in dispatch) | Phase 0 done (parser + core commands); Phases 1–6 (remaining commands) |
 | `boot/bootstd` + HATOS A/B policy | `src/boot.rs` (`BootSlot`, `select_boot_slot`, trial consumption + fallback state machine) | Phase 0 done (state machine); Phase 4 (end-to-end) |
 | `drivers/serial/serial_pl011.c` | `src/main.rs` -> `src/drivers/pl011.rs` (PL011 UART0, autoboot keypress timeout) | Phase 0 basic; Phase 1 timed RX |
-| `arch/arm/cpu/armv8/cache_v8.c` | `src/arch/mmu.rs`, `src/arch/cache.rs` (identity-mapped D-cache/MMU for fast SD reads + clean disable before `booti`) | Phase 1 |
-| `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/drivers/wdt.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 |
+| `arch/arm/cpu/armv8/cache_v8.c` | `src/mmu.rs` + `src/main.rs` (identity-mapped D-cache/I-cache MMU + EL1 drop) | Phase 1 done (handoff disable in Phase 3) |
+| `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/wdt.rs` + `src/main.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 done |
 | `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/drivers/sdhost.rs` + `kernel-core::block` + MBR parser | Phase 2 |
 | `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` | Phase 2 |
 | `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe in-place + relocate-and-grow FDT editor) | Phase 3 |
@@ -69,21 +69,21 @@
 
 ---
 
-### Phase 1 — Early Platform: EL Drop, Identity MMU/Caches, Generic Timer, Watchdog, Memory Commands
+### Phase 1 — Early Platform: EL Drop, Identity MMU/Caches, Generic Timer, Watchdog, Memory Commands (Complete)
 **Goal:** Bring `hatos-boot` to full bare-metal parity with U-Boot's early board init on both QEMU and Pi 3 B, including D-cache enablement (required so Phase 2 ext4 loads hit ~20+ MiB/s instead of ~1 MiB/s) and BCM2837 hardware watchdog control.
 
-- [ ] **EL3/EL2 → EL1 or EL2 normalization** (`src/arch/boot.rs`): handle entry at EL3, EL2, or EL1 cleanly (matching `hatos-kernel/src/arch/boot.rs`), preserving `x0` (`dtb_pa`) and secondary-core spin-table mailboxes (`0xd8..0xf0`).
-- [ ] **Identity-mapped MMU + D-cache/I-cache** (`src/arch/mmu.rs`, `src/arch/cache.rs`):
+- [x] **EL3/EL2 → EL1 normalization** (`src/main.rs`): handle entry at EL3, EL2, or EL1 cleanly (matching `hatos-kernel/src/arch/boot.rs`), preserving `x0` (`dtb_pa`) and secondary-core spin-table mailboxes (`0xd8..0xf0`).
+- [x] **Identity-mapped MMU + D-cache/I-cache** (`src/mmu.rs`, `src/main.rs`):
   - Build static 2 MiB block L1/L2 identity tables: `0x0000_0000..0x3c00_0000` Normal-WB-WA, `0x3c00_0000..0x3f00_0000` Normal-NC, `0x3f00_0000..0x4100_0000` Device-nGnRnE.
-  - Provide `flush_dcache_range(start, len)` (`dc cvac`), `invalidate_icache_all()` (`ic iallu`), and `disable_mmu_and_caches()` for clean Linux/HATOS kernel handoff.
-- [ ] **ARM Generic Timer** (`src/arch/timer.rs`): read `CNTFRQ_EL0` and `CNTPCT_EL0` for millisecond/microsecond delays (`udelay`, `get_timer_ms`) and non-blocking serial RX timeout (`bootdelay`).
-- [ ] **BCM2837 Watchdog driver** (`src/drivers/wdt.rs`):
-  - Implement `wdt start <ms>`, `wdt stop`, `wdt expire` against `PM_WDOG` (`0x24`) and `PM_RSTC` (`0x1c`) with `PM_PASSWORD` (`0x5a00_0000`) and 65,536 ticks/s scaling (max ~15.9 s hardware limit; reject/clamp values > 15,000 ms cleanly).
-  - Note: Local QEMU 11.1.3 resets immediately (~21 ms) on `wdt start`, so automated QEMU tests verify reset trigger while physical Pi 3 B tests verify timed 9 s expiry.
-- [ ] **Memory inspection commands** (`md`, `mw`, `run`): implement aligned memory display/write with bounds checks against RAM/MMIO ranges and `run <env_var>` execution.
-- [ ] **QEMU smoke test** (`scripts/smoke-hatos-boot.py`): boot `hatos-boot.img` in QEMU `-M raspi3b`, verify banner, `bdinfo`, `setenv`/`printenv`, `md`, and `reset`.
+  - Enable `SCTLR_EL1` M/C/I bits cleanly; `flush_dcache_range` / `disable_mmu_and_caches` will be wired with `booti` in Phase 3.
+- [x] **ARM Generic Timer** (`src/main.rs`): read `CNTFRQ_EL0` and `CNTPCT_EL0` for millisecond uptime (`get_timer_ms`), reported in `bdinfo`.
+- [x] **BCM2837 Watchdog driver** (`src/wdt.rs`, `src/main.rs`):
+  - Implement `wdt start <ms>`, `wdt stop`, `wdt expire` against `PM_WDOG` (`0x24`) and `PM_RSTC` (`0x1c`) with `PM_PASSWORD` (`0x5a00_0000`) and 65,536 ticks/s scaling (max 15,000 ms).
+  - Verified in QEMU 11.1.3 (`wdt start 9000` resets immediately back to a second `hatos-boot>` banner); timed 9 s expiry will be verified on physical Pi 3 B in Phase 4.
+- [x] **Memory inspection & scripting commands** (`src/mem.rs`, `src/main.rs`): implement aligned `md[.b|.w|.l|.q]` / `mw[.b|.w|.l|.q]` with RAM/MMIO bounds and bootloader-region write protection, plus depth-bounded `run <var>`.
+- [x] **QEMU smoke test** (`scripts/smoke-hatos-boot.py`, `just smoke-boot`): boot `hatos-boot.img` in QEMU `-M raspi3b`, verify banner, EL1 + MMU on, `bdinfo`, `setenv`/`printenv`/`run`, `mw.l`/`md.l` round-trip, and `wdt start 9000` hardware reset.
 
-**Gate:** `just smoke-boot` passes in QEMU; `just check-kernel` passes.
+**Gate:** `just smoke-boot` passes in QEMU; `just check` passes.
 
 ---
 

@@ -276,8 +276,13 @@ build-uartboot:
 # Build the pure-Rust AArch64 second-stage bootloader binary (build/rust-kernel/hatos-boot.img).
 build-boot:
     mkdir -p build/rust-kernel
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
     cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-boot
     aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-boot build/rust-kernel/hatos-boot.img
+
+# Boot hatos-boot in headless QEMU raspi3b and verify Phase 1 (EL1, MMU, DTB, env, run, md/mw, wdt reset).
+smoke-boot: build-boot
+    python3 scripts/smoke-hatos-boot.py
 
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
