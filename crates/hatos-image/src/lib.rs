@@ -7,6 +7,7 @@
 //! one atomic `rename(2)`. It shells out to `e2fsprogs` (`mke2fs`, `debugfs`,
 //! `e2fsck`) and is excluded from guest builds.
 
+pub mod boot_env;
 #[cfg(target_os = "linux")]
 pub mod card;
 #[cfg(target_os = "linux")]
@@ -32,7 +33,7 @@ pub mod swap;
 pub mod testing;
 
 pub use install::{Inputs, Outcome, Plan, decide, install};
-pub use mbr::{PartKind, Partition, decode_mbr, encode_mbr, layout};
+pub use mbr::{LayoutKind, PartKind, Partition, decode_mbr, encode_mbr, layout};
 pub use swap::swap_header;
 
 use std::{

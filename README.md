@@ -218,6 +218,7 @@ just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded 
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
 just smoke-boot      # QEMU hatos-boot (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti)
+just smoke-ab1       # QEMU: hatos-image ab1 card image boots slot A, a slot B trial and rolls back through hatos-boot
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
@@ -352,7 +353,7 @@ desktop distribution.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. An explicit `hatos.root=` leaves `/data` mounting to userspace. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
 - The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
 - `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing and Rust SD-root boot were verified on a physical Pi 3 B. The Linux fallback was tested in QEMU. An interrupted first flash can resume at readback with the [original token and image](docs/storage.md). [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
-- The current Pi SD card has one system root. [A/B network updates and boot rollback](docs/system-updates.md) are planned in [#93](https://github.com/kerryhatcher/hatos/issues/93). [Persistent SSH credentials](docs/networking-ssh.md#rust-ssh-server-and-keys) can already survive host image rebuilds.
+- The default Pi SD card has one system root. `HATOS_PI_LAYOUT=ab1 just sd-image-pi` builds an A/B card (two 4 GiB slots, no swap, `hatos-boot` as `kernel8.img`, redundant boot environment below p1) that the guarded flasher plans, writes, verifies and fingerprints; it is tested on image files and in QEMU with a test kernel (`just smoke-ab1`), not yet on a physical Pi 3 B or with the HATOS kernel in the slots, and a flash resets the boot state and data ([storage](docs/storage.md#the-ab-ab1-layout)). [A/B network updates and boot rollback](docs/system-updates.md) are planned in [#93](https://github.com/kerryhatcher/hatos/issues/93). [Persistent SSH credentials](docs/networking-ssh.md#rust-ssh-server-and-keys) can already survive host image rebuilds.
 - The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`: see [Plan D4](docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) ([#72](https://github.com/kerryhatcher/hatos/issues/72), [#47](https://github.com/kerryhatcher/hatos/issues/47), [#95](https://github.com/kerryhatcher/hatos/issues/95)).
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
@@ -405,7 +406,6 @@ Start at the [documentation wiki](docs/README.md).
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
-| Engineering journal | [Worklog](worklog.md) |
 
 ## 🤝 Contributing
 

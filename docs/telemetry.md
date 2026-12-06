@@ -122,7 +122,7 @@ Implemented and tested:
 - Privacy rule: no typed characters, note text, file names or file contents in
   any span name, attribute or label. Only timings, serials and sizes.
 
-Recorded (verified on QEMU, see the worklog):
+Recorded (verified on QEMU):
 
 - `hatos-compositor` records one trace per key press (`input.key`, with children
   `compositor.read`, `client`, `compositor.present`) and per Super-key app switch

@@ -284,6 +284,10 @@ build-boot:
 smoke-boot: build-boot
     python3 scripts/smoke-hatos-boot.py
 
+# Build an A/B (ab1) card image with hatos-image and boot both slots through hatos-boot in QEMU (test kernel).
+smoke-ab1: build-boot
+    python3 scripts/smoke-ab1-image.py
+
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
     HATOS_KERNEL=rust just boot

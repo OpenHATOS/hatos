@@ -8,9 +8,9 @@ use std::{
 };
 
 use crate::{
-    EntryKind, check_root_entries, ext4, fat, invalid,
+    Entry, EntryKind, boot_env, check_root_entries, ext4, fat, invalid,
     lock::{ImageLock, lock_image, lock_open_file},
-    mbr::{PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
+    mbr::{LayoutKind, PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
     probe::{DATA_LABEL, check_data_identity_for, probe_data},
     read_layout, read_list,
     repair::{PublishFs, RealFs},
@@ -98,6 +98,9 @@ pub struct Inputs {
     pub data_layout: PathBuf,
     /// The data partition's label (`hatos-data` unless a smoke needs another).
     pub data_label: String,
+    /// Write the initial `hatos-boot` environment (the `ab1` layout): on a
+    /// create or reset always, on an update only when no valid copy remains.
+    pub write_boot_env: bool,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -475,6 +478,9 @@ fn write_locked(
                 ],
                 true,
             )?;
+            if inputs.write_boot_env && boot_env::read_selected(file)?.is_none() {
+                boot_env::write_initial(file)?;
+            }
             file.sync_all()?;
             Ok(Outcome::Updated)
         }
@@ -494,6 +500,9 @@ fn write_locked(
                 ],
                 false,
             )?;
+            if inputs.write_boot_env {
+                boot_env::write_initial(file)?;
+            }
             file.sync_all()?;
             Ok(if *plan == Plan::Reset {
                 Outcome::Reset
@@ -598,6 +607,13 @@ pub struct BuildArgs {
     pub reset: bool,
     /// The data partition's label.
     pub data_label: String,
+    /// The partition layout to build.
+    pub layout: LayoutKind,
+    /// `ab1`: the kernel stored as `/boot/Image` in both slots.
+    pub slot_kernel: Option<PathBuf>,
+    /// `ab1`: the update verification key, stored at
+    /// `/etc/local/update/trusted.pub` (in the data partition) on a create or reset.
+    pub update_key: Option<PathBuf>,
 }
 
 impl BuildArgs {
@@ -611,8 +627,114 @@ impl BuildArgs {
             boot_files: Vec::new(),
             reset: false,
             data_label: DATA_LABEL.to_owned(),
+            layout: LayoutKind::Single,
+            slot_kernel: None,
+            update_key: None,
         }
     }
+}
+
+/// The data-partition path the update key is stored at: the data-backed
+/// `/etc/local` is `/data/var/lib/hatos/etc-local`.
+const KEY_DIR: &str = "var/lib/hatos/etc-local/update";
+/// The largest key file accepted.
+const MAX_KEY_BYTES: u64 = 4096;
+
+/// HATOS (ab1): the slot root list gets `/boot/Image` and its directory.
+fn slot_entries(mut entries: Vec<Entry>, kernel: &Path) -> io::Result<Vec<Entry>> {
+    if entries.iter().any(|e| e.path == Path::new("boot/Image")) {
+        return Err(invalid(
+            "the root list already holds boot/Image; the A/B slot kernel comes from --slot-kernel",
+        ));
+    }
+    if !entries.iter().any(|e| e.path == Path::new("boot")) {
+        entries.push(Entry {
+            path: PathBuf::from("boot"),
+            kind: EntryKind::Dir,
+            mode: 0o755,
+            uid: 0,
+            gid: 0,
+        });
+    }
+    entries.push(Entry {
+        path: PathBuf::from("boot/Image"),
+        kind: EntryKind::File(kernel.to_path_buf()),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    });
+    Ok(entries)
+}
+
+/// HATOS (ab1): the data entries plus the key file and the directories above it.
+fn data_entries_with_key(mut entries: Vec<Entry>, key: &Path) -> Vec<Entry> {
+    let mut dir = PathBuf::new();
+    for part in KEY_DIR.split('/') {
+        dir.push(part);
+        if !entries.iter().any(|e| e.path == dir) {
+            entries.push(Entry {
+                path: dir.clone(),
+                kind: EntryKind::Dir,
+                mode: 0o755,
+                uid: 0,
+                gid: 0,
+            });
+        }
+    }
+    entries.push(Entry {
+        path: Path::new(KEY_DIR).join("trusted.pub"),
+        kind: EntryKind::File(key.to_path_buf()),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+    });
+    entries
+}
+
+/// Check the options that only the `ab1` layout takes, before any build.
+fn check_layout_args(args: &BuildArgs) -> io::Result<()> {
+    match args.layout {
+        LayoutKind::Single => {
+            if args.slot_kernel.is_some() || args.update_key.is_some() {
+                return Err(invalid("--slot-kernel and --update-key need --layout ab1"));
+            }
+        }
+        LayoutKind::Ab1 => {
+            let kernel = args.slot_kernel.as_deref().ok_or_else(|| {
+                invalid("--layout ab1 needs --slot-kernel PATH (the /boot/Image of both slots)")
+            })?;
+            check_regular(kernel, "--slot-kernel", 1)?;
+            if let Some(key) = &args.update_key {
+                check_regular(key, "update key", MAX_KEY_BYTES)?;
+            }
+            for needed in ["kernel8.img", "generation"] {
+                if !args.boot_files.iter().any(|(n, _)| n == needed) {
+                    return Err(invalid(format!(
+                        "--layout ab1 needs --boot {needed}=PATH (hatos-boot.img is kernel8.img)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A non-empty regular file of at most `max` bytes (`max` 1 only checks non-empty).
+fn check_regular(path: &Path, what: &str, max: u64) -> io::Result<()> {
+    let meta =
+        fs::metadata(path).map_err(|e| invalid(format!("{what} {}: {e}", path.display())))?;
+    if !meta.is_file() || meta.len() == 0 || (max > 1 && meta.len() > max) {
+        return Err(invalid(format!(
+            "{what} {} must be a non-empty regular file{}",
+            path.display(),
+            if max > 1 {
+                format!(" of at most {max} bytes")
+            } else {
+                String::new()
+            }
+        )));
+    }
+    Ok(())
 }
 
 /// Build every slot image next to the image and install them.
@@ -632,6 +754,7 @@ pub fn run_build(
     journal_mib: u32,
     warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
+    check_layout_args(args)?;
     ext4::check_tools()?;
     let work_dir = args
         .image
@@ -664,8 +787,11 @@ fn build_and_write(
     plan: &Plan,
     warn: &mut dyn FnMut(&str),
 ) -> io::Result<Outcome> {
-    let root_entries = read_list(&args.rootfs_list)?;
+    let mut root_entries = read_list(&args.rootfs_list)?;
     check_root_entries(&root_entries)?;
+    if let Some(kernel) = &args.slot_kernel {
+        root_entries = slot_entries(root_entries, kernel)?;
+    }
     let data_layout = read_layout(&args.data_layout)?;
     if !args.boot_files.iter().any(|(n, _)| n == "generation") {
         return Err(invalid(
@@ -685,23 +811,22 @@ fn build_and_write(
     let root = work.path().join("root.img");
     let swap = work.path().join("swap.img");
     fat::write_fat32(&boot, parts[0].len(), "HATOS-BOOT", &args.boot_files)?;
-    ext4::make_ext4(
-        &root_entries,
-        &root,
-        parts[1].len(),
-        "hatos-root",
-        journal_mib,
-    )?;
-    {
+    let labels = args.layout.labels();
+    ext4::make_ext4(&root_entries, &root, parts[1].len(), labels[1], journal_mib)?;
+    if args.layout == LayoutKind::Ab1 {
+        // HATOS: the second slot is built from the same root manifest; only its
+        // label (and the volume UUID and timestamps mke2fs picks) differ.
+        ext4::make_ext4(&root_entries, &swap, parts[2].len(), labels[2], journal_mib)?;
+    } else {
         let file = File::create(&swap)?;
         file.set_len(parts[2].len())?;
         debug_assert_eq!(parts[2].kind, PartKind::LinuxSwap);
-        file.write_all_at(
-            &swap_header(parts[2].len(), "hatos-swap", random::<16>()),
-            0,
-        )?;
+        file.write_all_at(&swap_header(parts[2].len(), labels[2], random::<16>()), 0)?;
     }
-    let data_entries: Vec<_> = data_layout.dirs;
+    let mut data_entries: Vec<_> = data_layout.dirs;
+    if let Some(key) = &args.update_key {
+        data_entries = data_entries_with_key(data_entries, key);
+    }
     let inputs = Inputs {
         boot_files: args.boot_files.clone(),
         boot,
@@ -710,12 +835,12 @@ fn build_and_write(
         rootfs_list: args.rootfs_list.clone(),
         data_layout: args.data_layout.clone(),
         data_label: args.data_label.clone(),
+        write_boot_env: args.layout == LayoutKind::Ab1,
     };
     let data_path = work.path().join("data.img");
     let label = args.data_label.clone();
     let p4_len = parts[3].len();
     let make_data = move || {
-        debug_assert!(data_entries.iter().all(|e| e.kind == EntryKind::Dir));
         ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
         Ok(data_path)
     };

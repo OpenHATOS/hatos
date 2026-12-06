@@ -121,5 +121,84 @@ class SdLaunchTests(unittest.TestCase):
             self.assertIn("initramfs initramfs.cpio followkernel", (boot / "config.txt").read_text())
 
 
+class PiLayoutTests(unittest.TestCase):
+    def test_layout_defaults_to_single_and_rejects_unknown_names(self):
+        with patch.dict(os.environ):
+            os.environ.pop("HATOS_PI_LAYOUT", None)
+            self.assertEqual(hatos_launch.pi_layout(), "single")
+            os.environ["HATOS_PI_LAYOUT"] = "ab1"
+            self.assertEqual(hatos_launch.pi_layout(), "ab1")
+            os.environ["HATOS_PI_LAYOUT"] = "ab2"
+            with self.assertRaisesRegex(ValueError, "single or ab1"):
+                hatos_launch.pi_layout()
+
+    def test_update_key_comes_from_the_override_or_the_default_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(hatos_launch, "BUILD", Path(tmp)):
+            with patch.dict(os.environ):
+                os.environ.pop("HATOS_UPDATE_KEY", None)
+                self.assertIsNone(hatos_launch.update_key())
+                default = Path(tmp) / "update-keys/update.pub"
+                default.parent.mkdir()
+                default.write_text("key")
+                self.assertEqual(hatos_launch.update_key(), default)
+                chosen = Path(tmp) / "other.pub"
+                chosen.write_text("key")
+                os.environ["HATOS_UPDATE_KEY"] = str(chosen)
+                self.assertEqual(hatos_launch.update_key(), chosen)
+                os.environ["HATOS_UPDATE_KEY"] = str(Path(tmp) / "missing.pub")
+                with self.assertRaises(FileNotFoundError):
+                    hatos_launch.update_key()
+
+    def build_ab1(self, tmp, extra_env):
+        """Run build_image for a Pi ab1 card with every external command recorded."""
+        root = Path(tmp)
+        firmware = root / "firmware"
+        for name in hatos_launch.PI_FIRMWARE:
+            (firmware / name).parent.mkdir(parents=True, exist_ok=True)
+            (firmware / name).write_text(name)
+        kernel = root / "rust-kernel"
+        kernel.mkdir()
+        (kernel / "generation").write_text("1" * 32 + "\n")
+        env = {"HATOS_PI_BOOT_DIR": str(firmware), "HATOS_PI_LAYOUT": "ab1", **extra_env}
+        commands = []
+        with patch.dict(os.environ, env), patch.object(hatos_launch, "BUILD", root), \
+                patch.object(hatos_launch, "run_build", lambda command, fd, env=None: commands.append(command)):
+            os.environ.pop("HATOS_UPDATE_KEY", None) if "HATOS_UPDATE_KEY" not in extra_env else None
+            hatos_launch.build_image("rust", root / "card.img", 3, pi=True)
+        return commands
+
+    def test_ab1_image_uses_hatos_boot_and_the_slot_kernel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            key = Path(tmp) / "trusted.pub"
+            key.write_text("key")
+            commands = self.build_ab1(tmp, {"HATOS_UPDATE_KEY": str(key)})
+        self.assertIn(("just", "build-boot"), commands)
+        stage = next(c for c in commands if "scripts/install-pi3-sd.py" in c)
+        self.assertEqual(stage[stage.index("--variant") + 1], "hatos-boot")
+        build = next(c for c in commands if "build" in c and "--image" in c)
+        self.assertEqual(build[build.index("--layout") + 1], "ab1")
+        self.assertTrue(build[build.index("--slot-kernel") + 1].endswith("rust-kernel/Image"))
+        self.assertEqual(build[build.index("--update-key") + 1], str(key))
+        boot = [build[i + 1].split("=")[0] for i, word in enumerate(build) if word == "--boot"]
+        self.assertIn("kernel8.img", boot)
+        self.assertIn("config.txt", boot)
+        self.assertIn("generation", boot)
+        self.assertNotIn("cmdline.txt", boot)
+        self.assertNotIn("Image", boot)
+
+    def test_ab1_refuses_the_uartboot_chainloader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "HATOS_PI_KERNEL8"):
+                self.build_ab1(tmp, {"HATOS_PI_KERNEL8": "uartboot"})
+
+    def test_single_layout_keeps_its_boot_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            commands = self.build_ab1(tmp, {"HATOS_PI_LAYOUT": "single"})
+        build = next(c for c in commands if "build" in c and "--image" in c)
+        self.assertNotIn("--layout", build)
+        self.assertIn("cmdline.txt", " ".join(build))
+        self.assertNotIn(("just", "build-boot"), commands)
+
+
 if __name__ == "__main__":
     unittest.main()

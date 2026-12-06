@@ -15,12 +15,13 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
 | `just boot` | No | Starts serial shell using the existing SD image for the active kernel |
 | `just sd-image` / `just sd-image-rust` / `just sd-image-linux` | Yes | Updates the SD image for the selected kernel and preserves the data partition |
-| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR` |
+| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR`. `HATOS_PI_LAYOUT=ab1` builds the A/B layout with `hatos-boot` as `kernel8.img` (see [storage](storage.md#the-ab-ab1-layout)) |
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
-| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
+| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on disposable loop devices in CI, for the single and `ab1` layouts |
+| `just smoke-ab1` | Yes (`hatos-boot`) | Builds an `ab1` card image with `hatos-image` and boots slot A, a slot B trial and the rollback through `hatos-boot` in QEMU with a test kernel |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
