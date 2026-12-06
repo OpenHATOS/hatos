@@ -59,6 +59,9 @@ Set `HATOS_PI_BOOT_DIR` to a directory containing `bootcode.bin`,
 generation-matched `build/rust-kernel/Image-sdroot` for `just deploy-pi3-sdroot`.
 The upload requires a Pi 3 B booting the uartboot card.
 
+For a card already running the U-Boot prototype, see [Ethernet boot-file
+transfers](uboot-network.md).
+
 ### Plan, flash and verify
 
 Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set

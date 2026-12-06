@@ -19,12 +19,14 @@ current limits.
 | Use the console and gauges | [User guide](user-guide.md) |
 | Manage services, boot targets, and restart policies | [Services and targets](services.md) |
 | Connect remotely and configure the VM network | [Networking and SSH](networking-ssh.md) |
+| Provision and recover Pi boot files over Ethernet | [U-Boot Ethernet](uboot-network.md) |
 | Look up a host or guest command | [Command reference](commands.md) |
 | Understand the boot chain and crate boundaries | [Architecture](architecture.md) |
 | Add a Rust application or reusable library | [Creating crates](creating-crates.md) |
 | Change the GUI or Wayland protocol path | [GUI and Wayland development](gui-wayland.md) |
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
+| Review planned dynamic musl & file `mmap` support (D4) | [Dynamic userspace compatibility plan](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) |
 | Create bootable media (`hatos-imager` design & CLI) | [HATOS Imager design](imager-design.md) |
 | Measure or investigate responsiveness | [Performance](performance.md) |
 | Verify a change | [Testing](testing.md), [test classes and conventions](testing.md#test-classes-and-conventions) |

@@ -181,6 +181,21 @@ Manager tests cover shutdown and reboot request idempotence, request refusal, st
 The `hatosctl` tests exercise command parsing, status rendering, `play` source/Annex-B/HTTP streaming, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
 removes a stale socket at its PID-derived path before binding; other entry types are preserved and reported.
+Run `cargo nextest run --locked -p hatosctl` separately to test its own feature
+set without workspace feature unification. Journal filter tests cover Unicode
+classes, word boundaries, case folding, and unsupported look-around. To inspect
+the guest build's feature graph, run:
+
+```sh
+cargo tree --locked -p hatosctl --target aarch64-unknown-linux-musl -e normal,build,features -i regex -i regex-automata
+```
+
+The isolated graph should contain the Unicode features and no `perf`, hybrid,
+DFA, or bounded-backtracking acceleration features. Both guest build scripts
+reject those acceleration features before building `hatosctl` separately; the
+isolated tests exercise the Unicode behavior. The Rust SSH smoke also checks
+guest journal grep, Unicode classes, and invalid
+patterns; the Linux services smoke checks grep and follow behavior.
 
 Network host tests cover interface-name validation, ioctl argument encoding,
 missing-interface failures, and TCP/UDP probes using loopback fixtures with a
@@ -247,7 +262,9 @@ nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
 `--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
 needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
 chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
-before p4 is written back.
+before p4 is written back. The checksum rejection test flips a bit in the
+fixture’s existing ext4 superblock byte. This guarantees the checksum is
+invalidated regardless of the fixture timestamp.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes

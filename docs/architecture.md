@@ -98,9 +98,10 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-fsprobe` | Library | Dependency-free ext4/FAT32/swap superblock probes (labels, geometry, feature masks, checksums) for the host builder and the guest mounter |
 | `hatos-mount` | Binary + library | Label-aware fstab mounter (`LABEL=` through `hatos-fsprobe`, ext4 superblock checks before mount, bind/tmpfs/swap matching, dependent-entry skipping, `/data` layout upkeep); C-free, exercised by the Linux SD smoke from the full initramfs |
 | `hatos-image` | Host binary | SD image layout, `mke2fs`-built partitions, locked data-preserving updates, staged `fsck` with atomic publish; excluded from guest builds |
+| `hatos-boot` | Kernel workspace binary + library | Pure-Rust AArch64 second-stage bootloader (`kernel/crates/hatos-boot`): ARM64 `Image` header validation, U-Boot-compatible redundant CRC32 environment, CLI parser, A/B boot slot state machine, and self-relocating bare-metal entry |
 | `hatos-imager-core` | Host library | Shared multi-target media creation engine (`rpi3b-sd` first, TOML/JSON catalogs, HTTPS SHA-256 cache, gzip streaming writer, NDJSON helper protocol); excluded from guest builds |
 | `hatos-imager-cli` | Host binary (`hatos-imager`) | `clap` CLI frontend and `internal-write-helper` over `hatos-imager-core`; excluded from guest builds |
-| `hatos-imager-gui` | Host library | Iced 0.14 Elm-architecture desktop wizard (`state`, `view`, `elevation` helper bridge) over `hatos-imager-core`; excluded from guest builds |
+| `hatos-imager-gui` | Host library + binary | Iced 0.14 Elm-architecture desktop wizard (`state`, `view`, `elevation`, `worker`) over `hatos-imager-core`; excluded from guest builds |
 
 The SSH server starts `/bin/brush` for interactive and remote commands.
 The guest image packages Brush and the uutils multicall binary alongside the
