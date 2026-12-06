@@ -2523,3 +2523,16 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Root cause: `p4_with_a_bad_checksum_is_refused_naming_sd_fsck` in `crates/hatos-image/src/tests/install.rs` previously wrote constant `0x77` at ext4 superblock offset `0x30` (low byte of `s_wtime`). When the fixture's Unix timestamp already ended in `0x77` (observed in CI on PR #109), the write was a no-op and left the superblock checksum valid.
 - Fix: read the existing byte at `env.parts[3].offset() + 1024 + 0x30` with `peek` and write `original ^ 0x01` with `poke`, preserving the checksum refusal, `just sd-fsck` / `checksum` diagnostic, and unchanged-image hash assertions. Updated `docs/testing.md` to document the bit-flip behavior.
 - Verification: `cargo test --locked -p hatos-image p4_with_a_bad_checksum_is_refused_naming_sd_fsck` passed (`1 passed; 0 failed; 166 filtered out`), and passed under the colliding timestamp hook `E2FSPROGS_FAKE_TIME=1796531319` (`1 passed; 0 failed; 166 filtered out`; `cargo nextest` exit 0 for both). `just check` passed across userspace (`fmt`, `clippy`, `nextest`, doctests, `rustdoc`), kernel (`119` + `45` tests and `rustdoc`), licenses, and Python (`41` tests).
+
+### 2026-12-06 — UI benchmark and CI verification (#11)
+
+- `just bench-ui` passed on `main` `1c05a1a`: Linux QEMU TCG with all six apps open, idle host CPU `24.0%`, median/max focus latency `6.20/22.19 ms`, `5 ms` sampling, control-plane timing.
+- Launcher/forwarding CI passed on `main` `c558989` (run `47610299426`).
+- Coverage CI passed on `main` `1c05a1a` (run `47612554388`).
+
+### 2026-12-06 — D4 dynamic userspace compatibility plan (#72)
+
+- Authored `docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md` for step 1d (D4) of `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, grounding the plan in the current Rust kernel implementation (`kernel/crates/kernel-core/src/elf.rs`, `abi.rs`, `pmap.rs`, and `kernel/crates/hatos-kernel/src/mm/vm.rs`, `mm/mod.rs`, `syscall/mod.rs`, `sched/mod.rs`, `vfs/mod.rs`, `arch/context.rs`, `arch/exceptions.rs`).
+- Separated the current Linux v7.3.7 fallback and Rust static ELF64 baseline (`MAP_ANONYMOUS` + `/dev/fb0` `mmap` only; `PT_INTERP` skipped; `ElfError` mapped to `-EINVAL`) from the planned AArch64 musl `PT_INTERP` handoff, `auxv`/stack layout, regular-file `mmap` lock-ordering/identity/permission/error/`SIGBUS` contract (`#47`, `#50`, `#88`), phased delivery, and dual-kernel verification fixtures (`#95`), leaving `#96` (glibc) and `#84` (set-ID exec) explicitly out of scope.
+- Linked Plan D4 from `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, `docs/kernel-build.md`, `docs/README.md`, and `README.md`.
+- Verification: `git diff --check` passed cleanly on the Markdown-only deliverable; `just check` passed on the `1c05a1a` source baseline (controller task `t9yg`, exit 0).
