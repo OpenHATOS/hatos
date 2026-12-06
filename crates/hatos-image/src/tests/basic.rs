@@ -359,7 +359,7 @@ mod positive {
         let small = dir.path("small.img");
         ext4::make_ext4(&[], &small, 16 * MIB, "hatos-test", 4).unwrap();
         check(&small);
-        // The full-size slots, as sparse files (the worklog records these observed values).
+        // The full-size slots, as sparse files.
         let parts = layout(32_u64 << 30).unwrap();
         let p2 = dir.path("p2.img");
         ext4::make_ext4(&[], &p2, parts[1].len(), "hatos-root", ext4::JOURNAL_MIB).unwrap();
