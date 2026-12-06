@@ -5,8 +5,10 @@
 //! `e2fsck`, the result is written back into the clone, the clone is verified,
 //! and one `rename(2)` makes it the image. The original stays reachable as
 //! `{image}.pre-fsck` for `--rollback`. A crash at any step leaves the original
-//! image at its path unchanged; the next run cleans the staging files. There is
-//! no state file and no resume.
+//! image at its path unchanged; the next `fsck` run cleans its PID-named
+//! staging files (`{image}.fsck-<pid>` and `{image}.fsck-<pid>.p4`), whereas
+//! abrupt termination during exclusive range extraction can leave an orphan
+//! `.hatos-extract-*` directory. There is no state file and no resume.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -383,6 +385,17 @@ fn p4_of(file: &File) -> io::Result<Partition> {
     Ok(decode_mbr(&sector).ok_or_else(bad_table)?[3])
 }
 
+fn check_extract_bounds(image: &File, p: &Partition) -> io::Result<fs::Metadata> {
+    // Bounds first: a short source must not cost the destination anything.
+    let source = image.metadata()?;
+    if p.end() > source.len() {
+        return Err(invalid(
+            "the image is shorter than its partition table says",
+        ));
+    }
+    Ok(source)
+}
+
 /// Copy partition `part` (`1..=4`) of `image` to the plain file `out`
 /// (sparse, bounded to the partition). An existing regular file is
 /// overwritten, but never the image itself (the same inode, through any name
@@ -399,55 +412,78 @@ pub fn extract_partition(image: &File, part: usize, out: &Path) -> io::Result<()
     let p = *parts
         .get(part.wrapping_sub(1))
         .ok_or_else(|| invalid("partition must be 1 to 4"))?;
-    extract_to(image, &p, out, false)
+    let source = check_extract_bounds(image, &p)?;
+    // No `truncate`: the alias check in `fill_extract` comes before any byte is destroyed.
+    let target = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(out)?;
+    fill_extract(image, &p, out, &target, &source)
 }
 
-/// Copy `p`'s range of `image` to the **new** plain file `out` (created
-/// exclusively with mode 0600, so an existing name, symlink or alias is an error).
+/// Copy `p`'s range of `image` to the **new** plain file `out`.
+///
+/// The copy is staged in a private (`0700`) temporary directory inside `out`'s
+/// parent directory as a mode `0600` file, filled with a sparse bounded copy,
+/// and published with namespace-atomic no-clobber semantics (`renameat2` with
+/// `RENAME_NOREPLACE` on Linux, or `hard_link` and `unlink` fallback) only
+/// after the copy succeeds. `extract_range` does not `fsync` the file or parent
+/// directory, so publication is namespace-atomic rather than power-loss
+/// durable. On normal error cleanup, only the private staging directory and
+/// staged file are removed (`out` is never unlinked); abrupt termination
+/// (`SIGKILL` or power loss) can leave an orphan `.hatos-extract-*` directory.
+///
+/// # Guarantees and trust boundary
+/// - An existing name, symlink, or source alias at `out` is never overwritten
+///   or unlinked, whether present before the call or appearing before
+///   publication.
+/// - Publication is namespace-atomic on return, not power-loss durable (no
+///   `fsync` is issued).
+/// - Assumes `out`'s parent directory is trusted: a process with write access
+///   to that directory (or the same UID) can still manipulate names before or
+///   after publication.
+/// - Requires a filesystem that supports creating a private staging directory
+///   in `out`'s parent and atomic no-clobber publication (`RENAME_NOREPLACE` or
+///   hard links).
 ///
 /// # Errors
-/// An existing `out`, an image shorter than the partition, or an I/O error.
+/// An existing `out` (including a symlink), an image shorter than the
+/// partition, or an I/O error.
 pub fn extract_range(image: &File, p: &Partition, out: &Path) -> io::Result<()> {
-    extract_to(image, p, out, true)
+    extract_range_with(image, p, out, || {})
 }
 
-fn extract_to(image: &File, p: &Partition, out: &Path, exclusive: bool) -> io::Result<()> {
-    // Bounds first: a short source must not cost the destination anything.
-    let source = image.metadata()?;
-    if p.end() > source.len() {
-        return Err(invalid(
-            "the image is shorter than its partition table says",
-        ));
+pub(crate) fn extract_range_with(
+    image: &File,
+    p: &Partition,
+    out: &Path,
+    before_publish: impl FnOnce(),
+) -> io::Result<()> {
+    let source = check_extract_bounds(image, p)?;
+    match fs::symlink_metadata(out) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} already exists", out.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).mode(0o600);
-    if exclusive {
-        options.create_new(true);
-    } else {
-        options.create(true);
-    }
-    // No `truncate`: the alias check below comes before any byte is destroyed.
-    let target = options.open(out)?;
-    let result = fill_extract(image, p, out, &target, &source);
-    if exclusive && result.is_err() {
-        // HATOS: this call created the name exclusively, so the partial copy
-        // is ours to remove; a retry must not find it.
-        remove_if_created(out, &target);
-    }
-    result
-}
-
-/// Remove `out` only while it still names `created` (same device and inode,
-/// not followed through a symlink): a file another process renamed over the
-/// name after this call created it is never unlinked. Errors are ignored; the
-/// caller already reports the failure that led here.
-pub(crate) fn remove_if_created(out: &Path, created: &File) {
-    let (Ok(now), Ok(ours)) = (fs::symlink_metadata(out), created.metadata()) else {
-        return;
-    };
-    if (now.dev(), now.ino()) == (ours.dev(), ours.ino()) {
-        let _ = fs::remove_file(out);
-    }
+    let stage_dir = tempfile::Builder::new()
+        .prefix(".hatos-extract-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent_of(out))?;
+    let stage = tempfile::Builder::new()
+        .prefix("extract-")
+        .tempfile_in(stage_dir.path())?;
+    fill_extract(image, p, stage.path(), stage.as_file(), &source)?;
+    before_publish();
+    stage.persist_noclobber(out).map_err(|e| e.error)?;
+    Ok(())
 }
 
 fn fill_extract(
