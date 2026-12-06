@@ -52,7 +52,10 @@ retires any finished `.pre-fsck` backup (including readable read-only backups,
 without changing their permissions) to a unique retired file (preserving its
 bytes and mode) so `just sd-fsck-rollback` cannot undo the newer build, while a
 subsequent `just sd-fsck` creates a new rollable backup; `just sd-fsck-rollback`
-still requires a writable `.pre-fsck`.
+still requires a writable `.pre-fsck`. Host tests verify read-only `.pre-fsck`
+retirement on local Linux ext4; the fallback requires exclusive `flock(2)` on a
+read-only descriptor and fails safely without modifying the image if the
+filesystem rejects that lock (for example, NFS lock emulation).
 
 ## Prepare a Pi 3 B image
 
