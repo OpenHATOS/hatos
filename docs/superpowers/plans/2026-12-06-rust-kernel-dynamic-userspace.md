@@ -14,7 +14,7 @@ Do not conflate what runs today with what D4 specifies for future Rust-kernel im
 
 ### 1.1 Linux v7.3.7 Fallback Baseline (`HATOS_KERNEL=linux`)
 
-The pinned upstream Linux v7.3.7 submodule (`linux/`) already implements full AArch64 ELF `PT_INTERP` loading, `/lib/ld-musl-aarch64.so.1` dynamic linking, and POSIX regular-file `mmap` (`MAP_PRIVATE`, `MAP_SHARED`, `mprotect`, `msync`, `SIGBUS` past EOF). It serves as the A/B behavioral oracle for both file-backed mappings (`just smoke-hgit` runs `hgit restore` / index commands on Linux today) and future dynamic musl execution (`[planned] just smoke-linux-dynamic`).
+The pinned upstream Linux v7.3.7 submodule (`linux/`) supports AArch64 ELF `PT_INTERP` loading, `/lib/ld-musl-aarch64.so.1` dynamic linking, and POSIX regular-file `mmap` (`MAP_PRIVATE`, `MAP_SHARED`, `mprotect`, `msync`, `SIGBUS` past EOF) **when matching userspace libraries and binaries are installed**. Current HATOS guest image packaging ships statically linked Rust userspace; packaging dynamic libraries or compatibility fixtures into the guest image is separate from kernel capability. Linux v7.3.7 serves as the A/B behavioral oracle for both file-backed mappings (`just smoke-hgit` runs `hgit restore` / index commands on Linux today) and future dynamic musl execution (`[planned] just smoke-linux-dynamic`).
 
 ### 1.2 Current Rust Kernel Static Baseline (`HATOS_KERNEL=rust`)
 
@@ -25,9 +25,9 @@ As verified in the current `kernel/` tree:
 | ELF parser (`kernel/crates/kernel-core/src/elf.rs`) | Zero-allocation static AArch64 ELF64 parser (`ELFCLASS64`, `ELFDATA2LSB`, `EM_AARCH64`). Accepts `ET_EXEC` (load bias `0`) and `ET_DYN` (`PIE_LOAD_BASE = 0x4000_0000`). Enforces `MAX_LOAD_SEGMENTS = 16`, `MAX_LOAD_BYTES = 128 MiB`, `USER_VA_LIMIT = 0x0080_0000_0000`. | Skips every non-`PT_LOAD` program header (`PT_INTERP`, `PT_PHDR`, `PT_DYNAMIC`, `PT_TLS`). Computes `phdr_vaddr` only when `e_phoff` falls inside a `PT_LOAD` segment. |
 | Address space (`kernel/crates/hatos-kernel/src/mm/vm.rs`) | `VmSpace` maps 4 KiB pages in `BTreeMap<u64, VmPage>` with `Backing::{Resident(u64), Lazy, Swapped(Slot)}` and `MMAP_BASE = 0x0010_0000_0000`. `load_elf` stages a new `VmSpace`, writes `PT_LOAD` segments eagerly, cleans D-cache to PoU + broadcasts `ic ialluis`, and sets `brk_start` / `brk_current` to `align_up(highest_vaddr)`. | No VMA region table and no file-backed `Backing` variant. `mprotect` updates `MapFlags` without cleaning D-cache / invalidating I-cache when `MapFlags::EXEC` is added to resident pages, and silently skips unmapped holes. `mmap_anon` advances `mmap_cursor` via `find_vacant` (`kernel_core::pmap::find_vacant_range`) without wrap-around recovery. |
 | User stack & `auxv` (`VmSpace::setup_user_stack`) | Allocates `USER_STACK_SIZE = 256 KiB` below `USER_STACK_TOP = 0x007f_fff0_0000` and maps `SIGRETURN_TRAMPOLINE_VA = 0x007f_fff8_0000`. Pushes 16 random bytes, `envp`/`argv` strings, and 12 `auxv` pairs at 16-byte aligned `SP_EL0`. | Emits only `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_ENTRY`, hardcoded `0` for `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`/`AT_SECURE`, `AT_RANDOM`, and `AT_NULL`. Missing `AT_BASE`, `AT_FLAGS`, `AT_HWCAP`, and `AT_EXECFN`. |
-| `execve` & `clone` (`kernel/crates/hatos-kernel/src/syscall/mod.rs`, `sched/mod.rs`, `arch/context.rs`) | `sys_execve` reads `path` (max 4096 B) and `argv`/`envp` (max 64 strings × 4096 B). `exec_current` loads bytes via `vfs::read_exec`, stages `VmSpace`, closes `FD_CLOEXEC`, resets `clear_child_tid`, `sig_frames`, non-default `sig_actions`, and `TPIDR_EL0 = 0`, and enters `loaded.entry` at `EL0t`. `arch/context.rs` preserves `TPIDR_EL0` across context switches; `clone_current` honors `CLONE_SETTLS`. | Maps every `ElfError` to `-EINVAL` instead of `-ENOEXEC` (and `kernel_core::abi::errno` does not yet define `ENOEXEC`). `vfs::read_backing_file` reads only Ext4 and `MemFs` (FAT returns `-ENOENT`). |
+| `execve` & `clone` (`kernel/crates/hatos-kernel/src/syscall/mod.rs`, `sched/mod.rs`, `arch/context.rs`) | `sys_execve` reads `path` (max 4096 B) and `argv`/`envp` (max 64 strings × 4096 B). `exec_current` loads bytes via `vfs::read_exec`, stages `VmSpace`, closes `FD_CLOEXEC`, resets `clear_child_tid`, `sig_frames`, non-default `sig_actions`, and `TPIDR_EL0 = 0`, and enters `loaded.entry` at `EL0t`. `arch/context.rs` preserves `TPIDR_EL0` across context switches; `clone_current` honors `CLONE_SETTLS`. | Maps every `ElfError` to `-EINVAL` instead of `-ENOEXEC` (and `kernel_core::abi::errno` does not yet define `ENOEXEC`). `vfs::read_backing_file` (`vfs/mod.rs:325-332`) reads only Ext4 and `MemFs` (FAT returns `-ENOENT`), and its `MemFs` branch does not validate execute mode bits (`Ext4Volume::read_exec` does). |
 | `mmap` syscall (`sys_mmap`) | Dispatches `MAP_ANONYMOUS` to `VmSpace::mmap_anon` and `FileObject::Framebuffer` to `VmSpace::mmap_device(..., nocache = true)`. | All other `FileObject` descriptors return `-ENOSYS` (`#47`), causing `hgit status`, `hgit commit`, and `hgit restore` (`gix-index` / `memmap2`) to fail on the Rust kernel. |
-| VFS identities (`kernel/crates/hatos-kernel/src/vfs/mod.rs`) | `MemFile { mount: FsId, ino: InodeId, .. }` and `Ext4File { volume: Arc<Ext4Volume>, ino: u32, .. }` hold stable filesystem/inode identities. | `FatFile { rel_path: String, .. }` resolves paths on every operation (`O(N*C)` cluster-chain rebuilds and vulnerable to rename/replace). `EventFd` and `Epoll` report `file_mode::S_IFREG \| 0o600` in `fstat`. |
+| VFS identities (`kernel/crates/hatos-kernel/src/vfs/mod.rs`) | `MemFile { mount: FsId, ino: InodeId, .. }` and `Ext4File { volume: Arc<Ext4Volume>, ino: u32, .. }` use inode-based identities. | Retaining the backing inode and mount lease across `close(fd)`, `unlink`, and inode-number reuse for the lifetime of an active mapping is a requirement to implement and test in `#47`; today `VFS` only holds `MemFile` / `Ext4File` references while an `OpenFile` is alive (and `MemFs` / `Ext4` open-inode lifetime must be wired into mapping objects). `FatFile { rel_path: String, .. }` resolves paths on every operation (`O(N*C)` cluster-chain rebuilds and vulnerable to rename/replace). `EventFd` and `Epoll` report `file_mode::S_IFREG \| 0o600` in `fstat`. |
 | Fault handling (`kernel/crates/hatos-kernel/src/arch/exceptions.rs`) | `handle_el0_sync` calls `sched::handle_user_fault`; `Err(-ENOMEM)` calls `exit_group(9)`, other `Err` calls `exit_group(7)` (`SIGBUS`), and `Ok(false)` calls `exit_group(11)` (`SIGSEGV`). | Terminates the process group directly via `exit_group` rather than delivering a catchable `SIGBUS` / `SIGSEGV` signal when a user handler is installed. |
 | VM lock ordering (`kernel/crates/hatos-kernel/src/mm/mod.rs`, `#50`) | `alloc_user_frame` reclaims outside `VmSpace` lock on page faults (`handle_user_fault`). | `VmSpace::ensure_page`, `resolve_cow_fault`, `map_zeroed_range`, and page-table allocations inside `VmSpace` still call `mm::alloc_zeroed_frame()` (which can invoke `try_reclaim_or_oom`) and infallible `BTreeMap` inserts while holding the `VmSpace` spinlock (`#50`). |
 
@@ -67,8 +67,10 @@ Everything in Sections 2–6 below specifies **planned** Rust kernel behavior to
 Extend `kernel_core::elf::parse` (preserving static binary parsing) to record:
 
 1. **`PT_INTERP` (`p_type = 3`):**
-   - At most one `PT_INTERP` header is allowed; a second `PT_INTERP` fails parsing (`ElfError::InvalidSegment` / `-ENOEXEC`).
-   - `p_offset..p_offset + p_filesz` must lie within the file (`p_filesz >= 2` and `<= 4096`), contain a trailing NUL byte, and contain no embedded NUL before the final byte (or extract the slice up to the first NUL if matching Linux `elf_interpreter` semantics, rejecting empty path `""` or missing NUL within `p_filesz`).
+   - **Deliberate D4 limits (stricter than general Linux ELF acceptance):**
+     - At most one `PT_INTERP` header is allowed; a second `PT_INTERP` is rejected (`ElfError::InvalidSegment` → `-ENOEXEC`).
+     - `p_offset..p_offset + p_filesz` must lie within the file (`2 <= p_filesz <= 4096`), end with a NUL byte, and contain no embedded NUL before the final byte (rejecting empty path `""` or missing/early NUL).
+     - Retain the existing `MAX_LOAD_SEGMENTS = 16` and `MAX_LOAD_BYTES = 128 MiB` per-image limits as deliberate D4 bounds.
    - Return `interp_path: Option<(usize, usize)>` (byte span in the executable image) or `Option<&str>` alongside `ElfImage`.
 2. **`PT_PHDR` (`p_type = 6`):**
    - When `PT_PHDR` is present, compute `phdr_vaddr = p_vaddr + load_bias` (and validate `p_vaddr` + `p_memsz` stays within `USER_VA_LIMIT`).
@@ -79,15 +81,13 @@ Extend `kernel_core::elf::parse` (preserving static binary parsing) to record:
 
 When the main executable has `PT_INTERP`:
 
-1. Read the interpreter bytes via `vfs::read_exec(&PathRequest::absolute(interp_path))` (or `vfs::read_exec` with namespace root), which enforces:
-   - Path resolution across mounts and symlinks (`ENOENT`, `ENOTDIR`, `ELOOP`, `ENAMETOOLONG`).
-   - Execute permission and `MS_NOEXEC` rejection (`EACCES`).
-   - Read errors / directory rejection (`EISDIR` / `EACCES`).
+1. Read the interpreter bytes via `vfs::read_exec(&PathRequest::absolute(interp_path))` (or `vfs::read_exec` with namespace root), which resolves paths across mounts/symlinks and enforces `MS_NOEXEC` rejection. **Current `MemFs` execute-mode boundary (`vfs/mod.rs:325-332`):** `Ext4Volume::read_exec` checks file execute mode bits (`EACCES`), whereas the `MemFs` branch of `vfs::read_backing_file` currently skips execute-mode validation. Keep the first dynamic compatibility fixture's `/lib/ld-musl-aarch64.so.1` on **Ext4** so real execute-mode enforcement (`EACCES` on a non-executable `0644` interpreter) applies out of the box, and require adding a shared execute-mode check to the `MemFs` branch before enabling `MemFs`-hosted interpreters. Where path-traversal or open-failure errnos on `PT_INTERP` could vary on edge cases, match the pinned Linux v7.3.7 oracle in QEMU.
 2. Parse the interpreter image with a dedicated `elf::parse_interpreter` (or option flag on `parse`):
-   - Must be `ELFCLASS64`, `ELFDATA2LSB`, `EM_AARCH64`.
-   - Must be `ET_DYN` (or `ET_EXEC` only if explicitly allowed; musl `ld-musl-aarch64.so.1` is `ET_DYN` — reject `ET_EXEC` interpreters or verify no overlap, matching Linux where shared-object interpreters are `ET_DYN`).
-   - Must have at least one `PT_LOAD` segment and **must not** contain its own `PT_INTERP` (prevent nested/recursive interpreter loops → `-ELOOP` or `-ELIBBAD`).
-   - Reject malformed/truncated interpreter ELF with `-ELIBBAD` (80) or `-ENOEXEC` to match Linux 7.3.7 `load_elf_binary` (`ENOEXEC` when `elf_ex` is invalid; `ELIBBAD` when the interpreter is not a valid ELF, or `ENOENT`/`EACCES` when opening the interpreter fails).
+   - **Deliberate D4 interpreter limits:**
+     - Must be `ELFCLASS64`, `ELFDATA2LSB`, `EM_AARCH64`.
+     - Must be `ET_DYN` (matching musl `ld-musl-aarch64.so.1`; non-`ET_DYN` interpreters are rejected under D4).
+     - Must have at least one `PT_LOAD` segment (within `MAX_LOAD_SEGMENTS = 16` / `MAX_LOAD_BYTES = 128 MiB`) and **must not** contain its own `PT_INTERP` (nested interpreters are rejected unconditionally).
+   - Return `-ELIBBAD` (80) for an existing executable interpreter that fails ELF validation, or whichever exact errno the pinned Linux v7.3.7 oracle produces for each probed malformed-interpreter case.
 
 ### 3.3 Virtual Address Placement & Atomic Staging
 
@@ -95,30 +95,36 @@ When the main executable has `PT_INTERP`:
 | --- | --- | --- | --- | --- |
 | Main executable bias | `0` | `PIE_LOAD_BASE` (`0x4000_0000`) | `0` | `PIE_LOAD_BASE` (`0x4000_0000`) |
 | `brk_start` / `brk_current` | `align_up(main.highest_vaddr)` | `align_up(main.highest_vaddr)` | `align_up(main.highest_vaddr)` | `align_up(main.highest_vaddr)` |
-| Interpreter bias | N/A | N/A | Disjoint `INTERP_LOAD_BASE` (e.g. `0x0000_0020_0000_0000` or `MMAP_BASE` vacancy above `brk`) | Disjoint `INTERP_LOAD_BASE` (never overlapping main segments) |
+| Interpreter bias | N/A | N/A | Candidate base (e.g. `MMAP_BASE` vacancy above `brk` or high base) validated against all staged ranges | Candidate base (e.g. `MMAP_BASE` vacancy above `brk` or high base) validated against all staged ranges |
 | `AT_BASE` | `0` | `0` | `interp_load_bias` | `interp_load_bias` |
 | `AT_ENTRY` | `main.entry` | `main.entry` | `main.entry` | `main.entry` |
 | Initial `ELR_EL1` | `main.entry` | `main.entry` | `interp.entry` | `interp.entry` |
 
 Requirements:
-- **Disjoint placement:** Interpreter `PT_LOAD` segments must never collide with main `PT_LOAD` segments or `USER_STACK_TOP - USER_STACK_SIZE..USER_STACK_TOP` or `SIGRETURN_TRAMPOLINE_VA`. Using a fixed high bias well above `PIE_LOAD_BASE` + `MAX_LOAD_BYTES` and below `MMAP_BASE` / stack, or placing via `find_vacant` in an empty staged `VmSpace` above `MMAP_BASE` (`0x0010_0000_0000`), guarantees zero collision and leaves `brk` room immediately above the main executable.
+- **Mandatory collision checks against all staged ranges (preserving same-image page-rounded boundary overlap):** An `ET_EXEC` main binary can place `PT_LOAD` segments at arbitrary user virtual addresses, so no fixed interpreter bias can be assumed collision-free. Before staging or mapping any page, compute the page-aligned range `[align_down(vaddr), align_up(vaddr + memsz))` for every `PT_LOAD` segment of both images and enforce:
+  - **Same-image page-rounded boundary overlap (preserved):** Static and dynamic AArch64 musl binaries routinely place adjacent `PT_LOAD` segments (for example, `.rodata` and `.text`, or `.data.rel.ro` and `.bss`) within the same 4 KiB page boundary. `load_elf_inner` / `VmSpace::ensure_page` already handles same-image shared boundary pages by merging permissions (`existing.flags | flags`) without failing, and D4 must preserve this exact behavior so existing static ELF64 binaries continue to boot. (Overlapping `PT_LOAD` segments within one image still count separately toward `MAX_LOAD_BYTES`, matching `elf::checked_load_bytes` today.)
+  - **Cross-image and reserved-region collisions (rejected):** Explicitly reject any page-range overlap between:
+    - any main executable `PT_LOAD` segment and any interpreter `PT_LOAD` segment,
+    - any main or interpreter `PT_LOAD` segment and the initial user stack `[USER_STACK_TOP - USER_STACK_SIZE, USER_STACK_TOP)`,
+    - any segment and `SIGRETURN_TRAMPOLINE_VA..SIGRETURN_TRAMPOLINE_VA + PAGE_SIZE`, or
+    - any segment and `>= USER_VA_LIMIT`.
+  When placing an `ET_DYN` interpreter dynamically via `find_vacant` (or probing a preferred candidate base and falling back to `find_vacant`), verify the resulting segment set passes this cross-image and reserved-region collision check.
 - **No `brk` pollution:** `brk_start` and `brk_current` are computed solely from the main executable's `highest_vaddr`, never from the interpreter's segments.
-- **Atomic staging:** Both the main executable and the interpreter are loaded into the same fresh staged `VmSpace` before `exec_current` swaps `task.vm` and `task.ttbr0`. Any failure (missing interpreter, `ELIBBAD`, `ENOMEM`, overlapping segments) drops the staged `VmSpace` and returns the errno to the caller with the previous process address space and file descriptors untouched.
+- **Atomic staging:** Both the main executable and the interpreter are loaded into the same fresh staged `VmSpace` before `exec_current` swaps `task.vm` and `task.ttbr0`. Any failure (missing interpreter, `ELIBBAD`, `ENOMEM`, colliding segments) drops the staged `VmSpace` and returns the errno to the caller with the previous process address space and file descriptors untouched.
 - **Cache coherency:** Every executable `PT_LOAD` page of both the main executable and the interpreter undergoes `arch::cache::clean_dcache_pou(phys_to_virt(pa), PAGE_SIZE)` followed by `arch::cache::invalidate_icache_all_is()` before returning to EL0.
 
-### 3.4 `execve` Error Mapping (Matching Linux 7.3.7)
+### 3.4 `execve` Error Mapping & Linux v7.3.7 Oracle
 
-Add missing errnos to `kernel-core/src/abi.rs` (`ENOEXEC = 8`, `ELIBBAD = 80` if used) and replace `exec_current`'s blanket `.map_err(|_| -errno::EINVAL)`:
+Add missing errnos to `kernel-core/src/abi.rs` (`ENOEXEC = 8`, `ELIBBAD = 80`) and replace `exec_current`'s blanket `.map_err(|_| -errno::EINVAL)`. Where exact `execve` errno behavior for path resolution, directory targets, or malformed headers/interpreters could be uncertain, **the pinned upstream Linux v7.3.7 kernel (`linux/`) booted in QEMU is the authoritative oracle** — implementation PRs must probe Linux v7.3.7 first and match its observed errno rather than guessing:
 
-| Condition | Errno |
+| Condition | Contract / Oracle |
 | --- | --- |
-| Main executable or interpreter path missing / bad parent / symlink loop / too long | `-ENOENT`, `-ENOTDIR`, `-ELOOP`, `-ENAMETOOLONG` |
-| Main executable or interpreter lacks `+x` or resides on `MS_NOEXEC` mount | `-EACCES` |
-| Main executable is a directory | `-EISDIR` (or `-EACCES`) |
-| Main executable bad magic, non-AArch64, non-ELF64, truncated, or invalid `PT_LOAD` / `PT_INTERP` | `-ENOEXEC` |
-| Interpreter exists and is readable/executable, but fails ELF validation or has `PT_INTERP` | `-ELIBBAD` (or `-ENOEXEC` if Linux-compatible alias needed; prefer `-ELIBBAD` = 80 matching Linux `fs/binfmt_elf.c`) |
+| Main executable or interpreter path / permission / directory failure | Match the pinned Linux v7.3.7 oracle (`ENOENT`, `ENOTDIR`, `ELOOP`, `ENAMETOOLONG`, `EACCES` including `MS_NOEXEC`) |
+| Main executable bad magic, non-AArch64, non-ELF64, truncated, or violates D4 `PT_LOAD` / `PT_INTERP` limits | `-ENOEXEC` (strict D4 malformed-ELF limits scoped in §3.1) |
+| Interpreter exists and is readable/executable, but fails ELF validation or violates D4 interpreter limits | `-ELIBBAD` (verified against the pinned Linux v7.3.7 oracle; nested-`PT_INTERP` / non-`ET_DYN` rejections scoped in §3.2) |
+| Executable/interpreter or reserved-region address collision | `-ENOEXEC` for invalid/colliding fixed addresses, `-ENOMEM` if dynamic placement is exhausted (verify exact collision cases against the pinned Linux v7.3.7 oracle) |
 | Page/frame allocation failure during staging | `-ENOMEM` |
-| Hardware RNG unavailable | `-EAGAIN` (existing behavior) |
+| Hardware RNG unavailable | `-EAGAIN` (existing Rust kernel behavior) |
 
 ---
 
@@ -191,10 +197,10 @@ The failed `#47` prototype exposed critical concurrency and lock-inversion hazar
 Dispatch strictly on `FileObject` variants in `sys_mmap`, **never** on `st_mode` (`S_IFREG`):
 - `FileObject::EventFd(_)` and `FileObject::Epoll(_)` report `S_IFREG | 0o600` in `fstat` (`vfs/mod.rs:1722`) and **must return `-ENODEV`** on `mmap`.
 - `FileObject::Framebuffer { .. }` retains its existing `nocache` physical device mapping path (checking alignment, bounds, and `MAP_FIXED_NOREPLACE`).
-- Pipes, sockets, PTYs, directories, character/block devices (other than `/dev/fb0`), and synthetic procfs/sysfs files without backing support return `-ENODEV` (or `-EACCES` for directories/unmappable objects matching Linux).
-- Supported regular-file backends:
-  - **`FileObject::Ext4File { volume: Arc<Ext4Volume>, ino: u32, .. }`:** Stable opened identity `(Arc<Ext4Volume>, u32)` independent of directory renames or unlinks while open.
-  - **`FileObject::MemFile { mount: FsId, ino: InodeId, .. }`:** Stable opened identity `(FsId, InodeId)` inside `MemFs`.
+- Pipes, sockets, PTYs, directories, character/block devices (other than `/dev/fb0`), and synthetic procfs/sysfs files without backing support return `-ENODEV` or the exact errno observed from the pinned Linux v7.3.7 oracle in QEMU (probe directories and synthetic nodes on Linux v7.3.7 before locking their exact codes).
+- Regular-file backends and **inode-identity retention requirements**:
+  - **`FileObject::Ext4File { volume: Arc<Ext4Volume>, ino: u32, .. }` and `FileObject::MemFile { mount: FsId, ino: InodeId, .. }`:** Both use inode-based identities (`(Arc<Ext4Volume>, u32)` and `(FsId, InodeId)`), unlike path-based `FatFile`. However, the current `FileObject` descriptor shape alone does **not** automatically guarantee mapping lifetime after `close(fd)` or `unlink`:
+    - **Required for `#47` implementation & tests:** Active mappings must retain the backing inode reference (and mount/volume lease) across `close(fd)` and `unlink` until `munmap` / process exit, and must prevent inode-number reuse (or key mappings by generation/object handle so a deleted-and-reallocated inode number cannot alias an active mapping). Add explicit tests covering `mmap` → `close(fd)` → `unlink` → create-new-file-reusing-inode → read/fault from the retained mapping.
   - **`FileObject::FatFile { rel_path, .. }` boundary:** Currently stores only `rel_path: String` and resolves the path + rebuilds the entire FAT cluster chain (`O(N × C)`) on each `pread`, following any renamed or replaced file at that path. **Boundary rule:** Keep `FatFile` returning `-ENODEV` for `mmap` until `FatFile` is refactored to carry a stable opened identity (volume + starting cluster / directory slot generation) and bounded cluster traversal. SD-root systems use Ext4 and `MemFs` (`tmpfs`), so `hgit` and dynamic ELF binaries do not depend on FAT `mmap`.
 
 ### 5.3 Flags, Placement, and Bounds
@@ -219,10 +225,10 @@ Enforce Linux AArch64 validation rules in `sys_mmap` / `VmSpace`:
 | `O_PATH` fd | `entry.file` opened with `O_PATH` | `-EBADF` |
 | Write-only fd | `acc == O_WRONLY` (even for `PROT_NONE` or `PROT_READ`) | `-EACCES` |
 | `MAP_SHARED` write | `(flags & MAP_SHARED != 0)` and `(prot & PROT_WRITE != 0)` on an `O_RDONLY` fd or `MS_RDONLY` mount | `-EACCES` |
-| `PROT_EXEC` on `noexec` | `(prot & PROT_EXEC != 0)` on a file whose mount has `MS_NOEXEC` (checked in `mmap`, and enforced as a permission ceiling in `mprotect`) | `-EPERM` (matching Linux `mmap_pgoff` / `security_mmap_file` / `mprotect`) |
+| `PROT_EXEC` on `noexec` (`mmap` vs. `mprotect`) | `(prot & PROT_EXEC != 0)` on a file whose mount has `MS_NOEXEC` | **`mmap` returns `-EPERM`**; **`mprotect` adding `PROT_EXEC`** to an `MS_NOEXEC`-backed mapping returns **`-EACCES`** (verify both against the pinned Linux v7.3.7 oracle) |
 
 - **`mprotect` rules:**
-  - Track per-mapping `max_prot` / `noexec` / `shared_ro` ceiling so `mprotect` cannot add `PROT_WRITE` to a read-only `MAP_SHARED` file mapping (`-EACCES`) or add `PROT_EXEC` on a `MS_NOEXEC` mount (`-EACCES`).
+  - Track per-mapping `max_prot` / `noexec` / `shared_ro` ceiling so `mprotect` cannot add `PROT_WRITE` to a read-only `MAP_SHARED` file mapping (`-EACCES`) or add `PROT_EXEC` on a `MS_NOEXEC` mount (`-EACCES`, distinct from `mmap`'s `-EPERM`).
   - If `mprotect` spans unmapped addresses, return `-ENOMEM` (after splitting/checking the range cleanly, or validate full range coverage before mutating).
   - **Crucial for dynamic linking (`ld.so` / `dlopen`):** When `mprotect` adds `MapFlags::EXEC` to any resident page (or installs an executable file-backed page on fault), execute `arch::cache::clean_dcache_pou(phys_to_virt(pa), PAGE_SIZE)` and `arch::cache::invalidate_icache_all_is()` before updating hardware PTEs.
 
@@ -252,11 +258,11 @@ Let `file_size` be the file's byte length at fault/map time:
 1. **Phase 0 — VM Lock-Order & Fallible Metadata Prerequisite ([#50](https://github.com/kerryhatcher/hatos/issues/50)):**
    - Eliminate frame allocation and OOM/reclaim calls under `VmSpace` lock; make page-table and VMA/page metadata inserts fallible (`-ENOMEM`).
 2. **Phase 1 — Regular-File `MAP_PRIVATE` `mmap` ([#47](https://github.com/kerryhatcher/hatos/issues/47)):**
-   - Implement `sys_mmap` regular-file dispatch (`Ext4File`, `MemFile`), strict `FileObject` rejection (`ENODEV` on `EventFd`/`Epoll`/`FatFile`), flag/alignment/`EOVERFLOW`/`EACCES`/`EPERM`/`MAP_FIXED_NOREPLACE` (`EEXIST`) validation, atomic staging outside `vm.lock()`, `find_vacant` wrap-around + `USER_VA_LIMIT` checks, `mprotect` `PROT_EXEC` I-cache sync, and partial-page EOF tail zeroing.
+   - Extract pure `mmap` flag/alignment/`EOVERFLOW`/permission validation into `kernel-core` for `just check-kernel` host testing, and implement `sys_mmap` regular-file dispatch (`Ext4File`, `MemFile`) with inode/mount retention across `close(fd)`/`unlink`/inode reuse, strict `FileObject` rejection (`ENODEV` on `EventFd`/`Epoll`/`FatFile`), `MAP_FIXED_NOREPLACE` (`EEXIST`), `MS_NOEXEC` split (`mmap` `EPERM` vs. `mprotect` `EACCES`), atomic staging outside `vm.lock()`, `find_vacant` wrap-around + `USER_VA_LIMIT` checks, `mprotect` `PROT_EXEC` I-cache sync, and partial-page EOF tail zeroing.
    - Outcome: Unblocks `hgit status`, `hgit commit`, and `hgit restore` on the Rust kernel.
 3. **Phase 2 — `PT_INTERP` Handoff & Process-Start ABI ([#95](https://github.com/kerryhatcher/hatos/issues/95) part 1):**
-   - Parse `PT_INTERP` and `PT_PHDR` in `kernel-core::elf`.
-   - Load main executable (PIE & non-PIE) + interpreter (`ET_DYN`, disjoint VA) in staged `VmSpace` with D/I-cache sync and `brk` anchored to main executable.
+   - Extract pure `PT_INTERP`/`PT_PHDR` parsing, dual-image collision checks, `auxv` layout building, and `mmap` flag/offset/permission validation into `kernel-core` so `just check-kernel` can host-test them directly (`just check-kernel` runs host unit tests on `kernel-core` only; `VmSpace`, VFS, fault delivery, and `execve` integration run in QEMU guests).
+   - Load main executable (PIE & non-PIE) + interpreter (`ET_DYN`, validated against all staged ranges) in staged `VmSpace` with D/I-cache sync and `brk` anchored to main executable; keep first interpreter fixture on Ext4 (or add shared execute-mode check to `MemFs` `read_backing_file` before enabling `MemFs` interpreters).
    - Populate full `auxv` (`AT_BASE`, `AT_PHDR`, `AT_ENTRY`, `AT_UID`..`AT_EGID`, `AT_HWCAP`, `AT_SECURE`, `AT_EXECFN`), add `ENOEXEC`/`ELIBBAD` error codes, and deliver catchable `SIGBUS` / `SIGSEGV` where required.
 4. **Phase 3 — `MAP_SHARED` / `msync` & `SIGBUS` Past EOF ([#88](https://github.com/kerryhatcher/hatos/issues/88) & [#95](https://github.com/kerryhatcher/hatos/issues/95) part 2):**
    - Add shared page cache keyed by stable file identity for cross-process `MAP_SHARED` visibility, `fork` sharing without CoW, `msync`, and `SIGBUS` delivery on whole-page accesses past EOF.
@@ -287,23 +293,51 @@ just smoke-hgit             # Linux fallback baseline: hgit status/commit/restor
 All items below are **`[planned]`** for the implementation PRs (`#50`, `#47`, `#95`) and do not exist yet:
 
 1. **`[planned]` `kernel-core` host unit tests (`just check-kernel`):**
+   - *Extraction requirement:* `just check-kernel` executes host unit tests on `kernel-core` only (`hatos-kernel` is `#![no_std]` bare-metal AArch64); therefore pure `auxv` layout construction, dual-image placement/collision logic, and `mmap` flag/offset/permission validation must be extracted into `kernel-core` modules to run under `just check-kernel`, while `VmSpace`, VFS, page-fault, `SIGBUS`, and `execve` integration tests run in QEMU guests.
    - `PT_INTERP` parsing (valid NUL-terminated path, empty path rejection, duplicate `PT_INTERP` rejection, truncated/unterminated rejection, `PT_PHDR` vs `e_phoff` fallback).
-   - Dual-image placement & overlap rejection (non-PIE `ET_EXEC` + `ET_DYN` interpreter, PIE `ET_DYN` + `ET_DYN` interpreter, nested-`PT_INTERP` interpreter rejection).
+   - Dual-image placement & collision checks (non-PIE `ET_EXEC` + `ET_DYN` interpreter, PIE `ET_DYN` + `ET_DYN` interpreter, cross-image/stack/trampoline collision rejection, legitimate same-image page-rounded `PT_LOAD` boundary overlap preserved, nested-`PT_INTERP` interpreter rejection).
    - `auxv` layout builder (`AT_BASE`, `AT_ENTRY`, `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, `AT_HWCAP`, `AT_SECURE`, `AT_EXECFN`, 16-byte `SP_EL0` alignment).
-   - `mmap` validation rules (`MAP_TYPE`, `EOPNOTSUPP` on invalid `MAP_SHARED_VALIDATE` flags, `EOVERFLOW` on `off_t` wrap, `EEXIST` on `MAP_FIXED_NOREPLACE`, `EINVAL` on `len == 0` or unaligned offset).
-2. **`[planned]` Compatibility test fixture (packed into test initramfs / test ext4 image):**
-   - Matching AArch64 `/lib/ld-musl-aarch64.so.1` (pinned musl version/checksum) + `libc.so` if separate.
-   - Test shared library (`libhatos_dynprobe.so`) exporting a symbol, thread-local `__thread` variable, and `dlopen`-loaded plugin (`libhatos_plugin.so`).
-   - Test binaries built as both **dynamic PIE (`ET_DYN`)** and **dynamic non-PIE (`ET_EXEC`)** exercising:
+   - `mmap` validation rules (`MAP_TYPE`, `EOPNOTSUPP` on invalid `MAP_SHARED_VALIDATE` flags, `EOVERFLOW` on `off_t` wrap, `EEXIST` on `MAP_FIXED_NOREPLACE`, `EINVAL` on `len == 0` or unaligned offset, `MS_NOEXEC` `mmap` `EPERM` vs. `mprotect` `EACCES`).
+2. **`[planned]` Isolated compatibility test fixture (musl 1.2.6, Ext4-hosted interpreter):**
+   - **Pinned isolated musl source input (test packaging only; separate from production toolchain/ledger in step 2–3):**
+     - Source: `musl 1.2.6` — `https://musl.libc.org/releases/musl-1.2.6.tar.gz`
+     - SHA-256: `d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a` (reference: `https://lists.buildroot.org/pipermail/buildroot/2026-March/799627.html`)
+     - License hygiene: copy musl's `COPYRIGHT` into the fixture staging tree alongside the test license manifest (`build/dynamic-fixture/COPYRIGHT` / `config/licenses/` when packaged into a test image).
+   - **`[planned]` Source, build script, and output paths:**
+     - Fixture sources: `tests/dynamic-musl/` (probe main C/Rust sources, `libhatos_dynprobe.so`, `libhatos_plugin.so`).
+     - Isolated builder script: `scripts/build-dynamic-fixture.sh` (cross-compiles `musl 1.2.6` with `CROSS_COMPILE=aarch64-linux-gnu-` / `--target=aarch64-linux-musl` into an isolated sysroot under `build/dynamic-fixture/sysroot/` with `build/dynamic-fixture/sysroot/lib/ld-musl-aarch64.so.1`, `libc.so`, and `musl-gcc` wrapper).
+     - Staged Ext4-hosted test artifacts under `build/dynamic-fixture/rootfs/` (`/lib/ld-musl-aarch64.so.1`, `/usr/lib/libhatos_dynprobe.so`, `/usr/lib/libhatos_plugin.so`, `/usr/bin/dynprobe-pie`, `/usr/bin/dynprobe-nopie`). Kept on **Ext4** for the initial fixture so `Ext4Volume::read_exec` enforces execute bits (`MemFs` remains off-limits for interpreters until `vfs::read_backing_file` checks execute mode).
+   - **`[planned]` Link & ELF verification commands (run against `build/dynamic-fixture/`):**
+     ```sh
+     # [planned] Link shared libraries and PIE / non-PIE dynamic test binaries against the isolated musl sysroot
+     aarch64-linux-gnu-gcc -shared -fPIC -nostdinc -isystem build/dynamic-fixture/sysroot/include \
+       -Wl,-soname,libhatos_dynprobe.so -o build/dynamic-fixture/rootfs/usr/lib/libhatos_dynprobe.so tests/dynamic-musl/dynprobe_lib.c
+     aarch64-linux-gnu-gcc -shared -fPIC -nostdinc -isystem build/dynamic-fixture/sysroot/include \
+       -o build/dynamic-fixture/rootfs/usr/lib/libhatos_plugin.so tests/dynamic-musl/plugin.c
+     # PIE (ET_DYN + PT_INTERP):
+     build/dynamic-fixture/sysroot/bin/musl-gcc -fPIE -pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+       -Wl,-rpath,/usr/lib -Lbuild/dynamic-fixture/rootfs/usr/lib -lhatos_dynprobe \
+       -o build/dynamic-fixture/rootfs/usr/bin/dynprobe-pie tests/dynamic-musl/main.c
+     # Non-PIE (ET_EXEC + PT_INTERP):
+     build/dynamic-fixture/sysroot/bin/musl-gcc -fno-PIE -no-pie -Wl,--dynamic-linker=/lib/ld-musl-aarch64.so.1 \
+       -Wl,-rpath,/usr/lib -Lbuild/dynamic-fixture/rootfs/usr/lib -lhatos_dynprobe \
+       -o build/dynamic-fixture/rootfs/usr/bin/dynprobe-nopie tests/dynamic-musl/main.c
+     # [planned] Verify ELF headers, PT_INTERP, PT_PHDR, PT_TLS, and DT_NEEDED
+     aarch64-linux-gnu-readelf -h -l -d build/dynamic-fixture/rootfs/usr/bin/dynprobe-pie
+     aarch64-linux-gnu-readelf -h -l -d build/dynamic-fixture/rootfs/usr/bin/dynprobe-nopie
+     ```
+   - **Runtime behaviors exercised by `dynprobe-pie` (`ET_DYN`) and `dynprobe-nopie` (`ET_EXEC`):**
      - Startup `argc`, `argv`, `envp`, and `getauxval(AT_BASE / AT_ENTRY / AT_PHDR / AT_EXECFN / AT_SECURE)`.
      - Main-thread + `pthread_create` (`CLONE_SETTLS`) TLS isolation (`TPIDR_EL0`).
      - Linked `.so` call, `dlopen` / `dlsym` / `dlclose`, and `mprotect(..., PROT_READ | PROT_EXEC)` on newly mapped code.
-     - File-backed `mmap`: `MAP_PRIVATE` isolation from file/process writes, `MAP_SHARED` cross-process visibility + `msync`, `MAP_FIXED_NOREPLACE` (`EEXIST`), `ENODEV` on `eventfd`/`epoll`, `EACCES` on `O_WRONLY` fd and `O_RDONLY` + `MAP_SHARED | PROT_WRITE`, `EPERM` on `MS_NOEXEC` mount with `PROT_EXEC`, `EOVERFLOW` offset check, partial-page EOF tail zeroing, and `SIGBUS` handler firing on whole-page access past EOF.
-     - Negative `execve` probes: missing interpreter (`ENOENT`), `MS_NOEXEC` interpreter (`EACCES`), malformed/nested interpreter (`ELIBBAD`), and bad main ELF (`ENOEXEC`).
-3. **`[planned]` `just smoke-rust-mmap` (`#47` gate):**
+     - File-backed `mmap`: `MAP_PRIVATE` isolation from file/process writes, `MAP_SHARED` cross-process visibility + `msync`, `MAP_FIXED_NOREPLACE` (`EEXIST`), `mmap` → `close(fd)` → `unlink` → inode-reuse retention on Ext4 and `MemFs`, `ENODEV` on `eventfd`/`epoll`/`FatFile`, `EACCES` on `O_WRONLY` fd and `O_RDONLY` + `MAP_SHARED | PROT_WRITE`, **`mmap` with `PROT_EXEC` on an `MS_NOEXEC` mount returning `EPERM`**, **`mprotect` adding `PROT_EXEC` on an `MS_NOEXEC`-backed mapping returning `EACCES`**, `EOVERFLOW` offset check, partial-page EOF tail zeroing, and `SIGBUS` handler firing on whole-page access past EOF.
+     - Negative `execve` probes compared directly against the pinned Linux v7.3.7 oracle (`[planned] just smoke-linux-dynamic`): missing interpreter (`ENOENT`), **non-executable (`0644`) Ext4 interpreter (`EACCES`)**, `MS_NOEXEC` interpreter (`EACCES`), malformed/nested interpreter (`ELIBBAD` / D4 limit), and bad main ELF (`ENOEXEC`).
+3. **`[planned]` Pinned Linux v7.3.7 oracle probe suite (`[planned] just smoke-linux-dynamic` / host helper):**
+   - Run the edge-case `execve` and `mmap` error probes (unmappable object types, directory `execve`, malformed `PT_INTERP`, overlapping/nested interpreter, `MS_NOEXEC` `mmap` `EPERM` vs. `mprotect` `EACCES`) against `linux/` in QEMU first to lock exact Linux errnos before asserting them on the Rust kernel.
+4. **`[planned]` `just smoke-rust-mmap` (`#47` gate):**
    - Verifies regular-file `mmap` edge cases and re-enables `hgit status`, `hgit commit`, and `hgit restore` on the Rust kernel (`smoke-rust-ssh` / `smoke-rust-sd`).
-4. **`[planned]` `just smoke-rust-dynamic` and `just smoke-linux-dynamic` (`#95` gate):**
-   - Runs the exact same dynamic AArch64 musl compatibility fixture binary and `mmap`/`SIGBUS` suite on both `HATOS_KERNEL=linux` (v7.3.7) and `HATOS_KERNEL=rust`, asserting identical stdout/exit codes and confirming existing static smokes (`just smoke-rust-kernel`, `just smoke-rust-ext4-ro`) continue to pass.
+5. **`[planned]` `just smoke-rust-dynamic` and `just smoke-linux-dynamic` (`#95` gate):**
+   - Runs the exact same dynamic AArch64 musl compatibility fixture bytes (`dynprobe-pie`, `dynprobe-nopie`, `/lib/ld-musl-aarch64.so.1`, `.so` plugins, and `mmap`/`SIGBUS` suite) on both `HATOS_KERNEL=linux` (v7.3.7) and `HATOS_KERNEL=rust`. Reports normalized structured results and asserts matching exit codes, errnos, permissions, and relative address relationships (e.g., `AT_BASE != 0`, `AT_ENTRY` inside main image, distinct per-thread TLS addresses, non-overlapping segment ranges) rather than comparing raw load addresses or entire stdout byte-for-byte where ASLR, `AT_RANDOM`, or kernel-chosen mapping addresses vary. Confirms existing static smokes (`just smoke-rust-kernel`, `just smoke-rust-ext4-ro`) continue to pass.
 
 ---
 
