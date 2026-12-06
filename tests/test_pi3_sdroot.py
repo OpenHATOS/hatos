@@ -120,6 +120,17 @@ class PiSdRootTests(unittest.TestCase):
         self.assertEqual(shutdown.call_args_list[0].args, (args.host, "reboot"))
         self.assertEqual(shutdown.call_args_list[1].args, (args.host, "poweroff"))
 
+    def test_ssh_readiness_allows_the_observed_hardware_command_time(self):
+        def respond(host, command, *, check, timeout):
+            self.assertEqual(host, "192.0.2.1")
+            self.assertEqual(command, "/bin/true")
+            self.assertFalse(check)
+            self.assertGreater(timeout, 13)
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(CHECK, "ssh", side_effect=respond):
+            CHECK.wait_ssh("192.0.2.1")
+
     def test_existing_uart_deploy_accepts_an_already_synced_chainloader(self):
         with tempfile.TemporaryDirectory() as directory:
             kernel = Path(directory) / "Image"

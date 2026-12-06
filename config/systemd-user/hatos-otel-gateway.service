@@ -1,0 +1,13 @@
+[Unit]
+Description=HATOS OpenTelemetry mutual-TLS gateway
+After=hatos-openobserve.service
+Wants=hatos-openobserve.service
+
+[Service]
+ExecStart=%h/.local/bin/hatos-otel-gateway
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=default.target

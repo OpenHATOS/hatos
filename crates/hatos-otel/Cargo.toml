@@ -1,0 +1,29 @@
+[package]
+name = "hatos-otel"
+description = "OpenTelemetry latency export for HATOS guest processes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+async-trait = "0.1"
+opentelemetry-http = "0.33"
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "metrics", "http-proto"] }
+rustls-rustcrypto = "=0.1.0-pre.0"
+ureq = { version = "~3.5", default-features = false, features = ["rustls-no-provider"] }
+rustix = { version = "1", features = ["time", "rand"] }
+sha2 = "0.11"
+
+[dev-dependencies]
+futures-executor = "0.3"
+hatos-syslog = { path = "../hatos-syslog" }
+tempfile = "3"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics", "testing"] }
+
+[lints]
+workspace = true

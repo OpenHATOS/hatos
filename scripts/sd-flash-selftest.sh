@@ -11,7 +11,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-mkdir "$work/state" "$work/boot"
+mkdir "$work/state" "$work/recovery-state" "$work/boot"
 image="$work/source.img"
 target="$work/card.img"
 generation=selftest-$$
@@ -77,3 +77,14 @@ card_command verify-card "${common[@]}" --full
 recorded=$(card_command flash-plan "${common[@]}")
 printf '%s\n' "$recorded"
 grep -Fq 'fingerprint: match (recorded)' <<< "$recorded"
+expect_refusal 1 "already has a fingerprint record" recover-card "${common[@]}" --token "$token"
+
+recovery=(--device "$device" --image "$image" --state-dir "$work/recovery-state" --allow-loop-fixture)
+expect_refusal 1 "--token is required" recover-card "${recovery[@]}"
+expect_refusal 1 "does not match this disk attachment" recover-card "${recovery[@]}" --token wrong
+printf 'X' | dd of="$target" bs=1 seek=4096 conv=notrunc status=none
+expect_refusal 1 "card contents differ" recover-card "${recovery[@]}" --token "$token"
+[[ -z $(ls -A "$work/recovery-state") ]]
+printf '\0' | dd of="$target" bs=1 seek=4096 conv=notrunc status=none
+card_command recover-card "${recovery[@]}" --token "$token"
+card_command verify-card "${recovery[@]}"

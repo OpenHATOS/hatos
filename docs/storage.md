@@ -67,9 +67,11 @@ just sd-flash "$device" "$token"
 just sd-verify "$device"
 ```
 
-Use the token printed by the plan for the current disk attachment. A
-mounted card or active swap prevents the plan from issuing a token. The owner
-must release every mount and swap user before running the plan again. Preserve
+Use the token printed by the plan for the current disk attachment. If a reader
+exposes no serial value, the plan can proceed using the card fingerprint and
+disk sequence. A mounted card or active swap prevents the plan from issuing
+a token. The owner must release every mount and swap user before running the
+plan again. Preserve
 `HATOS_CARD_INITIAL_FINGERPRINT` for both first-flash commands if the owner
 runs them with `sudo`. Hardware writes and partition refresh require root or
 equivalent privileges.
@@ -88,14 +90,36 @@ CLI's `verify-card --full` also checks the written bytes against the image
 and accounts for the new disk identifier. Use the full comparison before
 booting the card because normal guest writes change the data partition.
 
+If the first flash stopped after writing and before creating a fingerprint
+record, keep the card attached and unmounted. Use the original image and token
+to resume at readback:
+
+```sh
+cargo build --locked --release -p hatos-image
+sudo "${CARGO_TARGET_DIR:-target}/release/hatos-image" recover-card \
+  --device "$device" --image "$image" --token "$token"
+```
+
+Recovery opens the card exclusively for reading. It compares the entire
+written range, allowing the generated MBR disk identifier, and checks the
+filesystems before recording the fingerprint. This can take several minutes.
+If the card already has a record, use `verify-card`.
+
 After the owner moves a verified card into the Pi, run
 `python3 scripts/pi3-sdroot-check.py --hdmi` for a direct firmware boot, or
 `python3 scripts/pi3-sdroot-check.py --uartboot` for the chainloader variant.
 The script uses the flashed generation record to check both boots, verifies
 the mounts and swap over SSH, and checks a file written with `fsync` before reboot.
 It powers off through the guest and waits for the clean serial teardown
-message. The HDMI capture is optional. Physical SD-root verification is
-pending.
+message. The HDMI capture is optional. The SSH readiness probe allows up to
+25 seconds per attempt within its two-minute deadline.
+
+The physical Pi 3 B booted the guarded SD image directly from firmware with
+the Rust kernel. The HDMI launcher appeared, and SSH confirmed a read-only
+ext4 root on `mmcblk0p2`, active swap on `mmcblk0p3`, and the writable data
+partition and its four binds on `mmcblk0p4`. All four fsynced test files
+survived a guest reboot, and UART reported clean storage teardown. The Linux
+fallback was verified in QEMU.
 
 `just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
 only a disposable loop device backed by a file under `build/fixtures/`.

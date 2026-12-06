@@ -294,7 +294,10 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
-| `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS and gzip archives |
+| `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
+| `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
+| `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
+| `crates/hatos-otel-gateway` | Host mutual-TLS gateway that forwards guest OTLP to OpenObserve with host-side credentials |
 | `crates/hatos-syslog` | Shared TLS configuration (`rustls` on the pure-Rust `rustls-rustcrypto` provider) and syslog framing |
 | `crates/hatos-console` | Text-console session setup and shell entry point |
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
@@ -318,6 +321,12 @@ Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
 [system services](docs/services.md#read-the-service-journal) for administration.
+Use `just telemetry-install` on Kudzu for [OpenObserve](https://openobserve.ai)
+(AGPL-3.0; a host-only development tool that is never shipped or linked into
+HATOS) and the telemetry gateway; see
+[system services](docs/services.md#opentelemetry-store-on-kudzu-openobserve).
+It also installs `hatos-mcp`, a read-only [MCP](docs/telemetry.md#mcp-endpoint-for-ai-agents)
+endpoint so AI agents can query the telemetry without the OpenObserve password.
 Use `just journal-install` and `just run-forwarding` to retain logs on the host;
 see the [collector guide](docs/services.md#forward-the-journal-to-kudzu) for
 queries and graceful poweroff.
@@ -338,7 +347,7 @@ desktop distribution.
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
 - The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
 - The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
-- `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing is available, and physical Pi SD-root boot still needs bench verification. [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
+- `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing and Rust SD-root boot were verified on a physical Pi 3 B. The Linux fallback was tested in QEMU. An interrupted first flash can resume at readback with the [original token and image](docs/storage.md). [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
 - The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`. [Userland compatibility plan](https://github.com/kerryhatcher/hatos/issues/72)
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
@@ -455,5 +464,7 @@ upstream.
   pure Rust Git used by `hff` and `hgit` (MIT OR Apache-2.0), unmodified
 - [ureq](https://github.com/algesten/ureq), [rustls](https://github.com/rustls/rustls), and [rustls-rustcrypto](https://github.com/RustCrypto/rustls-rustcrypto): unmodified pure Rust HTTP and TLS dependencies (MIT OR Apache-2.0; rustls also ISC)
 - [webpki-roots](https://github.com/rustls/webpki-roots): unmodified Mozilla trust anchors (CDLA-Permissive-2.0)
+- [OpenTelemetry Rust](https://github.com/open-telemetry/opentelemetry-rust): unmodified `opentelemetry*` 0.33 crates used by `hatos-otel` (Apache-2.0)
+- [OpenObserve](https://github.com/openobserve/openobserve): unmodified pinned container image run only on the development host (AGPL-3.0)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) by Andrew Gallant and contributors:
   `hrg` is based on ripgrep 16.0.0 but modified (Unlicense OR MIT)

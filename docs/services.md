@@ -214,6 +214,23 @@ and `HATOS_LOGD_EXTRA_IPS` when installing:
 HATOS_LOGD_BIND=0.0.0.0:6514 HATOS_LOGD_EXTRA_IPS=192.168.1.199 just journal-install
 ```
 
+### Forward logs to OpenObserve
+
+When `~/.config/hatos-openobserve/credentials.env` exists (`just telemetry-install`),
+`hatos-logd` also posts every committed batch to the local OpenObserve stream
+`hatos_logs` (`POST /api/default/hatos_logs/_json`, search with `type=logs`). SQLite and
+the archives stay the durable store. A background thread behind a bounded queue (256
+batches) does the posting; when OpenObserve is down or slow the batch is dropped, one
+line is logged per failure streak, and ingestion is never delayed. Fields: `_timestamp`
+(receive time, microseconds, because guest clocks can be wrong), `guest_timestamp`,
+`host_name`, `unit`, `pid`, `kind`, `message`, `sequence`. Set
+`HATOS_LOGD_OPENOBSERVE=off` to disable; `HATOS_OTEL_UPSTREAM`, `HATOS_OTEL_ORG` and
+`HATOS_OTEL_CREDENTIALS` override the target. The startup line says
+`OpenObserve log forwarding on|off`. Limits: dropped batches are not retried or replayed;
+a record re-sent after a reconnect (SQLite ignores the duplicate) is forwarded again; the
+MCP `search_logs` tool reads this stream. Verified with a probe record on the host, queried
+through MCP; no guest (QEMU or Pi) has forwarded through it yet.
+
 That writes a `hatos-logd.service.d/listen.conf` systemd drop-in and adds the
 extra IP(s) to `server.pem`'s Subject Alternative Name list while keeping
 `127.0.0.1`, `10.0.2.2`, and strict mutual-TLS client certificate verification.
@@ -321,6 +338,39 @@ request, stops supervised services, records completion, and allows up to eight
 seconds for the enabled forwarder to send the remaining entries before invoking
 Linux poweroff. SSH disconnects during service shutdown. Closing QEMU directly
 or replacing a graphical VM from the host skips this guest shutdown path.
+
+## OpenTelemetry store on Kudzu (OpenObserve)
+
+Kudzu runs [OpenObserve](https://openobserve.ai) (AGPL-3.0, host-only dev tool, never
+shipped in a guest image) in a pinned rootless Podman container
+(`hatos-openobserve.service`, a quadlet) and `hatos-otel-gateway.service`, the
+mutual-TLS front end that guests send OTLP/HTTP to. Both are systemd user units
+that start with the user manager (the installer enables lingering).
+
+```sh
+just journal-install    # once: creates the development CA and certificates
+just telemetry-install  # builds the gateway, writes credentials, starts both services
+HATOS_OTEL_BIND=0.0.0.0:4318 just telemetry-install  # also listen on the LAN, for a Pi
+just smoke-telemetry    # posts a span through the gateway and finds it in OpenObserve
+```
+
+- The OpenObserve UI and API listen on `127.0.0.1:5080` only. The first
+  `just telemetry-install` pulls the image, which can take a few minutes.
+- Credentials live in `~/.config/hatos-openobserve/credentials.env` (mode 0600,
+  created once with a random password) and are used only by OpenObserve and the
+  gateway; guests never see them. Data is under `~/.local/state/hatos-openobserve`
+  with 14-day retention; OpenObserve's own usage reporting is off.
+- `just telemetry-install` also imports `config/openobserve/dashboards/*.json`
+  (replacing dashboards of the same title). Launch recipes pass the telemetry
+  arguments to guests unless `HATOS_OTEL=off`; `HATOS_INSTANCE=name` overrides the
+  instance name (see [telemetry](telemetry.md#opentelemetry-export-to-kudzu)).
+- `just telemetry-install` also installs `hatos-mcp.service`, the read-only agent endpoint on
+  `127.0.0.1:5090` (see [telemetry](telemetry.md#mcp-endpoint-for-ai-agents)).
+- The gateway uses the collector's certificates from `~/.config/hatos-logd/tls`,
+  so a guest needs the same client certificate as for journal forwarding.
+- Operate with `systemctl --user status hatos-openobserve.service hatos-otel-gateway.service`
+  and `journalctl --user -u hatos-otel-gateway.service`. See
+  [telemetry](telemetry.md#opentelemetry-export-to-kudzu) for what is recorded.
 
 ## Add a service
 

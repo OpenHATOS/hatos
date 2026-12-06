@@ -2032,6 +2032,25 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Inlined the `"/bin/hatos-ui"` literal inside `app_command` in `crates/hatos-compositor/src/lib.rs` (49 `hatos-compositor` tests passed).
 - Replaced `assert` statements with explicit `RuntimeError`/`AssertionError` raises in `scripts/deploy-pi3.py`, `scripts/rust_smoke_common.py`, `scripts/smoke-hgit.py`, `scripts/smoke-rust-audio.py`, `scripts/smoke-rust-gui.py`, `scripts/smoke-rust-hid.py`, `scripts/smoke-rust-ssh.py`, `scripts/smoke-rust-storage.py`, and `scripts/smoke-rust-video.py`.
 
+## 2026-12-04 — OpenObserve and the telemetry gateway on Kudzu (phase 1, tasks 1-5)
+
+- Added `hatos-otel` (config, deterministic trace IDs, mutual-TLS OTLP transport on `ureq` + `rustls-rustcrypto`; `check-no-c` clean) and `hatos-otel-gateway` (mTLS front end adding OpenObserve credentials; 32-connection cap, 16 KiB/10 s head, 4 MiB body, no chunked).
+- A per-call `< 1 ms` assertion in `export_to_closed_port_does_not_block` failed once (1.7 ms) under a loaded `just check`; it now bounds the total (5 s for 10,000 calls) and the worst call (250 ms), because a real block costs seconds.
+- First OpenObserve start crashed: `ZO_ROOT_USER_PASSWORD is too weak` — v1.2.0 needs lower, upper, digit and a special character. The installer now generates one with `_`, which is safe in an EnvironmentFile and in Basic auth. Recreated the credentials and data directory (nothing had been ingested).
+- `just smoke-telemetry` posts an OTLP/JSON span through the gateway and finds it via the search API: PASS.
+
+## 2026-12-04 — Guest latency spans reach OpenObserve (phase 1, tasks 6-8)
+
+- Wired `hatos-compositor` (`input.key`, `app.switch`, `compositor.read/client/present`) and `hatos-ui` (`ui.update_render`, `ui.transfer`) to `hatos-otel`; launch recipes now append `scripts/otel-env.sh` output. A headless QEMU run (Rust kernel, `usb-kbd` Enter/Super and typed keys over QMP) arrived in OpenObserve with `service_version=8b86c600ded7-dirty` (= `git describe`) and `host_name=qemu-2222`: 21 `input.key` traces per run, each with the three compositor children plus `ui.update_render` and `ui.transfer`, and `hatos_input_latency`/`hatos_ui_frame` histograms with delta temporality.
+- First measurement (QEMU raspi3b, emulated, not Pi hardware; two runs of 10 key presses and 2 Super switches): key median 29 ms (`input.key`; stages: `compositor.read` ~5 ms, `client` ~25 ms of which `ui.update_render` ~15 ms, `compositor.present` 0.1 ms, `ui.transfer` 0.2 ms), max 246 ms; app switch median 11 ms.
+- Bug found by the end-to-end run, not by unit tests: a switch only completed when the client committed, but the idle launcher does not repaint (it has nothing to draw), so one of two switches never produced a span. The compositor shows the cached frame at once, so a switch now finishes at the first present after the focus change.
+- OpenObserve column names: span resource attributes get a `service_` prefix (`service_host_name`, `service_service_version`); metric labels are plain (`host_name`, `service_version`). The dashboard panels use PromQL on the delta histogram buckets (`histogram_quantile(.., sum(increase(..[5m])) by (le, ..))`); bucket interpolation makes the PromQL percentiles coarser than the span durations (key p50 read 43-125 ms against a 29 ms span median).
+- Idle overhead on QEMU (one 40 s sample each, host CPU of the QEMU process): 12.1% of a core with telemetry, 7.9% without (`HATOS_OTEL=off`). A single noisy sample; export is a TLS POST every 5 s (spans) and 10 s (metrics) with a pure-Rust RustCrypto TLS stack under emulation.
+- Collector down: with `hatos-otel-gateway` stopped, a QEMU guest with the telemetry arguments still booted, launched Console, typed and switched apps (5 focus changes) with no `HATOS otel` lines in the serial log.
+- The Pi 3 B was not measured. `just deploy-pi3` built the slim kernel with the arguments and booted it (`console.target`), but the Pi's Ethernet link was down (UART bridge only), the slim initramfs has no GUI or certificates, and 192.168.1.91 answers with a different SSH host key (left alone; strict checking stays on). This needs a cabled Pi and a full-initramfs upload; the gateway was returned to loopback-only after the attempt.
+- The dashboard was created through OpenObserve's dashboard API (not hand-built in the UI) and exported to `config/openobserve/dashboards/latency.json`; `scripts/import-dashboards.py` replaces by title. The panels were not viewed in a browser.
+- `just ui-compare` could not run: it builds the Linux kernel and the `linux/` submodule is not checked out in this worktree.
+
 ### 2026-12-04 — Rust mount topology and vnode lookup
 
 - Added a mount tree keyed by vnode identity, per-mount restrictions, recursive bind, move, lazy detach with caller-held references, the dot-to-dot pivot topology, and Linux mount table formatting. The component walker handles mount stacks, relative and absolute symlinks, and the process-root limit on parent traversal. MemFs can resolve a literal child and recover the current path of an inode after rename.
@@ -2098,6 +2117,13 @@ Addressed the actionable findings from the full local `aikido_scan_paths` sweep 
 - Rust SD-root boot still needs the ext4 and swap drivers. Advisory file locking and switched-root shutdown are still pending on the Rust kernel.
 - Integrated the merged Linux SD boot work and preserved its worklog as an exact prefix. `just check` passed on the combined tree with 1,533 userspace tests, 114 kernel-core tests, and 13 Python tests.
 - On the combined Linux and Rust tree, the Rust mount, boot, GUI, and SD storage smokes passed. The SD smoke verified legacy FAT32 persistence, bounded ext2 writes, read-only HATOS partition nodes, and an unchanged journaled ext4 fixture.
+
+## 2026-12-04 — Read-only MCP endpoint for the telemetry
+
+- Added `crates/hatos-mcp` (rmcp 3.12, axum, tokio; host-only) serving six tools on `127.0.0.1:5090/mcp` with no token (owner decision), installed as `hatos-mcp.service` by `just telemetry-install`. It reads the OpenObserve credentials itself. Arguments are validated against closed character sets so nothing is escaped into SQL; there is no raw-SQL tool.
+- rmcp already rejects non-loopback `Host` headers and, with `enforce_origin_validation()`, any `Origin` (DNS rebinding / browser CSRF); tests pin both. Stateless JSON responses, so no session ids.
+- Live check against the QEMU data: `latency_summary` returned app.switch p50 10.8 ms, matching the earlier measurement; `start_time` is nanoseconds, `duration` microseconds. `query_metrics` on a bare `hatos_input_latency_count` returned an empty matrix; the histogram `_bucket` form worked earlier through the dashboard.
+- `hatos-logd` logs are deliberately not exposed yet.
 
 ### 2026-12-04 — Rust reads ext4 and switches to the SD root
 
@@ -2417,6 +2443,50 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
 - Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
 - The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.
+
+### 2026-12-04 — Physical flash plan reached a reader with no SCSI serial
+
+- The Generic USB reader exposed the designated 31,914,983,424-byte card with FAT volume ID `3030-CF8A` and no mounts. The privileged flash plan reached the matched fingerprint but stopped while reading optional descriptive metadata. Its SCSI serial attribute existed and returned `ENXIO`. No token was issued.
+- The diagnostic now continues looking for the parent USB serial when the SCSI serial is unavailable. The media fingerprint, disk sequence, mount checks, and write verification still govern the flash.
+- The release CLI built successfully. All 171 image tests passed through nextest, and the full workspace `just check` passed. The plain concurrent libtest run hit fixture lock conflicts, so verification used the repository's process-isolated nextest runner.
+
+### 2026-12-04 — Physical card write reached 100% before a host udev timeout
+
+- The first guarded write to the 31,914,983,424-byte target completed its data transfer. Linux refreshed the partition table and exposed the expected FAT boot, ext4 root, swap, and ext4 data partitions. The host-wide udev queue timed out after that refresh, so the command exited before verifying the card or publishing its fingerprint. The card stayed unmounted with disk sequence 152.
+- The guarded writer now starts descriptor readback when the kernel partition refresh succeeds. For an interrupted first flash, the new `recover-card` command claims the original attachment exclusively for reading and requires a full comparison against the original image and filesystem checks before publishing the fingerprint.
+- The release build, all 171 image tests, and `just check` passed. The loop-device CI exercise covers bad tokens, a changed byte, and the recovered record.
+### 2026-12-04 — hatos-logd forwards logs to OpenObserve
+
+- Added `crates/hatos-logd/src/forward.rs`: after each batch commits to SQLite, a bounded queue hands it to a sender thread that posts JSON to `/api/default/hatos_logs/_json` with the OpenObserve credentials. Failures drop the batch and log once per streak; ingestion never waits. `_timestamp` is receive time because guest clocks (a stale Pi) can be wrong.
+- Tests use a fake upstream (path, Basic auth, body fields), an unreachable upstream (1000 sends in under 2 s), and the credentials parser. `cargo nextest -p hatos-logd` 49 passed.
+- Live check on Kudzu: reinstalled with `HATOS_LOGD_BIND=0.0.0.0:6514 just journal-install` (rerunning without it would drop the LAN bind), sent one mutual-TLS probe record, and found it in `hatos_logs` via `type=logs`.
+- Not done: a guest forwarding through it, MCP log tools, the Pi (another session is using it, so no deploy).
+
+### 2026-12-04 — MCP `search_logs`
+
+- Added `search_logs` (host boot name, unit, message words; `type=logs`, stream `hatos_logs`) to `hatos-mcp` with the same closed allow-lists (`LogFilter`, three new `ArgError`s). Message text uses `match_all('...')` after an allow-list that excludes quotes, backslash, `%` and newlines. `cargo nextest -p hatos-mcp` 42 passed; `just smoke-mcp` passes and checks that a quote-injection text is rejected.
+- Live: the logd probe record is found by unit and by text through MCP. The 60-minute default window hid it at first because the probe was about 3 hours old.
+- Limit: logs carry the per-boot guest hostname, not the telemetry instance name (`qemu-2222`), so the two cannot be joined yet.
+
+### 2026-12-04 — merged main's SD-root launcher into the telemetry branch
+
+- `origin/main` replaced the per-recipe QEMU commands with `scripts/hatos_launch.py` and SD images. Resolved `justfile`, `worklog.md` and `docs/kernel-build.md` by taking main's side and re-adding telemetry: `qemu_command` now appends `scripts/otel-env.sh qemu <port>` output (not for disposable fixtures). `deploy-pi3` and `smoke-pi3` no longer pass arguments to `build-rust-kernel-slim`; the UART deploy takes `HATOS_EXTRA_CMDLINE="$(bash scripts/otel-env.sh pi3)"`. `just check` passes on the merged tree.
+
+### 2026-12-04 — QEMU end-to-end check and Aikido findings on PR #73
+
+- Booted the Rust kernel headless in QEMU with `hatos.otel`, `hatos.instance=qemu-e2e` and `hatos.journal_forward=10.0.2.2:6514`, drove Enter, typed keys and Super over QMP, then read everything back through the MCP endpoint: `latency_summary` (input.key p50 42 ms, app.switch p50 2.8 ms, ui.update_render p50 12 ms, 15 key and 4 switch samples), `query_metrics` (counts by kind) and `search_logs` (guest `compositor.service` records from the booted guest, so guest to logd to OpenObserve works).
+- Aikido flagged `MtlsClient::new` for path traversal (high). The directory is a fixed guest path, not attacker input, but `..` components are now rejected with a test (`a_tls_dir_with_a_parent_component_is_rejected`, RED then GREEN). `smoke-mcp.py` uses explicit raises instead of `assert`.
+
+- PR #73's SonarCloud gate failed on the security rating (C): `pythonsecurity:S8705` on the new `otel-env.sh` call in `hatos_launch.qemu_command` and three `python:S5332` loopback `http://` hits in the OpenObserve scripts. The call now validates the kernel name and casts the port to an integer; the loopback scripts are suppressed by rule and file in `sonar-project.properties`.
+
+### 2026-12-05 — Rust boot from the guarded SD image on a Pi 3 B
+
+- The target card passed exclusive read-only recovery after the udev timeout. Full comparison and filesystem checks took 10m46s. The tool recorded generation `011361a4ccd0f1bef7a2ca854bf30077` and the card's four partitions. The block write counter stayed unchanged throughout readback.
+- The owner moved that card to the Pi. Direct firmware boot reached the HATOS launcher over HDMI. SSH reported `HATOS-kernel 0.1.0 (aarch64-rust)` and the flashed generation, a read-only ext4 root on p2, swap on p3, and writable ext4 data and four bind mounts on p4.
+- Four separate SSH commands wrote one fsynced marker through each persistent bind. The first attempt batched these writes into one SSH command and hit its 35-second timeout. After issuing a guest reboot, UART reported clean userspace storage teardown.
+- After reboot, SSH found the same generation, all four intact markers, and the expected mounts and swap. The markers were removed. HDMI again showed the launcher, and the Pi was left running.
+- A physical SSH readiness command took 12.6 seconds. The bench script's previous eight-second per-attempt limit could time out on a working Pi, so the script now allows 25 seconds per command within the existing two-minute readiness deadline. The Python regression test covers the observed latency.
+- The updated readiness function succeeded on the physical Pi in 10.1 seconds. The focused Python suite and `just check` passed.
 
 ### 2026-12-04 — Pi 3 boot firmware capture and a VideoCore IV analysis toolchain
 
