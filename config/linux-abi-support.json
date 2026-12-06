@@ -28,6 +28,7 @@
     "CONFIG_BSD_PROCESS_ACCT",
     "CONFIG_KEXEC",
     "CONFIG_NAMESPACES",
+    "CONFIG_RSEQ_SLICE_EXTENSION",
     "CONFIG_SECURITY_LANDLOCK"
   ],
   "curated_config_symbols": [
@@ -231,6 +232,7 @@
     "memfd_create": {
       "status": "rust-gap",
       "config_gate": "CONFIG_MEMFD_CREATE",
+      "gate_source": "mm/Makefile:141 (obj-$(CONFIG_MEMFD_CREATE) += memfd.o)",
       "tracking_issues": [141, 99]
     },
     "statx": {
@@ -261,21 +263,25 @@
     "signalfd4": {
       "status": "rust-gap",
       "config_gate": "CONFIG_SIGNALFD",
+      "gate_source": "fs/Makefile:27 (obj-$(CONFIG_SIGNALFD) += signalfd.o)",
       "tracking_issues": [99]
     },
     "timerfd_create": {
       "status": "rust-gap",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "tracking_issues": [86, 100]
     },
     "timerfd_settime": {
       "status": "rust-gap",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "tracking_issues": [86, 100]
     },
     "timerfd_gettime": {
       "status": "rust-gap",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "tracking_issues": [86, 100]
     },
     "setns": {
@@ -294,182 +300,189 @@
       "pattern": "io_uring_(setup|enter|register)",
       "config_gate": "CONFIG_IO_URING",
       "gate_source": "io_uring/Makefile:9 (obj-$(CONFIG_IO_URING))",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "io_(setup|destroy|submit|cancel|getevents|pgetevents)",
       "config_gate": "CONFIG_AIO",
       "gate_source": "fs/Makefile:30 (obj-$(CONFIG_AIO) += aio.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "mq_(open|unlink|timedsend|timedreceive|notify|getsetattr)",
       "config_gate": "CONFIG_POSIX_MQUEUE",
       "gate_source": "ipc/Makefile:9 (obj-$(CONFIG_POSIX_MQUEUE) += mqueue.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [88]
     },
     {
       "pattern": "(msg|sem|shm)(get|ctl|rcv|snd|op|timedop|at|dt)",
       "config_gate": "CONFIG_SYSVIPC",
       "gate_source": "ipc/Makefile:7 (obj-$(CONFIG_SYSVIPC) += syscall.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [88]
     },
     {
       "pattern": "bpf",
       "config_gate": "CONFIG_BPF_SYSCALL",
       "gate_source": "kernel/bpf/Makefile:9 (obj-$(CONFIG_BPF_SYSCALL) += syscall.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "seccomp",
       "config_gate": "CONFIG_SECCOMP",
       "gate_source": "kernel/Makefile:108 (obj-$(CONFIG_SECCOMP) += seccomp.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [104]
     },
     {
       "pattern": "inotify_(init1|add_watch|rm_watch)",
       "config_gate": "CONFIG_INOTIFY_USER",
       "gate_source": "fs/notify/inotify/Makefile:2 (obj-$(CONFIG_INOTIFY_USER))",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [99]
     },
     {
       "pattern": "fanotify_(init|mark)",
       "config_gate": "CONFIG_FANOTIFY",
       "gate_source": "fs/notify/fanotify/Makefile:2 (obj-$(CONFIG_FANOTIFY))",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [99]
     },
     {
       "pattern": "(name_to|open_by)_handle_at",
       "config_gate": "CONFIG_FHANDLE",
       "gate_source": "fs/Makefile:50 (obj-$(CONFIG_FHANDLE) += fhandle.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [99]
     },
     {
       "pattern": "userfaultfd",
       "config_gate": "CONFIG_USERFAULTFD",
       "gate_source": "mm/Makefile:132 (obj-$(CONFIG_USERFAULTFD) += userfaultfd.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "memfd_secret",
       "config_gate": "CONFIG_SECRETMEM",
       "gate_source": "mm/Makefile:130 (obj-$(CONFIG_SECRETMEM) += secretmem.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "kexec_load",
       "config_gate": "CONFIG_KEXEC",
       "gate_source": "kernel/Makefile:85 (obj-$(CONFIG_KEXEC) += kexec.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "kexec_file_load",
       "config_gate": "CONFIG_KEXEC_FILE",
       "gate_source": "kernel/Makefile:86 (obj-$(CONFIG_KEXEC_FILE) += kexec_file.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "(add_key|request_key|keyctl)",
       "config_gate": "CONFIG_KEYS",
       "gate_source": "security/Makefile:6 (obj-$(CONFIG_KEYS) += keys/)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [104]
     },
     {
       "pattern": "membarrier",
       "config_gate": "CONFIG_MEMBARRIER",
       "gate_source": "kernel/sched/build_utility.c:96 (#ifdef CONFIG_MEMBARRIER)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "rseq",
       "config_gate": "CONFIG_RSEQ",
       "gate_source": "kernel/Makefile:139 (obj-$(CONFIG_RSEQ) += rseq.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
+      "tracking_issues": [105]
+    },
+    {
+      "pattern": "rseq_slice_yield",
+      "config_gate": "CONFIG_RSEQ_SLICE_EXTENSION",
+      "gate_source": "kernel/rseq.c:812 (#ifdef CONFIG_RSEQ_SLICE_EXTENSION; init/Kconfig:2046 depends on RSEQ)",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "process_vm_(readv|writev)",
       "config_gate": "CONFIG_CROSS_MEMORY_ATTACH",
       "gate_source": "mm/Makefile:43-44 (ifdef CONFIG_CROSS_MEMORY_ATTACH)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "kcmp",
       "config_gate": "CONFIG_KCMP",
       "gate_source": "kernel/Makefile:63 (obj-$(CONFIG_KCMP) += kcmp.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "quotactl(_fd)?",
       "config_gate": "CONFIG_QUOTA",
       "gate_source": "fs/quota/Makefile:2 (obj-$(CONFIG_QUOTA) += dquot.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [99]
     },
     {
       "pattern": "perf_event_open",
       "config_gate": "CONFIG_PERF_EVENTS",
       "gate_source": "kernel/Makefile:130 (obj-$(CONFIG_PERF_EVENTS) += events/)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "(init|finit|delete)_module",
       "config_gate": "CONFIG_MODULES",
       "gate_source": "kernel/Makefile:61 (obj-$(CONFIG_MODULES) += module/)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "(fadvise64|madvise|process_madvise)",
       "config_gate": "CONFIG_ADVISE_SYSCALLS",
       "gate_source": "mm/fadvise.c:188 (#ifdef CONFIG_ADVISE_SYSCALLS) & mm/Makefile:75",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "landlock_.*",
       "config_gate": "CONFIG_SECURITY_LANDLOCK",
       "gate_source": "security/landlock/Makefile:1 (obj-$(CONFIG_SECURITY_LANDLOCK))",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [104]
     },
     {
       "pattern": "acct",
       "config_gate": "CONFIG_BSD_PROCESS_ACCT",
       "gate_source": "kernel/Makefile:78 (obj-$(CONFIG_BSD_PROCESS_ACCT) += acct.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "(migrate_pages|move_pages|mbind|set_mempolicy|get_mempolicy|set_mempolicy_home_node)",
       "config_gate": "CONFIG_NUMA",
       "gate_source": "mm/Makefile:86 (obj-$(CONFIG_NUMA) += mempolicy.o)",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [105]
     },
     {
       "pattern": "(setgroups|getgroups|setreuid|setregid|setfsuid|setfsgid)",
       "config_gate": "CONFIG_MULTIUSER",
       "gate_source": "kernel/Makefile:15 (obj-$(CONFIG_MULTIUSER) += groups.o) & kernel/sys.c:412",
-      "status": "reference-disabled",
+      "status": "rust-gap",
       "tracking_issues": [85]
     },
     {
@@ -525,7 +538,7 @@
         "notes": "Exposed in kernel/crates/hatos-kernel/src/vfs/proc.rs; format parity tracked in #101."
       },
       {
-        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/self/root",
+        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/1/root",
         "upstream_source": "fs/proc_namespace.c, fs/proc/base.c",
         "config_gate": "CONFIG_PROC_FS",
         "qemu_applicability": "Both kernels",
@@ -537,7 +550,7 @@
           "scripts/smoke-rust-mounts.py",
           "just smoke-rust-mounts"
         ],
-        "verified_scope": "/proc/self/mountinfo and /proc/self/root mount visibility during mount/pivot_root smoke in QEMU."
+        "verified_scope": "/proc/self/mountinfo and /proc/1/root mount visibility during mount/pivot_root smoke in QEMU."
       },
       {
         "name": "/proc/self/maps and /proc/<pid>/* (fd, status, stat, auxv)",
@@ -616,8 +629,7 @@
       {
         "name": "GPIO / I2C / SPI / VCHIQ / MMAL device interfaces",
         "upstream_source": "drivers/gpio/, drivers/i2c/, drivers/spi/, drivers/staging/vc04_services/",
-        "config_gate": "CONFIG_I2C",
-        "qemu_applicability": "Rust kernel exposes /dev/{gpio,i2c,spi,vchiq}; Linux QEMU config disables I2C/SPI",
+        "qemu_applicability": "Rust kernel exposes /dev/gpiochip0, /dev/vchiq, and (when driver ready) /dev/i2c-1 and /dev/spidev0.0; Linux QEMU config disables I2C/SPI",
         "pi3_applicability": "Pi 3 B hardware peripherals (video MMAL/VCHIQ verified on Rust kernel)",
         "status": "pending-test",
         "tracking_issues": [102]

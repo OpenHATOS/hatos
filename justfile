@@ -130,7 +130,7 @@ check-userspace:
 check-no-c:
     python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
 
-# Regenerate the pinned Linux arm64 ABI reference artifact (override inputs via HATOS_LINUX_SRC / HATOS_LINUX_CONFIG).
+# Regenerate the pinned Linux arm64 ABI reference artifact (override Linux source via HATOS_LINUX_SRC).
 abi-reference:
     python3 scripts/generate-linux-abi-reference.py
 

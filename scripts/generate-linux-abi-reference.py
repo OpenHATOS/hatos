@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate and verify the pinned Linux arm64 ABI reference and support matrix.
 
-Default inputs point at the repository's ``linux/`` submodule and
-``build/linux-qemu/.config``. Both can be overridden via CLI flags or
-``HATOS_LINUX_SRC`` / ``HATOS_LINUX_CONFIG`` so worktrees can read an external
-clean Linux 7.3.7 tree and ``.config`` read-only without duplicating ``linux/``.
+The default Linux source input points at the repository's ``linux/`` submodule
+and resolves ``config/qemu-pi3.config`` out-of-tree via ``make allnoconfig``.
+Override the Linux source via ``--linux-src`` or ``HATOS_LINUX_SRC`` so
+worktrees can read an external clean Linux tree read-only without duplicating
+``linux/``.
 """
 
 from __future__ import annotations
@@ -320,6 +321,30 @@ def extract_config_provenance(
     }
 
 
+def resolve_kconfig(
+    linux_src: Path, fragment_path: Path, cc_cmd: str, work_dir: Path
+) -> Path:
+    """Resolve the canonical HATOS fragment out-of-tree via KCONFIG_ALLCONFIG allnoconfig."""
+    if not fragment_path.is_file():
+        raise RuntimeError(f"Config fragment not found: {fragment_path}")
+    obj_dir = work_dir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    run_cmd(
+        [
+            "make",
+            "-s",
+            "-C",
+            str(linux_src),
+            "ARCH=arm64",
+            f"CC={cc_cmd}",
+            f"O={obj_dir}",
+            f"KCONFIG_ALLCONFIG={fragment_path}",
+            "allnoconfig",
+        ]
+    )
+    return obj_dir / ".config"
+
+
 def install_uapi_headers(linux_src: Path, work_dir: Path) -> Path:
     """Export arm64 UAPI headers into a private temporary directory."""
     obj_dir = work_dir / "obj"
@@ -601,6 +626,8 @@ def merge_support_matrix(
                 status = matched["status"]
                 if status not in VALID_STATUSES:
                     raise RuntimeError(f"Invalid status {status!r} for syscall {name}")
+                if gate and avail == "enabled" and status == "reference-disabled":
+                    status = "pending-test" if disp_state == "dispatched" else "rust-gap"
                 # Align non-override status with observed Rust dispatch evidence.
                 if not is_override:
                     if disp_state == "dispatched":
@@ -657,6 +684,10 @@ def validate_artifact(
         if st not in VALID_STATUSES:
             errors.append(f"Syscall {sc.get('name')} has invalid status {st!r}")
         disp = sc.get("rust_dispatch")
+        if sc.get("config_gate") and not sc.get("gate_source"):
+            errors.append(
+                f"Gated syscall {sc.get('name')} ({sc.get('config_gate')}) missing gate_source"
+            )
         if st == "verified":
             if disp != "dispatched":
                 errors.append(f"Verified syscall {sc.get('name')} has rust_dispatch={disp!r}")
@@ -668,7 +699,11 @@ def validate_artifact(
             errors.append(
                 f"pending-test syscall {sc.get('name')} has rust_dispatch={disp!r} (expected 'dispatched')"
             )
-        elif st == "unreviewed" and disp == "dispatched":
+        elif (
+            st == "unreviewed"
+            and disp == "dispatched"
+            and sc.get("config_availability") != "unknown"
+        ):
             errors.append(
                 f"unreviewed syscall {sc.get('name')} is already dispatched in Rust"
             )
@@ -686,6 +721,9 @@ def validate_artifact(
         errors.append(
             f"status_counts {status_counts} does not match computed {computed_counts}"
         )
+
+    effective_cfg = artifact.get("config_provenance", {}).get("effective_config", {})
+    deliberate_absent = set(support_data.get("deliberate_absent_config_gates", []))
 
     groups = artifact.get("interface_groups", {})
     for req_group in REQUIRED_INTERFACE_GROUPS:
@@ -706,6 +744,18 @@ def validate_artifact(
                 errors.append(f"{gname}/{iname} invalid status {st!r}")
             if not item.get("upstream_source"):
                 errors.append(f"{gname}/{iname} missing upstream_source")
+            igate = item.get("config_gate")
+            if igate and igate in effective_cfg:
+                gval = effective_cfg[igate]
+                gate_off = gval == "n" or (gval == "absent" and igate in deliberate_absent)
+                if gval == "y" and st == "reference-disabled":
+                    errors.append(
+                        f"{gname}/{iname} has status 'reference-disabled' while {igate}=y"
+                    )
+                elif gate_off and st not in ("reference-disabled", "out-of-scope"):
+                    errors.append(
+                        f"{gname}/{iname} has status {st!r} while {igate}={gval!r}"
+                    )
             if st == "verified":
                 if not item.get("evidence") or not item.get("verified_scope"):
                     errors.append(
@@ -721,7 +771,6 @@ def validate_artifact(
 def build_artifact(
     repo_root: Path,
     linux_src: Path,
-    linux_config: Path,
     support_path: Path,
     cc_cmd: str,
     allow_head_mismatch: bool = False,
@@ -757,13 +806,20 @@ def build_artifact(
             for v in support_data.get("syscall_overrides", {}).values()
             if v.get("config_gate")
         }
-    )
-    config_prov = extract_config_provenance(
-        fragment_path, linux_config, curated_symbols
+        | {
+            item["config_gate"]
+            for entries in support_data.get("interface_groups", {}).values()
+            for item in entries
+            if item.get("config_gate")
+        }
     )
 
     with tempfile.TemporaryDirectory(prefix="hatos-abi-") as tmp:
         tmp_path = Path(tmp)
+        resolved_cfg = resolve_kconfig(linux_src, fragment_path, cc_cmd, tmp_path)
+        config_prov = extract_config_provenance(
+            fragment_path, resolved_cfg, curated_symbols
+        )
         hdr_include = install_uapi_headers(linux_src, tmp_path)
         uapi_probe = compile_uapi_probe(hdr_include, cc_cmd, tmp_path)
 
@@ -875,6 +931,13 @@ def diff_artifacts(old: dict[str, Any], new: dict[str, Any]) -> str:
         lines.append(f"{section} changes ({len(diffs)}):")
         lines.extend(diffs or ["  (none)"])
 
+    o_vdso_ver = old.get("vdso", {}).get("version")
+    n_vdso_ver = new.get("vdso", {}).get("version")
+    if o_vdso_ver != n_vdso_ver:
+        lines.append(f"vDSO version changed: {o_vdso_ver} -> {n_vdso_ver}")
+    else:
+        lines.append(f"vDSO version: {n_vdso_ver} (unchanged)")
+
     o_vdso = old.get("vdso", {}).get("symbols", [])
     n_vdso = new.get("vdso", {}).get("symbols", [])
     if o_vdso != n_vdso:
@@ -894,14 +957,6 @@ def main(argv: list[str] | None = None) -> int:
         "--linux-src",
         type=Path,
         default=Path(os.environ.get("HATOS_LINUX_SRC") or default_root / "linux"),
-    )
-    parser.add_argument(
-        "--linux-config",
-        type=Path,
-        default=Path(
-            os.environ.get("HATOS_LINUX_CONFIG")
-            or default_root / "build/linux-qemu/.config"
-        ),
     )
     parser.add_argument(
         "--support",
@@ -960,19 +1015,18 @@ def main(argv: list[str] | None = None) -> int:
     artifact = build_artifact(
         repo_root=default_root.resolve(),
         linux_src=args.linux_src.resolve(),
-        linux_config=args.linux_config.resolve(),
         support_path=args.support.resolve(),
         cc_cmd=cc_cmd,
         allow_head_mismatch=args.allow_head_mismatch,
     )
-    rendered = json.dumps(artifact, indent=2, sort_keys=True) + "\n"
+    rendered_bytes = (json.dumps(artifact, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
     if args.check:
         if not args.output.is_file():
             print(f"ERROR: baseline missing: {args.output}", file=sys.stderr)
             return 1
-        existing = args.output.read_text(encoding="utf-8")
-        if existing != rendered:
+        existing_bytes = args.output.read_bytes()
+        if existing_bytes != rendered_bytes:
             print(
                 f"ERROR: {args.output} is out of date; run without --check to regenerate",
                 file=sys.stderr,
@@ -985,7 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(rendered, encoding="utf-8")
+    args.output.write_bytes(rendered_bytes)
     print(
         f"Wrote {args.output} ({artifact['syscall_summary']['native_count']} native syscalls)"
     )

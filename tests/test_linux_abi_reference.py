@@ -161,7 +161,11 @@ class TestLinuxAbiReference(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "Makefile"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"],
+                cwd=repo,
+                check=True,
+            )
             head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
             info = gen.verify_linux_source(repo, head)
@@ -233,7 +237,7 @@ class TestLinuxAbiReference(unittest.TestCase):
             ],
             "uapi_layouts": {"SIZEOF_STRUCT_STAT": 128},
             "uapi_constants": {"AT_PAGESZ": 6},
-            "vdso": {"symbols": ["__kernel_clock_gettime"]},
+            "vdso": {"version": "LINUX_2.6.39", "symbols": ["__kernel_clock_gettime"]},
         }
         new = {
             "linux_source": {"makefile_version": "7.4.0", "observed_commit": "bbbb" * 10},
@@ -245,7 +249,7 @@ class TestLinuxAbiReference(unittest.TestCase):
             ],
             "uapi_layouts": {"SIZEOF_STRUCT_STAT": 128},
             "uapi_constants": {"AT_PAGESZ": 6},
-            "vdso": {"symbols": ["__kernel_clock_gettime"]},
+            "vdso": {"version": "LINUX_6.1", "symbols": ["__kernel_clock_gettime"]},
         }
         report = gen.diff_artifacts(old, new)
         self.assertIn("7.3.7", report)
@@ -256,6 +260,47 @@ class TestLinuxAbiReference(unittest.TestCase):
         self.assertIn("abi: common -> 64", report)
         self.assertIn("config_gate: None -> CONFIG_MOUNT", report)
         self.assertIn("config_availability: unaudited -> enabled", report)
+        self.assertIn("vDSO version changed: LINUX_2.6.39 -> LINUX_6.1", report)
+
+    def test_enabled_gated_and_unknown_dispatched_handling(self) -> None:
+        parsed_table = {
+            "native": [
+                {"nr": 425, "abi": "common", "name": "io_uring_setup", "native_entry": "sys_io_uring_setup", "compat_entry": None, "reference_enosys": False},
+                {"nr": 99, "abi": "common", "name": "mystery_disp", "native_entry": "sys_mystery_disp", "compat_entry": None, "reference_enosys": False},
+            ]
+        }
+        support = {
+            "applicability": {"target_architecture": "aarch64"},
+            "deliberate_absent_config_gates": [],
+            "syscall_overrides": {},
+            "syscall_rules": [
+                {"pattern": "io_uring_setup", "config_gate": "CONFIG_IO_URING", "gate_source": "io_uring/Makefile:9", "status": "reference-disabled", "tracking_issues": [105]},
+                {"pattern": "mystery_disp", "config_gate": "CONFIG_UNKNOWN_GATE", "gate_source": "x", "status": "rust-gap", "tracking_issues": [105]},
+            ],
+            "default_syscall_rule": {"status": "unreviewed", "tracking_issues": []},
+        }
+        merged = gen.merge_support_matrix(
+            parsed_table,
+            {"CONFIG_IO_URING": "y", "CONFIG_UNKNOWN_GATE": "absent"},
+            {"by_nr": {99: {"abi_const": "MYSTERY", "dispatch_state": "dispatched"}}},
+            support,
+        )
+        by_name = {s["name"]: s for s in merged["syscalls"]}
+        self.assertEqual(by_name["io_uring_setup"]["config_availability"], "enabled")
+        self.assertEqual(by_name["io_uring_setup"]["status"], "rust-gap")
+        self.assertEqual(by_name["mystery_disp"]["config_availability"], "unknown")
+        self.assertEqual(by_name["mystery_disp"]["status"], "unreviewed")
+
+        artifact = {
+            "syscall_summary": {"native_count": 2, "status_counts": merged["status_counts"]},
+            "syscalls": merged["syscalls"],
+            "config_provenance": {"effective_config": {"CONFIG_IO_URING": "y", "CONFIG_UNKNOWN_GATE": "absent"}},
+            "interface_groups": {
+                g: [{"name": g, "upstream_source": "u", "status": "pending-test"}]
+                for g in gen.REQUIRED_INTERFACE_GROUPS
+            },
+        }
+        self.assertEqual(gen.validate_artifact(artifact, support), [])
 
     def test_validate_artifact_catches_invariants(self) -> None:
         base_support = {"applicability": {"target_architecture": "aarch64"}}
@@ -265,7 +310,13 @@ class TestLinuxAbiReference(unittest.TestCase):
                 {"nr": 1, "name": "a", "status": "verified", "rust_dispatch": "dispatched"},
                 {"nr": 1, "name": "b", "status": "pending-test", "rust_dispatch": "unmapped"},
             ],
-            "interface_groups": {"procfs": []},
+            "config_provenance": {"effective_config": {"CONFIG_IPV6": "y"}},
+            "interface_groups": {
+                "procfs": [],
+                "sockets_netlink": [
+                    {"name": "AF_INET6", "upstream_source": "net/ipv6/", "config_gate": "CONFIG_IPV6", "status": "reference-disabled"}
+                ],
+            },
         }
         errs = "\n".join(gen.validate_artifact(bad, base_support))
         self.assertIn("status_counts sum", errs)
@@ -273,6 +324,7 @@ class TestLinuxAbiReference(unittest.TestCase):
         self.assertIn("missing evidence", errs)
         self.assertIn("expected 'dispatched'", errs)
         self.assertIn("Missing required interface group 'sysfs'", errs)
+        self.assertIn("while CONFIG_IPV6=y", errs)
 
     def test_committed_support_and_baseline_valid(self) -> None:
         self.assertEqual(gen.DEFAULT_PROBE_C, REPO_ROOT / "tests" / "linux-abi-uapi-probe.c")
@@ -314,7 +366,7 @@ class TestLinuxAbiReference(unittest.TestCase):
                     "name": s["name"],
                     "native_entry": s["native_entry"],
                     "compat_entry": None,
-                    "reference_enosys": s["status"] == "reference-enosys",
+                    "reference_enosys": s["native_entry"] == "sys_ni_syscall",
                 }
                 for s in baseline["syscalls"]
             ]
@@ -327,11 +379,17 @@ class TestLinuxAbiReference(unittest.TestCase):
         )
         self.assertEqual(rederived["syscalls"], baseline["syscalls"])
         self.assertEqual(rederived["status_counts"], baseline["syscall_summary"]["status_counts"])
+        self.assertEqual(baseline["interface_groups"], support["interface_groups"])
+        self.assertEqual(baseline["applicability"], support["applicability"])
+        self.assertEqual(baseline["status_taxonomy"], support["status_taxonomy"])
 
         by_name = {s["name"]: s for s in baseline["syscalls"]}
         self.assertEqual(by_name["membarrier"]["status"], "reference-disabled")
         self.assertEqual(by_name["membarrier"]["config_gate"], "CONFIG_MEMBARRIER")
         self.assertEqual(by_name["membarrier"]["gate_source"], "kernel/sched/build_utility.c:96 (#ifdef CONFIG_MEMBARRIER)")
+        self.assertEqual(by_name["rseq_slice_yield"]["status"], "reference-disabled")
+        self.assertEqual(by_name["rseq_slice_yield"]["config_gate"], "CONFIG_RSEQ_SLICE_EXTENSION")
+        self.assertEqual(by_name["rseq_slice_yield"]["config_availability"], "disabled-absent")
         self.assertEqual(by_name["kexec_load"]["config_gate"], "CONFIG_KEXEC")
         self.assertEqual(by_name["kexec_load"]["config_availability"], "disabled-absent")
         self.assertEqual(by_name["kexec_file_load"]["config_gate"], "CONFIG_KEXEC_FILE")

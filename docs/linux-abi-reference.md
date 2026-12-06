@@ -51,15 +51,15 @@ and `arch/arm64/tools/syscall_64.tbl`:
 | `verified` (scoped) | 9 | `openat`, `read`, `write`, `fsync`, `pselect6`, `mount`, `umount2`, `pivot_root`, `swapon` |
 | `pending-test` | 101 | Dispatched in Rust kernel; tracked under `#77`–`#107`, `#139`–`#147` |
 | `rust-gap` | 80 | Missing, stubbed, or `-ENOSYS` in Rust kernel (includes `setns`/`unshare` whose entries are always built) |
-| `unreviewed` | 63 | Unmapped in Rust kernel and not yet assigned a curated gap rule |
-| `reference-disabled` | 73 | Gated off by `.config` with audited upstream `gate_source` (`CONFIG_IO_URING=n`, `CONFIG_AIO=n`, `CONFIG_SYSVIPC=n`, `CONFIG_POSIX_MQUEUE=n`, `CONFIG_BPF_SYSCALL=n`, `CONFIG_SECCOMP=n`, `CONFIG_INOTIFY_USER=n`, `CONFIG_FANOTIFY=n`, `CONFIG_MEMBARRIER=n`, `CONFIG_MULTIUSER=n`, `CONFIG_ADVISE_SYSCALLS=n`, `CONFIG_USERFAULTFD=n`, `CONFIG_SECRETMEM=n`, `CONFIG_KEXEC=absent`, `CONFIG_KEXEC_FILE=n`, `CONFIG_MODULES=n`, etc.) |
+| `unreviewed` | 62 | Unmapped in Rust kernel and not yet assigned a curated gap rule |
+| `reference-disabled` | 74 | Gated off by `.config` with audited upstream `gate_source` (`CONFIG_IO_URING=n`, `CONFIG_AIO=n`, `CONFIG_SYSVIPC=n`, `CONFIG_POSIX_MQUEUE=n`, `CONFIG_BPF_SYSCALL=n`, `CONFIG_SECCOMP=n`, `CONFIG_INOTIFY_USER=n`, `CONFIG_FANOTIFY=n`, `CONFIG_MEMBARRIER=n`, `CONFIG_RSEQ=n`, `CONFIG_RSEQ_SLICE_EXTENSION=absent`, `CONFIG_MULTIUSER=n`, `CONFIG_ADVISE_SYSCALLS=n`, `CONFIG_USERFAULTFD=n`, `CONFIG_SECRETMEM=n`, `CONFIG_KEXEC=absent`, `CONFIG_KEXEC_FILE=n`, `CONFIG_MODULES=n`, etc.) |
 | `reference-enosys` | 2 | `lookup_dcookie`, `nfsservctl` |
 
 ## Non-syscall UAPI groups
 
 | Group | Reference source | Status & tracking |
 | --- | --- | --- |
-| `procfs` | `fs/proc/`, `fs/proc_namespace.c` | `/proc/self/{mountinfo,root}` scoped-verified (`just smoke-rust-mounts`); `/proc/{cmdline,version,cpuinfo,meminfo,stat,uptime,swaps,vmstat}` `pending-test` (`#101`); `/proc/self/maps` & `/proc/<pid>/*` `rust-gap` (`#101`, `#143`) |
+| `procfs` | `fs/proc/`, `fs/proc_namespace.c` | `/proc/self/mountinfo` & `/proc/1/root` scoped-verified (`just smoke-rust-mounts`); `/proc/{cmdline,version,cpuinfo,meminfo,stat,uptime,swaps,vmstat}` `pending-test` (`#101`); `/proc/self/maps` & `/proc/<pid>/*` `rust-gap` (`#101`, `#143`) |
 | `sysfs` | `fs/sysfs/`, `drivers/base/`, `drivers/thermal/` | Minimal tree `pending-test` (`#101`, `#102`) |
 | `device_ioctls` | `drivers/tty/`, `drivers/video/fbdev/`, `drivers/input/evdev.c`, `drivers/watchdog/bcm2835_wdt.c` | `/dev/fb0` screeninfo + mmap scoped-verified (`just smoke-rust-gui`, `#70`, `#102`); TTY/PTY, evdev, watchdog, GPIO/I2C/SPI/VCHIQ `pending-test` (`#24`, `#79`, `#102`) |
 | `sockets_netlink` | `net/unix/af_unix.c`, `net/ipv4/af_inet.c`, `net/netlink/af_netlink.c` | `AF_UNIX` Wayland + `SCM_RIGHTS` scoped-verified (`just smoke-rust-gui`, `#25`, `#103`); `AF_INET` `pending-test` (`#38`, `#103`); `AF_NETLINK` `rust-gap` (`#103`); `AF_INET6` & `AF_PACKET` `reference-disabled` |
@@ -77,9 +77,11 @@ Each syscall record in [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/lin
 ## Regenerating and verifying the inventory
 
 By default, the generator reads the repository's `linux/` submodule and
-`build/linux-qemu/.config` and requires a clean `linux/` working tree whose
-`HEAD` matches the repository `linux` gitlink (`git ls-tree HEAD linux`), with
-the pinned `v7.3.7` tag fetched for byte-for-byte `--check`:
+[config/qemu-pi3.config](../config/qemu-pi3.config), resolves `.config`
+out-of-tree in a temporary directory via `make ARCH=arm64 KCONFIG_ALLCONFIG=...
+allnoconfig`, and requires a clean `linux/` working tree whose `HEAD` matches the
+repository `linux` gitlink (`git ls-tree HEAD linux`), with the pinned `v7.3.7`
+tag fetched for byte-for-byte `--check`:
 
 ```sh
 # host
@@ -88,13 +90,11 @@ just abi-reference-check
 ```
 
 When verifying from a linked worktree without populating a duplicate `linux/`
-checkout, override the read-only source and `.config` paths:
+checkout, override the read-only Linux source path:
 
 ```sh
 # host
-HATOS_LINUX_SRC=../hatos9-size/linux \
-HATOS_LINUX_CONFIG=../hatos9-size/build/linux-qemu/.config \
-just abi-reference-check
+HATOS_LINUX_SRC=../hatos9-size/linux just abi-reference-check
 ```
 
 - **AArch64 compiler selection**: On `x86_64` hosts, `aarch64-linux-gnu-gcc` is
@@ -102,15 +102,17 @@ just abi-reference-check
   selected. Override with `--cc` or `HATOS_ARM64_CC`.
 - **CI validation**: `just check-python` runs fixture-only unit tests in
   [tests/test_linux_abi_reference.py](../tests/test_linux_abi_reference.py) and
-  validates the committed baseline JSON without requiring `linux/`, `.config`,
-  `make`, or a cross-compiler.
+  validates the committed baseline JSON without requiring `linux/`, `make`, or
+  a cross-compiler.
 
 ## Release ABI delta review (Linux version bumps)
 
 When updating the `linux/` submodule to a new Linux release:
 
 1. Generate a candidate baseline with `--allow-head-mismatch` into a temporary
-   path (e.g. `build/abi-candidate.json`):
+   path (e.g. `build/abi-candidate.json`). The generator automatically resolves
+   [config/qemu-pi3.config](../config/qemu-pi3.config) out-of-tree against the
+   candidate `linux/` checkout before extracting UAPI headers and layouts:
 
    ```sh
    # host
@@ -134,5 +136,10 @@ When updating the `linux/` submodule to a new Linux release:
      `config/linux-abi-support.json` overrides/rules and tracking issues).
    - `uapi_layouts`, `uapi_constants`, and `vdso` symbol/version changes.
 4. Once `linux/` is pinned at the new commit and `config/linux-abi-support.json`
-   is updated, write the new baseline under `docs/baselines/` and verify with
-   `just abi-reference-check` and `just check-python`.
+   is updated, write the new baseline under `docs/baselines/`. If the versioned
+   filename changes (e.g. `linux-7.3.7-arm64-abi.json` -> `linux-7.4.0-arm64-abi.json`),
+   update all baseline path/count consumers:
+   - Default `--output` in [scripts/generate-linux-abi-reference.py](../scripts/generate-linux-abi-reference.py)
+   - Baseline path and expected native syscall count in [tests/test_linux_abi_reference.py](../tests/test_linux_abi_reference.py)
+   - Links and summary counts in [README.md](../README.md), [docs/testing.md](testing.md), [docs/commands.md](commands.md), and this guide
+   Then verify with `just abi-reference-check` and `just check-python`.

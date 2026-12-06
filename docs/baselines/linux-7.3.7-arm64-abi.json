@@ -23,6 +23,7 @@
       "CONFIG_ARM64": "y",
       "CONFIG_ARM64_4K_PAGES": "y",
       "CONFIG_AUDIT": "n",
+      "CONFIG_BCM2835_WDT": "y",
       "CONFIG_BINFMT_ELF": "y",
       "CONFIG_BPF": "y",
       "CONFIG_BPF_SYSCALL": "n",
@@ -66,6 +67,7 @@
       "CONFIG_PROC_FS": "y",
       "CONFIG_QUOTA": "n",
       "CONFIG_RSEQ": "n",
+      "CONFIG_RSEQ_SLICE_EXTENSION": "absent",
       "CONFIG_SECCOMP": "n",
       "CONFIG_SECRETMEM": "n",
       "CONFIG_SECURITY_LANDLOCK": "absent",
@@ -76,8 +78,10 @@
       "CONFIG_SYSFS": "y",
       "CONFIG_SYSVIPC": "n",
       "CONFIG_THERMAL": "y",
+      "CONFIG_THERMAL_HWMON": "y",
       "CONFIG_TIMERFD": "y",
       "CONFIG_TMPFS": "y",
+      "CONFIG_TTY": "y",
       "CONFIG_UNIX": "y",
       "CONFIG_UNIX98_PTYS": "y",
       "CONFIG_USERFAULTFD": "n",
@@ -172,10 +176,9 @@
         "upstream_source": "drivers/watchdog/bcm2835_wdt.c, include/uapi/linux/watchdog.h"
       },
       {
-        "config_gate": "CONFIG_I2C",
         "name": "GPIO / I2C / SPI / VCHIQ / MMAL device interfaces",
         "pi3_applicability": "Pi 3 B hardware peripherals (video MMAL/VCHIQ verified on Rust kernel)",
-        "qemu_applicability": "Rust kernel exposes /dev/{gpio,i2c,spi,vchiq}; Linux QEMU config disables I2C/SPI",
+        "qemu_applicability": "Rust kernel exposes /dev/gpiochip0, /dev/vchiq, and (when driver ready) /dev/i2c-1 and /dev/spidev0.0; Linux QEMU config disables I2C/SPI",
         "status": "pending-test",
         "tracking_issues": [
           102
@@ -238,7 +241,7 @@
           "scripts/smoke-rust-mounts.py",
           "just smoke-rust-mounts"
         ],
-        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/self/root",
+        "name": "/proc/mounts, /proc/self/mounts, /proc/self/mountinfo, /proc/self/exe, /proc/1/root",
         "pi3_applicability": "Rust kernel verified; Linux Pi untested",
         "qemu_applicability": "Both kernels",
         "status": "verified",
@@ -247,7 +250,7 @@
           107
         ],
         "upstream_source": "fs/proc_namespace.c, fs/proc/base.c",
-        "verified_scope": "/proc/self/mountinfo and /proc/self/root mount visibility during mount/pivot_root smoke in QEMU."
+        "verified_scope": "/proc/self/mountinfo and /proc/1/root mount visibility during mount/pivot_root smoke in QEMU."
       },
       {
         "config_gate": "CONFIG_PROC_FS",
@@ -400,10 +403,10 @@
     },
     "status_counts": {
       "pending-test": 101,
-      "reference-disabled": 73,
+      "reference-disabled": 74,
       "reference-enosys": 2,
       "rust-gap": 80,
-      "unreviewed": 63,
+      "unreviewed": 62,
       "verified": 9
     },
     "unassigned_count": 145,
@@ -1573,6 +1576,7 @@
       "abi": "common",
       "config_availability": "enabled",
       "config_gate": "CONFIG_SIGNALFD",
+      "gate_source": "fs/Makefile:27 (obj-$(CONFIG_SIGNALFD) += signalfd.o)",
       "name": "signalfd4",
       "native_entry": "sys_signalfd4",
       "nr": 74,
@@ -1738,6 +1742,7 @@
       "abi": "common",
       "config_availability": "enabled",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "name": "timerfd_create",
       "native_entry": "sys_timerfd_create",
       "nr": 85,
@@ -1752,6 +1757,7 @@
       "abi": "64",
       "config_availability": "enabled",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "name": "timerfd_settime",
       "native_entry": "sys_timerfd_settime",
       "nr": 86,
@@ -1766,6 +1772,7 @@
       "abi": "64",
       "config_availability": "enabled",
       "config_gate": "CONFIG_TIMERFD",
+      "gate_source": "fs/Makefile:28 (obj-$(CONFIG_TIMERFD) += timerfd.o)",
       "name": "timerfd_gettime",
       "native_entry": "sys_timerfd_gettime",
       "nr": 87,
@@ -4315,6 +4322,7 @@
       "abi": "common",
       "config_availability": "enabled",
       "config_gate": "CONFIG_MEMFD_CREATE",
+      "gate_source": "mm/Makefile:141 (obj-$(CONFIG_MEMFD_CREATE) += memfd.o)",
       "name": "memfd_create",
       "native_entry": "sys_memfd_create",
       "nr": 279,
@@ -5170,15 +5178,16 @@
     },
     {
       "abi": "common",
-      "config_availability": "unaudited",
+      "config_availability": "disabled-absent",
+      "config_gate": "CONFIG_RSEQ_SLICE_EXTENSION",
+      "gate_source": "kernel/rseq.c:812 (#ifdef CONFIG_RSEQ_SLICE_EXTENSION; init/Kconfig:2046 depends on RSEQ)",
       "name": "rseq_slice_yield",
       "native_entry": "sys_rseq_slice_yield",
       "nr": 471,
       "rust_dispatch": "unmapped",
-      "status": "unreviewed",
+      "status": "reference-disabled",
       "tracking_issues": [
-        105,
-        107
+        105
       ]
     },
     {
