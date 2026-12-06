@@ -2587,3 +2587,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Implemented `autoboot.rs` (`parse_bootdelay`, `slot_bootargs`, `slot_kernel_path`) using TDD, non-blocking PL011 `try_getc` + `CNTPCT_EL0` countdown (`wait_autoboot`), and the integrated `boot` / A/B selector (`exec_hatos_ab_boot`) in `main.rs`.
 - Added `--variant hatos-boot` to `scripts/install-pi3-sd.py` and unit-tested it in `tests/test_hatos_launch.py`.
 - Upgraded `scripts/smoke-hatos-boot.py` to a 128 MiB 3-partition MBR SD image (p1 FAT32, p2 Slot A, p3 Slot B). Verified in QEMU `raspi3b`: `boot` consumed trial Slot B into the Redundant MMC copy (`flags=2`), loaded Slot B, armed the 9000 ms BCM2837 watchdog, reset cleanly, reloaded `Some(Redundant) copy (flags=2)`, and automatically booted confirmed Slot A (`BOOTI-OK`).
+
+### 2026-12-06 — `hatos-boot` Phase 5 complete: FIT (`.itb`) parser, pure-Rust SHA-256, and `bootm`
+
+- Implemented `fit.rs` using TDD: zero-dependency, zero-`unsafe` FIPS 180-4 SHA-256 (verified against NIST vectors) and U-Boot FIT (`.itb`) parser (`verify_fit_image`) with constant-time `hash-1` SHA-256 verification.
+- Added `bootm <fit_addr> [config]` to `cmd.rs` and `main.rs`, verifying SHA-256 before copying the kernel to its load address and handing off via `booti`.
+- Extended `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to compile real `kernel.itb` and 1-bit-tampered `tampered.itb` FIT images with `dtc`: verified QEMU rejects `tampered.itb` (`HashMismatch`) and boots `kernel.itb` (`bootm: FIT sha256 verified` -> `BOOTI-OK`).

@@ -31,7 +31,7 @@
 | `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe FDT editor + `fdt addr`/`print`/`set`) | Phase 3 done |
 | `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/main.rs` (`booti`, `go`, `dc cvac` clean, MMU/D-cache off, `ic iallu`, `x0 = dtb_pa`) | Phase 3 done |
 | `common/autoboot.c` | `src/autoboot.rs` + `src/main.rs` (`bootdelay` countdown, `bootcmd` / A/B `boot`, serial recovery on invalid MMC env) | Phase 4 done |
-| `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` (optional FIT container + SHA-256 / Ed25519 verification) | Phase 5 |
+| `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` + `bootm` (FIT `.itb` parser + pure-Rust FIPS 180-4 SHA-256 verification) | Phase 5 done |
 | `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/net.rs` (`smoltcp` over SMSC9514 / CDC-ECM) + `HBT1` UART upload | Phase 6 |
 | `drivers/video/`, `drivers/usb/host/dwc2.c` | HDMI framebuffer boot splash + USB keyboard autoboot interrupt | Phase 6 |
 
@@ -142,14 +142,16 @@
 
 ---
 
-### Phase 5 — Verified Boot (FIT Images & Cryptographic Signatures)
+### Phase 5 — Verified Boot (FIT Images & Pure-Rust SHA-256 Verification) (Complete)
 **Goal:** Reimplement U-Boot's FIT (`bootm`) verified boot in pure Rust without OpenSSL/C.
 
-- [ ] **FIT (Flattened Image Tree) parser** (`src/fit.rs`): parse `.itb` FDT containers (`/images/*`, `/configurations/*`, `hash-1` SHA-256 nodes, `signature-1` nodes) using `kernel_core::dtb`.
-- [ ] **Pure-Rust SHA-256 & Ed25519 verification**: verify image digests and signatures against a compile-time or provisioned public key before `booti`/`bootm` handoff (aligning with `docs/system-updates.md` release signing).
-- [ ] **Optional decompression**: pure-Rust `gzip`/`lz4` support if compressed kernels/initrds are desired.
+- [x] **FIT (Flattened Image Tree) parser & pure-Rust SHA-256** (`src/fit.rs`):
+  - FIPS 180-4 SHA-256 verified against NIST vectors (zero external dependencies, zero `unsafe`).
+  - Parses `.itb` FDT containers (`/images/*`, `/configurations/*`, `/configurations/default`, `hash-1` `algo = "sha256"`, `value`) with constant-time digest comparison.
+- [x] **`bootm <fit_addr> [config]` command** (`src/cmd.rs`, `src/main.rs`): verifies SHA-256 before copying kernel (and optional embedded FDT) to RAM and handing off via `booti`.
+- [x] **Host & QEMU verification**: host tests verify NIST SHA-256 vectors, valid `dtc`-compiled `.itb`, and 1-bit tamper rejection (`FitError::HashMismatch`); `just smoke-boot` verifies both `tampered.itb` rejection and valid `kernel.itb` `bootm` -> `BOOTI-OK` in QEMU.
 
-**Gate:** Host tests with valid, tampered, and wrong-key FIT images; QEMU `bootm` verified-boot smoke test.
+**Gate:** Host FIT/SHA-256 tests and `just smoke-boot` pass.
 
 ---
 

@@ -47,6 +47,7 @@ mod bare_metal {
         },
         env::EnvStore,
         fdt_edit::FdtEditor,
+        fit::verify_fit_image,
         fs::{
             is_valid_load_range, list_partitions, parse_load_args, read_ext4_file, read_fat_file,
         },
@@ -1061,6 +1062,82 @@ mod bare_metal {
         exec_booti(ctx, &[&k_str, "-", &fdt_str]);
     }
 
+    fn exec_bootm(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        if args.is_empty() || args.len() > 2 {
+            let _ = writeln!(ctx.uart, "usage: bootm <fit_addr> [config]");
+            return;
+        }
+        let Some(fit_addr) = parse_hex_or_dec(args[0]) else {
+            let _ = writeln!(ctx.uart, "bootm: invalid FIT address");
+            return;
+        };
+        if !is_valid_load_range(fit_addr, 40) {
+            let _ = writeln!(ctx.uart, "bootm: FIT address out of bounds");
+            return;
+        }
+        let ptr = usize::try_from(fit_addr).unwrap_or(0) as *const u8;
+        // SAFETY: `fit_addr..fit_addr+8` is validated inside identity-mapped RAM.
+        let hdr = unsafe { core::slice::from_raw_parts(ptr, 8) };
+        let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let total = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if magic != 0xd00d_feed
+            || !(64..=0x0300_0000).contains(&total)
+            || !is_valid_load_range(fit_addr, total as u64)
+        {
+            let _ = writeln!(ctx.uart, "bootm: invalid FIT header at {fit_addr:#x}");
+            return;
+        }
+        // SAFETY: `fit_addr..fit_addr+total` is validated inside usable RAM.
+        let blob = unsafe { core::slice::from_raw_parts(ptr, total) };
+        let cfg = args.get(1).copied();
+        let verified = match verify_fit_image(blob, cfg, true) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = writeln!(ctx.uart, "bootm: FIT verification failed: {err:?}");
+                return;
+            }
+        };
+
+        let load_addr = verified.kernel_load.unwrap_or_else(|| {
+            ctx.env_state
+                .env
+                .get("kernel_addr_r")
+                .and_then(parse_hex_or_dec)
+                .unwrap_or(0x0008_0000)
+        });
+        if !is_valid_load_range(load_addr, verified.kernel_data.len() as u64) {
+            let _ = writeln!(ctx.uart, "bootm: kernel load range out of bounds");
+            return;
+        }
+        let dst_ptr = usize::try_from(load_addr).unwrap_or(0) as *mut u8;
+        // SAFETY: `load_addr..load_addr+len` is validated within usable RAM outside `hatos-boot`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                verified.kernel_data.as_ptr(),
+                dst_ptr,
+                verified.kernel_data.len(),
+            );
+        }
+
+        if let Some(fdt_bytes) = &verified.fdt_data
+            && !write_fdt_blob(ctx.dtb_pa, fdt_bytes)
+        {
+            let _ = writeln!(ctx.uart, "bootm: failed installing FIT DTB");
+            return;
+        }
+
+        let hex_size = format!("{:x}", verified.kernel_data.len());
+        let _ = ctx.env_state.env.set("filesize", &hex_size);
+        let _ = writeln!(
+            ctx.uart,
+            "bootm: FIT sha256 verified ({} bytes -> {load_addr:#010x})",
+            verified.kernel_data.len()
+        );
+        let k_str = format!("{load_addr:#010x}");
+        let fdt_str = format!("{:#010x}", ctx.dtb_pa);
+        exec_booti(ctx, &[&k_str, "-", &fdt_str]);
+    }
+
     fn exec_boot(ctx: &mut BootCtx<'_>, depth: usize) {
         if let Some(cmd) = ctx
             .env_state
@@ -1244,6 +1321,7 @@ mod bare_metal {
                     BuiltinCmd::Run,
                     BuiltinCmd::Boot,
                     BuiltinCmd::Booti,
+                    BuiltinCmd::Bootm,
                     BuiltinCmd::Go,
                     BuiltinCmd::Wdt,
                     BuiltinCmd::Mmc,
@@ -1288,6 +1366,7 @@ mod bare_metal {
             Some(BuiltinCmd::Run) => exec_run(ctx, &args[1..count], depth),
             Some(BuiltinCmd::Boot) => exec_boot(ctx, depth),
             Some(BuiltinCmd::Booti) => exec_booti(ctx, &args[1..count]),
+            Some(BuiltinCmd::Bootm) => exec_bootm(ctx, &args[1..count]),
             Some(BuiltinCmd::Go) => exec_go(ctx, &args[1..count]),
             Some(BuiltinCmd::Fdt) => exec_fdt(ctx, &args[1..count]),
             Some(BuiltinCmd::Wdt) => exec_wdt(ctx, &args[1..count]),

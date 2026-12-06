@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Boot hatos-boot on QEMU raspi3b and verify Phases 1-4 (EL1, MMU, SDHOST, MBR, ext4load, redundant saveenv, fdt, A/B trial consumption, watchdog fallback, autoboot, booti)."""
+import hashlib
 import os
 import selectors
 import shutil
@@ -55,8 +56,43 @@ def make_ext4_slot(root_dir: Path, out_img: Path) -> bytes:
     return out_img.read_bytes()
 
 
+def make_fit_itb(kernel_bytes: bytes, out_itb: Path) -> bytes:
+    digest = hashlib.sha256(kernel_bytes).digest()
+    k_hex = " ".join(f"{b:02x}" for b in kernel_bytes)
+    h_hex = " ".join(f"{b:02x}" for b in digest)
+    its = (
+        "/dts-v1/;\n"
+        "/ {\n"
+        '    description = "HATOS smoke FIT";\n'
+        "    #address-cells = <1>;\n"
+        "    images {\n"
+        "        kernel-1 {\n"
+        f"            data = [{k_hex}];\n"
+        '            type = "kernel";\n'
+        '            arch = "arm64";\n'
+        "            load = <0x00080000>;\n"
+        "            hash-1 {\n"
+        '                algo = "sha256";\n'
+        f"                value = [{h_hex}];\n"
+        "            };\n"
+        "        };\n"
+        "    };\n"
+        "    configurations {\n"
+        '        default = "conf-1";\n'
+        "        conf-1 {\n"
+        '            kernel = "kernel-1";\n'
+        "        };\n"
+        "    };\n"
+        "};\n"
+    )
+    its_path = out_itb.with_suffix(".its")
+    its_path.write_text(its, encoding="utf-8")
+    subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", str(out_itb), str(its_path)], check=True)
+    return out_itb.read_bytes()
+
+
 def build_disposable_sd_image() -> None:
-    """Build a 128 MiB raw MBR SD image with p1=FAT32, p2=ext4 (slot A), p3=ext4 (slot B)."""
+    """Build a 128 MiB raw MBR SD image with p1=FAT32, p2=ext4 (slot A + FIT), p3=ext4 (slot B)."""
     if STAGING_DIR.exists():
         shutil.rmtree(STAGING_DIR)
     slot_a_root = STAGING_DIR / "slot-a"
@@ -68,6 +104,13 @@ def build_disposable_sd_image() -> None:
     (slot_a_root / "boot" / "payload.bin").write_bytes(b"\xef\xbe\xad\xdeHATOS-EXT4-OK")
     (slot_a_root / "boot" / "Image").write_bytes(TEST_KERNEL_IMAGE)
     (slot_b_root / "boot" / "Image").write_bytes(TEST_KERNEL_IMAGE)
+
+    valid_itb = make_fit_itb(TEST_KERNEL_IMAGE, STAGING_DIR / "kernel.itb")
+    (slot_a_root / "boot" / "kernel.itb").write_bytes(valid_itb)
+    tampered = bytearray(valid_itb)
+    pos = tampered.find(TEST_KERNEL_IMAGE)
+    tampered[pos + 8] ^= 0x01
+    (slot_a_root / "boot" / "tampered.itb").write_bytes(bytes(tampered))
 
     p1_path = STAGING_DIR / "p1.vfat"
     with p1_path.open("wb") as f:
@@ -142,6 +185,8 @@ boot1_cmds = (
     b"ext4load mmc 0:2 0x00200000 /boot/payload.bin\n"
     b"md.l 0x00200000 1\n"
     b"printenv filesize\n"
+    b"ext4load mmc 0:2 0x01000000 /boot/tampered.itb\n"
+    b"bootm 0x01000000\n"
     b"fdt set /chosen bootargs 'console=ttyAMA0,115200 hatos.root=LABEL=hatos-root-b'\n"
     b"fdt print /chosen bootargs\n"
     b"setenv hatos_confirmed_slot a\n"
@@ -163,6 +208,7 @@ required = [
     b"17 bytes read (0x200000)",
     b"00200000: deadbeef",
     b"filesize=11",
+    b"bootm: FIT verification failed: HashMismatch",
     b'/chosen/bootargs = "console=ttyAMA0,115200 hatos.root=LABEL=hatos-root-b"',
     b"saveenv: wrote Primary copy (flags=1)",
     b"boot: trial slot b consumed (saved Some(Redundant) copy, flags=2)",
@@ -192,12 +238,9 @@ try:
             if sent_boot1 and log.count(BANNER) >= 2 and all(token in log for token in required):
                 passed = True
                 Path("build/hatos-boot-smoke.log").write_bytes(log)
-                print(
-                    "PASS: hatos-boot Phases 1-4 verified in QEMU "
-                    "(EL1, MMU, SDHOST, MBR, ext4load, fdt, A/B trial consumption, wdt fallback, autoboot, booti)"
-                )
-                raise SystemExit(0)
-    raise RuntimeError("hatos-boot smoke test timed out")
+                break
+    if not passed:
+        raise RuntimeError("hatos-boot A/B smoke test timed out")
 finally:
     p.terminate()
     try:
@@ -208,3 +251,61 @@ finally:
     Path("build/hatos-boot-smoke.log").write_bytes(log)
     if not passed:
         print(log.decode(errors="replace")[-6000:])
+
+# Second quick QEMU pass: boot a valid SHA-256-verified FIT (.itb) image via `bootm`.
+# Zero out MMC env copies first so hatos-boot enters the prompt directly.
+with SD_IMG.open("r+b") as img:
+    img.seek(0x20000)
+    img.write(b"\x00" * 16384)
+    img.seek(0x80000)
+    img.write(b"\x00" * 16384)
+
+p2 = subprocess.Popen(
+    args,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.STDOUT,
+)
+s2 = selectors.DefaultSelector()
+s2.register(p2.stdout, selectors.EVENT_READ)
+fit_log = b""
+fit_sent = False
+fit_passed = False
+fit_required = [
+    b"bootm: FIT sha256 verified (130 bytes -> 0x00080000)",
+    b"Starting kernel at 0x00080000",
+    b"BOOTI-OK",
+]
+
+try:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        for key, _ in s2.select(0.25):
+            chunk = os.read(key.fileobj.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("QEMU exited before FIT bootm verification completed")
+            fit_log += chunk
+            if not fit_sent and PROMPT in fit_log:
+                p2.stdin.write(
+                    b"ext4load mmc 0:2 0x01000000 /boot/kernel.itb\n"
+                    b"bootm 0x01000000\n"
+                )
+                p2.stdin.flush()
+                fit_sent = True
+            if fit_sent and all(token in fit_log for token in fit_required):
+                fit_passed = True
+                print(
+                    "PASS: hatos-boot Phases 1-5 verified in QEMU "
+                    "(EL1, MMU, SDHOST, MBR, ext4load, fdt, A/B wdt rollback, FIT sha256 bootm)"
+                )
+                raise SystemExit(0)
+    raise RuntimeError("hatos-boot FIT bootm smoke test timed out")
+finally:
+    p2.terminate()
+    try:
+        p2.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p2.kill()
+        p2.wait()
+    if not fit_passed:
+        print(fit_log.decode(errors="replace")[-6000:])
