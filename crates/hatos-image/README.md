@@ -191,14 +191,20 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   preparation succeed) on an update, `--reset`, or fresh publication over an
   abandoned backup, `build` durably retires any finished `<image>.pre-fsck`
   under its own `ImageLock` (with `O_NOFOLLOW`, regular-file and non-alias
-  checks, and—for fresh creates—re-verifying target absence under the sibling
-  lock so it never retires through a dangling symlink or after a competing
-  target appears before retirement) via atomic `renameat2` `RENAME_NOREPLACE` +
-  `fsync_dir` to a unique `<image>.pre-fsck.retired-<pid>-<6hex>` (or bounded
+  checks, and—for fresh creates—pinning the canonical parent directory checked
+  at preflight, publishing through that same checked canonical target, refusing
+  if a parent symlink retargets mid-build, and returning `AlreadyExists`
+  immediately if a competitor or dangling symlink is seen before or inside the
+  backup lock) by flushing the locked backup file (`fsync`) and calling atomic
+  `renameat2` `RENAME_NOREPLACE` + `fsync_dir` to a unique
+  `<image>.pre-fsck.retired-<pid>-<6hex>` (or bounded
   hidden `.hatos-retired-<16hex>-<pid>-<6hex>` when the primary name would
   exceed `NAME_MAX`). If the host lacks `renameat2` `RENAME_NOREPLACE`,
   retirement fails closed before publishing or mutating the target image (no
-  unsafe `link`/`unlink` fallback). An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as
+  unsafe `link`/`unlink` fallback). `.pre-fsck` must be openable read-write for
+  its exclusive `F_OFD_SETLK` write lock; a read-only `.pre-fsck` is refused
+  with a path-specific `PermissionDenied` error without mutating the image.
+  An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as
   absent (with parent `fsync_dir`) only when the `.pre-fsck` basename itself
   exceeds `NAME_MAX` (255 bytes; image basename >= 247 bytes), while path-level
   `ENAMETOOLONG` propagates as an error; `ENOENT` is likewise treated as absent
@@ -208,10 +214,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   check can still leave the abandoned backup retired while preserving both the
   competing image and the retired backup bytes. Non-regular, aliased, or locked
   `.pre-fsck` paths are refused without mutating the image (and `fsck
-  --rollback` reuses the same `O_NOFOLLOW` regular-file and non-image-alias
-  checks under the lock), failed preflight/prep leaves `.pre-fsck` intact and
-  rollable, prior backup bytes are preserved, and unrelated paths are never
-  clobbered.
+  --rollback` reuses the same `O_NOFOLLOW` regular-file, read-write lock, and
+  non-image-alias checks under the lock), failed preflight/prep leaves
+  `.pre-fsck` intact and rollable, prior backup bytes are preserved, and
+  unrelated paths are never clobbered.
   The link is named after the image file itself, so a symlink operand is
   resolved to its target first, and an existing image with more than one hard
   link is refused (from another name its links cannot be found). Updating an

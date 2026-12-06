@@ -1248,6 +1248,16 @@ pub(crate) fn open_and_lock_pre_fsck(
             return Ok(None);
         }
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(non_regular()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "HATOS image {} refused: rollback {} cannot be opened read-write for its exclusive lock ({e}); make it writable or move it aside first",
+                    canonical_image.display(),
+                    pre_fsck.display()
+                ),
+            ));
+        }
         Err(e) => return Err(e),
     };
     let pre_meta = pre_file.metadata()?;

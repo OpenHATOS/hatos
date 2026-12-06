@@ -200,19 +200,22 @@ pub(crate) fn open_locked_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let parent = parent_dir(image);
+    let parent = fs::canonicalize(parent_dir(image))?;
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(image.file_name().unwrap_or_default());
     prefix.push(format!(".new-{}-", std::process::id()));
     let (file, private) = tempfile::Builder::new()
         .prefix(&prefix)
         .rand_bytes(PRIVATE_NEW_RAND_LEN)
-        .tempfile_in(parent)?
+        .tempfile_in(&parent)?
         .keep()
         .map_err(|e| e.error)?;
+    let canonical_target = image
+        .file_name()
+        .map_or_else(|| image.to_path_buf(), |name| parent.join(name));
     after_create();
     match lock_open_file(file, &private) {
-        Ok(lock) => Ok((lock, Some(image.to_path_buf()))),
+        Ok(lock) => Ok((lock, Some(canonical_target))),
         Err(e) => {
             let _ = fs::remove_file(&private);
             Err(e)
@@ -397,6 +400,16 @@ pub(crate) fn remove_stale_private_builds_with(
     Ok(())
 }
 
+fn created_meanwhile(image: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
+            image.display()
+        ),
+    )
+}
+
 /// Publish a completed private image at `image`; never replaces a file that
 /// appeared there meanwhile.
 ///
@@ -411,13 +424,7 @@ pub(crate) fn publish_new(
     match ops.link(lock.path(), image) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
-                    image.display()
-                ),
-            ));
+            return Err(created_meanwhile(image));
         }
         Err(e) => return Err(e),
     }
@@ -455,9 +462,16 @@ pub(crate) fn refuse_pending_repair(
     image: &Path,
     lock: &ImageLock,
     created: bool,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let real = if created {
-        canonical_created_target(image)?
+        let target_canonical = canonical_created_target(image)?;
+        if parent_dir(lock.path()) != parent_dir(&target_canonical) {
+            return Err(io::Error::other(format!(
+                "HATOS image {} parent directory changed while locking; retry",
+                image.display()
+            )));
+        }
+        target_canonical
     } else {
         resolved_image(image, lock)?
     };
@@ -491,7 +505,7 @@ pub(crate) fn refuse_pending_repair(
             image.display()
         )));
     }
-    Ok(())
+    Ok(real)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -543,11 +557,13 @@ pub(crate) fn retire_pre_fsck(
 
     if let Some(target) = must_be_absent {
         match fs::symlink_metadata(target) {
-            Ok(_) => return Ok(None),
+            Ok(_) => return Err(created_meanwhile(target)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
+
+    ops.fsync_file(pre_lock.file())?;
 
     let pid = std::process::id();
     let mut retired = None;
@@ -607,20 +623,26 @@ fn with_image<O: PublishFs>(
 ) -> io::Result<Outcome> {
     let (lock, publish_to) = open_locked(image)?;
     let created = publish_to.is_some();
-    let result = refuse_pending_repair(image, &lock, created)
-        .and_then(|()| body(&lock, created, ops))
-        .and_then(|outcome| {
-            if let Some(target) = &publish_to {
+    let result = refuse_pending_repair(publish_to.as_deref().unwrap_or(image), &lock, created)
+        .and_then(|_| {
+            let outcome = body(&lock, created, ops)?;
+            if let Some(initial_canonical) = &publish_to {
                 before_publish();
-                let _retired = if fs::symlink_metadata(target)
-                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                {
-                    let canonical = canonical_created_target(target)?;
-                    retire_pre_fsck(&canonical, &lock, Some(target), ops)?
-                } else {
-                    None
-                };
-                publish_new(&lock, target, ops)?;
+                let current_canonical = canonical_created_target(image)?;
+                if current_canonical != *initial_canonical {
+                    return Err(io::Error::other(format!(
+                        "HATOS image {} parent directory changed while building; retry",
+                        image.display()
+                    )));
+                }
+                match fs::symlink_metadata(initial_canonical) {
+                    Ok(_) => return Err(created_meanwhile(initial_canonical)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let _retired =
+                    retire_pre_fsck(initial_canonical, &lock, Some(initial_canonical), ops)?;
+                publish_new(&lock, initial_canonical, ops)?;
             }
             Ok(outcome)
         });
