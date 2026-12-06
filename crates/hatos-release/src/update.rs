@@ -148,6 +148,7 @@ pub fn stage(
     let (mut boot, mut env_dev) = load_env(host)?;
 
     let mut planned = boot.env.clone();
+    state::check_not_downgrade(&planned, manifest.generation)?;
     let target = state::begin_stage(&mut planned, running)?;
     if target == running {
         return Err(Error::Refused("refusing to write the running slot".into()));
@@ -208,6 +209,7 @@ pub fn stage(
     }
 
     state::finish_stage(&mut boot.env, &hex::encode(&digest))?;
+    state::record_generation(&mut boot.env, target, manifest.generation)?;
     boot.save(&mut *env_dev)?;
     Ok(Staged {
         slot: target,
@@ -463,6 +465,44 @@ mod tests {
             );
             assert_eq!(env.get(state::KEY_CONFIRMED), Some("a"));
             assert!(host.slot(Slot::B).borrow().syncs >= 2);
+        }
+    }
+
+    #[test]
+    fn stage_refuses_a_release_older_than_the_confirmed_one() {
+        let img = image(200 * 1024, 3);
+        for (installed, offered, allowed) in [(10, 9, false), (9, 9, true), (9, 10, true)] {
+            let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
+            {
+                let mut boot = host.env();
+                boot.env
+                    .set("hatos_release_gen_a", &installed.to_string())
+                    .unwrap();
+                let mut dev = host.open_bootenv().unwrap();
+                boot.save(&mut *dev).unwrap();
+            }
+            let b_before = snapshot(&host, Slot::B);
+            let result = stage(
+                &mut host,
+                &trusted(),
+                Cursor::new(bundle_of(&img, false, |p| p.generation = offered)),
+            );
+            if allowed {
+                result.unwrap();
+                let env = host.env().env;
+                assert_eq!(
+                    env.get("hatos_release_gen_b"),
+                    Some(offered.to_string().as_str())
+                );
+            } else {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(err, Error::Refused(ref m) if m.contains("older")),
+                    "{err}"
+                );
+                assert_eq!(snapshot(&host, Slot::B), b_before, "slot untouched");
+                assert!(host.opened_for_write.is_empty(), "no slot was opened");
+            }
         }
     }
 

@@ -251,8 +251,7 @@ mod tests {
         )
         .unwrap();
         assert!(!d.join("rel.hrel.partial").exists());
-        let public =
-            parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
+        let public = parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
         let sparse_len = fs::metadata(d.join("rel.hrel")).unwrap().len();
         let bundle =
             VerifiedBundle::open(File::open(d.join("rel.hrel")).unwrap(), &public).unwrap();

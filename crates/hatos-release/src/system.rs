@@ -110,7 +110,11 @@ impl Paths {
     /// The lock file cannot be created, or another update holds the lock.
     pub fn lock(&self) -> io::Result<Box<dyn Any>> {
         for _ in 0..2 {
-            match OpenOptions::new().create_new(true).write(true).open(&self.lock) {
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&self.lock)
+            {
                 Ok(mut file) => {
                     file.write_all(std::process::id().to_string().as_bytes())?;
                     return Ok(Box::new(LockGuard(self.lock.clone())));
@@ -129,7 +133,10 @@ impl Paths {
                 Err(e) => return Err(e),
             }
         }
-        Err(io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress"))
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another update is in progress",
+        ))
     }
 
     /// Disarm the watchdog by writing `V`.

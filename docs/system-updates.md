@@ -220,9 +220,13 @@ torn write; a tear in the zero tail is indistinguishable from a complete one.
 - The lock file lives on the data partition, so staging fails when `/data` is
   not mounted.
 - The dev signing key is protected only by its file mode. There is no
-  revocation, and the device does not yet compare the signed `generation`
-  against the running release, so a downgrade to an older signed release is
-  not refused.
+  revocation.
+- `stage` refuses a release whose signed `generation` is lower than the one
+  recorded for the confirmed slot (`hatos_release_gen_a` and
+  `hatos_release_gen_b` in the boot environment); an equal generation is
+  accepted. A card provisioned before this check has no recorded generation,
+  so its first release is not compared. An explicit `rollback` to the other
+  slot is not a downgrade check.
 
 ## Kernel interfaces for the update tooling
 

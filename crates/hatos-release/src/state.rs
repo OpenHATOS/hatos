@@ -187,6 +187,46 @@ pub fn begin_stage(env: &mut EnvStore, running: Slot) -> Result<Slot, Error> {
     Ok(target)
 }
 
+/// Environment key holding the release generation installed in `slot`.
+const fn generation_key(slot: Slot) -> &'static str {
+    match slot {
+        Slot::A => "hatos_release_gen_a",
+        Slot::B => "hatos_release_gen_b",
+    }
+}
+
+/// Refuse a release whose signed generation is older than the confirmed slot's.
+///
+/// A slot with no recorded generation (a card provisioned before this check)
+/// accepts any release.
+///
+/// # Errors
+/// [`Error::Refused`] for a downgrade.
+pub fn check_not_downgrade(env: &EnvStore, generation: u64) -> Result<(), Error> {
+    let confirmed = env
+        .get(KEY_CONFIRMED)
+        .and_then(Slot::parse)
+        .unwrap_or(Slot::A);
+    match env
+        .get(generation_key(confirmed))
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        Some(current) if generation < current => Err(Error::Refused(format!(
+            "release generation {generation} is older than the confirmed release \
+             (generation {current}); downgrades are refused"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Record the generation installed in `slot`.
+///
+/// # Errors
+/// The environment cannot hold the key.
+pub fn record_generation(env: &mut EnvStore, slot: Slot, generation: u64) -> Result<(), Error> {
+    Ok(set(env, generation_key(slot), &generation.to_string())?)
+}
+
 /// Record a verified staged image.
 ///
 /// # Errors
