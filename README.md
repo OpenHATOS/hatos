@@ -405,7 +405,6 @@ Start at the [documentation wiki](docs/README.md).
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
-| Engineering journal | [Worklog](worklog.md) |
 
 ## 🤝 Contributing
 
