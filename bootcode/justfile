@@ -1,0 +1,28 @@
+# HATOS open bootcode — build and check recipes.
+#
+# The VPU stage-1 image needs the VC4 toolchain on PATH:
+#   . ../build/tools/vc4-env.sh
+# The Rust tooling only needs the pinned workspace toolchain.
+
+# Build the VPU stage-1 skeleton into build/bootcode.bin.
+build:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v vc4-elf-gcc >/dev/null || { echo "vc4-elf-gcc not on PATH; source build/tools/vc4-env.sh" >&2; exit 1; }
+    mkdir -p build
+    cargo run --locked --quiet -p hatos-bootcode -- regs --c-header > vc4/regs.h
+    vc4-elf-gcc -O2 -ffreestanding -nostdlib -T vc4/linker.ld vc4/start.S vc4/main.c -o build/bootcode.elf
+    vc4-elf-objcopy -O binary build/bootcode.elf build/bootcode.bin
+    vc4-elf-objdump -f -h build/bootcode.elf
+    echo "built build/bootcode.bin (raw VPU stage-1 skeleton)"
+
+# Format, lint, test and document the Rust tooling.
+check:
+    cargo fmt --check
+    cargo clippy --all-targets --locked -- -D warnings
+    cargo test --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+clean:
+    cargo clean
+    rm -rf build

@@ -290,6 +290,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | --- | --- |
 | `kernel/` | Default bare-metal AArch64 Linux-ABI Rust kernel (`hatos-kernel`, `kernel-core`, `hatos-uartboot`): 4-core SMP, CoW `fork`, `mremap`, partition-backed swap and OOM handling, POSIX UID/GID/capabilities, VFS, `AF_UNIX`/`SCM_RIGHTS`, `smoltcp` IPv4/DHCPv4, DWC2 USB (Boot/non-Boot HID, SMSC9514/CDC-ECM Ethernet, BBB MSC `/dev/sda`, UAC1 audio), CYW43438 Wi-Fi & BT HCI (`/dev/hci0`), PWM+DMA & VCHIQ HDMI audio, thermal throttling, GPIO/I2C/SPI (`/dev/{gpiochip0,i2c-1,spidev0.0}`), SDHOST block devices, journaled ext4, and legacy FAT32/ext2 `/data`, VideoCore IV VCHIQ/MMAL + V3D QPU & CSI camera |
 | `linux/` | Pinned upstream Linux v7.3.7 submodule kept clean as an instant fallback (`HATOS_KERNEL=linux`) |
+| `bootcode/` | Open Raspberry Pi 3 B boot firmware (in progress): a VideoCore IV VPU stage-1 built with `vc4-elf-gcc`, plus Rust host tooling (`hatos-bootcode`) for the register map and image layout. See [bootcode/README.md](bootcode/README.md) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
 | `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
@@ -386,6 +387,7 @@ Start at the [documentation wiki](docs/README.md).
 | Change the GUI | [GUI and Wayland](docs/gui-wayland.md) |
 | Manage system services | [Services and targets](docs/services.md) |
 | Kernel & Pi 3 B build | [Kernel build](docs/kernel-build.md) |
+| Open boot firmware | [bootcode/README.md](bootcode/README.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |

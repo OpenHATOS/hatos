@@ -2417,3 +2417,136 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - SonarCloud reported 85.7% coverage on new lines and flagged three smoke-script patterns. Boot now uses fixed recipe arguments and canonical kernel names. The repair fixture's saved file contains a public marker. The file-specific temporary-path exception covers a lookup in the guest mount table.
 - Both kernels passed the three damaged-data cases after the command changes. A separate Linux hard stop preserved an fsynced copy of the guest fstab through every persistent bind. The rebuild kept the pending journal, and the final `e2fsck -fn` returned 0.
 - The first power-cut probe found that `/bin/sync` was absent from the guest. Enabled the existing uutils sync feature for the installed root and the recovery archive. Both kernels ran it in the recovery console during all three malformed-root boots. Linux still passed both serial-disabled recovery cases. `just check` and `just check-no-c` passed.
+
+### 2026-12-04 — Pi 3 boot firmware capture and a VideoCore IV analysis toolchain
+
+- Saved the bench card's Broadcom boot chain (`bootcode.bin`, `start.elf`,
+  `fixup.dat`, `bcm2710-rpi-3-b.dtb`, `overlays/disable-bt.dtbo`) into
+  `build/pi3-firmware/` (gitignored; SHA-256 recorded). Goal: understand the
+  closed firmware well enough to build an open replacement.
+- Installed the host analysis set: `binutils-arm-linux-gnu`,
+  `gcc-arm-linux-gnu`, `arm-none-eabi-{gcc,binutils,newlib}`, `qemu-system-arm`,
+  `dt-schema` (provides `dt-validate`), `llvm`/`lldb`, `rizin`/`iaito`/`imhex`,
+  `python3-{pyelftools,capstone,unicorn}`, `srecord`, `gdisk`, `uboot-tools`,
+  `socat`/`minicom`/`screen`, `openocd`, and `compat-guile18` (Guile 1.8, needed
+  by the CGEN-based VC4 binutils). `protobuf-compiler` was skipped: it conflicts
+  with the installed `protobuf3-compiler` and no tool here needs it.
+- Built the redox-rpi pinned VC4 toolchain (`build/tools/vc4-toolchain`, pinned
+  by `toolchain.lock`): `vc4-elf-objdump/readelf/as/nm/ld/objcopy` (binutils
+  2.23.51) and `vc4-elf-gcc`/`g++` 6.2.1, plus `vc4emul` (VPU simulator, the
+  resim fork) and `vc4-tcc`. Also built the videocoreiv `tinyasm` samples and
+  `vc4asm`/`vc4dis` (QPU). `build/tools/vc4-env.sh` puts them on `PATH`.
+- Build workarounds: GCC 6.2.1's `contrib/download_prerequisites` uses dead
+  `ftp://` URLs (patched to `https://`); its bundled GMP 4.3.2 will not configure
+  on glibc 2.4x, so GCC is pointed at the system gmp/mpfr/mpc
+  (`--with-*-include=/usr/include --with-*-lib=/usr/lib64`); `vc4asm` needs
+  `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` for CMake 4.x.
+- End-to-end check: `vc4-elf-gcc hello.c -T vc4-sim.ld` then
+  `vc4-elf-objcopy -O binary` then `vc4emul` printed `Hello from VideoCore IV!`.
+- First findings: `bootcode.bin` is a flat VC4 image whose first `0x200` bytes
+  are zero. The newlib `vc4-sram.ld` (`ORIGIN = 0x0`, `. = . + 0x200;
+  PROVIDE(_start = .)`) and the code at file offset `0x200` agree that the Boot
+  ROM loads it at `0x0` and enters at `0x200`. `start.elf` is `elf32-vc4`,
+  `.text` at `0x0ec02800`, ELF entry `0x0ec00200`, and disassembles to real VC4
+  mnemonics (`v16ld`, `v16even`, `abs.le.m`). `fixup.dat` is data (a
+  fixup/relocation table), not code, and must not be disassembled as
+  instructions.
+- Artifacts in `build/pi3-firmware/analysis/`: `start.elf.dis`,
+  `bootcode.bin.dis`, `fixup.dat.dis`, `bcm2710-rpi-3-b.dts`.
+- Reference implementations cloned under `build/tools/`:
+  `hermanhermitage/videocoreiv` (ISA docs, IDA plugin, tinyasm),
+  `redox-rpi/rpi-open-firmware` (a working open `bootcode.bin` for the 3B+; M1
+  passed on hardware), `mgottschlag/vctools`, `ptesarik/vc4boot`, `maazl/vc4asm`.
+- Gaps: Ghidra 12.2 ships no VideoCore processor module (the videocoreiv plugin
+  targets commercial IDA Pro); QEMU does not emulate the VC4, so VPU code runs
+  only in `vc4emul` or on the physical bench Pi.
+
+### 2026-12-04 — Annotated the `bootcode.bin` entry path against the redox-rpi reference
+
+- Re-disassembled Broadcom's `bootcode.bin` at its real load address,
+  `0x80000000`, and walked the entry from `0x80000200`. (Corrects the earlier
+  note: the itszor `vc4-sram.ld` `0x0` origin is a different SRAM alias; the
+  Boot ROM loads the image at `0x80000000` — L2 cache used as RAM — and enters
+  at `0x80000200`, matching `redox-rpi/rpi-open-firmware/bootcode/linker.ld`.)
+- Entry: `version r0` then a `btest r0,0x10` branch into two variants with
+  different stacks (`0x8000c074` / `0x8000d708`). The bit-clear (cold-boot)
+  path sets GPIO pull for pins 14/15, then runs a C init-array (`0x80000f3e`),
+  six `rts` stub hooks (`0x800002cc..0x800002dc`, a run-time patch table),
+  handler registration (`0x80009b40`, `0x8000147e`), then `main()` at
+  `0x80006388`, then `0x80003cda`, then `bkpt`/halt.
+- `main()` (`0x80006388`) orchestrates the bring-up in the same order as the
+  reference: clock/PLL (`0x800082c8`, called with the 19.2 MHz XOSC), system
+  timer 1 MHz (`CM_TIMERCTL`/`CM_TIMERDIV`), SDRAM/LPDDR2 (`0x80000b48`, reads
+  `SD_CS` at `0x7ee00000`, brings up `APHY_CSR`/`DPHY_CSR` at
+  `0x7ee06000`/`0x7ee07000`), power (`PM_RSTS` at `0x7e100020`), then loads and
+  starts the ARM from `0xc0020000`.
+- Register names resolved from the Broadcom headers the reference vendors:
+  `ST` system timer `0x7e003000`, `PM` `0x7e100000`, `CM` `0x7e101000`,
+  `A2W_SMPS_CTLC0` `0x7e1020c0`, `A2W_HDMI_CTL_RCAL` `0x7e102180`,
+  `GPIO` `0x7e200000`, `UART0` `0x7e201000`, `SDHOST` `0x7e202000`,
+  `OTP` `0x7e20f000`, USB dwc2 `0x7e980000` (~a third of all refs), and the
+  SDRAM/cache block `0x7ee00000`/`0x7ee01000`/`0x7ee02000`/`0x7ee02100`.
+  The cache flush at `0x800002f2` walks `L1_D_CONTROL`, `L2_CONT_OFF`,
+  `L1_IC0_CONTROL`.
+- Notable: the closed PLL code at `0x800082c8` computes dividers in IEEE-754
+  floating point (constants 20.0, 20.8333, 2000.0, 4.0), unlike the
+  reference's integer math. The 1 MHz system-timer dividers were verified
+  (`0x13333`→1.0000 MHz at 19.2 MHz, `0x1b000`→1.0000 MHz at 27 MHz).
+- Deliverable: `build/pi3-firmware/analysis/bootcode-entry-annotated.md`, with
+  the annotated entry listing, the `main()` sequence, the MMIO block table, and
+  the open questions (the `version` bit-4 branch meaning; the exact PLL register
+  sequence; who patches the `rts` stub table; the `start.elf` hand-off values).
+
+### 2026-12-04 — Ran down the bootcode open questions; scaffolded the open boot firmware
+
+Answers to the four open questions from the entry annotation:
+
+1. **The `version` branch is a chip-revision test.** `version r0` returns a VPU
+   version/CPU id; redox's `bootcode_main(cpuid)` tests `(cpuid >> 4) & 0xfff ==
+   0x14`, so bit 4 is the low bit of the revision field. The entry's
+   `btest r0,0x10` therefore selects per-revision code, not a core number.
+2. **The PLL sequence is in data structs.** The clock code writes registers
+   through pointers held in `.data` structs, which is why an immediate-only
+   scan missed them: PLLC uses `CM_PLLC 0x7e101108`, `A2W_PLLC_CTRL
+   0x7e102120`, `A2W_PLLC_FRAC 0x7e102220`, ANA/DIG `0x7e102020..3c`,
+   `A2W_PLLC_CORE0 0x7e102620`; PLLD uses `CM_PLLD 0x7e10110c`,
+   `A2W_PLLD_CTRL 0x7e102140`, `A2W_PLLD_FRAC 0x7e102240`, `0x7e102040..5c`.
+   Sources are `CM_GP0/1/2` and `CM_VPUCTL/VPUDIV`. The math (`0x800026a8`) is
+   floating point (`fdiv`/`fmul`/`floor`, constants 1e6 and 2^20).
+3. **The `rts` stub table is not patched in this image.** The nine stub
+   addresses appear nowhere as data and the block is not duplicated, so they
+   are no-op hooks here. Most likely the Boot ROM (or a vendor patch step)
+   fills them per boot mode/chip; that needs `dumpbootrom` on the bench Pi to
+   confirm.
+4. **The hand-off.** At `0x8000688e` the firmware copies 512 bytes from
+   `0x800002f2` (the cache-flush routine) to `0x60004000`, invalidates the L1
+   instruction cache (`L1_IC0_CONTROL` `0x7ee02000`, bit 1), then `mov r0,r6`
+   (r6 = ELF entry from `0x800033b6`), `mov r1,0x60008000`, `bl 0x800002e8`
+   (trampoline `mov.m sp,r2; mov.m gp,r3; b r1`). It jumps to `0x60008000`
+   with r0 = the `start.elf` entry. The copy lands at `0x60004000` while the
+   jump target is `0x60008000`; the aliasing there still needs confirmation.
+
+Scaffolded the open boot firmware under `bootcode/` as a separate Cargo
+workspace (mirroring `kernel/`):
+
+- **Architecture.** rustc/LLVM have no VideoCore IV backend, so the VPU
+  stage-1 image cannot be Rust; it is C/assembly built with `vc4-elf-gcc`.
+  Rust owns the register map (the single source of truth, which emits the C
+  header `vc4/regs.h`), the image/ELF tooling, and — next — the ARM stage-2
+  loader.
+- **`crates/hatos-bootcode`** (safe, host-only): `regs` (the register map
+  recovered from the disassembly, plus `write_c_header`), `image` (load base
+  `0x80000000`, entry `0x80000200`, ELF entry parsing, layout), and a
+  `hatos-bootcode` CLI (`regs [--c-header]`, `entry`, `info`). Five unit tests.
+- **`vc4/`**: `start.S` (the `0x200` gap, `di`, `version`, stack, `bl
+  bootcode_main`), `main.c` (GPIO 14/15 + PL011 banner skeleton), `linker.ld`
+  (128 KiB L2 window at `0x80000000`).
+- **Verified.** `just bootcode-check` passes (fmt, clippy, tests, docs).
+  `just bootcode-build` (with `build/tools/vc4-env.sh` sourced) produces
+  `bootcode/build/bootcode.bin`: 816 bytes, 512 leading zero bytes, entry
+  `0x80000200`, `elf32-vc4`. The Rust tool reports the layout and entry
+  correctly.
+- Wired `just bootcode-build` / `just bootcode-check` into the top-level
+  justfile and added the `bootcode/` row to the README architecture table.
+  Clock/PLL, system timer, SDRAM, SD/FAT and the ARM hand-off are not
+  implemented yet.
