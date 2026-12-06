@@ -18,6 +18,9 @@ startup. HATOS then booted from the same ext4 slot and reached its console.
 Physical tests of two-slot selection and the kernel's watchdog takeover
 for a healthy trial are still pending.
 
+For manual boot-file recovery and provisioning on the bench, see the
+[U-Boot Ethernet procedure](uboot-network.md).
+
 ## Proposed update flow
 
 HATOS would keep two complete releases on the SD card. Each release pairs the

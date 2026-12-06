@@ -2524,6 +2524,70 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Fix: read the existing byte at `env.parts[3].offset() + 1024 + 0x30` with `peek` and write `original ^ 0x01` with `poke`, preserving the checksum refusal, `just sd-fsck` / `checksum` diagnostic, and unchanged-image hash assertions. Updated `docs/testing.md` to document the bit-flip behavior.
 - Verification: `cargo test --locked -p hatos-image p4_with_a_bad_checksum_is_refused_naming_sd_fsck` passed (`1 passed; 0 failed; 166 filtered out`), and passed under the colliding timestamp hook `E2FSPROGS_FAKE_TIME=1796531319` (`1 passed; 0 failed; 166 filtered out`; `cargo nextest` exit 0 for both). `just check` passed across userspace (`fmt`, `clippy`, `nextest`, doctests, `rustdoc`), kernel (`119` + `45` tests and `rustdoc`), licenses, and Python (`41` tests).
 
+### 2026-12-05 — `hatos-boot` crate scaffold and U-Boot Rust plan
+
+- Created `kernel/crates/hatos-boot` (part of the `kernel/` workspace, `GPL-2.0-or-later`, `publish = false`, zero-`unsafe` `#![no_std]` library + self-relocating AArch64 bare-metal binary at `0x0400_0000`) to reimplement the U-Boot subsystems HATOS needs in pure Rust.
+- Phase 0 implements host-tested ARM64 Linux `Image` header parsing (`image`), U-Boot-compatible IEEE CRC32 + redundant A/B environment blocks (`env`), U-Boot-style command tokenization and `$var`/`${var}` expansion (`cmd`), the two-slot A/B trial-consumption state machine (`boot`), and an initial PL011 serial console (`help`, `version`, `bdinfo`, `printenv`, `setenv`, `reset`).
+- Documented the phased reimplementation roadmap (Phases 0–6: early MMU/caches & BCM2837 watchdog, SDHOST + redundant MMC `saveenv` + `ext4load`/`fatload`, FDT editing + `booti`/`go`, autoboot + physical Pi 3 B A/B watchdog rollback, FIT verified boot, and UART/net/display extensions) in `docs/superpowers/plans/2026-12-05-hatos-boot-uboot-rust.md`.
+- Wired `hatos-boot` into `just check-kernel` and added `just build-boot`.
+
+### 2026-12-06 — `hatos-boot` Phase 1 complete and verified in QEMU
+
+- Implemented Phase 1 of `hatos-boot` using TDD: host-tested BCM2837 watchdog math and CLI parser (`wdt.rs`), `md`/`mw` width/alignment/bounds validation protecting the relocated bootloader window (`mem.rs`), and 39-bit AArch64 identity-mapped 2 MiB L2 page-table descriptors (`mmu.rs`).
+- Wired EL3/EL2 → EL1 drop, identity MMU + D/I-cache enable, ARM Generic Timer (`CNTFRQ_EL0`/`CNTPCT_EL0`), `wdt`, `md`/`mw`, and recursion-guarded `run` into `kernel/crates/hatos-boot/src/main.rs` (37 KiB raw image).
+- Added `scripts/smoke-hatos-boot.py` and `just smoke-boot`. QEMU `raspi3b` reached `EL1 mmu=on timer=62500000Hz` in 23 ms, verified `setenv`/`printenv`/`run` with `mw.l`/`md.l` (`00200000: cafebabe`), and verified `wdt start 9000` reset back to a second `hatos-boot>` prompt.
+
+### 2026-12-05 — Physical U-Boot Ethernet transfer and bootsplash
+
+- The deployed probe reported a clean reboot but an SSH staging attempt hit an SD read error. U-Boot's YMODEM transfer later stalled around 0.5 MiB. The boot configuration still selected the previous loader at that point.
+- After `usb start`, `net list` showed the onboard SMSC95xx Ethernet adapter. This lwIP build ignored the legacy `tftpdstp` variable. Using `tftpboot ADDRESS HOST:PORT:FILE` reached the temporary host TFTP server on UDP port 1069. The 912,400-byte loader and the 921,654-byte BMP transferred at about 1.8 MiB/s. Verified length and CRC32 in RAM and again after writing new names to FAT. Saved the working configuration and changed `config.txt` only after readback.
+- The 640 × 480 cap appeared in the center of the physical HDMI output. The initial build cleared the RGBA8888 framebuffer to red before drawing the bitmap. Rebuilt the test loader with the same navy clear color as the BMP, verified the second TFTP deployment and captured a uniform navy splash. HATOS subsequently reached the console from the same ext4 root. The bench build keeps U-Boot output on UART and shows the image during a three-second countdown.
+- With the verified whole-card backup retained, the Pi stays on the single-slot splash probe. UART transcripts and before/after HDMI captures are under `build/boot-selector/`.
+- Removed the square outline from the SVG and increased the cap's rendered width from 221 to 441 pixels inside the 640 × 480 bitmap. Staged the larger image under a second FAT filename, checked length and CRC32 before activating it, and retained the smaller bitmap as `splash.bak` on the card. The new HDMI capture shows the larger cap on the same navy screen, and HATOS reached its console again.
+
+### 2026-12-05 — U-Boot backup checks after local review
+
+- Local CodeRabbit review identified that a failed `fatload` could leave a previous file in RAM and preserve its byte count. Reproduced it in QEMU with U-Boot 2026.10. A missing file returned an error, then CRC32 still returned `8ce82c44` for the previous 83-byte configuration. Verified the successful backup and readback separately on a disposable overlay. The guide now tells the operator to stop at any transfer or storage error and confirm the original load and backup before proceeding.
+- Changed the dnsmasq example to use foreground mode that drops privileges and a ten-minute lifetime. Debug mode keeps the invoking user ID, which would keep this example running as root.
+
+### 2026-12-06 — TFTP port and workflow verification
+
+- Updated the guide to use the default-port command supported by both U-Boot network stacks. The pinned lwIP implementation accepts a port in the filename argument. The legacy code uses port 69 by default and parses only the server address from that argument.
+- Added an explicit dnsmasq transfer-port range to the firewall example. Verified an owner-only export and byte-for-byte BMP download using dnsmasq in an isolated network namespace.
+- Ran `just check` with the CI test profile. The workspace reported 1,657 passes and two skips. Generated the Clippy and LCOV reports locally after rerunning the coverage-profile workspace tests and the guarded flash self-test. Ran the flash fixture in an isolated Linux VM with a loop device and merged its coverage into the host report.
+
+### 2026-12-06 — Deterministic SD-image checksum fixture
+
+- The hosted coverage workflow exposed a flaky checksum test. The fixture wrote `0x77` into the low byte of the ext4 superblock write time. If the existing byte was already `0x77`, the image stayed valid and the rebuild succeeded. Reproduced the same failure locally with a fixed e2fsprogs timestamp. The test now flips a bit in the stored checksum and still checks for the recovery diagnostic and an unchanged image.
+
+- Upstream merged an independent fix for the same flaky fixture in #117. The branch adopted that implementation when it merged main. The same fixed timestamp exercises the original failure condition.
+
+### 2026-12-06 — Boot configuration recovery instructions
+
+- Clarified that the port 1069 bench command requires a separate TFTP listener. The dnsmasq example uses port 69.
+- Documented when to restore the saved boot configuration after a failed activation or boot. The procedure checks the backup against the original configuration and verifies the restored file after remounting the card.
+
+### 2026-12-06 — `hatos-boot` Phase 2 complete and verified in QEMU
+
+- Implemented Phase 2 of `hatos-boot` using TDD:
+  - `mmc_env.rs`: power-fail-safe redundant U-Boot MMC environment persistence at `0x20000` (128 KiB) and `0x80000` (512 KiB), alternating writes to the inactive copy with IEEE CRC32 and torn-write fallback.
+  - `fs.rs`: MBR partition listing/opening (`list_partitions`, `open_partition`) and bounds-checked `ext4load`/`fatload` reusing `kernel-core::{block, ext4, fat32}`, host-tested against real `mke2fs` ext4 (`config/ext4-features.conf`) + `mkfs.vfat` FAT32 MBR images.
+  - `sdhost.rs`: polled BCM2835 SDHOST (`0x3f20_2000`, GPIO48..53 `Alt0`) block driver implementing `BlockDevice` (100 KiB raw `hatos-boot.img`).
+- Upgraded `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to attach a 64 MiB disposable MBR SD image (p1 FAT32 + p2 ext4). Verified in QEMU `raspi3b`: `mmc info` (SDSC 4-bit 25 MHz), `mmc part`, `ext4load mmc 0:2 0x00200000 /boot/payload.bin` (`00200000: deadbeef`, `filesize=11`), alternating `saveenv` (`Primary` `flags=1` -> `Redundant` `flags=2`), and automatic reload of `Some(Redundant) copy (flags=2)` with `persist_marker=hatos_phase2_v2` after `wdt start 9000` reset.
+
+### 2026-12-06 — UI benchmark and CI verification (#11)
+
+- `just bench-ui` passed on `main` `1c05a1a`: Linux QEMU TCG with all six apps open, idle host CPU `24.0%`, median/max focus latency `6.20/22.19 ms`, `5 ms` sampling, control-plane timing.
+- Launcher/forwarding CI passed on `main` `c558989` (run `47610299426`).
+- Coverage CI passed on `main` `1c05a1a` (run `47612554388`).
+
+### 2026-12-06 — D4 dynamic userspace compatibility plan (#72)
+
+- Authored `docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md` for step 1d (D4) of `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, grounding the plan in the current Rust kernel implementation (`kernel/crates/kernel-core/src/elf.rs`, `abi.rs`, `pmap.rs`, and `kernel/crates/hatos-kernel/src/mm/vm.rs`, `mm/mod.rs`, `syscall/mod.rs`, `sched/mod.rs`, `vfs/mod.rs`, `arch/context.rs`, `arch/exceptions.rs`).
+- Separated the current Linux v7.3.7 fallback and Rust static ELF64 baseline (`MAP_ANONYMOUS` + `/dev/fb0` `mmap` only; `PT_INTERP` skipped; `ElfError` mapped to `-EINVAL`) from the planned AArch64 musl `PT_INTERP` handoff, `auxv`/stack layout, regular-file `mmap` lock-ordering/identity/permission/error/`SIGBUS` contract (`#47`, `#50`, `#88`), phased delivery, and dual-kernel verification fixtures (`#95`), leaving `#96` (glibc) and `#84` (set-ID exec) explicitly out of scope.
+- Linked Plan D4 from `docs/superpowers/specs/2026-12-04-desktop-and-devtools-design.md`, `docs/kernel-build.md`, `docs/README.md`, and `README.md`.
+- Verification: `git diff --check` passed cleanly on the Markdown-only deliverable; `just check` passed on the `1c05a1a` source baseline (controller task `t9yg`, exit 0).
+
 ### 2026-12-06 — Cap logo in the header banners
 
 - Replaced the purple prompt tile in `assets/header.svg` and `assets/header-dark.svg` with the baseball-cap mark from `assets/hatos-hat.svg` (without its dark tile), scaled to 90% and centred in the old tile's slot. The wordmark, tagline, background gradient and grid are unchanged, and the unused `mark` gradient is gone. The same banners now head the OpenHATOS organization profile README (`OpenHATOS/.github`). Rendered both variants locally to check them; no code or build behavior changed, so `just check` was not rerun.
