@@ -70,8 +70,8 @@ annotated entry path and `../worklog.md` for the investigation notes.
 - [x] Image layout and ELF entry tooling
 - [x] Buildable stage-1 image (GPIO + PL011 banner)
 - [x] System timer (1 MHz), UART clock (3 MHz) and `udelay`, all from the crystal
-- [ ] VPU PLL (PLLC) and the VPU clock (250 MHz)
-- [ ] LPDDR2 SDRAM bring-up
+- [x] VPU PLL (PLLC, 250 MHz) with a lock-check fallback to the crystal
+- [x] LPDDR2 SDRAM bring-up (DDR PLL 398.4 MHz, timings, PVT calibration, self test) — untested on hardware
 - [ ] SD card (SDHOST) and FAT read
 - [ ] Load `armstub8` + kernel and start the ARM
 - [ ] Rust ARM stage-2 loader

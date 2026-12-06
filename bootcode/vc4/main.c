@@ -27,7 +27,7 @@ static uint32_t vpu_version;
 void bootcode_main(uint32_t version) {
 	vpu_version = version;
 
-	clock_init();
+	bool pll_locked = clock_init();
 	uart_init();
 
 	uart_puts("\nHATOS open bootcode — VPU stage 1\n");
@@ -39,7 +39,22 @@ void bootcode_main(uint32_t version) {
 	uart_puts("timer ");
 	uart_put_hex32(timer_us());
 	uart_puts(" us\n");
-	uart_puts("clock/PLL, SDRAM, SD/FAT and the ARM hand-off are not implemented yet\n");
+	uart_puts("vpu pll ");
+	uart_puts(pll_locked ? "locked (250 MHz)" : "not locked, still on the crystal");
+	uart_puts("\n");
+
+	uart_puts("sdram ");
+	if (sdram_init(version)) {
+		uart_puts("ready, ");
+		uart_put_hex32(g_ram_bytes);
+		uart_puts(" bytes, arm ");
+		uart_put_hex32(g_arm_mem);
+		uart_puts("\n");
+	} else {
+		uart_puts("bring-up failed\n");
+	}
+
+	uart_puts("SD/FAT and the ARM hand-off are not implemented yet\n");
 
 	for (;;) {
 		udelay(1000000);

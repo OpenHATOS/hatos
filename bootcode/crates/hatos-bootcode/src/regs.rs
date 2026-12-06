@@ -42,6 +42,11 @@ pub const REGISTERS: &[Register] = &[
         address: 0x7e10_0020,
         note: "Power manager reset state",
     },
+    Register {
+        name: "PM_SMPS",
+        address: 0x7e10_006c,
+        note: "Power manager SMPS control",
+    },
     // Clock manager.
     Register {
         name: "CM_BASE",
@@ -133,6 +138,16 @@ pub const REGISTERS: &[Register] = &[
         address: 0x7e10_1170,
         note: "PLL B control",
     },
+    Register {
+        name: "CM_SDCCTL",
+        address: 0x7e10_11a8,
+        note: "SDRAM clock control",
+    },
+    Register {
+        name: "CM_SDCDIV",
+        address: 0x7e10_11ac,
+        note: "SDRAM clock divider",
+    },
     // APB2W tap: PLL analog/digital and SMPS/HDMI control.
     Register {
         name: "A2W_SMPS_CTLC0",
@@ -140,9 +155,59 @@ pub const REGISTERS: &[Register] = &[
         note: "APB2W SMPS control",
     },
     Register {
+        name: "A2W_SMPS_LDO0",
+        address: 0x7e10_20d0,
+        note: "APB2W SMPS LDO 0 (SDRAM)",
+    },
+    Register {
+        name: "A2W_SMPS_LDO1",
+        address: 0x7e10_20d4,
+        note: "APB2W SMPS LDO 1 (SDRAM)",
+    },
+    Register {
+        name: "A2W_PLLC_DIG0",
+        address: 0x7e10_2020,
+        note: "PLL C digital 0",
+    },
+    Register {
+        name: "A2W_PLLC_DIG1",
+        address: 0x7e10_2024,
+        note: "PLL C digital 1",
+    },
+    Register {
+        name: "A2W_PLLC_DIG2",
+        address: 0x7e10_2028,
+        note: "PLL C digital 2",
+    },
+    Register {
+        name: "A2W_PLLC_DIG3",
+        address: 0x7e10_202c,
+        note: "PLL C digital 3",
+    },
+    Register {
+        name: "A2W_PLLC_ANA0",
+        address: 0x7e10_2030,
+        note: "PLL C analog 0",
+    },
+    Register {
+        name: "A2W_PLLC_ANA1",
+        address: 0x7e10_2034,
+        note: "PLL C analog 1",
+    },
+    Register {
+        name: "A2W_PLLC_ANA2",
+        address: 0x7e10_2038,
+        note: "PLL C analog 2",
+    },
+    Register {
+        name: "A2W_PLLC_ANA3",
+        address: 0x7e10_203c,
+        note: "PLL C analog 3",
+    },
+    Register {
         name: "A2W_PLLC_CTRL",
         address: 0x7e10_2120,
-        note: "PLL C control",
+        note: "PLL C control (NDIV, PDIV, PWRDN, PRSTN)",
     },
     Register {
         name: "A2W_PLLC_FRAC",
@@ -277,6 +342,56 @@ pub const REGISTERS: &[Register] = &[
         name: "SD_CS",
         address: 0x7ee0_0000,
         note: "SDRAM controller status/control",
+    },
+    Register {
+        name: "SD_SA",
+        address: 0x7ee0_0004,
+        note: "SDRAM controller refresh/addressing",
+    },
+    Register {
+        name: "SD_SB",
+        address: 0x7ee0_0008,
+        note: "SDRAM controller bank/row/column bits",
+    },
+    Register {
+        name: "SD_SC",
+        address: 0x7ee0_000c,
+        note: "SDRAM controller timing (RFC/RRD/WR/WTR)",
+    },
+    Register {
+        name: "SD_PT2",
+        address: 0x7ee0_0010,
+        note: "SDRAM controller power-up time 2",
+    },
+    Register {
+        name: "SD_PT1",
+        address: 0x7ee0_0014,
+        note: "SDRAM controller power-up time 1",
+    },
+    Register {
+        name: "SD_PHYC",
+        address: 0x7ee0_0060,
+        note: "SDRAM controller PHY control",
+    },
+    Register {
+        name: "SD_MRT",
+        address: 0x7ee0_0064,
+        note: "SDRAM controller mode-register timing",
+    },
+    Register {
+        name: "SD_MR",
+        address: 0x7ee0_0090,
+        note: "SDRAM controller mode-register access",
+    },
+    Register {
+        name: "SD_SD",
+        address: 0x7ee0_0094,
+        note: "SDRAM controller timing (RP/RC/XP/RAS)",
+    },
+    Register {
+        name: "SD_SE",
+        address: 0x7ee0_0098,
+        note: "SDRAM controller timing (FAW/RTP/XSR)",
     },
     Register {
         name: "L2_BASE",

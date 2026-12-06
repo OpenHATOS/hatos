@@ -2649,3 +2649,29 @@ workspace (mirroring `kernel/`):
   gitignored and produced by the build.
 - Verified: `just bootcode-check` (fmt, clippy, 8 tests, docs) and
   `just bootcode-build` (1248-byte image, entry 0x80000200, `elf32-vc4`).
+
+### 2026-12-04 — Bootcode stage 1: VPU PLL (with a lock fallback) and LPDDR2 SDRAM
+
+- **VPU PLL (PLLC).** `clock_init()` now switches the VPU to PLLC at 250 MHz
+  (19.2 MHz * (52 + 87380/2^20) * 2 = 2000 MHz, CORE0 /2, VPU /4). It is a
+  **lock-checked** sequence: after programming `A2W_PLLC_*` and `CM_PLLC` we
+  poll the PLLC-lock bit (`A2W_XOSC_CTRL` bit 12) for a bounded time and only
+  switch `CM_VPUCTL`/`CM_VPUDIV` when it sets; otherwise the saved control
+  registers are restored and the VPU stays on the crystal, so a wrong analog
+  sequence cannot hang the boot. `bootcode_main` prints the result.
+- **LPDDR2 SDRAM.** New `vc4/sdram.c` implements the two-phase bring-up: phase 1
+  powers the SDRAM LDO, brings the controller up on a slow oscillator clock,
+  runs PVT calibration and reads the vendor/density mode registers; phase 2
+  brings up the PHY's DDR PLL (19.2 * 0x53 / 4 = 398.4 MHz), programs the
+  timings, and self-tests 16 KB at the start of every 64 MB through the
+  uncached alias. Every wait is bounded (`WAIT_US`) so a failure returns to the
+  banner instead of hanging. The register order and timing values are hardware
+  facts recovered from the stock firmware's behaviour and cross-checked with
+  the public reference; the code is written from scratch. **Untested on
+  hardware.**
+- The register map gained the SDRAM controller (`SD_SA..SE`, `SD_MR`, `SD_PHYC`),
+  `CM_SDCCTL`/`CM_SDCDIV`, `PM_SMPS`, `A2W_SMPS_LDO0/1` and the PLLC ANA/DIG
+  registers.
+- Verified: `just bootcode-check` (fmt, clippy, 8 tests, docs) and
+  `just bootcode-build` (3744-byte image, entry `0x80000200`, `elf32-vc4`,
+  `-Wall -Wextra` clean). The image is not yet booted on the bench Pi.

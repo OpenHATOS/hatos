@@ -2,13 +2,15 @@
  * HATOS open bootcode — shared declarations and clock/power constants.
  *
  * Register addresses come from vc4/regs.h (generated from the Rust map). The
- * clock-control field values are the BCM2837 clock-manager layout.
+ * clock-control field values are the BCM2837 clock-manager and PLL layout
+ * (field positions from the Broadcom VideoCore headers).
  *
  * SPDX-License-Identifier: MIT OR Apache-2.0
  */
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "regs.h"
@@ -25,8 +27,34 @@
 #define CM_ENAB (1u << 4)     /* clock enable */
 #define CM_FRAC_SET (1u << 5) /* MASH/divider accept */
 
-/* clock.c */
-void clock_init(void);
+/* CM_VPUCTL (0x7e101008). */
+#define CM_VPUCTL_FRAC (1u << 9)
+#define CM_VPUCTL_BUSY (1u << 7)
+#define CM_VPUCTL_GATE (1u << 6)
+
+/* A2W_XOSC_CTRL (0x7e102190). */
+#define A2W_XOSC_CTRL_PLLCEN (1u << 0)
+#define A2W_XOSC_CTRL_PLLCOK (1u << 12)
+
+/* A2W_PLLC_CTRL (0x7e102120). */
+#define A2W_PLLC_CTRL_NDIV_MASK 0x3ffu
+#define A2W_PLLC_CTRL_PDIV_SHIFT 12
+#define A2W_PLLC_CTRL_PRSTN (1u << 17)
+
+/* CM_PLLC (0x7e101108). */
+#define CM_PLLC_DIGRST (1u << 9)
+#define CM_PLLC_ANARST (1u << 8)
+#define CM_PLLC_HOLDPER (1u << 7)
+#define CM_PLLC_LOADPER (1u << 6)
+#define CM_PLLC_HOLDCORE2 (1u << 5)
+#define CM_PLLC_LOADCORE2 (1u << 4)
+#define CM_PLLC_HOLDCORE1 (1u << 3)
+#define CM_PLLC_LOADCORE1 (1u << 2)
+#define CM_PLLC_HOLDCORE0 (1u << 1)
+#define CM_PLLC_LOADCORE0 (1u << 0)
+
+/* clock.c: returns true when the VPU PLL (PLLC) locked and took over. */
+bool clock_init(void);
 
 /* timer.c */
 uint32_t timer_us(void);
@@ -37,6 +65,11 @@ void uart_init(void);
 void uart_putc(char c);
 void uart_puts(const char *s);
 void uart_put_hex32(uint32_t value);
+
+/* sdram.c */
+extern uint32_t g_ram_bytes;
+extern uint32_t g_arm_mem;
+bool sdram_init(uint32_t cpuid);
 
 /* main.c */
 void panic(const char *msg);
