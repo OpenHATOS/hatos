@@ -39,9 +39,16 @@ mod bare_metal {
 
     use hatos_boot::{
         BANNER,
-        cmd::{BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, split_statements, tokenize},
+        cmd::{
+            BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, parse_hex_or_dec, split_statements,
+            tokenize,
+        },
         env::EnvStore,
-        fs::{list_partitions, parse_load_args, read_ext4_file, read_fat_file},
+        fdt_edit::FdtEditor,
+        fs::{
+            is_valid_load_range, list_partitions, parse_load_args, read_ext4_file, read_fat_file,
+        },
+        image::{ARM64_IMAGE_HEADER_SIZE, Arm64ImageHeader},
         mem::{
             AccessWidth, BOOTLOADER_RESERVED_END, BOOTLOADER_RESERVED_START, RAM_END, parse_md,
             parse_mw,
@@ -352,6 +359,12 @@ mod bare_metal {
             (self.read_reg(UART_DR) & 0xff) as u8
         }
 
+        fn flush_tx(&self) {
+            while (self.read_reg(UART_FR) & FR_BUSY) != 0 {
+                core::hint::spin_loop();
+            }
+        }
+
         fn read_reg(&self, offset: usize) -> u32 {
             // SAFETY: PL011 MMIO registers are identity-mapped Device-nGnRnE at `self.base`.
             unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
@@ -602,6 +615,274 @@ mod bare_metal {
         }
     }
 
+    fn clean_dcache_range(start: u64, len: u64) {
+        const CACHE_LINE: u64 = 64;
+        let mut addr = start & !(CACHE_LINE - 1);
+        let end = start.saturating_add(len);
+        while addr < end {
+            // SAFETY: `dc cvac` cleans the cache line covering `addr` to Point of Coherency.
+            unsafe { asm!("dc cvac, {}", in(reg) addr, options(nostack)) };
+            addr = addr.saturating_add(CACHE_LINE);
+        }
+        // SAFETY: Barrier ensures all cache cleans complete before subsequent operations.
+        unsafe { asm!("dsb sy", options(nostack)) };
+    }
+
+    fn handoff_arm64(entry_pa: u64, dtb_pa: u64) -> ! {
+        // SAFETY: Disables MMU and D-cache without touching stack/RAM, invalidates I-cache,
+        // and branches to validated `entry_pa` with Linux ARM64 boot registers (x0 = dtb_pa).
+        unsafe {
+            asm!(
+                "msr daifset, #0xf",
+                "dsb sy",
+                "mrs x9, sctlr_el1",
+                "bic x9, x9, #(1 << 0)",
+                "bic x9, x9, #(1 << 2)",
+                "msr sctlr_el1, x9",
+                "isb",
+                "ic iallu",
+                "dsb sy",
+                "isb",
+                "mov x0, {dtb}",
+                "mov x1, xzr",
+                "mov x2, xzr",
+                "mov x3, xzr",
+                "br {entry}",
+                dtb = in(reg) dtb_pa,
+                entry = in(reg) entry_pa,
+                options(noreturn),
+            );
+        }
+    }
+
+    fn read_fdt_blob(dtb_pa: u64) -> Option<FdtEditor> {
+        if dtb_pa == 0 || !is_valid_load_range(dtb_pa, 40) {
+            return None;
+        }
+        let ptr = usize::try_from(dtb_pa).ok()? as *const u8;
+        // SAFETY: `dtb_pa` is validated to lie within identity-mapped RAM.
+        let header = unsafe { core::slice::from_raw_parts(ptr, 8) };
+        let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let total_size = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if magic != 0xd00d_feed
+            || !(64..=0x0020_0000).contains(&total_size)
+            || !is_valid_load_range(dtb_pa, total_size as u64)
+        {
+            return None;
+        }
+        // SAFETY: `dtb_pa..dtb_pa+total_size` was validated within usable RAM.
+        let blob = unsafe { core::slice::from_raw_parts(ptr, total_size) };
+        FdtEditor::from_blob(blob).ok()
+    }
+
+    fn write_fdt_blob(dtb_pa: u64, bytes: &[u8]) -> bool {
+        if !is_valid_load_range(dtb_pa, bytes.len() as u64) {
+            return false;
+        }
+        let Ok(ptr) = usize::try_from(dtb_pa) else {
+            return false;
+        };
+        // SAFETY: `dtb_pa..dtb_pa+bytes.len()` is validated within RAM outside `hatos-boot`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        }
+        clean_dcache_range(dtb_pa, bytes.len() as u64);
+        true
+    }
+
+    fn exec_fdt(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        match args {
+            ["addr", addr_s] => {
+                if let Some(addr) = parse_hex_or_dec(addr_s)
+                    && read_fdt_blob(addr).is_some()
+                {
+                    ctx.dtb_pa = addr;
+                    let hex = format!("{addr:#010x}");
+                    let _ = ctx.env_state.env.set("fdt_addr_r", &hex);
+                    let _ = writeln!(ctx.uart, "fdt: active DTB at {addr:#010x}");
+                } else {
+                    let _ = writeln!(ctx.uart, "fdt: invalid DTB at '{addr_s}'");
+                }
+            }
+            ["print", path, prop] => {
+                let Some(editor) = read_fdt_blob(ctx.dtb_pa) else {
+                    let _ = writeln!(ctx.uart, "fdt: no valid DTB at {:#010x}", ctx.dtb_pa);
+                    return;
+                };
+                if let Some(val) = editor.get_prop(path, prop) {
+                    let trimmed = val.strip_suffix(&[0]).unwrap_or(val);
+                    if let Ok(text) = core::str::from_utf8(trimmed)
+                        && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+                    {
+                        let _ = writeln!(ctx.uart, "{path}/{prop} = \"{text}\"");
+                    } else {
+                        let _ = write!(ctx.uart, "{path}/{prop} =");
+                        for &b in val {
+                            let _ = write!(ctx.uart, " {b:02x}");
+                        }
+                        let _ = writeln!(ctx.uart);
+                    }
+                } else {
+                    let _ = writeln!(ctx.uart, "fdt: {path}/{prop} not found");
+                }
+            }
+            ["set", path, prop, val] => {
+                let Some(mut editor) = read_fdt_blob(ctx.dtb_pa) else {
+                    let _ = writeln!(ctx.uart, "fdt: no valid DTB at {:#010x}", ctx.dtb_pa);
+                    return;
+                };
+                let mut bytes = alloc::vec::Vec::with_capacity(val.len() + 1);
+                bytes.extend_from_slice(val.as_bytes());
+                bytes.push(0);
+                if let Err(err) = editor.set_prop(path, prop, &bytes) {
+                    let _ = writeln!(ctx.uart, "fdt set failed: {err:?}");
+                    return;
+                }
+                let patched = editor.to_dtb();
+                if write_fdt_blob(ctx.dtb_pa, &patched) {
+                    let _ = writeln!(
+                        ctx.uart,
+                        "fdt: updated {path}/{prop} ({} bytes total)",
+                        patched.len()
+                    );
+                } else {
+                    let _ = writeln!(ctx.uart, "fdt: write out of bounds");
+                }
+            }
+            _ => {
+                let _ = writeln!(
+                    ctx.uart,
+                    "usage: fdt addr <addr> | fdt print <path> <prop> | fdt set <path> <prop> <val>"
+                );
+            }
+        }
+    }
+
+    fn exec_booti(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        if args.len() < 2 || args.len() > 3 {
+            let _ = writeln!(
+                ctx.uart,
+                "usage: booti <kernel_addr> <initrd[:size]|-> [fdt_addr]"
+            );
+            return;
+        }
+        let Some(kernel_addr) = parse_hex_or_dec(args[0]) else {
+            let _ = writeln!(ctx.uart, "booti: invalid kernel address");
+            return;
+        };
+        if !is_valid_load_range(kernel_addr, ARM64_IMAGE_HEADER_SIZE as u64) {
+            let _ = writeln!(ctx.uart, "booti: kernel address out of bounds");
+            return;
+        }
+        let hdr_ptr = usize::try_from(kernel_addr).unwrap_or(0) as *const u8;
+        // SAFETY: `kernel_addr..kernel_addr+64` is validated inside identity-mapped RAM.
+        let hdr_bytes = unsafe { core::slice::from_raw_parts(hdr_ptr, ARM64_IMAGE_HEADER_SIZE) };
+        let Ok(hdr) = Arm64ImageHeader::parse(hdr_bytes) else {
+            let _ = writeln!(
+                ctx.uart,
+                "booti: bad ARM64 Image header at {kernel_addr:#x}"
+            );
+            return;
+        };
+        let image_len = if hdr.image_size != 0 {
+            hdr.image_size
+        } else {
+            ctx.env_state
+                .env
+                .get("filesize")
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .unwrap_or(0x0100_0000)
+        };
+        if !is_valid_load_range(kernel_addr, image_len) {
+            let _ = writeln!(ctx.uart, "booti: kernel image overlaps reserved memory");
+            return;
+        }
+
+        let initrd = if args[1] == "-" {
+            None
+        } else if let Some((addr_s, size_s)) = args[1].split_once(':') {
+            let (Some(a), Some(sz)) = (parse_hex_or_dec(addr_s), parse_hex_or_dec(size_s)) else {
+                let _ = writeln!(ctx.uart, "booti: invalid initrd spec '{}'", args[1]);
+                return;
+            };
+            Some((a, a.saturating_add(sz)))
+        } else {
+            let _ = writeln!(ctx.uart, "booti: initrd must be '-' or '<addr>:<size>'");
+            return;
+        };
+
+        let fdt_addr = if args.len() == 3 {
+            let Some(a) = parse_hex_or_dec(args[2]) else {
+                let _ = writeln!(ctx.uart, "booti: invalid fdt address");
+                return;
+            };
+            a
+        } else {
+            ctx.dtb_pa
+        };
+
+        let mut dtb_len = 0u64;
+        if let Some(mut editor) = read_fdt_blob(fdt_addr) {
+            let mut modified = false;
+            if let Some(bootargs) = ctx.env_state.env.get("bootargs") {
+                if let Err(err) = editor.set_bootargs(bootargs) {
+                    let _ = writeln!(ctx.uart, "booti: fdt bootargs failed: {err:?}");
+                    return;
+                }
+                modified = true;
+            }
+            if let Some((start, end)) = initrd {
+                if let Err(err) = editor.set_initrd(start, end) {
+                    let _ = writeln!(ctx.uart, "booti: fdt initrd failed: {err:?}");
+                    return;
+                }
+                modified = true;
+            }
+            if modified {
+                let patched = editor.to_dtb();
+                dtb_len = patched.len() as u64;
+                if !write_fdt_blob(fdt_addr, &patched) {
+                    let _ = writeln!(ctx.uart, "booti: failed writing patched DTB");
+                    return;
+                }
+            }
+        }
+
+        let _ = writeln!(
+            ctx.uart,
+            "Starting kernel at {kernel_addr:#010x} (dtb={fdt_addr:#010x})..."
+        );
+        ctx.uart.flush_tx();
+
+        clean_dcache_range(kernel_addr, image_len);
+        if dtb_len > 0 {
+            clean_dcache_range(fdt_addr, dtb_len);
+        }
+        if let Some((start, end)) = initrd {
+            clean_dcache_range(start, end.saturating_sub(start));
+        }
+        handoff_arm64(kernel_addr, fdt_addr);
+    }
+
+    fn exec_go(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        if args.len() != 1 {
+            let _ = writeln!(ctx.uart, "usage: go <addr>");
+            return;
+        }
+        let Some(addr) = parse_hex_or_dec(args[0]) else {
+            let _ = writeln!(ctx.uart, "go: invalid address");
+            return;
+        };
+        if !addr.is_multiple_of(4) || !is_valid_load_range(addr, 4) {
+            let _ = writeln!(ctx.uart, "go: misaligned or out-of-bounds address");
+            return;
+        }
+        let _ = writeln!(ctx.uart, "Starting application at {addr:#010x}...");
+        ctx.uart.flush_tx();
+        clean_dcache_range(addr, 4096);
+        handoff_arm64(addr, ctx.dtb_pa);
+    }
+
     fn exec_mmc(ctx: &mut BootCtx<'_>, args: &[&str]) {
         let Some(sd) = ctx.sd.as_mut() else {
             let _ = writeln!(ctx.uart, "mmc: no SD card detected");
@@ -795,6 +1076,9 @@ mod bare_metal {
             }
             Some(BuiltinCmd::Saveenv) => exec_saveenv(ctx),
             Some(BuiltinCmd::Run) => exec_run(ctx, &args[1..count], depth),
+            Some(BuiltinCmd::Booti) => exec_booti(ctx, &args[1..count]),
+            Some(BuiltinCmd::Go) => exec_go(ctx, &args[1..count]),
+            Some(BuiltinCmd::Fdt) => exec_fdt(ctx, &args[1..count]),
             Some(BuiltinCmd::Wdt) => exec_wdt(ctx, &args[1..count]),
             Some(BuiltinCmd::Mmc) => exec_mmc(ctx, &args[1..count]),
             Some(BuiltinCmd::Ext4Load) => exec_fs_load(ctx, &args[1..count], true),
@@ -806,7 +1090,7 @@ mod bare_metal {
                 reset_board(ctx.pm_base);
             }
             Some(_) => {
-                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 2", args[0]);
+                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 3", args[0]);
             }
             None => {
                 let _ = writeln!(ctx.uart, "Unknown command '{}' - try 'help'", args[0]);
@@ -868,6 +1152,11 @@ mod bare_metal {
             let _ = writeln!(uart, "MMC:   none");
             default_env_state()
         };
+
+        let fdt_hex = format!("{dtb_pa:#010x}");
+        if env_state.env.get("fdt_addr_r").is_none() || env_state.active.is_none() {
+            let _ = env_state.env.set("fdt_addr_r", &fdt_hex);
+        }
 
         let mut line_buf = [0u8; 256];
         loop {
