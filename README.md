@@ -1,9 +1,8 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Iced on Raspberry Pi 3 B" width="100%">
-  </picture>
+  <img src="assets/hatos-hat.svg" alt="HATOS baseball cap with a terminal prompt" width="160" height="160">
 </p>
+<h1 align="center">HATOS</h1>
+<p align="center">Rust kernel and userspace from EL1 to Iced on Raspberry Pi 3 B</p>
 
 <p align="center">
   <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
