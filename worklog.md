@@ -2548,3 +2548,8 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - The hosted coverage workflow exposed a flaky checksum test. The fixture wrote `0x77` into the low byte of the ext4 superblock write time. If the existing byte was already `0x77`, the image stayed valid and the rebuild succeeded. Reproduced the same failure locally with a fixed e2fsprogs timestamp. The test now flips a bit in the stored checksum and still checks for the recovery diagnostic and an unchanged image.
 
 - Upstream merged an independent fix for the same flaky fixture in #117. The branch adopted that implementation when it merged main. The same fixed timestamp exercises the original failure condition.
+
+### 2026-12-06 — Boot configuration recovery instructions
+
+- Clarified that the port 1069 bench command requires a separate TFTP listener. The dnsmasq example uses port 69.
+- Documented when to restore the saved boot configuration after a failed activation or boot. The procedure checks the backup against the original configuration and verifies the restored file after remounting the card.

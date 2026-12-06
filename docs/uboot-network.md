@@ -50,9 +50,10 @@ in `net list` after `usb start`. The startup banner can report no Ethernet
 before USB enumeration.
 
 The command below uses the default TFTP port, 69, with either U-Boot network
-stack. The tested lwIP build also accepts `server:port:filename`. For the
-bench's alternate-port server, use
-`tftpboot 2000000 192.168.1.199:1069:hatos-splash.bmp`. The legacy network
+stack. The tested lwIP build also accepts `server:port:filename`. The bench
+used a separate server listening on UDP 1069.
+Use `tftpboot 2000000 192.168.1.199:1069:hatos-splash.bmp` only with a server
+listening on that port. The legacy network
 stack treats the extra port field as part of the filename.
 
 ```text
@@ -123,10 +124,17 @@ fatload mmc 0:1 2000000 config.txt
 crc32 2000000 ${filesize}
 ```
 
-After the readback matches, run `reset` at the U-Boot prompt. Check the
-serial banner and HATOS startup. If the new bootloader cannot reach its
-prompt, power off the Pi and restore `config.bak` to `config.txt` from a
-card reader. Keep a verified whole-card image before replacing boot files.
+Run `reset` at the U-Boot prompt only after the write and readback succeed
+and the byte count and CRC32 match the candidate. Check the serial banner
+and HATOS startup.
+
+If the write or readback fails, the byte count or CRC32 differs, or HATOS
+fails to start, power off the Pi and put the SD card in a card reader.
+Check `config.bak` against the original byte count and CRC32. Copy the
+verified backup to `config.txt`. Safely eject and remount the card to check
+that the restored `config.txt` has the original byte count and CRC32 before
+returning the card to the Pi. Keep a verified whole-card image before
+replacing boot files.
 
 ## Splash image
 
