@@ -2927,6 +2927,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-pe"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-rg"
 version = "0.1.0"
 dependencies = [
@@ -3092,6 +3096,19 @@ dependencies = [
  "wayland-protocols",
  "wayland-server",
 ]
+
+[[package]]
+name = "hatos-win32"
+version = "0.1.0"
+dependencies = [
+ "hatos-pe",
+ "hatos-winsrv",
+ "libc",
+]
+
+[[package]]
+name = "hatos-winsrv"
+version = "0.1.0"
 
 [[package]]
 name = "hatosctl"

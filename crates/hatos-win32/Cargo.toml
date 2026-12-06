@@ -1,0 +1,21 @@
+[package]
+name = "hatos-win32"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Userspace Win32/NT compatibility runtime, PE loader, SEH dispatcher, and hatos-win runner"
+publish = false
+
+[[bin]]
+name = "hatos-win"
+path = "src/main.rs"
+
+[dependencies]
+hatos-pe = { path = "../hatos-pe" }
+hatos-winsrv = { path = "../hatos-winsrv" }
+libc = "0.2"
+
+[lints]
+workspace = true
