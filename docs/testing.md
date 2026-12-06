@@ -13,6 +13,14 @@ Linux, verifies that Rust refuses a mismatched build generation, and switches
 back to Rust. It checks swap, clean poweroff, and files retained across the
 image updates.
 
+`just smoke-ab1` builds an A/B (`ab1`) card image with the real `hatos-image
+build --layout ab1` and boots it in QEMU `raspi3b` through `hatos-boot`
+(`just build-boot`). Both slots hold the 130-byte test kernel of
+`smoke-boot`, so it tests the image, the initial boot environment and the
+selector, not the HATOS kernel. It checks the initial environment (generation
+1) and autoboot of slot A, then a serial-staged trial of slot B, the consumed
+trial and the rollback to slot A. It does not use `sudo`.
+
 `just smoke-image-lock` checks that QEMU and the image builder refuse a
 conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
 writable and snapshot drives. The QEMU CI job fetches the pinned Linux
