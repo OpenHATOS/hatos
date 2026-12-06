@@ -439,3 +439,67 @@ ui-baseline: build-linux
 # Compare the current Linux-kernel QEMU UI with the Slint baseline.
 ui-compare: build-linux
     python3 scripts/smoke-launcher.py --compare
+
+# List HATOS Imager media targets (pass args="--all" to include planned targets).
+imager-targets *args:
+    cargo run --locked -p hatos-imager-cli -- targets {{args}}
+
+# List HATOS Imager catalog images (workspace default or pass --repo <path-or-url>).
+imager-catalog *args:
+    cargo run --locked -p hatos-imager-cli -- catalog {{args}}
+
+# List eligible destination devices for a HATOS Imager target (default: rpi3b-sd).
+imager-devices *args:
+    cargo run --locked -p hatos-imager-cli -- devices {{args}}
+
+# Format, lint, test, document, and self-check all HATOS Imager crates.
+check-imager:
+    cargo fmt --check
+    cargo clippy -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --all-targets --locked -- -D warnings
+    cargo nextest run -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --locked
+    cargo test --doc -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --no-deps --locked
+    cargo run --locked -p hatos-imager-gui -- --self-check
+
+# Build an RPM package for HATOS Imager under build/packages/ (also builds a DNF repo if createrepo_c is installed).
+imager-package-rpm *args:
+    bash scripts/package-imager-rpm.sh {{args}}
+
+# Build an RPM package and local DNF repository under build/packages/dnf-repo/ (requires rpmbuild and createrepo_c).
+imager-package-dnf:
+    bash scripts/package-imager-rpm.sh --dnf-repo
+
+# Build a Debian/Ubuntu .deb package for HATOS Imager under build/packages/ (uses dpkg-deb or ar+tar).
+imager-package-deb:
+    bash scripts/package-imager-deb.sh
+
+# Build an AppImage for HATOS Imager under build/packages/ (pass --stage-only to stage and validate AppDir only).
+imager-package-appimage *args:
+    bash scripts/package-imager-appimage.sh {{args}}
+
+# Build a Flatpak bundle for HATOS Imager under build/packages/ (pass --stage-only to stage manifest and binaries only).
+imager-package-flatpak *args:
+    bash scripts/package-imager-flatpak.sh {{args}}
+
+# Build Windows x86_64 ZIP (and MSI when WiX v4 is installed) under build/packages/.
+imager-package-windows *args:
+    bash scripts/package-imager-windows.sh {{args}}
+
+# Build macOS ARM64 (.app, .tar.gz, and .dmg on macOS) under build/packages/.
+imager-package-macos-arm *args:
+    bash scripts/package-imager-macos.sh {{args}}
+
+# Sign and publish the built RPM to https://rpm.kerryhatcher.com (pass --dry-run to preview).
+imager-publish-rpm *args:
+    bash scripts/publish-imager-rpm.sh {{args}}
+
+# Build RPM, DEB, AppImage, and Flatpak packages for HATOS Imager on Linux.
+imager-packages: imager-package-rpm imager-package-deb imager-package-appimage imager-package-flatpak
+
+# Validate HATOS Imager desktop/AppStream/Polkit/WiX/plist metadata and stage Linux package layouts.
+check-imager-packaging:
+    bash -n scripts/imager-package-common.sh scripts/package-imager-rpm.sh scripts/package-imager-deb.sh scripts/package-imager-appimage.sh scripts/package-imager-flatpak.sh scripts/package-imager-windows.sh scripts/package-imager-macos.sh scripts/publish-imager-rpm.sh
+    python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/imager/Info.plist", "packaging/imager/hatos-imager.wxs", "packaging/imager/io.github.kerryhatcher.hatos-imager.policy")]'
+    bash scripts/package-imager-deb.sh
+    HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-appimage.sh --stage-only
+    HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-flatpak.sh --stage-only

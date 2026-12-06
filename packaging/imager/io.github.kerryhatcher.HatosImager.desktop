@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HATOS Imager
+GenericName=OS Media Imager
+Comment=Create and verify bootable HATOS SD cards and target media
+Exec=hatos-imager-gui
+Icon=io.github.kerryhatcher.HatosImager
+Terminal=false
+Categories=System;
+Keywords=HATOS;Raspberry Pi;SD;Flash;Imager;
+StartupNotify=true

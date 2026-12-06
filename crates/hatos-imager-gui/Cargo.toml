@@ -1,0 +1,26 @@
+[package]
+name = "hatos-imager-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Iced 0.14 desktop wizard frontend and privilege-separated helper bridge for HATOS Imager"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hatos-imager-core = { path = "../hatos-imager-core" }
+iced_core = { version = "=0.14.0", default-features = false }
+iced_renderer = { version = "=0.14.0", default-features = false, features = ["tiny-skia"] }
+iced_widget = { version = "=0.14.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+softbuffer = { version = "=0.4.8", default-features = false, features = ["kms"] }
+
+[dev-dependencies]
+tempfile = "3"
