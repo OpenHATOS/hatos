@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">HATOS baseball cap with a terminal prompt</title>
+
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="#12192B"/>
+  <rect x="13" y="13" width="230" height="230" rx="51" fill="none" stroke="#29364F" stroke-width="2"/>
+
+  <!-- The curved bill and its underside. -->
+  <path d="M134 150c21-9 43-12 57-7l35 13c6 2 8 8 4 13
+           -11 15-44 23-70 20-23-3-41-11-57-21Z"
+        fill="#BB485B"/>
+  <path d="M134 146c21-9 42-12 57-7l35 13c6 2 8 7 4 11
+           -11 13-43 20-69 17-22-3-42-10-58-20Z"
+        fill="#FA766C"/>
+  <path d="M185 150l30 11c-10 7-28 11-47 10" fill="none" stroke="#FF9D89"
+        stroke-width="3" stroke-linecap="round"/>
+
+  <!-- The button, stitched crown panels, and lower seam. -->
+  <ellipse cx="119" cy="72" rx="10" ry="5" fill="#59D8B1"/>
+  <path d="M41 148c3-46 30-76 73-77 39-2 67 20 76 63l3 11
+           c-22 13-57 22-92 23-33 1-61-8-60-20Z"
+        fill="#9CF4D0"/>
+  <path d="M114 71c39-2 67 20 76 63l3 11c-11 7-26 12-42 16
+           7-29-4-72-37-90Z"
+        fill="#6BDFB7"/>
+  <path d="M111 75C84 84 69 108 67 143m-18 8c39 13 99 9 136-11"
+        fill="none" stroke="#3EB690" stroke-width="3" stroke-linecap="round"/>
+
+  <!-- An embroidered shell prompt. -->
+  <path d="m91 111 15 10-15 10m25-1 17-2" fill="none" stroke="#12192B"
+        stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
