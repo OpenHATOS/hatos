@@ -2536,3 +2536,11 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 - Implemented Phase 1 of `hatos-boot` using TDD: host-tested BCM2837 watchdog math and CLI parser (`wdt.rs`), `md`/`mw` width/alignment/bounds validation protecting the relocated bootloader window (`mem.rs`), and 39-bit AArch64 identity-mapped 2 MiB L2 page-table descriptors (`mmu.rs`).
 - Wired EL3/EL2 → EL1 drop, identity MMU + D/I-cache enable, ARM Generic Timer (`CNTFRQ_EL0`/`CNTPCT_EL0`), `wdt`, `md`/`mw`, and recursion-guarded `run` into `kernel/crates/hatos-boot/src/main.rs` (37 KiB raw image).
 - Added `scripts/smoke-hatos-boot.py` and `just smoke-boot`. QEMU `raspi3b` reached `EL1 mmu=on timer=62500000Hz` in 23 ms, verified `setenv`/`printenv`/`run` with `mw.l`/`md.l` (`00200000: cafebabe`), and verified `wdt start 9000` reset back to a second `hatos-boot>` prompt.
+
+### 2026-12-06 — `hatos-boot` Phase 2 complete and verified in QEMU
+
+- Implemented Phase 2 of `hatos-boot` using TDD:
+  - `mmc_env.rs`: power-fail-safe redundant U-Boot MMC environment persistence at `0x20000` (128 KiB) and `0x80000` (512 KiB), alternating writes to the inactive copy with IEEE CRC32 and torn-write fallback.
+  - `fs.rs`: MBR partition listing/opening (`list_partitions`, `open_partition`) and bounds-checked `ext4load`/`fatload` reusing `kernel-core::{block, ext4, fat32}`, host-tested against real `mke2fs` ext4 (`config/ext4-features.conf`) + `mkfs.vfat` FAT32 MBR images.
+  - `sdhost.rs`: polled BCM2835 SDHOST (`0x3f20_2000`, GPIO48..53 `Alt0`) block driver implementing `BlockDevice` (100 KiB raw `hatos-boot.img`).
+- Upgraded `scripts/smoke-hatos-boot.py` (`just smoke-boot`) to attach a 64 MiB disposable MBR SD image (p1 FAT32 + p2 ext4). Verified in QEMU `raspi3b`: `mmc info` (SDSC 4-bit 25 MHz), `mmc part`, `ext4load mmc 0:2 0x00200000 /boot/payload.bin` (`00200000: deadbeef`, `filesize=11`), alternating `saveenv` (`Primary` `flags=1` -> `Redundant` `flags=2`), and automatic reload of `Some(Redundant) copy (flags=2)` with `persist_marker=hatos_phase2_v2` after `wdt start 9000` reset.
