@@ -19,14 +19,16 @@ user and serves files you own. The foreground server stops after 10 minutes.
 sudo timeout 10m dnsmasq --conf-file=/dev/null --keep-in-foreground --pid-file --port=0 \
   --bind-interfaces --listen-address=192.168.1.199 \
   --enable-tftp --tftp-root=/absolute/path/to/boot-files \
-  --tftp-secure --user="$(id -un)"
+  --tftp-secure --tftp-port-range=40000,40031 --user="$(id -un)"
 ```
 
-Export only the files for this operation. If the port or firewall rules
-differ, use the approved server port in the U-Boot command below. The bench
-transfer used port 1069. TFTP has no peer authentication. Verify the files
-against a trusted local copy before changing the SD card. CRC32 checks for
-transfer and storage errors.
+Export only the files for this operation. The Pi sends its first request to
+UDP port 69. dnsmasq uses a separate UDP port for the transfer. If a firewall
+filters this traffic, allow the request to port 69 and the transfer traffic
+between the Pi and the example server range, UDP 40000–40031. Substitute
+an approved transfer range in both the server command and the firewall rules.
+TFTP has no peer authentication. Verify the files against a trusted local
+copy before changing the SD card. CRC32 checks for transfer and storage errors.
 
 For each file, record its byte count and CRC32 on the host. For example,
 with `hatos-splash.bmp` in the current directory:
@@ -45,17 +47,21 @@ Use an address reserved for the Pi. Confirm the Ethernet adapter appears
 in `net list` after `usb start`. The startup banner can report no Ethernet
 before USB enumeration.
 
+The command below uses the default TFTP port, 69, with either U-Boot network
+stack. The tested lwIP build also accepts `server:port:filename`. For the
+bench's alternate-port server, use
+`tftpboot 2000000 192.168.1.199:1069:hatos-splash.bmp`. The legacy network
+stack treats the extra port field as part of the filename.
+
 ```text
 usb start
 net list
 setenv ipaddr 192.168.1.91
 setenv netmask 255.255.255.0
-tftpboot 2000000 192.168.1.199:69:hatos-splash.bmp
+tftpboot 2000000 192.168.1.199:hatos-splash.bmp
 crc32 2000000 ${filesize}
 ```
 
-The tested U-Boot build uses lwIP and accepts `server:port:filename`.
-Replace `69` with `1069` for the bench's alternate-port server.
 `2000000` is a hexadecimal RAM address used for the small boot files in
 this procedure. Keep the DHCP reservation or check for an address conflict
 before setting a static address. These U-Boot settings apply to the current

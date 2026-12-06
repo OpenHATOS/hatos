@@ -2530,3 +2530,9 @@ Still true after the rebase: the licence change is not on `main` yet. `main` sti
 
 - Local CodeRabbit review identified that a failed `fatload` could leave a previous file in RAM and preserve its byte count. Reproduced it in QEMU with U-Boot 2026.10. A missing file returned an error, then CRC32 still returned `8ce82c44` for the previous 83-byte configuration. Verified the successful backup and readback separately on a disposable overlay. The guide now tells the operator to stop at any transfer or storage error and confirm the original load and backup before proceeding.
 - Changed the dnsmasq example to use foreground mode that drops privileges and a ten-minute lifetime. Debug mode keeps the invoking user ID, which would keep this example running as root.
+
+### 2026-12-06 — TFTP port and workflow verification
+
+- Updated the guide to use the default-port command supported by both U-Boot network stacks. The pinned lwIP implementation accepts a port in the filename argument. The legacy code uses port 69 by default and parses only the server address from that argument.
+- Added an explicit dnsmasq transfer-port range to the firewall example. Verified an owner-only export and byte-for-byte BMP download using dnsmasq in an isolated network namespace.
+- Ran `just check` with the CI test profile. The workspace reported 1,657 passes and two skips. Generated the Clippy and LCOV reports locally after rerunning the coverage-profile workspace tests and the guarded flash self-test. Ran the flash fixture in an isolated Linux VM with a loop device and merged its coverage into the host report.
