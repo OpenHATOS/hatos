@@ -26,6 +26,7 @@ pub mod ring;
 pub mod sigframe;
 pub mod swap;
 pub mod thermal;
+pub mod update;
 pub mod usb_class;
 pub mod v3d;
 pub mod vchiq_mmal;

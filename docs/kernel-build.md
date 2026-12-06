@@ -331,6 +331,32 @@ include:
     (`/dev/camera0`, `/proc/camera`). Note: live silicon checks for BT HCI,
     physical USB MSC/UAC1 devices, V3D shaders, and a CSI camera module await
     hardware bench testing; QEMU verifies host unit tests and clean degradation.
+- **A/B update nodes (#93, track K):** three root-only nodes support the
+  update tooling. `/dev/watchdog` takes over a BCM2837 watchdog that the boot
+  selector left running: at init the kernel re-arms it to a finite
+  confirmation window (`hatos.confirm_window=SECS`, default 120, at most 600)
+  and feeds it from the CPU 0 timer tick, shortening the last feed so the
+  hardware never outlives the window. A stopped watchdog is left alone. Reading
+  `/dev/watchdog` returns `armed=<0|1> remaining_ms=<N>\n`; any write
+  extends the window (`-EIO` once it ended); writing exactly `V` or `V\n`
+  disarms it (the confirm path). `/dev/mmcblk0p2` and `p3` may be opened for
+  writing by euid 0 only while they are not the running slot (derived from
+  `hatos.root=LABEL=hatos-root-<a|b>`, so an unknown slot also refuses) and not
+  claimed by a mount, swap area, or other writer (`-EBUSY`); the open holds the
+  partition claim, so a mount fails while a writer is open. `p1`, `p4` and
+  `/dev/mmcblk0` are never writable (`-EACCES`). Writes are bounded to the
+  partition (`-ENOSPC`, nothing written, for a write that crosses the end),
+  `write(2)` of a large buffer on these nodes is split internally and completes
+  in full or fails (ordinary files still get at most 64 KiB per `write`, the cause
+  of the `dd` short-write finding in #93), and `fsync` flushes SDHOST. `/dev/hatos-bootenv` (32 KiB) maps bytes
+  `0..16384` to the card offset `0x20000` and `16384..32768` to `0x80000`
+  for read and write, and exists only when both copies lie below the first
+  partition; nothing else on the raw card is writable. The decision logic is in
+  `kernel-core/src/update.rs` (host-tested). `hatos.wdt_sim=1` tracks the
+  window in software without touching the hardware registers; it exists for the
+  QEMU smoke test because QEMU's emulated watchdog resets at once instead of
+  counting down. Real watchdog counting, expiry resets and takeover from the
+  selector are not yet verified on hardware.
 - **SDHOST block devices:** `/dev/mmcblk0` and the valid MBR partition
   nodes `/dev/mmcblk0p1` through `p4` expose bounded, root-only reads and
   seeking. `/proc/partitions` reports sizes in KiB.
@@ -570,6 +596,7 @@ just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartbo
 just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
 just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
+just smoke-rust-update-nodes # verify /dev/watchdog, slot writes and /dev/hatos-bootenv in QEMU
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
 just smoke-rust-sd          # verify Rust ext4 data persistence in QEMU
 just smoke-rust-ssh         # verify full OpenSSH, PTYs, 128 KiB stdin pipe, and TCP/UDP in QEMU

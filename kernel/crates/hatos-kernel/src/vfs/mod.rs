@@ -29,6 +29,7 @@ mod ext4;
 mod proc;
 mod sd;
 mod sys;
+mod update;
 
 use backend::{Backend, Backends};
 
@@ -252,6 +253,7 @@ pub fn init(initramfs: &[u8], bootargs: &str, prepared: Option<(MemFs, usize)>) 
         (root, count)
     };
     let _ = root.mkdir("/data", 0o755);
+    sd::note_cmdline(bootargs);
     *VFS.lock() = Some(VfsState::new(root, bootargs));
     count
 }
@@ -367,6 +369,16 @@ pub enum FileObject {
     SdBlock {
         minor: u8,
         offset: usize,
+        /// Exclusive claim held by a writable (inactive root slot) open.
+        claim: Option<drivers::sdhost::ClaimedPartition>,
+    },
+    /// `/dev/watchdog`: the update confirmation window.
+    Watchdog {
+        offset: usize,
+    },
+    /// `/dev/hatos-bootenv`: the two raw boot-environment copies.
+    BootEnv {
+        offset: usize,
     },
     GpioChip,
     I2c {
@@ -480,6 +492,8 @@ impl Drop for FileObject {
             | Self::V3d
             | Self::UsbBlock { .. }
             | Self::SdBlock { .. }
+            | Self::Watchdog { .. }
+            | Self::BootEnv { .. }
             | Self::GpioChip
             | Self::I2c { .. }
             | Self::Spi { .. }
@@ -1414,6 +1428,8 @@ pub fn pread_file(file: &OpenFile, offset: usize, dst: &mut [u8]) -> Result<usiz
         }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::read_at(offset, dst)),
         FileObject::SdBlock { minor, .. } => drivers::sdhost::read_at(*minor, offset, dst),
+        FileObject::Watchdog { .. } => Ok(update::watchdog_read(offset, dst)),
+        FileObject::BootEnv { .. } => update::bootenv_read(offset, dst),
         FileObject::SyntheticFile { data, .. } => {
             if offset >= data.len() {
                 return Ok(0);
@@ -1443,7 +1459,7 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
         file.require_backing_writable()?;
         return drivers::sdhost::write_file(&rel, offset, src);
     }
-    match &*file.object.lock() {
+    match &mut *file.object.lock() {
         FileObject::Ext4File { volume, ino, .. } => {
             let flags = ext4_write_flags(file)?;
             file.require_backing_writable()?;
@@ -1459,7 +1475,14 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
             fs.write_at(*ino, offset, src)
         }
         FileObject::Framebuffer { .. } => Ok(drivers::fb::write_at(offset, src)),
-        FileObject::SdBlock { .. } => Err(-errno::EBADF),
+        FileObject::SdBlock { minor, claim, .. } => {
+            let claim = claim.as_mut().ok_or(-errno::EBADF)?;
+            update::slot_write(*minor, claim, offset, src)
+        }
+        FileObject::BootEnv { .. } => {
+            ext4_write_flags(file)?;
+            update::bootenv_write(offset, src)
+        }
         _ => Err(-errno::ESPIPE),
     }
 }
@@ -1502,6 +1525,10 @@ pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
 ///
 /// # Errors
 /// Returns `-ESPIPE` or `-EINVAL`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat per-FileObject seek size and offset dispatch"
+)]
 pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64> {
     if file.is_path_only() {
         return Err(-errno::EBADF);
@@ -1562,7 +1589,11 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
         FileObject::Framebuffer { offset: off } => {
             (*off, drivers::fb::info().map_or(0, |f| f.size))
         }
-        FileObject::SdBlock { minor, offset: off } => (
+        FileObject::BootEnv { offset: off } => (*off, kernel_core::update::BOOTENV_SIZE),
+        FileObject::Watchdog { offset: off } => (*off, 0),
+        FileObject::SdBlock {
+            minor, offset: off, ..
+        } => (
             *off,
             usize::try_from(drivers::sdhost::geometry(*minor).ok_or(-errno::ENODEV)? * 512)
                 .map_err(|_| -errno::EIO)?,
@@ -1592,6 +1623,8 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
         | FileObject::Ext4File { offset: off, .. }
         | FileObject::SyntheticFile { offset: off, .. }
         | FileObject::SdBlock { offset: off, .. }
+        | FileObject::Watchdog { offset: off }
+        | FileObject::BootEnv { offset: off }
         | FileObject::UsbBlock { offset: off }
         | FileObject::Framebuffer { offset: off } => {
             *off = next_usize;
@@ -1671,6 +1704,8 @@ pub fn fstat_file(file: &OpenFile) -> Result<Stat, i64> {
             Ok(st)
         }
         FileObject::SdBlock { minor, .. } => sd::stat_device(*minor),
+        FileObject::Watchdog { .. } => Ok(update::stat_watchdog()),
+        FileObject::BootEnv { .. } => update::stat_bootenv(),
         FileObject::UsbBlock { .. } => {
             let sz = usize::try_from(drivers::usb_storage::size_bytes()).unwrap_or(usize::MAX);
             let mut st = synthetic_stat(18, 5, file_mode::S_IFCHR | 0o660, sz);
@@ -1793,6 +1828,8 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
         | FileObject::V3d
         | FileObject::UsbBlock { .. }
         | FileObject::SdBlock { .. }
+        | FileObject::Watchdog { .. }
+        | FileObject::BootEnv { .. }
         | FileObject::GpioChip
         | FileObject::I2c { .. }
         | FileObject::Spi { .. }
@@ -1953,8 +1990,18 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             }
             FileObject::BtHci => drivers::bt_hci::read_hci(dst),
             FileObject::Camera => drivers::camera::read_frame(dst),
-            FileObject::SdBlock { minor, offset } => {
+            FileObject::SdBlock { minor, offset, .. } => {
                 let count = drivers::sdhost::read_at(*minor, *offset, dst)?;
+                *offset += count;
+                Ok(count)
+            }
+            FileObject::Watchdog { offset } => {
+                let count = update::watchdog_read(*offset, dst);
+                *offset += count;
+                Ok(count)
+            }
+            FileObject::BootEnv { offset } => {
+                let count = update::bootenv_read(*offset, dst)?;
                 *offset += count;
                 Ok(count)
             }
@@ -2154,8 +2201,27 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 *offset += n;
                 Ok(n)
             }
-            FileObject::SdBlock { .. }
-            | FileObject::SyntheticFile { .. }
+            FileObject::SdBlock {
+                minor,
+                offset,
+                claim,
+            } => {
+                let claim = claim.as_mut().ok_or(-errno::EBADF)?;
+                let count = update::slot_write(*minor, claim, *offset, src)?;
+                *offset += count;
+                Ok(count)
+            }
+            FileObject::Watchdog { .. } => {
+                ext4_write_flags(file)?;
+                update::watchdog_write(src)
+            }
+            FileObject::BootEnv { offset } => {
+                ext4_write_flags(file)?;
+                let count = update::bootenv_write(*offset, src)?;
+                *offset += count;
+                Ok(count)
+            }
+            FileObject::SyntheticFile { .. }
             | FileObject::Dir { .. }
             | FileObject::PipeRead(_)
             | FileObject::Evdev { .. }
@@ -2209,6 +2275,7 @@ pub fn sync_file(file: &OpenFile) -> Result<(), i64> {
         } => volume.sync(),
         FileObject::FatFile { .. }
         | FileObject::SdBlock { .. }
+        | FileObject::BootEnv { .. }
         | FileObject::Dir {
             backing: DirBacking::Data,
             ..
@@ -2291,4 +2358,11 @@ pub fn set_times_fd(
         }
         _ => Err(-errno::EOPNOTSUPP),
     }
+}
+
+/// True when `write(2)` on this descriptor must complete in full or fail
+/// (raw slot and boot-environment nodes), never return a short count.
+#[must_use]
+pub fn is_raw_write_file(file: &OpenFile) -> bool {
+    update::is_raw_write_node(&file.object.lock())
 }

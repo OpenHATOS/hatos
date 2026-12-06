@@ -114,6 +114,34 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
     }
 }
 
+/// Raw slot and boot-environment writes complete in full or return an error: a
+/// large buffer is written in 64 KiB pieces instead of returning a short count
+/// (the `dd` finding in #93). `offset` selects `pwrite` instead of `write`.
+fn write_raw_all(file: &vfs::OpenFile, buf_va: u64, count: u64, offset: Option<usize>) -> i64 {
+    const CHUNK: usize = 64 * 1024;
+    let Ok(total) = usize::try_from(count) else {
+        return -errno::EINVAL;
+    };
+    let mut kbuf = vec![0u8; total.min(CHUNK)];
+    let mut done = 0usize;
+    while done < total {
+        let piece = (total - done).min(CHUNK);
+        if let Err(err) = uaccess::copy_from_user(&mut kbuf[..piece], buf_va + done as u64) {
+            return err;
+        }
+        let result = match offset {
+            Some(base) => vfs::pwrite_file(file, base + done, &kbuf[..piece]),
+            None => vfs::try_write_file(file, &kbuf[..piece]),
+        };
+        match result {
+            Ok(n) if n == piece => done += n,
+            Ok(_) => return -errno::EIO,
+            Err(err) => return err,
+        }
+    }
+    i64::try_from(done).unwrap_or(i64::MAX)
+}
+
 pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -124,6 +152,9 @@ pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd_i32) else {
         return -errno::EBADF;
     };
+    if vfs::is_raw_write_file(&entry.file) {
+        return write_raw_all(&entry.file, buf_va, count, None);
+    }
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
     let mut kbuf = vec![0u8; len];
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
@@ -237,6 +268,9 @@ pub fn sys_pwrite64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
     let Ok(off) = usize::try_from(offset) else {
         return -errno::EINVAL;
     };
+    if vfs::is_raw_write_file(&entry.file) {
+        return write_raw_all(&entry.file, buf_va, count, Some(off));
+    }
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
     let mut kbuf = vec![0u8; len];
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {

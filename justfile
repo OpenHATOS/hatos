@@ -312,6 +312,10 @@ smoke-rust-sd: build-rust-kernel build-rust-kernel-slim
 smoke-rust-swap: build-rust-kernel build-rust-kernel-slim
     python3 scripts/smoke-rust-sd.py --swap-pressure
 
+# Verify the A/B update nodes (/dev/watchdog, slot writes, /dev/hatos-bootenv) in QEMU.
+smoke-rust-update-nodes: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-update-nodes.py
+
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot
     python3 scripts/deploy-pi3.py --qemu --smoke

@@ -89,6 +89,19 @@ remounts, busy unmount, lazy detach, and the dot-to-dot root pivot. It requires
 the disposable guest marker before making any mount changes. The serial log
 is saved in `build/rust-mount-smoke.log`.
 
+Run `just smoke-rust-update-nodes` for the A/B update kernel nodes. It boots
+the slim kernel on a synthetic MBR card (p1 FAT, p2 and p3 root slots, p4 data)
+with `hatos.root=LABEL=hatos-root-a hatos.wdt_sim=1 hatos.confirm_window=30`
+and runs an AArch64 fixture (`tests/rust-update-nodes.rs`). It checks the
+simulated confirmation window (countdown, keep-alive, expiry, `V` disarm),
+`-EBUSY` for the running slot, `-EACCES` for p1, p4, the whole disk and
+non-root users, a 300 KiB single `write(2)` to the inactive slot with read-back,
+`fsync`, bounds (`-ENOSPC`, no bytes written) and exclusivity of the writer,
+and the `/dev/hatos-bootenv` mapping onto `0x20000` and `0x80000` with the
+neighbouring bytes unchanged. QEMU cannot exercise the real watchdog countdown,
+so the hardware takeover is covered only by host unit tests until a bench run.
+The serial log is saved in `build/rust-update-nodes-smoke.log`.
+
 Run `just smoke-rust-ext4-ro` to exercise the Rust ext4 reader against a
 HATOS image built by `hatos-image`. The guest mounts the root partition
 read-only, checks directory search and file read permissions, executes
