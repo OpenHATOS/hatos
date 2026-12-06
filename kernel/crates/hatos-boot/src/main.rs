@@ -1,16 +1,17 @@
 //! Bare-metal `AArch64` entry point for `hatos-boot`.
 //!
 //! Loaded by Raspberry Pi 3 B firmware (`start.elf` / `armstub8`) or QEMU `raspi3b`
-//! at `0x80000` with the Flattened Device Tree physical address in `x0`. Relocates
-//! itself to `0x0400_0000`, initializes PL011 UART0, parses the DTB via `kernel-core`,
-//! and runs the interactive `hatos-boot>` serial console.
+//! at `0x80000` with the Flattened Device Tree physical address in `x0`. Drops
+//! `EL3`/`EL2` -> `EL1`, relocates itself to `0x0400_0000`, enables an identity-mapped
+//! MMU with D-cache and I-cache, initializes PL011 UART0, parses the DTB via
+//! `kernel-core`, and runs the interactive `hatos-boot>` serial console.
 #![cfg_attr(target_os = "none", no_std)]
 #![cfg_attr(target_os = "none", no_main)]
 #![cfg_attr(
     target_os = "none",
     expect(
         unsafe_code,
-        reason = "Bare-metal bootloader uses inline assembly, MMIO registers, and raw DTB reads"
+        reason = "Bare-metal bootloader uses inline assembly, MMIO registers, MMU setup, and raw memory inspection"
     )
 )]
 
@@ -34,9 +35,35 @@ mod bare_metal {
         BANNER,
         cmd::{BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, split_statements, tokenize},
         env::EnvStore,
+        mem::{AccessWidth, parse_md, parse_mw},
+        mmu::{MAIR_EL1_VALUE, TCR_EL1_IDENTITY, l1_table_entry, populate_identity_l2},
+        wdt::{
+            PM_PASSWORD, PM_RSTC, PM_RSTC_WRCFG_FULL_RESET, PM_WDOG, WdtAction, encode_start_regs,
+            encode_stop_rstc, parse_wdt_args,
+        },
     };
     use kernel_core::dtb::{BoardInfo, DEFAULT_PL011_BASE, DEFAULT_PM_BASE};
     use linked_list_allocator::Heap;
+
+    const MAX_RUN_DEPTH: usize = 8;
+
+    const UART_DR: usize = 0x00;
+    const UART_FR: usize = 0x18;
+    const UART_IBRD: usize = 0x24;
+    const UART_FBRD: usize = 0x28;
+    const UART_LCRH: usize = 0x2c;
+    const UART_CR: usize = 0x30;
+    const UART_IMSC: usize = 0x38;
+    const UART_ICR: usize = 0x44;
+
+    const FR_BUSY: u32 = 1 << 3;
+    const FR_RXFE: u32 = 1 << 4;
+    const FR_TXFF: u32 = 1 << 5;
+    const LCRH_FEN: u32 = 1 << 4;
+    const LCRH_WLEN_8: u32 = 0b11 << 5;
+    const CR_UARTEN: u32 = 1 << 0;
+    const CR_TXE: u32 = 1 << 8;
+    const CR_RXE: u32 = 1 << 9;
 
     struct BootAllocator(UnsafeCell<Heap>);
 
@@ -78,28 +105,12 @@ mod bare_metal {
     const HEAP_SIZE: usize = 256 * 1024;
     static mut BOOT_HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
-    const UART_DR: usize = 0x00;
-    const UART_FR: usize = 0x18;
-    const UART_IBRD: usize = 0x24;
-    const UART_FBRD: usize = 0x28;
-    const UART_LCRH: usize = 0x2c;
-    const UART_CR: usize = 0x30;
-    const UART_IMSC: usize = 0x38;
-    const UART_ICR: usize = 0x44;
+    #[repr(C, align(4096))]
+    struct PageTable([u64; 512]);
 
-    const FR_BUSY: u32 = 1 << 3;
-    const FR_RXFE: u32 = 1 << 4;
-    const FR_TXFF: u32 = 1 << 5;
-    const LCRH_FEN: u32 = 1 << 4;
-    const LCRH_WLEN_8: u32 = 0b11 << 5;
-    const CR_UARTEN: u32 = 1 << 0;
-    const CR_TXE: u32 = 1 << 8;
-    const CR_RXE: u32 = 1 << 9;
-
-    const PM_RSTC: usize = 0x1c;
-    const PM_WDOG: usize = 0x24;
-    const PM_PASSWORD: u32 = 0x5a00_0000;
-    const PM_RSTC_FULLRST: u32 = 0x0000_0020;
+    static mut BOOT_L1: PageTable = PageTable([0; 512]);
+    static mut BOOT_L2_0: PageTable = PageTable([0; 512]);
+    static mut BOOT_L2_1: PageTable = PageTable([0; 512]);
 
     global_asm!(
         r#"
@@ -131,6 +142,9 @@ mod bare_metal {
 
     .Lcpu0_continue:
         msr     daifset, #0xf
+
+        /* Drop EL3 -> EL2 -> EL1 cleanly before relocation and MMU setup. */
+        bl      .Ldrop_to_el1
 
         /* Self-relocate to __boot_start (0x0400_0000). */
         adr     x1, _start
@@ -171,8 +185,119 @@ mod bare_metal {
     .Lhalt:
         wfe
         b       .Lhalt
+
+    .Ldrop_to_el1:
+        mov     x20, x30
+        mrs     x1, CurrentEL
+        lsr     x1, x1, #2
+        cmp     x1, #3
+        b.eq    .Lfrom_el3
+        cmp     x1, #2
+        b.eq    .Lfrom_el2
+        b       .Lin_el1
+
+    .Lfrom_el3:
+        mov     x2, #0x5b1              /* SCR_EL3: RW=1, HCE=1, NS=1, RES1 */
+        msr     scr_el3, x2
+        mov     x2, #0x3c9              /* SPSR_EL3: DAIF masked | EL2h */
+        msr     spsr_el3, x2
+        adr     x2, .Lfrom_el2
+        msr     elr_el3, x2
+        eret
+
+    .Lfrom_el2:
+        mrs     x2, cnthctl_el2
+        orr     x2, x2, #3              /* Allow EL1/EL0 physical timer & counter */
+        msr     cnthctl_el2, x2
+        msr     cntvoff_el2, xzr
+        mov     x2, #(1 << 31)          /* HCR_EL2: RW=1 (AArch64 EL1) */
+        msr     hcr_el2, x2
+        msr     cptr_el2, xzr           /* Do not trap FP/SIMD to EL2 */
+        mov     x2, #0x3c5              /* SPSR_EL2: DAIF masked | EL1h */
+        msr     spsr_el2, x2
+        adr     x2, .Lin_el1
+        msr     elr_el2, x2
+        eret
+
+    .Lin_el1:
+        mov     x2, #(3 << 20)          /* CPACR_EL1.FPEN = 0b11 */
+        msr     cpacr_el1, x2
+        isb
+        ret     x20
     "#
     );
+
+    fn enable_identity_mmu() {
+        // SAFETY: Called once on CPU 0 in EL1 with IRQs masked after `.bss` is zeroed.
+        unsafe {
+            let l1 = &mut (*core::ptr::addr_of_mut!(BOOT_L1)).0;
+            let l2_0 = &mut (*core::ptr::addr_of_mut!(BOOT_L2_0)).0;
+            let l2_1 = &mut (*core::ptr::addr_of_mut!(BOOT_L2_1)).0;
+
+            populate_identity_l2(l2_0, l2_1);
+            l1[0] = l1_table_entry(core::ptr::addr_of!(BOOT_L2_0) as u64);
+            l1[1] = l1_table_entry(core::ptr::addr_of!(BOOT_L2_1) as u64);
+
+            let l1_pa = core::ptr::addr_of!(BOOT_L1) as u64;
+            asm!(
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {l1}",
+                "dsb ish",
+                "tlbi vmalle1is",
+                "dsb ish",
+                "isb",
+                "mrs {sctlr}, sctlr_el1",
+                "orr {sctlr}, {sctlr}, #(1 << 0)",   // M: MMU enable
+                "orr {sctlr}, {sctlr}, #(1 << 2)",   // C: D-cache enable
+                "orr {sctlr}, {sctlr}, #(1 << 12)",  // I: I-cache enable
+                "bic {sctlr}, {sctlr}, #(1 << 1)",   // A: no strict alignment fault
+                "msr sctlr_el1, {sctlr}",
+                "isb",
+                mair = in(reg) MAIR_EL1_VALUE,
+                tcr = in(reg) TCR_EL1_IDENTITY,
+                l1 = in(reg) l1_pa,
+                sctlr = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+
+    fn current_el() -> u64 {
+        let el: u64;
+        // SAFETY: Reading `CurrentEL` is always valid in EL1.
+        unsafe { asm!("mrs {}, CurrentEL", out(reg) el, options(nomem, nostack)) };
+        (el >> 2) & 0b11
+    }
+
+    fn mmu_enabled() -> bool {
+        let sctlr: u64;
+        // SAFETY: Reading `SCTLR_EL1` is always valid in EL1.
+        unsafe { asm!("mrs {}, sctlr_el1", out(reg) sctlr, options(nomem, nostack)) };
+        (sctlr & 1) != 0
+    }
+
+    fn cntfrq_hz() -> u64 {
+        let freq: u64;
+        // SAFETY: Reading `CNTFRQ_EL0` is always valid after EL1 timer enable.
+        unsafe { asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack)) };
+        freq
+    }
+
+    fn cntpct() -> u64 {
+        let cnt: u64;
+        // SAFETY: Reading `CNTPCT_EL0` is always valid after `CNTHCTL_EL2` setup.
+        unsafe { asm!("mrs {}, cntpct_el0", out(reg) cnt, options(nomem, nostack)) };
+        cnt
+    }
+
+    fn get_timer_ms() -> u64 {
+        let freq = cntfrq_hz();
+        if freq == 0 {
+            return 0;
+        }
+        cntpct().saturating_mul(1_000) / freq
+    }
 
     struct Pl011 {
         base: usize,
@@ -212,12 +337,12 @@ mod bare_metal {
         }
 
         fn read_reg(&self, offset: usize) -> u32 {
-            // SAFETY: PL011 MMIO registers are identity-mapped at `self.base`.
+            // SAFETY: PL011 MMIO registers are identity-mapped Device-nGnRnE at `self.base`.
             unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
         }
 
         fn write_reg(&self, offset: usize, val: u32) {
-            // SAFETY: PL011 MMIO registers are identity-mapped at `self.base`.
+            // SAFETY: PL011 MMIO registers are identity-mapped Device-nGnRnE at `self.base`.
             unsafe { core::ptr::write_volatile((self.base + offset) as *mut u32, val) }
         }
     }
@@ -234,18 +359,117 @@ mod bare_metal {
         }
     }
 
+    fn wdt_start(pm_base: usize, ticks: u32) {
+        // SAFETY: BCM2837 PM_RSTC and PM_WDOG are identity-mapped Device-nGnRnE MMIO.
+        unsafe {
+            let cur_rstc = core::ptr::read_volatile((pm_base + PM_RSTC) as *const u32);
+            let (wdog, rstc) = encode_start_regs(cur_rstc, ticks);
+            core::ptr::write_volatile((pm_base + PM_WDOG) as *mut u32, wdog);
+            core::ptr::write_volatile((pm_base + PM_RSTC) as *mut u32, rstc);
+        }
+    }
+
+    fn wdt_stop(pm_base: usize) {
+        // SAFETY: BCM2837 PM_RSTC is identity-mapped Device-nGnRnE MMIO.
+        unsafe {
+            let cur_rstc = core::ptr::read_volatile((pm_base + PM_RSTC) as *const u32);
+            let rstc = encode_stop_rstc(cur_rstc);
+            core::ptr::write_volatile((pm_base + PM_RSTC) as *mut u32, rstc);
+        }
+    }
+
     fn reset_board(pm_base: usize) -> ! {
         // SAFETY: BCM2837 PM_WDOG and PM_RSTC trigger an immediate hardware reset.
         unsafe {
             core::ptr::write_volatile((pm_base + PM_WDOG) as *mut u32, PM_PASSWORD | 0x000a);
             core::ptr::write_volatile(
                 (pm_base + PM_RSTC) as *mut u32,
-                PM_PASSWORD | PM_RSTC_FULLRST,
+                PM_PASSWORD | PM_RSTC_WRCFG_FULL_RESET,
             );
         }
         loop {
             // SAFETY: Halt until the watchdog resets the SoC.
             unsafe { asm!("wfe", options(nomem, nostack)) };
+        }
+    }
+
+    fn exec_md(uart: &mut Pl011, cmd_name: &str, args: &[&str]) {
+        let Ok(req) = parse_md(cmd_name, args) else {
+            let _ = writeln!(uart, "usage: md[.b|.w|.l|.q] <addr> [count]");
+            return;
+        };
+        let step = req.width.bytes();
+        let per_line = match req.width {
+            AccessWidth::Byte => 16,
+            AccessWidth::Word16 => 8,
+            AccessWidth::Long32 => 4,
+            AccessWidth::Quad64 => 2,
+        };
+        for i in 0..req.count {
+            let addr = req.addr + (i as u64) * step;
+            if i % per_line == 0 {
+                if i > 0 {
+                    let _ = writeln!(uart);
+                }
+                let _ = write!(uart, "{addr:08x}:");
+            }
+            let ptr = usize::try_from(addr).unwrap_or(0);
+            match req.width {
+                AccessWidth::Byte => {
+                    // SAFETY: `parse_md` validated alignment and RAM/MMIO bounds.
+                    let v = unsafe { core::ptr::read_volatile(ptr as *const u8) };
+                    let _ = write!(uart, " {v:02x}");
+                }
+                AccessWidth::Word16 => {
+                    // SAFETY: `parse_md` validated alignment and RAM/MMIO bounds.
+                    let v = unsafe { core::ptr::read_volatile(ptr as *const u16) };
+                    let _ = write!(uart, " {v:04x}");
+                }
+                AccessWidth::Long32 => {
+                    // SAFETY: `parse_md` validated alignment and RAM/MMIO bounds.
+                    let v = unsafe { core::ptr::read_volatile(ptr as *const u32) };
+                    let _ = write!(uart, " {v:08x}");
+                }
+                AccessWidth::Quad64 => {
+                    // SAFETY: `parse_md` validated alignment and RAM/MMIO bounds.
+                    let v = unsafe { core::ptr::read_volatile(ptr as *const u64) };
+                    let _ = write!(uart, " {v:016x}");
+                }
+            }
+        }
+        let _ = writeln!(uart);
+    }
+
+    fn exec_mw(uart: &mut Pl011, cmd_name: &str, args: &[&str]) {
+        let Ok(req) = parse_mw(cmd_name, args) else {
+            let _ = writeln!(uart, "usage: mw[.b|.w|.l|.q] <addr> <value> [count]");
+            return;
+        };
+        let step = req.width.bytes();
+        for i in 0..req.count {
+            let addr = req.addr + (i as u64) * step;
+            let ptr = usize::try_from(addr).unwrap_or(0);
+            match req.width {
+                AccessWidth::Byte => {
+                    let v = u8::try_from(req.value).unwrap_or(0);
+                    // SAFETY: `parse_mw` validated alignment, RAM/MMIO bounds, and bootloader protection.
+                    unsafe { core::ptr::write_volatile(ptr as *mut u8, v) };
+                }
+                AccessWidth::Word16 => {
+                    let v = u16::try_from(req.value).unwrap_or(0);
+                    // SAFETY: `parse_mw` validated alignment, RAM/MMIO bounds, and bootloader protection.
+                    unsafe { core::ptr::write_volatile(ptr as *mut u16, v) };
+                }
+                AccessWidth::Long32 => {
+                    let v = u32::try_from(req.value).unwrap_or(0);
+                    // SAFETY: `parse_mw` validated alignment, RAM/MMIO bounds, and bootloader protection.
+                    unsafe { core::ptr::write_volatile(ptr as *mut u32, v) };
+                }
+                AccessWidth::Quad64 => {
+                    // SAFETY: `parse_mw` validated alignment, RAM/MMIO bounds, and bootloader protection.
+                    unsafe { core::ptr::write_volatile(ptr as *mut u64, req.value) };
+                }
+            }
         }
     }
 
@@ -290,22 +514,109 @@ mod bare_metal {
         }
     }
 
-    fn run_command(
-        uart: &mut Pl011,
-        env: &mut EnvStore,
-        board: Option<&BoardInfo>,
+    struct BootCtx<'a> {
+        uart: &'a mut Pl011,
+        env: &'a mut EnvStore,
+        board: Option<&'a BoardInfo>,
         dtb_pa: u64,
         pm_base: usize,
-        stmt: &str,
-    ) {
+    }
+
+    fn run_line(ctx: &mut BootCtx<'_>, line: &str, depth: usize) {
+        if depth > MAX_RUN_DEPTH {
+            let _ = writeln!(ctx.uart, "error: max 'run' recursion depth exceeded");
+            return;
+        }
+        let mut stmts = [""; MAX_ARGS];
+        let count = split_statements(line, &mut stmts);
+        for stmt in &stmts[..count] {
+            run_command(ctx, stmt, depth);
+        }
+    }
+
+    fn exec_bdinfo(ctx: &mut BootCtx<'_>) {
+        let _ = writeln!(ctx.uart, "dtb_pa      = {:#010x}", ctx.dtb_pa);
+        let _ = writeln!(
+            ctx.uart,
+            "arch_state  = EL{} mmu={} timer={}Hz uptime={}ms",
+            current_el(),
+            if mmu_enabled() { "on" } else { "off" },
+            cntfrq_hz(),
+            get_timer_ms()
+        );
+        if let Some(info) = ctx.board {
+            let _ = writeln!(ctx.uart, "model       = {}", info.model.as_str());
+            let _ = writeln!(ctx.uart, "cpus        = {}", info.cpu_count);
+            let _ = writeln!(ctx.uart, "pl011_base  = {:#010x}", info.pl011_base);
+            for region in &info.memory_regions[..info.memory_region_count] {
+                let _ = writeln!(
+                    ctx.uart,
+                    "ram         = {:#010x}..{:#010x}",
+                    region.base,
+                    region.base + region.size
+                );
+            }
+        } else {
+            let _ = writeln!(ctx.uart, "dtb         = (unavailable)");
+        }
+    }
+
+    fn exec_run(ctx: &mut BootCtx<'_>, vars: &[&str], depth: usize) {
+        if vars.is_empty() {
+            let _ = writeln!(ctx.uart, "usage: run <var>...");
+            return;
+        }
+        for &var_name in vars {
+            let mut copy = [0u8; MAX_LINE_LEN];
+            let copied_len = ctx.env.get(var_name).map(|val| {
+                let bytes = val.as_bytes();
+                let len = bytes.len().min(copy.len());
+                copy[..len].copy_from_slice(&bytes[..len]);
+                len
+            });
+            if let Some(len) = copied_len {
+                if let Ok(script) = core::str::from_utf8(&copy[..len]) {
+                    run_line(ctx, script, depth + 1);
+                }
+            } else {
+                let _ = writeln!(ctx.uart, "## Error: \"{var_name}\" not defined");
+                break;
+            }
+        }
+    }
+
+    fn exec_wdt(ctx: &mut BootCtx<'_>, args: &[&str]) {
+        match parse_wdt_args(args) {
+            Ok(WdtAction::Start { ms, ticks }) => {
+                let _ = writeln!(ctx.uart, "wdt: armed for {ms} ms ({ticks} ticks)");
+                wdt_start(ctx.pm_base, ticks);
+            }
+            Ok(WdtAction::Stop) => {
+                wdt_stop(ctx.pm_base);
+                let _ = writeln!(ctx.uart, "wdt: stopped");
+            }
+            Ok(WdtAction::Expire) => {
+                let _ = writeln!(ctx.uart, "wdt: expiring now...");
+                reset_board(ctx.pm_base);
+            }
+            Err(err) => {
+                let _ = writeln!(
+                    ctx.uart,
+                    "wdt error ({err:?}): usage: wdt start <ms> | stop | expire"
+                );
+            }
+        }
+    }
+
+    fn run_command(ctx: &mut BootCtx<'_>, stmt: &str, depth: usize) {
         let mut expanded = [0u8; MAX_LINE_LEN];
-        let Ok(line) = expand_vars(stmt, env, &mut expanded) else {
-            let _ = writeln!(uart, "error: variable expansion failed");
+        let Ok(line) = expand_vars(stmt, ctx.env, &mut expanded) else {
+            let _ = writeln!(ctx.uart, "error: variable expansion failed");
             return;
         };
         let mut args = [""; MAX_ARGS];
         let Ok(count) = tokenize(line, &mut args) else {
-            let _ = writeln!(uart, "error: command syntax error");
+            let _ = writeln!(ctx.uart, "error: command syntax error");
             return;
         };
         if count == 0 {
@@ -334,62 +645,49 @@ mod bare_metal {
                     BuiltinCmd::Mw,
                     BuiltinCmd::Reset,
                 ] {
-                    let _ = writeln!(uart, "  {}", cmd.summary());
+                    let _ = writeln!(ctx.uart, "  {}", cmd.summary());
                 }
             }
             Some(BuiltinCmd::Version) => {
-                let _ = writeln!(uart, "{BANNER}");
+                let _ = writeln!(ctx.uart, "{BANNER}");
             }
-            Some(BuiltinCmd::Bdinfo) => {
-                let _ = writeln!(uart, "dtb_pa      = {dtb_pa:#010x}");
-                if let Some(info) = board {
-                    let _ = writeln!(uart, "model       = {}", info.model.as_str());
-                    let _ = writeln!(uart, "cpus        = {}", info.cpu_count);
-                    let _ = writeln!(uart, "pl011_base  = {:#010x}", info.pl011_base);
-                    for region in &info.memory_regions[..info.memory_region_count] {
-                        let _ = writeln!(
-                            uart,
-                            "ram         = {:#010x}..{:#010x}",
-                            region.base,
-                            region.base + region.size
-                        );
-                    }
-                } else {
-                    let _ = writeln!(uart, "dtb         = (unavailable)");
-                }
-            }
+            Some(BuiltinCmd::Bdinfo) => exec_bdinfo(ctx),
             Some(BuiltinCmd::Printenv) => {
                 if count == 1 {
-                    for (k, v) in env.iter() {
-                        let _ = writeln!(uart, "{k}={v}");
+                    for (k, v) in ctx.env.iter() {
+                        let _ = writeln!(ctx.uart, "{k}={v}");
                     }
                 } else {
                     let key = args[1];
-                    if let Some(val) = env.get(key) {
-                        let _ = writeln!(uart, "{key}={val}");
+                    if let Some(val) = ctx.env.get(key) {
+                        let _ = writeln!(ctx.uart, "{key}={val}");
                     } else {
-                        let _ = writeln!(uart, "## Error: \"{key}\" not defined");
+                        let _ = writeln!(ctx.uart, "## Error: \"{key}\" not defined");
                     }
                 }
             }
             Some(BuiltinCmd::Setenv) => {
                 if count < 2 {
-                    let _ = writeln!(uart, "usage: setenv <name> [value]");
+                    let _ = writeln!(ctx.uart, "usage: setenv <name> [value]");
                 } else if count == 2 {
-                    let _ = env.unset(args[1]);
-                } else if let Err(err) = env.set(args[1], args[2]) {
-                    let _ = writeln!(uart, "setenv failed: {err:?}");
+                    let _ = ctx.env.unset(args[1]);
+                } else if let Err(err) = ctx.env.set(args[1], args[2]) {
+                    let _ = writeln!(ctx.uart, "setenv failed: {err:?}");
                 }
             }
+            Some(BuiltinCmd::Run) => exec_run(ctx, &args[1..count], depth),
+            Some(BuiltinCmd::Wdt) => exec_wdt(ctx, &args[1..count]),
+            Some(BuiltinCmd::Md) => exec_md(ctx.uart, args[0], &args[1..count]),
+            Some(BuiltinCmd::Mw) => exec_mw(ctx.uart, args[0], &args[1..count]),
             Some(BuiltinCmd::Reset) => {
-                let _ = writeln!(uart, "resetting...");
-                reset_board(pm_base);
+                let _ = writeln!(ctx.uart, "resetting...");
+                reset_board(ctx.pm_base);
             }
             Some(_) => {
-                let _ = writeln!(uart, "{}: not yet implemented in Phase 0", args[0]);
+                let _ = writeln!(ctx.uart, "{}: not yet implemented in Phase 1", args[0]);
             }
             None => {
-                let _ = writeln!(uart, "Unknown command '{}' - try 'help'", args[0]);
+                let _ = writeln!(ctx.uart, "Unknown command '{}' - try 'help'", args[0]);
             }
         }
     }
@@ -400,6 +698,8 @@ mod bare_metal {
         unsafe {
             ALLOCATOR.init(core::ptr::addr_of_mut!(BOOT_HEAP).cast::<u8>(), HEAP_SIZE);
         }
+
+        enable_identity_mmu();
 
         let board = parse_dtb_from_pa(dtb_pa);
         let uart_base =
@@ -413,7 +713,12 @@ mod bare_metal {
         if let Some(info) = &board {
             let _ = writeln!(uart, "Model: {}", info.model.as_str());
         }
-        let _ = writeln!(uart, "DTB:   {dtb_pa:#010x}");
+        let _ = writeln!(
+            uart,
+            "DTB:   {dtb_pa:#010x} (EL{} mmu={})",
+            current_el(),
+            if mmu_enabled() { "on" } else { "off" }
+        );
 
         let mut env = EnvStore::new();
         let _ = env.set("kernel_addr_r", "0x00080000");
@@ -426,11 +731,14 @@ mod bare_metal {
             let _ = write!(uart, "hatos-boot> ");
             let len = read_line(&mut uart, &mut line_buf);
             if let Ok(line) = core::str::from_utf8(&line_buf[..len]) {
-                let mut stmts = [""; MAX_ARGS];
-                let count = split_statements(line, &mut stmts);
-                for stmt in &stmts[..count] {
-                    run_command(&mut uart, &mut env, board.as_ref(), dtb_pa, pm_base, stmt);
-                }
+                let mut ctx = BootCtx {
+                    uart: &mut uart,
+                    env: &mut env,
+                    board: board.as_ref(),
+                    dtb_pa,
+                    pm_base,
+                };
+                run_line(&mut ctx, line, 0);
             }
         }
     }
