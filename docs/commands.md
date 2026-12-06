@@ -34,7 +34,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
-| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`, `diffutils`) compile any C code |
 | `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
@@ -42,6 +42,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
+| `just smoke-posix-utilities` | Yes | Verifies packaged `diffutils` (`diff`, `cmp`), `coreutils --list`, and Brush builtins in Rust-kernel QEMU |
 | `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |
 | `just smoke-storage` | Yes | Checks Rust SDHOST block nodes, HATOS card detection, and legacy FAT32/ext2 persistence |
 | `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |

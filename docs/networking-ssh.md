@@ -38,13 +38,16 @@ shell so its operators reach the guest. OpenSSH returns the remote shell's exit
 status. Run `coreutils --list` to list the packaged uutils applets, or invoke a specific
 applet directly with `coreutils APPLET`.
 
-`just build` builds Brush 0.5.0 and uutils coreutils 0.13.0 for ARM64 musl
-using their published Cargo lockfiles. It installs them into the initramfs
-under `/bin`, with links for individual applets and licenses under
-`/etc/hatos/licenses`. The build selects applets that work with the guest
-toolchain without target C headers. The checksum applets backed by uutils'
-shared digest implementation, including `sha256sum`, are omitted.
-See [uutils coreutils](https://github.com/uutils/coreutils).
+`just build` builds Brush 0.5.0, uutils coreutils 0.13.0, and uutils
+diffutils 0.6.0 (`diff`, `cmp`) for ARM64 musl using their published Cargo
+lockfiles. It installs them into the initramfs under `/bin`, with links for
+individual applets and licences under `/etc/hatos/licenses`. The build selects
+applets that compile with the guest toolchain without C code or target C
+headers; digest applets that invoke C (such as `cksum` via `blake3` NEON C
+sources and `sha256sum`) are omitted. See
+[uutils coreutils](https://github.com/uutils/coreutils),
+[uutils diffutils](https://github.com/uutils/diffutils), and the
+[POSIX utilities inventory](posix-utilities.md).
 
 ## Network implementation
 

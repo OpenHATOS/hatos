@@ -13,7 +13,7 @@ cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
 guest_tools="$root/build/guest-tools"
 # shellcheck source=scripts/guest-tools.sh
 source "$root/scripts/guest-tools.sh"
-if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; then
+if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" || ! -x "$guest_tools/bin/diffutils" ]]; then
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
@@ -39,6 +39,7 @@ dir /etc/hatos/units 755 0 0
 dir /etc/hatos/licenses 755 0 0
 file /etc/hatos/licenses/brush.txt $root/config/licenses/brush.txt 644 0 0
 file /etc/hatos/licenses/coreutils.txt $root/config/licenses/coreutils.txt 644 0 0
+file /etc/hatos/licenses/diffutils.txt $root/config/licenses/diffutils.txt 644 0 0
 file /etc/hatos/licenses/fff.txt $root/config/licenses/fff.txt 644 0 0
 file /etc/hatos/licenses/ripgrep.txt $root/config/licenses/ripgrep.txt 644 0 0
 file /etc/hatos/licenses/russh.txt $root/config/licenses/russh.txt 644 0 0
@@ -59,6 +60,7 @@ file /bin/hgit $root/target/aarch64-unknown-linux-musl/release/hgit 755 0 0
 file /bin/hrg $root/target/aarch64-unknown-linux-musl/release/hrg 755 0 0
 file /bin/brush $guest_tools/bin/brush 755 0 0
 file /bin/coreutils $guest_tools/bin/coreutils 755 0 0
+file /bin/diffutils $guest_tools/bin/diffutils 755 0 0
 file /bin/hatos-console $root/target/aarch64-unknown-linux-musl/release/hatos-console 755 0 0
 file /bin/hatos-mount $root/target/aarch64-unknown-linux-musl/release/hatos-mount 755 0 0
 file /bin/hatosctl $root/target/aarch64-unknown-linux-musl/release/hatosctl 755 0 0
@@ -80,6 +82,9 @@ LIST
 fi
 for applet in "${coreutils_applets[@]}"; do
     printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"
+done
+for applet in "${diffutils_applets[@]}"; do
+    printf 'slink /bin/%s diffutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"
 done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"

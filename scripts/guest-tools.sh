@@ -4,6 +4,7 @@
 
 brush_version=0.5.0
 coreutils_version=0.13.0
+diffutils_version=0.6.0
 # Select applets that build with the guest toolchain without a C sysroot.
 coreutils_applets=(
     arch base32 base64 basename basenc cat chmod comm
@@ -13,6 +14,9 @@ coreutils_applets=(
     rm rmdir seq shred shuf
     sleep sort split stat sum sync tac tail tee test touch tr true truncate tsort
     tty uname unexpand uniq unlink vdir wc whoami yes
+)
+diffutils_applets=(
+    cmp diff
 )
 
 # install_guest_tools REPO_ROOT INSTALL_ROOT TARGET_DIR
@@ -24,4 +28,6 @@ install_guest_tools() {
     cargo install --config "$root/.cargo/config.toml" --locked --version "=$coreutils_version" \
         --target aarch64-unknown-linux-musl --root "$install_root" --target-dir "$target_dir" \
         --no-default-features --features "$coreutils_features" coreutils
+    cargo install --config "$root/.cargo/config.toml" --locked --version "=$diffutils_version" \
+        --target aarch64-unknown-linux-musl --root "$install_root" --target-dir "$target_dir" diffutils
 }
