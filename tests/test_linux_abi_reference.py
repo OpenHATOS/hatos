@@ -167,12 +167,19 @@ class TestLinuxAbiReference(unittest.TestCase):
             info = gen.verify_linux_source(repo, head)
             self.assertTrue(info["matches_gitlink"])
             self.assertIsNone(info["exact_tag"])
-            self.assertIn("unavailable", info["tag_status"])
+            self.assertEqual(info["tag_status"], "unavailable")
 
             with self.assertRaises(RuntimeError):
                 gen.verify_linux_source(repo, "0" * 40, allow_head_mismatch=False)
             bumped = gen.verify_linux_source(repo, "0" * 40, allow_head_mismatch=True)
             self.assertFalse(bumped["matches_gitlink"])
+
+            (repo / "Makefile").write_text(
+                "VERSION = 7\nPATCHLEVEL = 3\nSUBLEVEL = 7\nEXTRAVERSION = -dirty\nNAME = Test\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "dirty"):
+                gen.verify_linux_source(repo, head)
 
     def test_rust_dispatch_parser_formatting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -283,6 +290,9 @@ class TestLinuxAbiReference(unittest.TestCase):
         errors = gen.validate_artifact(baseline, support)
         self.assertEqual(errors, [])
         self.assertEqual(baseline["syscall_summary"]["native_count"], 328)
+        serialized = json.dumps(baseline, sort_keys=True)
+        for forbidden in ("/home/", "/tmp/", "CONFIG_INITRAMFS_SOURCE", "generated_at"):
+            self.assertNotIn(forbidden, serialized)
 
         # Fixture-only CI consistency check: re-derive from artifact's recorded
         # rust_dispatch/rust_abi_const snapshot + support data (independent of live kernel/).

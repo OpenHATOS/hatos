@@ -77,8 +77,9 @@ Each syscall record in [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/lin
 ## Regenerating and verifying the inventory
 
 By default, the generator reads the repository's `linux/` submodule and
-`build/linux-qemu/.config` and requires `linux/` `HEAD` to match the repository
-`linux` gitlink (`git ls-tree HEAD linux`):
+`build/linux-qemu/.config` and requires a clean `linux/` working tree whose
+`HEAD` matches the repository `linux` gitlink (`git ls-tree HEAD linux`), with
+the pinned `v7.3.7` tag fetched for byte-for-byte `--check`:
 
 ```sh
 # host

@@ -134,6 +134,11 @@ def verify_linux_source(
     if not linux_src.is_dir():
         raise RuntimeError(f"Linux source directory not found: {linux_src}")
     head_sha = run_cmd(["git", "-C", str(linux_src), "rev-parse", "HEAD"])
+    dirty = run_cmd(["git", "-C", str(linux_src), "status", "--porcelain"])
+    if dirty:
+        raise RuntimeError(
+            "Linux source working tree is dirty; refusing to generate pinned ABI reference"
+        )
     matches_gitlink = head_sha == expected_gitlink
     if not matches_gitlink and not allow_head_mismatch:
         raise RuntimeError(
@@ -151,7 +156,7 @@ def verify_linux_source(
         tag_status = "verified"
     else:
         exact_tag = None
-        tag_status = f"unavailable ({tag_res.stderr.strip() or 'no exact tag on HEAD'})"
+        tag_status = "unavailable"
 
     mk = parse_linux_makefile_version(linux_src / "Makefile")
     return {
@@ -623,12 +628,8 @@ def merge_support_matrix(
 def validate_artifact(
     artifact: dict[str, Any], support_data: dict[str, Any]
 ) -> list[str]:
-    """Validate structural invariants, evidence rules, and absence of host paths."""
+    """Validate structural invariants, dispatch consistency, and evidence rules."""
     errors: list[str] = []
-    serialized = json.dumps(artifact, sort_keys=True)
-    for forbidden in ("/home/", "/tmp/", "CONFIG_INITRAMFS_SOURCE", "generated_at"):
-        if forbidden in serialized:
-            errors.append(f"Artifact contains forbidden host/time string: {forbidden}")
 
     syscalls = artifact.get("syscalls", [])
     summary = artifact.get("syscall_summary", {})
@@ -721,12 +722,12 @@ def build_artifact(
     repo_root: Path,
     linux_src: Path,
     linux_config: Path,
-    fragment_path: Path,
     support_path: Path,
     cc_cmd: str,
     allow_head_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Build the full deterministic ABI reference JSON document."""
+    fragment_path = repo_root / "config/qemu-pi3.config"
     support_data = json.loads(support_path.read_text(encoding="utf-8"))
     expected_gitlink = read_expected_gitlink(repo_root, "linux")
     linux_prov = verify_linux_source(
@@ -889,7 +890,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate or verify the pinned Linux arm64 ABI reference artifact."
     )
-    parser.add_argument("--repo-root", type=Path, default=default_root)
     parser.add_argument(
         "--linux-src",
         type=Path,
@@ -902,11 +902,6 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.get("HATOS_LINUX_CONFIG")
             or default_root / "build/linux-qemu/.config"
         ),
-    )
-    parser.add_argument(
-        "--fragment",
-        type=Path,
-        default=default_root / "config/qemu-pi3.config",
     )
     parser.add_argument(
         "--support",
@@ -963,10 +958,9 @@ def main(argv: list[str] | None = None) -> int:
 
     cc_cmd = default_arm64_cc(args.cc)
     artifact = build_artifact(
-        repo_root=args.repo_root.resolve(),
+        repo_root=default_root.resolve(),
         linux_src=args.linux_src.resolve(),
         linux_config=args.linux_config.resolve(),
-        fragment_path=args.fragment.resolve(),
         support_path=args.support.resolve(),
         cc_cmd=cc_cmd,
         allow_head_mismatch=args.allow_head_mismatch,
