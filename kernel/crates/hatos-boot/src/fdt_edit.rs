@@ -409,11 +409,17 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    fn unique_tmp_dtb(tag: &str) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("hatos-boot-{tag}-{}-{id}.dtb", std::process::id()))
+    }
+
     fn compile_qemu_dtb() -> Vec<u8> {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let dts = manifest_dir.join("../../dts/qemu-raspi3b.dts");
-        let out =
-            std::env::temp_dir().join(format!("hatos-boot-fdt-test-{}.dtb", std::process::id()));
+        let out = unique_tmp_dtb("fdt-test");
         let status = Command::new("dtc")
             .args(["-q", "-I", "dts", "-O", "dtb", "-o"])
             .arg(&out)
@@ -454,8 +460,7 @@ mod tests {
         assert_eq!(info.cpu_count, 4);
 
         // Validate binary integrity with dtc -I dtb -O dts.
-        let out =
-            std::env::temp_dir().join(format!("hatos-boot-patched-{}.dtb", std::process::id()));
+        let out = unique_tmp_dtb("patched");
         std::fs::write(&out, &patched).expect("write patched dtb");
         let verify = Command::new("dtc")
             .args(["-q", "-I", "dtb", "-O", "dts"])
