@@ -97,6 +97,133 @@ identity and authorized keys on the device, using
 [`/etc/local/ssh`](networking-ssh.md#rust-ssh-server-and-keys). Published
 images must omit build-host SSH credentials and telemetry private keys.
 
+## Release format and installer (track C, host-tested)
+
+This section describes what is implemented in the
+[`hatos-release`](../crates/hatos-release) crate, `hatosctl update` and
+`hatos-image release`, and what the tests cover. The kernel pieces it needs
+(writable inactive slot nodes, `/dev/hatos-bootenv`, `/dev/watchdog`, the
+`hatos.root=` command line) are another track; **nothing here has run against
+real devices, QEMU or a Pi 3 B yet.** The host tests use in-memory and
+temporary-file devices only.
+
+### Bundle format
+
+One file, streamable over SSH stdin:
+
+| Part | Bytes | Content |
+| --- | --- | --- |
+| magic | 9 | `HATOSREL1` |
+| manifest length | 4 | little-endian `u32`, 1 to 65536 |
+| manifest | n | JSON, the exact bytes that are signed |
+| signature | 64 | ed25519 over the manifest bytes (verified with `verify_strict`) |
+| body | | the ext4 slot image |
+
+Manifest fields: `board` (`rpi3b`), `layout` (`ab1`), `version`, `generation`,
+`slot_image_len`, `slot_image_sha256` (hex), `min_slot_size`, `kernel_sha256`
+(hex) and `encoding` (`raw`, the default, or `sparse1`). `sparse1` bodies are a
+chunk stream, `0x01 u32le len, bytes` for data and `0x02 u64le len` for a run
+of zeros; `hatos-image release build` writes it by default (`--raw` disables
+it). The length and digest always describe the decoded image. The signature is
+checked before the manifest is parsed. Wrong board or layout, an unknown
+encoding, a bad length, trailing bytes, a truncated stream or a digest
+mismatch reject the release.
+
+### Commands
+
+```text
+hatos-image release keygen [--out-dir build/update-keys] [--name update-dev]
+hatos-image release build --root-image ROOT.ext4 --kernel Image \
+    --key build/update-keys/update-dev.key --out release.hrel --version 0.2.0 \
+    [--generation N] [--min-slot-size BYTES] [--raw]
+
+hatosctl update status
+hatosctl update stage [FILE|-]
+hatosctl update trial
+hatosctl update confirm
+hatosctl update rollback
+```
+
+`keygen` writes a hex seed (`NAME.key`, mode 0600, never overwritten) and the
+hex public key (`NAME.pub`). The device reads the public key from
+`/etc/local/update/trusted.pub`; provisioning that file from
+`build/update-keys/` in the image builder is track I's job and is **not done
+yet**. `build` writes `OUT.partial` and renames it, so an interrupted build
+leaves no release under its final name.
+
+`stage` order: verify the header and signature; for a named file, read the whole
+bundle once and check length and digest before any device is touched; take the
+lock (`/data/.hatos-update.lock`, `flock`); choose the slot that is neither the
+running nor the confirmed slot (refused if an unconfirmed trial is running);
+check `slot size >= max(min_slot_size, slot_image_len)`; clear
+`hatos_trial_slot`, `hatos_trial_left` and `hatos_staged_digest` in the boot
+environment and save it; zero the slot's first 4 KiB (the ext4 superblock);
+stream the rest in 64 KiB writes, each of which must complete in full (a short
+write is an error, not retried); check the stream digest; only then write the
+first 4 KiB; flush; read the slot back and compare SHA-256; record
+`hatos_staged_digest`. At any failure the confirmed slot has not been opened
+for writing and the target slot has no ext4 magic. Stdin (`-` or no argument)
+cannot be read twice, so its digest is checked after the slot data is written
+and before the head block makes the slot look valid.
+
+`trial` needs a staged digest, the confirmed slot running and an ext4 magic in
+the target; it sets `hatos_trial_slot` and `hatos_trial_left=1` and asks PID 1
+to reboot. `confirm` works only from the consumed trial slot
+(`hatos_trial_left=0`, running slot equal to `hatos_trial_slot`), refuses when
+the service manager reports any unit in the `failed` state, saves the confirmed
+slot and only then writes `V` to `/dev/watchdog`. `rollback` from the confirmed
+slot makes the other slot confirmed if it holds an ext4 magic; from an
+unconfirmed trial it abandons the trial and keeps the confirmed slot; then it
+reboots. `status` prints the running, confirmed, trial and staged slots and the
+last trial result (`ok:<slot>`, `failed:<slot>`, `rolledback:<slot>`). A trial
+that was consumed but fell back is shown as failed and recorded as
+`failed:<slot>` by the next `stage` or `trial`.
+
+### Boot environment codec
+
+`hatos_release::env` reimplements `kernel/crates/hatos-boot/src/env.rs`
+(U-Boot CRC32 blocks, generation counter, 48 entries, 32/192 byte limits) and
+`bootenv` reimplements `mmc_env.rs` over `/dev/hatos-bootenv` (copy 0 at 0, copy
+1 at 16384; write only the inactive copy, flush, read back). The crate's
+`tests/env_compat.rs` compiles the kernel's own `env.rs` and checks that
+encodings are byte-identical, that each decoder reads the other's blocks and
+that redundant-copy arbitration (including the `0xff` to `0x00` wrap and a torn
+copy) agrees, plus a golden CRC vector computed with zlib.
+
+### Tested so far (host only)
+
+Unit and integration tests cover: valid raw and sparse bundles, truncated
+bundles at every stage, bad magic, oversized manifest, bad signature, wrong
+board, wrong layout, unknown encoding, invalid fields, length and digest
+mismatch, trailing data, malformed sparse chunks; oversized image; refusal to
+write the running or confirmed slot; interrupted stage (cut transfer and device
+failure) leaving the old slot untouched and no staged digest; short-write
+rejection; torn and doubly corrupt boot-environment copies; confirm from the
+wrong slot or with a failed unit; trial without a staged release; rollback;
+lock contention; the `hatosctl` commands against temporary files and a fake
+service-manager socket.
+
+Torn-write note: a first torn boot-environment test cut the write 5000 bytes
+in and still found a valid copy, because every changed byte (CRC, generation
+and the variables) lay in the first 100 bytes and the rest was zeros in both
+copies. Only a tear inside the header (the test uses 3 bytes) is a faithful
+torn write; a tear in the zero tail is indistinguishable from a complete one.
+
+### Limits
+
+- Slot size comes from seeking to the end of the device node; the kernel track
+  must support that (otherwise `stage` fails with an I/O error, not a write).
+- The required-unit check treats any `failed` unit as blocking; it does not yet
+  read a list of required units from a unit file.
+- A stdin stage cannot reject a bad digest before the slot is overwritten; the
+  slot stays invalid in that case, so the previous release still boots.
+- The lock file lives on the data partition, so staging fails when `/data` is
+  not mounted.
+- The dev signing key is protected only by its file mode. There is no
+  revocation, and the device does not yet compare the signed `generation`
+  against the running release, so a downgrade to an older signed release is
+  not refused.
+
 ## Acceptance checks
 
 - On QEMU, exercise valid updates, an interrupted transfer, a corrupt or

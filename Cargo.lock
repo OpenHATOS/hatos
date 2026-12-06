@@ -2790,6 +2790,7 @@ dependencies = [
  "fatfs",
  "hatos-fsprobe",
  "hatos-mount",
+ "hatos-release",
  "libc",
  "serde",
  "sha2",
@@ -2879,6 +2880,17 @@ version = "0.1.0"
 dependencies = [
  "hatos-syslog",
  "rustls-rustcrypto",
+ "tempfile",
+]
+
+[[package]]
+name = "hatos-release"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -3053,6 +3065,7 @@ dependencies = [
 name = "hatosctl"
 version = "0.1.0"
 dependencies = [
+ "hatos-release",
  "hatos-service",
  "regex",
  "serde_json",
