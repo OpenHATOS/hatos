@@ -46,6 +46,7 @@ enum NewEntry<'a> {
     File,
     Directory,
     Symlink(&'a str),
+    Fifo,
 }
 
 impl<D: BlockDevice> Ext4Fs<D> {
@@ -217,6 +218,59 @@ impl<D: BlockDevice> Ext4Fs<D> {
             return Err(Error::Io(-errno::EINVAL));
         }
         self.create_entry(parent, name, 0o777, owner, NewEntry::Symlink(target), time)
+    }
+
+    /// Create a named pipe (FIFO) and return its inode number.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid or occupied name, or if allocation fails.
+    pub fn mkfifo(
+        &mut self,
+        parent: u32,
+        name: &str,
+        mode: u32,
+        owner: (u32, u32),
+        time: WriteTime,
+    ) -> Result<u32, Error> {
+        self.create_entry(parent, name, mode, owner, NewEntry::Fifo, time)
+    }
+
+    /// Create a hard link `name` in `parent` referencing existing inode `target`.
+    ///
+    /// # Errors
+    /// Returns `-EPERM` if `target` is a directory, or an error on invalid/occupied name.
+    pub fn link(
+        &mut self,
+        target: u32,
+        parent: u32,
+        name: &str,
+        time: WriteTime,
+    ) -> Result<(), Error> {
+        self.require_writer()?;
+        super::namespace_edit::check_name(name)?;
+        let target_inode = self.inode(target)?;
+        if target_inode.kind() == file_mode::S_IFDIR {
+            return Err(Error::Io(-errno::EPERM));
+        }
+        let entry_type = match target_inode.kind() {
+            file_mode::S_IFLNK => 7,
+            file_mode::S_IFIFO => 5,
+            _ => 1,
+        };
+        let parent_inode = self.inode(parent)?;
+        let slot = self.insert_slot(&parent_inode, name)?;
+        let mut change = self.begin_step(CREATE_CREDITS, time)?;
+        let links_u16 = u16::try_from(target_inode.links.saturating_add(1))
+            .map_err(|_| Error::Io(-errno::EMLINK))?;
+        change.edit_inode(target, |raw| {
+            put16(raw, 26, links_u16);
+            set_time(raw, 12, 132, time.unix_seconds);
+            set_time(raw, 16, 136, time.unix_seconds);
+            Ok(())
+        })?;
+        change.add_directory_entry(&parent_inode, slot, target, entry_type, name)?;
+        change.touch_directory(parent_inode.number, 0, time)?;
+        change.finish()
     }
 
     fn create_entry(
@@ -502,6 +556,7 @@ impl<D: BlockDevice> Mutation<'_, D> {
         let mut mapping = edit_extent::empty_root();
         let (entry_type, file_type, size, links) = match kind {
             NewEntry::File => (1, file_mode::S_IFREG, 0, 1),
+            NewEntry::Fifo => (5, file_mode::S_IFIFO, 0, 1),
             NewEntry::Directory => {
                 let block = self.allocate(Bitmap::Block, group, None, 1)?.start;
                 let data = self.step.get_write(self.dev, block).map_err(Error::Io)?;

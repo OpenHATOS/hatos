@@ -321,6 +321,10 @@ fn recovery_console(reason: &str, saved_console: Option<std::fs::File>) -> ! {
 
     fn spawn(console: Option<&File>, program: &str) -> std::io::Result<std::process::Child> {
         let mut command = Command::new(program);
+        hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+            std::env::var_os(key)
+        })
+        .apply_to_command(&mut command);
         if let Some(file) = console {
             command.stdin(Stdio::from(file.try_clone()?));
             command.stdout(Stdio::from(file.try_clone()?));
@@ -439,6 +443,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if mode == BootMode::Switched {
         eprintln!("HATOS PID 1 running from switched root");
     }
+    let runtime_dir =
+        hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+            std::env::var_os(key)
+        })
+        .runtime_dir_or_default(0);
+    hatos_xdg::ensure_runtime_dir(&runtime_dir)?;
     let directory = std::path::Path::new(hatos_service::RUNTIME);
     let socket = control::bind(directory)?;
     let definitions = hatos_service::load(std::path::Path::new("/etc/hatos/units"))?;

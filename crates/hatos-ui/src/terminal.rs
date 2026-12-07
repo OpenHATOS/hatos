@@ -64,19 +64,16 @@ impl Session {
             fcntl::FcntlArg::F_SETFL(fcntl::OFlag::O_NONBLOCK),
         )?;
         let slave = File::from(pty.slave);
+        let uid = hatos_xdg::current_uid();
+        let xdg =
+            hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), uid, |key| {
+                std::env::var_os(key)
+            });
         let mut command = Command::new(shell);
         command
             .args(shell_args)
             .env("TERM", "vt100")
             .env("PATH", "/bin")
-            .env(
-                "HOME",
-                if std::path::Path::new("/root").is_dir() {
-                    "/root"
-                } else {
-                    "/"
-                },
-            )
             .env("USER", "hatos")
             .env("SHELL", shell)
             .env("PS1", "hatos> ")
@@ -85,6 +82,7 @@ impl Session {
             .stdin(Stdio::from(slave.try_clone()?))
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave));
+        xdg.apply_to_command(&mut command);
         // SAFETY: The closure runs only async-signal-safe syscalls after fork.
         unsafe {
             command.pre_exec(|| {

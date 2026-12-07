@@ -66,7 +66,7 @@ impl Store {
                 )
             }),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => Err(format_read_error(&self.path, &error)),
         }
     }
 
@@ -206,6 +206,19 @@ fn default_directory() -> io::Result<(PathBuf, Option<(u32, u32)>)> {
     Ok((state.join("hatos/cards"), None))
 }
 
+fn format_read_error(path: &Path, error: &io::Error) -> io::Error {
+    let kind = error.kind();
+    let message = if kind == io::ErrorKind::PermissionDenied {
+        format!(
+            "cannot read card record {}: {error} (if owned by root from an earlier flash, chown or retire it before flashing)",
+            path.display()
+        )
+    } else {
+        format!("cannot read card record {}: {error}", path.display())
+    };
+    io::Error::new(kind, message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,5 +295,33 @@ mod tests {
             },
         };
         assert!(record.layout_kind().is_err());
+    }
+
+    #[test]
+    fn read_error_names_card_record_path_and_explains_permission_denied() {
+        let temp = tempfile::tempdir().unwrap();
+        let cards_dir = temp.path().join("cards");
+        let store = Store::new("usb-card", Some(cards_dir.clone())).unwrap();
+        fs::create_dir_all(&store.path).unwrap();
+        let dir_err = store.read().unwrap_err();
+        let expected_path = cards_dir.join("usb-card.toml");
+        assert!(
+            dir_err
+                .to_string()
+                .contains(&expected_path.display().to_string()),
+            "expected path in error: {dir_err}"
+        );
+
+        let perm_err = format_read_error(
+            &expected_path,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "Permission denied"),
+        );
+        assert_eq!(perm_err.kind(), io::ErrorKind::PermissionDenied);
+        let text = perm_err.to_string();
+        assert!(
+            text.contains(&expected_path.display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains("owned by root"), "{text}");
     }
 }

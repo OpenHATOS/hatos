@@ -104,6 +104,24 @@ impl Ext4Volume {
         let cred = sched::current_cred();
         let mut fs = self.fs.lock();
         let stat = fs.stat(ino, self.st_dev()).map_err(Error::errno)?;
+        if (stat.st_mode & file_mode::S_IFMT) == file_mode::S_IFIFO
+            && (flags & open_flags::O_PATH) == 0
+        {
+            if (flags & open_flags::O_DIRECTORY) != 0 {
+                return Err(-errno::ENOTDIR);
+            }
+            let acc = flags & open_flags::O_ACCMODE;
+            require_access(
+                &cred,
+                &stat,
+                acc != open_flags::O_WRONLY,
+                acc != open_flags::O_RDONLY,
+                false,
+            )?;
+            drop(fs);
+            let fs_id = super::FsId(u32::try_from(self.st_dev()).unwrap_or(0));
+            return super::open_fifo((fs_id, u64::from(ino)), flags);
+        }
         self.open_inode(&mut fs, node, ino, stat, flags, Some(&cred))
     }
 
@@ -233,6 +251,23 @@ impl Ext4Volume {
         let stat = self.check_parent(&mut fs, ino, &cred)?;
         fs.symlink(ino, name, target, owner(&stat, &cred), write_time())
             .map(|_| ())
+            .map_err(Error::errno)
+    }
+
+    pub(super) fn mkfifo(&self, ino: u32, name: &str, mode: u32) -> Result<(), i64> {
+        let cred = sched::current_cred();
+        let mut fs = self.fs.lock();
+        let stat = self.check_parent(&mut fs, ino, &cred)?;
+        fs.mkfifo(ino, name, mode, owner(&stat, &cred), write_time())
+            .map(|_| ())
+            .map_err(Error::errno)
+    }
+
+    pub(super) fn link(&self, target: u32, parent: u32, name: &str) -> Result<(), i64> {
+        let cred = sched::current_cred();
+        let mut fs = self.fs.lock();
+        let _ = self.check_parent(&mut fs, parent, &cred)?;
+        fs.link(target, parent, name, write_time())
             .map_err(Error::errno)
     }
 

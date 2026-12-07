@@ -4,8 +4,8 @@
 
 use crate::abi::{RLimit64, RUsage, Timeval, Tms, errno, prio, rlimit, sched_policy};
 
-/// Default soft stack size (`RLIMIT_STACK` `rlim_cur` = 256 KiB).
-pub const DEFAULT_STACK_SOFT: u64 = 256 * 1024;
+/// Default soft stack size (`RLIMIT_STACK` `rlim_cur` = 8 MiB).
+pub const DEFAULT_STACK_SOFT: u64 = 8 * 1024 * 1024;
 /// Default hard stack size (`RLIMIT_STACK` `rlim_max` = 8 MiB).
 pub const DEFAULT_STACK_HARD: u64 = 8 * 1024 * 1024;
 /// Default soft open-file limit (`RLIMIT_NOFILE` `rlim_cur`).

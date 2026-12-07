@@ -1,3 +1,4 @@
+mod a11y;
 mod apps;
 mod display;
 mod env;

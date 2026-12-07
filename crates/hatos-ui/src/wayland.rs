@@ -353,15 +353,15 @@ fn write_damage(
 }
 
 pub fn run(shell: Shell, app_id: &str) -> io::Result<()> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").map_err(wayland_error)?;
+    let runtime = hatos_xdg::BaseDirs::from_env()
+        .runtime_dir
+        .ok_or_else(|| wayland_error("missing or invalid XDG_RUNTIME_DIR"))?;
     let name = std::env::var("WAYLAND_DISPLAY").map_err(wayland_error)?;
-    let runtime = std::path::Path::new(&runtime);
-    run_connected(
-        shell,
-        app_id,
-        runtime,
-        UnixStream::connect(runtime.join(name))?,
-    )
+    if !hatos_xdg::is_valid_wayland_display(&name) {
+        return Err(wayland_error("invalid WAYLAND_DISPLAY"));
+    }
+    let socket = hatos_xdg::wayland_socket_path(&runtime, &name);
+    run_connected(shell, app_id, &runtime, UnixStream::connect(socket)?)
 }
 
 fn run_connected(

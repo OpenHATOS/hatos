@@ -390,6 +390,16 @@ pub(super) fn open(
     ))
 }
 
+pub(super) fn is_owner_maps(sub: &str) -> bool {
+    if sub == "/self/maps" {
+        return true;
+    }
+    let Some((pid, leaf)) = sub.strip_prefix('/').and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    leaf == "maps" && pid.parse::<u32>().ok() == Some(sched::current_pid())
+}
+
 pub(super) fn mount_table_kind(sub: &str) -> Option<bool> {
     match sub {
         "/mounts" | "/self/mounts" => Some(false),
@@ -539,7 +549,9 @@ pub(super) fn stat(bootargs: &str, sub: &str) -> Result<Stat, i64> {
 pub(super) fn kind_mode(bootargs: &str, sub: &str) -> Result<u32, i64> {
     match sub {
         "/self/stat" | "/wifi" | "/vchiq" | "/video" => Ok(file_mode::S_IFREG | 0o444),
-        _ if mount_table_kind(sub).is_some() => Ok(file_mode::S_IFREG | 0o444),
+        _ if is_owner_maps(sub) || mount_table_kind(sub).is_some() => {
+            Ok(file_mode::S_IFREG | 0o444)
+        }
         _ => stat(bootargs, sub).map(|stat| stat.st_mode),
     }
 }

@@ -1584,6 +1584,46 @@ mod tests {
                 };
                 assert!(status.success(), "status: {status}");
             }
+            #[test]
+            fn children_receive_resolved_xdg_environment_and_wayland_display() {
+                let dirs =
+                    hatos_xdg::BaseDirs::resolve_guest(Path::new("/home/hatos"), 1000, |key| {
+                        match key {
+                            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+                            "XDG_CONFIG_HOME" => Some("/home/hatos/.config".into()),
+                            _ => None,
+                        }
+                    });
+                let cmd = configure_app_command_with(
+                    std::process::Command::new("/bin/hatos-ui"),
+                    "console",
+                    &dirs,
+                    "wayland-2",
+                );
+                let envs: HashMap<_, _> = cmd
+                    .get_envs()
+                    .filter_map(|(k, v)| Some((k.to_str()?, v?.to_str()?)))
+                    .collect();
+                assert_eq!(envs.get("XDG_RUNTIME_DIR"), Some(&"/run/user/1000"));
+                assert_eq!(envs.get("WAYLAND_DISPLAY"), Some(&"wayland-2"));
+                assert_eq!(envs.get("XDG_CONFIG_HOME"), Some(&"/home/hatos/.config"));
+                assert_eq!(envs.get("XDG_DATA_HOME"), Some(&"/home/hatos/.local/share"));
+                assert_eq!(
+                    envs.get("XDG_STATE_HOME"),
+                    Some(&"/home/hatos/.local/state")
+                );
+                assert_eq!(envs.get("XDG_CACHE_HOME"), Some(&"/home/hatos/.cache"));
+                assert_eq!(envs.get("XDG_CONFIG_DIRS"), Some(&"/etc/xdg"));
+                assert_eq!(
+                    envs.get("XDG_DATA_DIRS"),
+                    Some(&"/usr/local/share:/usr/share")
+                );
+                assert_eq!(envs.get("HATOS_APP_ID"), Some(&"console"));
+                assert!(
+                    cmd.get_envs()
+                        .any(|(k, v)| k == "HATOS_NOTIFY_SOCKET" && v.is_none())
+                );
+            }
         }
     }
 }

@@ -183,8 +183,11 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
 
 pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     let kind = raw_type & 0xff;
-    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM {
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
         return -errno::EINVAL;
+    }
+    if domain == sock::AF_INET && kind == sock::SOCK_SEQPACKET {
+        return -errno::EOPNOTSUPP;
     }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
@@ -212,6 +215,9 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
         return -errno::EAFNOSUPPORT;
     }
     let kind = raw_type & 0xff;
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
+        return -errno::EINVAL;
+    }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
         open_flags::O_NONBLOCK
@@ -859,6 +865,50 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
         return err;
     }
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+pub fn sys_sendmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let mut sent = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let n = sys_sendmsg(fd, slot_va, flags);
+        if n < 0 {
+            return if sent > 0 { sent } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if sent > 0 { sent } else { err };
+        }
+        sent += 1;
+    }
+    sent
+}
+
+pub fn sys_recvmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64, _timeout_va: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let wait_for_one = (flags & sock::MSG_WAITFORONE) != 0;
+    let mut recvd = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let iter_flags = if wait_for_one && recvd > 0 {
+            flags | sock::MSG_DONTWAIT
+        } else {
+            flags
+        };
+        let n = sys_recvmsg(fd, slot_va, iter_flags);
+        if n < 0 {
+            return if recvd > 0 { recvd } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if recvd > 0 { recvd } else { err };
+        }
+        recvd += 1;
+    }
+    recvd
 }
 
 pub fn sys_getsockname(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {

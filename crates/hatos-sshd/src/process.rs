@@ -12,6 +12,10 @@ use tokio::{
 
 fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio::process::Command {
     let mut child_command = tokio::process::Command::new(shell);
+    let uid = hatos_xdg::current_uid();
+    let dirs = hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), uid, |key| {
+        std::env::var_os(key)
+    });
     child_command
         .kill_on_drop(true)
         .args(["--noprofile", "--norc", "--no-config"])
@@ -20,16 +24,11 @@ fn shell_command(shell: &Path, command: Option<String>, has_pty: bool) -> tokio:
         .env("SHELL", "/bin/brush")
         .env("PS1", "hatos> ")
         .env("HISTFILE", "")
-        .env(
-            "HOME",
-            if std::path::Path::new("/root").is_dir() {
-                "/root"
-            } else {
-                "/"
-            },
-        )
         .env("USER", "hatos")
         .current_dir("/");
+    for (key, value) in dirs.env_pairs() {
+        child_command.env(key, value);
+    }
     if let Some(command) = command {
         child_command.arg("-c").arg(command);
     } else if has_pty {
@@ -207,6 +206,20 @@ mod tests {
             assert!(env.contains(&("HOME".as_ref(), Some(home.as_ref()))));
             assert!(env.contains(&("USER".as_ref(), Some("hatos".as_ref()))));
             assert!(env.contains(&("HISTFILE".as_ref(), Some("".as_ref()))));
+            for key in [
+                "XDG_RUNTIME_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_DIRS",
+                "XDG_DATA_DIRS",
+            ] {
+                assert!(
+                    env.iter().any(|(k, v)| *k == key && v.is_some()),
+                    "missing {key} in SSH shell environment"
+                );
+            }
             assert_eq!(plain.as_std().get_current_dir(), Some(Path::new("/")));
         }
     }

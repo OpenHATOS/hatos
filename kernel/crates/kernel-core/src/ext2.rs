@@ -1280,6 +1280,62 @@ impl<D: BlockDevice> Ext2Fs<D> {
         self.add_dir_entry(parent_ino, sym_ino, &leaf, FT_SYMLINK)
     }
 
+    /// Create a named pipe (FIFO) at `rel_path`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, `-ENOSPC`, or `-EIO`.
+    pub fn create_fifo(&mut self, rel_path: &str, perm: u32) -> Result<(), i64> {
+        const FT_FIFO: u8 = 5;
+        let (parent_ino, leaf) = self.resolve_parent(rel_path)?;
+        if self.lookup_in_dir(parent_ino, &leaf).is_ok() {
+            return Err(-errno::EEXIST);
+        }
+        self.check_dir_writable(parent_ino)?;
+        let fifo_ino = self.alloc_inode(false)?;
+        #[expect(clippy::cast_possible_truncation, reason = "FIFO mode fits u16")]
+        let mode = (file_mode::S_IFIFO | (perm & 0o7777)) as u16;
+        let node = Ext2Inode {
+            mode,
+            uid: 0,
+            size: 0,
+            gid: 0,
+            links_count: 1,
+            blocks_512: 0,
+            flags: 0,
+            direct: [0; 12],
+            indirect: 0,
+        };
+        self.write_inode(fifo_ino, &node)?;
+        self.add_dir_entry(parent_ino, fifo_ino, &leaf, FT_FIFO)
+    }
+
+    /// Create a hard link at `new_path` pointing to `old_path`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EEXIST`, `-EPERM` (directory), `-ENOSPC`, or `-EIO`.
+    pub fn link(&mut self, old_path: &str, new_path: &str) -> Result<(), i64> {
+        let target_ino = self.resolve_path(old_path)?;
+        let mut target = self.read_inode(target_ino)?;
+        if target.is_dir() {
+            return Err(-errno::EPERM);
+        }
+        let (parent_ino, leaf) = self.resolve_parent(new_path)?;
+        if self.lookup_in_dir(parent_ino, &leaf).is_ok() {
+            return Err(-errno::EEXIST);
+        }
+        self.check_dir_writable(parent_ino)?;
+        let file_type = if target.is_symlink() {
+            FT_SYMLINK
+        } else if (u32::from(target.mode) & file_mode::S_IFMT) == file_mode::S_IFIFO {
+            5
+        } else {
+            FT_REG_FILE
+        };
+        target.links_count = target.links_count.saturating_add(1);
+        self.write_inode(target_ino, &target)?;
+        self.add_dir_entry(parent_ino, target_ino, &leaf, file_type)
+    }
+
     /// Read the target string of a symbolic link at `rel_path`.
     ///
     /// # Errors
@@ -1331,6 +1387,11 @@ impl<D: BlockDevice> Ext2Fs<D> {
             }
         }
         let _ = self.remove_dir_entry(parent_ino, &leaf)?;
+        if !node.is_dir() && node.links_count > 1 {
+            let mut updated = node;
+            updated.links_count = updated.links_count.saturating_sub(1);
+            return self.write_inode(child_ino, &updated);
+        }
         if !(node.is_dir() || node.is_symlink() && node.blocks_512 == 0) {
             self.truncate_file_inode(child_ino)?;
         } else if node.is_dir() {
@@ -1652,5 +1713,23 @@ mod tests {
         fs2.unlink("work/renamed.txt", false).expect("unlink file");
         fs2.unlink("work", true).expect("rmdir");
         assert_eq!(fs2.list_dir("").expect("root").len(), 0);
+    }
+
+    #[test]
+    fn ext2_hard_links_and_fifos_update_nlink_and_mode() {
+        let mut disk = MemDisk::new(1024);
+        format_ext2(&mut disk, 100, 512).expect("format ext2");
+        let mut fs = Ext2Fs::mount(disk, 100).expect("mount");
+        fs.create_file("orig.txt", true).unwrap();
+        fs.write_file("orig.txt", 0, b"data").unwrap();
+        fs.link("orig.txt", "hard.txt").unwrap();
+        assert_eq!(fs.stat("orig.txt").unwrap().st_nlink, 2);
+        assert_eq!(fs.stat("hard.txt").unwrap().st_nlink, 2);
+        fs.unlink("orig.txt", false).unwrap();
+        assert_eq!(fs.stat("hard.txt").unwrap().st_nlink, 1);
+
+        fs.create_fifo("myfifo", 0o640).unwrap();
+        let st = fs.stat("myfifo").unwrap();
+        assert_eq!(st.st_mode & file_mode::S_IFMT, file_mode::S_IFIFO);
     }
 }

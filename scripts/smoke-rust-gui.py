@@ -216,7 +216,7 @@ def run_qemu(timeout_s: float) -> None:
         )
         required = [
             "fb: /dev/fb0 1024x768 16bpp pitch=2048",
-            "WAYLAND COMPOSITOR READY: /run/hatos/wayland-0",
+            "WAYLAND COMPOSITOR READY: /run/user/0/wayland-0",
             "APP START: launcher",
             "WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768",
             "APP FOCUS: launcher",
@@ -276,9 +276,9 @@ def run_pi3(host: str, capture_boards: bool) -> None:
         if needle not in status:
             raise RuntimeError(f"Pi 3 B unit status missing {needle!r}:\n{status}")
 
-    devs = ssh_run(host, "ls -l /dev/fb0 /run/hatos/wayland-0")
-    if "/dev/fb0" not in devs or "/run/hatos/wayland-0" not in devs:
-        raise RuntimeError(f"expected /dev/fb0 and /run/hatos/wayland-0 on Pi 3 B:\n{devs}")
+    devs = ssh_run(host, "ls -l /dev/fb0 /run/user/0/wayland-0 && stat -c '%a' /run/user/0")
+    if "/dev/fb0" not in devs or "/run/user/0/wayland-0" not in devs or "700" not in devs.splitlines():
+        raise RuntimeError(f"expected /dev/fb0, /run/user/0/wayland-0, and mode 700 /run/user/0 on Pi 3 B:\n{devs}")
 
     bench = ROOT / ".agents/skills/hatos-hardware-bench/scripts/bench.sh"
     if not bench.is_file():

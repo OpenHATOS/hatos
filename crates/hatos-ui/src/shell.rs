@@ -1,5 +1,6 @@
 //! Shared Iced input, model, effects and software rendering loop.
 use crate::{
+    a11y::A11yBridge,
     apps,
     display::Modifiers,
     env::Env,
@@ -60,6 +61,7 @@ pub struct Shell {
     env: Env,
     dirty: bool,
     first: bool,
+    a11y: Option<A11yBridge>,
 }
 
 impl Shell {
@@ -80,6 +82,11 @@ impl Shell {
         }
         let terminal = (state.mode == Mode::Console)
             .then(|| terminal::Console::new(&mut state.terminal, &env));
+        let a11y = if cfg!(test) {
+            None
+        } else {
+            A11yBridge::from_env(role)
+        };
         Self {
             state,
             surface: Surface::new(),
@@ -97,6 +104,7 @@ impl Shell {
             env,
             dirty: true,
             first: true,
+            a11y,
         }
     }
 
@@ -144,6 +152,12 @@ impl Shell {
             self.dirty |= apps::update(&mut self.state, &self.env);
             if self.state.mode == Mode::Monitor {
                 self.sample(activation);
+            }
+        }
+        if let Some(bridge) = self.a11y.as_mut() {
+            let msgs = bridge.sync(&self.state);
+            if !msgs.is_empty() {
+                self.apply(msgs);
             }
         }
     }

@@ -9,6 +9,7 @@ description = "Key-authenticated Rust SSH server for HATOS"
 publish = false
 [dependencies]
 hatos-service = { path = "../hatos-service" }
+hatos-xdg = { path = "../hatos-xdg" }
 hatos-russh = { path = "../hatos-russh", default-features = false }
 tokio = { version = "1", features = ["rt", "macros", "net", "io-util", "process", "sync", "time"] }
 rand = "0.10"

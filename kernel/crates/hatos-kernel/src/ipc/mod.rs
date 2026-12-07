@@ -62,12 +62,15 @@ impl DgramEndpoint {
     }
 }
 
-/// Shared bidirectional buffers and `SCM_RIGHTS` FD queues for a connected `AF_UNIX` `SOCK_STREAM` pair.
+/// Shared bidirectional buffers and `SCM_RIGHTS` FD queues for a connected `AF_UNIX` `SOCK_STREAM`/`SOCK_SEQPACKET` pair.
 pub struct StreamConn {
+    pub is_seqpacket: bool,
     pub a_to_b: RingBuf,
     pub b_to_a: RingBuf,
     pub a_to_b_fds: VecDeque<Arc<OpenFile>>,
     pub b_to_a_fds: VecDeque<Arc<OpenFile>>,
+    pub a_to_b_packets: VecDeque<(Vec<u8>, Vec<Arc<OpenFile>>)>,
+    pub b_to_a_packets: VecDeque<(Vec<u8>, Vec<Arc<OpenFile>>)>,
     pub a_pid: u32,
     pub b_pid: u32,
     pub a_closed: bool,
@@ -76,12 +79,15 @@ pub struct StreamConn {
 
 impl StreamConn {
     #[must_use]
-    pub fn new(a_pid: u32, b_pid: u32) -> Arc<IrqSpinLock<Self>> {
+    pub fn new(a_pid: u32, b_pid: u32, is_seqpacket: bool) -> Arc<IrqSpinLock<Self>> {
         Arc::new(IrqSpinLock::new(Self {
+            is_seqpacket,
             a_to_b: RingBuf::new(STREAM_CAPACITY),
             b_to_a: RingBuf::new(STREAM_CAPACITY),
             a_to_b_fds: VecDeque::new(),
             b_to_a_fds: VecDeque::new(),
+            a_to_b_packets: VecDeque::new(),
+            b_to_a_packets: VecDeque::new(),
             a_pid,
             b_pid,
             a_closed: false,
@@ -90,17 +96,19 @@ impl StreamConn {
     }
 }
 
-/// Shared accept queue for a listening `AF_UNIX` `SOCK_STREAM` socket.
+/// Shared accept queue for a listening `AF_UNIX` `SOCK_STREAM`/`SOCK_SEQPACKET` socket.
 pub struct StreamListener {
     pub owner_pid: u32,
+    pub sock_type: u64,
     pub pending: VecDeque<Arc<IrqSpinLock<StreamConn>>>,
 }
 
 impl StreamListener {
     #[must_use]
-    pub fn new(owner_pid: u32) -> Arc<IrqSpinLock<Self>> {
+    pub fn new(owner_pid: u32, sock_type: u64) -> Arc<IrqSpinLock<Self>> {
         Arc::new(IrqSpinLock::new(Self {
             owner_pid,
+            sock_type,
             pending: VecDeque::new(),
         }))
     }
@@ -198,7 +206,7 @@ impl UnixSocket {
             (a, b)
         } else {
             let pid = sched::with_current(|t| t.tgid).unwrap_or(0);
-            let conn = StreamConn::new(pid, pid);
+            let conn = StreamConn::new(pid, pid, sock_type == sock::SOCK_SEQPACKET);
             let a = Self {
                 sock_type,
                 role: UnixRole::StreamConn {
@@ -236,9 +244,12 @@ impl UnixSocket {
                 reg.insert(path.to_string(), BoundUnix::Dgram(inbox.clone()));
                 Ok(())
             }
-            UnixRole::Unbound if self.sock_type == sock::SOCK_STREAM => {
+            UnixRole::Unbound
+                if self.sock_type == sock::SOCK_STREAM
+                    || self.sock_type == sock::SOCK_SEQPACKET =>
+            {
                 let owner_pid = sched::with_current(|t| t.tgid).unwrap_or(0);
-                let listener = StreamListener::new(owner_pid);
+                let listener = StreamListener::new(owner_pid, self.sock_type);
                 reg.insert(path.to_string(), BoundUnix::Stream(listener.clone()));
                 self.role = UnixRole::StreamListener {
                     bound_path: path.to_string(),
@@ -266,11 +277,19 @@ impl UnixSocket {
                 Ok(())
             }
             (UnixRole::Unbound, BoundUnix::Stream(listener))
-                if self.sock_type == sock::SOCK_STREAM =>
+                if self.sock_type == sock::SOCK_STREAM
+                    || self.sock_type == sock::SOCK_SEQPACKET =>
             {
                 let client_pid = sched::with_current(|t| t.tgid).unwrap_or(0);
                 let mut lguard = listener.lock();
-                let conn = StreamConn::new(client_pid, lguard.owner_pid);
+                if lguard.sock_type != self.sock_type {
+                    return Err(-errno::ECONNREFUSED);
+                }
+                let conn = StreamConn::new(
+                    client_pid,
+                    lguard.owner_pid,
+                    self.sock_type == sock::SOCK_SEQPACKET,
+                );
                 lguard.pending.push_back(conn.clone());
                 drop(lguard);
                 self.role = UnixRole::StreamConn { conn, side_a: true };
@@ -288,9 +307,12 @@ impl UnixSocket {
         let UnixRole::StreamListener { listener, .. } = &self.role else {
             return Err(-errno::EINVAL);
         };
-        let conn = listener.lock().pending.pop_front().ok_or(-errno::EAGAIN)?;
+        let mut lguard = listener.lock();
+        let conn = lguard.pending.pop_front().ok_or(-errno::EAGAIN)?;
+        let sock_type = lguard.sock_type;
+        drop(lguard);
         Ok(Self {
-            sock_type: sock::SOCK_STREAM,
+            sock_type,
             role: UnixRole::StreamConn {
                 conn,
                 side_a: false,
@@ -358,6 +380,21 @@ impl UnixSocket {
             }
             UnixRole::StreamConn { conn, side_a } => {
                 let mut guard = conn.lock();
+                if guard.is_seqpacket {
+                    let (peer_closed, packets) = if *side_a {
+                        (guard.b_closed, &mut guard.a_to_b_packets)
+                    } else {
+                        (guard.a_closed, &mut guard.b_to_a_packets)
+                    };
+                    if peer_closed {
+                        return Err(-errno::EPIPE);
+                    }
+                    if packets.len() >= MAX_DGRAM_QUEUE {
+                        return Err(-errno::EAGAIN);
+                    }
+                    packets.push_back((data.to_vec(), fds.to_vec()));
+                    return Ok(data.len());
+                }
                 if *side_a {
                     if guard.b_closed {
                         return Err(-errno::EPIPE);
@@ -430,6 +467,32 @@ impl UnixSocket {
             UnixRole::StreamConn { conn, side_a } => {
                 let mut guard = conn.lock();
                 let conn_ref = &mut *guard;
+                if conn_ref.is_seqpacket {
+                    let (peer_closed, packets) = if *side_a {
+                        (conn_ref.b_closed, &mut conn_ref.b_to_a_packets)
+                    } else {
+                        (conn_ref.a_closed, &mut conn_ref.a_to_b_packets)
+                    };
+                    if let Some((data, pkt_fds)) = packets.pop_front() {
+                        let n = dst.len().min(data.len());
+                        dst[..n].copy_from_slice(&data[..n]);
+                        let out_fds = pkt_fds.into_iter().take(max_fds).collect();
+                        return Ok(RecvMsgResult {
+                            bytes: n,
+                            sender_path: None,
+                            fds: out_fds,
+                        });
+                    }
+                    return if peer_closed {
+                        Ok(RecvMsgResult {
+                            bytes: 0,
+                            sender_path: None,
+                            fds: Vec::new(),
+                        })
+                    } else {
+                        Err(-errno::EAGAIN)
+                    };
+                }
                 let (peer_closed, buf, fd_queue) = if *side_a {
                     (
                         conn_ref.b_closed,
@@ -480,7 +543,13 @@ impl UnixSocket {
             UnixRole::StreamListener { listener, .. } => !listener.lock().pending.is_empty(),
             UnixRole::StreamConn { conn, side_a } => {
                 let g = conn.lock();
-                if *side_a {
+                if g.is_seqpacket {
+                    if *side_a {
+                        !g.b_to_a_packets.is_empty() || g.b_closed
+                    } else {
+                        !g.a_to_b_packets.is_empty() || g.a_closed
+                    }
+                } else if *side_a {
                     !g.b_to_a.is_empty() || !g.b_to_a_fds.is_empty() || g.b_closed
                 } else {
                     !g.a_to_b.is_empty() || !g.a_to_b_fds.is_empty() || g.a_closed
