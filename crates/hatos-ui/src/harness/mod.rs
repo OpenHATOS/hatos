@@ -77,6 +77,7 @@ pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
             shell: "/bin/sh".into(),
             shell_args: vec![shell.to_string_lossy().into_owned()],
             serial: serial.clone(),
+            persistent_a11y_dir: None,
             search_control: None,
         },
         serial,

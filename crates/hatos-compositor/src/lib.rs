@@ -26,8 +26,9 @@ use wayland_server::{
 };
 
 pub mod latency;
+pub mod magnifier;
 pub mod output;
-use hatos_graphics::{HEIGHT, Rect, WIDTH};
+use hatos_graphics::{HEIGHT, Rect, WIDTH, accessibility::FocusTarget};
 #[derive(Clone)]
 struct Pool {
     file: Arc<File>,
@@ -72,6 +73,10 @@ pub struct State {
     pub launcher_retry: Option<u32>,
     /// Pending key and app-switch latency measurements (see [`latency`]).
     pub latency: latency::Tracker,
+    /// Compositor-owned screen magnifier state.
+    pub magnifier: magnifier::Magnifier,
+    /// Last applied focus-target pan from `/run/hatos/focus`.
+    pub last_focus: Option<FocusTarget>,
 }
 pub fn diagnostic(message: &str) {
     eprintln!("{message}");
@@ -131,6 +136,14 @@ impl State {
             activate(window, true, self.serial);
             self.latency.switch_configured(self.serial, next.clone());
             self.damage.push(Rect::FULL);
+            if self.magnifier.is_active() {
+                self.magnifier.pan_to_rect(Rect {
+                    x: 0,
+                    y: 0,
+                    width: 400,
+                    height: 160,
+                });
+            }
             diagnostic(&format!("APP FOCUS: {}", window.app));
         }
         self.active = Some(next);
