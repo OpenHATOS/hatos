@@ -248,7 +248,7 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
 Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read, filter, or follow the current
-boot’s service journal. Run `/bin/hatosctl update status|stage [FILE|-]|trial|confirm|rollback` to manage A/B releases (host-tested only; see [system updates](system-updates.md)). Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
+boot’s service journal. Run `/bin/hatosctl update check` and `/bin/hatosctl update fetch` for signed HTTPS releases, or use `stage [FILE|-]` with a signed local bundle. Use `status`, `trial`, `confirm`, and `rollback` to manage the boot state. See [system updates](system-updates.md). Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
 shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
 <path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
 H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.
