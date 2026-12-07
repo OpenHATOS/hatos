@@ -677,6 +677,8 @@ mod tests {
         let mut r1 = Client::with_body_idle_timeout(Duration::from_millis(120))
             .get(&url, "", std::iter::empty::<&str>())
             .unwrap();
+        let mut hdr = String::new();
+        r1.headers.read_to_string(&mut hdr).unwrap();
         let mut buf = Vec::new();
         let err = r1.body.read_to_end(&mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
@@ -684,7 +686,7 @@ mod tests {
         let mut r2 = Client::with_body_idle_timeout(Duration::from_secs(5))
             .get(&url, "", std::iter::empty::<&str>())
             .unwrap();
-        let mut hdr = String::new();
+        hdr.clear();
         r2.headers.read_to_string(&mut hdr).unwrap();
         drop(r2.body);
         done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
