@@ -118,6 +118,10 @@ check-python:
 check-licenses:
     ./scripts/check-licenses.sh
 
+# Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
+snyk:
+    bash scripts/snyk-scan.sh
+
 # Format, lint, test, and document the userspace workspace crates.
 check-userspace:
     cargo fmt --check
