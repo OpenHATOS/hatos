@@ -205,7 +205,8 @@ leaves no release under its final name.
 
 `stage` order: verify the header and signature; for a named file, read the whole
 bundle once and check length and digest before any device is touched; take the
-lock (`/data/.hatos-update.lock`, an exclusive lock file holding the owner PID; the Rust kernel has no `flock`, and a lock whose owner is gone is taken over); choose the slot that is neither the
+lock (`/run/hatos-update.lock`, an exclusively created file holding the
+owner PID, with a separate acquisition lock); choose the slot that is neither the
 running nor the confirmed slot (refused if an unconfirmed trial is running);
 check `slot size >= max(min_slot_size, slot_image_len)`; clear
 `hatos_trial_slot`, `hatos_trial_left` and `hatos_staged_digest` in the boot
@@ -297,7 +298,16 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 ## Acceptance checks
 
 A spare Pi 3 B bench card passed `verify-card --full` on December 7, 2026.
-Physical boot and trial acceptance are tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
+The physical Pi booted the spare into slot A and verified the signed generation
+5 channel over Ethernet. An initial fetch timed out before staging. A follow-up
+measurement received 42,139,261 of 94,655,035 bytes in the first 120-second
+attempt and 71,007,869 bytes by the second. A third request resumed the
+download, verified the release and staged slot B. The client now adds time
+based on the signed bundle size, budgeting for 256 KiB/s with a two-minute
+allowance per attempt. It reports bytes received when an attempt fails.
+The revised client downloaded and verified all 94,655,035 bytes on the Pi
+without retrying.
+Physical trial acceptance is tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
 
 - Use host fixtures for interrupted transfers, corrupt or wrong-board bundles,
   torn boot records, confirmation with a failed required service, and rollback
