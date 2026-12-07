@@ -75,15 +75,20 @@ they do not read the device files themselves in this mode.
 ## Launch catalog and control endpoints
 
 [hatos-apps](../crates/hatos-apps/src/lib.rs) defines the six allowed IDs, names,
-and descriptions. Launcher requests are app IDs, not shell commands or paths.
+and descriptions, and [desktop.rs](../crates/hatos-apps/src/desktop.rs) discovers
+visible `.desktop` entries from `$XDG_DATA_HOME/applications` and
+`$XDG_DATA_DIRS/applications` (built-in entries in `config/applications/` are
+staged into `/usr/share/applications/` and `hatos-*.svg` icons into
+`/usr/share/icons/hicolor/scalable/apps/`, with `hicolor` icon theme fallback).
+Launcher requests are app IDs, not shell commands or paths.
 The compositor resolves them through the catalog before launching. `launcher`
 is an internal return target, not a normal tile.
 
 | Guest path | Contract |
 | --- | --- |
-| `/run/hatos/wayland-0` | Wayland display socket |
-| `/run/hatos/launch` | Private Unix datagram endpoint; one allowed ID per request |
-| `/run/hatos/running` | Atomic status snapshot: `APP_ID PID` per line |
+| `$XDG_RUNTIME_DIR/wayland-0` (`/run/user/0/wayland-0`) | Wayland display socket |
+| `$XDG_RUNTIME_DIR/launch` (`/run/user/0/launch`) | Private Unix datagram endpoint; one allowed ID per request |
+| `$XDG_RUNTIME_DIR/running` (`/run/user/0/running`) | Atomic status snapshot: `APP_ID PID` per line |
 
 The runtime directory has mode 0700. There is no per-app authentication or
 privilege boundary beyond this trusted-guest POC; the control endpoint and PID
@@ -100,7 +105,7 @@ apps are focused directly.
 
 The compositor retains child handles and reaps app exits. An exited app loses
 its cached state; a later tile click launches a fresh process. If the foreground
-app exits, focus returns to the launcher. If the launcher exits, it is restarted; if the respawn fails, the compositor logs `APP REJECT` once and retries about once a second. When an app cannot be started, the compositor writes its id to `/run/hatos/rejected` and the launcher status line reads "Could not open <id>" until a later launch succeeds.
+app exits, focus returns to the launcher. If the launcher exits, it is restarted; if the respawn fails, the compositor logs `APP REJECT` once and retries about once a second. When an app cannot be started, the compositor writes its id to `$XDG_RUNTIME_DIR/rejected` (`/run/user/0/rejected`) and the launcher status line reads "Could not open <id>" until a later launch succeeds.
 Ordinary compositor error cleanup stops its owned app processes. PID 1 manages
 `compositor.service`, cleans up its process group, and restarts it within its
 configured start limit. It also reaps adopted children. See

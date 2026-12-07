@@ -111,8 +111,15 @@ pub mod nr {
     pub const CLOCK_SETTIME: u64 = 112;
     pub const CLOCK_GETTIME: u64 = 113;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
+    pub const SCHED_RR_GET_INTERVAL: u64 = 127;
     pub const KILL: u64 = 129;
     pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
@@ -120,6 +127,8 @@ pub mod nr {
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const SETPRIORITY: u64 = 140;
+    pub const GETPRIORITY: u64 = 141;
     pub const REBOOT: u64 = 142;
     pub const SETGID: u64 = 144;
     pub const SETUID: u64 = 146;
@@ -128,6 +137,7 @@ pub mod nr {
     pub const SETRESGID: u64 = 149;
     pub const GETRESGID: u64 = 150;
     pub const SETPGID: u64 = 154;
+    pub const TIMES: u64 = 153;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
     pub const UNAME: u64 = 160;
@@ -210,6 +220,8 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+    pub const GROWSDOWN: u64 = 0x0100;
+    pub const STACK: u64 = 0x0002_0000;
     pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }
 
@@ -328,6 +340,68 @@ pub mod proc {
     pub const SIGKILL: u32 = 9;
     pub const SIGTERM: u32 = 15;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGXCPU: u32 = 24;
+    pub const SIGXFSZ: u32 = 25;
+}
+
+/// POSIX `clock_gettime` / `clock_settime` clock IDs (`AArch64` Linux).
+pub mod clock_id {
+    pub const CLOCK_REALTIME: u64 = 0;
+    pub const CLOCK_MONOTONIC: u64 = 1;
+    pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+    pub const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
+    pub const CLOCK_MONOTONIC_RAW: u64 = 4;
+    pub const CLOCK_REALTIME_COARSE: u64 = 5;
+    pub const CLOCK_MONOTONIC_COARSE: u64 = 6;
+    pub const CLOCK_BOOTTIME: u64 = 7;
+}
+
+/// `getrusage` `who` values (`AArch64` Linux).
+pub mod rusage {
+    pub const RUSAGE_SELF: i32 = 0;
+    pub const RUSAGE_CHILDREN: i32 = -1;
+    pub const RUSAGE_THREAD: i32 = 1;
+}
+
+/// `getpriority` / `setpriority` `which` values and POSIX nice bounds.
+pub mod prio {
+    pub const PRIO_PROCESS: u64 = 0;
+    pub const PRIO_PGRP: u64 = 1;
+    pub const PRIO_USER: u64 = 2;
+    pub const NICE_MIN: i32 = -20;
+    pub const NICE_MAX: i32 = 19;
+}
+
+/// Linux scheduling policies (`sched_setscheduler` / `sched_getscheduler`).
+pub mod sched_policy {
+    pub const SCHED_OTHER: u32 = 0;
+    pub const SCHED_FIFO: u32 = 1;
+    pub const SCHED_RR: u32 = 2;
+    pub const SCHED_BATCH: u32 = 3;
+    pub const SCHED_IDLE: u32 = 5;
+    pub const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+}
+
+/// `prlimit64` / `getrlimit` / `setrlimit` resource IDs (`AArch64` Linux).
+pub mod rlimit {
+    pub const RLIMIT_CPU: usize = 0;
+    pub const RLIMIT_FSIZE: usize = 1;
+    pub const RLIMIT_DATA: usize = 2;
+    pub const RLIMIT_STACK: usize = 3;
+    pub const RLIMIT_CORE: usize = 4;
+    pub const RLIMIT_RSS: usize = 5;
+    pub const RLIMIT_NPROC: usize = 6;
+    pub const RLIMIT_NOFILE: usize = 7;
+    pub const RLIMIT_MEMLOCK: usize = 8;
+    pub const RLIMIT_AS: usize = 9;
+    pub const RLIMIT_LOCKS: usize = 10;
+    pub const RLIMIT_SIGPENDING: usize = 11;
+    pub const RLIMIT_MSGQUEUE: usize = 12;
+    pub const RLIMIT_NICE: usize = 13;
+    pub const RLIMIT_RTPRIO: usize = 14;
+    pub const RLIMIT_RTTIME: usize = 15;
+    pub const RLIM_NLIMITS: usize = 16;
+    pub const RLIM_INFINITY: u64 = u64::MAX;
 }
 
 /// `poll` event mask bits.
@@ -515,7 +589,7 @@ pub struct Timespec {
 
 /// `struct rlimit64` for `prlimit64`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RLimit64 {
     pub rlim_cur: u64,
     pub rlim_max: u64,
@@ -564,6 +638,53 @@ pub struct StatFs {
     pub f_spare: [u64; 4],
 }
 
+/// Linux `AArch64` `struct timeval` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+/// Linux `AArch64` `struct rusage` (144 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+    pub ru_maxrss: i64,
+    pub ru_ixrss: i64,
+    pub ru_idrss: i64,
+    pub ru_isrss: i64,
+    pub ru_minflt: i64,
+    pub ru_majflt: i64,
+    pub ru_nswap: i64,
+    pub ru_inblock: i64,
+    pub ru_oublock: i64,
+    pub ru_msgsnd: i64,
+    pub ru_msgrcv: i64,
+    pub ru_nsignals: i64,
+    pub ru_nvcsw: i64,
+    pub ru_nivcsw: i64,
+}
+
+/// Linux `AArch64` `struct tms` (32 bytes, `CLK_TCK = 100`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tms {
+    pub tms_utime: i64,
+    pub tms_stime: i64,
+    pub tms_cutime: i64,
+    pub tms_cstime: i64,
+}
+
+/// Linux `AArch64` `struct sched_param` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedParam {
+    pub sched_priority: i32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,6 +693,10 @@ mod tests {
     fn aarch64_musl_struct_sizes_match_linux_abi() {
         assert_eq!(core::mem::size_of::<Stat>(), 128);
         assert_eq!(core::mem::size_of::<StatFs>(), 120);
+        assert_eq!(core::mem::size_of::<Timeval>(), 16);
+        assert_eq!(core::mem::size_of::<RUsage>(), 144);
+        assert_eq!(core::mem::size_of::<Tms>(), 32);
+        assert_eq!(core::mem::size_of::<SchedParam>(), 4);
         assert_eq!(core::mem::size_of::<IoVec>(), 16);
         assert_eq!(core::mem::size_of::<Timespec>(), 16);
         assert_eq!(core::mem::size_of::<RLimit64>(), 16);

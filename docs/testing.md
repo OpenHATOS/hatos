@@ -68,6 +68,7 @@ file. Both kernels finish with a clean data filesystem check.
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
 | OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
+| Cargo dependency change (`Cargo.toml` or `Cargo.lock`, including `kernel/`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 
 A host unit test does not establish ARM64 boot compatibility. A kernel log that
@@ -220,7 +221,7 @@ capture complete Notes and Telemetry markers in memory. The Iced harness uses
 a temporary Files root and `/bin/sh` for Console round trips and Files browsing
 scenarios. Parity search completion is controlled, so those scenarios do not
 exercise the background search worker. Guest defaults are
-`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+`/run/user/0` (with `/run/hatos` for system-wide markers such as `degraded`), `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
 for each marker and an open failure drops that marker silently. Host tests do
 not establish guest boot or UART behavior. `just smoke-wayland` checks guest
 Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
@@ -697,7 +698,7 @@ and Wayland compositor/launcher readiness markers, and verifying a QEMU
 `screendump` PPM contains the rendered HATOS Iced launcher palette.
 `just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --boards`), verifying active `graphical.target`,
-`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
+`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/user/0/wayland-0` (mode `0700` runtime dir), and
 capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
 and bench webcam (`bench.sh boards`).
 
@@ -708,7 +709,7 @@ Console, `Super` returning to the launcher, and framebuffer pixel diff.
 `just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug
 re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
-Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
+Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/user/0/running`
 state over SSH, and Flint HDMI frame diffs.
 
 `just smoke-rust-audio` runs [scripts/smoke-rust-audio.py](../scripts/smoke-rust-audio.py)
@@ -817,6 +818,53 @@ via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
 microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
 errors in `/proc/video`.
 
+## Snyk dependency and code scan
+
+```sh
+npm install --global snyk@1.1309.1   # the version CI pins; install once per machine
+snyk auth      # once per machine; CI uses the SNYK_TOKEN secret instead
+just snyk
+```
+
+`just snyk` runs `scripts/snyk-scan.sh`, which writes its reports to `build/snyk/`:
+
+1. `scripts/snyk-cargo-sbom.py` writes `hatos-cargo.cdx.json`, a CycloneDX 1.5
+   SBOM. It covers two workspaces with separate lockfiles: the userspace
+   `Cargo.toml` and the bare-metal `kernel/Cargo.toml`. For each one it lists the
+   crates.io packages that Cargo resolves for the three build targets:
+   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and
+   `aarch64-unknown-none-softfloat`. Snyk has no Cargo support in `snyk test`,
+   so the SBOM is the input. HATOS path crates inside this repository (for
+   example `crates/hatos-fsprobe`) are first-party and left out. A git source or
+   a path dependency outside the repository stops the script rather than
+   passing unscanned.
+2. `snyk sbom test` writes `sbom-test.json`. Snyk's CLI help lists SBOM testing
+   as an Enterprise-plan feature. The account that set this up ran it, but a
+   CI authorization error for this command means the plan needs checking.
+3. `snyk code test .` writes `code.sarif`. This covers Python under `scripts/`
+   and `tools/`. Snyk Code's Rust support is Enterprise early access, so Rust
+   sources are covered by Clippy and SonarCloud instead.
+4. `scripts/snyk-gate.py` fails the run on an open-source finding at high or
+   critical severity, or on an `error`-level Snyk Code finding, unless
+   `config/snyk/accepted-risks.json` accepts it. Each accepted risk needs a
+   reason and an `expires` date. The gate also fails on an expired entry or on
+   an entry that no longer matches a finding, so stale exceptions are removed.
+
+The `snyk sbom test` step ignores `.snyk` policy files, so exceptions are kept
+in the reviewed JSON file instead. Current accepted risks are
+`SNYK-RUST-NAGA-7251687` (no upstream fix; reached only through the unused
+`wgpu` path in the workspace-wide feature graph; tracked in
+[#210](https://github.com/kerryhatcher/hatos/issues/210)) and one `python/XSS` false
+positive in `scripts/smoke-hgit.py`. Both expire on 2027-03-06.
+
+The `snyk` job in `.github/workflows/snyk.yml` runs `just snyk` on pushes to
+`main` and on pull requests from this repository. It needs the repository secret
+`SNYK_TOKEN` and is skipped on forks, which cannot read secrets. It uploads the
+`build/snyk/` reports as the `snyk-reports` artifact. The scan is not part of
+`just check`, because `just check` runs on forks too. The gate logic is covered
+by `tests/test_snyk_gate.py` and `tests/test_snyk_cargo_sbom.py`, which
+`just check-python` runs.
+
 ## Before committing
 
 ```sh
@@ -922,7 +970,7 @@ They also exercise hostile damage, truncated pool files, server-observed disconn
 
 The compositor rejects presentation damage rectangles outside the display bounds.
 
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest resolves `XDG_RUNTIME_DIR` (defaulting to `/run/user/0`, mode `0700`) and uses its normal UI spawner.
 
 Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
 

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Notes
+Comment=A scratchpad that stays open
+Exec=hatos-ui notes
+Icon=hatos-notes
+Categories=Utility;TextEditor;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;

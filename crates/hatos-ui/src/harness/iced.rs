@@ -140,7 +140,7 @@ impl UiHarness for IcedHarness {
             entries: state
                 .entries
                 .iter()
-                .map(|entry| (entry.id.into(), entry.pid.clone()))
+                .map(|entry| (entry.id.clone(), entry.pid.clone()))
                 .collect(),
             selected: state.selected,
             launch_status: state.launch_status.clone(),

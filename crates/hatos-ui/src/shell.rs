@@ -271,7 +271,7 @@ impl Shell {
             match ui::update(&mut self.state, message) {
                 Effect::None => {}
                 Effect::Launch(id) => {
-                    self.state.launch_status = apps::request_to(&self.env.launch_socket(), id)
+                    self.state.launch_status = apps::request_to(&self.env.launch_socket(), &id)
                         .map_or_else(|error| error.to_string(), |()| format!("Opening {id}..."));
                 }
                 Effect::Home => {

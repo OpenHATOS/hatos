@@ -11,7 +11,7 @@
   <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
   <img alt="First board: Raspberry Pi 3 B, verified in QEMU and on hardware" src="https://img.shields.io/badge/first%20board-Pi%203%20B%20%2B%20QEMU-brightgreen.svg">
   <a href="https://coderabbit.ai"><img alt="CodeRabbit pull request reviews" src="https://img.shields.io/coderabbit/prs/github/kerryhatcher/hatos"></a>
-  <a href="https://sonarcloud.io/project/overview?id=kerryhatcher_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=kerryhatcher_hatos&metric=alert_status"></a>
+  <a href="https://sonarcloud.io/project/overview?id=OpenHATOS_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=OpenHATOS_hatos&metric=alert_status"></a>
 </p>
 
 **HATOS** (the HATcher Operating System) is a general-purpose operating system
@@ -342,6 +342,14 @@ per app and sends input only to the foreground app. See the
   1.18 MB stripped; its size-focused build disables regex acceleration, so
   matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
   and [#9](https://github.com/kerryhatcher/hatos/issues/9).
+- Snyk does not scan Rust source here: Snyk Code's Rust support is Enterprise early access.
+  Cargo dependencies are scanned through `snyk sbom test`, which the CLI lists as an
+  Enterprise-plan feature. The advisory for `naga` (SNYK-RUST-NAGA-7251687) has no upstream
+  fix, so it is accepted until 2027-03-06 in `config/snyk/accepted-risks.json`. It enters the
+  build only through the `wgpu` path that the workspace-wide feature graph enables, which
+  HATOS does not use at runtime. Removing that path is tracked in
+  [#210](https://github.com/kerryhatcher/hatos/issues/210). See
+  [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
@@ -376,7 +384,7 @@ The SSH server uses a shared configuration constructor for its authentication po
 
 The compositor rejects presentation damage rectangles outside the display bounds.
 
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest resolves `XDG_RUNTIME_DIR` (defaulting to `/run/user/0`, mode `0700`) and uses its normal UI spawner.
 
 Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
 
@@ -432,6 +440,14 @@ rule-and-file scoped findings (upstream russh test keys, an upstream ripgrep
 macro, a deliberate umask probe, a developer-run script) are suppressed in
 `sonar-project.properties`; all other code, including the vendored copies, is
 analysed. The default quality gate requires 80% coverage of new code.
+
+Pull requests from this repository (not forks, which cannot read the `SNYK_TOKEN` secret)
+are also scanned by Snyk (`.github/workflows/snyk.yml`, run locally with `just snyk` after
+`snyk auth`). Cargo dependencies of the userspace and kernel workspaces are checked through
+a CycloneDX SBOM, and Python code through Snyk Code. The gate fails on unaccepted high or critical
+dependency findings and on high Snyk Code findings. Exceptions are reviewed entries in
+`config/snyk/accepted-risks.json`, each with an expiry date. See
+[Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 Questions, bug reports, and ideas go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent

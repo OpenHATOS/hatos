@@ -591,13 +591,24 @@ impl Drop for Running {
 /// # Errors
 /// Returns an error if the application cannot be spawned.
 pub fn spawn_app(app: &str) -> io::Result<Running> {
+    let dirs = hatos_xdg::BaseDirs::resolve_guest(
+        &hatos_xdg::default_guest_home(),
+        hatos_xdg::current_uid(),
+        |key| std::env::var_os(key),
+    );
+    let display = hatos_xdg::wayland_display_from_env();
+    spawn_app_in(app, &dirs, &display)
+}
+/// # Errors
+/// Returns an error if the application cannot be spawned.
+pub fn spawn_app_in(app: &str, dirs: &hatos_xdg::BaseDirs, display: &str) -> io::Result<Running> {
     if !valid_app_id(app) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid application id",
         ));
     }
-    let child = app_command(app).spawn()?;
+    let child = app_command_with(app, dirs, display).spawn()?;
     diagnostic(&format!("APP START: {app} pid={}", child.id()));
     Ok(Running { child })
 }
@@ -611,13 +622,36 @@ fn valid_app_id(app: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
+#[cfg(test)]
 fn app_command(app: &str) -> std::process::Command {
     configure_app_command(std::process::Command::new("/bin/hatos-ui"), app)
 }
-fn configure_app_command(mut command: std::process::Command, app: &str) -> std::process::Command {
+fn app_command_with(app: &str, dirs: &hatos_xdg::BaseDirs, display: &str) -> std::process::Command {
+    configure_app_command_with(
+        std::process::Command::new("/bin/hatos-ui"),
+        app,
+        dirs,
+        display,
+    )
+}
+#[cfg(test)]
+fn configure_app_command(command: std::process::Command, app: &str) -> std::process::Command {
+    let dirs = hatos_xdg::BaseDirs::resolve_guest(
+        &hatos_xdg::default_guest_home(),
+        hatos_xdg::current_uid(),
+        |key| std::env::var_os(key),
+    );
+    configure_app_command_with(command, app, &dirs, &hatos_xdg::wayland_display_from_env())
+}
+fn configure_app_command_with(
+    mut command: std::process::Command,
+    app: &str,
+    dirs: &hatos_xdg::BaseDirs,
+    display: &str,
+) -> std::process::Command {
+    dirs.apply_to_command(&mut command);
     command
-        .env("XDG_RUNTIME_DIR", "/run/hatos")
-        .env("WAYLAND_DISPLAY", "wayland-0")
+        .env("WAYLAND_DISPLAY", display)
         .env("HATOS_UI_BACKEND", "wayland")
         .env("HATOS_APP_ID", app)
         .env_remove("NOTIFY_SOCKET")
