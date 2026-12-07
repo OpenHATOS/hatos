@@ -68,6 +68,7 @@ file. Both kernels finish with a clean data filesystem check.
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
 | OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
+| Cargo dependency change (`Cargo.toml` or `Cargo.lock`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 
 A host unit test does not establish ARM64 boot compatibility. A kernel log that
@@ -816,6 +817,48 @@ and verifying animated 1080p hardware decode + pixel-exact HDMI overlay teardown
 via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
 microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
 errors in `/proc/video`.
+
+## Snyk dependency and code scan
+
+```sh
+snyk auth      # once per machine; CI uses the SNYK_TOKEN secret instead
+just snyk
+```
+
+`just snyk` runs `scripts/snyk-scan.sh`, which writes its reports to `build/snyk/`:
+
+1. `scripts/snyk-cargo-sbom.py` writes `hatos-cargo.cdx.json`, a CycloneDX 1.5
+   SBOM. It lists the crates.io packages that Cargo resolves for the three
+   build targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and
+   `aarch64-unknown-none-softfloat`. Snyk has no Cargo support in `snyk test`,
+   so the SBOM is the input. Git or path dependencies would stop the script
+   rather than pass unscanned.
+2. `snyk sbom test` writes `sbom-test.json`. Snyk's CLI help lists SBOM testing
+   as an Enterprise-plan feature. The account that set this up ran it, but a
+   CI authorization error for this command means the plan needs checking.
+3. `snyk code test .` writes `code.sarif`. This covers Python under `scripts/`
+   and `tools/`. Snyk Code's Rust support is Enterprise early access, so Rust
+   sources are covered by Clippy and SonarCloud instead.
+4. `scripts/snyk-gate.py` fails the run on an open-source finding at high or
+   critical severity, or on an `error`-level Snyk Code finding, unless
+   `config/snyk/accepted-risks.json` accepts it. Each accepted risk needs a
+   reason and an `expires` date. The gate also fails on an expired entry or on
+   an entry that no longer matches a finding, so stale exceptions are removed.
+
+The `snyk sbom test` step ignores `.snyk` policy files, so exceptions are kept
+in the reviewed JSON file instead. Current accepted risks are
+`SNYK-RUST-NAGA-7251687` (no upstream fix; reached only through the unused
+`wgpu` path in the workspace-wide feature graph; tracked in
+[#210](https://github.com/kerryhatcher/hatos/issues/210)) and one `python/XSS` false
+positive in `scripts/smoke-hgit.py`. Both expire on 2027-03-06.
+
+The `snyk` job in `.github/workflows/snyk.yml` runs `just snyk` on pushes to
+`main` and on pull requests from this repository. It needs the repository secret
+`SNYK_TOKEN` and is skipped on forks, which cannot read secrets. It uploads the
+`build/snyk/` reports as the `snyk-reports` artifact. The scan is not part of
+`just check`, because `just check` runs on forks too. The gate logic is covered
+by `tests/test_snyk_gate.py` and `tests/test_snyk_cargo_sbom.py`, which
+`just check-python` runs.
 
 ## Before committing
 

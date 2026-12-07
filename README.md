@@ -342,6 +342,14 @@ per app and sends input only to the foreground app. See the
   1.18 MB stripped; its size-focused build disables regex acceleration, so
   matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
   and [#9](https://github.com/kerryhatcher/hatos/issues/9).
+- Snyk does not scan Rust source here: Snyk Code's Rust support is Enterprise early access.
+  Cargo dependencies are scanned through `snyk sbom test`, which the CLI lists as an
+  Enterprise-plan feature. The advisory for `naga` (SNYK-RUST-NAGA-7251687) has no upstream
+  fix, so it is accepted until 2027-03-06 in `config/snyk/accepted-risks.json`. It enters the
+  build only through the `wgpu` path that the workspace-wide feature graph enables, which
+  HATOS does not use at runtime. Removing that path is tracked in
+  [#210](https://github.com/kerryhatcher/hatos/issues/210). See
+  [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
@@ -432,6 +440,13 @@ rule-and-file scoped findings (upstream russh test keys, an upstream ripgrep
 macro, a deliberate umask probe, a developer-run script) are suppressed in
 `sonar-project.properties`; all other code, including the vendored copies, is
 analysed. The default quality gate requires 80% coverage of new code.
+
+Pull requests are also scanned by Snyk (`.github/workflows/snyk.yml`, run locally with
+`just snyk` after `snyk auth`). Cargo dependencies are checked through a CycloneDX SBOM,
+and Python code through Snyk Code. The gate fails on unaccepted high or critical
+dependency findings and on high Snyk Code findings. Exceptions are reviewed entries in
+`config/snyk/accepted-risks.json`, each with an expiry date. See
+[Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 Questions, bug reports, and ideas go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent
