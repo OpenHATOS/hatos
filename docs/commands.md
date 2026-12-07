@@ -32,14 +32,17 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on disposable loop devices in CI, for the single and `ab1` layouts |
 | `just smoke-ab-update` | Yes (`ab1` card) | Boots the real kernel from slot A through `hatos-boot`, rejects a truncated and a badly signed bundle, stages a signed release into slot B over SSH, checks the bytes on the card, then runs a trial that falls back to slot A. Needs an `ab1` image (`HATOS_PI_LAYOUT=ab1 just sd-image-pi`) and `hatos-image release keygen`; takes about 15 minutes |
 | `just smoke-ab1` | Yes (`hatos-boot`) | Builds an `ab1` card image with `hatos-image` and boots slot A, a slot B trial and the rollback through `hatos-boot` in QEMU with a test kernel |
+| `just smoke-ab-update-fixture` | Yes (QEMU) | Build a disposable card and test signed release staging and fallback |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
-| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
+| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image until a later build or reset retires it |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
+| `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |

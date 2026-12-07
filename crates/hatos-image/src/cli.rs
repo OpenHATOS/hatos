@@ -30,13 +30,14 @@ pub const USAGE: &str = "usage:
   hatos-image flash --image P --device P --token TOKEN [--initial-fingerprint SPEC] [--state-dir DIR]
   hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
   hatos-image recover-card --image P --device P --token TOKEN [--state-dir DIR]
+  hatos-image release channel --bundle P --key P --out P --expires-unix N
   hatos-image release keygen [--out-dir DIR] [--name NAME]
   hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 24] = [
+const VALUE_OPTIONS: [&str; 26] = [
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -62,6 +63,8 @@ const VALUE_OPTIONS: [&str; 24] = [
     "--version",
     "--generation",
     "--min-slot-size",
+    "--bundle",
+    "--expires-unix",
 ];
 
 /// Command-line arguments, read in one pass: each option is paired with its

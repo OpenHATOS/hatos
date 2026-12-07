@@ -203,19 +203,22 @@ pub(crate) fn open_locked_with(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let parent = parent_dir(image);
+    let parent = fs::canonicalize(parent_dir(image))?;
     let mut prefix = std::ffi::OsString::from(".");
     prefix.push(image.file_name().unwrap_or_default());
     prefix.push(format!(".new-{}-", std::process::id()));
     let (file, private) = tempfile::Builder::new()
         .prefix(&prefix)
         .rand_bytes(PRIVATE_NEW_RAND_LEN)
-        .tempfile_in(parent)?
+        .tempfile_in(&parent)?
         .keep()
         .map_err(|e| e.error)?;
+    let canonical_target = image
+        .file_name()
+        .map_or_else(|| image.to_path_buf(), |name| parent.join(name));
     after_create();
     match lock_open_file(file, &private) {
-        Ok(lock) => Ok((lock, Some(image.to_path_buf()))),
+        Ok(lock) => Ok((lock, Some(canonical_target))),
         Err(e) => {
             let _ = fs::remove_file(&private);
             Err(e)
@@ -400,6 +403,16 @@ pub(crate) fn remove_stale_private_builds_with(
     Ok(())
 }
 
+fn created_meanwhile(image: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
+            image.display()
+        ),
+    )
+}
+
 /// Publish a completed private image at `image`; never replaces a file that
 /// appeared there meanwhile.
 ///
@@ -414,13 +427,7 @@ pub(crate) fn publish_new(
     match ops.link(lock.path(), image) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "HATOS image {} was created meanwhile by another builder; nothing was replaced, run the build again",
-                    image.display()
-                ),
-            ));
+            return Err(created_meanwhile(image));
         }
         Err(e) => return Err(e),
     }
@@ -458,9 +465,16 @@ pub(crate) fn refuse_pending_repair(
     image: &Path,
     lock: &ImageLock,
     created: bool,
-) -> io::Result<()> {
+) -> io::Result<PathBuf> {
     let real = if created {
-        image.to_path_buf()
+        let target_canonical = canonical_created_target(image)?;
+        if parent_dir(lock.path()) != parent_dir(&target_canonical) {
+            return Err(io::Error::other(format!(
+                "HATOS image {} parent directory changed while locking; retry",
+                image.display()
+            )));
+        }
+        target_canonical
     } else {
         resolved_image(image, lock)?
     };
@@ -494,7 +508,7 @@ pub(crate) fn refuse_pending_repair(
             image.display()
         )));
     }
-    Ok(())
+    Ok(real)
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -518,21 +532,125 @@ fn resolved_image(image: &Path, lock: &ImageLock) -> io::Result<PathBuf> {
     Ok(real)
 }
 
+/// The canonical path for a newly created image target whose parent
+/// directory already exists (resolving symlinks in the parent directory).
+fn canonical_created_target(image: &Path) -> io::Result<PathBuf> {
+    if let Some(name) = image.file_name() {
+        Ok(fs::canonicalize(parent_dir(image))?.join(name))
+    } else {
+        Ok(image.to_path_buf())
+    }
+}
+
+/// Durably retire any finished `<canonical_image>.pre-fsck` backup to a unique
+/// no-clobber `<canonical_image>.pre-fsck.retired-<pid>-<6hex>` (or bounded
+/// `.hatos-retired-<16hex>-<pid>-<6hex>`) name before an irreversible image mutation.
+pub(crate) fn retire_pre_fsck(
+    canonical_image: &Path,
+    lock: &ImageLock,
+    must_be_absent: Option<&Path>,
+    ops: &mut impl PublishFs,
+) -> io::Result<Option<(PathBuf, ImageLock)>> {
+    let pre_fsck = crate::repair::with_suffix_pub(canonical_image, ".pre-fsck");
+    let Some(pre_lock) = crate::repair::open_and_lock_pre_fsck(
+        canonical_image,
+        &pre_fsck,
+        lock,
+        crate::repair::PreFsckLockMode::Retire,
+    )?
+    else {
+        ops.fsync_dir(parent_dir(&pre_fsck))?;
+        return Ok(None);
+    };
+
+    if let Some(target) = must_be_absent {
+        match fs::symlink_metadata(target) {
+            Ok(_) => return Err(created_meanwhile(target)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    ops.fsync_file(pre_lock.file())?;
+
+    let pid = std::process::id();
+    let mut retired = None;
+    let mut force_short = false;
+    for _ in 0..16 {
+        let candidate = crate::repair::retired_backup_candidate(
+            canonical_image,
+            pid,
+            random::<3>(),
+            force_short,
+        );
+        match ops.rename_noreplace(&pre_fsck, &candidate) {
+            Ok(()) => {
+                retired = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if !force_short && e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                force_short = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(retired) = retired else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "could not allocate a unique retired rollback path for {}",
+                pre_fsck.display()
+            ),
+        ));
+    };
+
+    if let Err(e) = ops.fsync_dir(parent_dir(&pre_fsck)) {
+        if crate::repair::is_crash(&e) {
+            return Err(e);
+        }
+        return Err(io::Error::new(
+            e.kind(),
+            format!(
+                "prior rollback {} was retired to {}, but syncing the directory failed ({e}), so durability is uncertain; the image was not modified, retry the build",
+                pre_fsck.display(),
+                retired.display()
+            ),
+        ));
+    }
+    Ok(Some((retired, pre_lock)))
+}
+
 /// Run `body` on the locked image, then publish a new image or remove the
 /// private file of a failed create.
-fn with_image(
+fn with_image<O: PublishFs>(
     image: &Path,
+    ops: &mut O,
     before_publish: impl FnOnce(),
-    body: impl FnOnce(&ImageLock, bool) -> io::Result<Outcome>,
+    body: impl FnOnce(&ImageLock, bool, &mut O) -> io::Result<Outcome>,
 ) -> io::Result<Outcome> {
     let (lock, publish_to) = open_locked(image)?;
     let created = publish_to.is_some();
-    let result = refuse_pending_repair(image, &lock, created)
-        .and_then(|()| body(&lock, created))
-        .and_then(|outcome| {
-            if let Some(target) = &publish_to {
+    let result = refuse_pending_repair(publish_to.as_deref().unwrap_or(image), &lock, created)
+        .and_then(|_| {
+            let outcome = body(&lock, created, ops)?;
+            if let Some(initial_canonical) = &publish_to {
                 before_publish();
-                publish_new(&lock, target, &mut RealFs)?;
+                let current_canonical = canonical_created_target(image)?;
+                if current_canonical != *initial_canonical {
+                    return Err(io::Error::other(format!(
+                        "HATOS image {} parent directory changed while building; retry",
+                        image.display()
+                    )));
+                }
+                match fs::symlink_metadata(initial_canonical) {
+                    Ok(_) => return Err(created_meanwhile(initial_canonical)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let _retired =
+                    retire_pre_fsck(initial_canonical, &lock, Some(initial_canonical), ops)?;
+                publish_new(&lock, initial_canonical, ops)?;
             }
             Ok(outcome)
         });
@@ -644,6 +762,7 @@ fn probe_for_update(
 )]
 fn write_locked(
     parts: &[Partition; 4],
+    image: &Path,
     lock: &ImageLock,
     plan: &Plan,
     probe: bool,
@@ -651,6 +770,7 @@ fn write_locked(
     inputs: &Inputs,
     make_data: impl FnOnce() -> io::Result<PathBuf>,
     warn: &mut dyn FnMut(&str),
+    ops: &mut impl PublishFs,
 ) -> io::Result<Outcome> {
     let file = lock.file();
     let slots = validate_inputs(parts, inputs)?;
@@ -659,6 +779,11 @@ fn write_locked(
     }
     match plan {
         Plan::Update => {
+            check_not_shrunk(&slots.boot)?;
+            check_not_shrunk(&slots.root)?;
+            check_not_shrunk(&slots.swap)?;
+            let canonical = resolved_image(image, lock)?;
+            let _ = retire_pre_fsck(&canonical, lock, None, ops)?;
             // p4 is not in the list the write loop receives.
             write_slots(
                 file,
@@ -678,6 +803,14 @@ fn write_locked(
         Plan::Create | Plan::Reset => {
             let data_path = make_data()?;
             let data = open_slot("data", &data_path, &parts[3])?;
+            check_not_shrunk(&slots.boot)?;
+            check_not_shrunk(&slots.root)?;
+            check_not_shrunk(&slots.swap)?;
+            check_not_shrunk(&data)?;
+            if *plan == Plan::Reset {
+                let canonical = resolved_image(image, lock)?;
+                let _ = retire_pre_fsck(&canonical, lock, None, ops)?;
+            }
             file.set_len(0)?;
             file.set_len(size)?;
             file.write_all_at(&encode_mbr(parts, u32::from_le_bytes(random::<4>())), 0)?;
@@ -744,10 +877,42 @@ pub(crate) fn install_with_hook(
     warn: &mut dyn FnMut(&str),
     before_publish: impl FnOnce(),
 ) -> io::Result<Outcome> {
+    install_with_ops(
+        parts,
+        image,
+        size,
+        reset,
+        inputs,
+        make_data,
+        warn,
+        &mut RealFs,
+        before_publish,
+    )
+}
+
+/// [`install_with_hook`] with an injectable [`PublishFs`] for retirement and
+/// publication fault/crash tests.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install_with_hook's arguments plus the PublishFs injection"
+)]
+pub(crate) fn install_with_ops(
+    parts: &[Partition; 4],
+    image: &Path,
+    size: u64,
+    reset: bool,
+    inputs: &Inputs,
+    make_data: impl FnOnce() -> io::Result<PathBuf>,
+    warn: &mut dyn FnMut(&str),
+    ops: &mut impl PublishFs,
+    before_publish: impl FnOnce(),
+) -> io::Result<Outcome> {
     check_label(&inputs.data_label)?;
-    with_image(image, before_publish, |lock, created| {
+    with_image(image, ops, before_publish, |lock, created, ops| {
         let plan = plan_locked(parts, lock, size, reset, created)?;
-        write_locked(parts, lock, &plan, true, size, inputs, make_data, warn)
+        write_locked(
+            parts, image, lock, &plan, true, size, inputs, make_data, warn, ops,
+        )
     })
 }
 
@@ -956,10 +1121,21 @@ pub fn run_build(
     fs::create_dir_all(work_dir)?;
     with_image(
         &args.image,
+        &mut RealFs,
         || {},
-        |lock, created| {
+        |lock, created, ops| {
             let plan = plan_locked(parts, lock, size, args.reset, created)?;
-            build_and_write(args, parts, size, journal_mib, work_dir, lock, &plan, warn)
+            build_and_write(
+                args,
+                parts,
+                size,
+                journal_mib,
+                work_dir,
+                lock,
+                &plan,
+                warn,
+                ops,
+            )
         },
     )
 }
@@ -977,6 +1153,7 @@ fn build_and_write(
     lock: &ImageLock,
     plan: &Plan,
     warn: &mut dyn FnMut(&str),
+    ops: &mut impl PublishFs,
 ) -> io::Result<Outcome> {
     let mut root_entries = read_list(&args.rootfs_list)?;
     check_root_entries(&root_entries)?;
@@ -1035,7 +1212,18 @@ fn build_and_write(
         ext4::make_ext4(&data_entries, &data_path, p4_len, &label, journal_mib)?;
         Ok(data_path)
     };
-    write_locked(parts, lock, plan, false, size, &inputs, make_data, warn)
+    write_locked(
+        parts,
+        &args.image,
+        lock,
+        plan,
+        false,
+        size,
+        &inputs,
+        make_data,
+        warn,
+        ops,
+    )
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ CARD = WORK / "card.img"
 BOOT_IMG = ROOT / "build/rust-kernel/hatos-boot.img"
 DTB = ROOT / "build/rust-kernel/qemu-raspi3b.dtb"
 KERNEL = ROOT / "build/rust-kernel/Image"
-KEY = ROOT / "build/update-keys/update.key"
+KEY = Path(os.environ.get("HATOS_UPDATE_SIGNING_KEY", "build/update-keys/update.key"))
 SSH_KEY = ROOT / "build/ssh/id_ed25519"
 TOOL = ["cargo", "run", "--locked", "--quiet", "--release", "-p", "hatos-image", "--"]
 

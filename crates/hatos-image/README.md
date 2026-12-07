@@ -205,6 +205,48 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   (a `<image>.pre-fsck.new-<pid>` link): the next `fsck` would promote that
   pre-repair image and a rollback would restore it over the new build. Run
   `just sd-fsck` or `just sd-fsck-rollback` first; the retained image is kept.
+  When no publication is pending, before the first irreversible image mutation
+  (after preflight, input validation, p4 probe, and staged slot/data
+  preparation succeed) on an update, `--reset`, or fresh publication over an
+  abandoned backup, `build` durably retires any finished `<image>.pre-fsck`
+  under its own `ImageLock` (with `O_NOFOLLOW`, regular-file and non-alias
+  checks, and—for fresh creates—pinning the canonical parent directory checked
+  at preflight, publishing through that same checked canonical target, refusing
+  if a parent symlink retargets mid-build, and returning `AlreadyExists`
+  immediately if a competitor or dangling symlink is seen before or inside the
+  backup lock) by flushing the locked backup file (`fsync`) and calling atomic
+  `renameat2` `RENAME_NOREPLACE` + `fsync_dir` to a unique
+  `<image>.pre-fsck.retired-<pid>-<6hex>` (or bounded
+  hidden `.hatos-retired-<16hex>-<pid>-<6hex>` when the primary name would
+  exceed `NAME_MAX`). If the host lacks `renameat2` `RENAME_NOREPLACE`,
+  retirement fails closed before publishing or mutating the target image (no
+  unsafe `link`/`unlink` fallback). When `.pre-fsck` is writable it takes an
+  exclusive `F_OFD_SETLK` write lock; if opening read-write fails with
+  `PermissionDenied`, `build`/`--reset` falls back (without changing file
+  permissions) to `O_RDONLY` (`O_NOFOLLOW | O_NONBLOCK`) with a shared
+  `F_OFD_SETLK` read lock (conflicting with `F_WRLCK` writers/rollbacks) plus a
+  non-blocking exclusive `flock(2)` (serializing concurrent read-only retirees),
+  preserving the backup's mode and bytes. Host tests verify this fallback on
+  local Linux ext4; it requires exclusive `flock(2)` on an `O_RDONLY` descriptor
+  and fails safely without mutating the image or backup if the filesystem
+  rejects that lock (for example, NFS `flock(2)` emulation via `fcntl`
+  byte-range locks). An unreadable `.pre-fsck`
+  (such as mode `0000`) is still refused with a path-specific
+  `PermissionDenied` error without mutating the image.
+  An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as
+  absent (with parent `fsync_dir`) only when the `.pre-fsck` basename itself
+  exceeds `NAME_MAX` (255 bytes; image basename >= 247 bytes), while path-level
+  `ENAMETOOLONG` propagates as an error; `ENOENT` is likewise treated as absent
+  and still syncs the parent directory before writing so any prior retirement is
+  durable on retry.
+  On fresh create, a competing publication appearing after the final absent
+  check can still leave the abandoned backup retired while preserving both the
+  competing image and the retired backup bytes. Non-regular, aliased, or locked
+  `.pre-fsck` paths are refused without mutating the image (and `fsck
+  --rollback` reuses the same `O_NOFOLLOW` regular-file, read-write lock, and
+  non-image-alias checks under the lock), failed preflight/prep leaves
+  `.pre-fsck` intact and rollable, prior backup bytes are preserved, and
+  unrelated paths are never clobbered.
   The link is named after the image file itself, so a symlink operand is
   resolved to its target first, and an existing image with more than one hard
   link is refused (from another name its links cannot be found). Updating an
@@ -367,9 +409,12 @@ that environment, so no test changes its own environment.
   other scopes, symlinks, non-private directories or child files, extra hard
   links, and directories with unexpected contents are left untouched for manual
   cleanup.
-- A finished `<image>.pre-fsck` is not tied to the image it was taken from:
-  `--rollback` after a later `build` or `--reset` restores the pre-repair image
-  over that build. Only a pending publication is refused (see Safety rules).
+- Retired `.pre-fsck` backups (`<image>.pre-fsck.retired-<pid>-<6hex>` or the
+  bounded `.hatos-retired-<16hex>-<pid>-<6hex>` fallback) are preserved
+  on disk for manual recovery or cleanup and are never clobbered or
+  auto-deleted. Pre-upgrade (legacy) `.pre-fsck` backups have no retroactive
+  proof tying them to a pre-upgrade build and remain rollable until a
+  subsequent `build` or `--reset` retires them.
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.
 
@@ -390,3 +435,9 @@ after a full byte comparison and filesystem checks.
 
 Use the repo's [storage guide](../../docs/storage.md) for `just` recipes,
 record locations, and first-flash fingerprint syntax.
+
+
+After building a minimized signed release, use `hatos-image release channel
+--bundle FILE --key KEY --out ab1.json --expires-unix SECONDS` to sign its
+demo-channel pointer. It prints the immutable object path to publish before
+uploading the channel. See [the update publishing procedure](../../docs/system-updates.md#publish-a-demo-release).

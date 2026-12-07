@@ -24,12 +24,15 @@ use std::{
     process::Command,
 };
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, openat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, openat, renameat_with, statat,
+    unlinkat,
+};
 use sha2::{Digest, Sha256};
 
 use crate::{
     invalid,
-    lock::{ImageLock, lock_image, try_lock},
+    lock::{ImageLock, lock_image, lock_open_file, lock_open_file_readonly_retire, try_lock},
     mbr::{Partition, decode_mbr},
     probe::{VolumeState, probe_data},
     sparse::{ZeroMode, clone_file, copy_range, ranges_equal},
@@ -107,6 +110,13 @@ pub trait PublishFs {
     /// # Errors
     /// An I/O error.
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Atomically rename `from` to `to` without replacing an existing `to`.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::AlreadyExists`] if `to` already exists, or another I/O error.
+    fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        rename_noreplace_real(from, to)
+    }
     /// Remove a file.
     ///
     /// # Errors
@@ -127,6 +137,10 @@ pub trait PublishFs {
     fn step_done(&mut self, _step: u8) -> io::Result<()> {
         Ok(())
     }
+}
+
+fn rename_noreplace_real(from: &Path, to: &Path) -> io::Result<()> {
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 /// The real filesystem.
@@ -168,7 +182,7 @@ impl std::fmt::Display for SimulatedCrash {
 
 impl std::error::Error for SimulatedCrash {}
 
-fn is_crash(err: &io::Error) -> bool {
+pub(crate) fn is_crash(err: &io::Error) -> bool {
     err.get_ref()
         .and_then(|inner| inner.downcast_ref::<SimulatedCrash>())
         .is_some()
@@ -1021,7 +1035,7 @@ fn fsck_locked(
         finish_interrupted(image, pre_fsck, fs)?;
     }
     if mode == RepairMode::Rollback {
-        return rollback(image, pre_fsck, held, fs);
+        return rollback(image, pre_fsck, lock, held, fs);
     }
     fs.step_done(1)?;
 
@@ -1158,19 +1172,168 @@ fn publish(
     Ok(())
 }
 
+const RETIRED_NAME_MAX: usize = 255;
+
+pub(crate) fn retired_short_prefix(image_name: &OsStr) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"hatos-retired-pre-fsck\0");
+    hasher.update(image_name.as_bytes());
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(EXTRACT_SCOPE_TAG_LEN);
+    for b in &digest[..EXTRACT_SCOPE_TAG_BYTES] {
+        let _ = write!(tag, "{b:02x}");
+    }
+    format!(".hatos-retired-{tag}-")
+}
+
+pub(crate) fn retired_backup_candidate(
+    canonical_image: &Path,
+    pid: u32,
+    rand: [u8; 3],
+    force_short: bool,
+) -> PathBuf {
+    let suffix = format!("{pid}-{:02x}{:02x}{:02x}", rand[0], rand[1], rand[2]);
+    let Some(image_name) = canonical_image.file_name() else {
+        return with_suffix(canonical_image, &format!(".pre-fsck.retired-{suffix}"));
+    };
+    let mut primary = image_name.as_bytes().to_vec();
+    primary.extend_from_slice(b".pre-fsck.retired-");
+    primary.extend_from_slice(suffix.as_bytes());
+    if !force_short && primary.len() <= RETIRED_NAME_MAX {
+        return parent_of(canonical_image).join(OsStr::from_bytes(&primary));
+    }
+    parent_of(canonical_image).join(format!("{}{suffix}", retired_short_prefix(image_name)))
+}
+
+/// Locking mode for [`open_and_lock_pre_fsck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreFsckLockMode {
+    /// Exclusive `F_OFD_SETLK` write lock on an `O_RDWR` descriptor (rollback).
+    ExclusiveWrite,
+    /// Exclusive write lock when writable, falling back on `PermissionDenied`
+    /// to `O_RDONLY` with shared `F_OFD_SETLK` read lock + exclusive `flock(2)`.
+    Retire,
+}
+
+/// Open and lock `pre_fsck` safely (`O_NOFOLLOW`, regular file, not an alias
+/// of `image_lock`). Returns `Ok(None)` when `pre_fsck` is absent or its name
+/// exceeds `NAME_MAX`.
+pub(crate) fn open_and_lock_pre_fsck(
+    canonical_image: &Path,
+    pre_fsck: &Path,
+    image_lock: &ImageLock,
+    mode: PreFsckLockMode,
+) -> io::Result<Option<ImageLock>> {
+    let sidecar_name_too_long = pre_fsck
+        .file_name()
+        .is_some_and(|n| n.as_bytes().len() > RETIRED_NAME_MAX);
+    let non_regular = || {
+        invalid(format!(
+            "HATOS image {} refused: rollback path {} is not a regular file; move or remove it before proceeding",
+            canonical_image.display(),
+            pre_fsck.display()
+        ))
+    };
+    let is_absent_err = |e: &io::Error| {
+        e.kind() == io::ErrorKind::NotFound
+            || (sidecar_name_too_long && e.raw_os_error() == Some(libc::ENAMETOOLONG))
+    };
+    match fs::symlink_metadata(pre_fsck) {
+        Err(e) if is_absent_err(&e) => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(lmeta) if !lmeta.file_type().is_file() => return Err(non_regular()),
+        Ok(_) => {}
+    }
+    let open_pre = |write: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(pre_fsck)
+    };
+    let mut readonly_fallback = false;
+    let pre_file = match open_pre(true) {
+        Ok(f) => f,
+        Err(e) if is_absent_err(&e) => return Ok(None),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(non_regular()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => match mode {
+            PreFsckLockMode::ExclusiveWrite => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "HATOS image {} refused: rollback {} cannot be opened read-write for its exclusive lock ({e}); make it writable or move it aside first",
+                        canonical_image.display(),
+                        pre_fsck.display()
+                    ),
+                ));
+            }
+            PreFsckLockMode::Retire => {
+                readonly_fallback = true;
+                match open_pre(false) {
+                    Ok(f) => f,
+                    Err(re) if is_absent_err(&re) => return Ok(None),
+                    Err(re) if re.raw_os_error() == Some(libc::ELOOP) => return Err(non_regular()),
+                    Err(re) if re.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "HATOS image {} refused: rollback {} cannot be opened for reading to retire it ({re}); make it readable or move it aside first",
+                                canonical_image.display(),
+                                pre_fsck.display()
+                            ),
+                        ));
+                    }
+                    Err(re) => return Err(re),
+                }
+            }
+        },
+        Err(e) => return Err(e),
+    };
+    let pre_meta = pre_file.metadata()?;
+    if !pre_meta.is_file() {
+        return Err(non_regular());
+    }
+    let held_meta = image_lock.file().metadata()?;
+    if (pre_meta.dev(), pre_meta.ino()) == (held_meta.dev(), held_meta.ino()) {
+        return Err(invalid(format!(
+            "HATOS image {} refused: rollback path {} aliases the image itself",
+            canonical_image.display(),
+            pre_fsck.display()
+        )));
+    }
+    let pre_lock = if readonly_fallback {
+        lock_open_file_readonly_retire(pre_file, pre_fsck)?
+    } else {
+        lock_open_file(pre_file, pre_fsck)?
+    };
+    let lmeta_after = fs::symlink_metadata(pre_fsck)?;
+    if !lmeta_after.file_type().is_file()
+        || (lmeta_after.dev(), lmeta_after.ino()) != (pre_meta.dev(), pre_meta.ino())
+    {
+        return Err(io::Error::other(format!(
+            "HATOS rollback {} changed while locking; retry",
+            pre_fsck.display()
+        )));
+    }
+    Ok(Some(pre_lock))
+}
+
 fn rollback(
     image: &Path,
     pre_fsck: &Path,
+    lock: &ImageLock,
     held: &mut Option<ImageLock>,
     fs: &mut impl PublishFs,
 ) -> io::Result<RepairOutcome> {
-    if !pre_fsck.exists() {
+    let Some(pre_lock) =
+        open_and_lock_pre_fsck(image, pre_fsck, lock, PreFsckLockMode::ExclusiveWrite)?
+    else {
         return Err(invalid(format!(
             "there is no rollback ({}); run just sd-fsck first",
             pre_fsck.display()
         )));
-    }
-    *held = Some(lock_image(pre_fsck)?);
+    };
+    *held = Some(pre_lock);
     fs.rename(pre_fsck, image)?;
     fs.fsync_dir(parent_of(image)).map_err(|e| {
         after_publish(

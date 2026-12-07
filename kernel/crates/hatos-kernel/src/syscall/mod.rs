@@ -78,6 +78,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::EPOLL_CREATE1 => ipc::sys_epoll_create1(args[0]),
         nr::EPOLL_CTL => ipc::sys_epoll_ctl(args[0], args[1], args[2], args[3]),
         nr::EPOLL_PWAIT => ipc::sys_epoll_pwait(args[0], args[1], args[2], args[3]),
+        nr::PSELECT6 => ipc::sys_pselect6(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::PPOLL => ipc::sys_ppoll(args[0], args[1], args[2]),
         nr::SOCKET => ipc::sys_socket(args[0], args[1]),
         nr::SOCKETPAIR => ipc::sys_socketpair(args[0], args[1], args[3]),

@@ -332,6 +332,7 @@ pub mod proc {
 /// `poll` event mask bits.
 pub mod poll {
     pub const POLLIN: i16 = 0x0001;
+    pub const POLLPRI: i16 = 0x0002;
     pub const POLLOUT: i16 = 0x0004;
     pub const POLLERR: i16 = 0x0008;
     pub const POLLHUP: i16 = 0x0010;

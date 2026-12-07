@@ -1,6 +1,6 @@
 # Development workflow
 
-[Wiki home](README.md) · [Architecture](architecture.md) · [Creating crates](creating-crates.md)
+[Documentation home](README.md) · [Architecture](architecture.md) · [Creating crates](creating-crates.md)
 
 ## Repository conventions
 
@@ -76,7 +76,7 @@ See [GUI development](gui-wayland.md), [telemetry](telemetry.md), and
 ## Normal edit loop
 
 1. Inspect the relevant implementation and its tests.
-2. Change the code and the related wiki pages or README.
+2. Update the code and affected repository documentation. Review the live wiki and draft any affected updates with the pull request.
 3. Run `cargo fmt` and `just check`.
 4. Run the cross-build and the VM check appropriate to the change.
 5. Inspect a rendered screenshot for GUI changes.
@@ -113,6 +113,20 @@ just smoke-services
 Do not rerun every VM test for an ordinary documentation-only edit. Validate its
 links, source references, commands, and examples instead. [Testing](testing.md)
 explains evidence required at each layer.
+
+## Live GitHub Wiki
+
+Use the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki) to
+check whether a change affects published plans, research, or instructions.
+Keep proposed edits in the topic branch or PR and identify the pages in
+the PR description. Record when the review finds no affected pages.
+
+After a PR merges into `main`, the merger checks the current wiki against
+the merged revision, publishes any changes in the separate wiki repository,
+and verifies the rendered pages and links. Record the published page or
+revision in the merged PR, or record that the review found no changes.
+If publication is blocked, record the outstanding pages and blocker in
+the merged PR for follow-up.
 
 ## Unsafe and error handling
 

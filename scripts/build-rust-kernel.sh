@@ -9,7 +9,9 @@ rm -f -- "$out/generation"
 mkdir -p "$out" "$root/build/rootfs/proc" "$root/build/rootfs/dev"
 
 # Build the unmodified HATOS ARM64 musl userspace and pack the initramfs CPIO archive.
-cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
+if [[ ${HATOS_PUBLIC_RELEASE:-0} != 1 ]]; then
+    cargo run --locked --quiet -p hatos-sshd -- --keygen "$root/build/ssh"
+fi
 guest_tools="$root/build/guest-tools"
 # shellcheck source=scripts/guest-tools.sh
 source "$root/scripts/guest-tools.sh"
@@ -46,9 +48,6 @@ file /etc/hatos/licenses/webpki-roots.txt $root/config/licenses/webpki-roots.txt
 file /etc/hatos/licenses/HATOS-GPL-2.0.txt $root/LICENSE 644 0 0
 file /etc/hatos/licenses/HATOS-MIT.txt $root/LICENSE-MIT 644 0 0
 file /etc/hatos/licenses/HATOS-Apache-2.0.txt $root/LICENSE-APACHE 644 0 0
-dir /etc/ssh 700 0 0
-file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
-file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
 slink /etc/resolv.conf ../run/hatos/resolv.conf 777 0 0
 file /etc/hosts $root/config/hosts 644 0 0
 dir /run 755 0 0
@@ -78,6 +77,13 @@ file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
 LIST
 fi
+if [[ ${HATOS_PUBLIC_RELEASE:-0} != 1 ]]; then
+    cat >> "$root/build/initramfs.list" <<LIST
+dir /etc/ssh 700 0 0
+file /etc/ssh/host_key $root/build/ssh/host_key 600 0 0
+file /etc/ssh/authorized_keys $root/build/ssh/id_ed25519.pub 600 0 0
+LIST
+fi
 for applet in "${coreutils_applets[@]}"; do
     printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"
 done
@@ -87,11 +93,11 @@ done
 # When OpenObserve is installed on this host, embed the development client certificate so the
 # guest can export telemetry (HATOS_OTEL=off skips it). Development images only.
 otel_config=${XDG_CONFIG_HOME:-$HOME/.config}
-if [[ -z ${HATOS_JOURNAL_TLS_DIR:-} && ${HATOS_OTEL:-on} != off \
+if [[ ${HATOS_PUBLIC_RELEASE:-0} != 1 && -z ${HATOS_JOURNAL_TLS_DIR:-} && ${HATOS_OTEL:-on} != off \
     && -f "$otel_config/hatos-openobserve/credentials.env" && -f "$otel_config/hatos-logd/tls/client.key" ]]; then
     HATOS_JOURNAL_TLS_DIR="$otel_config/hatos-logd/tls"
 fi
-if [[ -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
+if [[ ${HATOS_PUBLIC_RELEASE:-0} != 1 && -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
     tls=$(realpath -e -- "$HATOS_JOURNAL_TLS_DIR")
     cat >> "$root/build/initramfs.list" <<LIST
 dir /etc/hatos/syslog 700 0 0

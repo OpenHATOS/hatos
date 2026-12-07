@@ -51,11 +51,11 @@ pub trait Host {
     /// # Errors
     /// Another update is running, or the lock file cannot be used.
     fn lock(&mut self) -> io::Result<Box<dyn Any>>;
-    /// Names of units that are in the failed state.
+    /// Required units that have not reached the active state.
     ///
     /// # Errors
     /// The service manager could not be queried.
-    fn failed_units(&mut self) -> Result<Vec<String>, Error>;
+    fn unready_units(&mut self) -> Result<Vec<String>, Error>;
     /// Write `V` to the watchdog.
     ///
     /// # Errors
@@ -100,6 +100,11 @@ pub fn status(host: &mut dyn Host) -> Result<String, Error> {
     let mut out = String::new();
     let _ = writeln!(out, "running:    {}", view.running);
     let _ = writeln!(out, "confirmed:  {}", view.confirmed);
+    let _ = writeln!(
+        out,
+        "generation: {}",
+        state::confirmed_generation(&boot.env)
+    );
     let _ = writeln!(out, "trial:      {trial}");
     let _ = writeln!(
         out,
@@ -132,6 +137,31 @@ pub struct Staged {
     pub manifest: Manifest,
 }
 
+/// Return the confirmed generation and the highest previously confirmed generation.
+///
+/// # Errors
+/// The boot environment cannot be read.
+pub fn generations(host: &mut dyn Host) -> Result<(u64, u64), Error> {
+    let (boot, _) = load_env(host)?;
+    Ok((
+        state::confirmed_generation(&boot.env),
+        state::generation_floor(&boot.env),
+    ))
+}
+
+/// Stage a fully verified network bundle, requiring a strictly newer generation.
+///
+/// # Errors
+/// The bundle does not match the signed channel, is stale, or cannot be staged.
+pub fn stage_network(
+    host: &mut dyn Host,
+    trusted: &VerifyingKey,
+    input: impl Read,
+    channel: &crate::channel::Channel,
+) -> Result<Staged, Error> {
+    stage_inner(host, trusted, input, Some(channel))
+}
+
 /// Stage a release into the inactive slot.
 ///
 /// # Errors
@@ -141,6 +171,15 @@ pub fn stage(
     trusted: &VerifyingKey,
     input: impl Read,
 ) -> Result<Staged, Error> {
+    stage_inner(host, trusted, input, None)
+}
+
+fn stage_inner(
+    host: &mut dyn Host,
+    trusted: &VerifyingKey,
+    input: impl Read,
+    channel: Option<&crate::channel::Channel>,
+) -> Result<Staged, Error> {
     let bundle = VerifiedBundle::open(input, trusted)?;
     let manifest = bundle.manifest().clone();
     let _lock = host.lock()?;
@@ -149,6 +188,18 @@ pub fn stage(
 
     let mut planned = boot.env.clone();
     state::check_not_downgrade(&planned, manifest.generation)?;
+    if let Some(channel) = channel {
+        if manifest.generation != channel.generation || manifest.version != channel.version {
+            return Err(Error::Refused(
+                "bundle does not match channel metadata".into(),
+            ));
+        }
+        if manifest.generation <= state::generation_floor(&planned) {
+            return Err(Error::Refused(
+                "network release is not newer than the confirmed generation floor".into(),
+            ));
+        }
+    }
     let target = state::begin_stage(&mut planned, running)?;
     if target == running {
         return Err(Error::Refused("refusing to write the running slot".into()));
@@ -249,11 +300,11 @@ pub fn confirm(host: &mut dyn Host) -> Result<Slot, Error> {
     let (mut boot, mut env_dev) = load_env(host)?;
     let mut planned = boot.env.clone();
     state::confirm(&mut planned, running)?;
-    let failed = host.failed_units()?;
-    if !failed.is_empty() {
+    let unready = host.unready_units()?;
+    if !unready.is_empty() {
         return Err(Error::Refused(format!(
-            "required units failed: {}; fix them or roll back",
-            failed.join(", ")
+            "required units are not active: {}",
+            unready.join(", ")
         )));
     }
     boot.env = planned;
@@ -377,7 +428,7 @@ pub(crate) mod fake {
             }
             Ok(Box::new(()))
         }
-        fn failed_units(&mut self) -> Result<Vec<String>, Error> {
+        fn unready_units(&mut self) -> Result<Vec<String>, Error> {
             Ok(self.failed.clone())
         }
         fn disarm_watchdog(&mut self) -> io::Result<()> {
@@ -790,6 +841,10 @@ mod tests {
     #[test]
     fn rollback_from_confirmed_switches_and_from_trial_abandons() {
         let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
+        assert!(rollback(&mut host).is_err());
+        let mut boot = host.env();
+        boot.env.set("hatos_previous_confirmed", "b").unwrap();
+        boot.save(&mut *host.open_bootenv().unwrap()).unwrap();
         assert_eq!(rollback(&mut host).unwrap(), Slot::B);
         assert_eq!(host.env().env.get(state::KEY_CONFIRMED), Some("b"));
         assert_eq!(host.reboots, 1);
@@ -812,6 +867,9 @@ mod tests {
     #[test]
     fn rollback_refuses_an_invalid_other_slot() {
         let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN);
+        let mut boot = host.env();
+        boot.env.set("hatos_previous_confirmed", "b").unwrap();
+        boot.save(&mut *host.open_bootenv().unwrap()).unwrap();
         host.slot(Slot::B).borrow_mut().data[..HEAD_LEN].fill(0);
         assert!(matches!(rollback(&mut host), Err(Error::Refused(_))));
         assert_eq!(host.reboots, 0);

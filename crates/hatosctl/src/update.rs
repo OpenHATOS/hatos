@@ -2,8 +2,10 @@
 //!
 //! The operations live in `hatos-release`; this module supplies the real host:
 //! device nodes, the lock file, the watchdog, and the service manager socket
-//! for the failed-unit check and reboot.
+//! for the readiness check and reboot.
 use crate::transport::Control;
+
+mod network;
 use hatos_release::VerifyingKey;
 use hatos_release::{
     Error, Slot,
@@ -21,7 +23,8 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "usage: hatosctl update status | stage [FILE|-] | trial | confirm | rollback";
+const USAGE: &str =
+    "usage: hatosctl update status | check | fetch | stage [FILE|-] | trial | confirm | rollback";
 
 struct Live<'a> {
     paths: &'a Paths,
@@ -56,14 +59,26 @@ impl Host for Live<'_> {
     fn lock(&mut self) -> io::Result<Box<dyn Any>> {
         self.paths.lock()
     }
-    fn failed_units(&mut self) -> Result<Vec<String>, Error> {
-        Ok(self
-            .query("status")?
-            .units
-            .into_iter()
-            .filter(|u| u.state == "failed")
-            .map(|u| u.name)
-            .collect())
+    fn unready_units(&mut self) -> Result<Vec<String>, Error> {
+        let units = self.query("status")?.units;
+        let required = ["network.service", "sshd.service", "storage.service"];
+        let mut unready = Vec::new();
+        for name in required {
+            if !units
+                .iter()
+                .any(|unit| unit.name == name && unit.state == "active")
+            {
+                unready.push(name.to_owned());
+            }
+        }
+        unready.extend(
+            units
+                .into_iter()
+                .filter(|unit| unit.desired && unit.state != "active")
+                .filter(|unit| !required.contains(&unit.name.as_str()))
+                .map(|unit| unit.name),
+        );
+        Ok(unready)
     }
     fn disarm_watchdog(&mut self) -> io::Result<()> {
         self.paths.disarm_watchdog()
@@ -86,6 +101,17 @@ pub fn run_system(
         runtime,
         timeout,
     };
+    match args {
+        [verb] if verb == "check" || verb == "fetch" => {
+            let data = paths
+                .lock
+                .parent()
+                .expect("update lock has a data directory");
+            return network::run(verb == "fetch", &mut host, &paths.trusted_key()?, data, out)
+                .map_err(Into::into);
+        }
+        _ => {}
+    }
     run(
         args,
         &mut host,
@@ -256,17 +282,17 @@ mod tests {
         Ok(String::from_utf8(out).unwrap())
     }
 
-    fn fake_manager(runtime: &Path, units: &'static str) -> thread::JoinHandle<String> {
+    fn fake_manager(runtime: &Path, units: &str) -> thread::JoinHandle<String> {
         let _ = std::fs::remove_file(runtime.join("control.sock"));
         let socket = UnixDatagram::bind(runtime.join("control.sock")).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
+        let reply = format!(r#"{{"ok":true,"message":"ok","units":{units}}}"#);
         thread::spawn(move || {
             let mut buf = [0; 4096];
             let (len, peer) = socket.recv_from(&mut buf).unwrap();
             let request: Request = serde_json::from_slice(&buf[..len]).unwrap();
-            let reply = format!(r#"{{"ok":true,"message":"ok","units":{units}}}"#);
             socket
                 .send_to(reply.as_bytes(), peer.as_pathname().unwrap())
                 .unwrap();
@@ -372,12 +398,27 @@ mod tests {
         assert_eq!(std::fs::read(&card.paths.watchdog).unwrap(), b"");
 
         let manager = fake_manager(card.dir.path(), "[]");
+        let err = run_args(&card, card.dir.path(), &["confirm"], None).unwrap_err();
+        manager.join().unwrap();
+        assert!(err.to_string().contains("storage.service"), "{err}");
+
+        let ready = ["network.service", "sshd.service", "storage.service"].map(|name| {
+            serde_json::json!({
+                "name": name, "description": "", "state": "active",
+                "desired": true, "pid": null, "starts": 1, "detail": ""
+            })
+        });
+        let manager = fake_manager(card.dir.path(), &serde_json::to_string(&ready).unwrap());
         let text = run_args(&card, card.dir.path(), &["confirm"], None).unwrap();
         manager.join().unwrap();
         assert!(text.contains("slot b confirmed"), "{text}");
         assert_eq!(std::fs::read(&card.paths.watchdog).unwrap(), b"V");
         let status = run_args(&card, card.dir.path(), &["status"], None).unwrap();
         assert!(status.contains("confirmed:  b"), "{status}");
+        let manager = fake_manager(card.dir.path(), "[]");
+        let text = run_args(&card, card.dir.path(), &["rollback"], None).unwrap();
+        manager.join().unwrap();
+        assert!(text.contains("slot a boots next"), "{text}");
     }
 
     #[test]
@@ -386,9 +427,7 @@ mod tests {
         let err = run_args(&card, card.dir.path(), &["confirm"], None).unwrap_err();
         assert!(err.to_string().contains("already confirmed"), "{err}");
         assert_eq!(std::fs::read(&card.paths.watchdog).unwrap(), b"");
-        let manager = fake_manager(card.dir.path(), "[]");
-        let text = run_args(&card, card.dir.path(), &["rollback"], None).unwrap();
-        manager.join().unwrap();
-        assert!(text.contains("slot b boots next"), "{text}");
+        let err = run_args(&card, card.dir.path(), &["rollback"], None).unwrap_err();
+        assert!(err.to_string().contains("no previous confirmed"), "{err}");
     }
 }

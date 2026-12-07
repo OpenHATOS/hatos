@@ -10,6 +10,7 @@
 
 pub mod bootenv;
 pub mod bundle;
+pub mod channel;
 pub mod device;
 pub mod env;
 pub mod error;

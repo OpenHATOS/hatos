@@ -21,52 +21,100 @@ for a healthy trial are still pending.
 For manual boot-file recovery and provisioning on the bench, see the
 [U-Boot Ethernet procedure](uboot-network.md).
 
-## Tested so far: the A/B card image
+## Provision and update a Pi 3 B
 
-`HATOS_PI_LAYOUT=ab1 just sd-image-pi` builds the planned card layout (p1 boot
-with `hatos-boot` as `kernel8.img`, two ext4 slots, data, no swap, redundant
-boot environment below p1; see [storage](storage.md#the-ab-ab1-layout)), and
-the guarded flasher plans, writes, verifies and fingerprints it. `just
-smoke-ab1` boots such an image in QEMU through `hatos-boot` with a test kernel
-in both slots: autoboot loads confirmed slot A, a serial-staged trial loads slot
-B and consumes the trial, and the unconfirmed reset returns to slot A. Not
-tested: the HATOS kernel in the slots, a physical `ab1` card, and everything in
-the flow below (signed bundles, `hatosctl update`, watchdog takeover and
-confirmation).
+The standard image still uses a single system root. Use a spare card and set
+`HATOS_PI_BOOT_DIR` to the five Pi boot assets described in
+[storage](storage.md#the-ab-ab1-layout). Set `HATOS_UPDATE_KEY` to the publisher's
+Ed25519 public key, then build and verify the new card.
 
-## Proposed update flow
+```sh
+HATOS_PI_LAYOUT=ab1 HATOS_SD_IMAGE=build/hatos-sd-ab1.img just sd-image-pi
+HATOS_SD_IMAGE=build/hatos-sd-ab1.img just sd-flash-plan DEVICE
+HATOS_SD_IMAGE=build/hatos-sd-ab1.img just sd-flash DEVICE TOKEN
+just sd-verify DEVICE build/hatos-sd-ab1.img
+```
 
-HATOS would keep two complete releases on the SD card. Each release pairs the
-kernel, its embedded boot archive, and a read-only ext4 root. The previous
-release stays bootable after a successful update, as in Fedora Silverblue.
-HATOS would also give an unconfirmed release one boot attempt so that a
-headless Pi can recover after a reset. [rpm-ostree administrator handbook](https://coreos.github.io/rpm-ostree/administrator-handbook/)
+Replace `DEVICE` and `TOKEN` with the approved card and its plan token. Flash
+and verify need access to the raw device, and flashing needs permission to
+refresh the partition table. Keep the old card for recovery. Provision the
+device's [persistent SSH credentials](networking-ssh.md#rust-ssh-server-and-keys)
+before staging a public release, and copy user data to the new card separately.
 
-1. An operator sends a signed, board-specific release over the existing SSH
-   connection. The Pi verifies the signed manifest, target layout, lengths
-   and digest. The installer invalidates the inactive slot before writing to
-   it. It flushes the writes and verifies the on-card bytes before marking the
-   slot ready. An interrupted transfer leaves the current release bootable.
-2. The operator requests a trial reboot. The boot selector records that it
-   has consumed the trial before entering the candidate kernel. It arms
-   the hardware watchdog before handing off. A load error falls back
-   immediately, and an unconfirmed reset falls back on the next boot.
-3. The operator reconnects over SSH, checks the running release and requested
-   services, and confirms it within a bounded trial window. Confirmation
-   makes it the default. The preceding confirmed release remains available
-   for explicit rollback until its slot is reused for another update.
+Connect wired Ethernet and confirm the Pi has a DHCP address, gateway and DNS
+server in `/proc/net/ip`. The Pi needs an accurate UTC clock for HTTPS
+certificate checks and channel expiry. For the bench, set the clock from the
+trusted operator's current time with `date -u -s @UNIX_SECONDS`, or use the
+existing `hatos.clock_unix=SECONDS` boot argument with a fresh timestamp.
+A Pi 3 B without a configured time source needs its clock set after a cold
+boot.
 
-Expose status, staging, trial reboot, confirmation and rollback through
-`hatosctl`. Status should identify the running, confirmed and staged releases
-and the last trial result. Serialize writers and reject confirmation from the
-wrong slot or from a boot with degraded required services.
+```sh
+hatosctl update status
+hatosctl update check
+hatosctl update fetch
+hatosctl update trial
+# Reconnect to the trial and check the root mount and required services.
+hatosctl update status
+hatosctl update confirm
+```
+
+`check` verifies the signed demo channel on `updates.openhatos.org` and prints
+its release and generation. `fetch` downloads to a temporary file on `/data`,
+checks the encoded bundle length and digest, and verifies the signed manifest
+and decoded image before staging. It retries interrupted downloads up to three
+attempts. Within a fetch, a strong ETag and matching HTTP range allow it to
+resume. Allow free data space for the encoded bundle. The installer flushes and
+checks the on-card bytes before recording the staged digest.
+
+`trial` reboots once into the candidate. `confirm` requires the network,
+SSH and persistent storage services to be active, along with other units
+desired by the active target. Fallback after a failed trial returns to the
+last confirmed slot. After a successful trial, `hatosctl update rollback`
+returns to the previous confirmed release while that slot is still intact.
+The record of the highest confirmed generation survives explicit rollback.
+The OTA client requires a release above that floor. A newly provisioned card
+with no recorded release generation starts at generation zero.
+
+To stage a signed file over SSH, use `hatosctl update stage FILE` after copying
+it to the Pi, or `hatosctl update stage -` with the bundle on standard input.
+For serial recovery see [storage](storage.md#the-ab-ab1-layout) and the
+[U-Boot Ethernet recovery procedure](uboot-network.md).
+
+## Publish a demo release
+
+Build a minimized ext4 system-slot image containing its matching `/boot/Image`.
+Use `HATOS_PUBLIC_RELEASE=1` for the Rust build that supplies both artifacts.
+This profile omits SSH host and authorized keys and telemetry credentials.
+Inspect the root and boot archive before signing. Keep the publisher's
+private key on the signing machine and provision its public key on bench cards.
+The board firmware and FAT partition are delivered during provisioning.
+
+```sh
+hatos-image release build --root-image ROOT.ext4 --kernel Image \
+  --key SIGNER.key --out release.hrel --version VERSION --generation GENERATION
+hatos-image release channel --bundle release.hrel --key SIGNER.key \
+  --out ab1.json --expires-unix UNIX_SECONDS
+```
+
+The second command prints the immutable object path. In the `hatos-updates`
+bucket, publish the bundle under that path without its leading slash and verify
+its public size, SHA-256 and byte-range response. Publish `ab1.json` to
+`channels/demo/rpi3b/ab1.json` last. Set `Cache-Control: no-store` for the channel
+and an immutable cache policy for release objects. With Wrangler authenticated
+for the R2 account, run `bash scripts/publish-pi3-update.sh release.hrel ab1.json`
+to perform the upload and public verification in that order. A replacement release uses
+a higher generation and a new object key. The JSON envelope stores the exact
+signed JSON payload as a string. Its signature covers a fixed context for the
+demo channel, `rpi3b` and `ab1`, followed by the payload. The payload binds the
+version, generation, encoded length and SHA-256, and expiration.
 
 ## Boot and storage design
 
 Evaluate a stable second-stage loader such as U-Boot on the Pi 3 B. Keep it
 and the board firmware on the FAT boot partition outside regular releases.
 Have the loader read the kernel from the selected system slot and pass the
-matching root device to the initramfs. Use two independently validated boot
+selected slot to the initramfs. PID 1 maps A and B to p2 and p3, so a signed slot image can be written to either partition regardless of its ext4 label. Use two independently validated boot
 state records outside the update slots. A torn write must leave an older
 valid record, and a failure to record the attempt must boot the confirmed
 slot. If neither record is usable, enter serial recovery. Keep whole-disk
@@ -97,15 +145,12 @@ identity and authorized keys on the device, using
 [`/etc/local/ssh`](networking-ssh.md#rust-ssh-server-and-keys). Published
 images must omit build-host SSH credentials and telemetry private keys.
 
-## Release format and installer (track C, host-tested)
+## Release format and installer
 
-This section describes what is implemented in the
-[`hatos-release`](../crates/hatos-release) crate, `hatosctl update` and
-`hatos-image release`, and what the tests cover. The kernel pieces it needs
-(writable inactive slot nodes, `/dev/hatos-bootenv`, `/dev/watchdog`, the
-`hatos.root=` command line) are another track; **nothing here has run against
-real devices, QEMU or a Pi 3 B yet.** The host tests use in-memory and
-temporary-file devices only.
+The [`hatos-release`](../crates/hatos-release) crate shares the signed bundle
+format and boot state between `hatosctl update` and `hatos-image release`.
+Host tests exercise updates through temporary-file and in-memory devices.
+The QEMU tests below use the real Rust kernel and `hatos-boot`.
 
 ### Bundle format
 
@@ -138,6 +183,8 @@ hatos-image release build --root-image ROOT.ext4 --kernel Image \
     [--generation N] [--min-slot-size BYTES] [--raw]
 
 hatosctl update status
+hatosctl update check
+hatosctl update fetch
 hatosctl update stage [FILE|-]
 hatosctl update trial
 hatosctl update confirm
@@ -146,9 +193,7 @@ hatosctl update rollback
 
 `keygen` writes a hex seed (`NAME.key`, mode 0600, never overwritten) and the
 hex public key (`NAME.pub`). The device reads the public key from
-`/etc/local/update/trusted.pub`; provisioning that file from
-`build/update-keys/` in the image builder is track I's job and is **not done
-yet**. `build` writes `OUT.partial` and renames it, so an interrupted build
+`/etc/local/update/trusted.pub`; provisioning that file is part of initial image creation or data reset. `build` writes `OUT.partial` and renames it, so an interrupted build
 leaves no release under its final name.
 
 `stage` order: verify the header and signature; for a named file, read the whole
@@ -169,10 +214,9 @@ and before the head block makes the slot look valid.
 `trial` needs a staged digest, the confirmed slot running and an ext4 magic in
 the target; it sets `hatos_trial_slot` and `hatos_trial_left=1` and asks PID 1
 to reboot. `confirm` works only from the consumed trial slot
-(`hatos_trial_left=0`, running slot equal to `hatos_trial_slot`), refuses when
-the service manager reports any unit in the `failed` state, saves the confirmed
+(`hatos_trial_left=0`, running slot equal to `hatos_trial_slot`), requires positive service readiness, saves the confirmed
 slot and only then writes `V` to `/dev/watchdog`. `rollback` from the confirmed
-slot makes the other slot confirmed if it holds an ext4 magic; from an
+slot requires a recorded previous confirmed slot and valid ext4 magic; from an
 unconfirmed trial it abandons the trial and keeps the confirmed slot; then it
 reboots. `status` prints the running, confirmed, trial and staged slots and the
 last trial result (`ok:<slot>`, `failed:<slot>`, `rolledback:<slot>`). A trial
@@ -211,22 +255,13 @@ torn write; a tear in the zero tail is indistinguishable from a complete one.
 
 ### Limits
 
-- Slot size comes from seeking to the end of the device node; the kernel track
-  must support that (otherwise `stage` fails with an I/O error, not a write).
-- The required-unit check treats any `failed` unit as blocking; it does not yet
-  read a list of required units from a unit file.
-- A stdin stage cannot reject a bad digest before the slot is overwritten; the
-  slot stays invalid in that case, so the previous release still boots.
-- The lock file lives on the data partition, so staging fails when `/data` is
-  not mounted.
-- The dev signing key is protected only by its file mode. There is no
-  revocation.
-- `stage` refuses a release whose signed `generation` is lower than the one
-  recorded for the confirmed slot (`hatos_release_gen_a` and
-  `hatos_release_gen_b` in the boot environment); an equal generation is
-  accepted. A card provisioned before this check has no recorded generation,
-  so its first release is not compared. An explicit `rollback` to the other
-  slot is not a downgrade check.
+- A stdin stage checks the decoded body while writing the inactive slot. It
+  publishes the staged digest only after full verification and readback.
+- The update lock and temporary network downloads live on the data partition.
+- Bootloader and FAT updates use card provisioning or serial recovery.
+  Key rotation and revocation are tracked in [#191](https://github.com/OpenHATOS/hatos/issues/191).
+- Shared user data persists across both slots. A system rollback requires
+  application data to remain compatible with the older release.
 
 ## Kernel interfaces for the update tooling
 
@@ -260,7 +295,9 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 
 ## Tested in QEMU: update, rejection and fallback
 
-`just smoke-ab-update` runs the real kernel from slot A of an `ab1` card
+`just smoke-ab-update-fixture` builds a disposable card with a disposable key
+and QEMU-only boot placeholders. `just smoke-ab-update` can also use a prepared
+card image. The smoke runs the real kernel from slot A of an `ab1` card
 through `hatos-boot`. It checks that `hatosctl update status` reports slot A
 as running and confirmed, that a truncated bundle and a bundle with a
 corrupted signature are rejected, and that a signed release streamed over SSH

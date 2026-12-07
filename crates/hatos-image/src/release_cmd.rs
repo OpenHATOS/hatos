@@ -13,7 +13,9 @@ use std::{
 use hatos_release::{
     SigningKey,
     bundle::{BuildParams, Manifest, build_bundle, parse_signing_key},
+    channel::Channel,
     hex,
+    update::verify_bundle,
 };
 use sha2::{Digest, Sha256};
 
@@ -28,9 +30,10 @@ pub(crate) fn run(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     match args.word().as_deref() {
         Some("keygen") => keygen(args, out),
         Some("build") => build(args, out),
+        Some("channel") => channel(args, out),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "release needs keygen or build",
+            "release needs keygen, build, or channel",
         )),
     }
 }
@@ -87,6 +90,34 @@ fn write_keypair(dir: &Path, name: &str, seed: &[u8; 32]) -> io::Result<(PathBuf
         format!("{}\n", hex::encode(&signing.verifying_key().to_bytes())),
     )?;
     Ok((key_path, pub_path))
+}
+
+fn channel(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let bundle = args.required("--bundle")?;
+    let key = args.required("--key")?;
+    let dest = args.required("--out")?;
+    let expires_unix = number(&mut args, "--expires-unix")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--expires-unix is required"))?;
+    args.finish()?;
+    let key = parse_signing_key(&fs::read_to_string(key)?).map_err(io::Error::other)?;
+    let manifest =
+        verify_bundle(File::open(&bundle)?, &key.verifying_key()).map_err(io::Error::other)?;
+    let channel = Channel {
+        version: manifest.version,
+        generation: manifest.generation,
+        bundle_len: fs::metadata(&bundle)?.len(),
+        bundle_sha256: hex::encode(&file_sha256(&bundle)?),
+        expires_unix,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    let signed = channel.sign(&key, now).map_err(io::Error::other)?;
+    let mut output = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    output.write_all(&signed)?;
+    output.sync_all()?;
+    writeln!(out, "{}", channel.object_path())
 }
 
 fn number(args: &mut Args, flag: &str) -> io::Result<Option<u64>> {

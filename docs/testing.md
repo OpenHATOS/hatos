@@ -89,6 +89,12 @@ remounts, busy unmount, lazy detach, and the dot-to-dot root pivot. It requires
 the disposable guest marker before making any mount changes. The serial log
 is saved in `build/rust-mount-smoke.log`.
 
+`just smoke-ab-update-fixture` builds a disposable headless `ab1` card and
+signing key and runs signed staging, invalid-bundle rejection and fallback
+under the real Rust kernel in QEMU. QEMU supplies the DTB directly. The card's
+placeholder firmware is for this fixture only. The advisory QEMU workflow runs
+this recipe, `just smoke-ab1`, and the update-node smoke below.
+
 Run `just smoke-rust-update-nodes` for the A/B update kernel nodes. It boots
 the slim kernel on a synthetic MBR card (p1 FAT, p2 and p3 root slots, p4 data)
 with `hatos.root=LABEL=hatos-root-a hatos.wdt_sim=1 hatos.confirm_window=30`
@@ -658,8 +664,9 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys)
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
 just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -671,7 +678,7 @@ just smoke-uartboot
 
 `just check-kernel` formats, lints (`kernel-core` on the host and the full
 `kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
-host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
+host unit tests (ABI struct sizes, `pselect6` bitsets/timeout/sigmask state machine, CPIO, DTB including `/chosen/linux,initrd-*`,
 ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
 rustdoc with warnings denied.
 
@@ -681,7 +688,13 @@ into a 3-entry disposable `-initrd` (`/dev`, `/dev/console`, `/init`) and runs
 `build/rust-kernel/Image`, verifying 1,000 repeated calls to an unimplemented
 syscall (`nr=9999`) return `ENOSYS` with zero `syscall: unimplemented` UART log
 lines; its log is saved to `build/rust-enosys-smoke.log`.
-`just smoke-rust-kernel` runs `just smoke-rust-enosys` first and then runs
+`just smoke-rust-pselect6` packs [tests/rust-pselect6.rs](../tests/rust-pselect6.rs)
+into a 3-entry disposable `-initrd` and runs
+[scripts/smoke-rust-pselect6.py](../scripts/smoke-rust-pselect6.py) against
+`build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
+high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
+`EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
 (`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
@@ -844,6 +857,10 @@ Keep generated artifacts out of the commit. Update relevant wiki pages and
 README, then commit on the current branch as described in [development workflow](development.md).
 
 For failures, use [troubleshooting](troubleshooting.md).
+
+## Linux 7.3.7 AArch64 ABI reference
+
+`just abi-reference` regenerates [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from the pinned `linux/` submodule (`v7.3.7`), out-of-tree `allnoconfig` against [config/qemu-pi3.config](../config/qemu-pi3.config), exported arm64 UAPI headers, and [config/linux-abi-support.json](../config/linux-abi-support.json); `just abi-reference-check` verifies byte-for-byte reproducibility (override `linux/` with `HATOS_LINUX_SRC` in worktrees). `just check-python` runs the fixture-only ABI unit tests in [tests/test_linux_abi_reference.py](../tests/test_linux_abi_reference.py). See the [Linux ABI reference](linux-abi-reference.md) for status definitions, QEMU vs Pi 3 B applicability, and Linux version-bump delta review instructions.
 
 ## C-free guest check
 

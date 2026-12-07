@@ -2928,6 +2928,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-pe"
+version = "0.1.0"
+
+[[package]]
 name = "hatos-release"
 version = "0.1.0"
 dependencies = [
@@ -3106,14 +3110,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-win32"
+version = "0.1.0"
+dependencies = [
+ "hatos-pe",
+ "hatos-winsrv",
+ "libc",
+]
+
+[[package]]
+name = "hatos-winsrv"
+version = "0.1.0"
+
+[[package]]
 name = "hatosctl"
 version = "0.1.0"
 dependencies = [
  "hatos-release",
  "hatos-service",
  "regex",
+ "rustls-rustcrypto",
  "serde_json",
+ "sha2",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

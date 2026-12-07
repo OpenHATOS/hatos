@@ -148,6 +148,8 @@ impl View {
     }
 }
 
+const KEY_PREVIOUS_CONFIRMED: &str = "hatos_previous_confirmed";
+
 fn clear_trial(env: &mut EnvStore) {
     env.unset(KEY_TRIAL_SLOT);
     env.unset(KEY_TRIAL_LEFT);
@@ -184,6 +186,7 @@ pub fn begin_stage(env: &mut EnvStore, running: Slot) -> Result<Slot, Error> {
     }
     clear_trial(env);
     env.unset(KEY_STAGED);
+    env.unset(KEY_PREVIOUS_CONFIRMED);
     Ok(target)
 }
 
@@ -195,28 +198,45 @@ const fn generation_key(slot: Slot) -> &'static str {
     }
 }
 
-/// Refuse a release whose signed generation is older than the confirmed slot's.
-///
-/// A slot with no recorded generation (a card provisioned before this check)
-/// accepts any release.
-///
-/// # Errors
-/// [`Error::Refused`] for a downgrade.
-pub fn check_not_downgrade(env: &EnvStore, generation: u64) -> Result<(), Error> {
-    let confirmed = env
+/// Return the recorded generation of the current confirmed release.
+#[must_use]
+pub fn confirmed_generation(env: &EnvStore) -> u64 {
+    let slot = env
         .get(KEY_CONFIRMED)
         .and_then(Slot::parse)
         .unwrap_or(Slot::A);
-    match env
-        .get(generation_key(confirmed))
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        Some(current) if generation < current => Err(Error::Refused(format!(
-            "release generation {generation} is older than the confirmed release \
-             (generation {current}); downgrades are refused"
-        ))),
-        _ => Ok(()),
+    env.get(generation_key(slot))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Return the highest confirmed generation, including explicit rollbacks.
+#[must_use]
+pub fn generation_floor(env: &EnvStore) -> u64 {
+    let highest: u64 = env
+        .get("hatos_confirmed_generation")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    highest.max(confirmed_generation(env))
+}
+
+/// Refuse a release below the highest previously confirmed generation.
+///
+/// # Errors
+/// The release is older than the recorded generation.
+pub fn check_not_downgrade(env: &EnvStore, generation: u64) -> Result<(), Error> {
+    let floor = generation_floor(env);
+    if generation < floor {
+        return Err(Error::Refused(format!(
+            "release generation {generation} is older than confirmed generation {floor}; downgrades are refused"
+        )));
     }
+    Ok(())
+}
+
+fn remember_generation(env: &mut EnvStore, floor: u64) -> Result<(), EnvError> {
+    let highest = generation_floor(env).max(floor);
+    set(env, "hatos_confirmed_generation", &highest.to_string())
 }
 
 /// Record the generation installed in `slot`.
@@ -282,7 +302,10 @@ pub fn confirm(env: &mut EnvStore, running: Slot) -> Result<(), Error> {
             )));
         }
     }
+    let floor = generation_floor(env);
+    set(env, KEY_PREVIOUS_CONFIRMED, view.confirmed.as_str())?;
     set(env, KEY_CONFIRMED, running.as_str())?;
+    remember_generation(env, floor)?;
     clear_trial(env);
     env.unset(KEY_STAGED);
     set(env, KEY_LAST_TRIAL, &format!("ok:{running}"))?;
@@ -300,11 +323,18 @@ pub fn rollback(env: &mut EnvStore, running: Slot, other_valid: bool) -> Result<
     let view = View::read(env, running);
     let next = if view.running == view.confirmed {
         let other = view.confirmed.other();
+        if env.get(KEY_PREVIOUS_CONFIRMED) != Some(other.as_str()) {
+            return Err(Error::Refused(
+                "no previous confirmed release in the other slot".into(),
+            ));
+        }
         if !other_valid {
             return Err(Error::Refused(format!(
                 "slot {other} holds no valid ext4 filesystem; nothing to roll back to"
             )));
         }
+        remember_generation(env, generation_floor(env))?;
+        set(env, KEY_PREVIOUS_CONFIRMED, running.as_str())?;
         set(env, KEY_CONFIRMED, other.as_str())?;
         other
     } else {
@@ -401,6 +431,8 @@ mod tests {
         e.set(KEY_TRIAL_SLOT, "b").unwrap();
         e.set(KEY_TRIAL_LEFT, "0").unwrap();
         e.set(KEY_STAGED, "ff").unwrap();
+        record_generation(&mut e, A, 1).unwrap();
+        record_generation(&mut e, B, 2).unwrap();
         // Wrong slot: the old confirmed slot is running (trial fell back).
         assert!(refused(confirm(&mut e.clone(), A)).contains("not the trial slot"));
         confirm(&mut e, B).unwrap();
@@ -409,6 +441,12 @@ mod tests {
         assert_eq!(e.get(KEY_TRIAL_LEFT), None);
         assert_eq!(e.get(KEY_STAGED), None);
         assert_eq!(e.get(KEY_LAST_TRIAL), Some("ok:b"));
+        assert_eq!(e.get(KEY_PREVIOUS_CONFIRMED), Some("a"));
+        assert_eq!(confirmed_generation(&e), 2);
+        let mut rolled_back = e.clone();
+        rollback(&mut rolled_back, B, true).unwrap();
+        assert_eq!(confirmed_generation(&rolled_back), 1);
+        assert_eq!(generation_floor(&rolled_back), 2);
         // A second confirm has nothing to do.
         assert!(refused(confirm(&mut e, B)).contains("already confirmed"));
     }
@@ -424,6 +462,8 @@ mod tests {
     fn rollback_switches_confirmed_or_abandons_the_trial() {
         let mut e = env("a");
         e.set(KEY_STAGED, "ff").unwrap();
+        assert!(refused(rollback(&mut e.clone(), A, true)).contains("no previous confirmed"));
+        e.set(KEY_PREVIOUS_CONFIRMED, "b").unwrap();
         assert!(refused(rollback(&mut e.clone(), A, false)).contains("no valid ext4"));
         assert_eq!(rollback(&mut e, A, true).unwrap(), B);
         assert_eq!(e.get(KEY_CONFIRMED), Some("b"));

@@ -720,8 +720,9 @@ mod negative {
         })
         .unwrap();
         assert_eq!(seen, Some(false));
-        assert_eq!(publish_to.as_deref(), Some(path.as_path()));
-        assert_ne!(lock.path(), path, "the lock holds a private name");
+        let canonical = fs::canonicalize(&dir.0).unwrap().join("hatos-sd.img");
+        assert_eq!(publish_to.as_deref(), Some(canonical.as_path()));
+        assert_ne!(lock.path(), canonical, "the lock holds a private name");
         assert!(lock.path().exists());
         drop(lock);
     }
@@ -789,15 +790,14 @@ mod negative {
             let path = dir.path("hatos-sd.img");
             let (lock, publish_to) = open_locked_with(&path, || {}).unwrap();
             fs::write(lock.path(), b"complete").unwrap();
-            let e = publish_new(
-                &lock,
-                publish_to.as_deref().unwrap(),
-                &mut FailAfterLink(op),
-            )
-            .unwrap_err();
+            let published_path = publish_to.as_deref().unwrap();
+            let e = publish_new(&lock, published_path, &mut FailAfterLink(op)).unwrap_err();
             let text = e.to_string();
             assert!(text.contains("is published at"), "{op}: {text}");
-            assert!(text.contains(&path.display().to_string()), "{op}: {text}");
+            assert!(
+                text.contains(&published_path.display().to_string()),
+                "{op}: {text}"
+            );
             assert!(text.contains(says), "{op}: {text}");
             assert_eq!(
                 fs::read(&path).unwrap(),
@@ -1238,7 +1238,8 @@ fn private_new_image_name_uses_canonical_pid_and_random_suffix() {
     let dir = TestDir::new("private-name-format");
     let image = dir.path("hatos-sd.img");
     let (lock, publish_to) = open_locked_with(&image, || {}).unwrap();
-    assert_eq!(publish_to.as_deref(), Some(image.as_path()));
+    let canonical = fs::canonicalize(&dir.0).unwrap().join("hatos-sd.img");
+    assert_eq!(publish_to.as_deref(), Some(canonical.as_path()));
     assert_eq!(
         parse_private_new_name(OsStr::new("hatos-sd.img"), lock.path().file_name().unwrap()),
         Some(std::process::id())
