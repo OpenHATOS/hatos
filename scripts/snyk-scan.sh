@@ -11,7 +11,7 @@ cd "$root"
 out="build/snyk"
 mkdir -p "$out"
 
-if [ -z "${SNYK_TOKEN:-}" ] && ! snyk whoami >/dev/null 2>&1; then
+if [[ -z "${SNYK_TOKEN:-}" ]] && ! snyk whoami >/dev/null 2>&1; then
     echo "snyk-scan: no Snyk credentials; run 'snyk auth' or set SNYK_TOKEN" >&2
     exit 2
 fi
@@ -20,7 +20,7 @@ fi
 python3 scripts/snyk-cargo-sbom.py --output "$out/hatos-cargo.cdx.json"
 rc=0
 snyk sbom test --file="$out/hatos-cargo.cdx.json" --json-file-output="$out/sbom-test.json" || rc=$?
-if [ "$rc" -gt 1 ]; then
+if [[ "$rc" -gt 1 ]]; then
     echo "snyk-scan: snyk sbom test failed with exit $rc" >&2
     exit 2
 fi
@@ -31,7 +31,7 @@ rc=0
 snyk code test . \
     --exclude=linux,build,target,.git \
     --sarif-file-output="$out/code.sarif" || rc=$?
-if [ "$rc" -gt 1 ]; then
+if [[ "$rc" -gt 1 ]]; then
     echo "snyk-scan: snyk code test failed with exit $rc" >&2
     exit 2
 fi
