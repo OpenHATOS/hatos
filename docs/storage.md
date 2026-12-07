@@ -72,10 +72,29 @@ transfers](uboot-network.md).
 
 ### Plan, flash and verify
 
-Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set
-`HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved fingerprint. The
-syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`. Later flashes use
-the recorded fingerprint.
+Use the whole-disk link under `/dev/disk/by-id/`. On the first flash of a new or
+replacement card, set `HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved
+fingerprint. The syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`.
+Later flashes of that same card omit `HATOS_CARD_INITIAL_FINGERPRINT` and match
+the recorded fingerprint instead.
+
+Because a USB card reader's `/dev/disk/by-id/<reader>` name is shared by every
+card inserted into that reader, putting a new or replacement card in the same
+reader finds the previous card's record at
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/<by-id>.toml`. Before flashing
+a replacement card, retire the stale record (back it up or remove it) and supply
+the new card's owner-approved `HATOS_CARD_INITIAL_FINGERPRINT`, or pass
+`--state-dir` to `hatos-image` to keep a separate state directory:
+
+```sh
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/$(basename "$device").toml"
+export HATOS_CARD_INITIAL_FINGERPRINT='size=...,sector=512,parts=...'
+just sd-flash-plan "$device"
+```
+
+If an earlier `sudo` run left `<by-id>.toml` owned by `root` with mode `0600`,
+`just sd-flash-plan` fails with `Permission denied` and names that file; fix its
+ownership (`sudo chown "$USER" ...`) or remove the stale record before retrying.
 
 ```sh
 just sd-flash-plan "$device"

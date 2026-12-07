@@ -267,6 +267,25 @@ def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool)
         raise RuntimeError(f"Outbound probe failed: reply={reply!r} errors={errors!r}")
 
 
+def _check_xdg_env(base: list[str], host: str) -> None:
+    xdg = _require_ok(
+        _run_ssh_cmd(
+            base,
+            host,
+            'printf "%s|%s|%s|%s|%s|%s|%s\\n" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS" && stat -c "%a" "$XDG_RUNTIME_DIR" && test -d /etc/xdg',
+        )
+    ).splitlines()
+    if len(xdg) < 2:
+        raise RuntimeError(f"Unexpected XDG check output: {xdg!r}")
+    fields = xdg[0].split("|")
+    if len(fields) != 7 or fields[0] != "/run/user/0" or fields[5] != "/etc/xdg" or fields[6] != "/usr/local/share:/usr/share":
+        raise RuntimeError(f"Unexpected XDG environment variables: {fields!r}")
+    if any(not f.startswith("/") for f in fields[:5]):
+        raise RuntimeError(f"Expected absolute XDG_*_HOME/RUNTIME paths: {fields!r}")
+    if xdg[1].strip() != "700":
+        raise RuntimeError(f"Expected XDG_RUNTIME_DIR mode 700, got {xdg[1]!r}")
+
+
 def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
     keys = ROOT / "build/ssh"
     base = [
@@ -294,6 +313,7 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
     ]
     _wait_for_sshd(base, host)
     _check_basic_exec(base, host)
+    _check_xdg_env(base, host)
     _check_binary_stdin_pipe(base, host)
     _check_pty_and_auth(base, host)
     if peer_host:

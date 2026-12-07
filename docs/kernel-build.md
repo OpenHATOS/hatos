@@ -180,7 +180,29 @@ include:
   `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE` (priority `0`), and return
   `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
   and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
-  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`).
+  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`). The main-thread
+  stack commits 64 KiB on `execve` and grows lazily on fault up to `RLIMIT_STACK`
+  (8 MiB default) with a 64 KiB guard gap and `SIGSEGV` on overflow
+  ([#146](https://github.com/OpenHATOS/hatos/issues/146)); `mmap` accepts
+  `MAP_STACK`/`MAP_GROWSDOWN` on private mappings and rejects
+  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`. `mprotect` and `mremap` clean
+  D-cache to PoU and invalidate I-cache for resident executable pages, and
+  `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
+  (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
+  verified in QEMU, Pi 3 B hardware bench smoke pending).
+- **Hard links, FIFOs, `truncate`, `fchdir`, and `fstatfs`
+  ([#81](https://github.com/OpenHATOS/hatos/issues/81)):**
+  `linkat` (with `AT_SYMLINK_FOLLOW` and `-EPERM` on directories/FAT32),
+  `mknodat` (`S_IFIFO` named pipes on tmpfs/ext2/ext4 with POSIX
+  `O_RDONLY`/`O_WRONLY`/`O_NONBLOCK` open rendezvous), `truncate`, `fchdir`,
+  and `fstatfs` are implemented.
+- **Interval timers, POSIX timers, and `clock_getres`
+  ([#86](https://github.com/OpenHATOS/hatos/issues/86)):**
+  `getitimer` / `setitimer` (`ITIMER_REAL` -> `SIGALRM`, `ITIMER_VIRTUAL` ->
+  `SIGVTALRM`, `ITIMER_PROF` -> `SIGPROF`, preserved across `execve`), POSIX
+  timers (`timer_create`/`settime`/`gettime`/`getoverrun`/`delete` for
+  `CLOCK_REALTIME`/`CLOCK_MONOTONIC` with `SIGEV_SIGNAL`/`NONE`/`THREAD_ID` and
+  overrun counts, cleared on `execve`), and `clock_getres` are implemented.
 
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
@@ -227,9 +249,12 @@ include:
   for `exceptfds` (a descriptor closed concurrently after prevalidation may still
   report `POLLNVAL` in `exceptfds`, matching Linux), waits wake on the 100 Hz
   scheduler tick (~10 ms tick
-  granularity; ~1 ms sleep chunk), and the existing signal layer may treat some
-  default job-control stop/continue signals as fatal (tracked separately in
-  [#78](https://github.com/kerryhatcher/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  granularity; ~1 ms sleep chunk), and POSIX job-control stop/continue signals
+  (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCONT`) stop and resume
+  thread groups with `SIGCHLD`/`SA_NOCLDSTOP`, `wait4`/`waitid`
+  (`WUNTRACED`/`WSTOPPED`, `WCONTINUED`, `WNOWAIT`), unmaskable
+  `SIGKILL`/`SIGSTOP`, and `SIGHUP`+`SIGCONT` for orphaned stopped process
+  groups ([#78](https://github.com/OpenHATOS/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
   blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
   initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
@@ -695,7 +720,9 @@ Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
 space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
 Currently, the Rust kernel runs static AArch64 ELF64 binaries only (`PT_INTERP`
-is ignored) and supports `mmap` only for anonymous memory and `/dev/fb0`
+is ignored) and supports `mmap` only for anonymous memory (honoring address hints,
+page-aligned `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, and `USER_VA_LIMIT`, with
+`/proc/self/maps` and `/proc/<pid>/maps` exposed for the owner) and `/dev/fb0`
 ([#47](https://github.com/kerryhatcher/hatos/issues/47)); dynamic musl
 userspace and regular-file `mmap` are planned in
 [Plan D4](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md)

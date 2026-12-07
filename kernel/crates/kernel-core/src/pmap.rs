@@ -1,5 +1,7 @@
 //! Pure page-table permission and empty-table decisions.
 
+use core::fmt::Write;
+
 /// `AArch64` AP field for user or kernel mappings. A mapping without read
 /// permission grants no EL0 data access, including for write-only requests.
 #[must_use]
@@ -152,6 +154,122 @@ pub fn find_vacant_range(
     (base.checked_add(len)? <= limit).then_some(base)
 }
 
+/// Requested address-placement mode for `mmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapPlacement {
+    Free { hint: u64 },
+    Fixed,
+    FixedNoReplace,
+}
+
+/// Pure error classification for `mmap` placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapError {
+    Invalid,
+    Exists,
+    NoMem,
+}
+
+/// Choose a page-aligned `[base, base + aligned_len)` range for `mmap`.
+///
+/// # Errors
+/// - `MmapError::Invalid` for zero/overflowing `len`, or an unaligned/zero `MAP_FIXED*` address.
+/// - `MmapError::Exists` when `FixedNoReplace` overlaps an existing mapping.
+/// - `MmapError::NoMem` when no vacant range fits below `limit`.
+pub fn place_mmap_range<O, F>(
+    addr: u64,
+    len: u64,
+    page_size: u64,
+    limit: u64,
+    placement: MmapPlacement,
+    mut is_range_occupied: O,
+    mut find_vacant: F,
+) -> Result<(u64, u64), MmapError>
+where
+    O: FnMut(u64, u64) -> bool,
+    F: FnMut(u64) -> Option<u64>,
+{
+    if len == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        return Err(MmapError::Invalid);
+    }
+    let aligned_len = len
+        .checked_next_multiple_of(page_size)
+        .ok_or(MmapError::Invalid)?;
+    let mask = page_size - 1;
+    match placement {
+        MmapPlacement::Fixed | MmapPlacement::FixedNoReplace => {
+            if addr == 0 || (addr & mask) != 0 {
+                return Err(MmapError::Invalid);
+            }
+            let end = addr.checked_add(aligned_len).ok_or(MmapError::Invalid)?;
+            if end > limit {
+                return Err(MmapError::NoMem);
+            }
+            if matches!(placement, MmapPlacement::FixedNoReplace) && is_range_occupied(addr, end) {
+                return Err(MmapError::Exists);
+            }
+            Ok((addr, end))
+        }
+        MmapPlacement::Free { hint } => {
+            if hint != 0 {
+                let rounded = hint & !mask;
+                if rounded >= page_size
+                    && let Some(end) = extent_end(rounded, aligned_len, limit)
+                    && !is_range_occupied(rounded, end)
+                {
+                    return Ok((rounded, end));
+                }
+            }
+            let base = find_vacant(aligned_len).ok_or(MmapError::NoMem)?;
+            let end = extent_end(base, aligned_len, limit).ok_or(MmapError::NoMem)?;
+            Ok((base, end))
+        }
+    }
+}
+
+/// Format sorted resident/lazy user pages `(va, read, write, execute, shared)` as `/proc/self/maps`.
+///
+/// # Errors
+/// Returns `core::fmt::Error` if writing to `out` fails.
+pub fn format_proc_maps(
+    out: &mut impl Write,
+    pages: impl Iterator<Item = (u64, bool, bool, bool, bool)>,
+    page_size: u64,
+) -> core::fmt::Result {
+    let mut current: Option<(u64, u64, [char; 4])> = None;
+    let flush = |out: &mut dyn Write, start: u64, end: u64, p: [char; 4]| -> core::fmt::Result {
+        writeln!(
+            out,
+            "{start:012x}-{end:012x} {}{}{}{} 00000000 00:00 0",
+            p[0], p[1], p[2], p[3]
+        )
+    };
+    for (va, read, write, execute, shared) in pages {
+        let perms = [
+            if read { 'r' } else { '-' },
+            if write { 'w' } else { '-' },
+            if execute { 'x' } else { '-' },
+            if shared { 's' } else { 'p' },
+        ];
+        match current {
+            Some((start, end, prev)) if end == va && prev == perms => {
+                current = Some((start, va.saturating_add(page_size), perms));
+            }
+            Some((start, end, prev)) => {
+                flush(out, start, end, prev)?;
+                current = Some((va, va.saturating_add(page_size), perms));
+            }
+            None => {
+                current = Some((va, va.saturating_add(page_size), perms));
+            }
+        }
+    }
+    if let Some((start, end, prev)) = current {
+        flush(out, start, end, prev)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod vacant_tests {
     use super::{extent_end, find_vacant_range};
@@ -192,5 +310,309 @@ mod vacant_tests {
             find_vacant_range(u64::MAX - 1, 4, 1, u64::MAX, [].into_iter()),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod placement_and_maps_tests {
+    use super::{MmapError, MmapPlacement, format_proc_maps, place_mmap_range};
+
+    const PAGE: u64 = 4096;
+    const LIMIT: u64 = 0x10_0000;
+
+    #[test]
+    fn free_hint_honored_when_vacant_and_falls_back_when_occupied() {
+        let occupied = |s: u64, e: u64| s < 0x2_2000 && e > 0x2_0000;
+        let ok = place_mmap_range(
+            0x3_0123,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: 0x3_0123 },
+            occupied,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(ok, Ok((0x3_0000, 0x3_1000)));
+
+        let fallback = place_mmap_range(
+            0x2_0000,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: 0x2_0000 },
+            occupied,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(fallback, Ok((0x8_0000, 0x8_1000)));
+
+        let out_of_limit = place_mmap_range(
+            LIMIT,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: LIMIT },
+            |_, _| false,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(out_of_limit, Ok((0x8_0000, 0x8_1000)));
+    }
+
+    #[test]
+    fn fixed_and_noreplace_validate_alignment_overlap_and_limit() {
+        assert_eq!(
+            place_mmap_range(
+                0x2_0001,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::Invalid)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::Invalid)
+        );
+        assert_eq!(
+            place_mmap_range(
+                LIMIT,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::NoMem)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x2_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |s, e| s < 0x2_2000 && e > 0x2_0000,
+                |_| None,
+            ),
+            Err(MmapError::Exists)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x2_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| true,
+                |_| None,
+            ),
+            Ok((0x2_0000, 0x2_1000))
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x4_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |_, _| false,
+                |_| None,
+            ),
+            Ok((0x4_0000, 0x4_1000))
+        );
+    }
+
+    #[test]
+    fn format_proc_maps_coalesces_adjacent_identical_pages() {
+        let pages = [
+            (0x1000, true, false, true, false),
+            (0x2000, true, false, true, false),
+            (0x3000, true, true, false, false),
+            (0x5000, true, false, false, true),
+        ];
+        let mut text = String::new();
+        format_proc_maps(&mut text, pages.into_iter(), PAGE).unwrap();
+        assert_eq!(
+            text,
+            "000000001000-000000003000 r-xp 00000000 00:00 0\n\
+             000000003000-000000004000 rw-p 00000000 00:00 0\n\
+             000000005000-000000006000 r--s 00000000 00:00 0\n"
+        );
+    }
+}
+
+/// Initial eager stack commit on `execve` (64 KiB); additional pages grow on fault.
+pub const INITIAL_STACK_COMMIT: u64 = 64 * 1024;
+/// Default `RLIMIT_STACK` ceiling (8 MiB).
+pub const DEFAULT_STACK_LIMIT: u64 = 8 * 1024 * 1024;
+/// Maximum growable main-thread stack reservation (64 MiB).
+pub const MAX_STACK_LIMIT: u64 = 64 * 1024 * 1024;
+/// Minimum unmapped guard gap below the growable main-thread stack (64 KiB).
+pub const STACK_GUARD_GAP: u64 = 64 * 1024;
+const STACK_GROWTH_WINDOW: u64 = 64 * 1024;
+
+/// Growable main-thread stack bounds (`[bottom, top)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackRegion {
+    pub top: u64,
+    pub bottom: u64,
+    pub limit: u64,
+}
+
+impl StackRegion {
+    /// Effective page-aligned stack limit clamped to `[INITIAL_STACK_COMMIT, MAX_STACK_LIMIT]`.
+    #[must_use]
+    pub const fn effective_limit(rlim_stack: u64) -> u64 {
+        let clamped = if rlim_stack < INITIAL_STACK_COMMIT {
+            INITIAL_STACK_COMMIT
+        } else if rlim_stack > MAX_STACK_LIMIT {
+            MAX_STACK_LIMIT
+        } else {
+            rlim_stack
+        };
+        clamped & !0xfff
+    }
+
+    /// Lowest virtual address reserved for the stack plus its guard gap.
+    #[must_use]
+    pub const fn reserved_floor(&self, rlim_stack: u64) -> u64 {
+        self.top
+            .saturating_sub(Self::effective_limit(rlim_stack))
+            .saturating_sub(STACK_GUARD_GAP)
+    }
+
+    /// Check whether a translation fault at `fault_va` with user stack pointer `sp_el0`
+    /// may expand this stack downward under `rlim_stack`, returning the new page-aligned
+    /// `bottom` on success.
+    #[must_use]
+    pub const fn can_grow_to(&self, fault_va: u64, sp_el0: u64, rlim_stack: u64) -> Option<u64> {
+        if self.top == 0 || fault_va >= self.bottom {
+            return None;
+        }
+        let min_bottom = self.top.saturating_sub(Self::effective_limit(rlim_stack));
+        if fault_va < min_bottom {
+            return None;
+        }
+        if sp_el0 != 0
+            && fault_va < sp_el0.saturating_sub(STACK_GROWTH_WINDOW)
+            && fault_va < self.bottom.saturating_sub(STACK_GROWTH_WINDOW)
+        {
+            return None;
+        }
+        Some(fault_va & !0xfff)
+    }
+}
+
+/// Validate `MAP_GROWSDOWN` / `MAP_STACK` flags for `mmap`.
+///
+/// # Errors
+/// Returns `-EINVAL` if `MAP_GROWSDOWN` is combined with `MAP_SHARED`.
+pub const fn validate_mmap_stack_flags(flags: u64) -> Result<(), i64> {
+    use crate::abi::{errno, map_flags};
+    if (flags & map_flags::GROWSDOWN) != 0 && (flags & map_flags::SHARED) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    use crate::abi::{errno, map_flags};
+
+    #[test]
+    fn stack_grows_past_256kib_up_to_rlimit_and_rejects_overflow() {
+        let top = 0x0000_007f_fff0_0000;
+        let mut stack = StackRegion {
+            top,
+            bottom: top - INITIAL_STACK_COMMIT,
+            limit: DEFAULT_STACK_LIMIT,
+        };
+        let rlim = 1024 * 1024; // 1 MiB
+
+        // Grow past 256 KiB (e.g. to -512 KiB).
+        let target_512k = top - 512 * 1024;
+        let new_bottom = stack
+            .can_grow_to(target_512k + 128, target_512k, rlim)
+            .expect("stack should grow to 512 KiB");
+        assert_eq!(new_bottom, target_512k);
+        stack.bottom = new_bottom;
+
+        // Access beyond 1 MiB RLIMIT_STACK fails -> SIGSEGV.
+        let overflow = top - rlim - 4096;
+        assert_eq!(stack.can_grow_to(overflow, overflow, rlim), None);
+
+        // Stray pointer far below sp_el0 fails.
+        assert_eq!(stack.can_grow_to(top - 900 * 1024, target_512k, rlim), None);
+    }
+
+    #[test]
+    fn guard_floor_leaves_gap_below_stack_limit() {
+        let top = 0x0000_007f_fff0_0000;
+        let stack = StackRegion {
+            top,
+            bottom: top - INITIAL_STACK_COMMIT,
+            limit: DEFAULT_STACK_LIMIT,
+        };
+        assert_eq!(
+            stack.reserved_floor(DEFAULT_STACK_LIMIT),
+            top - DEFAULT_STACK_LIMIT - STACK_GUARD_GAP
+        );
+    }
+
+    #[test]
+    fn mmap_stack_flag_validation_matches_linux() {
+        assert_eq!(
+            validate_mmap_stack_flags(map_flags::PRIVATE | map_flags::ANONYMOUS | map_flags::STACK),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mmap_stack_flags(
+                map_flags::PRIVATE | map_flags::ANONYMOUS | map_flags::GROWSDOWN
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mmap_stack_flags(
+                map_flags::SHARED | map_flags::ANONYMOUS | map_flags::GROWSDOWN
+            ),
+            Err(-errno::EINVAL)
+        );
+    }
+}
+
+/// `SCTLR_EL1.UCT` (bit 15): allow EL0 reads of `CTR_EL0` (needed for `__clear_cache`).
+pub const SCTLR_EL1_UCT: u64 = 1 << 15;
+/// `SCTLR_EL1.UCI` (bit 26): allow EL0 `DC CVAU` / `IC IVAU` cache maintenance instructions.
+pub const SCTLR_EL1_UCI: u64 = 1 << 26;
+
+/// Return `true` when `mprotect` / `mremap` must clean D-cache to `PoU` and invalidate I-cache.
+#[must_use]
+pub const fn needs_icache_sync(now_exec: bool, is_resident: bool) -> bool {
+    now_exec && is_resident
+}
+
+#[cfg(test)]
+mod icache_tests {
+    use super::*;
+
+    #[test]
+    fn sctlr_el0_cache_bits_and_icache_predicate() {
+        assert_eq!(SCTLR_EL1_UCT, 1 << 15);
+        assert_eq!(SCTLR_EL1_UCI, 1 << 26);
+        assert!(needs_icache_sync(true, true));
+        assert!(!needs_icache_sync(true, false));
+        assert!(!needs_icache_sync(false, true));
     }
 }
