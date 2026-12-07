@@ -31,6 +31,7 @@ pub mod errno {
     pub const EPIPE: i64 = 32;
     pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const EDEADLK: i64 = 35;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
@@ -63,6 +64,7 @@ pub mod nr {
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
+    pub const FLOCK: u64 = 32;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
@@ -284,8 +286,36 @@ pub mod fcntl {
     pub const F_SETFD: u64 = 2;
     pub const F_GETFL: u64 = 3;
     pub const F_SETFL: u64 = 4;
+    pub const F_GETLK: u64 = 5;
+    pub const F_SETLK: u64 = 6;
+    pub const F_SETLKW: u64 = 7;
+    pub const F_OFD_GETLK: u64 = 36;
+    pub const F_OFD_SETLK: u64 = 37;
+    pub const F_OFD_SETLKW: u64 = 38;
     pub const F_DUPFD_CLOEXEC: u64 = 1030;
     pub const FD_CLOEXEC: u32 = 1;
+    pub const F_RDLCK: i16 = 0;
+    pub const F_WRLCK: i16 = 1;
+    pub const F_UNLCK: i16 = 2;
+}
+
+/// BSD `flock(2)` operation flags.
+pub mod flock_op {
+    pub const LOCK_SH: u32 = 1;
+    pub const LOCK_EX: u32 = 2;
+    pub const LOCK_NB: u32 = 4;
+    pub const LOCK_UN: u32 = 8;
+}
+
+/// Linux `AArch64` `struct flock` (32 bytes, matching `musl/b64/aarch64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
 }
 
 /// `lseek` whence values.
@@ -570,6 +600,7 @@ mod tests {
     #[test]
     fn aarch64_musl_struct_sizes_match_linux_abi() {
         assert_eq!(core::mem::size_of::<Stat>(), 128);
+        assert_eq!(core::mem::size_of::<Flock>(), 32);
         assert_eq!(core::mem::size_of::<StatFs>(), 120);
         assert_eq!(core::mem::size_of::<IoVec>(), 16);
         assert_eq!(core::mem::size_of::<Timespec>(), 16);
