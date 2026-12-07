@@ -821,6 +821,7 @@ impl VmSpace {
         }
         let (start, end) = Self::checked_user_range(addr, len)?;
         let flags = prot_to_flags(prot_bits);
+        let mut synced_exec = false;
         for (&va, page) in self.pages.range_mut(start..end) {
             let next_flags = if page.flags.contains(MapFlags::NOCACHE) {
                 flags | MapFlags::NOCACHE
@@ -829,6 +830,15 @@ impl VmSpace {
             };
             Self::update_page_flags(&mut self.page_table, va, page, next_flags)
                 .ok_or(-errno::ENOMEM)?;
+            if let Some(pa) = page.frame()
+                && kernel_core::pmap::needs_icache_sync(page.flags.contains(MapFlags::EXEC), true)
+            {
+                arch::cache::clean_dcache_pou(mm::phys_to_virt(pa), PAGE_SIZE);
+                synced_exec = true;
+            }
+        }
+        if synced_exec {
+            arch::cache::invalidate_icache_all_is();
         }
         Ok(())
     }
@@ -935,6 +945,7 @@ impl VmSpace {
         let copied_len = old_len.min(new_len);
         self.reserve_remap(dst_base, old_addr, copied_len)?;
         let mut off = 0;
+        let mut synced_exec = false;
         while off < new_len {
             let dst = dst_base + off;
             let previous = self.pages.get(&dst).copied();
@@ -951,6 +962,10 @@ impl VmSpace {
             if let Some(page) = next
                 && let Some(pa) = page.frame()
             {
+                if kernel_core::pmap::needs_icache_sync(page.flags.contains(MapFlags::EXEC), true) {
+                    arch::cache::clean_dcache_pou(mm::phys_to_virt(pa), PAGE_SIZE);
+                    synced_exec = true;
+                }
                 // All resident destination leaves have reserved page tables.
                 self.page_table
                     .map_page(dst, pa, page.hardware_flags())
@@ -960,6 +975,9 @@ impl VmSpace {
                 staged.push((dst, previous, next));
             }
             off += page_sz;
+        }
+        if synced_exec {
+            arch::cache::invalidate_icache_all_is();
         }
         for (dst, previous, next) in staged {
             if let Some(old) = previous {

@@ -185,7 +185,11 @@ include:
   (8 MiB default) with a 64 KiB guard gap and `SIGSEGV` on overflow
   ([#146](https://github.com/OpenHATOS/hatos/issues/146)); `mmap` accepts
   `MAP_STACK`/`MAP_GROWSDOWN` on private mappings and rejects
-  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`.
+  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`. `mprotect` and `mremap` clean
+  D-cache to PoU and invalidate I-cache for resident executable pages, and
+  `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
+  (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
+  verified in QEMU, Pi 3 B hardware bench smoke pending).
 
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
