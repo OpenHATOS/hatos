@@ -30,7 +30,7 @@ def root_manifest(full_manifest: Path, config: Path) -> str:
         if not line or line.startswith("#"):
             continue
         kind, path, *fields = line.split()
-        if path in ("/bin", "/sysroot"):
+        if path in ("/bin", "/sysroot", "/usr/share", "/usr/share/applications"):
             continue
         if path == "/init":
             path = "/usr/bin/hatos-init"

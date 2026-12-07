@@ -155,7 +155,10 @@ return to `--locked` builds. Check the pinned Iced crates together, and keep
 the guest Wayland client on its Rust backend. The renderer loads embedded fonts.
 
 The CI workflow runs `just check` with `NEXTEST_PROFILE=ci` on pull requests
-and pushes to `main`. The separate `qemu-smoke` job is advisory. `just check` generates Rust API documentation under `target/doc/`. That API
+and pushes to `main`. The separate `snyk` workflow runs `just snyk` (dependency
+SBOM and code scan with a reviewed gate) and needs the `SNYK_TOKEN` secret; see
+[Snyk dependency and code scan](testing.md#snyk-dependency-and-code-scan). The
+separate `qemu-smoke` job is advisory. `just check` generates Rust API documentation under `target/doc/`. That API
 reference complements this wiki; it does not replace setup, packaging, boot,
 and user-facing explanations.
 

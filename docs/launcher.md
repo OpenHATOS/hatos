@@ -75,7 +75,12 @@ they do not read the device files themselves in this mode.
 ## Launch catalog and control endpoints
 
 [hatos-apps](../crates/hatos-apps/src/lib.rs) defines the six allowed IDs, names,
-and descriptions. Launcher requests are app IDs, not shell commands or paths.
+and descriptions, and [desktop.rs](../crates/hatos-apps/src/desktop.rs) discovers
+visible `.desktop` entries from `$XDG_DATA_HOME/applications` and
+`$XDG_DATA_DIRS/applications` (built-in entries in `config/applications/` are
+staged into `/usr/share/applications/` and `hatos-*.svg` icons into
+`/usr/share/icons/hicolor/scalable/apps/`, with `hicolor` icon theme fallback).
+Launcher requests are app IDs, not shell commands or paths.
 The compositor resolves them through the catalog before launching. `launcher`
 is an internal return target, not a normal tile.
 
