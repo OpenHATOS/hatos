@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=About HATOS
+Comment=System and session information
+Exec=hatos-ui about
+Icon=hatos-about
+Categories=System;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;

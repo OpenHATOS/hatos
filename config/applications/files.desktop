@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Explore the guest filesystem
+Exec=hatos-ui files
+Icon=hatos-files
+Categories=System;FileManager;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;

@@ -75,7 +75,7 @@ pub fn update(state: &mut State, env: &Env) -> bool {
             if changed {
                 let pids = parse_running(&running);
                 for entry in &mut state.entries {
-                    entry.pid = pids.get(entry.id).map(|pid| (*pid).to_owned());
+                    entry.pid = pids.get(entry.id.as_str()).map(|pid| (*pid).to_owned());
                 }
             }
             let status = if env.storage_unavailable() {

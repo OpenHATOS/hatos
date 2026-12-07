@@ -76,7 +76,19 @@ if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
     cat >> "$root/build/initramfs.list" <<LIST
 file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
+dir /usr/share 755 0 0
+dir /usr/share/applications 755 0 0
+dir /usr/share/icons 755 0 0
+dir /usr/share/icons/hicolor 755 0 0
+dir /usr/share/icons/hicolor/scalable 755 0 0
+dir /usr/share/icons/hicolor/scalable/apps 755 0 0
 LIST
+    for desktop in "$root"/config/applications/*.desktop; do
+        printf 'file /usr/share/applications/%s %s 644 0 0\n' "$(basename "$desktop")" "$desktop" >> "$root/build/initramfs.list"
+    done
+    for icon in "$root"/crates/hatos-ui/assets/icons/*.svg; do
+        printf 'file /usr/share/icons/hicolor/scalable/apps/hatos-%s %s 644 0 0\n' "$(basename "$icon")" "$icon" >> "$root/build/initramfs.list"
+    done
 fi
 for applet in "${coreutils_applets[@]}"; do
     printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"
