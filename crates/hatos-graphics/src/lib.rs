@@ -1,4 +1,5 @@
 //! Shared fixed-display damage geometry and blocking event waits.
+pub mod accessibility;
 use std::{
     io,
     os::fd::{AsRawFd, BorrowedFd},

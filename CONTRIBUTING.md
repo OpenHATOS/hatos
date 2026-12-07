@@ -45,9 +45,10 @@ so changes stay small, tested, and documented. Please read the
 | `just gui` | Build and open the graphical VM |
 
 CI runs `just check` on every pull request, so run it locally first. Also run the smoke test that
-matches your change. The required checks are `check`, `scan`,
-`SonarCloud Code Analysis`, and `CodeRabbit`. The `qemu-smoke` job is advisory.
-See [docs/testing.md](docs/testing.md).
+matches your change. For dependency or Python script changes, run `just snyk` after `snyk auth`.
+The required checks are `check`, `scan`, `snyk`, `SonarCloud Code Analysis`, `CodeRabbit`,
+and the Aikido checks `Aikido Security: check code` and `Aikido Security: Deep Review`.
+The `qemu-smoke` job is advisory. See [docs/testing.md](docs/testing.md).
 
 ## Code rules
 
@@ -72,6 +73,11 @@ same pull request when code, commands, interfaces, dependencies, or
 behavior change. Describe what you tested separately from what is planned.
 Remove stale instructions. Check that documented commands still work.
 
+Review the [GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki) during
+development and record affected pages in the pull request. Publish and verify
+the updates after the pull request merges into `main`. Follow the
+[wiki workflow](docs/development.md#live-github-wiki).
+
 ## Pull requests
 
 1. Open an issue first for large changes.
@@ -82,9 +88,10 @@ Remove stale instructions. Check that documented commands still work.
 
 `main` is protected by a repository ruleset: changes arrive only through a pull
 request (no approving review is required), and it cannot merge until the CI `check`
-job, the SonarCloud `scan` job, the `SonarCloud Code Analysis` quality-gate check, and
-the `CodeRabbit` check have passed. The `scan` job is skipped on pull requests from
-forks, so a passing `scan` check there does not prove it ran. The SonarCloud gate looks at
+job, the SonarCloud `scan` job, the Snyk `snyk` job, the `SonarCloud Code Analysis`
+quality-gate check, the `CodeRabbit` check, and the Aikido checks have passed. The `scan`
+and `snyk` jobs are skipped on pull requests from forks, so a passing check there does not
+prove it ran. The SonarCloud gate looks at
 the lines your pull request adds, so include tests: at least 80% new-code coverage, at most
 3% duplication, A ratings for reliability, security and maintainability, and every security
 hotspot reviewed.

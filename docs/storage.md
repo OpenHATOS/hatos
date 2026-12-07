@@ -14,8 +14,10 @@ Linux and e2fsprogs 1.47.x.
 HATOS bind-mounts `/home`, `/var`, `/usr/local` and `/etc/local` from
 `/data`. Image updates preserve partition 4. `just sd-reset` discards it.
 
-The current layout has a single system root. See the [Pi 3 B system update
-design](system-updates.md) for network staging and rollback.
+The default layout has a single system root. The A/B `ab1` layout (below)
+has two system slots and no swap; it is a tested image and flash layout, and
+the network update flow that uses it is still planned. See the [Pi 3 B system
+update design](system-updates.md).
 
 ## Build and boot
 
@@ -70,12 +72,140 @@ The upload requires a Pi 3 B booting the uartboot card.
 For a card already running the U-Boot prototype, see [Ethernet boot-file
 transfers](uboot-network.md).
 
+### The A/B `ab1` layout
+
+`HATOS_PI_LAYOUT=ab1 just sd-image-pi` builds an A/B card image instead of the
+single-slot one. The default stays `single`. `ab1` boots through `hatos-boot`
+(the Rust second-stage loader, `kernel8.img` on the FAT partition) rather than
+loading the HATOS kernel directly.
+
+| Partition | Format | Label | Use |
+| --- | --- | --- | --- |
+| 1 | FAT32, 256 MiB, from sector 2048 | `HATOS-BOOT` | Pi firmware, `hatos-boot.img` as `kernel8.img`, `config.txt`, `generation` |
+| 2 | Journaled ext4, 4 GiB | `hatos-root-a` | Slot A: read-only root and `/boot/Image` |
+| 3 | Journaled ext4, 4 GiB | `hatos-root-b` | Slot B: the same root manifest and kernel |
+| 4 | Journaled ext4, to 29 GiB | `hatos-data` | Persistent data, as in the single layout |
+
+There is no swap partition in `ab1`. Both slots are built from the same root
+list and the same kernel (`/boot/Image`, the `build/rust-kernel/Image` of the
+selected kernel build), so a fresh card boots either slot. Only the labels,
+volume UUIDs and timestamps differ.
+
+The boot state is two redundant 16 KiB `hatos-boot` environment copies in the
+raw sectors below p1, at byte offsets `0x20000` and `0x80000`. `hatos-image`
+writes both with generation 1: `hatos_confirmed_slot=a`, `hatos_trial_left=0`,
+no trial slot, `hatos_autoboot=1` and
+`hatos_bootargs_extra=hatos.target=graphical.target`. The blocks are byte
+identical to what `kernel/crates/hatos-boot/src/env.rs` encodes (the
+`hatos-image` tests compile that file and compare). A create or reset writes
+the pair. An update (see below) leaves a valid pair alone, because the guest
+changes it, and rewrites the initial pair only when no valid copy remains.
+
+```sh
+HATOS_PI_BOOT_DIR=/path/to/firmware HATOS_PI_LAYOUT=ab1 \
+  HATOS_SD_IMAGE=build/hatos-sd-ab1.img just sd-image-pi
+```
+
+The recipe builds the Rust kernel and `hatos-boot` (`just build-boot`), stages
+the boot files with `scripts/install-pi3-sd.py --variant hatos-boot`, and
+calls `hatos-image build --layout ab1 --slot-kernel ...`. Use a separate
+`HATOS_SD_IMAGE`: an existing single-layout image is refused (`just sd-reset`
+would rebuild it and erase its data). `HATOS_PI_KERNEL8=uartboot` cannot be
+combined with `ab1`. The update verification key is the file named by
+`HATOS_UPDATE_KEY`, or `build/update-keys/update.pub` when it exists; the
+builder stores it in the data partition at `var/lib/hatos/etc-local/update/trusted.pub`,
+which the guest sees as `/etc/local/update/trusted.pub`, and the build prints a
+notice when there is none. The root partitions cannot hold that path because
+`/etc/local` is a data-backed mount point. The key is written on a create or
+reset only, so an existing card keeps the key it has.
+
+The `hatos-image build` command takes the same switches directly:
+`--layout ab1 --slot-kernel PATH [--update-key PATH | --update-root-key PATH]`, with `kernel8.img` and
+`generation` among the `--boot` inputs.
+
+### Provision a new A/B card
+
+1. Build the image as above, with `HATOS_PI_LAYOUT=ab1`.
+2. Run `just sd-flash-plan "$device"` with the owner-approved
+   `HATOS_CARD_INITIAL_FINGERPRINT` of the blank or old card. The plan prints
+   `Image layout: ab1`, then the token.
+3. Run `just sd-flash "$device" "$token"` and `just sd-verify "$device" build/hatos-sd-ab1.img`.
+   Verification checks the four partitions, `fsck` on copies of p1-p4, the
+   boot generation and that at least one environment copy is valid and names
+   slot `a` or `b` as confirmed. `verify-card --full` also compares every byte
+   from sector 1 to the end of p4, including both environment copies; use it
+   before the first boot.
+4. The card record stores the layout. A card flashed with `ab1` is verified
+   only against an `ab1` image, and an old record without a layout means
+   `single`.
+
+The flash guards are the same as for the single layout: by-id path, token,
+fingerprint, size and serial checks, and no mounts or swap. A flash replaces
+the environment pair, so it also resets the confirmed slot to `a`.
+
+### Restore existing data onto an A/B card
+
+A flash writes the whole range up to the end of p4 and never preserves p4, and
+the layouts put p4 at different offsets (the `ab1` p4 starts after two 4 GiB
+slots and has no swap before it). There is no in-place conversion of a
+single-layout card, and a byte copy of the old data partition into the new p4
+has not been tried. The expected route, which no card has run yet, is file level:
+
+1. Before reflashing, copy `/home`, `/var`, `/usr/local` and `/etc/local` off
+   the running card over SSH (this includes `/etc/local/ssh`, the SSH host
+   identity and authorized keys).
+2. Provision the `ab1` card, boot it, and copy the files back over SSH. Keep
+   the new card's provisioned `/etc/local/update` verification files when
+   restoring `/etc/local`.
+
+What is tested is the other direction of preservation: rebuilding an `ab1`
+image file keeps its p4 and its valid environment pair, as the single layout
+keeps its p4 (host tests in `crates/hatos-image`).
+
+### Serial recovery with `hatos-boot`
+
+The loader waits two seconds for a key on the UART (115200 baud, GPIO 14/15).
+Any key stops autoboot and opens `hatos-boot>`. From there:
+
+- `printenv` shows the boot state. `setenv hatos_confirmed_slot b` then
+  `saveenv` makes slot B the default; `saveenv` writes the inactive copy.
+- `boot` boots the confirmed slot (or a staged trial). `mmc part` and
+  `ext4load mmc 0:2 0x200000 /boot/Image` check a slot.
+- If neither environment copy is valid, `hatos-boot` stays at the prompt with
+  default values. Set `hatos_confirmed_slot`, `hatos_autoboot` and
+  `bootdelay`, then `saveenv`.
+- `loadhbt` receives an `HBT1` image over the UART to start a kernel without
+  the card, as the existing bench recipes do.
+
+`just smoke-ab1` checks this in QEMU with a tiny test kernel in both slots
+(see [testing](testing.md)). A spare `ab1` card has passed full readback for
+the Pi 3 B bench. See the [hardware acceptance checks](system-updates.md#acceptance-checks).
+
 ### Plan, flash and verify
 
-Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set
-`HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved fingerprint. The
-syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`. Later flashes use
-the recorded fingerprint.
+Use the whole-disk link under `/dev/disk/by-id/`. On the first flash of a new or
+replacement card, set `HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved
+fingerprint. The syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`.
+Later flashes of that same card omit `HATOS_CARD_INITIAL_FINGERPRINT` and match
+the recorded fingerprint instead.
+
+Because a USB card reader's `/dev/disk/by-id/<reader>` name is shared by every
+card inserted into that reader, putting a new or replacement card in the same
+reader finds the previous card's record at
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/<by-id>.toml`. Before flashing
+a replacement card, retire the stale record (back it up or remove it) and supply
+the new card's owner-approved `HATOS_CARD_INITIAL_FINGERPRINT`, or pass
+`--state-dir` to `hatos-image` to keep a separate state directory:
+
+```sh
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/$(basename "$device").toml"
+export HATOS_CARD_INITIAL_FINGERPRINT='size=...,sector=512,parts=...'
+just sd-flash-plan "$device"
+```
+
+If an earlier `sudo` run left `<by-id>.toml` owned by `root` with mode `0600`,
+`just sd-flash-plan` fails with `Permission denied` and names that file; fix its
+ownership (`sudo chown "$USER" ...`) or remove the stale record before retrying.
 
 ```sh
 just sd-flash-plan "$device"
@@ -138,4 +268,10 @@ survived a guest reboot, and UART reported clean storage teardown. The Linux
 fallback was verified in QEMU.
 
 `just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
-only a disposable loop device backed by a file under `build/fixtures/`.
+only disposable loop devices backed by files under `build/fixtures/`. It
+flashes and fully verifies a single-layout image, then an `ab1` image: the
+plan names the layout, the raw environment copies on the card equal the
+image's, verifying an `ab1` card against a single-layout image is refused, and
+a card with both environment copies destroyed fails verification. The `ab1`
+part has not run locally (it needs `sudo`); the host tests cover the same
+checks against image files.

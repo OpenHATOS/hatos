@@ -51,6 +51,14 @@ sources and `sha256sum`) are omitted. See
 
 ## Network implementation
 
+The Rust kernel negotiates IPv4 through DHCP on Ethernet. `hatos-net` waits
+for the lease reported in `/proc/net/ip`, publishes the gateway and address in
+`/run/network.ready`, and uses the leased resolver for `/etc/resolv.conf`. The Rust kernel returns
+the IPv4 sender from `recvmsg` so the musl resolver can match DNS replies to
+its configured server.
+The values below apply to the upstream Linux QEMU fallback.
+
+
 Linux provides the IPv4/TCP/UDP stack. The Rust `hatos-net` service configures
 loopback and the first non-loopback interface with Linux ioctls. QEMU exposes
 USB Ethernet (`usb-net`); the guest enumerates it as `usb0` using `cdc_ether`.

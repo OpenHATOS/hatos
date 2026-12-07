@@ -3,6 +3,7 @@ mod logs;
 mod play;
 mod timespec;
 mod transport;
+mod update;
 use hatos_service::{RUNTIME, Request, Response};
 use std::{
     error::Error,
@@ -67,6 +68,7 @@ fn run_with(
             )
         }
         cli::Command::Play(play_args) => play::run_play_to(play_args.into_iter(), out),
+        cli::Command::Update(rest) => update::run_system(&rest, runtime, timeout, out),
         cli::Command::Other { command, unit } => {
             let control = transport::Control::connect_with(runtime, timeout)?;
             let response = control.query(&Request {

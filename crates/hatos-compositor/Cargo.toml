@@ -9,6 +9,7 @@ description = "Fullscreen multi-app Wayland compositor and session supervisor"
 publish = false
 [dependencies]
 hatos-service = { path = "../hatos-service" }
+hatos-xdg = { path = "../hatos-xdg" }
 memmap2 = "0.9"
 rustix = "1"
 hatos-graphics = { path = "../hatos-graphics" }

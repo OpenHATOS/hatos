@@ -1,4 +1,6 @@
-//! The fixed four-partition MBR layout of the HATOS SD image.
+//! The fixed four-partition MBR layouts of the HATOS SD image: the single-slot
+//! layout (p1 boot, p2 root, p3 swap, p4 data) and the A/B `ab1` layout (p1
+//! boot, p2 slot A, p3 slot B, p4 data).
 
 use std::io;
 
@@ -131,6 +133,104 @@ pub fn layout(image_bytes: u64) -> io::Result<[Partition; 4]> {
         kind: PartKind::Linux,
     };
     Ok([p1, p2, p3, p4])
+}
+
+/// Which partition layout an image has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutKind {
+    /// p1 boot, p2 root, p3 swap, p4 data.
+    #[default]
+    Single,
+    /// p1 boot, p2 slot A, p3 slot B, p4 data, no swap (A/B updates, issue #93).
+    Ab1,
+}
+
+impl LayoutKind {
+    /// The name used on the command line, in card records and in docs.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::Ab1 => "ab1",
+        }
+    }
+
+    /// Parse [`LayoutKind::name`].
+    ///
+    /// # Errors
+    /// Any other word.
+    pub fn parse(text: &str) -> io::Result<Self> {
+        match text {
+            "single" => Ok(Self::Single),
+            "ab1" => Ok(Self::Ab1),
+            other => Err(invalid(format!(
+                "unknown layout {other:?}; expected single or ab1"
+            ))),
+        }
+    }
+
+    /// The volume labels of p1..p4 (the swap label for p3 of the single layout).
+    #[must_use]
+    pub fn labels(self) -> [&'static str; 4] {
+        match self {
+            Self::Single => ["HATOS-BOOT", "hatos-root", "hatos-swap", "hatos-data"],
+            Self::Ab1 => ["HATOS-BOOT", "hatos-root-a", "hatos-root-b", "hatos-data"],
+        }
+    }
+}
+
+/// The size of each A/B system slot.
+pub const SLOT_BYTES: u64 = 4 * GIB;
+
+/// The partition table of `kind` for an image of `image_bytes`.
+///
+/// # Errors
+/// As [`layout`].
+pub fn layout_of(kind: LayoutKind, image_bytes: u64) -> io::Result<[Partition; 4]> {
+    match kind {
+        LayoutKind::Single => layout(image_bytes),
+        LayoutKind::Ab1 => ab1_layout(image_bytes),
+    }
+}
+
+/// The `ab1` table: p1 FAT32 256 MiB at sector 2048, p2 and p3 ext4 slots of
+/// [`SLOT_BYTES`] each, p4 ext4 up to exactly 29 GiB (the same end as the
+/// single layout, so the same retail 32 GB cards fit).
+///
+/// # Errors
+/// As [`layout`].
+pub fn ab1_layout(image_bytes: u64) -> io::Result<[Partition; 4]> {
+    let single = layout(image_bytes)?;
+    let p1 = single[0];
+    let p2 = Partition {
+        start_lba: p1.start_lba + p1.sectors,
+        sectors: sectors_of(SLOT_BYTES),
+        kind: PartKind::Linux,
+    };
+    let p3 = Partition {
+        start_lba: p2.start_lba + p2.sectors,
+        sectors: sectors_of(SLOT_BYTES),
+        kind: PartKind::Linux,
+    };
+    let p4_start = p3.start_lba + p3.sectors;
+    let p4 = Partition {
+        start_lba: p4_start,
+        sectors: single[3].start_lba + single[3].sectors - p4_start,
+        kind: PartKind::Linux,
+    };
+    Ok([p1, p2, p3, p4])
+}
+
+/// Which HATOS layout `sector` holds for an image of `image_bytes`.
+#[must_use]
+pub fn detect_layout(sector: &[u8; 512], image_bytes: u64) -> Option<(LayoutKind, [Partition; 4])> {
+    let decoded = decode_mbr(sector)?;
+    [LayoutKind::Single, LayoutKind::Ab1]
+        .into_iter()
+        .find_map(|kind| {
+            let parts = layout_of(kind, image_bytes).ok()?;
+            (parts == decoded).then_some((kind, parts))
+        })
 }
 
 fn invalid(message: String) -> io::Error {

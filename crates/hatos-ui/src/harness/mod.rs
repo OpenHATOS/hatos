@@ -44,9 +44,16 @@ pub trait UiHarness {
 }
 pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
     let run_dir = dir.join("run");
+    let system_run_dir = dir.join("system-run");
     let proc_dir = dir.join("proc");
     let files_root = dir.join("files");
-    for path in [&run_dir, &proc_dir, &files_root, &files_root.join("beta")] {
+    for path in [
+        &run_dir,
+        &system_run_dir,
+        &proc_dir,
+        &files_root,
+        &files_root.join("beta"),
+    ] {
         fs::create_dir_all(path).unwrap();
     }
     fs::write(proc_dir.join("uptime"), "3661.42 100.00\n").unwrap();
@@ -64,11 +71,13 @@ pub fn fixture_env(dir: &Path) -> (Env, Rc<RefCell<Vec<u8>>>) {
     (
         Env {
             run_dir,
+            system_run_dir,
             proc_dir,
             files_root,
             shell: "/bin/sh".into(),
             shell_args: vec![shell.to_string_lossy().into_owned()],
             serial: serial.clone(),
+            persistent_a11y_dir: None,
             search_control: None,
         },
         serial,

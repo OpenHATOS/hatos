@@ -2699,6 +2699,7 @@ mod negative {
             rootfs_list: env.args.rootfs_list.clone(),
             data_layout: env.args.data_layout.clone(),
             data_label: "hatos-data".to_owned(),
+            write_boot_env: false,
         }
     }
 

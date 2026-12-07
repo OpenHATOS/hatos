@@ -138,6 +138,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
     drivers::watchdog::init(board.pm_base);
     let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
     let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
+    drivers::watchdog::takeover(&full_cmdline);
     init_network_stack(&board, &full_cmdline);
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
