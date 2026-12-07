@@ -1,7 +1,8 @@
 # Pi 3 B system updates
 
-The current SD layout boots a single system root. Host rebuilds preserve its
-data partition. Network staging and boot rollback are tracked in
+The default SD layout has one system root. The opt-in `ab1` layout adds
+a second system slot and uses the same shared data layout. Signed network
+staging and boot rollback are tracked in
 [#93](https://github.com/kerryhatcher/hatos/issues/93).
 
 In an experimental QEMU image, U-Boot saved trial consumption to a
@@ -35,9 +36,11 @@ HATOS_SD_IMAGE=build/hatos-sd-ab1.img just sd-flash DEVICE TOKEN
 just sd-verify DEVICE build/hatos-sd-ab1.img
 ```
 
-Replace `DEVICE` and `TOKEN` with the approved card and its plan token. Flash
-and verify need access to the raw device, and flashing needs permission to
-refresh the partition table. Keep the old card for recovery. Provision the
+Use the approved whole-disk link under `/dev/disk/by-id/` for `DEVICE` and the
+plan's `TOKEN`. On a first flash, supply the approved initial fingerprint as
+described in [Plan, flash and verify](storage.md#plan-flash-and-verify). Flash
+and verify need raw device access. Flash also needs permission to refresh
+the partition table. Keep the old card for recovery. Provision the
 device's [persistent SSH credentials](networking-ssh.md#rust-ssh-server-and-keys)
 before staging a public release, and copy user data to the new card separately.
 
@@ -111,15 +114,18 @@ version, generation, encoded length and SHA-256, and expiration.
 
 ## Boot and storage design
 
-Evaluate a stable second-stage loader such as U-Boot on the Pi 3 B. Keep it
-and the board firmware on the FAT boot partition outside regular releases.
-Have the loader read the kernel from the selected system slot and pass the
-selected slot to the initramfs. PID 1 maps A and B to p2 and p3, so a signed slot image can be written to either partition regardless of its ext4 label. Use two independently validated boot
-state records outside the update slots. A torn write must leave an older
-valid record, and a failure to record the attempt must boot the confirmed
-slot. If neither record is usable, enter serial recovery. Keep whole-disk
-write access out of the updater and use exclusive, bounded writes to the
-inactive slot.
+On the Pi 3 B, `hatos-boot` and the board firmware live on the FAT boot
+partition. The selector loads `/boot/Image` from the selected system slot
+and passes the slot to the initramfs. PID 1 maps A and B to p2 and p3, so a
+signed slot image can boot from either partition regardless of its ext4
+label.
+
+Two independently validated boot records live outside the system slots.
+Each update writes the inactive copy and verifies it. The selector consumes a
+trial attempt before entering its kernel. If it cannot record the attempt,
+it selects the confirmed slot. If neither record is usable, use the serial
+console for recovery. The updater writes through bounded inactive-slot
+device nodes.
 
 Raspberry Pi firmware's `tryboot` can select an alternate configuration
 once, with the default returning after reset. The Pi 3 B still needs a way
@@ -130,9 +136,9 @@ The kernel must take over the short hardware timeout early
 and enforce a finite confirmation window. [Pi tryboot](https://www.raspberrypi.com/documentation/computers/raspberry-pi.html#tryboot) · [Pi watchdog settings](https://www.raspberrypi.com/documentation/computers/config_txt.html#kernel_watchdog_timeout) · [U-Boot Pi support](https://docs.u-boot.org/en/latest/board/broadcom/raspberrypi.html)
 
 Start with a separately provisioned card and retain the existing card as
-recovery media. A plausible MBR trial layout uses p1 for the boot selector,
-p2 and p3 for two equal system slots, and p4 for the existing ext4 data
-layout. This repurposes the dedicated swap partition. Measure memory
+recovery media. The `ab1` MBR layout uses p1 for the boot selector, p2 and
+p3 for two equal system slots, and p4 for shared ext4 data. The second system
+slot takes the place of the dedicated swap partition. Measure memory
 behavior and choose the production swap layout before replacing any
 existing card. Preserve `/home`, `/var`, `/usr/local` and `/etc/local` on
 the shared data partition. Either release must be able to open the shared
@@ -304,6 +310,12 @@ corrupted signature are rejected, and that a signed release streamed over SSH
 is written to slot B (the on-card bytes equal the signed image). `update
 trial` then loads slot B; QEMU resets the machine when the selector arms the
 watchdog, and the card falls back to slot A with the trial reported as failed.
+
+A separate QEMU run used the Pi provisioning image, seeded UTC from the
+test host, resolved `updates.openhatos.org` through the guest DHCP resolver,
+and downloaded and staged the signed release `pi3-demo-2` from R2.
+A host readback of all 195,895,296 bytes written to slot B matched the
+release's signed decoded-image SHA-256.
 
 Limits found while testing:
 
