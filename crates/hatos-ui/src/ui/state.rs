@@ -1,5 +1,9 @@
 use crate::render::Renderer;
+use hatos_graphics::accessibility::{
+    AccessibilitySettings, ContrastTheme, step_text_scale_down, step_text_scale_up,
+};
 use iced_widget::text_editor::{Action, Content};
+use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Launcher,
@@ -24,9 +28,10 @@ impl Mode {
     }
 }
 pub struct AppEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon_path: Option<PathBuf>,
     pub pid: Option<String>,
 }
 pub struct Gauge {
@@ -41,6 +46,22 @@ pub struct TerminalView {
     pub status: String,
     pub cursor: Option<(u16, u16)>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusControl {
+    None,
+    LauncherGrid,
+    A11yToggle,
+    A11yTheme,
+    A11yScaleDown,
+    A11yScaleUp,
+    A11yMotion,
+    HomeButton,
+    FilesPath,
+    FilesQuery,
+    NotesEditor,
+    ConsoleTerminal,
+}
+
 pub struct State {
     pub mode: Mode,
     pub app_title: String,
@@ -57,9 +78,21 @@ pub struct State {
     pub selected: usize,
     pub path: String,
     pub query: String,
+    pub accessibility: AccessibilitySettings,
+    pub a11y_panel_open: bool,
+    pub focus_target: FocusControl,
 }
 impl State {
     pub fn new(mode: Mode) -> Self {
+        if cfg!(test) {
+            Self::with_data_dirs(mode, &[])
+        } else {
+            let dirs = hatos_apps::desktop::xdg_data_dirs_from_env();
+            Self::with_data_dirs(mode, &dirs)
+        }
+    }
+
+    pub fn with_data_dirs(mode: Mode, data_dirs: &[PathBuf]) -> Self {
         let role = match mode {
             Mode::Launcher => "launcher",
             Mode::Console => "console",
@@ -69,19 +102,41 @@ impl State {
             Mode::Files => "files",
             Mode::About => "about",
         };
+        let focus_target = match mode {
+            Mode::Launcher => FocusControl::LauncherGrid,
+            Mode::Notes => FocusControl::NotesEditor,
+            Mode::Files => FocusControl::FilesPath,
+            Mode::Console | Mode::Monitor | Mode::Clock | Mode::About => FocusControl::None,
+        };
+        let discovered = if data_dirs.is_empty() {
+            Vec::new()
+        } else {
+            hatos_apps::desktop::discover_applications(data_dirs, "HATOS")
+        };
+        let desktop_entries = if discovered.is_empty() {
+            hatos_apps::desktop::builtin_desktop_entries()
+        } else {
+            discovered
+        };
         Self {
             mode,
             app_title: hatos_apps::find(role)
                 .map_or("Applications", |app| app.name)
                 .into(),
             session_pid: String::new(),
-            entries: hatos_apps::APPS
-                .iter()
-                .map(|app| AppEntry {
-                    id: app.id,
-                    name: app.name,
-                    description: app.description,
-                    pid: None,
+            entries: desktop_entries
+                .into_iter()
+                .map(|app| {
+                    let icon_path = app.icon.as_deref().and_then(|icon_name| {
+                        hatos_apps::desktop::resolve_icon(icon_name, data_dirs, "hicolor")
+                    });
+                    AppEntry {
+                        id: app.id,
+                        name: app.name,
+                        description: app.comment,
+                        icon_path,
+                        pid: None,
+                    }
                 })
                 .collect(),
             readings: Vec::new(),
@@ -99,6 +154,9 @@ impl State {
             selected: 0,
             path: "/".into(),
             query: String::new(),
+            accessibility: AccessibilitySettings::default(),
+            a11y_panel_open: false,
+            focus_target,
         }
     }
 }
@@ -111,7 +169,7 @@ pub enum Direction {
 }
 #[derive(Clone)]
 pub enum Message {
-    Launch(&'static str),
+    Launch(String),
     Select(usize),
     Navigate(Direction),
     Activate,
@@ -120,15 +178,26 @@ pub enum Message {
     PathEdited(String),
     QueryEdited(String),
     Browse,
+    ToggleA11yPanel,
+    CycleTheme,
+    SetTheme(ContrastTheme),
+    ScaleUp,
+    ScaleDown,
+    ToggleReducedMotion,
+    FocusNext,
+    FocusPrev,
+    ActivateFocused,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    Launch(&'static str),
+    Launch(String),
     Home,
     NoteEdited(usize),
     Browse { path: String, query: String },
     ScrollToRow(usize),
+    SaveAccessibility(AccessibilitySettings),
+    FocusWidget(Option<&'static str>),
 }
 pub fn update(state: &mut State, message: Message) -> Effect {
     match message {
@@ -161,7 +230,7 @@ pub fn update(state: &mut State, message: Message) -> Effect {
         Message::Activate => state
             .entries
             .get(state.selected)
-            .map_or(Effect::None, |entry| Effect::Launch(entry.id)),
+            .map_or(Effect::None, |entry| Effect::Launch(entry.id.clone())),
         Message::Home => Effect::Home,
         Message::NoteAction(action) => {
             let edited = action.is_edit();
@@ -194,6 +263,129 @@ pub fn update(state: &mut State, message: Message) -> Effect {
                 }
             }
         }
+        Message::ToggleA11yPanel
+        | Message::CycleTheme
+        | Message::SetTheme(_)
+        | Message::ScaleUp
+        | Message::ScaleDown
+        | Message::ToggleReducedMotion
+        | Message::FocusNext
+        | Message::FocusPrev
+        | Message::ActivateFocused => update_accessibility(state, &message),
+    }
+}
+
+fn update_accessibility(state: &mut State, message: &Message) -> Effect {
+    match message {
+        Message::ToggleA11yPanel => {
+            if state.mode != Mode::Launcher {
+                return Effect::None;
+            }
+            state.a11y_panel_open = !state.a11y_panel_open;
+            if !state.a11y_panel_open
+                && matches!(
+                    state.focus_target,
+                    FocusControl::A11yTheme
+                        | FocusControl::A11yScaleDown
+                        | FocusControl::A11yScaleUp
+                        | FocusControl::A11yMotion
+                )
+            {
+                state.focus_target = FocusControl::A11yToggle;
+            }
+            Effect::None
+        }
+        Message::CycleTheme => {
+            state.accessibility.theme = state.accessibility.theme.next();
+            Effect::SaveAccessibility(state.accessibility)
+        }
+        Message::SetTheme(theme) => {
+            state.accessibility.theme = *theme;
+            Effect::SaveAccessibility(state.accessibility)
+        }
+        Message::ScaleUp => {
+            state.accessibility.text_scale_percent =
+                step_text_scale_up(state.accessibility.text_scale_percent);
+            Effect::SaveAccessibility(state.accessibility)
+        }
+        Message::ScaleDown => {
+            state.accessibility.text_scale_percent =
+                step_text_scale_down(state.accessibility.text_scale_percent);
+            Effect::SaveAccessibility(state.accessibility)
+        }
+        Message::ToggleReducedMotion => {
+            state.accessibility.reduced_motion = !state.accessibility.reduced_motion;
+            Effect::SaveAccessibility(state.accessibility)
+        }
+        Message::FocusNext => step_focus(state, true),
+        Message::FocusPrev => step_focus(state, false),
+        Message::ActivateFocused => activate_focused(state),
+        _ => Effect::None,
+    }
+}
+
+fn focus_ring_order(state: &State) -> &'static [FocusControl] {
+    match state.mode {
+        Mode::Launcher if state.a11y_panel_open => &[
+            FocusControl::LauncherGrid,
+            FocusControl::A11yToggle,
+            FocusControl::A11yTheme,
+            FocusControl::A11yScaleDown,
+            FocusControl::A11yScaleUp,
+            FocusControl::A11yMotion,
+        ],
+        Mode::Launcher => &[FocusControl::LauncherGrid, FocusControl::A11yToggle],
+        Mode::Files => &[
+            FocusControl::FilesPath,
+            FocusControl::FilesQuery,
+            FocusControl::HomeButton,
+        ],
+        Mode::Notes => &[FocusControl::NotesEditor, FocusControl::HomeButton],
+        Mode::Console => &[FocusControl::ConsoleTerminal, FocusControl::HomeButton],
+        Mode::Monitor | Mode::Clock | Mode::About => &[FocusControl::HomeButton],
+    }
+}
+
+fn step_focus(state: &mut State, forward: bool) -> Effect {
+    let order = focus_ring_order(state);
+    let idx = order
+        .iter()
+        .position(|&c| c == state.focus_target)
+        .unwrap_or(0);
+    let next_idx = if forward {
+        (idx + 1) % order.len()
+    } else if idx == 0 {
+        order.len() - 1
+    } else {
+        idx - 1
+    };
+    state.focus_target = order[next_idx];
+    let widget_id = match state.focus_target {
+        FocusControl::FilesPath => Some(super::view::FILES_PATH),
+        FocusControl::FilesQuery => Some(super::view::FILES_QUERY),
+        FocusControl::NotesEditor => Some(super::view::NOTES_EDITOR),
+        _ => None,
+    };
+    Effect::FocusWidget(widget_id)
+}
+
+fn activate_focused(state: &mut State) -> Effect {
+    match state.focus_target {
+        FocusControl::LauncherGrid => state
+            .entries
+            .get(state.selected)
+            .map_or(Effect::None, |entry| Effect::Launch(entry.id.clone())),
+        FocusControl::A11yToggle => update(state, Message::ToggleA11yPanel),
+        FocusControl::A11yTheme => update(state, Message::CycleTheme),
+        FocusControl::A11yScaleDown => update(state, Message::ScaleDown),
+        FocusControl::A11yScaleUp => update(state, Message::ScaleUp),
+        FocusControl::A11yMotion => update(state, Message::ToggleReducedMotion),
+        FocusControl::HomeButton => Effect::Home,
+        FocusControl::None
+        | FocusControl::FilesPath
+        | FocusControl::FilesQuery
+        | FocusControl::NotesEditor
+        | FocusControl::ConsoleTerminal => Effect::None,
     }
 }
 
@@ -227,15 +419,15 @@ mod tests {
     fn activate_launches_selected_entry() {
         let mut state = State::new(Mode::Launcher);
         state.selected = 3;
-        let id = state.entries[3].id;
+        let id = state.entries[3].id.clone();
         assert_eq!(update(&mut state, Message::Activate), Effect::Launch(id));
     }
     #[test]
     fn launch_selects_clicked_tile() {
         let mut state = State::new(Mode::Launcher);
         assert_eq!(
-            update(&mut state, Message::Launch("files")),
-            Effect::Launch("files")
+            update(&mut state, Message::Launch("files".into())),
+            Effect::Launch("files".into())
         );
         assert_eq!(state.entries[state.selected].id, "files");
     }

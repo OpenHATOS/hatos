@@ -103,7 +103,11 @@ Run these in the Console app, a serial shell, or an [SSH session](networking-ssh
 /bin/hatosctl start compositor.service
 /bin/hatosctl isolate multi-user.target
 /bin/hatosctl isolate graphical.target
+/bin/hatosctl update status
 ```
+
+`hatosctl update` manages A/B releases through device nodes and, for `confirm`,
+`trial` and `rollback`, PID 1; see [system updates](system-updates.md).
 
 The client reports state, PID, successful start count, desired activation, and
 an explanation. Operations acknowledge that a change is queued; use `status`
@@ -490,3 +494,10 @@ have a material size cost; matching may be slower without the performance
 features. Separate Cargo invocations prevent `hatos-ff-search` and other guest
 packages from re-enabling those features through feature unification. Both
 kernel build paths check the isolated feature graph before packaging.
+
+With `hatosctl update` (ed25519, SHA-256 and the release code from
+`hatos-release`), a plain `cargo build --release --locked --target
+aarch64-unknown-linux-musl -p hatosctl` produced a 1,249,640-byte binary
+(strip enabled by the release profile). That build did not use the isolated
+no-performance-feature graph described above, so it is not directly comparable
+to the 1,184,040-byte figure.

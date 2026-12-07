@@ -3,8 +3,9 @@
 HATOS runs a bare-metal AArch64 Linux-ABI Rust kernel (`kernel/`, the default
 via `HATOS_KERNEL=rust`) and Rust userspace starting at PID 1, with the pinned
 upstream Linux v7.3.7 submodule (`linux/`) kept untouched as a one-command
-fallback (`HATOS_KERNEL=linux` or `just *-linux`). It targets both QEMU's
-Raspberry Pi 3 B machine and physical Raspberry Pi 3 Model B Rev 1.2 hardware
+fallback (`HATOS_KERNEL=linux` or `just *-linux`). HATOS is a general-purpose
+OS; its first supported board is the Raspberry Pi 3 B. It currently targets
+both QEMU's Raspberry Pi 3 B machine and physical Raspberry Pi 3 Model B Rev 1.2 hardware
 (HDMI Wayland/Iced GUI, USB HID, Ethernet, CYW43438 Wi-Fi, 3.5 mm PWM+DMA
 audio, FAT32 microSD `/data`, and VideoCore IV MMAL 1080p H.264 video decode).
 This wiki describes the implementation in this repository, including its
@@ -27,6 +28,7 @@ current limits.
 | Add or interpret a system reading | [Telemetry](telemetry.md) |
 | Change the kernel or guest image | [Kernel and image build](kernel-build.md) |
 | Check the pinned Linux 7.3.7 arm64 ABI matrix | [Linux ABI reference](linux-abi-reference.md) |
+| Audit packaged POSIX Issue 8 (XCU) utilities | [POSIX utilities inventory](posix-utilities.md) |
 | Review planned dynamic musl & file `mmap` support (D4) | [Dynamic userspace compatibility plan](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) |
 | Create bootable media (`hatos-imager` design & CLI) | [HATOS Imager design](imager-design.md) |
 | Measure or investigate responsiveness | [Performance](performance.md) |

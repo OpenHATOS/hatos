@@ -40,13 +40,32 @@ fn validate_raw_url(raw: &str) -> Result<()> {
 // Recover the selected raw spelling using its trust filter and reset rules, then
 // reproduce its rewrite on the parsed spelling and verify against its result.
 fn validate_config_url(repo: &gix::Repository, name: &str, effective: &gix::Url) -> Result<()> {
+    validate_config_url_key(repo, &format!("remote.{name}.url"), effective)
+}
+
+fn validate_config_push_url(
+    repo: &gix::Repository,
+    name: &str,
+    effective: &gix::Url,
+) -> Result<()> {
+    let push_key = format!("remote.{name}.pushurl");
+    if repo
+        .config_snapshot()
+        .plumbing()
+        .strings_filter(&push_key, gix::config::section::is_trusted)
+        .is_some()
+    {
+        validate_config_url_key(repo, &push_key, effective)
+    } else {
+        validate_config_url(repo, name, effective)
+    }
+}
+
+fn validate_config_url_key(repo: &gix::Repository, key: &str, effective: &gix::Url) -> Result<()> {
     let config = repo.config_snapshot();
     let values = config
         .plumbing()
-        .strings_filter(
-            &format!("remote.{name}.url"),
-            gix::config::section::is_trusted,
-        )
+        .strings_filter(key, gix::config::section::is_trusted)
         .ok_or_else(|| Error::msg("remote has no URL"))?;
     let raw = values
         .iter()
@@ -132,7 +151,7 @@ fn receive(repo: &gix::Repository, name: &str, clone: bool) -> Result<gix::remot
         .sanitized_url_and_version(gix::remote::Direction::Fetch)
         .map_err(|_| Error::msg("invalid remote URL or protocol configuration"))?;
     validate_url(&url)?;
-    let client = crate::net_http::Client::new();
+    let client = crate::net_http::Client::with_protocol(Some(version));
     let transport =
         gix_transport::client::blocking_io::http::connect_http(client.clone(), url, version, false);
     let mut options = gix::remote::ref_map::Options::default();
@@ -534,6 +553,74 @@ mod tests {
                     && matches!(update.kind, RefUpdateKind::NewBranch))
         );
     }
+
+    #[test]
+    fn linked_worktree_remote_add_uses_common_dir_rejects_included_and_tracks_push_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_wt = dir.path().join("main-wt");
+        let linked_wt = dir.path().join("linked-wt");
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(dir.path(), &["init", "main-wt"]);
+        git(&main_wt, &["config", "user.email", "a@b.c"]);
+        git(&main_wt, &["config", "user.name", "Tester"]);
+        std::fs::write(main_wt.join("f.txt"), "hi").unwrap();
+        git(&main_wt, &["add", "f.txt"]);
+        git(&main_wt, &["commit", "-m", "init"]);
+        git(
+            &main_wt,
+            &["worktree", "add", linked_wt.to_str().unwrap(), "-b", "wt"],
+        );
+
+        let wt_repo = gix::open(&linked_wt).unwrap();
+        remote_add(&wt_repo, "origin", "https://example.com/repo.git").unwrap();
+        let common_cfg = std::fs::read_to_string(wt_repo.common_dir().join("config")).unwrap();
+        assert!(common_cfg.contains("[remote \"origin\"]"), "{common_cfg}");
+        assert!(!wt_repo.git_dir().join("config").exists());
+
+        // Included remote is rejected as duplicate just like Git.
+        let inc_path = dir.path().join("included.cfg");
+        std::fs::write(
+            &inc_path,
+            "[remote \"included\"]\n\turl = https://example.com/inc.git\n",
+        )
+        .unwrap();
+        git(
+            &main_wt,
+            &["config", "include.path", inc_path.to_str().unwrap()],
+        );
+        let wt_repo = gix::open(&linked_wt).unwrap();
+        let dup_err = remote_add(&wt_repo, "included", "https://example.com/other.git")
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("already exists"), "{dup_err}");
+
+        // Distinct pushurl is preserved in `remotes`.
+        git(
+            &main_wt,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "https://push.example.com/repo.git",
+            ],
+        );
+        let wt_repo = gix::open(&linked_wt).unwrap();
+        let list = remotes(&wt_repo).unwrap();
+        let origin = list.iter().find(|r| r.name == "origin").unwrap();
+        assert_eq!(origin.url.as_deref(), Some("https://example.com/repo.git"));
+        assert_eq!(
+            origin.push_url.as_deref(),
+            Some("https://push.example.com/repo.git")
+        );
+    }
 }
 
 /// A configured remote. Unsupported URLs are hidden.
@@ -541,6 +628,7 @@ mod tests {
 pub struct Remote {
     pub name: String,
     pub url: Option<String>,
+    pub push_url: Option<String>,
 }
 /// List configured remotes in name order.
 ///
@@ -553,11 +641,22 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
         let remote = repo
             .try_find_remote(name.as_str())
             .ok_or_else(|| Error::msg("unknown remote"))?;
-        let url = match remote {
-            Ok(remote) => remote
-                .url(gix::remote::Direction::Fetch)
-                .filter(|u| validate_url(u).is_ok() && validate_config_url(repo, &name, u).is_ok())
-                .map(|u| u.to_bstring().to_string()),
+        let (url, push_url) = match remote {
+            Ok(remote) => {
+                let fetch = remote
+                    .url(gix::remote::Direction::Fetch)
+                    .filter(|u| {
+                        validate_url(u).is_ok() && validate_config_url(repo, &name, u).is_ok()
+                    })
+                    .map(|u| u.to_bstring().to_string());
+                let push = remote
+                    .url(gix::remote::Direction::Push)
+                    .filter(|u| {
+                        validate_url(u).is_ok() && validate_config_push_url(repo, &name, u).is_ok()
+                    })
+                    .map(|u| u.to_bstring().to_string());
+                (fetch, push)
+            }
             Err(_)
                 if repo
                     .try_find_remote_without_url_rewrite(name.as_str())
@@ -580,11 +679,15 @@ pub fn remotes(repo: &gix::Repository) -> Result<Vec<Remote>> {
                             .is_some_and(|raw| gix::url::parse(raw.as_bstr()).is_err())
                     } =>
             {
-                None
+                (None, None)
             }
             Err(_) => return Err(Error::msg("invalid remote configuration")),
         };
-        result.push(Remote { name, url });
+        result.push(Remote {
+            name,
+            url,
+            push_url,
+        });
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
@@ -601,7 +704,14 @@ pub fn remote_add(repo: &gix::Repository, name: &str, url: &str) -> Result<()> {
         Error::msg("unsupported URL: hgit supports only http:// and https:// remotes")
     })?;
     validate_url(&parsed)?;
-    let path = repo.git_dir().join("config");
+    if repo
+        .remote_names()
+        .iter()
+        .any(|n| n.as_slice() == name.as_bytes())
+    {
+        return Err(Error::msg(format!("remote {name} already exists.")));
+    }
+    let path = repo.common_dir().join("config");
     let mut lock = gix::lock::File::acquire_to_update_resource(
         &path,
         gix::lock::acquire::Fail::Immediately,

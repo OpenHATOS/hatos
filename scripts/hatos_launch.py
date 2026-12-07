@@ -63,6 +63,25 @@ def generation(directory):
     return token
 
 
+def pi_layout():
+    """The Pi card layout from HATOS_PI_LAYOUT: single (default) or ab1 (A/B slots, issue #93)."""
+    layout = os.environ.get("HATOS_PI_LAYOUT", "single")
+    if layout not in ("single", "ab1"):
+        raise ValueError("HATOS_PI_LAYOUT must be single or ab1")
+    return layout
+
+
+def update_key():
+    """The update verification key to provision into an ab1 image, or None."""
+    chosen = os.environ.get("HATOS_UPDATE_KEY")
+    path = Path(chosen) if chosen else BUILD / "update-keys/update.pub"
+    if path.is_file():
+        return path
+    if chosen:
+        raise FileNotFoundError(f"HATOS_UPDATE_KEY {chosen} is not a file")
+    return None
+
+
 def build_image(kernel, image, fd, reset=False, pi=False):
     extra = os.environ.get("HATOS_EXTRA_CMDLINE", "").split()
     if any(arg.partition("=")[0] in FIXTURE_FLAGS for arg in extra):
@@ -83,6 +102,10 @@ def build_image(kernel, image, fd, reset=False, pi=False):
         if requested not in ("hatos", "uartboot"):
             raise ValueError("HATOS_PI_KERNEL8 must be hatos or uartboot")
         pi_variant = "sdroot" if requested == "hatos" else "uartboot"
+        if pi_layout() == "ab1":
+            if requested != "hatos":
+                raise ValueError("HATOS_PI_LAYOUT=ab1 boots hatos-boot; leave HATOS_PI_KERNEL8 unset")
+            pi_variant = "hatos-boot"
     env = {}
     if os.environ.get("HATOS_JOURNAL_FORWARD") and not os.environ.get("HATOS_JOURNAL_TLS_DIR"):
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -95,6 +118,24 @@ def build_image(kernel, image, fd, reset=False, pi=False):
         "--data-layout", "config/data-layout",
     ]
     boot_files = [("Image", binary), ("raspi3b.dtb", dtb), ("generation", directory / "generation")]
+    ab1 = pi_variant == "hatos-boot"
+    if ab1:
+        # The slots carry the kernel as /boot/Image; p1 holds only firmware and hatos-boot.
+        boot_files = [("generation", directory / "generation")]
+        args.extend(("--layout", "ab1", "--slot-kernel", str(binary)))
+        root_key = os.environ.get("HATOS_UPDATE_ROOT_KEY")
+        if root_key:
+            if os.environ.get("HATOS_UPDATE_KEY"):
+                raise ValueError("Set only one of HATOS_UPDATE_ROOT_KEY and HATOS_UPDATE_KEY")
+            args.extend(("--update-root-key", root_key))
+        else:
+            key = update_key()
+            if key is not None:
+                args.extend(("--update-key", str(key)))
+            else:
+                print("HATOS SD: no update key; set HATOS_UPDATE_ROOT_KEY for managed cards "
+                      "or HATOS_UPDATE_KEY for demo cards")
+        run_build(("just", "build-boot"), fd)
     if boot_dir is not None:
         if pi_variant == "uartboot":
             run_build(("just", "build-uartboot"), fd)
@@ -106,7 +147,8 @@ def build_image(kernel, image, fd, reset=False, pi=False):
         run_build(("python3", "scripts/install-pi3-sd.py", "--variant", pi_variant, "--boot-dir",
                    str(staged), "--generation", str(directory / "generation")), fd)
         boot_files.extend((name, boot_dir / name) for name in PI_FIRMWARE)
-        boot_files.extend((name, staged / name) for name in ("kernel8.img", "config.txt", "cmdline.txt"))
+        staged_names = ("kernel8.img", "config.txt") if ab1 else ("kernel8.img", "config.txt", "cmdline.txt")
+        boot_files.extend((name, staged / name) for name in staged_names)
     else:
         boot_files.append(("cmdline.txt", ROOT / "config/cmdline.txt"))
     for name, source in boot_files:

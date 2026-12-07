@@ -26,6 +26,7 @@ pub enum InodeKind {
     Symlink(String),
     CharDev { major: u32, minor: u32 },
     Socket,
+    Fifo,
 }
 
 /// An inode stored inside [`MemFs`].
@@ -49,7 +50,7 @@ impl Inode {
             InodeKind::File(data) => i64::try_from(data.len()).unwrap_or(i64::MAX),
             InodeKind::Symlink(target) => i64::try_from(target.len()).unwrap_or(i64::MAX),
             InodeKind::Dir(entries) => i64::try_from(entries.len()).unwrap_or(0),
-            InodeKind::CharDev { .. } | InodeKind::Socket => 0,
+            InodeKind::CharDev { .. } | InodeKind::Socket | InodeKind::Fifo => 0,
         };
         let rdev = match self.kind {
             InodeKind::CharDev { major, minor } => {
@@ -81,6 +82,7 @@ impl Inode {
             InodeKind::Symlink(_) => d_type::DT_LNK,
             InodeKind::CharDev { .. } => d_type::DT_CHR,
             InodeKind::Socket => d_type::DT_SOCK,
+            InodeKind::Fifo => d_type::DT_FIFO,
         }
     }
 }
@@ -386,6 +388,7 @@ impl MemFs {
             InodeKind::Symlink(_) => NodeKind::Symlink,
             InodeKind::CharDev { .. } => NodeKind::Device,
             InodeKind::Socket => NodeKind::Socket,
+            InodeKind::Fifo => NodeKind::Fifo,
         })
     }
 
@@ -701,6 +704,63 @@ impl MemFs {
         )
     }
 
+    /// Create a named pipe (FIFO) at `normalized`.
+    ///
+    /// # Errors
+    /// Returns `-EEXIST`, `-ENOENT`, or `-ENOTDIR`.
+    pub fn create_fifo(&mut self, normalized: &str, perm: u32) -> Result<InodeId, i64> {
+        let (parent_path, name) = split_parent(normalized).ok_or(-errno::EINVAL)?;
+        let parent_id = self.lookup(parent_path)?;
+        self.insert_child(
+            parent_id,
+            name,
+            file_mode::S_IFIFO | (perm & 0o7777),
+            1,
+            InodeKind::Fifo,
+            false,
+        )
+    }
+
+    /// Create a hard link at `new_norm` referencing the inode at `old_norm`.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT`, `-EEXIST`, `-EPERM` (if target is a directory), or `-ENOTDIR`.
+    pub fn link(
+        &mut self,
+        old_norm: &str,
+        new_norm: &str,
+        follow_symlinks: bool,
+    ) -> Result<InodeId, i64> {
+        let target_id = if follow_symlinks {
+            self.lookup(old_norm)?
+        } else {
+            self.lookup_nofollow(old_norm)?
+        };
+        if matches!(
+            self.inodes.get(&target_id).map(|n| &n.kind),
+            Some(InodeKind::Dir(_))
+        ) {
+            return Err(-errno::EPERM);
+        }
+        let (parent_path, name) = split_parent(new_norm).ok_or(-errno::EEXIST)?;
+        let parent_id = self.lookup(parent_path)?;
+        let parent = self.inodes.get(&parent_id).ok_or(-errno::ENOENT)?;
+        let InodeKind::Dir(entries) = &parent.kind else {
+            return Err(-errno::ENOTDIR);
+        };
+        if entries.contains_key(name) {
+            return Err(-errno::EEXIST);
+        }
+        if let Some(InodeKind::Dir(entries)) = self.inodes.get_mut(&parent_id).map(|p| &mut p.kind)
+        {
+            entries.insert(name.to_string(), target_id);
+        }
+        if let Some(target) = self.inodes.get_mut(&target_id) {
+            target.nlink = target.nlink.saturating_add(1);
+        }
+        Ok(target_id)
+    }
+
     /// Unlink a file, socket, symlink, or empty directory (`rmdir = true`).
     ///
     /// # Errors
@@ -733,8 +793,8 @@ impl MemFs {
             children.remove(name);
         }
         let remove_now = if let Some(inode) = self.inodes.get_mut(&child_id) {
-            inode.nlink = 0;
-            inode.open_count == 0
+            inode.nlink = inode.nlink.saturating_sub(1);
+            inode.nlink == 0 && inode.open_count == 0
         } else {
             false
         };
@@ -1209,5 +1269,34 @@ mod status_flag_tests {
         ordinary.set_status_flags(nonblock | path);
         assert_eq!(ordinary.get(), nonblock);
         assert_eq!(ordinary.fchmod_open_target(), Ok(()));
+    }
+
+    #[test]
+    fn hard_link_and_fifo_work_with_nlink_and_symlink_follow() {
+        let mut fs = MemFs::new(1, 0x0102_1994, Some(4 * 1024 * 1024));
+        fs.mkdir("/dir", 0o755).unwrap();
+        let id = fs.create_file("/dir/a", 0o644, true).unwrap();
+        fs.write_at(id, 0, b"hello").unwrap();
+        fs.create_symlink("/dir/sym", "/dir/a").unwrap();
+
+        // Directory hard links are rejected with EPERM.
+        assert_eq!(fs.link("/dir", "/dir/dirlink", false), Err(-errno::EPERM));
+
+        // Link following symlink links directly to `/dir/a`.
+        let linked = fs.link("/dir/sym", "/dir/b", true).unwrap();
+        assert_eq!(linked, id);
+        assert_eq!(fs.stat(id).unwrap().st_nlink, 2);
+
+        fs.unlink("/dir/a", false).unwrap();
+        assert_eq!(fs.stat(id).unwrap().st_nlink, 1);
+        let mut buf = [0u8; 5];
+        assert_eq!(fs.read_at(id, 0, &mut buf), Ok(5));
+        assert_eq!(&buf, b"hello");
+
+        let fifo = fs.create_fifo("/dir/pipe", 0o600).unwrap();
+        assert_eq!(
+            fs.stat(fifo).unwrap().st_mode & file_mode::S_IFMT,
+            file_mode::S_IFIFO
+        );
     }
 }

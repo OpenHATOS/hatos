@@ -11,7 +11,11 @@ existing process. Super/Windows returns to the launcher without closing it;
 the Apps button does the same. See [launcher and app lifecycle](launcher.md).
 
 Mouse and tablet input supports motion, left click, and wheel scrolling.
-Keyboard input uses a basic US layout. Open Console to start a local Brush
+Keyboard input uses a basic US layout. Open **Accessibility** in the Launcher
+header (or press **F2**) to switch between Dark, Light, High Contrast Dark, and
+High Contrast Light themes, scale UI text up to **200%**, or enable reduced
+motion. Use **Ctrl+Alt+=**, **Ctrl+Alt+-**, and **Ctrl+Alt+0** to zoom the
+display in/out/reset (`1.0x`–`4.0x`). Open Console to start a local Brush
 session on a guest PTY. Type directly at the prompt. The Apps button returns to the launcher.
 
 ```sh

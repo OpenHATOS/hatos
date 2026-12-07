@@ -89,10 +89,11 @@ pub fn run(command: Network, cwd: &std::path::Path) -> Result<()> {
         } => {
             for remote in hatos_git::remotes(&repo)? {
                 if verbose {
-                    let url = remote.url.as_deref().unwrap_or("<unsupported URL hidden>");
+                    let fetch_url = remote.url.as_deref().unwrap_or("<unsupported URL hidden>");
+                    let push_url = remote.push_url.as_deref().unwrap_or(fetch_url);
                     println!(
                         "{}\t{} (fetch)\n{}\t{} (push)",
-                        remote.name, url, remote.name, url
+                        remote.name, fetch_url, remote.name, push_url
                     );
                 } else {
                     println!("{}", remote.name);

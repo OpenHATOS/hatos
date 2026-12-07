@@ -2697,6 +2697,7 @@ dependencies = [
  "hatos-graphics",
  "hatos-otel",
  "hatos-service",
+ "hatos-xdg",
  "memmap2",
  "proptest",
  "rustix 1.1.6",
@@ -2790,6 +2791,7 @@ dependencies = [
  "fatfs",
  "hatos-fsprobe",
  "hatos-mount",
+ "hatos-release",
  "libc",
  "rustix 1.1.6",
  "serde",
@@ -2848,6 +2850,7 @@ dependencies = [
  "hatos-mount",
  "hatos-service",
  "hatos-syslog",
+ "hatos-xdg",
  "libc",
  "proptest",
  "serde_json",
@@ -2923,6 +2926,21 @@ version = "0.1.0"
 dependencies = [
  "hatos-syslog",
  "rustls-rustcrypto",
+ "tempfile",
+]
+
+[[package]]
+name = "hatos-pe"
+version = "0.1.0"
+
+[[package]]
+name = "hatos-release"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -3030,6 +3048,7 @@ dependencies = [
 name = "hatos-shell"
 version = "0.1.0"
 dependencies = [
+ "hatos-xdg",
  "tempfile",
 ]
 
@@ -3039,6 +3058,7 @@ version = "0.1.0"
 dependencies = [
  "hatos-russh",
  "hatos-service",
+ "hatos-xdg",
  "libc",
  "proptest",
  "rand 0.10.4",
@@ -3076,6 +3096,7 @@ dependencies = [
  "hatos-graphics",
  "hatos-otel",
  "hatos-telemetry",
+ "hatos-xdg",
  "iced_core",
  "iced_graphics",
  "iced_renderer",
@@ -3094,13 +3115,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "hatos-win32"
+version = "0.1.0"
+dependencies = [
+ "hatos-pe",
+ "hatos-winsrv",
+ "libc",
+]
+
+[[package]]
+name = "hatos-winsrv"
+version = "0.1.0"
+
+[[package]]
+name = "hatos-xdg"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
+
+[[package]]
 name = "hatosctl"
 version = "0.1.0"
 dependencies = [
+ "hatos-release",
  "hatos-service",
  "regex",
+ "rustls-rustcrypto",
  "serde_json",
+ "sha2",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]

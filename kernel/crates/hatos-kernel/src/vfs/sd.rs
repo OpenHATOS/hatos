@@ -5,8 +5,30 @@ use super::{
     open_flags, synthetic_stat,
 };
 use crate::{drivers::sdhost, sched};
+use core::sync::atomic::{AtomicU8, Ordering};
 use kernel_core::mount::Loc;
 use kernel_core::procfs::{self, MMC_MAJOR, MMC_NAMES};
+use kernel_core::update::{self, Slot};
+
+static RUNNING_SLOT: AtomicU8 = AtomicU8::new(0);
+
+/// Record the running slot from `hatos.root=LABEL=hatos-root-<a|b>`.
+pub(super) fn note_cmdline(cmdline: &str) {
+    let value = match update::running_slot(cmdline) {
+        Some(Slot::A) => 1,
+        Some(Slot::B) => 2,
+        None => 0,
+    };
+    RUNNING_SLOT.store(value, Ordering::Release);
+}
+
+fn running_slot() -> Option<Slot> {
+    match RUNNING_SLOT.load(Ordering::Acquire) {
+        1 => Some(Slot::A),
+        2 => Some(Slot::B),
+        _ => None,
+    }
+}
 
 const DEV_INO_BASE: u64 = 32;
 
@@ -42,14 +64,28 @@ pub(super) fn stat_device(minor: u8) -> Result<Stat, i64> {
 
 pub(super) fn open_device(minor: u8, flags: u32) -> Result<Arc<OpenFile>, i64> {
     stat_device(minor)?;
-    if sched::current_cred().euid != 0 || flags & open_flags::O_ACCMODE != open_flags::O_RDONLY {
+    let euid = sched::current_cred().euid;
+    let writable = flags & open_flags::O_ACCMODE != open_flags::O_RDONLY;
+    if euid != 0 {
         return Err(-errno::EACCES);
     }
     if flags & open_flags::O_DIRECTORY != 0 {
         return Err(-errno::ENOTDIR);
     }
+    // Only the inactive root slot may be opened for writing. The claim also makes
+    // the node exclusive: a mounted slot is EBUSY and a mount fails while it is open.
+    let claim = if writable {
+        update::slot_write_decision(minor, euid, running_slot(), false)?;
+        Some(sdhost::claim_partition(minor)?)
+    } else {
+        None
+    };
     Ok(OpenFile::new(
-        FileObject::SdBlock { minor, offset: 0 },
+        FileObject::SdBlock {
+            minor,
+            offset: 0,
+            claim,
+        },
         flags,
     ))
 }

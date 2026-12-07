@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Monitor
+Comment=Live guest sensors and resources
+Exec=hatos-ui monitor
+Icon=hatos-monitor
+Categories=System;Monitor;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;

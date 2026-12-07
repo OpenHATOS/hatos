@@ -1,5 +1,5 @@
 //! Copy only damaged pixels to the framebuffer; cursor movement never clones a frame.
-use crate::{Buffer, HEIGHT, WIDTH};
+use crate::{Buffer, HEIGHT, WIDTH, magnifier::Magnifier};
 use hatos_graphics::{FRAME_BYTES, Rect, STRIDE};
 use std::{io, os::unix::fs::FileExt};
 use wayland_server::{Resource, protocol::wl_buffer};
@@ -96,10 +96,61 @@ pub fn present(
     }
     let cursor = cursor_rect(pointer);
     if damage.iter().any(|rect| rect.intersects(cursor)) {
-        let mut row = [0u8; 20];
+        draw_cursor(fb, cache, cursor);
+    }
+    Ok(())
+}
+
+/// Present a magnified viewport from `cache` into `fb`, or delegate to `present` at 1.0x.
+///
+/// # Errors
+/// Returns an error when either framebuffer has an invalid length or damage is out of range.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "magnifier viewport coordinates are clamped to 1024x768 display bounds"
+)]
+pub fn present_magnified(
+    fb: &mut [u8],
+    cache: &[u8],
+    damage: &[Rect],
+    pointer: (f64, f64),
+    magnifier: &Magnifier,
+) -> io::Result<()> {
+    if !magnifier.is_active() {
+        return present(fb, cache, damage, pointer);
+    }
+    if fb.len() != FRAME_BYTES || cache.len() != FRAME_BYTES {
+        return Err(io::Error::other("invalid framebuffer/cache length"));
+    }
+    if damage.is_empty() {
+        return Ok(());
+    }
+    let zoom = magnifier.zoom();
+    let inv_zoom_fp = ((65536.0 / zoom).round() as usize).max(1);
+    let left_fp = (magnifier.viewport_x.max(0.0) * 65536.0).round() as usize;
+    let top_fp = (magnifier.viewport_y.max(0.0) * 65536.0).round() as usize;
+    let mut x_map = [0usize; WIDTH];
+    for (dx, slot) in x_map.iter_mut().enumerate() {
+        *slot = ((left_fp + dx * inv_zoom_fp) >> 16).min(WIDTH - 1) * 2;
+    }
+    for dy in 0..HEIGHT {
+        let sy = ((top_fp + dy * inv_zoom_fp) >> 16).min(HEIGHT - 1);
+        let src_row = sy * STRIDE;
+        let dst_row = dy * STRIDE;
+        for (dx, &src_off) in x_map.iter().enumerate() {
+            let s = src_row + src_off;
+            let d = dst_row + dx * 2;
+            fb[d] = cache[s];
+            fb[d + 1] = cache[s + 1];
+        }
+    }
+    let screen_ptr = magnifier.surface_to_screen(pointer);
+    if (0.0..WIDTH as f64).contains(&screen_ptr.0) && (0.0..HEIGHT as f64).contains(&screen_ptr.1) {
+        let cursor = cursor_rect(screen_ptr);
         for y in 0..cursor.height {
             let start = (cursor.y + y) * STRIDE + cursor.x * 2;
-            row[..cursor.width * 2].copy_from_slice(&cache[start..start + cursor.width * 2]);
             for x in 0..=y / 2 {
                 if x >= cursor.width || cursor.y + y >= HEIGHT {
                     continue;
@@ -109,12 +160,31 @@ pub fn present(
                 } else {
                     0xffff
                 };
-                row[x * 2..x * 2 + 2].copy_from_slice(&color.to_le_bytes());
+                fb[start + x * 2..start + x * 2 + 2].copy_from_slice(&color.to_le_bytes());
             }
-            fb[start..start + cursor.width * 2].copy_from_slice(&row[..cursor.width * 2]);
         }
     }
     Ok(())
+}
+
+fn draw_cursor(fb: &mut [u8], cache: &[u8], cursor: Rect) {
+    let mut row = [0u8; 20];
+    for y in 0..cursor.height {
+        let start = (cursor.y + y) * STRIDE + cursor.x * 2;
+        row[..cursor.width * 2].copy_from_slice(&cache[start..start + cursor.width * 2]);
+        for x in 0..=y / 2 {
+            if x >= cursor.width || cursor.y + y >= HEIGHT {
+                continue;
+            }
+            let color: u16 = if x == 0 || x == y / 2 || y == 17 {
+                0
+            } else {
+                0xffff
+            };
+            row[x * 2..x * 2 + 2].copy_from_slice(&color.to_le_bytes());
+        }
+        fb[start..start + cursor.width * 2].copy_from_slice(&row[..cursor.width * 2]);
+    }
 }
 
 #[cfg(test)]
@@ -150,6 +220,27 @@ mod tests {
         assert_eq!(&fb[100 * STRIDE + 200..100 * STRIDE + 202], &[0x33, 0x33]);
         assert_eq!(&fb[FRAME_BYTES - 2..], &[0, 0]);
         assert_eq!(fb.len(), FRAME_BYTES);
+        Ok(())
+    }
+    #[test]
+    fn magnified_present_scales_region_and_draws_cursor_at_mapped_position() -> io::Result<()> {
+        let mut fb = vec![0; FRAME_BYTES];
+        let mut cache = vec![0; FRAME_BYTES];
+        // Mark logical pixel (512, 384) with a distinct color.
+        let target_off = 384 * STRIDE + 512 * 2;
+        cache[target_off..target_off + 2].copy_from_slice(&0x07e0u16.to_le_bytes());
+        let mut mag = Magnifier {
+            zoom_index: 2, // 2.0x
+            ..Magnifier::default()
+        };
+        mag.center_on((512.0, 384.0));
+        present_magnified(&mut fb, &cache, &[Rect::FULL], (512.0, 384.0), &mag)?;
+        let screen_ptr = mag.surface_to_screen((512.0, 384.0));
+        assert!((screen_ptr.0 - 512.0).abs() < 0.01);
+        assert!((screen_ptr.1 - 384.0).abs() < 0.01);
+        // Cursor outline at (512, 384) is black (0x0000), while adjacent magnified pixel (513, 384) is green.
+        let px = 384 * STRIDE + 513 * 2;
+        assert_eq!(&fb[px..px + 2], &0x07e0u16.to_le_bytes());
         Ok(())
     }
     mod negative {

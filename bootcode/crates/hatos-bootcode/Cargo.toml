@@ -1,0 +1,20 @@
+[package]
+name = "hatos-bootcode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Host tooling and the VideoCore IV register map for the HATOS open Raspberry Pi 3 B boot firmware"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+name = "hatos_bootcode"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hatos-bootcode"
+path = "src/main.rs"

@@ -15,7 +15,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just run` | Yes | Starts interactive headless serial shell for the active kernel |
 | `just boot` | No | Starts serial shell using the existing SD image for the active kernel |
 | `just sd-image` / `just sd-image-rust` / `just sd-image-linux` | Yes | Updates the SD image for the selected kernel and preserves the data partition |
-| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR` |
+| `just sd-image-pi` | Yes | Packages a Pi 3 B boot partition using firmware from `HATOS_PI_BOOT_DIR`. `HATOS_PI_LAYOUT=ab1` builds the A/B layout with `hatos-boot` as `kernel8.img` (see [storage](storage.md#the-ab-ab1-layout)) |
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
@@ -28,13 +28,17 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just imager-publish-rpm` | No (uses built RPM) | Mirrors, signs (`kudzu-fedora`), and atomically publishes the RPM to `https://rpm.kerryhatcher.com` (supports `--dry-run`) |
 | `just check-imager-packaging` | Yes (release) | Validates `.desktop`, AppStream `.metainfo.xml`, Polkit/WiX/Info.plist XML, builds `.deb`, and stages AppImage/Flatpak payloads |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
-| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
+| `hatos-image release keygen` / `hatos-image release build ...` | No | Creates the update signing key under `build/update-keys/` and builds a signed release bundle from a slot image; see [system updates](system-updates.md#release-format-and-installer-track-c-host-tested) |
+| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on disposable loop devices in CI, for the single and `ab1` layouts |
+| `just smoke-ab-update` | Yes (`ab1` card) | Boots the real kernel from slot A through `hatos-boot`, rejects a truncated and a badly signed bundle, stages a signed release into slot B over SSH, checks the bytes on the card, then runs a trial that falls back to slot A. Needs an `ab1` image (`HATOS_PI_LAYOUT=ab1 just sd-image-pi`) and `hatos-image release keygen`; takes about 15 minutes |
+| `just smoke-ab1` | Yes (`hatos-boot`) | Builds an `ab1` card image with `hatos-image` and boots slot A, a slot B trial and the rollback through `hatos-boot` in QEMU with a test kernel |
+| `just smoke-ab-update-fixture` | Yes (QEMU) | Build a disposable card and test signed release staging and fallback |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image until a later build or reset retires it |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
-| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`, `diffutils`) compile any C code |
 | `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
@@ -42,6 +46,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
+| `just smoke-posix-utilities` | Yes | Verifies packaged `diffutils` (`diff`, `cmp`), `coreutils --list`, and Brush builtins in Rust-kernel QEMU |
 | `just smoke-audio` | Yes | Verifies `/dev/audio` + `/proc/audio` in QEMU |
 | `just smoke-storage` | Yes | Checks Rust SDHOST block nodes, HATOS card detection, and legacy FAT32/ext2 persistence |
 | `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |
@@ -54,6 +59,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-sdroot-preflight` | Yes | Checks the recovery console after the selected kernel refuses a malformed SD root |
 | `just smoke-sdroot-interchange` | Yes (both kernels) | Checks Rust replay of a Linux-volume revoke and Linux replay of an outstanding Rust commit |
 | `just smoke-rust-sd` | Yes | Checks Rust ext4 writes and persistence across a hard stop, image rebuild, and guest reboot |
+| `just smoke-rust-update-nodes` | Yes | Checks `/dev/watchdog`, inactive-slot writes with running-slot refusal, and `/dev/hatos-bootenv` in a QEMU guest |
 | `just smoke-rust-swap` | Yes | Checks swap paging, remap, fork, and swapoff under memory pressure |
 | `just smoke-forwarding-sdroot` | Yes (Linux) | Checks forwarded SD root preflight and clean teardown before reboot and poweroff |
 | `just smoke-linux-sd` | Yes (Linux) | Checks SDHOST, FAT32, journaled ext4, and active swap on a disposable QEMU HATOS card |
@@ -243,7 +249,7 @@ See [networking and SSH](networking-ssh.md) for remote command syntax.
 Use `/bin/hatosctl status [UNIT]`, `start UNIT`, `stop UNIT`, `restart UNIT`, or
 `isolate TARGET`. Commands queue changes; inspect status for completion.
 Use `/bin/hatosctl logs [UNIT] [OPTIONS]` to read, filter, or follow the current
-boot’s service journal. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
+boot’s service journal. Run `/bin/hatosctl update check` and `/bin/hatosctl update fetch` for signed HTTPS releases, or use `stage [FILE|-]` with a signed local bundle. Use `status`, `trial`, `confirm`, and `rollback` to manage the boot state. See [system updates](system-updates.md). To install an offline-root signing policy, use `/bin/hatosctl update trust FILE`. Run `/bin/hatosctl poweroff` or `/bin/hatosctl reboot` to
 shut down or reboot cleanly. On a physical Pi 3 B, run `/bin/hatosctl play --video
 <path-or-http-url> [--audio <path-or-http-url>] [--fps 30]` to stream Annex-B
 H.264 to `/dev/video0` in sync with 48 kHz stereo PCM on `/dev/audio`.

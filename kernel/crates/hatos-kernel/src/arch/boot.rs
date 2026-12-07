@@ -218,6 +218,8 @@ secondary_entry:
     orr     x1, x1, #(1 << 0)       /* M: MMU enable */
     orr     x1, x1, #(1 << 2)       /* C: D-cache enable */
     orr     x1, x1, #(1 << 12)      /* I: I-cache enable */
+    orr     x1, x1, #(1 << 15)      /* UCT: allow EL0 CTR_EL0 reads */
+    orr     x1, x1, #(1 << 26)      /* UCI: allow EL0 DC CVAU / IC IVAU */
     bic     x1, x1, #(1 << 1)       /* A: disable strict alignment fault */
     bic     x1, x1, #(1 << 25)      /* EE: little-endian EL1 */
     bic     x1, x1, #(1 << 24)      /* E0E: little-endian EL0 */

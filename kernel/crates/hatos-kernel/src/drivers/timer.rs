@@ -56,6 +56,7 @@ pub fn handle_tick(cpu_id: usize) {
     arch::smp::cpu(cpu_id)
         .timer_ticks
         .fetch_add(1, Ordering::Relaxed);
+    drivers::watchdog::tick(cpu_id);
 }
 
 /// Raw monotonic counter ticks elapsed since [`init_global`].

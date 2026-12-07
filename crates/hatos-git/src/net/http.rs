@@ -73,13 +73,22 @@ fn tls_error(error: &rustls::Error) -> TransportError {
 pub(crate) struct Client {
     agent: ureq::Agent,
     last_error: Arc<std::sync::Mutex<Option<TransportError>>>,
+    protocol: Option<gix::protocol::transport::Protocol>,
+    body_idle_timeout: Duration,
 }
 impl Client {
+    const DEFAULT_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
     pub(crate) fn new() -> Self {
+        Self::with_protocol(None)
+    }
+    pub(crate) fn with_protocol(protocol: Option<gix::protocol::transport::Protocol>) -> Self {
         Self::with_tls(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
                 .build(),
+            protocol,
+            Self::DEFAULT_BODY_IDLE_TIMEOUT,
         )
     }
     #[cfg(test)]
@@ -90,9 +99,25 @@ impl Client {
                 .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
                 .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
                 .build(),
+            None,
+            Self::DEFAULT_BODY_IDLE_TIMEOUT,
         )
     }
-    fn with_tls(tls: ureq::tls::TlsConfig) -> Self {
+    #[cfg(test)]
+    fn with_body_idle_timeout(timeout: Duration) -> Self {
+        Self::with_tls(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+                .build(),
+            None,
+            timeout,
+        )
+    }
+    fn with_tls(
+        tls: ureq::tls::TlsConfig,
+        protocol: Option<gix::protocol::transport::Protocol>,
+        body_idle_timeout: Duration,
+    ) -> Self {
         let config = ureq::Agent::config_builder()
             .tls_config(tls)
             .http_status_as_error(false)
@@ -110,6 +135,8 @@ impl Client {
         Self {
             agent: config.into(),
             last_error: Arc::new(std::sync::Mutex::new(None)),
+            protocol,
+            body_idle_timeout,
         }
     }
     pub(crate) fn last_error(&self) -> Option<TransportError> {
@@ -126,6 +153,8 @@ impl Client {
         let (pw, mut pr) = pipe::unidirectional(0);
         let agent = self.agent.clone();
         let last_error = Arc::clone(&self.last_error);
+        let protocol = self.protocol;
+        let body_idle_timeout = self.body_idle_timeout;
         let url = url.to_owned();
         std::thread::spawn(move || {
             let mut data = Vec::new();
@@ -135,10 +164,20 @@ impl Client {
             let mut request = ureq::http::Request::builder()
                 .method(if post { "POST" } else { "GET" })
                 .uri(&url);
-            for h in headers {
+            let mut saw_git_protocol = false;
+            for h in normalize_protocol_headers(headers, protocol) {
                 if let Some((name, value)) = h.split_once(':') {
+                    if name.trim().eq_ignore_ascii_case("git-protocol") {
+                        saw_git_protocol = true;
+                    }
                     request = request.header(name.trim(), value.trim());
                 }
+            }
+            if !post
+                && !saw_git_protocol
+                && protocol == Some(gix::protocol::transport::Protocol::V1)
+            {
+                request = request.header("Git-Protocol", "version=1");
             }
             let result = match request.body(data) {
                 Ok(request) => agent.run(request),
@@ -154,7 +193,7 @@ impl Client {
                 }
             });
             match result {
-                Ok(mut response) => {
+                Ok(response) => {
                     let mut hw = hw;
                     for (name, value) in response.headers() {
                         if writeln!(hw, "{}: {}", name, value.to_str().unwrap_or("")).is_err() {
@@ -162,9 +201,12 @@ impl Client {
                         }
                     }
                     drop(hw);
-                    let mut bw = bw;
-                    if let Err(e) = io::copy(&mut response.body_mut().as_reader(), &mut bw) {
-                        let _ = bw.channel.send(Err(e));
+                    let bw = bw;
+                    let reader = response.into_body().into_reader();
+                    if let Err(err) = pump_body_with_timeout(reader, bw, body_idle_timeout)
+                        && let Ok(mut last) = last_error.lock()
+                    {
+                        *last = Some(err);
                     }
                 }
                 Err(e) => {
@@ -183,6 +225,81 @@ impl Client {
             }
         });
         (if post { Some(pw) } else { None }, hr, br)
+    }
+}
+
+fn normalize_protocol_headers(
+    headers: Vec<String>,
+    protocol: Option<gix::protocol::transport::Protocol>,
+) -> Vec<String> {
+    use gix::protocol::transport::Protocol;
+    headers
+        .into_iter()
+        .filter_map(|h| {
+            let Some((name, value)) = h.split_once(':') else {
+                return Some(h);
+            };
+            if !name.trim().eq_ignore_ascii_case("git-protocol") {
+                return Some(h);
+            }
+            let trimmed = value.trim();
+            if trimmed == "version=0" || protocol == Some(Protocol::V0) {
+                return None;
+            }
+            Some(h)
+        })
+        .collect()
+}
+
+fn pump_body_with_timeout<R: Read + Send + 'static>(
+    mut reader: R,
+    mut bw: Writer,
+    idle_timeout: Duration,
+) -> Result<(), TransportError> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    break;
+                }
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    loop {
+        match rx.recv_timeout(idle_timeout) {
+            Ok(Ok(chunk)) if chunk.is_empty() => return Ok(()),
+            Ok(Ok(chunk)) => {
+                if bw.write_all(&chunk).is_err() {
+                    return Ok(());
+                }
+            }
+            Ok(Err(e)) => {
+                let kind = e.kind();
+                let _ = bw.channel.send(Err(e));
+                return Err(TransportError::Connect(kind));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = bw.channel.send(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    TransportError::Timeout,
+                )));
+                return Err(TransportError::Timeout);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
     }
 }
 impl Http for Client {
@@ -470,6 +587,109 @@ mod tests {
             .unwrap();
         let err = response.headers.fill_buf().unwrap_err().to_string();
         assert!(err.contains("expired"), "{err}");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn protocol_v0_omits_header_and_v1_sends_version_1() {
+        use gix::protocol::transport::Protocol;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let mut socket = accept_bounded(&listener);
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                captured.push(String::from_utf8_lossy(&req).into_owned());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+            }
+            captured
+        });
+        let url = format!("http://127.0.0.1:{}/info/refs", addr.port());
+        let mut r0 = Client::with_protocol(Some(Protocol::V0))
+            .get(&url, "", ["Git-Protocol: version=0"])
+            .unwrap();
+        let mut hdr = String::new();
+        r0.headers.read_to_string(&mut hdr).unwrap();
+        let mut body = String::new();
+        r0.body.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "ok");
+
+        let mut r1 = Client::with_protocol(Some(Protocol::V1))
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        hdr.clear();
+        r1.headers.read_to_string(&mut hdr).unwrap();
+        body.clear();
+        r1.body.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "ok");
+
+        let reqs = worker.join().unwrap();
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("git-protocol:"),
+            "v0 should omit Git-Protocol header: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("git-protocol: version=1"),
+            "v1 should send Git-Protocol: version=1: {}",
+            reqs[1]
+        );
+    }
+
+    #[test]
+    fn stalled_body_times_out_on_inactivity_and_drop_cancels_promptly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Connection 1: send headers + partial body, then stall longer than idle timeout.
+            let mut s1 = accept_bounded(&listener);
+            let mut req = [0u8; 512];
+            let _ = s1.read(&mut req);
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi");
+            std::thread::sleep(Duration::from_millis(500));
+            drop(s1);
+
+            // Connection 2: consumer drops reader after headers/first bytes.
+            let mut s2 = accept_bounded(&listener);
+            let _ = s2.read(&mut req);
+            let _ = s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhi");
+            let _ = done_tx.send(());
+            std::thread::sleep(Duration::from_millis(200));
+        });
+
+        let url = format!("http://127.0.0.1:{}/pack", addr.port());
+        let mut r1 = Client::with_body_idle_timeout(Duration::from_millis(120))
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        let mut hdr = String::new();
+        r1.headers.read_to_string(&mut hdr).unwrap();
+        let mut buf = Vec::new();
+        let err = r1.body.read_to_end(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+
+        let mut r2 = Client::with_body_idle_timeout(Duration::from_secs(5))
+            .get(&url, "", std::iter::empty::<&str>())
+            .unwrap();
+        hdr.clear();
+        r2.headers.read_to_string(&mut hdr).unwrap();
+        drop(r2.body);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         worker.join().unwrap();
     }
 }

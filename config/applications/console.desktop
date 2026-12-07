@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Console
+Comment=Run guest shell commands
+Exec=hatos-ui console
+Icon=hatos-console
+Categories=System;TerminalEmulator;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;
