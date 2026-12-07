@@ -237,6 +237,9 @@ fn sys_brk(addr: u64) -> i64 {
 }
 
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if let Err(e) = kernel_core::pmap::validate_mmap_stack_flags(flags) {
+        return e;
+    }
     let fixed = (flags & map_flags::FIXED) != 0;
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
