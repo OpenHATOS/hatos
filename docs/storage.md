@@ -120,7 +120,7 @@ notice when there is none. The root partitions cannot hold that path because
 reset only, so an existing card keeps the key it has.
 
 The `hatos-image build` command takes the same switches directly:
-`--layout ab1 --slot-kernel PATH [--update-key PATH]`, with `kernel8.img` and
+`--layout ab1 --slot-kernel PATH [--update-key PATH | --update-root-key PATH]`, with `kernel8.img` and
 `generation` among the `--boot` inputs.
 
 ### Provision a new A/B card

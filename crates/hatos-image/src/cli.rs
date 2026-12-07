@@ -22,7 +22,7 @@ use crate::{
 /// The usage text.
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
-      [--layout single|ab1 [--slot-kernel P] [--update-key P]]
+      [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -30,6 +30,7 @@ pub const USAGE: &str = "usage:
   hatos-image flash --image P --device P --token TOKEN [--initial-fingerprint SPEC] [--state-dir DIR]
   hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
   hatos-image recover-card --image P --device P --token TOKEN [--state-dir DIR]
+  hatos-image release trust-policy --key P --epoch N --expires-unix N (--release-key P|--revoke) --out P
   hatos-image release channel --bundle P --key P --out P --expires-unix N
   hatos-image release keygen [--out-dir DIR] [--name NAME]
   hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw]
@@ -37,7 +38,7 @@ pub const USAGE: &str = "usage:
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 26] = [
+const VALUE_OPTIONS: [&str; 29] = [
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -54,6 +55,7 @@ const VALUE_OPTIONS: [&str; 26] = [
     "--layout",
     "--slot-kernel",
     "--update-key",
+    "--update-root-key",
     // HATOS: options of `release keygen|build` (see release_cmd.rs).
     "--out-dir",
     "--name",
@@ -65,6 +67,8 @@ const VALUE_OPTIONS: [&str; 26] = [
     "--min-slot-size",
     "--bundle",
     "--expires-unix",
+    "--epoch",
+    "--release-key",
 ];
 
 /// Command-line arguments, read in one pass: each option is paired with its
@@ -234,6 +238,7 @@ fn cmd_build(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Re
     }
     build.slot_kernel = args.value_os("--slot-kernel")?.map(PathBuf::from);
     build.update_key = args.value_os("--update-key")?.map(PathBuf::from);
+    build.update_root_key = args.value_os("--update-root-key")?.map(PathBuf::from);
     args.finish()?;
     let parts = layout_of(build.layout, IMAGE_BYTES)?;
     let mut warnings = Vec::new();

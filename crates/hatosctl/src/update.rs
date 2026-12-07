@@ -23,8 +23,7 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str =
-    "usage: hatosctl update status | check | fetch | stage [FILE|-] | trial | confirm | rollback";
+const USAGE: &str = "usage: hatosctl update status | check | fetch | trust FILE | stage [FILE|-] | trial | confirm | rollback";
 
 struct Live<'a> {
     paths: &'a Paths,
@@ -58,6 +57,24 @@ impl Host for Live<'_> {
     }
     fn lock(&mut self) -> io::Result<Box<dyn Any>> {
         self.paths.lock()
+    }
+    fn recheck_release_key(&mut self, expected: &VerifyingKey) -> Result<(), Error> {
+        if self.paths.trusted_key()? == *expected {
+            return Ok(());
+        }
+        Err(Error::Refused(
+            "release key changed while preparing the update".into(),
+        ))
+    }
+    fn recheck_staged_key(&mut self, expected: Option<&str>) -> Result<(), Error> {
+        if let Some(key) = self.paths.managed_key()?
+            && expected != Some(&hatos_release::hex::encode(&key.to_bytes()))
+        {
+            return Err(Error::Refused(
+                "staged slot was not signed by the current release key".into(),
+            ));
+        }
+        Ok(())
     }
     fn unready_units(&mut self) -> Result<Vec<String>, Error> {
         let units = self.query("status")?.units;
@@ -102,6 +119,15 @@ pub fn run_system(
         timeout,
     };
     match args {
+        [verb, file] if verb == "trust" => {
+            let mut document = Vec::new();
+            File::open(file)?
+                .take(hatos_release::trust::MAX_POLICY + 1)
+                .read_to_end(&mut document)?;
+            let installed = paths.install_policy(&document)?;
+            writeln!(out, "installed signing policy epoch {}", installed.epoch)?;
+            return Ok(());
+        }
         [verb] if verb == "check" || verb == "fetch" => {
             let data = paths
                 .lock
@@ -357,6 +383,36 @@ mod tests {
             let err = run_args(&card, card.dir.path(), args, None).unwrap_err();
             assert!(err.to_string().contains("usage"), "{err}");
         }
+    }
+
+    #[test]
+    fn a_rotated_release_key_invalidates_an_unbooted_staged_slot() {
+        let card = card("a", "a");
+        let root = hatos_release::SigningKey::from_bytes(&[1; 32]);
+        let next = hatos_release::SigningKey::from_bytes(&[2; 32]);
+        std::fs::write(
+            card.dir.path().join("root.pub"),
+            hex::encode(&root.verifying_key().to_bytes()),
+        )
+        .unwrap();
+        for (epoch, release_key) in [(1, card.key.verifying_key()), (2, next.verifying_key())] {
+            let policy = hatos_release::trust::Policy {
+                epoch,
+                expires_unix: u64::MAX,
+                release_key: Some(hex::encode(&release_key.to_bytes())),
+            };
+            card.paths
+                .install_policy(&policy.sign(&root, 0).unwrap())
+                .unwrap();
+            if epoch == 1 {
+                let file = release(&card, "before-rotation.hrel", false);
+                run_args(&card, card.dir.path(), &["stage", &file], None).unwrap();
+            }
+        }
+        let before = std::fs::read(&card.paths.bootenv).unwrap();
+        let error = run_args(&card, card.dir.path(), &["trial"], None).unwrap_err();
+        assert!(error.to_string().contains("current release key"), "{error}");
+        assert_eq!(std::fs::read(&card.paths.bootenv).unwrap(), before);
     }
 
     #[test]

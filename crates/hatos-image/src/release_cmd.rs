@@ -15,6 +15,7 @@ use hatos_release::{
     bundle::{BuildParams, Manifest, build_bundle, parse_signing_key},
     channel::Channel,
     hex,
+    trust::{Policy, now_unix},
     update::verify_bundle,
 };
 use sha2::{Digest, Sha256};
@@ -31,9 +32,10 @@ pub(crate) fn run(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
         Some("keygen") => keygen(args, out),
         Some("build") => build(args, out),
         Some("channel") => channel(args, out),
+        Some("trust-policy") => trust_policy(args, out),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "release needs keygen, build, or channel",
+            "release needs keygen, build, channel or trust-policy",
         )),
     }
 }
@@ -118,6 +120,40 @@ fn channel(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     output.write_all(&signed)?;
     output.sync_all()?;
     writeln!(out, "{}", channel.object_path())
+}
+
+fn trust_policy(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
+    let root = args.required("--key")?;
+    let dest = args.required("--out")?;
+    let epoch = number(&mut args, "--epoch")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--epoch is required"))?;
+    let expires_unix = number(&mut args, "--expires-unix")?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--expires-unix is required"))?;
+    let revoke = args.flag("--revoke");
+    let release_key = match (args.value_os("--release-key")?, revoke) {
+        (Some(path), false) => Some(fs::read_to_string(path)?.trim().to_owned()),
+        (None, true) => None,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "use either --release-key PUBLIC_KEY or --revoke",
+            ));
+        }
+    };
+    args.finish()?;
+    let root = parse_signing_key(&fs::read_to_string(root)?).map_err(io::Error::other)?;
+    let policy = Policy {
+        epoch,
+        expires_unix,
+        release_key,
+    };
+    let document = policy
+        .sign(&root, now_unix().map_err(io::Error::other)?)
+        .map_err(io::Error::other)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    file.write_all(&document)?;
+    file.sync_all()?;
+    writeln!(out, "signed trust policy epoch {epoch}")
 }
 
 fn number(args: &mut Args, flag: &str) -> io::Result<Option<u64>> {

@@ -15,8 +15,10 @@ pub mod device;
 pub mod env;
 pub mod error;
 pub mod hex;
+mod signed_json;
 pub mod state;
 pub mod system;
+pub mod trust;
 pub mod update;
 
 pub use ed25519_dalek::{SigningKey, VerifyingKey};
