@@ -678,7 +678,9 @@ Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
 space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
 Currently, the Rust kernel runs static AArch64 ELF64 binaries only (`PT_INTERP`
-is ignored) and supports `mmap` only for anonymous memory and `/dev/fb0`
+is ignored) and supports `mmap` only for anonymous memory (honoring address hints,
+page-aligned `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, and `USER_VA_LIMIT`, with
+`/proc/self/maps` and `/proc/<pid>/maps` exposed for the owner) and `/dev/fb0`
 ([#47](https://github.com/kerryhatcher/hatos/issues/47)); dynamic musl
 userspace and regular-file `mmap` are planned in
 [Plan D4](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md)

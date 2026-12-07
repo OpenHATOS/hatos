@@ -11,11 +11,12 @@ use crate::{
     },
     mm,
 };
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use kernel_core::{
-    abi::{auxv, errno, mremap, prot},
+    abi::{auxv, errno, map_flags, mremap, prot},
     elf::{self, ElfError, ElfImage},
     frame::PAGE_SIZE,
+    pmap::{MmapError, MmapPlacement, format_proc_maps, place_mmap_range},
     swap::Slot,
 };
 
@@ -651,32 +652,71 @@ impl VmSpace {
     }
 
     /// Allocate and map an anonymous `mmap` region.
+    ///
+    /// # Errors
+    /// `-EINVAL` for invalid length or unaligned `MAP_FIXED*` address, `-EEXIST` for
+    /// `MAP_FIXED_NOREPLACE` overlap, or `-ENOMEM` when no vacant range fits.
     pub fn mmap_anon(
         &mut self,
         addr_hint: u64,
         len: u64,
         prot_bits: u64,
-        fixed: bool,
-    ) -> Option<u64> {
-        let aligned_len = len.max(1).checked_next_multiple_of(PAGE_SIZE as u64)?;
-        let flags = prot_to_flags(prot_bits);
-        let base = if fixed && addr_hint != 0 {
-            align_down(addr_hint)
+        flags: u64,
+    ) -> Result<u64, i64> {
+        let placement = if (flags & map_flags::FIXED_NOREPLACE) != 0 {
+            MmapPlacement::FixedNoReplace
+        } else if (flags & map_flags::FIXED) != 0 {
+            MmapPlacement::Fixed
         } else {
-            self.find_vacant(self.mmap_cursor, aligned_len)?
+            MmapPlacement::Free { hint: addr_hint }
         };
-        let end = base.checked_add(aligned_len)?;
-        if end > crate::arch::uaccess::USER_VA_LIMIT {
-            return None;
-        }
-        if fixed {
+        let (base, end) = place_mmap_range(
+            addr_hint,
+            len,
+            PAGE_SIZE as u64,
+            crate::arch::uaccess::USER_VA_LIMIT,
+            placement,
+            |s, e| self.pages.range(s..e).next().is_some(),
+            |aligned| {
+                self.find_vacant(self.mmap_cursor, aligned)
+                    .or_else(|| self.find_vacant(MMAP_BASE, aligned))
+            },
+        )
+        .map_err(|err| match err {
+            MmapError::Invalid => -errno::EINVAL,
+            MmapError::Exists => -errno::EEXIST,
+            MmapError::NoMem => -errno::ENOMEM,
+        })?;
+        let map_flags_hw = prot_to_flags(prot_bits);
+        if matches!(placement, MmapPlacement::Fixed) {
             self.unmap_range(base, end);
         }
-        self.reserve_zeroed_range(base, end, flags);
-        if !fixed || addr_hint == 0 {
-            self.mmap_cursor = end;
+        self.reserve_zeroed_range(base, end, map_flags_hw);
+        if matches!(placement, MmapPlacement::Free { .. }) && base >= self.mmap_cursor {
+            self.mmap_cursor = if end >= crate::arch::uaccess::USER_VA_LIMIT {
+                MMAP_BASE
+            } else {
+                end
+            };
         }
-        Some(base)
+        Ok(base)
+    }
+
+    /// Format this address space's mapped pages in Linux `/proc/<pid>/maps` format.
+    #[must_use]
+    pub fn format_maps(&self) -> String {
+        let mut out = String::new();
+        let _ = format_proc_maps(
+            &mut out,
+            self.pages.iter().map(|(&va, page)| {
+                let read = page.flags.contains(MapFlags::READ);
+                let write = page.flags.contains(MapFlags::WRITE);
+                let execute = page.flags.contains(MapFlags::EXEC);
+                (va, read, write, execute, false)
+            }),
+            PAGE_SIZE as u64,
+        );
+        out
     }
 
     /// Map a contiguous physical device/framebuffer range (`owned = false`) into user space.

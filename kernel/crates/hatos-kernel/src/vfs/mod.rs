@@ -850,11 +850,25 @@ fn hold_open(mut file: Arc<OpenFile>, path: PathRef) -> Arc<OpenFile> {
 }
 
 fn is_live_device(fs: FsId, sub: &str) -> bool {
-    (fs == PROC_FS && matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video"))
+    (fs == PROC_FS
+        && (matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video")
+            || proc::is_owner_maps(sub)))
         || (fs == DEV_FS && sub == "/video0")
 }
 
 fn open_live_device(fs: FsId, sub: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if fs == PROC_FS && proc::is_owner_maps(sub) {
+        let data = sched::current_vm().map_or_default(|vm| vm.lock().format_maps().into_bytes());
+        let stat = synthetic_stat(27, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
     if fs == PROC_FS && sub == "/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
@@ -1108,6 +1122,10 @@ fn mount_table_stat(len: usize) -> Stat {
 }
 
 fn stat_live_proc(sub: &str) -> Result<Stat, i64> {
+    if proc::is_owner_maps(sub) {
+        let len = sched::current_vm().map_or(0, |vm| vm.lock().format_maps().len());
+        return Ok(synthetic_stat(27, 3, file_mode::S_IFREG | 0o444, len));
+    }
     if sub == "/self/stat" {
         let data = sched::current_proc_stat();
         return Ok(synthetic_stat(

@@ -210,6 +210,7 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+    pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }
 
 /// `mremap` flags.

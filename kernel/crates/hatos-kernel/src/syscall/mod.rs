@@ -213,8 +213,8 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
     if (flags & map_flags::ANONYMOUS) != 0 {
         return vm
             .lock()
-            .mmap_anon(addr, len, prot, fixed)
-            .map_or(-errno::ENOMEM, u64::cast_signed);
+            .mmap_anon(addr, len, prot, flags)
+            .map_or_else(|e| e, u64::cast_signed);
     }
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
