@@ -181,6 +181,12 @@ include:
   `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
   and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
   (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`).
+- **Hard links, FIFOs, `truncate`, `fchdir`, and `fstatfs`
+  ([#81](https://github.com/OpenHATOS/hatos/issues/81)):**
+  `linkat` (with `AT_SYMLINK_FOLLOW` and `-EPERM` on directories/FAT32),
+  `mknodat` (`S_IFIFO` named pipes on tmpfs/ext2/ext4 with POSIX
+  `O_RDONLY`/`O_WRONLY`/`O_NONBLOCK` open rendezvous), `truncate`, `fchdir`,
+  and `fstatfs` are implemented.
 
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die

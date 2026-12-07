@@ -63,17 +63,23 @@ pub mod nr {
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
+    pub const MKNODAT: u64 = 33;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
+    pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
     pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
     pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
+    pub const FSTATFS: u64 = 44;
+    pub const TRUNCATE: u64 = 45;
     pub const FTRUNCATE: u64 = 46;
+    pub const FALLOCATE: u64 = 47;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
+    pub const FCHDIR: u64 = 50;
     pub const CHROOT: u64 = 51;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
@@ -233,6 +239,7 @@ pub mod mremap {
 pub mod open_flags {
     pub const AT_FDCWD: i32 = -100;
     pub const AT_REMOVEDIR: u32 = 0x200;
+    pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
     pub const O_ACCMODE: u32 = 0x3;
     pub const O_RDONLY: u32 = 0;
     pub const O_WRONLY: u32 = 1;
