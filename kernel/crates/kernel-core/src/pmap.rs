@@ -334,3 +334,28 @@ mod stack_tests {
         );
     }
 }
+
+/// `SCTLR_EL1.UCT` (bit 15): allow EL0 reads of `CTR_EL0` (needed for `__clear_cache`).
+pub const SCTLR_EL1_UCT: u64 = 1 << 15;
+/// `SCTLR_EL1.UCI` (bit 26): allow EL0 `DC CVAU` / `IC IVAU` cache maintenance instructions.
+pub const SCTLR_EL1_UCI: u64 = 1 << 26;
+
+/// Return `true` when `mprotect` / `mremap` must clean D-cache to `PoU` and invalidate I-cache.
+#[must_use]
+pub const fn needs_icache_sync(now_exec: bool, is_resident: bool) -> bool {
+    now_exec && is_resident
+}
+
+#[cfg(test)]
+mod icache_tests {
+    use super::*;
+
+    #[test]
+    fn sctlr_el0_cache_bits_and_icache_predicate() {
+        assert_eq!(SCTLR_EL1_UCT, 1 << 15);
+        assert_eq!(SCTLR_EL1_UCI, 1 << 26);
+        assert!(needs_icache_sync(true, true));
+        assert!(!needs_icache_sync(true, false));
+        assert!(!needs_icache_sync(false, true));
+    }
+}
