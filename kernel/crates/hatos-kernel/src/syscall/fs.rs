@@ -278,6 +278,112 @@ pub fn sys_pwrite64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
     }
 }
 
+fn read_iovec_entry(iov_va: u64, idx: usize) -> Result<IoVec, i64> {
+    let entry_va = iov_va.saturating_add((idx * core::mem::size_of::<IoVec>()) as u64);
+    let raw = uaccess::read_user_bytes::<16>(entry_va).map_err(|_| -errno::EFAULT)?;
+    Ok(IoVec {
+        base: u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default()),
+        len: u64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()),
+    })
+}
+
+pub fn sys_preadv(fd: u64, iov_va: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let mut offset = match kernel_core::abi::validate_preadv_offset(pos_l, pos_h) {
+        Ok(off) => off,
+        Err(e) => return e,
+    };
+    let count = usize::try_from(iovcnt).unwrap_or(0).min(1024);
+    let mut total = 0i64;
+    for idx in 0..count {
+        let iov = match read_iovec_entry(iov_va, idx) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if iov.len == 0 {
+            continue;
+        }
+        let n = sys_pread64(fd, iov.base, iov.len, offset);
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        let n_u64 = n.cast_unsigned();
+        total = total.saturating_add(n);
+        offset = offset.saturating_add(n_u64);
+        if n_u64 < iov.len {
+            break;
+        }
+    }
+    total
+}
+
+pub fn sys_pwritev(fd: u64, iov_va: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let mut offset = match kernel_core::abi::validate_preadv_offset(pos_l, pos_h) {
+        Ok(off) => off,
+        Err(e) => return e,
+    };
+    let count = usize::try_from(iovcnt).unwrap_or(0).min(1024);
+    let mut total = 0i64;
+    for idx in 0..count {
+        let iov = match read_iovec_entry(iov_va, idx) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if iov.len == 0 {
+            continue;
+        }
+        let n = sys_pwrite64(fd, iov.base, iov.len, offset);
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        let n_u64 = n.cast_unsigned();
+        total = total.saturating_add(n);
+        offset = offset.saturating_add(n_u64);
+        if n_u64 < iov.len {
+            break;
+        }
+    }
+    total
+}
+
+pub fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    let mode_u32 = u32::try_from(mode).unwrap_or(u32::MAX);
+    let end = match kernel_core::abi::validate_fallocate(
+        mode_u32,
+        offset.cast_signed(),
+        len.cast_signed(),
+    ) {
+        Ok(end) => end,
+        Err(e) => return e,
+    };
+    let acc = entry.file.status_flags.lock().get() & open_flags::O_ACCMODE;
+    if acc != open_flags::O_WRONLY && acc != open_flags::O_RDWR {
+        return -errno::EBADF;
+    }
+    let Ok(st) = vfs::fstat_file(&entry.file) else {
+        return -errno::EBADF;
+    };
+    if (st.st_mode & kernel_core::abi::file_mode::S_IFMT) != kernel_core::abi::file_mode::S_IFREG {
+        return -errno::EOPNOTSUPP;
+    }
+    let cur_size = u64::try_from(st.st_size).unwrap_or(0);
+    if end <= cur_size {
+        return 0;
+    }
+    let Ok(end_usize) = usize::try_from(end) else {
+        return -errno::EFBIG;
+    };
+    vfs::ftruncate_file(&entry.file, end_usize).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
