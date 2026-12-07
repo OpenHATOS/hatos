@@ -13,7 +13,12 @@ source "$root/scripts/guest-tools.sh"
 install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 HATOS_BUILD_COMMIT=$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
 export HATOS_BUILD_COMMIT
-cargo build --locked --release --target aarch64-unknown-linux-musl --workspace --exclude hatos-logd --exclude hatos-image --exclude hatos-imager-core --exclude hatos-imager-cli --exclude hatos-imager-gui --exclude hatosctl
+guest_packages=(
+    -p hatos-init -p hatos-mount -p hatos-console -p hatos-net
+    -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
+    -p hatos-compositor -p hatos-ui
+)
+cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
 # Isolate hatosctl so hatos-ff-search cannot unify regex performance features into it.
 bash scripts/build-hatosctl.sh
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
