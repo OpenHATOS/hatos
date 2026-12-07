@@ -231,10 +231,12 @@ def check_degraded(fixture: Path) -> None:
             if time.monotonic() >= deadline:
                 raise RuntimeError("Graphical session did not report storage degradation")
             time.sleep(0.1)
-        guest("test -S /run/hatos/wayland-0")
+        guest("test -S /run/user/0/wayland-0")
+        if guest("stat -c '%a' /run/user/0").strip() != "700":
+            raise RuntimeError("XDG_RUNTIME_DIR /run/user/0 does not have mode 700")
         if "compositor.service active" not in guest("hatosctl status compositor.service"):
             raise RuntimeError("The degraded compositor is no longer active")
-        if not guest("cat /run/hatos/running").startswith("launcher "):
+        if not guest("cat /run/user/0/running").startswith("launcher "):
             raise RuntimeError("The degraded launcher is not running")
     print("PASS [linux-degraded]: graphical session and SSH continue without persistent data")
 

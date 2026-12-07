@@ -541,6 +541,8 @@ fn start(name: &str, runtime: &mut Runtime) -> io::Result<()> {
         .current_dir("/")
         .env("PATH", "/bin")
         .process_group(0);
+    hatos_xdg::BaseDirs::guest_defaults(&hatos_xdg::default_guest_home(), 0)
+        .apply_to_command(&mut command);
     command.stdin(if service.console {
         Stdio::inherit()
     } else {
@@ -1368,6 +1370,53 @@ mod process_tests {
         manager.tick();
         assert_eq!(manager.units["test.service"].starts, starts);
         assert!(manager.units["test.service"].pid.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn spawned_services_receive_xdg_environment() -> io::Result<()> {
+        let unit = Unit {
+            description: "xdg env check".into(),
+            requires: vec![],
+            after: vec![],
+            conflicts: vec![],
+            service: Some(hatos_service::Service {
+                exec: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$XDG_RUNTIME_DIR\" \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_CONFIG_DIRS\" \"$XDG_DATA_DIRS\"".into(),
+                ],
+                kind: Kind::Oneshot,
+                restart: Restart::No,
+                restart_ms: 1,
+                timeout_start_ms: 5_000,
+                console: false,
+            }),
+        };
+        let dir = tempfile::tempdir()?;
+        let mut manager = Manager::new(BTreeMap::from([("test.service".into(), unit)]), dir.path());
+        manager.activate("test.service", false)?;
+        drive_until(&mut manager, State::Active)?;
+        let page = manager.journal.lock().expect("journal available").page(
+            0,
+            Some("test.service"),
+            CONTROL_PAGE_SIZE,
+        );
+        let home = hatos_xdg::default_guest_home();
+        let expected = format!(
+            "/run/user/0|{}|{}|{}|{}|/etc/xdg|/usr/local/share:/usr/share",
+            home.join(".config").display(),
+            home.join(".local/share").display(),
+            home.join(".local/state").display(),
+            home.join(".cache").display(),
+        );
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.stream == "stdout" && entry.message == expected),
+            "expected {expected} in {:?}",
+            page.entries
+        );
         Ok(())
     }
 }

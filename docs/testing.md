@@ -220,7 +220,7 @@ capture complete Notes and Telemetry markers in memory. The Iced harness uses
 a temporary Files root and `/bin/sh` for Console round trips and Files browsing
 scenarios. Parity search completion is controlled, so those scenarios do not
 exercise the background search worker. Guest defaults are
-`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+`/run/user/0` (with `/run/hatos` for system-wide markers such as `degraded`), `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
 for each marker and an open failure drops that marker silently. Host tests do
 not establish guest boot or UART behavior. `just smoke-wayland` checks guest
 Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
@@ -697,7 +697,7 @@ and Wayland compositor/launcher readiness markers, and verifying a QEMU
 `screendump` PPM contains the rendered HATOS Iced launcher palette.
 `just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --boards`), verifying active `graphical.target`,
-`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
+`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/user/0/wayland-0` (mode `0700` runtime dir), and
 capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
 and bench webcam (`bench.sh boards`).
 
@@ -708,7 +708,7 @@ Console, `Super` returning to the launcher, and framebuffer pixel diff.
 `just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug
 re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
-Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
+Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/user/0/running`
 state over SSH, and Flint HDMI frame diffs.
 
 `just smoke-rust-audio` runs [scripts/smoke-rust-audio.py](../scripts/smoke-rust-audio.py)
@@ -922,7 +922,7 @@ They also exercise hostile damage, truncated pool files, server-observed disconn
 
 The compositor rejects presentation damage rectangles outside the display bounds.
 
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest resolves `XDG_RUNTIME_DIR` (defaulting to `/run/user/0`, mode `0700`) and uses its normal UI spawner.
 
 Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
 

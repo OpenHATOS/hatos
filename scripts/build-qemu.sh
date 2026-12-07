@@ -19,6 +19,7 @@ bash scripts/build-hatosctl.sh
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
+dir /etc/xdg 755 0 0
 dir /etc/hatos 755 0 0
 file /etc/hatos/full-system $root/config/full-system 644 0 0
 dir /etc/hatos/units 755 0 0
