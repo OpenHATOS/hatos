@@ -165,6 +165,23 @@ include:
   `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
   preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
   `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
+- **Per-process resource accounting, `nice`, scheduling policy, and `prlimit64`
+  ([#87](https://github.com/OpenHATOS/hatos/issues/87)):**
+  The scheduler accounts EL0 user and EL1 kernel CPU time per thread, folding
+  terminated subthreads into their thread-group leader and reaped zombies into
+  the parent's child counters; `times`, `getrusage` (`RUSAGE_SELF`,
+  `RUSAGE_CHILDREN`, `RUSAGE_THREAD`), and `clock_gettime`
+  (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`) report them.
+  `getpriority` / `setpriority` (`PRIO_PROCESS`, `PRIO_PGRP`, `PRIO_USER`) enforce
+  POSIX ownership / `CAP_SYS_NICE` checks and scale per-task scheduler time
+  slices (`1..=8` 10 ms ticks across `nice` `-20..=19`). `sched_getscheduler`,
+  `sched_setscheduler`, `sched_getparam`, `sched_setparam`,
+  `sched_get_priority_min`/`max`, and `sched_rr_get_interval` support
+  `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE` (priority `0`), and return
+  `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
+  and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
+  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`).
+
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
   temperature in `/sys/class/thermal/thermal_zone0/temp`, USB HCD power),
