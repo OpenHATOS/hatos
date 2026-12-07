@@ -21,6 +21,7 @@ pub mod oom;
 pub mod periph;
 pub mod pmap;
 pub mod procfs;
+pub mod resource;
 pub mod retry;
 pub mod ring;
 pub mod select;
