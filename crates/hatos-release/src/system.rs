@@ -7,7 +7,6 @@
 use std::any::Any;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey;
@@ -18,7 +17,7 @@ use crate::error::Error;
 use crate::state::{Slot, running_slot_from_cmdline};
 use crate::trust::{MAX_POLICY, Policy, now_unix};
 
-/// Removes the lock file when the update ends.
+/// Removes the lock when its owner releases it.
 struct LockGuard(PathBuf);
 
 impl Drop for LockGuard {
@@ -31,31 +30,29 @@ fn busy_lock() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress")
 }
 
-fn create_lock(lock: &Path) -> io::Result<LockGuard> {
-    symlink(std::process::id().to_string(), lock).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            busy_lock()
-        } else {
-            error
-        }
-    })?;
-    Ok(LockGuard(lock.to_owned()))
+fn create_lock(path: &Path) -> io::Result<(File, LockGuard)> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                busy_lock()
+            } else {
+                error
+            }
+        })?;
+    Ok((file, LockGuard(path.to_owned())))
 }
 
-/// Unreadable or incomplete owner records must stay locked.
+/// Treat unreadable or incomplete owner records as held.
 fn lock_owner_alive(lock: &Path) -> bool {
-    match std::fs::read_link(lock) {
-        Ok(target) => target
-            .to_str()
-            .and_then(|text| text.parse::<u32>().ok())
-            .is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        // Accept older PID files as well as atomically created symlinks.
-        Err(_) => std::fs::read_to_string(lock)
-            .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
-            .is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists()),
-    }
+    let owner = match std::fs::read_to_string(lock) {
+        Ok(text) => text.trim().parse::<u32>().ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => None,
+    };
+    owner.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
 /// Locations of the update-related device nodes and files.
@@ -71,7 +68,7 @@ pub struct Paths {
     pub slot_b: PathBuf,
     /// Watchdog node.
     pub watchdog: PathBuf,
-    /// Single-writer lock in the current boot’s runtime directory.
+    /// Single-writer lock in the current boot's runtime directory.
     pub lock: PathBuf,
     /// Trusted ed25519 public key (hex).
     pub trusted_key: PathBuf,
@@ -123,23 +120,14 @@ impl Paths {
 
     /// Take the exclusive update lock; it is released when the value drops.
     ///
-    /// A symlink records its owner PID atomically. A separate claim serializes
-    /// stale-lock recovery so two writers cannot unlink each other's locks.
-    /// The runtime filesystem clears abandoned recovery claims on reboot.
+    /// A short-lived exclusive claim covers every acquisition and PID write.
+    /// Removing a stale lock cannot delete a new owner's record or interrupt
+    /// a PID write. The runtime filesystem clears both records on reboot.
     ///
     /// # Errors
-    /// The lock cannot be created or another update holds it.
+    /// The lock cannot be created, or another update holds it.
     pub fn lock(&self) -> io::Result<Box<dyn Any>> {
-        match create_lock(&self.lock) {
-            Ok(guard) => return Ok(Box::new(guard)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error),
-        }
-        if lock_owner_alive(&self.lock) {
-            return Err(busy_lock());
-        }
-        let reclaim = self.lock.with_extension("reclaim");
-        let _claim = create_lock(&reclaim)?;
+        let (_file, _claim) = create_lock(&self.lock.with_extension("acquire"))?;
         if lock_owner_alive(&self.lock) {
             return Err(busy_lock());
         }
@@ -148,7 +136,9 @@ impl Paths {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        Ok(Box::new(create_lock(&self.lock)?))
+        let (mut file, guard) = create_lock(&self.lock)?;
+        file.write_all(std::process::id().to_string().as_bytes())?;
+        Ok(Box::new(guard))
     }
 
     /// Disarm the watchdog by writing `V`.
@@ -311,23 +301,25 @@ mod tests {
     }
 
     #[test]
-    fn stale_recovery_is_serialized_and_incomplete_records_are_held() {
+    fn an_acquisition_claim_blocks_new_writers_and_stale_lock_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let p = paths(dir.path());
-        std::fs::write(&p.lock, "").unwrap();
+        let claim = create_lock(&p.lock.with_extension("acquire")).unwrap();
         assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(std::fs::symlink_metadata(&p.lock).is_err());
+
         std::fs::write(&p.lock, u32::MAX.to_string()).unwrap();
-        let recovery = create_lock(&p.lock.with_extension("reclaim")).unwrap();
         assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(
             std::fs::read_to_string(&p.lock).unwrap(),
             u32::MAX.to_string()
         );
-        drop(recovery);
+        drop(claim);
+
         let owner = p.lock().unwrap();
         assert_eq!(
-            std::fs::read_link(&p.lock).unwrap(),
-            PathBuf::from(std::process::id().to_string())
+            std::fs::read_to_string(&p.lock).unwrap(),
+            std::process::id().to_string()
         );
         assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
         drop(owner);

@@ -313,8 +313,9 @@ torn write; a tear in the zero tail is indistinguishable from a complete one.
 
 - A stdin stage checks the decoded body while writing the inactive slot. It
   publishes the staged digest only after full verification and readback.
-- Network fetches need temporary space on the data partition. The single-writer
-  lock and its recovery claim live in `/run` and clear on reboot.
+- The update lock lives under `/run` and clears on reboot. During a fetch,
+  HTTP retries use a temporary file on the data partition to resume an
+  interrupted response.
 - Bootloader and FAT updates use card provisioning or serial recovery.
   The operator applies offline-root policies over a trusted connection.
 - Shared user data persists across both slots. A system rollback requires
