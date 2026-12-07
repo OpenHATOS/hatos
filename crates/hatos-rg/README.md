@@ -52,3 +52,7 @@ Copy the new release's `crates/core/*` over `src/`, re-apply the changes listed
 in [HATOS-CHANGES.md](HATOS-CHANGES.md) (each is marked `HATOS:` in the code),
 and update the version in `src/flags/doc/version.rs`, `Cargo.toml`, and the
 license text in `config/licenses/ripgrep.txt`.
+
+## Development
+
+From the repository root, run `cargo nextest run --locked -p hatos-rg`. The [project README](../../README.md) describes guest builds. Preserve the upstream notices and HATOS change log when updating this vendored binary.
