@@ -378,6 +378,10 @@ install-pi3-sd boot_dir="build/pi3-sd" target="graphical.target": build-rust-ker
 smoke-rust-ssh: build-rust-kernel
     python3 scripts/smoke-rust-ssh.py --target qemu
 
+# Build and verify packaged POSIX utilities (diffutils diff/cmp, coreutils, Brush builtins) in QEMU.
+smoke-posix-utilities: build-rust-kernel
+    python3 scripts/smoke-posix-utilities.py
+
 # Verify full OpenSSH (key auth, PTY, pipelines, concurrency, outbound TCP/UDP) against live Pi 3 B.
 smoke-pi3-ssh host="192.168.1.91" peer="192.168.1.199":
     python3 scripts/smoke-rust-ssh.py --target pi3 --host "{{host}}" --peer-host "{{peer}}"

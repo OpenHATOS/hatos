@@ -261,9 +261,10 @@ The Rust SSH server (`hatos-sshd` on pure-Rust `hatos-russh`) supports
 public-key login and runs Brush for remote commands and interactive terminals.
 Run `just ssh-pi3` to connect to a physical Pi 3 B, or `just ssh` to connect to
 a running Linux QEMU VM on localhost port 2222. The guest ships uutils
-coreutils, `hff` fuzzy path search (`hff hatos /bin`), `hrg` content search
-(`hrg PATTERN PATH`), and `hgit` (see [command reference](docs/commands.md) and
-[networking and SSH](docs/networking-ssh.md)).
+coreutils, uutils diffutils (`diff`, `cmp`), `hff` fuzzy path search (`hff hatos /bin`), `hrg` content search
+(`hrg PATTERN PATH`), and `hgit` (see [command reference](docs/commands.md),
+[networking and SSH](docs/networking-ssh.md), and the
+[POSIX utilities inventory](docs/posix-utilities.md)).
 
 On a physical Raspberry Pi 3 B, `hatosctl play` streams Annex-B H.264 to
 `/dev/video0` (VideoCore IV MMAL `ril.video_decode` → `ril.video_render`) in
@@ -422,6 +423,7 @@ wiki changes are published after a pull request merges.
 | Kernel & Pi 3 B build | [Kernel build](docs/kernel-build.md) |
 | Open boot firmware | [bootcode/README.md](bootcode/README.md) |
 | Linux 7.3.7 arm64 ABI | [Linux ABI reference](docs/linux-abi-reference.md) |
+| POSIX Issue 8 utilities | [POSIX utilities inventory](docs/posix-utilities.md) |
 | Windows compatibility | [Windows compat](docs/wincompat.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |

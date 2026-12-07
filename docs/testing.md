@@ -674,6 +674,7 @@ just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeou
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
+just smoke-posix-utilities # diffutils (diff/cmp), coreutils, and Brush builtins via PID 1 fixture
 just smoke-audio         # or: just smoke-rust-audio
 just smoke-storage       # or: just smoke-rust-storage
 just smoke-video         # or: just smoke-rust-video
@@ -698,6 +699,15 @@ into a 3-entry disposable `-initrd` and runs
 `build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
 high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
 `EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+
+`just smoke-posix-utilities` compiles the static guest PID 1 fixture
+[tests/rust-posix-utilities-init.rs](../tests/rust-posix-utilities-init.rs),
+replaces `/init` in a disposable initramfs derived from `build/initramfs.list`,
+and runs [scripts/smoke-posix-utilities.py](../scripts/smoke-posix-utilities.py)
+against `build/rust-kernel/Image` to verify `diffutils` (`diff`, `cmp`,
+`diffutils.txt`), `coreutils --list`, and Brush builtins. The recipe saves its log to
+`build/posix-utilities-smoke.log`.
+
 `just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
 [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
 HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
@@ -917,7 +927,7 @@ For failures, use [troubleshooting](troubleshooting.md).
 
 `just check-no-c` runs `cargo check` for the guest target with the target C
 compiler replaced by `/bin/false`, for the guest packages that have been made
-C-free. Any build script that compiles C fails the check. All guest packages are in the list. It also builds the crates.io guest tools (`brush-shell`, `coreutils`) the same way; their versions and applets live in `scripts/guest-tools.sh`, shared with `build-qemu.sh`. musl libc itself is the one accepted C dependency.
+C-free. Any build script that compiles C fails the check. All guest packages are in the list. It also builds the crates.io guest tools (`brush-shell`, `coreutils`, `diffutils`) the same way; their versions and applets live in `scripts/guest-tools.sh`, shared with `build-qemu.sh`. musl libc itself is the one accepted C dependency. `just check-python` includes host/fixture checks in `tests/test_posix_utilities.py` verifying the [POSIX utilities inventory](posix-utilities.md) and guest manifest wiring, and `just smoke-posix-utilities` exercises `diff`, `cmp`, `coreutils --list`, and Brush builtins in Rust-kernel QEMU.
 
 `crates/hatos-git` has host tests that compare `hgit` with the real `git` command (`cargo test -p hatos-git`). `crates/hatos-rg` and `crates/hatos-ff` also have host tests
 (`cargo test -p hatos-rg -p hatos-ff`) that run the `hrg` and `hff` binaries against
