@@ -285,6 +285,14 @@ build-rust-kernel-slim:
 build-uartboot:
     python3 scripts/hatos_launch.py lock -- bash scripts/build-rust-slim.sh uartboot
 
+# Build the open VPU bootcode skeleton (needs the VC4 toolchain: . build/tools/vc4-env.sh).
+bootcode-build:
+    just -f bootcode/justfile build
+
+# Format, lint, test and document the bootcode Rust tooling (no VC4 toolchain needed).
+bootcode-check:
+    just -f bootcode/justfile check
+
 # Build the pure-Rust AArch64 second-stage bootloader binary (build/rust-kernel/hatos-boot.img).
 build-boot:
     mkdir -p build/rust-kernel
