@@ -293,6 +293,11 @@ wrong slot or with a failed unit; trial without a staged release; rollback;
 lock contention; the `hatosctl` commands against temporary files and a fake
 service-manager socket.
 
+`just sd-flash-selftest` exercised both card layouts on disposable Linux loop
+devices in a KVM guest. The `ab1` run completed a guarded flash and full
+readback, compared both raw boot records, and refused the card after both
+boot records were damaged.
+
 Torn-write note: a first torn boot-environment test cut the write 5000 bytes
 in and still found a valid copy, because every changed byte (CRC, generation
 and the variables) lay in the first 100 bytes and the rest was zeros in both
@@ -329,16 +334,26 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 
 ## Acceptance checks
 
-- On QEMU, exercise valid updates, an interrupted transfer, a corrupt or
-  wrong-board bundle, mounted-slot refusal, torn boot records, failed root
-  handoff, successful confirmation, and explicit rollback. Check both the
-  running kernel and the actual root mount, as well as data survival.
-- On the Pi 3 B, use a spare SD card or verify a full image of the existing
-  card before reflashing it. Intentionally hang a trial kernel before it
-  reaches PID 1. Observe the watchdog reset and reconnect
-  to the previous release over SSH. Repeat with power cut before and after
-  the trial record is written, then confirm a healthy release and roll
-  back on demand. Record observed timings and serial output.
+- Use host fixtures for interrupted transfers, corrupt or wrong-board bundles,
+  torn boot records, confirmation with a failed required service, and rollback
+  state transitions. Use QEMU to verify the selected kernel and mounted root,
+  the inactive-slot write guard, and fallback after a failed trial.
+- On the Pi 3 B, start with a provisioned spare `ab1` card. Use the pinned SSH
+  host key throughout the bench run. Place a marker in persistent storage
+  before updating. Fetch the public signed release, boot the candidate, and
+  record the active watchdog window. Confirm the release, check the watchdog
+  disarmed, and verify the confirmed slot after a new boot. Roll back on demand
+  and check that the SSH identity, persistent marker and generation floor
+  survive.
+- Stage a signed bench release that hangs before PID 1. Capture serial output
+  showing the selector consume the trial and arm the watchdog. Leave power on
+  until the board resets. Reconnect over SSH and verify the old slot is
+  confirmed and the new slot is reported as a failed trial.
+- Cut power during the inactive-slot write, after staging finishes, during
+  the boot selector's consumed trial, and after a healthy trial reaches SSH
+  but before confirmation. After each restart, verify the old confirmed slot
+  and shared data. Record whether the staged digest was cleared or preserved
+  at the cut point, along with the serial trace and elapsed times.
 
 ## Tested in QEMU: update, rejection and fallback
 
