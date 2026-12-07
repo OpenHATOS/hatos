@@ -14,3 +14,9 @@ Accepts only `POST /v1/{traces,metrics,logs}` over HTTP/1.1 with `Content-Length
 up to 4 MiB; no chunked bodies. Heads are limited to 16 KiB and 10 s; at most 32
 concurrent connections. Only the upstream status code is relayed to the client
 (the body is dropped).
+
+## Development
+
+From the repository root, run `cargo nextest run --locked -p hatos-otel-gateway` for host tests. The [telemetry guide](../../docs/telemetry.md) covers certificate provisioning, service setup, and the live end-to-end smoke test.
+
+Licensed under MIT OR Apache-2.0, as specified in the workspace manifest.
