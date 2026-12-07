@@ -190,6 +190,13 @@ include:
   `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
   (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
   verified in QEMU, Pi 3 B hardware bench smoke pending).
+- **Interval timers, POSIX timers, and `clock_getres`
+  ([#86](https://github.com/OpenHATOS/hatos/issues/86)):**
+  `getitimer` / `setitimer` (`ITIMER_REAL` -> `SIGALRM`, `ITIMER_VIRTUAL` ->
+  `SIGVTALRM`, `ITIMER_PROF` -> `SIGPROF`, preserved across `execve`), POSIX
+  timers (`timer_create`/`settime`/`gettime`/`getoverrun`/`delete` for
+  `CLOCK_REALTIME`/`CLOCK_MONOTONIC` with `SIGEV_SIGNAL`/`NONE`/`THREAD_ID` and
+  overrun counts, cleared on `execve`), and `clock_getres` are implemented.
 
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die

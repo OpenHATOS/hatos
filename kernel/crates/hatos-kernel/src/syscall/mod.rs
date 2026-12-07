@@ -3,6 +3,7 @@
 mod fs;
 mod ipc;
 mod resource;
+mod timer;
 
 use crate::{
     arch::{self, exceptions::TrapFrame, uaccess},
@@ -128,9 +129,17 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETPPID => sched::with_current(|t| i64::from(t.ppid)).unwrap_or(0),
         nr::SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         nr::NANOSLEEP => sys_nanosleep(args[0]),
+        nr::GETITIMER => timer::sys_getitimer(args[0], args[1]),
+        nr::SETITIMER => timer::sys_setitimer(args[0], args[1], args[2]),
+        nr::TIMER_CREATE => timer::sys_timer_create(args[0], args[1], args[2]),
+        nr::TIMER_GETTIME => timer::sys_timer_gettime(args[0], args[1]),
+        nr::TIMER_GETOVERRUN => timer::sys_timer_getoverrun(args[0]),
+        nr::TIMER_SETTIME => timer::sys_timer_settime(args[0], args[1], args[2], args[3]),
+        nr::TIMER_DELETE => timer::sys_timer_delete(args[0]),
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(args[1], args[2]),
         nr::CLOCK_SETTIME => sys_clock_settime(args[0], args[1]),
         nr::CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
+        nr::CLOCK_GETRES => timer::sys_clock_getres(args[0], args[1]),
         nr::FUTEX => sys_futex(args[0], args[1], args[2], args[3]),
         nr::SCHED_YIELD => {
             sched::yield_now();
