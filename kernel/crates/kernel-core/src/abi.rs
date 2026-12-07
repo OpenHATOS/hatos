@@ -374,9 +374,16 @@ pub mod proc {
     pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
     pub const WNOHANG: u64 = 1;
+    pub const WUNTRACED: u64 = 2;
+    pub const WSTOPPED: u64 = 2;
+    pub const WEXITED: u64 = 4;
+    pub const WCONTINUED: u64 = 8;
+    pub const WNOWAIT: u64 = 0x0100_0000;
     pub const SIGKILL: u32 = 9;
     pub const SIGTERM: u32 = 15;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
     pub const SIGXCPU: u32 = 24;
     pub const SIGXFSZ: u32 = 25;
 }
@@ -479,14 +486,25 @@ pub mod signal {
     pub const SIG_BLOCK: u64 = 0;
     pub const SIG_UNBLOCK: u64 = 1;
     pub const SIG_SETMASK: u64 = 2;
+    pub const SA_NOCLDSTOP: u64 = 1;
     pub const SA_RESTORER: u64 = 0x0400_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SA_RESETHAND: u64 = 0x8000_0000;
+    pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGPIPE: u32 = 13;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
+    pub const SIGTSTP: u32 = 20;
+    pub const SIGTTIN: u32 = 21;
+    pub const SIGTTOU: u32 = 22;
     pub const SIGURG: u32 = 23;
     pub const SIGWINCH: u32 = 28;
+    pub const CLD_EXITED: i32 = 1;
+    pub const CLD_KILLED: i32 = 2;
+    pub const CLD_STOPPED: i32 = 5;
+    pub const CLD_CONTINUED: i32 = 6;
 }
 
 /// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).

@@ -236,9 +236,12 @@ include:
   for `exceptfds` (a descriptor closed concurrently after prevalidation may still
   report `POLLNVAL` in `exceptfds`, matching Linux), waits wake on the 100 Hz
   scheduler tick (~10 ms tick
-  granularity; ~1 ms sleep chunk), and the existing signal layer may treat some
-  default job-control stop/continue signals as fatal (tracked separately in
-  [#78](https://github.com/kerryhatcher/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  granularity; ~1 ms sleep chunk), and POSIX job-control stop/continue signals
+  (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCONT`) stop and resume
+  thread groups with `SIGCHLD`/`SA_NOCLDSTOP`, `wait4`/`waitid`
+  (`WUNTRACED`/`WSTOPPED`, `WCONTINUED`, `WNOWAIT`), unmaskable
+  `SIGKILL`/`SIGSTOP`, and `SIGHUP`+`SIGCONT` for orphaned stopped process
+  groups ([#78](https://github.com/OpenHATOS/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
   blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
   initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization

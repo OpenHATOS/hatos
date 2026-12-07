@@ -15,6 +15,7 @@ pub mod fat32;
 pub mod frame;
 pub mod hid;
 pub mod jbd2;
+pub mod jobctl;
 pub mod limits;
 pub mod lock;
 pub mod mount;
