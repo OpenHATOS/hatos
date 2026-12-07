@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "accepted": [
+    {
+      "scanner": "open-source",
+      "id": "SNYK-RUST-NAGA-7251687",
+      "package": "naga 27.0.3",
+      "reason": "No fixed version exists upstream, so the advisory cannot be upgraded away. naga is reached only through iced_renderer -> iced_wgpu -> wgpu in the workspace-wide feature graph. HATOS selects the tiny-skia renderer, and no HATOS Rust code calls wgpu or naga. Remove this entry when naga has a fixed release or when the wgpu feature path is cut. Tracked in #210.",
+      "expires": "2027-03-06"
+    },
+    {
+      "scanner": "code",
+      "rule": "python/XSS",
+      "path": "scripts/smoke-hgit.py",
+      "reason": "False positive. The handler relays git http-backend protocol and pack output to a git client over a loopback test socket. It never renders HTML. Re-review if the handler starts placing request data into HTML.",
+      "expires": "2027-03-06"
+    }
+  ]
+}
