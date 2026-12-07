@@ -9,8 +9,9 @@ use crate::{
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::abi::{
-    KernelSigAction, SigInfo, Timespec, UtsName, clock_id, errno, map_flags, nr, proc, rlimit,
+use kernel_core::{
+    abi::{KernelSigAction, SigInfo, Timespec, UtsName, clock_id, errno, map_flags, nr, rlimit},
+    jobctl::{self, WaitEventFlags},
 };
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
@@ -350,8 +351,8 @@ fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
         reason = "Linux wait4 pid is a signed 32-bit int"
     )]
     let target = pid as i32;
-    let wnohang = (options & proc::WNOHANG) != 0;
-    match sched::wait4(target, wnohang) {
+    let flags = WaitEventFlags::from_wait4_options(options);
+    match sched::wait4(target, flags) {
         Ok(Some((child_pid, status))) => {
             if wstatus_va != 0
                 && let Err(err) = uaccess::copy_to_user(wstatus_va, &status.to_le_bytes())
@@ -366,8 +367,6 @@ fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
 }
 
 fn sys_waitid(idtype: u64, id: u64, infop_va: u64, options: u64) -> i64 {
-    const WEXITED: u64 = 4;
-    const WNOWAIT: u64 = 0x0100_0000;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Linux waitid PID/PGID fits in signed 32 bits"
@@ -378,24 +377,15 @@ fn sys_waitid(idtype: u64, id: u64, infop_va: u64, options: u64) -> i64 {
         2 => -(id as i32).max(1), // P_PGID
         _ => return -errno::EINVAL,
     };
-    let wnohang = (options & proc::WNOHANG) != 0;
-    // Do not reap exited children if caller only queried stopped/continued status (no WEXITED).
-    if (options & WEXITED) == 0 {
-        if infop_va != 0 {
-            let _ = uaccess::copy_to_user(infop_va, &[0u8; 128]);
-        }
-        return if wnohang { 0 } else { -errno::ECHILD };
-    }
-    let nowait = (options & WNOWAIT) != 0;
-    match sched::wait4_ex(target, wnohang, nowait) {
+    let flags = match WaitEventFlags::from_waitid_options(options) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    match sched::wait4_ex(target, flags) {
         Ok(Some((child_pid, status))) => {
             if infop_va != 0 {
                 let mut siginfo = [0u8; 128];
-                let (si_code, si_status) = if status.trailing_zeros() >= 7 {
-                    (1i32, (status >> 8) & 0xff) // CLD_EXITED
-                } else {
-                    (2i32, status & 0x7f) // CLD_KILLED
-                };
+                let (si_code, si_status) = jobctl::wait_status_to_siginfo(status);
                 siginfo[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
                 siginfo[8..12].copy_from_slice(&si_code.to_le_bytes());
                 siginfo[16..20].copy_from_slice(&child_pid.to_le_bytes());
