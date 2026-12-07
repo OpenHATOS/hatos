@@ -75,7 +75,7 @@ pub fn update(state: &mut State, env: &Env) -> bool {
             if changed {
                 let pids = parse_running(&running);
                 for entry in &mut state.entries {
-                    entry.pid = pids.get(entry.id).map(|pid| (*pid).to_owned());
+                    entry.pid = pids.get(entry.id.as_str()).map(|pid| (*pid).to_owned());
                 }
             }
             let status = if env.storage_unavailable() {
@@ -110,7 +110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (env, serial) = crate::harness::fixture_env(dir.path());
         let mut state = State::new(Mode::Launcher);
-        let degraded = env.run_dir.join("degraded");
+        let degraded = env.system_run_dir.join("degraded");
         std::fs::write(&degraded, "network.service: exited\n").unwrap();
         update(&mut state, &env);
         assert_ne!(state.launch_status, STORAGE_STATUS);

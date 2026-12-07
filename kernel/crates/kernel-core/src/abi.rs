@@ -31,6 +31,7 @@ pub mod errno {
     pub const EPIPE: i64 = 32;
     pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const EDEADLK: i64 = 35;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
@@ -63,6 +64,7 @@ pub mod nr {
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
+    pub const FLOCK: u64 = 32;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
@@ -72,6 +74,7 @@ pub mod nr {
     pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
     pub const FTRUNCATE: u64 = 46;
+    pub const FALLOCATE: u64 = 47;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
     pub const CHROOT: u64 = 51;
@@ -90,6 +93,8 @@ pub mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PREADV: u64 = 69;
+    pub const PWRITEV: u64 = 70;
     pub const PSELECT6: u64 = 72;
     pub const PPOLL: u64 = 73;
     pub const SPLICE: u64 = 76;
@@ -189,8 +194,10 @@ pub mod nr {
     pub const MUNLOCK: u64 = 229;
     pub const MADVISE: u64 = 233;
     pub const ACCEPT4: u64 = 242;
+    pub const RECVMMSG: u64 = 243;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
+    pub const SENDMMSG: u64 = 269;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
     pub const COPY_FILE_RANGE: u64 = 285;
@@ -228,6 +235,8 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+    pub const GROWSDOWN: u64 = 0x0100;
+    pub const STACK: u64 = 0x0002_0000;
 }
 
 /// `mremap` flags.
@@ -302,8 +311,36 @@ pub mod fcntl {
     pub const F_SETFD: u64 = 2;
     pub const F_GETFL: u64 = 3;
     pub const F_SETFL: u64 = 4;
+    pub const F_GETLK: u64 = 5;
+    pub const F_SETLK: u64 = 6;
+    pub const F_SETLKW: u64 = 7;
+    pub const F_OFD_GETLK: u64 = 36;
+    pub const F_OFD_SETLK: u64 = 37;
+    pub const F_OFD_SETLKW: u64 = 38;
     pub const F_DUPFD_CLOEXEC: u64 = 1030;
     pub const FD_CLOEXEC: u32 = 1;
+    pub const F_RDLCK: i16 = 0;
+    pub const F_WRLCK: i16 = 1;
+    pub const F_UNLCK: i16 = 2;
+}
+
+/// BSD `flock(2)` operation flags.
+pub mod flock_op {
+    pub const LOCK_SH: u32 = 1;
+    pub const LOCK_EX: u32 = 2;
+    pub const LOCK_NB: u32 = 4;
+    pub const LOCK_UN: u32 = 8;
+}
+
+/// Linux `AArch64` `struct flock` (32 bytes, matching `musl/b64/aarch64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
 }
 
 /// `lseek` whence values.
@@ -319,6 +356,7 @@ pub mod sock {
     pub const AF_INET: u64 = 2;
     pub const SOCK_STREAM: u64 = 1;
     pub const SOCK_DGRAM: u64 = 2;
+    pub const SOCK_SEQPACKET: u64 = 5;
     pub const SOCK_NONBLOCK: u64 = 0o4000;
     pub const SOCK_CLOEXEC: u64 = 0o200_0000;
     pub const SOL_SOCKET: u64 = 1;
@@ -328,6 +366,7 @@ pub mod sock {
     pub const SO_SNDTIMEO: u64 = 21;
     pub const SCM_RIGHTS: i32 = 1;
     pub const MSG_DONTWAIT: u64 = 0x40;
+    pub const MSG_WAITFORONE: u64 = 0x1_0000;
     pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 }
 
@@ -584,6 +623,49 @@ pub struct MsgHdr {
     pub pad1: u32,
 }
 
+/// Linux `AArch64` `struct mmsghdr` for `sendmmsg` / `recvmmsg` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MMsgHdr {
+    pub msg_hdr: MsgHdr,
+    pub msg_len: u32,
+    pub pad: u32,
+}
+
+/// `fallocate(2)` mode flags.
+pub mod falloc {
+    pub const KEEP_SIZE: u32 = 0x01;
+    pub const PUNCH_HOLE: u32 = 0x02;
+}
+
+/// Validate `fallocate(mode, offset, len)` arguments and return the target end offset.
+///
+/// # Errors
+/// - `-EINVAL` if `offset < 0` or `len <= 0`.
+/// - `-EFBIG` if `offset + len` overflows `i64`.
+/// - `-EOPNOTSUPP` if `mode != 0`.
+pub fn validate_fallocate(mode: u32, offset: i64, len: i64) -> Result<u64, i64> {
+    if offset < 0 || len <= 0 {
+        return Err(-errno::EINVAL);
+    }
+    let end = offset.checked_add(len).ok_or(-errno::EFBIG)?;
+    if mode != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    u64::try_from(end).map_err(|_| -errno::EINVAL)
+}
+
+/// Validate the split `pos_l` / `pos_h` offset passed to `preadv` / `pwritev` on 64-bit `AArch64`.
+///
+/// # Errors
+/// Returns `-EINVAL` when the signed offset is negative.
+pub const fn validate_preadv_offset(pos_l: u64, _pos_h: u64) -> Result<u64, i64> {
+    if pos_l.cast_signed() < 0 {
+        return Err(-errno::EINVAL);
+    }
+    Ok(pos_l)
+}
+
 /// Linux `AArch64` `struct cmsghdr` for ancillary control messages such as `SCM_RIGHTS` (16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -742,6 +824,7 @@ mod tests {
     #[test]
     fn aarch64_musl_struct_sizes_match_linux_abi() {
         assert_eq!(core::mem::size_of::<Stat>(), 128);
+        assert_eq!(core::mem::size_of::<Flock>(), 32);
         assert_eq!(core::mem::size_of::<StatFs>(), 120);
         assert_eq!(core::mem::size_of::<Timeval>(), 16);
         assert_eq!(core::mem::size_of::<RUsage>(), 144);
@@ -760,6 +843,21 @@ mod tests {
         assert_eq!(core::mem::size_of::<Termios>(), 36);
         assert_eq!(core::mem::size_of::<UtsName>(), 390);
         assert_eq!(core::mem::size_of::<MsgHdr>(), 56);
+        assert_eq!(core::mem::size_of::<MMsgHdr>(), 64);
+        assert_eq!(core::mem::offset_of!(MMsgHdr, msg_len), 56);
+        assert_eq!(validate_fallocate(0, 10, 20), Ok(30));
+        assert_eq!(validate_fallocate(0, -1, 10), Err(-errno::EINVAL));
+        assert_eq!(validate_fallocate(0, 0, 0), Err(-errno::EINVAL));
+        assert_eq!(validate_fallocate(0, i64::MAX, 1), Err(-errno::EFBIG));
+        assert_eq!(
+            validate_fallocate(falloc::KEEP_SIZE, 0, 10),
+            Err(-errno::EOPNOTSUPP)
+        );
+        assert_eq!(validate_preadv_offset(128, 0), Ok(128));
+        assert_eq!(
+            validate_preadv_offset((-1i64).cast_unsigned(), 0),
+            Err(-errno::EINVAL)
+        );
         assert_eq!(core::mem::offset_of!(MsgHdr, msg_iov), 16);
         assert_eq!(core::mem::offset_of!(MsgHdr, msg_control), 32);
         assert_eq!(core::mem::size_of::<CMsgHdr>(), 16);

@@ -50,8 +50,11 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::WRITEV => fs::sys_writev(args[0], args[1], args[2]),
         nr::PREAD64 => fs::sys_pread64(args[0], args[1], args[2], args[3]),
         nr::PWRITE64 => fs::sys_pwrite64(args[0], args[1], args[2], args[3]),
+        nr::PREADV => fs::sys_preadv(args[0], args[1], args[2], args[3], args[4]),
+        nr::PWRITEV => fs::sys_pwritev(args[0], args[1], args[2], args[3], args[4]),
         nr::LSEEK => fs::sys_lseek(args[0], args[1], args[2]),
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
+        nr::FALLOCATE => fs::sys_fallocate(args[0], args[1], args[2], args[3]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
         nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN | nr::CHROOT => {
@@ -77,6 +80,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
         nr::FCNTL => fs::sys_fcntl(args[0], args[1], args[2]),
         nr::IOCTL => fs::sys_ioctl(args[0], args[1], args[2]),
+        nr::FLOCK => fs::sys_flock(args[0], args[1]),
         nr::PIPE2 => ipc::sys_pipe2(args[0], args[1]),
         nr::EVENTFD2 => ipc::sys_eventfd2(args[0], args[1]),
         nr::EPOLL_CREATE1 => ipc::sys_epoll_create1(args[0]),
@@ -100,6 +104,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
         nr::SENDMSG => ipc::sys_sendmsg(args[0], args[1], args[2]),
         nr::RECVMSG => ipc::sys_recvmsg(args[0], args[1], args[2]),
+        nr::SENDMMSG => ipc::sys_sendmmsg(args[0], args[1], args[2], args[3]),
+        nr::RECVMMSG => ipc::sys_recvmmsg(args[0], args[1], args[2], args[3], args[4]),
         nr::BRK => sys_brk(args[0]),
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
@@ -246,6 +252,9 @@ fn sys_brk(addr: u64) -> i64 {
 }
 
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if let Err(e) = kernel_core::pmap::validate_mmap_stack_flags(flags) {
+        return e;
+    }
     let fixed = (flags & map_flags::FIXED) != 0;
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
