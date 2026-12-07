@@ -180,7 +180,16 @@ include:
   `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE` (priority `0`), and return
   `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
   and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
-  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`).
+  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`). The main-thread
+  stack commits 64 KiB on `execve` and grows lazily on fault up to `RLIMIT_STACK`
+  (8 MiB default) with a 64 KiB guard gap and `SIGSEGV` on overflow
+  ([#146](https://github.com/OpenHATOS/hatos/issues/146)); `mmap` accepts
+  `MAP_STACK`/`MAP_GROWSDOWN` on private mappings and rejects
+  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`. `mprotect` and `mremap` clean
+  D-cache to PoU and invalidate I-cache for resident executable pages, and
+  `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
+  (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
+  verified in QEMU, Pi 3 B hardware bench smoke pending).
 - **Hard links, FIFOs, `truncate`, `fchdir`, and `fstatfs`
   ([#81](https://github.com/OpenHATOS/hatos/issues/81)):**
   `linkat` (with `AT_SYMLINK_FOLLOW` and `-EPERM` on directories/FAT32),

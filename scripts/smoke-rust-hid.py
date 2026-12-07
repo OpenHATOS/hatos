@@ -216,9 +216,9 @@ def run_pi3(host: str) -> None:
     # 3. Click Console tile via mouse (home top-left -> move into Console tile (260, 260) -> click).
     hid_run("MOUSE -1000 -1000", "MOUSE 260 260", "CLICK left")
     time.sleep(1.5)
-    running = ssh_run(host, "cat /run/hatos/running")
+    running = ssh_run(host, "cat /run/user/0/running")
     if "console " not in running:
-        raise RuntimeError(f"expected console in /run/hatos/running after click:\n{running}")
+        raise RuntimeError(f"expected console in /run/user/0/running after click:\n{running}")
     console_png = capture_hdmi(bench_dir / "hid-console.png")
     diff_console = frame_diff_ratio(launcher_png, console_png)
     if diff_console < 0.03:
@@ -237,9 +237,9 @@ def run_pi3(host: str) -> None:
     time.sleep(0.8)
     hid_run("MOUSE -1000 -1000", "MOUSE 700 260", "CLICK left")
     time.sleep(1.8)
-    running = ssh_run(host, "cat /run/hatos/running")
+    running = ssh_run(host, "cat /run/user/0/running")
     if "monitor " not in running:
-        raise RuntimeError(f"expected monitor in /run/hatos/running after mouse click:\n{running}")
+        raise RuntimeError(f"expected monitor in /run/user/0/running after mouse click:\n{running}")
     monitor_png = capture_hdmi(bench_dir / "hid-monitor.png")
     diff_monitor = frame_diff_ratio(launcher_png, monitor_png)
     if diff_monitor < 0.03:

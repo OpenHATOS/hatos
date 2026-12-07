@@ -243,6 +243,12 @@ pub fn current_pid() -> u32 {
         .load(Ordering::Acquire)
 }
 
+/// Return the thread-group ID (POSIX process ID) of the currently running task.
+#[must_use]
+pub fn current_tgid() -> u32 {
+    with_current(|t| t.tgid).unwrap_or_else(current_pid)
+}
+
 /// Run a closure with immutable access to the current task's fields under the scheduler lock.
 pub fn with_current<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
     let pid = current_pid();
@@ -271,15 +277,25 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a user translation fault and recheck the requested access.
-pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> Result<bool, i64> {
+/// Resolve a user translation fault (including lazy main-stack growth) and recheck access.
+pub fn handle_user_fault(
+    fault_va: u64,
+    write: bool,
+    execute: bool,
+    sp_el0: u64,
+) -> Result<bool, i64> {
     let Some(vm) = current_vm() else {
         return Ok(false);
     };
+    let rlim_stack = current_rlimit(rlimit::RLIMIT_STACK).rlim_cur;
     {
         let mut space = vm.lock();
         if !space.needs_frame(fault_va, write, execute) {
-            return Ok(space.retry_user_fault(fault_va, write, execute));
+            if !execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack) {
+                // Fall through to allocate and map the newly grown stack page.
+            } else {
+                return Ok(space.retry_user_fault(fault_va, write, execute));
+            }
         }
     }
     let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
@@ -647,6 +663,13 @@ pub fn exit_group(wait_status: i32) -> ! {
     exit_impl(wait_status, true)
 }
 
+fn teardown_process_fds(tgid: u32) {
+    crate::vfs::release_process_locks(tgid);
+    if let Some(fds) = current_fds() {
+        fds.lock().clear();
+    }
+}
+
 fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let pid = current_pid();
     let (tgid, is_subthread, clear_tid, group_killed) =
@@ -668,8 +691,8 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     }
 
     let teardown_process = whole_group || !is_subthread;
-    if teardown_process && let Some(fds) = current_fds() {
-        fds.lock().clear();
+    if teardown_process {
+        teardown_process_fds(tgid);
     }
 
     let empty_ttbr0 = SCHEDULER.lock().empty_ttbr0;
