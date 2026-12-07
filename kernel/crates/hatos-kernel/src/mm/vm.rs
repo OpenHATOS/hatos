@@ -16,6 +16,7 @@ use kernel_core::{
     abi::{auxv, errno, mremap, prot},
     elf::{self, ElfError, ElfImage},
     frame::PAGE_SIZE,
+    pmap::{DEFAULT_STACK_LIMIT, INITIAL_STACK_COMMIT, STACK_GUARD_GAP, StackRegion},
     swap::Slot,
 };
 
@@ -23,8 +24,6 @@ use kernel_core::{
 pub const USER_STACK_TOP: u64 = 0x0000_007f_fff0_0000;
 /// Read+execute signal return trampoline page (`mov x8, #139; svc #0`) mapped in every EL0 space.
 pub const SIGRETURN_TRAMPOLINE_VA: u64 = 0x0000_007f_fff8_0000;
-/// Initial EL0 user stack size (256 KiB).
-pub const USER_STACK_SIZE: u64 = 256 * 1024;
 /// Base virtual address for anonymous `mmap()` allocations.
 pub const MMAP_BASE: u64 = 0x0000_0010_0000_0000;
 
@@ -86,6 +85,7 @@ pub struct VmSpace {
     brk_current: u64,
     mmap_cursor: u64,
     reclaim_cursor: u64,
+    stack: StackRegion,
 }
 
 impl VmSpace {
@@ -99,6 +99,11 @@ impl VmSpace {
             brk_current: 0,
             mmap_cursor: MMAP_BASE,
             reclaim_cursor: 0,
+            stack: StackRegion {
+                top: 0,
+                bottom: 0,
+                limit: DEFAULT_STACK_LIMIT,
+            },
         })
     }
 
@@ -132,6 +137,7 @@ impl VmSpace {
         child.brk_start = self.brk_start;
         child.brk_current = self.brk_current;
         child.mmap_cursor = self.mmap_cursor;
+        child.stack = self.stack;
 
         for (&page_va, page) in &mut self.pages {
             match page.backing {
@@ -160,6 +166,30 @@ impl VmSpace {
             child.pages.insert(page_va, *page);
         }
         Some(child)
+    }
+
+    /// Attempt to grow the main-thread stack downward to cover `fault_va` under `rlim_stack`.
+    pub fn try_grow_stack(&mut self, fault_va: u64, sp_el0: u64, rlim_stack: u64) -> bool {
+        let Some(new_bottom) = self.stack.can_grow_to(fault_va, sp_el0, rlim_stack) else {
+            return false;
+        };
+        let guard_start = new_bottom.saturating_sub(STACK_GUARD_GAP);
+        if self
+            .pages
+            .range(guard_start..self.stack.bottom)
+            .next()
+            .is_some()
+        {
+            return false;
+        }
+        self.reserve_zeroed_range(
+            new_bottom,
+            self.stack.bottom,
+            MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
+        );
+        self.stack.bottom = new_bottom;
+        self.stack.limit = StackRegion::effective_limit(rlim_stack);
+        true
     }
 
     /// Whether an allowed access must allocate and populate a user frame.
@@ -525,12 +555,17 @@ impl VmSpace {
         loaded: LoadedElf,
         random16: [u8; 16],
     ) -> Option<u64> {
-        let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
+        let stack_bottom = USER_STACK_TOP - INITIAL_STACK_COMMIT;
         self.map_zeroed_range(
             stack_bottom,
-            USER_STACK_SIZE,
+            INITIAL_STACK_COMMIT,
             MapFlags::USER | MapFlags::READ | MapFlags::WRITE,
         )?;
+        self.stack = StackRegion {
+            top: USER_STACK_TOP,
+            bottom: stack_bottom,
+            limit: DEFAULT_STACK_LIMIT,
+        };
         // Map the AArch64 rt_sigreturn trampoline page (`mov x8, #139; svc #0`) for musl signal handlers.
         let tramp_pa = self.ensure_page(
             SIGRETURN_TRAMPOLINE_VA,
@@ -727,11 +762,18 @@ impl VmSpace {
     }
 
     fn find_vacant(&self, start: u64, len: u64) -> Option<u64> {
+        let ceiling = if self.stack.top != 0 {
+            self.stack
+                .reserved_floor(self.stack.limit)
+                .min(crate::arch::uaccess::USER_VA_LIMIT)
+        } else {
+            crate::arch::uaccess::USER_VA_LIMIT
+        };
         kernel_core::pmap::find_vacant_range(
             start,
             len,
             PAGE_SIZE as u64,
-            crate::arch::uaccess::USER_VA_LIMIT,
+            ceiling,
             self.pages.range(start..).map(|(&page, _)| page),
         )
     }

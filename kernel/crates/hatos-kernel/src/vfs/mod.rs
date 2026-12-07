@@ -494,8 +494,13 @@ impl Drop for FileObject {
     }
 }
 
+static NEXT_OFD_ID: AtomicU64 = AtomicU64::new(1);
+pub static LOCK_TABLE: IrqSpinLock<kernel_core::lock::LockTable> =
+    IrqSpinLock::new(kernel_core::lock::LockTable::new());
+
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
+    pub ofd_id: u64,
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
@@ -503,15 +508,27 @@ pub struct OpenFile {
     mount: Option<(MountId, Arc<()>)>,
 }
 
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        release_ofd_locks(self.ofd_id);
+    }
+}
+
 impl OpenFile {
     #[must_use]
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
+            ofd_id: NEXT_OFD_ID.fetch_add(1, Ordering::Relaxed),
             object: IrqSpinLock::new(object),
             status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
             mount: None,
         })
+    }
+
+    #[must_use]
+    pub fn access_mode(&self) -> u32 {
+        self.status_flags.lock().get() & open_flags::O_ACCMODE
     }
 
     fn require_writable(&self, vfs: &VfsState) -> Result<(), i64> {
@@ -577,10 +594,15 @@ impl FdTable {
         }
     }
 
-    /// Reserve an open descriptor before performing filesystem side effects.
+    /// Reserve an open descriptor before performing filesystem side effects, respecting `RLIMIT_NOFILE`.
     pub fn reserve_open(&mut self) -> Option<i32> {
+        let limit = i32::try_from(
+            crate::sched::current_rlimit(kernel_core::abi::rlimit::RLIMIT_NOFILE).rlim_cur,
+        )
+        .unwrap_or(1024)
+        .min(1024);
         let fd =
-            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+            (0..limit).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
         self.reserved.insert(fd);
         Some(fd)
     }
@@ -598,6 +620,25 @@ impl FdTable {
         self.reserved.contains(&fd)
     }
 
+    /// Allocate the lowest unused descriptor >= `min_fd` within `max_fds` (`RLIMIT_NOFILE`).
+    pub fn try_insert_from(
+        &mut self,
+        min_fd: i32,
+        max_fds: u64,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Option<i32> {
+        let mut fd = min_fd.max(0);
+        while u64::from(fd.cast_unsigned()) < max_fds {
+            if !self.entries.contains_key(&fd) && !self.reserved.contains(&fd) {
+                self.entries.insert(fd, FdEntry { file, cloexec });
+                return Some(fd);
+            }
+            fd = fd.checked_add(1)?;
+        }
+        None
+    }
+
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
@@ -608,9 +649,16 @@ impl FdTable {
         fd
     }
 
-    /// Install `file` at exact descriptor `fd`, closing any previous descriptor there.
-    pub fn insert_at(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
-        self.entries.insert(fd, FdEntry { file, cloexec });
+    /// Install `file` at exact descriptor `fd`, returning any previous descriptor there.
+    pub fn insert_at(
+        &mut self,
+        fd: i32,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Option<Arc<OpenFile>> {
+        self.entries
+            .insert(fd, FdEntry { file, cloexec })
+            .map(|e| e.file)
     }
 
     #[must_use]
@@ -624,8 +672,11 @@ impl FdTable {
         Ok(())
     }
 
-    pub fn close(&mut self, fd: i32) -> Result<(), i64> {
-        self.entries.remove(&fd).map(|_| ()).ok_or(-errno::EBADF)
+    pub fn close(&mut self, fd: i32) -> Result<Arc<OpenFile>, i64> {
+        self.entries
+            .remove(&fd)
+            .map(|e| e.file)
+            .ok_or(-errno::EBADF)
     }
 
     /// Close all open descriptors (used on process exit).
@@ -1468,6 +1519,18 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
 ///
 /// # Errors
 /// Returns `-EINVAL` or `-ENOSPC`.
+/// Return the current file offset if `file` is a regular writable file (`MemFile`/`FatFile`/`Ext4File`),
+/// or `None` for pipes, sockets, and character/block devices (used for `RLIMIT_FSIZE`).
+#[must_use]
+pub fn regular_write_offset(file: &OpenFile) -> Option<usize> {
+    match &*file.object.lock() {
+        FileObject::MemFile { offset, .. }
+        | FileObject::FatFile { offset, .. }
+        | FileObject::Ext4File { offset, .. } => Some(*offset),
+        _ => None,
+    }
+}
+
 pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
     let fat_path = {
         let guard = file.object.lock();
@@ -1605,6 +1668,42 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
 ///
 /// # Errors
 /// Returns `-EBADF` on failure.
+/// Return `(FileKey, file_size)` for advisory locking.
+///
+/// # Errors
+/// Returns `-EBADF` if the file cannot be stat'd.
+pub fn file_key(file: &OpenFile) -> Result<(kernel_core::lock::FileKey, u64), i64> {
+    let st = fstat_file(file)?;
+    Ok((
+        kernel_core::lock::FileKey {
+            dev: st.st_dev,
+            ino: st.st_ino,
+        },
+        u64::try_from(st.st_size).unwrap_or(0),
+    ))
+}
+
+/// Release all POSIX record locks held by `pid` on `file`'s underlying inode.
+pub fn release_process_file_locks(file: &OpenFile, pid: u32) {
+    if let Ok((key, _)) = file_key(file) {
+        LOCK_TABLE.lock().release_process_file(key, pid);
+    }
+}
+
+/// Release all POSIX record locks held by `pid` across all files (on process exit).
+pub fn release_process_locks(pid: u32) {
+    LOCK_TABLE
+        .lock()
+        .release_owner(kernel_core::lock::LockOwner::Process(pid));
+}
+
+/// Release all OFD record locks and `flock` entries for `ofd_id` (when `OpenFile` drops).
+pub fn release_ofd_locks(ofd_id: u64) {
+    LOCK_TABLE
+        .lock()
+        .release_owner(kernel_core::lock::LockOwner::Ofd(ofd_id));
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Flat per-FileObject fstat metadata dispatch"

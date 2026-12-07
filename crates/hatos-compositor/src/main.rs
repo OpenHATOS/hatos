@@ -1,7 +1,7 @@
 //! Fullscreen multi-application Wayland compositor and session supervisor.
 use hatos_compositor::{
     Running, State, admit_client, diagnostic, input, launch_requests, output, reap_apps,
-    register_globals, spawn_app, status_file,
+    register_globals, spawn_app_in, status_file,
 };
 use std::{
     collections::HashMap,
@@ -10,10 +10,11 @@ use std::{
     os::{
         fd::AsFd,
         unix::{
-            fs::{OpenOptionsExt, PermissionsExt},
+            fs::OpenOptionsExt,
             net::{UnixDatagram, UnixListener},
         },
     },
+    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -69,27 +70,55 @@ fn discover_inputs(input: &mut HashMap<std::path::PathBuf, File>) {
     }
 }
 
-fn session_ready(apps: &HashMap<String, Running>) -> Result<(), Box<dyn std::error::Error>> {
-    status_file(apps, std::path::Path::new("/run/hatos"))?;
+fn session_ready(
+    apps: &HashMap<String, Running>,
+    runtime: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    status_file(apps, runtime)?;
     hatos_service::ready()?;
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    console::graphics_mode()?;
-    std::fs::create_dir_all("/run/hatos")?;
-    std::fs::set_permissions("/run/hatos", std::fs::Permissions::from_mode(0o700))?;
-    for path in ["/run/hatos/wayland-0", "/run/hatos/launch"] {
+fn bind_runtime_sockets(
+    runtime_dir: &Path,
+    display_name: &str,
+) -> Result<(UnixListener, UnixDatagram, std::path::PathBuf), Box<dyn std::error::Error>> {
+    if matches!(
+        display_name,
+        "launch" | "running" | "running.tmp" | "rejected"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("WAYLAND_DISPLAY={display_name} collides with compositor runtime file"),
+        )
+        .into());
+    }
+    hatos_xdg::ensure_runtime_dir(runtime_dir)?;
+    let wayland_socket = hatos_xdg::wayland_socket_path(runtime_dir, display_name);
+    let launch_socket = runtime_dir.join("launch");
+    for path in [&wayland_socket, &launch_socket] {
         if let Err(e) = std::fs::remove_file(path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(e.into());
         }
     }
-    let listener = UnixListener::bind("/run/hatos/wayland-0")?;
+    let listener = UnixListener::bind(&wayland_socket)?;
     listener.set_nonblocking(true)?;
-    let control = UnixDatagram::bind("/run/hatos/launch")?;
+    let control = UnixDatagram::bind(&launch_socket)?;
     control.set_nonblocking(true)?;
+    Ok((listener, control, wayland_socket))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    console::graphics_mode()?;
+    let uid = hatos_xdg::current_uid();
+    let dirs = hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), uid, |key| {
+        std::env::var_os(key)
+    });
+    let runtime_dir = dirs.runtime_dir_or_default(uid);
+    let display_name = hatos_xdg::wayland_display_from_env();
+    let (listener, control, wayland_socket) = bind_runtime_sockets(&runtime_dir, &display_name)?;
     let mut display = Display::<State>::new()?;
     let handle = display.handle();
     register_globals(&handle);
@@ -103,9 +132,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut fb = framebuffer::Framebuffer::open()?;
     let mut apps = HashMap::new();
-    diagnostic("WAYLAND COMPOSITOR READY: /run/hatos/wayland-0");
-    apps.insert("launcher".to_string(), spawn_app("launcher")?);
-    session_ready(&apps)?;
+    diagnostic(&format!(
+        "WAYLAND COMPOSITOR READY: {}",
+        wayland_socket.display()
+    ));
+    let mut spawn = |app: &str| spawn_app_in(app, &dirs, &display_name);
+    apps.insert("launcher".to_string(), spawn("launcher")?);
+    session_ready(&apps, &runtime_dir)?;
     let start = Instant::now();
     let mut input = HashMap::<std::path::PathBuf, File>::new();
     let mut discovery = Instant::now();
@@ -122,13 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &mut diagnostic,
             )?;
         }
-        launch_requests(
-            &control,
-            &mut apps,
-            &mut state,
-            std::path::Path::new("/run/hatos"),
-            &mut spawn_app,
-        )?;
+        launch_requests(&control, &mut apps, &mut state, &runtime_dir, &mut spawn)?;
         display.dispatch_clients(&mut state)?;
         if discovery.elapsed() >= Duration::from_millis(250) {
             discovery = Instant::now();
@@ -163,12 +190,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             state.damage.clear();
         }
         display.flush_clients()?;
-        reap_apps(
-            &mut apps,
-            &mut state,
-            std::path::Path::new("/run/hatos"),
-            &mut spawn_app,
-        )?;
+        reap_apps(&mut apps, &mut state, &runtime_dir, &mut spawn)?;
         let mut fds = vec![listener.as_fd(), control.as_fd(), display.as_fd()];
         fds.extend(input.values().map(AsFd::as_fd));
         hatos_graphics::wait_for_input(&fds, Duration::from_millis(100))?;

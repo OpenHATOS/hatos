@@ -31,9 +31,10 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel_core::{
-    abi::{KernelSigAction, errno, proc, signal},
+    abi::{KernelSigAction, RLimit64, errno, prio, proc, rlimit, sched_policy, signal},
     dtb::MAX_CPUS,
     jobctl::{self, WaitEventFlags},
+    resource::{CpuAccounting, CpuLimitAction, ResourceLimits},
 };
 
 const KERNEL_STACK_BYTES: usize = 32 * 1024;
@@ -82,6 +83,12 @@ pub struct Task {
     pub group_exit: bool,
     pub wait_stopped: Option<u32>,
     pub wait_continued: bool,
+    pub rlimits: Arc<IrqSpinLock<ResourceLimits>>,
+    pub cpu_acct: CpuAccounting,
+    pub last_acct_ns: u64,
+    pub nice: i32,
+    pub sched_policy: u32,
+    pub quantum_left: u8,
 }
 
 impl Task {
@@ -239,6 +246,12 @@ pub fn current_pid() -> u32 {
         .load(Ordering::Acquire)
 }
 
+/// Return the thread-group ID (POSIX process ID) of the currently running task.
+#[must_use]
+pub fn current_tgid() -> u32 {
+    with_current(|t| t.tgid).unwrap_or_else(current_pid)
+}
+
 /// Run a closure with immutable access to the current task's fields under the scheduler lock.
 pub fn with_current<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
     let pid = current_pid();
@@ -267,15 +280,25 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a user translation fault and recheck the requested access.
-pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> Result<bool, i64> {
+/// Resolve a user translation fault (including lazy main-stack growth) and recheck access.
+pub fn handle_user_fault(
+    fault_va: u64,
+    write: bool,
+    execute: bool,
+    sp_el0: u64,
+) -> Result<bool, i64> {
     let Some(vm) = current_vm() else {
         return Ok(false);
     };
+    let rlim_stack = current_rlimit(rlimit::RLIMIT_STACK).rlim_cur;
     {
         let mut space = vm.lock();
         if !space.needs_frame(fault_va, write, execute) {
-            return Ok(space.retry_user_fault(fault_va, write, execute));
+            if !execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack) {
+                // Fall through to allocate and map the newly grown stack page.
+            } else {
+                return Ok(space.retry_user_fault(fault_va, write, execute));
+            }
         }
     }
     let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
@@ -393,6 +416,12 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         clear_child_tid: 0,
         wait_stopped: None,
         wait_continued: false,
+        rlimits: Arc::new(IrqSpinLock::new(ResourceLimits::new())),
+        cpu_acct: CpuAccounting::default(),
+        last_acct_ns: 0,
+        nice: 0,
+        sched_policy: sched_policy::SCHED_OTHER,
+        quantum_left: kernel_core::resource::nice_to_quantum_ticks(0),
     });
     sched.tasks.insert(pid, task);
     sched.ready.push_back(pid);
@@ -430,6 +459,9 @@ pub fn clone_current(
         parent_ctty,
         parent_mask,
         parent_actions,
+        parent_rlimits,
+        parent_nice,
+        parent_policy,
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
@@ -449,6 +481,9 @@ pub fn clone_current(
             parent.ctty,
             parent.sig_mask,
             parent.sig_actions.clone(),
+            parent.rlimits.clone(),
+            parent.nice,
+            parent.sched_policy,
         )
     };
 
@@ -474,6 +509,12 @@ pub fn clone_current(
         parent_actions
     } else {
         let copy = *parent_actions.lock();
+        Arc::new(IrqSpinLock::new(copy))
+    };
+    let child_rlimits = if share_vm {
+        parent_rlimits
+    } else {
+        let copy = *parent_rlimits.lock();
         Arc::new(IrqSpinLock::new(copy))
     };
 
@@ -547,6 +588,12 @@ pub fn clone_current(
         },
         wait_stopped: None,
         wait_continued: false,
+        rlimits: child_rlimits,
+        cpu_acct: CpuAccounting::default(),
+        last_acct_ns: 0,
+        nice: parent_nice,
+        sched_policy: parent_policy,
+        quantum_left: kernel_core::resource::nice_to_quantum_ticks(parent_nice),
     });
     let mut sched = SCHEDULER.lock();
     if share_vm
@@ -623,6 +670,13 @@ pub fn exit_group(wait_status: i32) -> ! {
     exit_impl(wait_status, true)
 }
 
+fn teardown_process_fds(tgid: u32) {
+    crate::vfs::release_process_locks(tgid);
+    if let Some(fds) = current_fds() {
+        fds.lock().clear();
+    }
+}
+
 fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let pid = current_pid();
     let (tgid, is_subthread, clear_tid, group_killed) =
@@ -644,8 +698,8 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     }
 
     let teardown_process = whole_group || !is_subthread;
-    if teardown_process && let Some(fds) = current_fds() {
-        fds.lock().clear();
+    if teardown_process {
+        teardown_process_fds(tgid);
     }
 
     let empty_ttbr0 = SCHEDULER.lock().empty_ttbr0;
@@ -696,6 +750,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
 
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
         let exited_sid = task.sid;
+        let exited_acct = task.cpu_acct;
         (task.root, task.cwd) = (None, None);
         if let Some(vm) = task.vm.take() {
             dropped_vms.push(vm);
@@ -713,6 +768,9 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
         let ctx_ptr = &raw mut task.ctx;
         if teardown_process {
             notify_orphaned_stopped_groups(sched, exited_sid);
+        }
+        if is_subthread && let Some(leader) = sched.tasks.get_mut(&tgid) {
+            leader.cpu_acct.add_thread(&exited_acct);
         }
         ctx_ptr
     } else {
@@ -860,7 +918,11 @@ pub fn wait4_ex(target_pid: i32, flags: WaitEventFlags) -> Result<Option<(u32, i
                 if !flags.nowait {
                     match kind {
                         WaitHitKind::Zombie => {
-                            sched.tasks.remove(&cpid);
+                            if let Some(reaped_task) = sched.tasks.remove(&cpid)
+                                && let Some(parent) = sched.tasks.get_mut(&parent_tgid)
+                            {
+                                parent.cpu_acct.add_child(&reaped_task.cpu_acct);
+                            }
                         }
                         WaitHitKind::Stopped => {
                             if let Some(t) = sched.tasks.get_mut(&cpid) {
@@ -1245,9 +1307,90 @@ pub fn sleep_interruptible_ns(duration_ns: u64) -> bool {
     switch_out_inner(TaskState::Sleeping(wake), true)
 }
 
+/// Account elapsed user-mode nanoseconds for the current task and enforce `RLIMIT_CPU`.
+pub fn account_user_time() {
+    let now = drivers::timer::uptime_ns();
+    let pid = current_pid();
+    if pid == 0 {
+        return;
+    }
+    let mut sched = SCHEDULER.lock();
+    let Some((tgid, rlimits, delta)) = sched.tasks.get_mut(&pid).map(|task| {
+        let delta = if task.last_acct_ns != 0 {
+            now.saturating_sub(task.last_acct_ns)
+        } else {
+            0
+        };
+        task.last_acct_ns = now;
+        task.cpu_acct.record_user(delta);
+        (task.tgid, task.rlimits.clone(), delta)
+    }) else {
+        return;
+    };
+    if delta == 0 {
+        return;
+    }
+    let total_ns = sched
+        .tasks
+        .values()
+        .filter(|t| t.tgid == tgid)
+        .fold(0u64, |acc, t| acc.saturating_add(t.cpu_acct.total_ns()));
+    let cpu_acct = CpuAccounting {
+        user_ns: total_ns,
+        ..CpuAccounting::default()
+    };
+    let limit = rlimits.lock().get(rlimit::RLIMIT_CPU).unwrap_or(RLimit64 {
+        rlim_cur: rlimit::RLIM_INFINITY,
+        rlim_max: rlimit::RLIM_INFINITY,
+    });
+    let action = cpu_acct.check_cpu_limit(limit);
+    if let Some(task) = sched.tasks.get_mut(&pid) {
+        match action {
+            CpuLimitAction::Ok => {}
+            CpuLimitAction::SoftExceeded => {
+                task.pending_signals |= 1u64 << (proc::SIGXCPU - 1);
+            }
+            CpuLimitAction::HardExceeded => {
+                task.pending_signals |= 1u64 << (proc::SIGKILL - 1);
+            }
+        }
+    }
+}
+
+/// Account elapsed kernel-mode nanoseconds for the current task.
+pub fn account_sys_time() {
+    let now = drivers::timer::uptime_ns();
+    let pid = current_pid();
+    if pid == 0 {
+        return;
+    }
+    let _ = with_current_mut(|task| {
+        if task.last_acct_ns != 0 {
+            task.cpu_acct
+                .record_sys(now.saturating_sub(task.last_acct_ns));
+        }
+        task.last_acct_ns = now;
+    });
+}
+
 /// Called from `handle_el0_irq` when a 100 Hz timer tick fires while in EL0.
 pub fn on_timer_tick() {
-    if current_pid() != 0 {
+    let pid = current_pid();
+    if pid == 0 {
+        return;
+    }
+    account_user_time();
+    let should_yield = with_current_mut(|task| {
+        if task.quantum_left > 1 {
+            task.quantum_left -= 1;
+            false
+        } else {
+            task.quantum_left = kernel_core::resource::nice_to_quantum_ticks(task.nice);
+            true
+        }
+    })
+    .unwrap_or(false);
+    if should_yield {
         yield_now();
     }
 }
@@ -1268,6 +1411,12 @@ fn switch_out_inner(next_state: TaskState, check_signals: bool) -> bool {
             unsafe { SCHEDULER.unlock_raw(saved_daif) };
             return true;
         }
+        let now = drivers::timer::uptime_ns();
+        if task.last_acct_ns != 0 {
+            task.cpu_acct
+                .record_sys(now.saturating_sub(task.last_acct_ns));
+        }
+        task.last_acct_ns = now;
         task.state = next_state;
         if next_state == TaskState::Ready {
             sched.ready.push_back(pid);
@@ -1318,6 +1467,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 && task.vm.is_some()
             {
                 task.state = TaskState::Running(slot);
+                task.last_acct_ns = drivers::timer::uptime_ns();
                 let ttbr0 = task.ttbr0;
                 let ctx_ptr: *const CpuContext = &raw const task.ctx;
                 picked = Some((pid, ttbr0, ctx_ptr));
@@ -1508,4 +1658,271 @@ pub fn set_umask(value: u64) -> i64 {
             u32::try_from(value & 0o777).unwrap_or(0),
         ))
     })
+}
+
+/// Queue signal `sig` on the currently running thread.
+pub fn queue_signal_current(sig: u32) {
+    if (1..=64).contains(&sig) {
+        let _ = with_current_mut(|task| {
+            task.pending_signals |= 1u64 << (sig - 1);
+        });
+    }
+}
+
+/// Read the calling process's current `RLimit64` for `resource`.
+#[must_use]
+pub fn current_rlimit(resource: usize) -> RLimit64 {
+    with_current(|t| t.rlimits.clone())
+        .and_then(|r| r.lock().get(resource).ok())
+        .unwrap_or(RLimit64 {
+            rlim_cur: rlimit::RLIM_INFINITY,
+            rlim_max: rlimit::RLIM_INFINITY,
+        })
+}
+
+/// Read or update `resource` limit for `target_pid` (`0` = current process).
+///
+/// # Errors
+/// Returns `-ESRCH`, `-EINVAL`, or `-EPERM`.
+pub fn prlimit64(
+    target_pid: u32,
+    resource: usize,
+    new_limit: Option<RLimit64>,
+) -> Result<RLimit64, i64> {
+    let resolved = if target_pid == 0 {
+        current_pid()
+    } else {
+        target_pid
+    };
+    let caller_cred = current_cred();
+    let (rlimits, target_cred) = {
+        let sched = SCHEDULER.lock();
+        let target = sched.tasks.get(&resolved).ok_or(-errno::ESRCH)?;
+        (target.rlimits.clone(), target.cred)
+    };
+    if let Some(new_lim) = new_limit {
+        if resolved != current_pid()
+            && !caller_cred.is_privileged(kernel_core::cred::CAP_SYS_RESOURCE)
+            && caller_cred.euid != target_cred.uid
+            && caller_cred.euid != target_cred.euid
+        {
+            return Err(-errno::EPERM);
+        }
+        let has_cap = caller_cred.is_privileged(kernel_core::cred::CAP_SYS_RESOURCE);
+        rlimits.lock().set(resource, new_lim, has_cap)
+    } else {
+        rlimits.lock().get(resource)
+    }
+}
+
+/// Snapshot CPU time accounting for `RUSAGE_SELF`, `RUSAGE_CHILDREN`, or `RUSAGE_THREAD`.
+///
+/// # Errors
+/// Returns `-EINVAL` if `who` is not a supported `RUSAGE_*` constant.
+pub fn get_cpu_acct(who: i32) -> Result<CpuAccounting, i64> {
+    use kernel_core::abi::rusage;
+    match who {
+        rusage::RUSAGE_THREAD => Ok(with_current(|t| t.cpu_acct).unwrap_or_default()),
+        rusage::RUSAGE_SELF | rusage::RUSAGE_CHILDREN => {
+            let tgid = with_current(|t| t.tgid).unwrap_or_else(current_pid);
+            let sched = SCHEDULER.lock();
+            let mut sum = CpuAccounting::default();
+            for task in sched.tasks.values().filter(|t| t.tgid == tgid) {
+                sum.user_ns = sum.user_ns.saturating_add(task.cpu_acct.user_ns);
+                sum.sys_ns = sum.sys_ns.saturating_add(task.cpu_acct.sys_ns);
+                sum.child_user_ns = sum
+                    .child_user_ns
+                    .saturating_add(task.cpu_acct.child_user_ns);
+                sum.child_sys_ns = sum.child_sys_ns.saturating_add(task.cpu_acct.child_sys_ns);
+            }
+            Ok(sum)
+        }
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// Total CPU nanoseconds consumed by the calling thread (`CLOCK_THREAD_CPUTIME_ID`).
+#[must_use]
+pub fn thread_cputime_ns() -> u64 {
+    with_current(|t| t.cpu_acct.total_ns()).unwrap_or(0)
+}
+
+/// Total CPU nanoseconds consumed by the calling process (`CLOCK_PROCESS_CPUTIME_ID`).
+#[must_use]
+pub fn process_cputime_ns() -> u64 {
+    get_cpu_acct(kernel_core::abi::rusage::RUSAGE_SELF).map_or(0, |acct| acct.total_ns())
+}
+
+/// `getpriority(which, who)` returning Linux raw value `20 - nice` (`1..=40`).
+///
+/// # Errors
+/// Returns `-EINVAL` for invalid `which` or `-ESRCH` if no matching process exists.
+pub fn getpriority(which: u64, who: u32) -> Result<i64, i64> {
+    let caller = current_pid();
+    let sched = SCHEDULER.lock();
+    let caller_task = sched.tasks.get(&caller).ok_or(-errno::ESRCH)?;
+    let best_nice = match which {
+        prio::PRIO_PROCESS => {
+            let pid = if who == 0 { caller } else { who };
+            sched.tasks.get(&pid).map(|t| t.nice).ok_or(-errno::ESRCH)?
+        }
+        prio::PRIO_PGRP => {
+            let pgid = if who == 0 { caller_task.pgid } else { who };
+            sched
+                .tasks
+                .values()
+                .filter(|t| t.pgid == pgid)
+                .map(|t| t.nice)
+                .min()
+                .ok_or(-errno::ESRCH)?
+        }
+        prio::PRIO_USER => {
+            let uid = if who == 0 { caller_task.cred.uid } else { who };
+            sched
+                .tasks
+                .values()
+                .filter(|t| t.cred.uid == uid)
+                .map(|t| t.nice)
+                .min()
+                .ok_or(-errno::ESRCH)?
+        }
+        _ => return Err(-errno::EINVAL),
+    };
+    Ok(kernel_core::resource::nice_to_linux_getpriority(best_nice))
+}
+
+/// `setpriority(which, who, niceval)` with POSIX permission checks.
+///
+/// # Errors
+/// Returns `-EINVAL`, `-ESRCH`, `-EPERM`, or `-EACCES`.
+pub fn setpriority(which: u64, who: u32, niceval: i32) -> Result<(), i64> {
+    let caller = current_pid();
+    let mut sched = SCHEDULER.lock();
+    let caller_task = sched.tasks.get(&caller).ok_or(-errno::ESRCH)?;
+    let caller_euid = caller_task.cred.euid;
+    let has_cap = caller_task
+        .cred
+        .is_privileged(kernel_core::cred::CAP_SYS_NICE);
+    let caller_pgid = caller_task.pgid;
+    let real_uid = caller_task.cred.uid;
+
+    let matching_pids: Vec<u32> = match which {
+        prio::PRIO_PROCESS => {
+            let pid = if who == 0 { caller } else { who };
+            if sched.tasks.contains_key(&pid) {
+                vec![pid]
+            } else {
+                return Err(-errno::ESRCH);
+            }
+        }
+        prio::PRIO_PGRP => {
+            let pgid = if who == 0 { caller_pgid } else { who };
+            let pids: Vec<u32> = sched
+                .tasks
+                .values()
+                .filter(|t| t.pgid == pgid)
+                .map(|t| t.pid)
+                .collect();
+            if pids.is_empty() {
+                return Err(-errno::ESRCH);
+            }
+            pids
+        }
+        prio::PRIO_USER => {
+            let uid = if who == 0 { real_uid } else { who };
+            let pids: Vec<u32> = sched
+                .tasks
+                .values()
+                .filter(|t| t.cred.uid == uid)
+                .map(|t| t.pid)
+                .collect();
+            if pids.is_empty() {
+                return Err(-errno::ESRCH);
+            }
+            pids
+        }
+        _ => return Err(-errno::EINVAL),
+    };
+
+    let mut first_err = None;
+    for pid in matching_pids {
+        if let Some(task) = sched.tasks.get_mut(&pid) {
+            match kernel_core::resource::validate_setpriority(
+                task.nice,
+                niceval,
+                caller_euid,
+                task.cred.uid,
+                task.cred.euid,
+                has_cap,
+            ) {
+                Ok(new_nice) => {
+                    task.nice = new_nice;
+                    task.quantum_left = kernel_core::resource::nice_to_quantum_ticks(new_nice);
+                }
+                Err(e) if first_err.is_none() => first_err = Some(e),
+                Err(_) => {}
+            }
+        }
+    }
+    first_err.map_or(Ok(()), Err)
+}
+
+/// `sched_getscheduler(pid)`.
+///
+/// # Errors
+/// Returns `-ESRCH` or `-EINVAL`.
+pub fn getscheduler(pid: i32) -> Result<u32, i64> {
+    if pid < 0 {
+        return Err(-errno::EINVAL);
+    }
+    let resolved = if pid == 0 {
+        current_pid()
+    } else {
+        pid.cast_unsigned()
+    };
+    SCHEDULER
+        .lock()
+        .tasks
+        .get(&resolved)
+        .map(|t| t.sched_policy)
+        .ok_or(-errno::ESRCH)
+}
+
+/// `sched_setscheduler(pid, policy, priority)`.
+///
+/// # Errors
+/// Returns `-ESRCH`, `-EINVAL`, or `-EPERM`.
+pub fn setscheduler(pid: i32, policy: u32, priority: i32) -> Result<(), i64> {
+    if pid < 0 {
+        return Err(-errno::EINVAL);
+    }
+    let validated = kernel_core::resource::validate_sched_setscheduler(policy, priority)?;
+    let resolved = if pid == 0 {
+        current_pid()
+    } else {
+        pid.cast_unsigned()
+    };
+    let mut sched = SCHEDULER.lock();
+    let task = sched.tasks.get_mut(&resolved).ok_or(-errno::ESRCH)?;
+    task.sched_policy = validated;
+    Ok(())
+}
+
+/// `sched_getparam(pid)` returning `sched_priority` (`0` for `SCHED_OTHER`).
+///
+/// # Errors
+/// Returns `-ESRCH` or `-EINVAL`.
+pub fn getparam(pid: i32) -> Result<i32, i64> {
+    let _ = getscheduler(pid)?;
+    Ok(0)
+}
+
+/// `sched_setparam(pid, priority)`.
+///
+/// # Errors
+/// Returns `-ESRCH` or `-EINVAL`.
+pub fn setparam(pid: i32, priority: i32) -> Result<(), i64> {
+    let policy = getscheduler(pid)?;
+    let _ = kernel_core::resource::validate_sched_setscheduler(policy, priority)?;
+    Ok(())
 }

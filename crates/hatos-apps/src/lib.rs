@@ -1,4 +1,5 @@
-//! Built-in application catalog. IDs are the compositor's launch allowlist.
+//! Built-in application catalog and XDG Desktop Entry / Icon Theme discovery.
+pub mod desktop;
 /// Metadata for one single-instance guest application.
 pub struct AppSpec {
     pub id: &'static str,
