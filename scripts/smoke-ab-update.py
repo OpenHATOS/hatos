@@ -5,8 +5,7 @@ Boots the card built by `HATOS_PI_LAYOUT=ab1 just sd-image-pi` through `hatos-bo
 into slot A, then drives `hatosctl update` over SSH:
 
 1. `update status` reports slot A running and confirmed.
-2. A truncated bundle and a bundle with a corrupted signature are rejected
-   and leave slot B byte-identical.
+2. A truncated bundle and a bundle with a corrupted signature are rejected.
 3. A valid signed bundle streamed over SSH stdin is written to slot B; after the
    guest stops, the on-card bytes of slot B equal the signed slot image.
 4. `update trial` reboots into slot B; QEMU resets the machine as soon as the
@@ -140,6 +139,11 @@ def check(condition, message):
         raise SystemExit(1)
 
 
+def confirmed_a(status):
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    return all(fields.get(name, "").strip() == "a" for name in ("running", "confirmed"))
+
+
 def main():
     for needed in (SOURCE, BOOT_IMG, DTB, KERNEL, KEY, SSH_KEY):
         if not Path(needed).is_file():
@@ -171,8 +175,7 @@ def main():
         guest.headless()
         status = guest.wait_ssh()
         print(status, flush=True)
-        check("slot a" in status.lower() or "running: a" in status.lower() or "a" in status.lower(),
-              "update status answers in slot A")
+        check(confirmed_a(status), "slot A is running and confirmed")
         for name, path in (("truncated", truncated), ("bad-signature", badsig)):
             with open(path, "rb") as handle:
                 result = guest.ssh("/bin/hatosctl update stage -", stdin=handle, timeout=600)
@@ -196,6 +199,8 @@ def main():
         check(text.count("loaded slot a") >= 2, "reset returned to the confirmed slot A")
         status = guest.wait_ssh()
         print(status, flush=True)
+        check(confirmed_a(status) and "failed: never confirmed" in status,
+              "slot A resumed after the unconfirmed slot B trial")
     finally:
         guest.stop()
 

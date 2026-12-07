@@ -106,6 +106,9 @@ non-root users, a 300 KiB single `write(2)` to the inactive slot with read-back,
 and the `/dev/hatos-bootenv` mapping onto `0x20000` and `0x80000` with the
 neighbouring bytes unchanged. QEMU cannot exercise the real watchdog countdown,
 so the hardware takeover is covered only by host unit tests until a bench run.
+The same fixture checks that `recvmsg` returns the IPv4 datagram sender and
+address length used by the guest's DNS resolver.
+
 The serial log is saved in `build/rust-update-nodes-smoke.log`.
 
 Run `just smoke-rust-ext4-ro` to exercise the Rust ext4 reader against a

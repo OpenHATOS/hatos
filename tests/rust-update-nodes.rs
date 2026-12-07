@@ -7,6 +7,8 @@ use std::{
     ffi::c_int,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
+    net::UdpSocket,
+    os::fd::AsRawFd,
     os::unix::fs::FileExt,
     thread::sleep,
     time::Duration,
@@ -14,6 +16,27 @@ use std::{
 
 unsafe extern "C" {
     fn setresuid(real: u32, effective: u32, saved: u32) -> c_int;
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut u8,
+    namelen: u32,
+    iov: *mut IoVec,
+    iovlen: usize,
+    control: *mut u8,
+    controllen: usize,
+    flags: c_int,
+}
+
+unsafe extern "C" {
+    fn recvmsg(fd: c_int, message: *mut MsgHdr, flags: c_int) -> isize;
 }
 
 const SECTOR: u64 = 512;
@@ -170,6 +193,46 @@ fn bootenv() {
     println!("BOOTENV PASS");
 }
 
+fn recvmsg_reports_ipv4_sender() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sender
+        .send_to(b"update", receiver.local_addr().unwrap())
+        .unwrap();
+    let mut address = [0u8; 32];
+    let mut data = [0u8; 16];
+    let mut iov = IoVec {
+        base: data.as_mut_ptr(),
+        len: data.len(),
+    };
+    let mut message = MsgHdr {
+        name: address.as_mut_ptr(),
+        namelen: address.len().try_into().unwrap(),
+        iov: &raw mut iov,
+        iovlen: 1,
+        control: std::ptr::null_mut(),
+        controllen: 0,
+        flags: 0,
+    };
+    // SAFETY: The message and both pointed-to buffers are valid and writable.
+    assert_eq!(
+        unsafe { recvmsg(receiver.as_raw_fd(), &raw mut message, 0) },
+        6
+    );
+    assert_eq!(&data[..6], b"update");
+    assert_eq!(message.namelen, 16);
+    assert_eq!(u16::from_ne_bytes(address[..2].try_into().unwrap()), 2);
+    assert_eq!(
+        u16::from_be_bytes(address[2..4].try_into().unwrap()),
+        sender.local_addr().unwrap().port()
+    );
+    assert_eq!(&address[4..8], &[127, 0, 0, 1]);
+    println!("RECVMSG IPv4 PEER PASS");
+}
+
 fn unprivileged() {
     // SAFETY: Plain credential syscall without pointers.
     assert_eq!(unsafe { setresuid(1000, 1000, 1000) }, 0);
@@ -189,6 +252,7 @@ fn main() {
     slot_refusals();
     slot_writes();
     bootenv();
+    recvmsg_reports_ipv4_sender();
     unprivileged();
     println!("UPDATE NODES PASS");
 }
