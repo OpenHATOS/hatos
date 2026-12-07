@@ -132,7 +132,7 @@ check-userspace:
 
 # Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatos-xdg hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-release hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatos-xdg hatosctl
 
 # Regenerate the pinned Linux arm64 ABI reference artifact (override Linux source via HATOS_LINUX_SRC).
 abi-reference:
@@ -304,6 +304,31 @@ build-boot:
 smoke-boot: build-boot
     python3 scripts/smoke-hatos-boot.py
 
+# Build an A/B (ab1) card image with hatos-image and boot both slots through hatos-boot in QEMU (test kernel).
+smoke-ab1: build-boot
+    python3 scripts/smoke-ab1-image.py
+
+# Real kernel on an ab1 card in QEMU: signed update over SSH into slot B, bad bundles, trial fallback (needs HATOS_PI_LAYOUT=ab1 just sd-image-pi first).
+smoke-ab-update:
+    python3 scripts/smoke-ab-update.py
+
+# Build a disposable headless QEMU card and run the signed A/B update smoke.
+smoke-ab-update-fixture:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p build/fixtures
+    fixture=$(mktemp -d build/fixtures/ab-update-card.XXXXXXXX)
+    trap 'rm -rf -- "$fixture"' EXIT
+    mkdir -p "$fixture/firmware/overlays"
+    for file in bootcode.bin start.elf fixup.dat bcm2710-rpi-3-b.dtb overlays/disable-bt.dtbo; do
+        printf 'QEMU fixture, not Pi firmware\n' > "$fixture/firmware/$file"
+    done
+    cargo run --locked --quiet -p hatos-image -- release keygen --out-dir "$fixture"
+    export HATOS_SD_IMAGE="$fixture/card.img"
+    export HATOS_UPDATE_SIGNING_KEY="$fixture/update.key"
+    HATOS_SD_RESET=0 HATOS_RUST_KERNEL_HEADLESS=0 HATOS_OTEL=off HATOS_PI_LAYOUT=ab1 HATOS_PI_KERNEL8=hatos HATOS_PI_BOOT_DIR="$fixture/firmware" HATOS_UPDATE_KEY="$fixture/update.pub" just sd-image-pi
+    just smoke-ab-update
+
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
     HATOS_KERNEL=rust just boot
@@ -336,6 +361,10 @@ smoke-rust-sd: build-rust-kernel build-rust-kernel-slim
 # Exercise SD swap under real memory pressure in QEMU.
 smoke-rust-swap: build-rust-kernel build-rust-kernel-slim
     python3 scripts/smoke-rust-sd.py --swap-pressure
+
+# Verify the A/B update nodes (/dev/watchdog, slot writes, /dev/hatos-bootenv) in QEMU.
+smoke-rust-update-nodes: build-rust-kernel build-rust-kernel-slim
+    python3 scripts/smoke-rust-update-nodes.py
 
 # Build and verify hatos-uartboot + slim kernel + external initrd end-to-end in QEMU.
 smoke-uartboot: build-rust-kernel build-rust-kernel-slim build-uartboot

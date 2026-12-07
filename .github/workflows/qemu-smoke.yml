@@ -67,7 +67,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison clang cpio device-tree-compiler e2fsprogs flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
+          sudo apt-get install -y bc binutils-aarch64-linux-gnu bison clang cpio device-tree-compiler e2fsprogs flex gcc git libssl-dev libsqlite3-dev make openssl pkg-config python3 qemu-system-arm
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-unknown-linux-musl, aarch64-unknown-none-softfloat
@@ -135,6 +135,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/mock-bin/systemctl"
           PATH="$RUNNER_TEMP/mock-bin:$PATH" bash scripts/install-journal.sh
           time just smoke-forwarding
+      - name: Smoke A/B selector, kernel nodes, and signed update
+        id: ab_update
+        run: |
+          time just smoke-ab1
+          time just smoke-rust-update-nodes
+          time just smoke-ab-update-fixture
       - name: Upload diagnostics
         if: failure() || steps.launcher.outcome == 'failure' || steps.forwarding.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -142,6 +148,7 @@ jobs:
           name: qemu-smoke-diagnostics
           path: |
             build/*.log
+            build/fixtures/smoke-ab-update/serial.log
             build/fixtures/*-failure/*.log
             build/*-session.txt
             build/*.ppm
@@ -157,6 +164,7 @@ jobs:
           SERVICES: ${{ steps.services.outcome || 'skipped' }}
           HGIT: ${{ steps.hgit.outcome || 'skipped' }}
           WAYLAND: ${{ steps.wayland.outcome || 'skipped' }}
+          AB_UPDATE: ${{ steps.ab_update.outcome || 'skipped' }}
           LAUNCHER: ${{ steps.launcher.outcome || 'skipped' }}
           FORWARDING: ${{ steps.forwarding.outcome || 'skipped' }}
           CARGO_HIT: ${{ steps.cargo-cache.outputs.cache-hit }}
@@ -183,6 +191,7 @@ jobs:
             echo "| Services | $SERVICES |"
             echo "| hgit | $HGIT |"
             echo "| Wayland | $WAYLAND |"
+            echo "| A/B selector, kernel nodes, and signed update | $AB_UPDATE |"
             echo "| Launcher (advisory) | $LAUNCHER |"
             echo "| Forwarding (advisory) | $FORWARDING |"
             echo

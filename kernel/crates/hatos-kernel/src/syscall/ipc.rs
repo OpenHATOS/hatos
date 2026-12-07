@@ -91,15 +91,20 @@ fn read_sockaddr_in(addr_va: u64, addrlen: u64) -> Result<([u8; 4], u16), i64> {
     Ok((ip, port))
 }
 
+fn sockaddr_in_bytes(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    out[2..4].copy_from_slice(&port.to_be_bytes());
+    out[4..8].copy_from_slice(&ip);
+    out
+}
+
 fn write_sockaddr_in(addr_va: u64, addrlen_va: u64, ip: [u8; 4], port: u16) -> Result<(), i64> {
     if addr_va == 0 || addrlen_va == 0 {
         return Ok(());
     }
     let cap = u32::from_le_bytes(uaccess::read_user_bytes::<4>(addrlen_va)?) as usize;
-    let mut out = [0u8; 16];
-    out[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
-    out[2..4].copy_from_slice(&port.to_be_bytes());
-    out[4..8].copy_from_slice(&ip);
+    let out = sockaddr_in_bytes(ip, port);
     let copy_len = out.len().min(cap);
     uaccess::copy_to_user(addr_va, &out[..copy_len])?;
     uaccess::copy_to_user(addrlen_va, &16u32.to_le_bytes())
@@ -725,7 +730,7 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
         0
     };
 
-    let (n, rx_fds) = match sock {
+    let (n, rx_fds, peer) = match sock {
         AnySocket::Unix(u) => {
             let deadline = u
                 .lock()
@@ -738,7 +743,7 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                         if res.bytes < kbuf.len() {
                             file.bump_io_seq();
                         }
-                        break (res.bytes, res.fds);
+                        break (res.bytes, res.fds, None);
                     }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
@@ -767,11 +772,11 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             loop {
                 sched::check_pending_signals();
                 match inet.lock().try_recv(&mut kbuf) {
-                    Ok((n, _peer)) => {
+                    Ok((n, peer)) => {
                         if n < kbuf.len() {
                             file.bump_io_seq();
                         }
-                        break (n, Vec::new());
+                        break (n, Vec::new(), peer);
                     }
                     Err(e) if e == -errno::EAGAIN => {
                         file.bump_io_seq();
@@ -806,6 +811,17 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             }
             off += take;
         }
+    }
+
+    if let Some((ip, port)) = peer
+        && msg.msg_name != 0
+    {
+        let address = sockaddr_in_bytes(ip, port);
+        let copied = address.len().min(msg.msg_namelen as usize);
+        if let Err(err) = uaccess::copy_to_user(msg.msg_name, &address[..copied]) {
+            return err;
+        }
+        msg.msg_namelen = 16;
     }
 
     if !rx_fds.is_empty() && msg.msg_control != 0 {

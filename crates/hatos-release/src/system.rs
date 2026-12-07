@@ -1,0 +1,271 @@
+//! The real device paths and the small system helpers behind them.
+//!
+//! Every path is a field of [`Paths`] so tests (and `hatosctl` tests) point
+//! them at temporary files. None of these helpers is called by the host-side
+//! `hatos-image release` commands.
+
+use std::any::Any;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::VerifyingKey;
+
+use crate::bundle::parse_public_key;
+use crate::device::{FileDevice, RawDevice};
+use crate::error::Error;
+use crate::state::{Slot, running_slot_from_cmdline};
+
+/// Removes the lock when its owner releases it.
+struct LockGuard(PathBuf);
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn busy_lock() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress")
+}
+
+fn create_lock(path: &Path) -> io::Result<(File, LockGuard)> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                busy_lock()
+            } else {
+                error
+            }
+        })?;
+    Ok((file, LockGuard(path.to_owned())))
+}
+
+/// Treat unreadable or incomplete owner records as held.
+fn lock_owner_alive(lock: &Path) -> bool {
+    let owner = match std::fs::read_to_string(lock) {
+        Ok(text) => text.trim().parse::<u32>().ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => None,
+    };
+    owner.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
+}
+
+/// Locations of the update-related device nodes and files.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// Kernel command line.
+    pub cmdline: PathBuf,
+    /// Boot environment node (two 16 KiB copies back to back).
+    pub bootenv: PathBuf,
+    /// Slot A partition.
+    pub slot_a: PathBuf,
+    /// Slot B partition.
+    pub slot_b: PathBuf,
+    /// Watchdog node.
+    pub watchdog: PathBuf,
+    /// Single-writer lock in the current boot's runtime directory.
+    pub lock: PathBuf,
+    /// Trusted ed25519 public key (hex).
+    pub trusted_key: PathBuf,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            cmdline: "/proc/cmdline".into(),
+            bootenv: "/dev/hatos-bootenv".into(),
+            slot_a: Slot::A.device_path().into(),
+            slot_b: Slot::B.device_path().into(),
+            watchdog: "/dev/watchdog".into(),
+            lock: "/run/hatos-update.lock".into(),
+            trusted_key: "/etc/local/update/trusted.pub".into(),
+        }
+    }
+}
+
+impl Paths {
+    /// The partition node for a slot.
+    #[must_use]
+    pub fn slot(&self, slot: Slot) -> &Path {
+        match slot {
+            Slot::A => &self.slot_a,
+            Slot::B => &self.slot_b,
+        }
+    }
+
+    /// Read the running slot from the command line.
+    ///
+    /// # Errors
+    /// The command line is unreadable or names no slot.
+    pub fn running_slot(&self) -> Result<Slot, Error> {
+        let text = std::fs::read_to_string(&self.cmdline)?;
+        running_slot_from_cmdline(&text).ok_or_else(|| {
+            Error::Refused("kernel command line has no hatos.root=LABEL=hatos-root-<a|b>".into())
+        })
+    }
+
+    /// Open a node for raw access. Never creates or truncates.
+    ///
+    /// # Errors
+    /// The open failed.
+    pub fn open_device(path: &Path, write: bool) -> io::Result<Box<dyn RawDevice>> {
+        let file = OpenOptions::new().read(true).write(write).open(path)?;
+        Ok(Box::new(FileDevice::new(file)))
+    }
+
+    /// Take the exclusive update lock; it is released when the value drops.
+    ///
+    /// A short-lived exclusive claim covers every acquisition and PID write.
+    /// Removing a stale lock cannot delete a new owner's record or interrupt
+    /// a PID write. The runtime filesystem clears both records on reboot.
+    ///
+    /// # Errors
+    /// The lock cannot be created, or another update holds it.
+    pub fn lock(&self) -> io::Result<Box<dyn Any>> {
+        let (_file, _claim) = create_lock(&self.lock.with_extension("acquire"))?;
+        if lock_owner_alive(&self.lock) {
+            return Err(busy_lock());
+        }
+        match std::fs::remove_file(&self.lock) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let (mut file, guard) = create_lock(&self.lock)?;
+        file.write_all(std::process::id().to_string().as_bytes())?;
+        Ok(Box::new(guard))
+    }
+
+    /// Disarm the watchdog by writing `V`.
+    ///
+    /// # Errors
+    /// The node cannot be opened or written.
+    pub fn disarm_watchdog(&self) -> io::Result<()> {
+        let mut file: File = OpenOptions::new().write(true).open(&self.watchdog)?;
+        file.write_all(b"V")
+    }
+
+    /// Read the trusted public key.
+    ///
+    /// # Errors
+    /// The file is missing or not a valid key.
+    pub fn trusted_key(&self) -> Result<VerifyingKey, Error> {
+        let text = std::fs::read_to_string(&self.trusted_key).map_err(|e| {
+            Error::Refused(format!(
+                "cannot read trusted key {}: {e}",
+                self.trusted_key.display()
+            ))
+        })?;
+        parse_public_key(&text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(dir: &Path) -> Paths {
+        Paths {
+            cmdline: dir.join("cmdline"),
+            bootenv: dir.join("bootenv"),
+            slot_a: dir.join("a"),
+            slot_b: dir.join("b"),
+            watchdog: dir.join("watchdog"),
+            lock: dir.join("lock"),
+            trusted_key: dir.join("trusted.pub"),
+        }
+    }
+
+    #[test]
+    fn running_slot_comes_from_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        assert!(p.running_slot().is_err());
+        std::fs::write(&p.cmdline, "quiet hatos.root=LABEL=hatos-root-b\n").unwrap();
+        assert_eq!(p.running_slot().unwrap(), Slot::B);
+        std::fs::write(&p.cmdline, "quiet\n").unwrap();
+        assert!(matches!(p.running_slot(), Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let held = p.lock().unwrap();
+        let err = p.lock().err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        drop(held);
+        assert!(p.lock().is_ok());
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_process_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        std::fs::write(&p.lock, u32::MAX.to_string()).unwrap();
+        assert!(p.lock().is_ok());
+        // A lock owned by a live process (this one) is respected.
+        std::fs::write(&p.lock, std::process::id().to_string()).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn an_acquisition_claim_blocks_new_writers_and_stale_lock_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let claim = create_lock(&p.lock.with_extension("acquire")).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(std::fs::symlink_metadata(&p.lock).is_err());
+
+        std::fs::write(&p.lock, u32::MAX.to_string()).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            std::fs::read_to_string(&p.lock).unwrap(),
+            u32::MAX.to_string()
+        );
+        drop(claim);
+
+        let owner = p.lock().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p.lock).unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(owner);
+        assert!(std::fs::symlink_metadata(&p.lock).is_err());
+    }
+
+    #[test]
+    fn watchdog_gets_a_v_and_a_missing_node_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        assert!(p.disarm_watchdog().is_err());
+        std::fs::write(&p.watchdog, "").unwrap();
+        p.disarm_watchdog().unwrap();
+        assert_eq!(std::fs::read(&p.watchdog).unwrap(), b"V");
+    }
+
+    #[test]
+    fn open_device_never_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Paths::open_device(&dir.path().join("none"), true).is_err());
+    }
+
+    #[test]
+    fn trusted_key_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        assert!(p.trusted_key().is_err());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key();
+        std::fs::write(
+            &p.trusted_key,
+            format!("{}\n", crate::hex::encode(&key.to_bytes())),
+        )
+        .unwrap();
+        assert_eq!(p.trusted_key().unwrap(), key);
+    }
+}

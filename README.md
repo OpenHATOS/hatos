@@ -220,6 +220,7 @@ just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded 
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
 just smoke-boot      # QEMU hatos-boot (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti)
+just smoke-ab1       # QEMU: hatos-image ab1 card image boots slot A, a slot B trial and rolls back through hatos-boot
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
@@ -295,7 +296,8 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `bootcode/` | Open Raspberry Pi 3 B boot firmware (in progress): a VideoCore IV VPU stage-1 built with `vc4-elf-gcc`, plus Rust host tooling (`hatos-bootcode`) for the register map and image layout. See [bootcode/README.md](bootcode/README.md) |
 | `crates/hatos-init` | PID 1: core mounts, unit lifecycle, targets, journal, orphan reaping |
 | `crates/hatos-service` | Shared unit schema, control protocol, readiness helper |
-| `crates/hatosctl` | Service control, journal queries, reboot/poweroff, and `play` media player |
+| `crates/hatosctl` | Service control, journal queries, reboot/poweroff, `play` media player, and `update` (signed A/B release staging and HTTPS fetch) |
+| `crates/hatos-release` | Signed release bundle format, boot-environment codec and slot-state transitions shared by `hatosctl update` and `hatos-image release` |
 | `crates/hatos-logd` | Host mutual-TLS syslog collector with SQLite FTS, gzip archives and OpenObserve log forwarding |
 | `crates/hatos-otel` | Guest OpenTelemetry export (OTLP/HTTP over mutual TLS); off unless the kernel command line has `hatos.otel=IP:PORT` |
 | `crates/hatos-mcp` | Host-only read-only MCP endpoint (loopback `127.0.0.1:5090`) over the OpenObserve telemetry, for AI agents |
@@ -339,6 +341,7 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- The opt-in Pi 3 B A/B updater supports signed releases and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client sets the download timeout from the signed bundle size. QEMU covers staging and fallback. Healthy watchdog trials and power-cut behavior require the physical bench ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
   matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
@@ -365,7 +368,7 @@ desktop distribution.
 - The pinned Linux `v7.3.7` native AArch64 ABI reference, `CONFIG_*` feature gates, AArch32 exclusion (`CONFIG_COMPAT` unset), and per-interface compatibility status are tracked in the [Linux ABI reference](docs/linux-abi-reference.md) and [baseline JSON](docs/baselines/linux-7.3.7-arm64-abi.json) ([#106](https://github.com/kerryhatcher/hatos/issues/106)).
 - The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
 - `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing and Rust SD-root boot were verified on a physical Pi 3 B. The Linux fallback was tested in QEMU. An interrupted first flash can resume at readback with the [original token and image](docs/storage.md). [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
-- The current Pi SD card has one system root. [A/B network updates and boot rollback](docs/system-updates.md) are planned in [#93](https://github.com/kerryhatcher/hatos/issues/93). [Persistent SSH credentials](docs/networking-ssh.md#rust-ssh-server-and-keys) can already survive host image rebuilds.
+- The default Pi SD card has one system root. `HATOS_PI_LAYOUT=ab1 just sd-image-pi` builds the A/B card with two 4 GiB slots, shared data and redundant boot state. Provision it on a spare card before running the update commands. See [storage](docs/storage.md#the-ab-ab1-layout) and [system updates](docs/system-updates.md).
 - The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`: see [Plan D4](docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) ([#72](https://github.com/kerryhatcher/hatos/issues/72), [#47](https://github.com/kerryhatcher/hatos/issues/47), [#95](https://github.com/kerryhatcher/hatos/issues/95)).
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).

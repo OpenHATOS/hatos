@@ -26,7 +26,7 @@ use kernel_core::{
     block::{
         BlockDevice, CardLayout, MbrPartition, PartitionDevice, R1_READ_ERRORS, R1_WRITE_ERRORS,
         ReadCache, SECTOR_SIZE, SdDeadline, check_sd_status, classify, hatos_root_label, parse_mbr,
-        read_bytes, sd_transfer_ready, validate_partitions,
+        read_bytes, sd_transfer_ready, validate_partitions, write_bytes,
     },
     ext2::{Ext2Fs, LegacyProbe, probe_legacy_partition},
     fat32::{Fat32Fs, Fat32MountInfo, FatDirEntry},
@@ -194,6 +194,30 @@ pub fn read_at(minor: u8, offset: usize, dst: &mut [u8]) -> Result<usize, i64> {
     let part = part.ok_or(-errno::ENODEV)?;
     let mut view = PartitionDevice::new(disk, part.start_lba, part.sector_count)?;
     read_bytes(&mut view, offset as u64, dst)
+}
+
+/// Whether both raw boot-environment copies lie below the first partition.
+#[must_use]
+pub fn bootenv_available() -> bool {
+    CARD.lock().as_ref().is_some_and(|card| {
+        card.parts
+            .iter()
+            .map(|part| part.start_lba)
+            .min()
+            .is_some_and(kernel_core::update::bootenv_below_partition)
+    })
+}
+
+/// Read one env-copy piece at an absolute disk offset (see `kernel_core::update`).
+pub fn bootenv_read(disk_offset: u64, dst: &mut [u8]) -> Result<usize, i64> {
+    let mut disk = CARD.lock().as_ref().ok_or(-errno::ENODEV)?.disk;
+    read_bytes(&mut disk, disk_offset, dst)
+}
+
+/// Write one env-copy piece at an absolute disk offset (see `kernel_core::update`).
+pub fn bootenv_write(disk_offset: u64, src: &[u8]) -> Result<(), i64> {
+    let mut disk = CARD.lock().as_ref().ok_or(-errno::ENODEV)?.disk;
+    write_bytes(&mut disk, disk_offset, src)
 }
 
 // Only one filesystem or swap area may own a physical partition. Every ClaimedPartition holds

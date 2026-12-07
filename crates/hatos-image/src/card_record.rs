@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::card_fingerprint::CardFingerprint;
+use crate::{card_fingerprint::CardFingerprint, mbr::LayoutKind};
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,8 +18,26 @@ pub(crate) struct Record {
     pub(crate) device: PathBuf,
     pub(crate) image: PathBuf,
     pub(crate) generation: String,
+    /// The partition layout flashed (`single` or `ab1`); cards recorded before
+    /// the A/B layout existed have no such field and are `single`.
+    #[serde(default = "single_layout")]
+    pub(crate) layout: String,
     pub(crate) flashed_at_unix: u64,
     pub(crate) fingerprint: CardFingerprint,
+}
+
+fn single_layout() -> String {
+    LayoutKind::Single.name().to_owned()
+}
+
+impl Record {
+    /// The recorded layout.
+    ///
+    /// # Errors
+    /// An unknown layout name.
+    pub(crate) fn layout_kind(&self) -> io::Result<LayoutKind> {
+        LayoutKind::parse(&self.layout)
+    }
 }
 
 pub(crate) struct Store {
@@ -84,6 +102,7 @@ impl PendingRecord<'_> {
         device: PathBuf,
         image: PathBuf,
         generation: String,
+        layout: LayoutKind,
         fingerprint: CardFingerprint,
     ) -> io::Result<()> {
         let now = SystemTime::now()
@@ -93,6 +112,7 @@ impl PendingRecord<'_> {
             device,
             image,
             generation,
+            layout: layout.name().to_owned(),
             fingerprint,
             flashed_at_unix: now.as_secs(),
         };
@@ -231,10 +251,12 @@ mod tests {
                 device.clone(),
                 "card.img".into(),
                 "test-generation".into(),
+                LayoutKind::Ab1,
                 fingerprint,
             )
             .unwrap();
         let record = store.read().unwrap().unwrap();
+        assert_eq!(record.layout_kind().unwrap(), LayoutKind::Ab1);
         assert_eq!(record.device, device);
         assert_eq!(record.fingerprint.disk_id, Some(0xa123_4567));
         assert_eq!(record.generation, "test-generation");
@@ -242,6 +264,37 @@ mod tests {
             fs::metadata(store.path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn a_record_from_before_the_ab1_layout_is_single() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new("old-card", Some(temp.path().to_path_buf())).unwrap();
+        fs::write(
+            &store.path,
+            "device = \"/dev/disk/by-id/old-card\"\nimage = \"old.img\"\ngeneration = \"g\"\nflashed_at_unix = 1\n\n[fingerprint]\nsize_bytes = 4096\nlogical_block = 512\nparts = []\n",
+        )
+        .unwrap();
+        let record = store.read().unwrap().unwrap();
+        assert_eq!(record.layout_kind().unwrap(), LayoutKind::Single);
+    }
+
+    #[test]
+    fn an_unknown_recorded_layout_is_an_error() {
+        let record = Record {
+            device: "d".into(),
+            image: "i".into(),
+            generation: "g".into(),
+            layout: "ab9".into(),
+            flashed_at_unix: 0,
+            fingerprint: CardFingerprint {
+                size_bytes: 0,
+                logical_block: 512,
+                disk_id: None,
+                parts: Vec::new(),
+            },
+        };
+        assert!(record.layout_kind().is_err());
     }
 
     #[test]

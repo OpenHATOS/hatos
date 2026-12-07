@@ -202,3 +202,59 @@ fn build_boot_operands_are_split_as_bytes() {
     assert!(e.contains("16 bytes"), "{e}");
     assert!(build("generation=g".into(), &["stray"]).contains("unexpected arguments: stray"));
 }
+
+#[test]
+fn build_takes_the_ab1_layout_options() {
+    let dir = TestDir::new("cli-ab1");
+    for (name, data) in [
+        ("root.list", "dir /etc 755 0 0\n"),
+        ("data-layout", "version 1\n"),
+        ("generation", "gen-ab1\n"),
+        ("kernel8.img", "hatos-boot"),
+        ("Image", "kernel"),
+        ("trusted.pub", "0123456789abcdef0123456789abcdef"),
+    ] {
+        fs::write(dir.path(name), data).unwrap();
+    }
+    let image = dir.path("ab1.img");
+    let base = [
+        "--image".to_owned(),
+        p(&image).to_owned(),
+        "--rootfs-list".to_owned(),
+        p(&dir.path("root.list")).to_owned(),
+        "--data-layout".to_owned(),
+        p(&dir.path("data-layout")).to_owned(),
+        "--boot".to_owned(),
+        format!("generation={}", p(&dir.path("generation"))),
+        "--boot".to_owned(),
+        format!("kernel8.img={}", p(&dir.path("kernel8.img"))),
+    ];
+    let build = |extra: &[&str]| {
+        let all: Vec<&str> = base
+            .iter()
+            .map(String::as_str)
+            .chain(extra.iter().copied())
+            .collect();
+        go("build", &all)
+    };
+    let (r, ..) = build(&["--layout", "ab9"]);
+    assert!(r.unwrap_err().to_string().contains("unknown layout"));
+    let (r, ..) = build(&["--layout", "ab1"]);
+    assert!(r.unwrap_err().to_string().contains("--slot-kernel"));
+    assert!(!image.exists());
+    let kernel = dir.path("Image");
+    let key = dir.path("trusted.pub");
+    let (r, out, _) = build(&[
+        "--layout",
+        "ab1",
+        "--slot-kernel",
+        p(&kernel),
+        "--update-key",
+        p(&key),
+    ]);
+    r.unwrap();
+    assert!(out.contains("created"), "{out}");
+    let (r, out, _) = go("probe", &["--image", p(&image)]);
+    r.unwrap();
+    assert!(out.contains("generation=gen-ab1"), "{out}");
+}

@@ -1,6 +1,6 @@
 //! Synthetic device nodes and their metadata.
 
-use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat};
+use super::{DirBacking, FileObject, OpenFile, sd, synthetic_stat, update};
 use crate::{drivers, ipc};
 use alloc::{format, sync::Arc, vec::Vec};
 use kernel_core::mount::Loc;
@@ -128,6 +128,18 @@ pub(super) fn open(
                 });
             }
             entries.extend(sd::dev_entries());
+            entries.push(DirEntry {
+                ino: 60,
+                name: "watchdog".into(),
+                kind: d_type::DT_CHR,
+            });
+            if update::bootenv_ready() {
+                entries.push(DirEntry {
+                    ino: 61,
+                    name: "hatos-bootenv".into(),
+                    kind: d_type::DT_CHR,
+                });
+            }
             if drivers::usb_storage::is_ready() {
                 entries.push(DirEntry {
                     ino: 18,
@@ -205,6 +217,8 @@ pub(super) fn open(
                 flags,
             ))
         }
+        "/watchdog" => update::open_watchdog(flags),
+        "/hatos-bootenv" => update::open_bootenv(flags),
         "/null" => Ok(OpenFile::new(FileObject::Null, flags)),
         "/console" | "/ttyAMA0" => Ok(OpenFile::new(FileObject::Console, flags)),
         "/tty1" => Ok(OpenFile::new(FileObject::Tty1, flags)),
@@ -308,6 +322,8 @@ pub(super) fn stat(sub: &str) -> Result<Stat, i64> {
             sd::stat_device(sd::node_minor(sub).ok_or(-errno::ENOENT)?)
         }
         "/" | "/pts" | "/input" => Ok(synthetic_stat(1, 5, file_mode::S_IFDIR | 0o755, 0)),
+        "/watchdog" => Ok(update::stat_watchdog()),
+        "/hatos-bootenv" => update::stat_bootenv(),
         "/null" | "/console" | "/ttyAMA0" | "/tty1" | "/ptmx" => {
             Ok(synthetic_stat(2, 5, file_mode::S_IFCHR | 0o666, 0))
         }

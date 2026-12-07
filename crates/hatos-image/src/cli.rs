@@ -13,7 +13,7 @@ use crate::{
     ext4::JOURNAL_MIB,
     install::{BuildArgs, Outcome, run_build},
     lock::lock_image,
-    mbr::{IMAGE_BYTES, decode_mbr, layout},
+    mbr::{IMAGE_BYTES, LayoutKind, decode_mbr, layout_of},
     probe::{probe_data, read_generation_of},
     repair::{RepairMode, RepairOutcome, extract_partition, fsck_real},
     testing::{CorruptOp, corrupt_for_test},
@@ -22,6 +22,7 @@ use crate::{
 /// The usage text.
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
+      [--layout single|ab1 [--slot-kernel P] [--update-key P]]
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -29,11 +30,14 @@ pub const USAGE: &str = "usage:
   hatos-image flash --image P --device P --token TOKEN [--initial-fingerprint SPEC] [--state-dir DIR]
   hatos-image verify-card --image P --device P [--full] [--state-dir DIR]
   hatos-image recover-card --image P --device P --token TOKEN [--state-dir DIR]
+  hatos-image release channel --bundle P --key P --out P --expires-unix N
+  hatos-image release keygen [--out-dir DIR] [--name NAME]
+  hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 13] = [
+const VALUE_OPTIONS: [&str; 26] = [
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -47,6 +51,20 @@ const VALUE_OPTIONS: [&str; 13] = [
     "--token",
     "--state-dir",
     "--initial-fingerprint",
+    "--layout",
+    "--slot-kernel",
+    "--update-key",
+    // HATOS: options of `release keygen|build` (see release_cmd.rs).
+    "--out-dir",
+    "--name",
+    "--root-image",
+    "--kernel",
+    "--key",
+    "--version",
+    "--generation",
+    "--min-slot-size",
+    "--bundle",
+    "--expires-unix",
 ];
 
 /// Command-line arguments, read in one pass: each option is paired with its
@@ -114,6 +132,15 @@ impl Args {
         Ok(all)
     }
 
+    /// HATOS: take the first bare word (a subcommand such as `keygen`).
+    pub(crate) fn word(&mut self) -> Option<String> {
+        let at = self
+            .items
+            .iter()
+            .position(|(f, v)| v.is_none() && !f.to_string_lossy().starts_with("--"))?;
+        Some(self.items.remove(at).0.to_string_lossy().into_owned())
+    }
+
     pub(crate) fn flag(&mut self, flag: &str) -> bool {
         let before = self.items.len();
         self.items.retain(|(f, v)| v.is_some() || f != flag);
@@ -163,6 +190,7 @@ pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) 
         "flash-plan" | "flash" | "verify-card" | "recover-card" => {
             crate::card_cmd::run(command, args, out)
         }
+        "release" => crate::release_cmd::run(args, out),
         "build" => cmd_build(args, out, err),
         "fsck" => cmd_fsck(args, out, err),
         "extract" => cmd_extract(args),
@@ -201,8 +229,13 @@ fn cmd_build(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Re
     if let Some(label) = args.value("--data-label")? {
         build.data_label = label;
     }
+    if let Some(name) = args.value("--layout")? {
+        build.layout = LayoutKind::parse(&name)?;
+    }
+    build.slot_kernel = args.value_os("--slot-kernel")?.map(PathBuf::from);
+    build.update_key = args.value_os("--update-key")?.map(PathBuf::from);
     args.finish()?;
-    let parts = layout(IMAGE_BYTES)?;
+    let parts = layout_of(build.layout, IMAGE_BYTES)?;
     let mut warnings = Vec::new();
     let outcome = run_build(&build, &parts, IMAGE_BYTES, JOURNAL_MIB, &mut |w| {
         warnings.push(w.to_owned());

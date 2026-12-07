@@ -1,4 +1,4 @@
-description = "QEMU IPv4 configuration"
+description = "IPv4 configuration and DHCP readiness"
 [service]
 exec = ["/bin/hatos-net"]
 kind = "oneshot"

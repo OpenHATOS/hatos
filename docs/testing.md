@@ -13,6 +13,14 @@ Linux, verifies that Rust refuses a mismatched build generation, and switches
 back to Rust. It checks swap, clean poweroff, and files retained across the
 image updates.
 
+`just smoke-ab1` builds an A/B (`ab1`) card image with the real `hatos-image
+build --layout ab1` and boots it in QEMU `raspi3b` through `hatos-boot`
+(`just build-boot`). Both slots hold the 130-byte test kernel of
+`smoke-boot`, so it tests the image, the initial boot environment and the
+selector, not the HATOS kernel. It checks the initial environment (generation
+1) and autoboot of slot A, then a serial-staged trial of slot B, the consumed
+trial and the rollback to slot A. It does not use `sudo`.
+
 `just smoke-image-lock` checks that QEMU and the image builder refuse a
 conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
 writable and snapshot drives. The QEMU CI job fetches the pinned Linux
@@ -81,6 +89,28 @@ The fixture verifies permission checks, tmpfs, bind, moves, read-only and noexec
 remounts, busy unmount, lazy detach, and the dot-to-dot root pivot. It requires
 the disposable guest marker before making any mount changes. The serial log
 is saved in `build/rust-mount-smoke.log`.
+
+`just smoke-ab-update-fixture` builds a disposable headless `ab1` card and
+signing key and runs signed staging, invalid-bundle rejection and fallback
+under the real Rust kernel in QEMU. QEMU supplies the DTB directly. The card's
+placeholder firmware is for this fixture only. The advisory QEMU workflow runs
+this recipe, `just smoke-ab1`, and the update-node smoke below.
+
+Run `just smoke-rust-update-nodes` for the A/B update kernel nodes. It boots
+the slim kernel on a synthetic MBR card (p1 FAT, p2 and p3 root slots, p4 data)
+with `hatos.root=LABEL=hatos-root-a hatos.wdt_sim=1 hatos.confirm_window=30`
+and runs an AArch64 fixture (`tests/rust-update-nodes.rs`). It checks the
+simulated confirmation window (countdown, keep-alive, expiry, `V` disarm),
+`-EBUSY` for the running slot, `-EACCES` for p1, p4, the whole disk and
+non-root users, a 300 KiB single `write(2)` to the inactive slot with read-back,
+`fsync`, bounds (`-ENOSPC`, no bytes written) and exclusivity of the writer,
+and the `/dev/hatos-bootenv` mapping onto `0x20000` and `0x80000` with the
+neighbouring bytes unchanged. QEMU cannot exercise the real watchdog countdown,
+so the hardware takeover is covered only by host unit tests until a bench run.
+The same fixture checks that `recvmsg` returns the IPv4 datagram sender and
+address length used by the guest's DNS resolver.
+
+The serial log is saved in `build/rust-update-nodes-smoke.log`.
 
 Run `just smoke-rust-ext4-ro` to exercise the Rust ext4 reader against a
 HATOS image built by `hatos-image`. The guest mounts the root partition

@@ -9,11 +9,12 @@ use std::{
 };
 
 use crate::{
+    boot_env,
     card_fingerprint::{CardFingerprint, FsFingerprint},
     card_sys,
     fat::read_fat_file,
     lock::{ImageLock, lock_image},
-    mbr::{self, IMAGE_BYTES, Partition},
+    mbr::{self, IMAGE_BYTES, LayoutKind, Partition},
     probe::{VolumeState, check_data_identity, probe_data, read_generation},
     sparse::data_extents,
 };
@@ -26,6 +27,7 @@ pub(crate) struct CardImage {
     lock: ImageLock,
     mbr: [u8; 512],
     parts: [Partition; 4],
+    pub(crate) kind: LayoutKind,
     pub(crate) generation: String,
     fingerprint: CardFingerprint,
 }
@@ -42,12 +44,9 @@ impl CardImage {
         }
         let mut mbr = [0; 512];
         file.read_exact_at(&mut mbr, 0)?;
-        let parts = mbr::layout(IMAGE_BYTES)?;
-        if mbr::decode_mbr(&mbr) != Some(parts) {
-            return Err(crate::invalid(
-                "source image's partition table differs from the HATOS layout",
-            ));
-        }
+        let (kind, parts) = mbr::detect_layout(&mbr, IMAGE_BYTES).ok_or_else(|| {
+            crate::invalid("source image's partition table differs from the HATOS layouts")
+        })?;
 
         let boot = &parts[0];
         let read_boot = |name: &str| {
@@ -75,37 +74,32 @@ impl CardImage {
         ] {
             read_boot(name)?;
         }
-        let chainloader = read_boot("kernel8.img")?
-            .windows(14)
-            .any(|bytes| bytes == b"HATOS-UARTBOOT");
-        let cmdline = read_boot("cmdline.txt")?;
-        let cmdline = std::str::from_utf8(&cmdline).map_err(io::Error::other)?;
+        let kernel8 = read_boot("kernel8.img")?;
         let generation = read_generation(file, boot)?;
-        let tokens: Vec<_> = cmdline.split_whitespace().collect();
-        let has_root = tokens.contains(&"hatos.root=LABEL=hatos-root");
-        let has_any_root = tokens.iter().any(|token| token.starts_with("hatos.root="));
-        if (!chainloader && !has_root)
-            || (has_any_root
-                && (!has_root
-                    || !tokens.contains(&format!("hatos.generation={generation}").as_str())))
-            || tokens.iter().any(|token| {
-                matches!(
-                    token.split('=').next(),
-                    Some("hatos.disposable_vm" | "hatos.ext4.defer_checkpoint")
-                )
-            })
-        {
-            return Err(crate::invalid(
-                "invalid Pi cmdline.txt; run just sd-image-pi",
-            ));
+        match kind {
+            LayoutKind::Single => {
+                check_single_cmdline(&read_boot("cmdline.txt")?, &kernel8, &generation)?;
+            }
+            LayoutKind::Ab1 => {
+                // HATOS: the selector is kernel8.img; a card whose firmware loads
+                // anything else cannot choose a slot or roll back.
+                if !kernel8.windows(10).any(|bytes| bytes == b"hatos-boot") {
+                    return Err(crate::invalid(
+                        "the ab1 image's kernel8.img is not hatos-boot; run just sd-image-pi with HATOS_PI_LAYOUT=ab1",
+                    ));
+                }
+                boot_env::check_usable(file)
+                    .map_err(|error| crate::invalid(format!("source image: {error}")))?;
+            }
         }
         let fingerprint = CardFingerprint::read(&mut file.try_clone()?, IMAGE_BYTES, 512)?;
-        check_labels(&fingerprint)?;
-        check_volumes(file, &parts)?;
+        check_labels(&fingerprint, kind)?;
+        check_volumes(file, &parts, kind)?;
         Ok(Self {
             lock,
             mbr,
             parts,
+            kind,
             generation,
             fingerprint,
         })
@@ -180,13 +174,19 @@ impl CardImage {
             ));
         }
         let fingerprint = CardFingerprint::read(&mut &*device, size, 512)?;
-        check_labels(&fingerprint)?;
+        check_labels(&fingerprint, self.kind)?;
         if fingerprint.parts != self.fingerprint.parts {
             return Err(crate::invalid(
                 "card partition identities differ from the supplied image",
             ));
         }
-        check_volumes(device, &self.parts)?;
+        check_volumes(device, &self.parts, self.kind)?;
+        if self.kind == LayoutKind::Ab1 {
+            // The guest changes the environment on every update, so only a
+            // usable pair is required here; `--full` compares the exact bytes.
+            boot_env::check_usable(device)
+                .map_err(|error| crate::invalid(format!("card: {error}")))?;
+        }
         if read_generation(device, &self.parts[0])? != self.generation {
             return Err(crate::invalid(
                 "card boot generation differs from the supplied image",
@@ -197,11 +197,16 @@ impl CardImage {
                 "card contents differ from the supplied image",
             ));
         }
-        for (part, tool) in
-            self.parts
-                .iter()
-                .zip([Some("fsck.vfat"), Some("e2fsck"), None, Some("e2fsck")])
-        {
+        let tools = match self.kind {
+            LayoutKind::Single => [Some("fsck.vfat"), Some("e2fsck"), None, Some("e2fsck")],
+            LayoutKind::Ab1 => [
+                Some("fsck.vfat"),
+                Some("e2fsck"),
+                Some("e2fsck"),
+                Some("e2fsck"),
+            ],
+        };
+        for (part, tool) in self.parts.iter().zip(tools) {
             if let Some(tool) = tool {
                 check_partition(device, part, tool)?;
             }
@@ -231,15 +236,40 @@ fn copy_matches(source: &File, device: &File, end: u64) -> io::Result<bool> {
     Ok(true)
 }
 
-fn check_labels(fingerprint: &CardFingerprint) -> io::Result<()> {
+/// The single layout's boot command line: the chainloader or the `hatos-root`
+/// label, the matching generation, and no disposable QEMU flag.
+fn check_single_cmdline(cmdline: &[u8], kernel8: &[u8], generation: &str) -> io::Result<()> {
+    let chainloader = kernel8.windows(14).any(|bytes| bytes == b"HATOS-UARTBOOT");
+    let cmdline = std::str::from_utf8(cmdline).map_err(io::Error::other)?;
+    let tokens: Vec<_> = cmdline.split_whitespace().collect();
+    let has_root = tokens.contains(&"hatos.root=LABEL=hatos-root");
+    let has_any_root = tokens.iter().any(|token| token.starts_with("hatos.root="));
+    if (!chainloader && !has_root)
+        || (has_any_root
+            && (!has_root || !tokens.contains(&format!("hatos.generation={generation}").as_str())))
+        || tokens.iter().any(|token| {
+            matches!(
+                token.split('=').next(),
+                Some("hatos.disposable_vm" | "hatos.ext4.defer_checkpoint")
+            )
+        })
+    {
+        return Err(crate::invalid(
+            "invalid Pi cmdline.txt; run just sd-image-pi",
+        ));
+    }
+    Ok(())
+}
+
+fn check_labels(fingerprint: &CardFingerprint, kind: LayoutKind) -> io::Result<()> {
     use FsFingerprint::{Ext4, Fat, Swap};
-    let expected = ["HATOS-BOOT", "hatos-root", "hatos-swap", "hatos-data"];
+    let expected = kind.labels();
     if fingerprint.parts.len() != expected.len() {
         return Err(crate::invalid("expected four HATOS partitions"));
     }
     for (part, wanted) in fingerprint.parts.iter().zip(expected) {
         let ((Some(Fat { label, .. }), 1)
-        | (Some(Ext4 { label, .. }), 2 | 4)
+        | (Some(Ext4 { label, .. }), 2..=4)
         | (Some(Swap { label, .. }), 3)) = (&part.filesystem, part.index)
         else {
             return Err(crate::invalid(format!(
@@ -247,6 +277,13 @@ fn check_labels(fingerprint: &CardFingerprint) -> io::Result<()> {
                 part.index
             )));
         };
+        let is_swap = matches!(part.filesystem, Some(Swap { .. }));
+        if is_swap != (kind == LayoutKind::Single && part.index == 3) {
+            return Err(crate::invalid(format!(
+                "unexpected filesystem on partition {}",
+                part.index
+            )));
+        }
         if label != wanted {
             return Err(crate::invalid(format!(
                 "partition {} label {label:?}, expected {wanted:?}",
@@ -257,8 +294,13 @@ fn check_labels(fingerprint: &CardFingerprint) -> io::Result<()> {
     Ok(())
 }
 
-fn check_volumes(file: &File, parts: &[Partition; 4]) -> io::Result<()> {
-    for (index, wanted) in [(1, "hatos-root"), (3, "hatos-data")] {
+fn check_volumes(file: &File, parts: &[Partition; 4], kind: LayoutKind) -> io::Result<()> {
+    let labels = kind.labels();
+    let ext4_parts: &[usize] = match kind {
+        LayoutKind::Single => &[1, 3],
+        LayoutKind::Ab1 => &[1, 2, 3],
+    };
+    for &index in ext4_parts {
         let data = probe_data(file, &parts[index])
             .map_err(|error| crate::invalid(format!("partition {}: {error}", index + 1)))?;
         if data.state != VolumeState::Clean {
@@ -270,19 +312,21 @@ fn check_volumes(file: &File, parts: &[Partition; 4]) -> io::Result<()> {
         }
         if index == 3 {
             check_data_identity(&data, &parts[index]).map_err(io::Error::other)?;
-        } else if data.label != wanted
+        } else if data.label != labels[index]
             || data.blocks.saturating_mul(u64::from(data.block_size)) > parts[index].len()
         {
             return Err(crate::invalid("invalid root partition label or geometry"));
         }
     }
-    let mut page = [0; 4096];
-    file.read_exact_at(&mut page, parts[2].offset())?;
-    let swap = hatos_fsprobe::SwapHeader::parse(&page).map_err(io::Error::other)?;
-    if swap.length_bytes() != parts[2].len() {
-        return Err(crate::invalid(
-            "swap header length differs from the partition",
-        ));
+    if kind == LayoutKind::Single {
+        let mut page = [0; 4096];
+        file.read_exact_at(&mut page, parts[2].offset())?;
+        let swap = hatos_fsprobe::SwapHeader::parse(&page).map_err(io::Error::other)?;
+        if swap.length_bytes() != parts[2].len() {
+            return Err(crate::invalid(
+                "swap header length differs from the partition",
+            ));
+        }
     }
     Ok(())
 }
@@ -383,42 +427,57 @@ fn run_checker(tool: &str, part: &Partition, path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn validates_a_pi_image_and_verifies_a_bounded_readback() {
-        let dir = tempfile::tempdir().unwrap();
+    /// Build a Pi image of `kind` under a temporary directory with fake firmware.
+    fn build_fixture(
+        dir: &tempfile::TempDir,
+        kind: LayoutKind,
+        kernel8: &[u8],
+    ) -> std::path::PathBuf {
         let image = dir.path().join("fixture.img");
         let list = dir.path().join("root.list");
         let layout = dir.path().join("data-layout");
         std::fs::write(&list, "dir /etc 755 0 0\n").unwrap();
-        std::fs::write(&layout, "version 1\n").unwrap();
+        std::fs::write(&layout, "version 1\ndir /var 755\ndir /var/lib 755\n").unwrap();
         let mut args = crate::install::BuildArgs::new(image.clone(), list, layout);
-        for (file, data) in [
-            ("generation", "test-card\n"),
-            ("config.txt", "firmware fixture"),
-            (
+        let mut files = vec![
+            ("generation", b"test-card\n".to_vec()),
+            ("config.txt", b"firmware fixture".to_vec()),
+            ("bootcode.bin", b"firmware fixture".to_vec()),
+            ("start.elf", b"firmware fixture".to_vec()),
+            ("fixup.dat", b"firmware fixture".to_vec()),
+            ("bcm2710-rpi-3-b.dtb", b"firmware fixture".to_vec()),
+            ("overlays/disable-bt.dtbo", b"firmware fixture".to_vec()),
+            ("kernel8.img", kernel8.to_vec()),
+        ];
+        if kind == LayoutKind::Single {
+            files.push((
                 "cmdline.txt",
-                "hatos.root=LABEL=hatos-root hatos.generation=test-card\n",
-            ),
-            ("bootcode.bin", "firmware fixture"),
-            ("start.elf", "firmware fixture"),
-            ("fixup.dat", "firmware fixture"),
-            ("bcm2710-rpi-3-b.dtb", "firmware fixture"),
-            ("overlays/disable-bt.dtbo", "firmware fixture"),
-            ("kernel8.img", "firmware fixture"),
-        ] {
+                b"hatos.root=LABEL=hatos-root hatos.generation=test-card\n".to_vec(),
+            ));
+        }
+        for (file, data) in files {
             let path = dir.path().join(file.replace('/', "_"));
             std::fs::write(&path, data).unwrap();
             args.boot_files.push((file.into(), path));
         }
+        if kind == LayoutKind::Ab1 {
+            let kernel = dir.path().join("slot-Image");
+            std::fs::write(&kernel, b"slot kernel").unwrap();
+            args.layout = kind;
+            args.slot_kernel = Some(kernel);
+        }
         crate::install::run_build(
             &args,
-            &mbr::layout(IMAGE_BYTES).unwrap(),
+            &mbr::layout_of(kind, IMAGE_BYTES).unwrap(),
             IMAGE_BYTES,
             crate::ext4::JOURNAL_MIB,
             &mut |_| {},
         )
         .unwrap();
-        let source = CardImage::open(&image).unwrap();
+        image
+    }
+
+    fn copy_to_target(source: &CardImage) -> File {
         let target = tempfile::tempfile().unwrap();
         target.set_len(IMAGE_BYTES).unwrap();
         crate::sparse::copy_range(
@@ -430,6 +489,16 @@ mod tests {
             crate::sparse::ZeroMode::Skip,
         )
         .unwrap();
+        target
+    }
+
+    #[test]
+    fn validates_a_pi_image_and_verifies_a_bounded_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = build_fixture(&dir, LayoutKind::Single, b"firmware fixture");
+        let source = CardImage::open(&image).unwrap();
+        assert_eq!(source.kind, LayoutKind::Single);
+        let target = copy_to_target(&source);
         let id = 0x7654_3210_u32;
         target
             .write_all_at(&id.to_le_bytes(), DISK_ID.start as u64)
@@ -440,6 +509,64 @@ mod tests {
         target.write_all_at(&[255], 4096).unwrap();
         let mismatch = source.verify(&target, IMAGE_BYTES, id, true).unwrap_err();
         assert!(mismatch.to_string().contains("card contents differ"));
+    }
+
+    #[test]
+    fn validates_an_ab1_image_and_verifies_a_bounded_readback() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = build_fixture(&dir, LayoutKind::Ab1, b"hatos-boot fixture");
+        let source = CardImage::open(&image).unwrap();
+        assert_eq!(source.kind, LayoutKind::Ab1);
+        assert_eq!(source.generation, "test-card");
+        let target = copy_to_target(&source);
+        let id = 0x1234_5678_u32;
+        target
+            .write_all_at(&id.to_le_bytes(), DISK_ID.start as u64)
+            .unwrap();
+        let fingerprint = source.verify(&target, IMAGE_BYTES, id, true).unwrap();
+        assert_eq!(fingerprint.parts.len(), 4);
+
+        // The guest may legitimately change one copy: not full, still fine.
+        let mut vars = boot_env::initial_vars();
+        vars[1].1 = "b".into();
+        let newer = boot_env::encode(2, &vars).unwrap();
+        target
+            .write_all_at(&newer, boot_env::ENV_OFFSETS[1])
+            .unwrap();
+        source.verify(&target, IMAGE_BYTES, id, false).unwrap();
+        let exact = source.verify(&target, IMAGE_BYTES, id, true).unwrap_err();
+        assert!(
+            exact.to_string().contains("card contents differ"),
+            "{exact}"
+        );
+
+        // Both copies gone: the card cannot select a slot.
+        for offset in boot_env::ENV_OFFSETS {
+            target.write_all_at(&[0; 64], offset).unwrap();
+        }
+        let lost = source.verify(&target, IMAGE_BYTES, id, false).unwrap_err();
+        assert!(lost.to_string().contains("environment"), "{lost}");
+    }
+
+    #[test]
+    fn an_ab1_image_without_hatos_boot_as_kernel8_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = build_fixture(&dir, LayoutKind::Ab1, b"some other kernel");
+        let error = CardImage::open(&image).err().unwrap();
+        assert!(error.to_string().contains("not hatos-boot"), "{error}");
+    }
+
+    #[test]
+    fn a_card_laid_out_for_the_other_layout_is_refused() {
+        let ab1 = tempfile::tempdir().unwrap();
+        let single = tempfile::tempdir().unwrap();
+        let ab1_image = build_fixture(&ab1, LayoutKind::Ab1, b"hatos-boot fixture");
+        let single_image = build_fixture(&single, LayoutKind::Single, b"firmware fixture");
+        let source = CardImage::open(&ab1_image).unwrap();
+        let other = CardImage::open(&single_image).unwrap();
+        let target = copy_to_target(&other);
+        let error = source.verify(&target, IMAGE_BYTES, 0, false).unwrap_err();
+        assert!(error.to_string().contains("MBR"), "{error}");
     }
 
     #[test]
