@@ -229,6 +229,7 @@ pub mod map_flags {
     pub const ANONYMOUS: u64 = 0x20;
     pub const GROWSDOWN: u64 = 0x0100;
     pub const STACK: u64 = 0x0002_0000;
+    pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }
 
 /// `mremap` flags.

@@ -1,5 +1,7 @@
 //! Pure page-table permission and empty-table decisions.
 
+use core::fmt::Write;
+
 /// `AArch64` AP field for user or kernel mappings. A mapping without read
 /// permission grants no EL0 data access, including for write-only requests.
 #[must_use]
@@ -152,6 +154,122 @@ pub fn find_vacant_range(
     (base.checked_add(len)? <= limit).then_some(base)
 }
 
+/// Requested address-placement mode for `mmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapPlacement {
+    Free { hint: u64 },
+    Fixed,
+    FixedNoReplace,
+}
+
+/// Pure error classification for `mmap` placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MmapError {
+    Invalid,
+    Exists,
+    NoMem,
+}
+
+/// Choose a page-aligned `[base, base + aligned_len)` range for `mmap`.
+///
+/// # Errors
+/// - `MmapError::Invalid` for zero/overflowing `len`, or an unaligned/zero `MAP_FIXED*` address.
+/// - `MmapError::Exists` when `FixedNoReplace` overlaps an existing mapping.
+/// - `MmapError::NoMem` when no vacant range fits below `limit`.
+pub fn place_mmap_range<O, F>(
+    addr: u64,
+    len: u64,
+    page_size: u64,
+    limit: u64,
+    placement: MmapPlacement,
+    mut is_range_occupied: O,
+    mut find_vacant: F,
+) -> Result<(u64, u64), MmapError>
+where
+    O: FnMut(u64, u64) -> bool,
+    F: FnMut(u64) -> Option<u64>,
+{
+    if len == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        return Err(MmapError::Invalid);
+    }
+    let aligned_len = len
+        .checked_next_multiple_of(page_size)
+        .ok_or(MmapError::Invalid)?;
+    let mask = page_size - 1;
+    match placement {
+        MmapPlacement::Fixed | MmapPlacement::FixedNoReplace => {
+            if addr == 0 || (addr & mask) != 0 {
+                return Err(MmapError::Invalid);
+            }
+            let end = addr.checked_add(aligned_len).ok_or(MmapError::Invalid)?;
+            if end > limit {
+                return Err(MmapError::NoMem);
+            }
+            if matches!(placement, MmapPlacement::FixedNoReplace) && is_range_occupied(addr, end) {
+                return Err(MmapError::Exists);
+            }
+            Ok((addr, end))
+        }
+        MmapPlacement::Free { hint } => {
+            if hint != 0 {
+                let rounded = hint & !mask;
+                if rounded >= page_size
+                    && let Some(end) = extent_end(rounded, aligned_len, limit)
+                    && !is_range_occupied(rounded, end)
+                {
+                    return Ok((rounded, end));
+                }
+            }
+            let base = find_vacant(aligned_len).ok_or(MmapError::NoMem)?;
+            let end = extent_end(base, aligned_len, limit).ok_or(MmapError::NoMem)?;
+            Ok((base, end))
+        }
+    }
+}
+
+/// Format sorted resident/lazy user pages `(va, read, write, execute, shared)` as `/proc/self/maps`.
+///
+/// # Errors
+/// Returns `core::fmt::Error` if writing to `out` fails.
+pub fn format_proc_maps(
+    out: &mut impl Write,
+    pages: impl Iterator<Item = (u64, bool, bool, bool, bool)>,
+    page_size: u64,
+) -> core::fmt::Result {
+    let mut current: Option<(u64, u64, [char; 4])> = None;
+    let flush = |out: &mut dyn Write, start: u64, end: u64, p: [char; 4]| -> core::fmt::Result {
+        writeln!(
+            out,
+            "{start:012x}-{end:012x} {}{}{}{} 00000000 00:00 0",
+            p[0], p[1], p[2], p[3]
+        )
+    };
+    for (va, read, write, execute, shared) in pages {
+        let perms = [
+            if read { 'r' } else { '-' },
+            if write { 'w' } else { '-' },
+            if execute { 'x' } else { '-' },
+            if shared { 's' } else { 'p' },
+        ];
+        match current {
+            Some((start, end, prev)) if end == va && prev == perms => {
+                current = Some((start, va.saturating_add(page_size), perms));
+            }
+            Some((start, end, prev)) => {
+                flush(out, start, end, prev)?;
+                current = Some((va, va.saturating_add(page_size), perms));
+            }
+            None => {
+                current = Some((va, va.saturating_add(page_size), perms));
+            }
+        }
+    }
+    if let Some((start, end, prev)) = current {
+        flush(out, start, end, prev)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod vacant_tests {
     use super::{extent_end, find_vacant_range};
@@ -191,6 +309,145 @@ mod vacant_tests {
         assert_eq!(
             find_vacant_range(u64::MAX - 1, 4, 1, u64::MAX, [].into_iter()),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod placement_and_maps_tests {
+    use super::{MmapError, MmapPlacement, format_proc_maps, place_mmap_range};
+
+    const PAGE: u64 = 4096;
+    const LIMIT: u64 = 0x10_0000;
+
+    #[test]
+    fn free_hint_honored_when_vacant_and_falls_back_when_occupied() {
+        let occupied = |s: u64, e: u64| s < 0x2_2000 && e > 0x2_0000;
+        let ok = place_mmap_range(
+            0x3_0123,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: 0x3_0123 },
+            occupied,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(ok, Ok((0x3_0000, 0x3_1000)));
+
+        let fallback = place_mmap_range(
+            0x2_0000,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: 0x2_0000 },
+            occupied,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(fallback, Ok((0x8_0000, 0x8_1000)));
+
+        let out_of_limit = place_mmap_range(
+            LIMIT,
+            PAGE,
+            PAGE,
+            LIMIT,
+            MmapPlacement::Free { hint: LIMIT },
+            |_, _| false,
+            |_| Some(0x8_0000),
+        );
+        assert_eq!(out_of_limit, Ok((0x8_0000, 0x8_1000)));
+    }
+
+    #[test]
+    fn fixed_and_noreplace_validate_alignment_overlap_and_limit() {
+        assert_eq!(
+            place_mmap_range(
+                0x2_0001,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::Invalid)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::Invalid)
+        );
+        assert_eq!(
+            place_mmap_range(
+                LIMIT,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| false,
+                |_| None
+            ),
+            Err(MmapError::NoMem)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x2_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |s, e| s < 0x2_2000 && e > 0x2_0000,
+                |_| None,
+            ),
+            Err(MmapError::Exists)
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x2_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::Fixed,
+                |_, _| true,
+                |_| None,
+            ),
+            Ok((0x2_0000, 0x2_1000))
+        );
+        assert_eq!(
+            place_mmap_range(
+                0x4_0000,
+                PAGE,
+                PAGE,
+                LIMIT,
+                MmapPlacement::FixedNoReplace,
+                |_, _| false,
+                |_| None,
+            ),
+            Ok((0x4_0000, 0x4_1000))
+        );
+    }
+
+    #[test]
+    fn format_proc_maps_coalesces_adjacent_identical_pages() {
+        let pages = [
+            (0x1000, true, false, true, false),
+            (0x2000, true, false, true, false),
+            (0x3000, true, true, false, false),
+            (0x5000, true, false, false, true),
+        ];
+        let mut text = String::new();
+        format_proc_maps(&mut text, pages.into_iter(), PAGE).unwrap();
+        assert_eq!(
+            text,
+            "000000001000-000000003000 r-xp 00000000 00:00 0\n\
+             000000003000-000000004000 rw-p 00000000 00:00 0\n\
+             000000005000-000000006000 r--s 00000000 00:00 0\n"
         );
     }
 }

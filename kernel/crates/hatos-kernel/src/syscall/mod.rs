@@ -256,12 +256,15 @@ fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) ->
             .max(1)
             .checked_next_multiple_of(4096)
             .unwrap_or(u64::MAX);
-        if !fixed && !within_rlimit_as(&vm_guard, aligned_len) {
+        if !fixed
+            && (flags & map_flags::FIXED_NOREPLACE) == 0
+            && !within_rlimit_as(&vm_guard, aligned_len)
+        {
             return -errno::ENOMEM;
         }
         return vm_guard
-            .mmap_anon(addr, len, prot, fixed)
-            .map_or(-errno::ENOMEM, u64::cast_signed);
+            .mmap_anon(addr, len, prot, flags)
+            .map_or_else(|e| e, u64::cast_signed);
     }
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
