@@ -23,8 +23,6 @@ use ureq::{
 
 const ORIGIN: &str = "https://updates.openhatos.org";
 const ATTEMPTS: u32 = 3;
-const BODY_GRACE_SECS: u64 = 120;
-const BUNDLE_BYTES_PER_SEC: u64 = 256 * 1024;
 
 pub(super) fn run(
     fetch: bool,
@@ -42,7 +40,7 @@ pub(super) fn run(
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(600)))
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_body(Some(Duration::from_secs(BODY_GRACE_SECS)))
+        .timeout_recv_body(Some(Duration::from_secs(120)))
         .tls_config(
             TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
@@ -64,10 +62,8 @@ pub(super) fn run(
     if fetch {
         let mut file = tempfile::tempfile_in(data)?;
         let url = format!("{ORIGIN}{}", channel.object_path());
-        download(&agent, &url, &channel, &mut file, out)?;
+        download(&agent, &url, &channel, &mut file)?;
         update::verify_bundle(&mut file, key)?;
-        writeln!(out, "downloaded and verified {} bytes", channel.bundle_len)?;
-        out.flush()?;
         file.rewind()?;
         let result = update::stage_network(host, key, &mut file, &channel)?;
         writeln!(
@@ -101,27 +97,13 @@ fn channel(agent: &Agent, key: &VerifyingKey, now: u64) -> Result<Channel, Error
     Channel::verify(&signed, key, now)
 }
 
-fn download(
-    agent: &Agent,
-    url: &str,
-    channel: &Channel,
-    file: &mut File,
-    out: &mut impl Write,
-) -> Result<(), Error> {
+fn download(agent: &Agent, url: &str, channel: &Channel, file: &mut File) -> Result<(), Error> {
     let mut etag = None;
     for attempt in 0..ATTEMPTS {
         if file.metadata()?.len() == channel.bundle_len {
             break;
         }
         if let Err(error) = download_attempt(agent, url, channel.bundle_len, file, &mut etag) {
-            writeln!(
-                out,
-                "download attempt {} received {} of {} bytes: {error}",
-                attempt + 1,
-                file.metadata()?.len(),
-                channel.bundle_len
-            )?;
-            out.flush()?;
             if attempt + 1 == ATTEMPTS {
                 return Err(error);
             }
@@ -151,11 +133,6 @@ fn download(
     Ok(())
 }
 
-fn bundle_body_timeout(total: u64) -> Duration {
-    // A body timeout covers the whole response, including periods of progress.
-    Duration::from_secs(BODY_GRACE_SECS + total.div_ceil(BUNDLE_BYTES_PER_SEC))
-}
-
 fn download_attempt(
     agent: &Agent,
     url: &str,
@@ -164,16 +141,7 @@ fn download_attempt(
     etag: &mut Option<String>,
 ) -> Result<(), Error> {
     let offset = file.metadata()?.len();
-    // The origin can send the entire signed object even when resuming a range.
-    let body_timeout = bundle_body_timeout(total);
-    let mut request = agent
-        .get(url)
-        .header("Accept-Encoding", "identity")
-        .config()
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(body_timeout))
-        .timeout_global(Some(body_timeout + Duration::from_secs(30)))
-        .build();
+    let mut request = agent.get(url).header("Accept-Encoding", "identity");
     if let Some(validator) = etag.as_deref().filter(|_| offset > 0) {
         request = request
             .header("Range", format!("bytes={offset}-"))
@@ -263,12 +231,6 @@ mod tests {
         net::TcpListener,
     };
 
-    #[test]
-    fn release_body_budget_accounts_for_the_signed_size() {
-        assert_eq!(bundle_body_timeout(1), Duration::from_secs(121));
-        assert_eq!(bundle_body_timeout(94_655_035), Duration::from_secs(482));
-    }
-
     fn response(stream: &mut std::net::TcpStream, message: &[u8]) -> String {
         let mut headers = String::new();
         let mut reader = BufReader::new(&mut *stream);
@@ -313,21 +275,14 @@ mod tests {
             expires_unix: u64::MAX,
         };
         let mut file = tempfile::tempfile().unwrap();
-        let mut output = Vec::new();
         download(
             &agent,
             &format!("http://{address}/bundle"),
             &channel,
             &mut file,
-            &mut output,
         )
         .unwrap();
         server.join().unwrap();
-        assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains("received 3 of 6 bytes")
-        );
         let mut content = Vec::new();
         file.read_to_end(&mut content).unwrap();
         assert_eq!(content, b"abcdef");

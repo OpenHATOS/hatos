@@ -6,7 +6,7 @@
 
 use std::any::Any;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::VerifyingKey;
@@ -15,6 +15,7 @@ use crate::bundle::parse_public_key;
 use crate::device::{FileDevice, RawDevice};
 use crate::error::Error;
 use crate::state::{Slot, running_slot_from_cmdline};
+use crate::trust::{MAX_POLICY, Policy, now_unix};
 
 /// Removes the lock when its owner releases it.
 struct LockGuard(PathBuf);
@@ -149,11 +150,97 @@ impl Paths {
         file.write_all(b"V")
     }
 
+    fn trust_dir(&self) -> &Path {
+        self.trusted_key
+            .parent()
+            .expect("trusted key resides in the update directory")
+    }
+
+    fn offline_root(&self) -> Result<Option<VerifyingKey>, Error> {
+        let path = self.trust_dir().join("root.pub");
+        match std::fs::read_to_string(&path) {
+            Ok(root) => parse_public_key(&root).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for managed in [&path, &self.trust_dir().join("trust.json")] {
+                    match std::fs::symlink_metadata(managed) {
+                        Ok(_) => {
+                            return Err(Error::Refused(
+                                "managed update root public key is missing".into(),
+                            ));
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn saved_policy(&self, root: &VerifyingKey) -> Result<Option<Policy>, Error> {
+        let file = match File::open(self.trust_dir().join("trust.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut document = Vec::new();
+        file.take(MAX_POLICY + 1).read_to_end(&mut document)?;
+        Policy::verify(&document, root).map(Some)
+    }
+
+    /// Apply a root-signed policy while excluding concurrent update writers.
+    ///
+    /// # Errors
+    /// The root is not provisioned, the policy is invalid or stale, or the
+    /// file could not be saved durably.
+    pub fn install_policy(&self, document: &[u8]) -> Result<Policy, Error> {
+        let _lock = self.lock()?;
+        let root = self.offline_root()?.ok_or_else(|| {
+            Error::Refused(
+                "provision the offline root public key at /etc/local/update/root.pub".into(),
+            )
+        })?;
+        let next = Policy::verify(document, &root)?;
+        let previous = self.saved_policy(&root)?;
+        next.check_replacement(previous.as_ref(), now_unix()?)?;
+        let directory = File::open(self.trust_dir())?;
+        if previous.as_ref() == Some(&next) {
+            directory.sync_all()?;
+            return Ok(next);
+        }
+        let mut file = tempfile::NamedTempFile::new_in(self.trust_dir())?;
+        file.write_all(document)?;
+        file.as_file().sync_all()?;
+        file.persist(self.trust_dir().join("trust.json"))
+            .map_err(|error| error.error)?;
+        directory.sync_all()?;
+        Ok(next)
+    }
+
+    /// Return the delegated signing key if an offline root is provisioned.
+    ///
+    /// # Errors
+    /// A provisioned root or its policy cannot be read, or the policy is invalid,
+    /// expired or revoked.
+    pub fn managed_key(&self) -> Result<Option<VerifyingKey>, Error> {
+        let Some(root) = self.offline_root()? else {
+            return Ok(None);
+        };
+        self.saved_policy(&root)?
+            .ok_or_else(|| Error::Refused("install the offline-root signing policy first".into()))?
+            .key(now_unix()?)
+            .map(Some)
+    }
+
     /// Read the trusted public key.
     ///
     /// # Errors
     /// The file is missing or not a valid key.
     pub fn trusted_key(&self) -> Result<VerifyingKey, Error> {
+        if let Some(key) = self.managed_key()? {
+            return Ok(key);
+        }
         let text = std::fs::read_to_string(&self.trusted_key).map_err(|e| {
             Error::Refused(format!(
                 "cannot read trusted key {}: {e}",
@@ -253,6 +340,53 @@ mod tests {
     fn open_device_never_creates() {
         let dir = tempfile::tempdir().unwrap();
         assert!(Paths::open_device(&dir.path().join("none"), true).is_err());
+    }
+
+    #[test]
+    fn managed_key_never_falls_back_after_provisioning_or_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let root = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let release = ed25519_dalek::SigningKey::from_bytes(&[2; 32]).verifying_key();
+        let release_hex = crate::hex::encode(&release.to_bytes());
+        std::fs::write(&paths.trusted_key, &release_hex).unwrap();
+        assert_eq!(paths.trusted_key().unwrap(), release);
+        std::fs::write(
+            dir.path().join("root.pub"),
+            crate::hex::encode(&root.verifying_key().to_bytes()),
+        )
+        .unwrap();
+        assert!(paths.trusted_key().is_err());
+
+        let policy = Policy {
+            epoch: 1,
+            expires_unix: u64::MAX,
+            release_key: Some(release_hex),
+        };
+        let first = policy.sign(&root, 0).unwrap();
+        paths.install_policy(&first).unwrap();
+        paths.install_policy(&first).unwrap();
+        assert_eq!(paths.trusted_key().unwrap(), release);
+
+        let revoked = Policy {
+            epoch: 2,
+            release_key: None,
+            ..policy
+        };
+        paths
+            .install_policy(&revoked.sign(&root, 0).unwrap())
+            .unwrap();
+        assert!(paths.trusted_key().is_err());
+        assert!(paths.install_policy(&first).is_err());
+        assert!(paths.trusted_key().is_err());
+        std::fs::remove_file(dir.path().join("root.pub")).unwrap();
+        assert!(
+            paths
+                .trusted_key()
+                .unwrap_err()
+                .to_string()
+                .contains("root public key is missing")
+        );
     }
 
     #[test]

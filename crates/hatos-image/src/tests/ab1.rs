@@ -151,6 +151,27 @@ fn builds_the_slots_the_key_and_the_boot_environment() {
 }
 
 #[test]
+fn managed_card_provisions_the_root_without_a_legacy_fallback() {
+    let mut env = ab1_env("ab1-managed-root");
+    let root = env.dir.path("root.pub");
+    let key = hatos_release::SigningKey::from_bytes(&[11; 32]).verifying_key();
+    let encoded = hatos_release::hex::encode(&key.to_bytes());
+    fs::write(&root, &encoded).unwrap();
+    env.args.update_root_key = Some(root);
+    let error = env.build().unwrap_err();
+    assert!(error.to_string().contains("mutually exclusive"), "{error}");
+    env.args.update_key = None;
+    env.build().unwrap();
+    let data = extracted(&env, 4);
+    assert_eq!(
+        cat(&data, "/var/lib/hatos/etc-local/update/root.pub"),
+        encoded.as_bytes()
+    );
+    let listing = ext4::debugfs_request("ls -l /var/lib/hatos/etc-local/update", &data).unwrap();
+    assert!(!listing.contains("trusted.pub"), "{listing}");
+}
+
+#[test]
 fn without_a_key_the_data_partition_has_none() {
     let mut env = ab1_env("ab1-nokey");
     env.args.update_key = None;
