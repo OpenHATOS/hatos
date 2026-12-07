@@ -296,6 +296,9 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 
 ## Acceptance checks
 
+A spare Pi 3 B bench card passed `verify-card --full` on December 7, 2026.
+Physical boot and trial acceptance are tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
+
 - Use host fixtures for interrupted transfers, corrupt or wrong-board bundles,
   torn boot records, confirmation with a failed required service, and rollback
   state transitions. Use QEMU to verify the selected kernel and mounted root,
@@ -334,6 +337,12 @@ test host, resolved `updates.openhatos.org` through the guest DHCP resolver,
 and downloaded and staged the signed release `pi3-demo-2` from R2.
 A host readback of all 195,895,296 bytes written to slot B matched the
 release's signed decoded-image SHA-256.
+
+A later QEMU run booted the updated bench image and fetched
+`pi3-demo-5` from the public R2 channel. The selector consumed the slot B
+trial, armed the watchdog and returned to slot A after the reset. A host
+readback of all 165,969,920 release bytes in slot B matched the signed
+image.
 
 Limits found while testing:
 

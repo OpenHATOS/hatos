@@ -591,10 +591,15 @@ impl FdTable {
         }
     }
 
-    /// Reserve an open descriptor before performing filesystem side effects.
+    /// Reserve an open descriptor before performing filesystem side effects, respecting `RLIMIT_NOFILE`.
     pub fn reserve_open(&mut self) -> Option<i32> {
+        let limit = i32::try_from(
+            crate::sched::current_rlimit(kernel_core::abi::rlimit::RLIMIT_NOFILE).rlim_cur,
+        )
+        .unwrap_or(1024)
+        .min(1024);
         let fd =
-            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+            (0..limit).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
         self.reserved.insert(fd);
         Some(fd)
     }
@@ -610,6 +615,25 @@ impl FdTable {
 
     pub fn is_reserved(&self, fd: i32) -> bool {
         self.reserved.contains(&fd)
+    }
+
+    /// Allocate the lowest unused descriptor >= `min_fd` within `max_fds` (`RLIMIT_NOFILE`).
+    pub fn try_insert_from(
+        &mut self,
+        min_fd: i32,
+        max_fds: u64,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Option<i32> {
+        let mut fd = min_fd.max(0);
+        while u64::from(fd.cast_unsigned()) < max_fds {
+            if !self.entries.contains_key(&fd) && !self.reserved.contains(&fd) {
+                self.entries.insert(fd, FdEntry { file, cloexec });
+                return Some(fd);
+            }
+            fd = fd.checked_add(1)?;
+        }
+        None
     }
 
     /// Allocate the lowest unused descriptor >= `min_fd`.
@@ -1491,6 +1515,18 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
 ///
 /// # Errors
 /// Returns `-EINVAL` or `-ENOSPC`.
+/// Return the current file offset if `file` is a regular writable file (`MemFile`/`FatFile`/`Ext4File`),
+/// or `None` for pipes, sockets, and character/block devices (used for `RLIMIT_FSIZE`).
+#[must_use]
+pub fn regular_write_offset(file: &OpenFile) -> Option<usize> {
+    match &*file.object.lock() {
+        FileObject::MemFile { offset, .. }
+        | FileObject::FatFile { offset, .. }
+        | FileObject::Ext4File { offset, .. } => Some(*offset),
+        _ => None,
+    }
+}
+
 pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
     let fat_path = {
         let guard = file.object.lock();

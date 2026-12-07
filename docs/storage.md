@@ -178,8 +178,8 @@ Any key stops autoboot and opens `hatos-boot>`. From there:
   the card, as the existing bench recipes do.
 
 `just smoke-ab1` checks this in QEMU with a tiny test kernel in both slots
-(see [testing](testing.md)). Only the QEMU path and the host tests have run;
-no `ab1` card has been flashed or booted on a physical Pi 3 B.
+(see [testing](testing.md)). A spare `ab1` card has passed full readback for
+the Pi 3 B bench. See the [hardware acceptance checks](system-updates.md#acceptance-checks).
 
 ### Plan, flash and verify
 
