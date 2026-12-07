@@ -102,7 +102,7 @@ Run `just smoke-wayland` and inspect `build/wayland-smoke.log`. Useful milestone
 ```text
 Run /init as init process
 HATOS init PID 1 starting /bin/hatos-compositor
-WAYLAND COMPOSITOR READY: /run/hatos/wayland-0
+WAYLAND COMPOSITOR READY: /run/user/0/wayland-0
 WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768
 ```
 
@@ -179,7 +179,7 @@ switching; it does not survive app exit or VM shutdown. Inspect `APP START`,
 `APP FOCUS`, `APP RESUME`, and `APP EXIT` diagnostics in
 `build/launcher-smoke.log`. Repeated starts for the same app during a resume
 sequence indicate a lifecycle failure. The compositor's status file is
-`/run/hatos/running`, and the catalog is in `hatos-apps`.
+`$XDG_RUNTIME_DIR/running` (`/run/user/0/running`), and the catalog is in `hatos-apps`.
 
 ## Physical SD flash refused
 
