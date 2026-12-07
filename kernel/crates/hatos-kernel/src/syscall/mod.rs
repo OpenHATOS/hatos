@@ -76,6 +76,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
         nr::FCNTL => fs::sys_fcntl(args[0], args[1], args[2]),
         nr::IOCTL => fs::sys_ioctl(args[0], args[1], args[2]),
+        nr::FLOCK => fs::sys_flock(args[0], args[1]),
         nr::PIPE2 => ipc::sys_pipe2(args[0], args[1]),
         nr::EVENTFD2 => ipc::sys_eventfd2(args[0], args[1]),
         nr::EPOLL_CREATE1 => ipc::sys_epoll_create1(args[0]),

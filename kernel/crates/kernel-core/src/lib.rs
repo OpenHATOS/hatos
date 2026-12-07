@@ -16,6 +16,7 @@ pub mod frame;
 pub mod hid;
 pub mod jbd2;
 pub mod limits;
+pub mod lock;
 pub mod mount;
 pub mod oom;
 pub mod periph;
