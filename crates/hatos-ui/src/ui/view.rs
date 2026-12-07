@@ -188,9 +188,11 @@ fn tile(entry: &AppEntry, selected: bool) -> Element<'_, Message> {
     );
     button(
         column![
-            svg(icons::icon(entry.id)).width(52).height(52),
-            text(entry.name).size(22).color(style::LIGHT),
-            text(entry.description).size(14).color(style::MUTED),
+            svg(icons::icon_for(&entry.id, entry.icon_path.as_deref()))
+                .width(52)
+                .height(52),
+            text(&entry.name).size(22).color(style::LIGHT),
+            text(&entry.description).size(14).color(style::MUTED),
             text(label).size(12).color(color),
         ]
         .spacing(8),
@@ -198,7 +200,7 @@ fn tile(entry: &AppEntry, selected: bool) -> Element<'_, Message> {
     .width(467)
     .height(214)
     .padding(20)
-    .on_press(Message::Launch(entry.id))
+    .on_press(Message::Launch(entry.id.clone()))
     .style(move |_, status| style::tile(status, selected))
     .into()
 }

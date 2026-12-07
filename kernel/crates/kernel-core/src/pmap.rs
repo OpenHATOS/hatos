@@ -194,3 +194,143 @@ mod vacant_tests {
         );
     }
 }
+
+/// Initial eager stack commit on `execve` (64 KiB); additional pages grow on fault.
+pub const INITIAL_STACK_COMMIT: u64 = 64 * 1024;
+/// Default `RLIMIT_STACK` ceiling (8 MiB).
+pub const DEFAULT_STACK_LIMIT: u64 = 8 * 1024 * 1024;
+/// Maximum growable main-thread stack reservation (64 MiB).
+pub const MAX_STACK_LIMIT: u64 = 64 * 1024 * 1024;
+/// Minimum unmapped guard gap below the growable main-thread stack (64 KiB).
+pub const STACK_GUARD_GAP: u64 = 64 * 1024;
+const STACK_GROWTH_WINDOW: u64 = 64 * 1024;
+
+/// Growable main-thread stack bounds (`[bottom, top)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackRegion {
+    pub top: u64,
+    pub bottom: u64,
+    pub limit: u64,
+}
+
+impl StackRegion {
+    /// Effective page-aligned stack limit clamped to `[INITIAL_STACK_COMMIT, MAX_STACK_LIMIT]`.
+    #[must_use]
+    pub const fn effective_limit(rlim_stack: u64) -> u64 {
+        let clamped = if rlim_stack < INITIAL_STACK_COMMIT {
+            INITIAL_STACK_COMMIT
+        } else if rlim_stack > MAX_STACK_LIMIT {
+            MAX_STACK_LIMIT
+        } else {
+            rlim_stack
+        };
+        clamped & !0xfff
+    }
+
+    /// Lowest virtual address reserved for the stack plus its guard gap.
+    #[must_use]
+    pub const fn reserved_floor(&self, rlim_stack: u64) -> u64 {
+        self.top
+            .saturating_sub(Self::effective_limit(rlim_stack))
+            .saturating_sub(STACK_GUARD_GAP)
+    }
+
+    /// Check whether a translation fault at `fault_va` with user stack pointer `sp_el0`
+    /// may expand this stack downward under `rlim_stack`, returning the new page-aligned
+    /// `bottom` on success.
+    #[must_use]
+    pub const fn can_grow_to(&self, fault_va: u64, sp_el0: u64, rlim_stack: u64) -> Option<u64> {
+        if self.top == 0 || fault_va >= self.bottom {
+            return None;
+        }
+        let min_bottom = self.top.saturating_sub(Self::effective_limit(rlim_stack));
+        if fault_va < min_bottom {
+            return None;
+        }
+        if sp_el0 != 0
+            && fault_va < sp_el0.saturating_sub(STACK_GROWTH_WINDOW)
+            && fault_va < self.bottom.saturating_sub(STACK_GROWTH_WINDOW)
+        {
+            return None;
+        }
+        Some(fault_va & !0xfff)
+    }
+}
+
+/// Validate `MAP_GROWSDOWN` / `MAP_STACK` flags for `mmap`.
+///
+/// # Errors
+/// Returns `-EINVAL` if `MAP_GROWSDOWN` is combined with `MAP_SHARED`.
+pub const fn validate_mmap_stack_flags(flags: u64) -> Result<(), i64> {
+    use crate::abi::{errno, map_flags};
+    if (flags & map_flags::GROWSDOWN) != 0 && (flags & map_flags::SHARED) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod stack_tests {
+    use super::*;
+    use crate::abi::{errno, map_flags};
+
+    #[test]
+    fn stack_grows_past_256kib_up_to_rlimit_and_rejects_overflow() {
+        let top = 0x0000_007f_fff0_0000;
+        let mut stack = StackRegion {
+            top,
+            bottom: top - INITIAL_STACK_COMMIT,
+            limit: DEFAULT_STACK_LIMIT,
+        };
+        let rlim = 1024 * 1024; // 1 MiB
+
+        // Grow past 256 KiB (e.g. to -512 KiB).
+        let target_512k = top - 512 * 1024;
+        let new_bottom = stack
+            .can_grow_to(target_512k + 128, target_512k, rlim)
+            .expect("stack should grow to 512 KiB");
+        assert_eq!(new_bottom, target_512k);
+        stack.bottom = new_bottom;
+
+        // Access beyond 1 MiB RLIMIT_STACK fails -> SIGSEGV.
+        let overflow = top - rlim - 4096;
+        assert_eq!(stack.can_grow_to(overflow, overflow, rlim), None);
+
+        // Stray pointer far below sp_el0 fails.
+        assert_eq!(stack.can_grow_to(top - 900 * 1024, target_512k, rlim), None);
+    }
+
+    #[test]
+    fn guard_floor_leaves_gap_below_stack_limit() {
+        let top = 0x0000_007f_fff0_0000;
+        let stack = StackRegion {
+            top,
+            bottom: top - INITIAL_STACK_COMMIT,
+            limit: DEFAULT_STACK_LIMIT,
+        };
+        assert_eq!(
+            stack.reserved_floor(DEFAULT_STACK_LIMIT),
+            top - DEFAULT_STACK_LIMIT - STACK_GUARD_GAP
+        );
+    }
+
+    #[test]
+    fn mmap_stack_flag_validation_matches_linux() {
+        assert_eq!(
+            validate_mmap_stack_flags(map_flags::PRIVATE | map_flags::ANONYMOUS | map_flags::STACK),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mmap_stack_flags(
+                map_flags::PRIVATE | map_flags::ANONYMOUS | map_flags::GROWSDOWN
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mmap_stack_flags(
+                map_flags::SHARED | map_flags::ANONYMOUS | map_flags::GROWSDOWN
+            ),
+            Err(-errno::EINVAL)
+        );
+    }
+}

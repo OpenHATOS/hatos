@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Uptime Clock
+Comment=Time since this VM booted
+Exec=hatos-ui clock
+Icon=hatos-clock
+Categories=Utility;Clock;
+Terminal=false
+NoDisplay=false
+OnlyShowIn=HATOS;
