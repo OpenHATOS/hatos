@@ -180,9 +180,10 @@ Ctrl+A, then X.
 <details>
 <summary><b>Swap to the upstream Linux kernel fallback</b></summary>
 
-The pinned upstream Linux v7.3.7 submodule (`linux/`) stays untouched and ready
-for A/B comparison. Set `HATOS_KERNEL=linux` or call the explicit `*-linux`
-recipes:
+The pinned upstream Linux v7.3.7 submodule (`linux/`) stays untouched for A/B
+comparison. Linux-fallback smoke tests are optional locally, and its
+build currently has an AArch64 compatibility failure ([#213](https://github.com/OpenHATOS/hatos/issues/213)).
+Set `HATOS_KERNEL=linux` or call the explicit `*-linux` recipes:
 
 ```sh
 HATOS_KERNEL=linux just build    # or: just build-linux

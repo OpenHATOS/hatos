@@ -104,10 +104,11 @@ backlog campaigns and one-issue-at-a-time work.
   checks and tests that GitHub Actions runs (`.github/workflows/ci.yml`,
   `.github/workflows/qemu-smoke.yml`, and local equivalents of
   `.github/workflows/sonarcloud.yml`, such as `just check` and relevant
-  smoke/coverage checks).
-- Run that same full local CI-equivalent test suite before pushing to GitHub.
-  If no code has changed since the last passing local test run, do not rerun it
-  before pushing.
+  smoke/coverage checks), except Linux-fallback builds and smoke tests, which
+  are optional locally. This exception includes tests that use both kernels.
+- Run that same local CI-equivalent suite before pushing to GitHub, with the
+  Linux-fallback exception above. If no code has changed since the last passing
+  local test run, do not rerun it before pushing.
 - Local tests and pre-push checks must run without sudo or privileged devices.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
