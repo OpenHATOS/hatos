@@ -154,7 +154,9 @@ has not been tried. The expected route, which no card has run yet, is file level
 1. Before reflashing, copy `/home`, `/var`, `/usr/local` and `/etc/local` off
    the running card over SSH (this includes `/etc/local/ssh`, the SSH host
    identity and authorized keys).
-2. Provision the `ab1` card, boot it, and copy the files back over SSH.
+2. Provision the `ab1` card, boot it, and copy the files back over SSH. Keep
+   the new card's provisioned `/etc/local/update` verification files when
+   restoring `/etc/local`.
 
 What is tested is the other direction of preservation: rebuilding an `ab1`
 image file keeps its p4 and its valid environment pair, as the single layout
@@ -176,8 +178,8 @@ Any key stops autoboot and opens `hatos-boot>`. From there:
   the card, as the existing bench recipes do.
 
 `just smoke-ab1` checks this in QEMU with a tiny test kernel in both slots
-(see [testing](testing.md)). Only the QEMU path and the host tests have run;
-no `ab1` card has been flashed or booted on a physical Pi 3 B.
+(see [testing](testing.md)). A spare `ab1` card has passed full readback for
+the Pi 3 B bench. See the [hardware acceptance checks](system-updates.md#acceptance-checks).
 
 ### Plan, flash and verify
 
