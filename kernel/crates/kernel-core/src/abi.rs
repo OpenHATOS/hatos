@@ -118,8 +118,16 @@ pub mod nr {
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
     pub const NANOSLEEP: u64 = 101;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
+    pub const TIMER_CREATE: u64 = 107;
+    pub const TIMER_GETTIME: u64 = 108;
+    pub const TIMER_GETOVERRUN: u64 = 109;
+    pub const TIMER_SETTIME: u64 = 110;
+    pub const TIMER_DELETE: u64 = 111;
     pub const CLOCK_SETTIME: u64 = 112;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
     pub const SCHED_SETPARAM: u64 = 118;
     pub const SCHED_SETSCHEDULER: u64 = 119;
@@ -234,6 +242,7 @@ pub mod map_flags {
     pub const ANONYMOUS: u64 = 0x20;
     pub const GROWSDOWN: u64 = 0x0100;
     pub const STACK: u64 = 0x0002_0000;
+    pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }
 
 /// `mremap` flags.
@@ -379,9 +388,16 @@ pub mod proc {
     pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
     pub const WNOHANG: u64 = 1;
+    pub const WUNTRACED: u64 = 2;
+    pub const WSTOPPED: u64 = 2;
+    pub const WEXITED: u64 = 4;
+    pub const WCONTINUED: u64 = 8;
+    pub const WNOWAIT: u64 = 0x0100_0000;
     pub const SIGKILL: u32 = 9;
     pub const SIGTERM: u32 = 15;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
     pub const SIGXCPU: u32 = 24;
     pub const SIGXFSZ: u32 = 25;
 }
@@ -484,14 +500,43 @@ pub mod signal {
     pub const SIG_BLOCK: u64 = 0;
     pub const SIG_UNBLOCK: u64 = 1;
     pub const SIG_SETMASK: u64 = 2;
+    pub const SA_NOCLDSTOP: u64 = 1;
     pub const SA_RESTORER: u64 = 0x0400_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SA_RESETHAND: u64 = 0x8000_0000;
+    pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGPIPE: u32 = 13;
+    pub const SIGALRM: u32 = 14;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
+    pub const SIGTSTP: u32 = 20;
+    pub const SIGTTIN: u32 = 21;
+    pub const SIGTTOU: u32 = 22;
     pub const SIGURG: u32 = 23;
+    pub const SIGVTALRM: u32 = 26;
+    pub const SIGPROF: u32 = 27;
     pub const SIGWINCH: u32 = 28;
+    pub const CLD_EXITED: i32 = 1;
+    pub const CLD_KILLED: i32 = 2;
+    pub const CLD_STOPPED: i32 = 5;
+    pub const CLD_CONTINUED: i32 = 6;
+}
+
+/// `getitimer` / `setitimer` timer indices.
+pub mod itimer {
+    pub const ITIMER_REAL: usize = 0;
+    pub const ITIMER_VIRTUAL: usize = 1;
+    pub const ITIMER_PROF: usize = 2;
+}
+
+/// POSIX timer `sigevent` notification modes and `timer_settime` flags.
+pub mod sigev {
+    pub const SIGEV_SIGNAL: i32 = 0;
+    pub const SIGEV_NONE: i32 = 1;
+    pub const SIGEV_THREAD_ID: i32 = 4;
+    pub const TIMER_ABSTIME: u64 = 1;
 }
 
 /// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).
@@ -666,7 +711,7 @@ pub struct UCred {
 
 /// `struct timespec` for `clock_gettime` / `nanosleep`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
@@ -770,6 +815,33 @@ pub struct SchedParam {
     pub sched_priority: i32,
 }
 
+/// Linux `AArch64` `struct itimerval` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ITimerVal {
+    pub it_interval: Timeval,
+    pub it_value: Timeval,
+}
+
+/// Linux `AArch64` `struct itimerspec` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ITimerSpec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+/// Linux `AArch64` `struct sigevent` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SigEvent {
+    pub sigev_value: u64,
+    pub sigev_signo: i32,
+    pub sigev_notify: i32,
+    pub sigev_tid: i32,
+    pub pad: [u32; 11],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +855,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<RUsage>(), 144);
         assert_eq!(core::mem::size_of::<Tms>(), 32);
         assert_eq!(core::mem::size_of::<SchedParam>(), 4);
+        assert_eq!(core::mem::size_of::<ITimerVal>(), 32);
+        assert_eq!(core::mem::size_of::<ITimerSpec>(), 32);
+        assert_eq!(core::mem::size_of::<SigEvent>(), 64);
         assert_eq!(core::mem::size_of::<IoVec>(), 16);
         assert_eq!(core::mem::size_of::<Timespec>(), 16);
         assert_eq!(core::mem::size_of::<RLimit64>(), 16);
