@@ -54,7 +54,7 @@ def wait_unit(name, state, previous_pid=None):
 def wait_launcher(previous=None):
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
-        result = ssh('cat /run/hatos/running', check=False)
+        result = ssh('cat /run/user/0/running', check=False)
         match = re.search(r'^launcher (\d+)$', result.stdout, re.M)
         if match and match[1] != previous:
             return match[1]

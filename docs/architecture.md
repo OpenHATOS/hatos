@@ -98,6 +98,10 @@ sessions. See [networking and SSH](networking-ssh.md).
 | `hatos-fsprobe` | Library | Dependency-free ext4/FAT32/swap superblock probes (labels, geometry, feature masks, checksums) for the host builder and the guest mounter |
 | `hatos-mount` | Binary + library | Label-aware fstab mounter (`LABEL=` through `hatos-fsprobe`, ext4 superblock checks before mount, bind/tmpfs/swap matching, dependent-entry skipping, `/data` layout upkeep); C-free, exercised by the Linux SD smoke from the full initramfs |
 | `hatos-image` | Host binary | SD image layout, `mke2fs`-built partitions, locked data-preserving updates, staged `fsck` with atomic publish; excluded from guest builds |
+| `hatos-boot` | Kernel workspace binary + library | Pure-Rust AArch64 second-stage bootloader (`kernel/crates/hatos-boot`): EL1 + identity MMU/caches, BCM2835 SDHOST, MBR/ext4/FAT32 loaders, redundant CRC32 MMC `saveenv`, `FDT_NOP`-safe FDT editor, `booti`/`go`, autoboot A/B slot selector with BCM2837 watchdog rollback, FIT SHA-256 `bootm`, and `HBT1` UART `loadhbt` |
+| `hatos-imager-core` | Host library | Shared multi-target media creation engine (`rpi3b-sd` first, TOML/JSON catalogs, HTTPS SHA-256 cache, gzip streaming writer, NDJSON helper protocol); excluded from guest builds |
+| `hatos-imager-cli` | Host binary (`hatos-imager`) | `clap` CLI frontend and `internal-write-helper` over `hatos-imager-core`; excluded from guest builds |
+| `hatos-imager-gui` | Host library + binary | Iced 0.14 Elm-architecture desktop wizard (`state`, `view`, `elevation`, `worker`) over `hatos-imager-core`; excluded from guest builds |
 
 The SSH server starts `/bin/brush` for interactive and remote commands.
 The guest image packages Brush and the uutils multicall binary alongside the
@@ -110,15 +114,15 @@ or startup integration.
 
 ## Graphics and IPC
 
-The compositor creates `/run/hatos/wayland-0`, starts the launcher role of
+The compositor creates `wayland-0` inside `XDG_RUNTIME_DIR` (`/run/user/0/wayland-0`, mode `0700`), starts the launcher role of
 `hatos-ui`, and accepts connections from the processes it launches. Each app
 gets independent protocol state and a cached fullscreen frame. Only the active
 surface is displayed, and only its client receives normal input. Super is a
 global compositor action that focuses the launcher.
 
-The launcher requests allowed app IDs through `/run/hatos/launch`, a private
+The launcher requests allowed app IDs through `$XDG_RUNTIME_DIR/launch` (`/run/user/0/launch`), a private
 Unix datagram endpoint. Existing processes resume; missing ones are spawned.
-`/run/hatos/running` reports process IDs for launcher badges. Six built-in roles
+`$XDG_RUNTIME_DIR/running` reports process IDs for launcher badges. Six built-in roles
 share one Iced binary but run as separate processes. They are not separate
 windows simulated within a single launcher process.
 
@@ -149,8 +153,10 @@ app is active.
 | `/dev` | devtmpfs device nodes created by Linux |
 | `/run` | 64 MiB tmpfs mounted by PID 1; recreated each boot |
 | `/etc/hatos/units` | Unit definitions embedded from `config/units/` |
+| `/etc/xdg` | System-wide XDG configuration directory (`XDG_CONFIG_DIRS=/etc/xdg`) on the read-only rootfs |
 | `/run/hatos-init` | System-manager control and readiness sockets, mode 0700 |
-| `/run/hatos` | Compositor's private runtime directory, mode 0700 |
+| `/run/hatos` | System-level runtime markers (`degraded`, `stage1.log`, `resolv.conf`) |
+| `/run/user/0` | Per-user `XDG_RUNTIME_DIR` (mode 0700) for Wayland and session IPC (`wayland-0`, `launch`, `running`, `rejected`) |
 
 There is no persistent guest disk or host-directory mount. The [filesystem gauge](telemetry.md)
 measures `/run`, not the host checkout or a virtual SD card.

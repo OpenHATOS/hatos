@@ -136,9 +136,9 @@ on Kudzu; see [telemetry](telemetry.md#opentelemetry-export-to-kudzu). Open
 `http://127.0.0.1:5080` (credentials in `~/.config/hatos-openobserve/credentials.env`),
 choose Traces, and filter by `service_host_name` to separate QEMU and Pi instances.
 On QEMU (`just gui`) the first measured key-to-pixel median is about 29 ms and the
-Super app switch about 11 ms (worklog 2026-12-04); the Pi 3 B has not been measured yet.
+Super app switch about 11 ms (measured 2026-12-04); the Pi 3 B has not been measured yet.
 Spans use columns such as `service_host_name`; the `HATOS latency` dashboard filters
-by instance. Idle QEMU cost of exporting was a few percent of one host core (worklog).
+by instance. Idle QEMU cost of exporting was a few percent of one host core.
 Set `HATOS_OTEL=off` to launch without telemetry.
 
 ## Regression checks

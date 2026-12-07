@@ -81,6 +81,10 @@ smoke-image-lock:
 smoke-sd-launch:
     python3 scripts/smoke-sd-launch.py
 
+# Verify that provisioned SSH credentials survive rebuilding a disposable Rust SD root.
+smoke-sdroot-ssh:
+    HATOS_RUST_KERNEL_HEADLESS=1 python3 scripts/smoke-sd-launch.py --persistent-ssh
+
 # Test SD journal replay between Rust and Linux in both directions.
 smoke-sdroot-interchange:
     python3 scripts/smoke-sd-launch.py --journal-interchange
@@ -114,6 +118,10 @@ check-python:
 check-licenses:
     ./scripts/check-licenses.sh
 
+# Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
+snyk:
+    bash scripts/snyk-scan.sh
+
 # Format, lint, test, and document the userspace workspace crates.
 check-userspace:
     cargo fmt --check
@@ -124,7 +132,15 @@ check-userspace:
 
 # Verify the guest packages and crates.io guest tools still compile no C code.
 check-no-c:
-    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatosctl
+    python3 scripts/check-no-c.py --tools hatos-apps hatos-compositor hatos-console hatos-ff hatos-ff-search hatos-fsprobe hatos-git hatos-graphics hatos-init hatos-mount hatos-net hatos-otel hatos-rg hatos-russh hatos-service hatos-shell hatos-sshd hatos-syslog hatos-telemetry hatos-ui hatos-xdg hatosctl
+
+# Regenerate the pinned Linux arm64 ABI reference artifact (override Linux source via HATOS_LINUX_SRC).
+abi-reference:
+    python3 scripts/generate-linux-abi-reference.py
+
+# Verify the pinned Linux arm64 ABI reference matches a fresh generation.
+abi-reference-check:
+    python3 scripts/generate-linux-abi-reference.py --check
 
 # Generate LCOV coverage for SonarCloud (needs cargo-nextest, cargo-llvm-cov, and llvm-tools-preview).
 coverage:
@@ -252,9 +268,9 @@ smoke-forwarding-sdroot:
 # Format, lint, test, and document the Rust kernel workspace.
 check-kernel:
     cargo fmt --manifest-path kernel/Cargo.toml --check
-    cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --all-targets --locked -- -D warnings
+    cargo clippy --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core -p hatos-boot --all-targets --locked -- -D warnings
     cargo clippy --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --locked -- -D warnings
-    cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core --locked
+    cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core -p hatos-boot --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --no-deps --locked
 
 # Build the ARM64 Rust kernel Image, embedded initramfs, and standalone QEMU DTB.
@@ -277,12 +293,32 @@ bootcode-build:
 bootcode-check:
     just -f bootcode/justfile check
 
+# Build the pure-Rust AArch64 second-stage bootloader binary (build/rust-kernel/hatos-boot.img).
+build-boot:
+    mkdir -p build/rust-kernel
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
+    cargo build --manifest-path kernel/Cargo.toml --locked --release --target aarch64-unknown-none-softfloat -p hatos-boot
+    aarch64-linux-gnu-objcopy -O binary kernel/target/aarch64-unknown-none-softfloat/release/hatos-boot build/rust-kernel/hatos-boot.img
+
+# Boot hatos-boot in headless QEMU raspi3b and verify Phases 1-4 (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti).
+smoke-boot: build-boot
+    python3 scripts/smoke-hatos-boot.py
+
 # Boot the existing Rust kernel from the persistent SD image.
 boot-rust-kernel:
     HATOS_KERNEL=rust just boot
 
+# Verify 1000 repeated unimplemented syscalls return ENOSYS without per-call UART log lines.
+smoke-rust-enosys: build-rust-kernel
+    python3 scripts/smoke-rust-enosys.py
+
+# Verify AArch64 Linux pselect6 (fd sets, validation, timeout writeback, atomic sigmask/EINTR) in QEMU.
+smoke-rust-pselect6: build-rust-kernel-slim
+    dtc -I dts -O dtb -o build/rust-kernel/qemu-raspi3b.dtb kernel/dts/qemu-raspi3b.dts
+    python3 scripts/smoke-rust-pselect6.py
+
 # Build and verify the Rust kernel in headless QEMU.
-smoke-rust-kernel: build-rust-kernel
+smoke-rust-kernel: smoke-rust-enosys smoke-rust-pselect6
     python3 scripts/smoke-rust-kernel.py
 
 # Exercise mount syscalls and pivot_root in a disposable, drive-less QEMU guest.
@@ -428,3 +464,73 @@ ui-baseline: build-linux
 # Compare the current Linux-kernel QEMU UI with the Slint baseline.
 ui-compare: build-linux
     python3 scripts/smoke-launcher.py --compare
+
+# List HATOS Imager media targets (pass args="--all" to include planned targets).
+imager-targets *args:
+    cargo run --locked -p hatos-imager-cli -- targets {{args}}
+
+# List HATOS Imager catalog images (workspace default or pass --repo <path-or-url>).
+imager-catalog *args:
+    cargo run --locked -p hatos-imager-cli -- catalog {{args}}
+
+# List eligible destination devices for a HATOS Imager target (default: rpi3b-sd).
+imager-devices *args:
+    cargo run --locked -p hatos-imager-cli -- devices {{args}}
+
+# Format, lint, test, document, and self-check all HATOS Imager crates.
+check-imager:
+    cargo fmt --check
+    cargo clippy -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --all-targets --locked -- -D warnings
+    cargo nextest run -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --locked
+    cargo test --doc -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --locked
+    RUSTDOCFLAGS="-D warnings" cargo doc -p hatos-imager-core -p hatos-imager-cli -p hatos-imager-gui --no-deps --locked
+    cargo run --locked -p hatos-imager-gui -- --self-check
+
+# Build an RPM package for HATOS Imager under build/packages/ (also builds a DNF repo if createrepo_c is installed).
+imager-package-rpm *args:
+    bash scripts/package-imager-rpm.sh {{args}}
+
+# Build an RPM package and local DNF repository under build/packages/dnf-repo/ (requires rpmbuild and createrepo_c).
+imager-package-dnf:
+    bash scripts/package-imager-rpm.sh --dnf-repo
+
+# Build a Debian/Ubuntu .deb package for HATOS Imager under build/packages/ (uses dpkg-deb or ar+tar).
+imager-package-deb:
+    bash scripts/package-imager-deb.sh
+
+# Build an AppImage for HATOS Imager under build/packages/ (pass --stage-only to stage and validate AppDir only).
+imager-package-appimage *args:
+    bash scripts/package-imager-appimage.sh {{args}}
+
+# Build a Flatpak bundle for HATOS Imager under build/packages/ (pass --stage-only to stage manifest and binaries only).
+imager-package-flatpak *args:
+    bash scripts/package-imager-flatpak.sh {{args}}
+
+# Build Windows x86_64 ZIP (and MSI when WiX v4 is installed) under build/packages/.
+imager-package-windows *args:
+    bash scripts/package-imager-windows.sh {{args}}
+
+# Build macOS ARM64 (.app, .tar.gz, and .dmg on macOS) under build/packages/.
+imager-package-macos-arm *args:
+    bash scripts/package-imager-macos.sh {{args}}
+
+# Sign and publish the built RPM to https://rpm.kerryhatcher.com (pass --dry-run to preview).
+imager-publish-rpm *args:
+    bash scripts/publish-imager-rpm.sh {{args}}
+
+# Build RPM, DEB, AppImage, and Flatpak packages for HATOS Imager on Linux.
+imager-packages: imager-package-rpm imager-package-deb imager-package-appimage imager-package-flatpak
+
+# Validate HATOS Imager desktop/AppStream/Polkit/WiX/plist metadata and stage Linux package layouts.
+check-imager-packaging:
+    bash -n scripts/imager-package-common.sh scripts/package-imager-rpm.sh scripts/package-imager-deb.sh scripts/package-imager-appimage.sh scripts/package-imager-flatpak.sh scripts/package-imager-windows.sh scripts/package-imager-macos.sh scripts/publish-imager-rpm.sh
+    python3 -c 'import xml.etree.ElementTree as ET; [ET.parse(p) for p in ("packaging/imager/Info.plist", "packaging/imager/hatos-imager.wxs", "packaging/imager/io.github.kerryhatcher.hatos-imager.policy")]'
+    bash scripts/package-imager-deb.sh
+    HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-appimage.sh --stage-only
+    HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-flatpak.sh --stage-only
+
+# Lint, test, and verify the userspace Windows compatibility layer and oracle tests.
+check-wincompat:
+    cargo clippy -p hatos-pe -p hatos-winsrv -p hatos-win32 --all-targets --locked -- -D warnings
+    cargo nextest run -p hatos-pe -p hatos-winsrv -p hatos-win32 --locked
+    python3 -m unittest tests/test_wincompat_oracle.py -v

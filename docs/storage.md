@@ -14,6 +14,9 @@ Linux and e2fsprogs 1.47.x.
 HATOS bind-mounts `/home`, `/var`, `/usr/local` and `/etc/local` from
 `/data`. Image updates preserve partition 4. `just sd-reset` discards it.
 
+The current layout has a single system root. See the [Pi 3 B system update
+design](system-updates.md) for network staging and rollback.
+
 ## Build and boot
 
 ```sh
@@ -31,7 +34,9 @@ generation mismatch, rebuild the image for the kernel you want to run.
 `HATOS_KERNEL=linux` to select the Linux fallback.
 
 The embedded minimal initramfs mounts the SD root and transfers control to
-it. If it cannot mount or validate the root, it opens a recovery console on
+it. When the Rust kernel receives `hatos.root=`, it leaves `/data` for
+the selected system to mount. If the initramfs cannot mount or validate the
+root, it opens a recovery console on
 the serial port. If storage setup fails after the handoff, the requested
 session starts with a storage warning and without persistent data.
 The SD root and the recovery archive both include `/bin/sync`. It flushes
@@ -42,7 +47,15 @@ writes on the guest’s mounted filesystems.
 Stop the guest before running an offline data filesystem check. Use
 `just sd-fsck-check` to inspect the data partition and `just sd-fsck` to
 repair it. The repair checks a copy and saves the preceding image so
-`just sd-fsck-rollback` can restore it.
+`just sd-fsck-rollback` can restore it. A later image build or `just sd-reset`
+retires any finished `.pre-fsck` backup (including readable read-only backups,
+without changing their permissions) to a unique retired file (preserving its
+bytes and mode) so `just sd-fsck-rollback` cannot undo the newer build, while a
+subsequent `just sd-fsck` creates a new rollable backup; `just sd-fsck-rollback`
+still requires a writable `.pre-fsck`. Host tests verify read-only `.pre-fsck`
+retirement on local Linux ext4; the fallback requires exclusive `flock(2)` on a
+read-only descriptor and fails safely without modifying the image if the
+filesystem rejects that lock (for example, NFS lock emulation).
 
 ## Prepare a Pi 3 B image
 
@@ -54,12 +67,34 @@ Set `HATOS_PI_BOOT_DIR` to a directory containing `bootcode.bin`,
 generation-matched `build/rust-kernel/Image-sdroot` for `just deploy-pi3-sdroot`.
 The upload requires a Pi 3 B booting the uartboot card.
 
+For a card already running the U-Boot prototype, see [Ethernet boot-file
+transfers](uboot-network.md).
+
 ### Plan, flash and verify
 
-Use the whole-disk link under `/dev/disk/by-id/`. On the first flash, set
-`HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved fingerprint. The
-syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`. Later flashes use
-the recorded fingerprint.
+Use the whole-disk link under `/dev/disk/by-id/`. On the first flash of a new or
+replacement card, set `HATOS_CARD_INITIAL_FINGERPRINT` to the owner-approved
+fingerprint. The syntax is `size=N,sector=N,parts=N,p1=vfat:LABEL:XXXX-XXXX`.
+Later flashes of that same card omit `HATOS_CARD_INITIAL_FINGERPRINT` and match
+the recorded fingerprint instead.
+
+Because a USB card reader's `/dev/disk/by-id/<reader>` name is shared by every
+card inserted into that reader, putting a new or replacement card in the same
+reader finds the previous card's record at
+`${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/<by-id>.toml`. Before flashing
+a replacement card, retire the stale record (back it up or remove it) and supply
+the new card's owner-approved `HATOS_CARD_INITIAL_FINGERPRINT`, or pass
+`--state-dir` to `hatos-image` to keep a separate state directory:
+
+```sh
+rm -f "${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/$(basename "$device").toml"
+export HATOS_CARD_INITIAL_FINGERPRINT='size=...,sector=512,parts=...'
+just sd-flash-plan "$device"
+```
+
+If an earlier `sudo` run left `<by-id>.toml` owned by `root` with mode `0600`,
+`just sd-flash-plan` fails with `Permission denied` and names that file; fix its
+ownership (`sudo chown "$USER" ...`) or remove the stale record before retrying.
 
 ```sh
 just sd-flash-plan "$device"

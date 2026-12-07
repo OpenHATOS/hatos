@@ -2,13 +2,18 @@
 
 mod fs;
 mod ipc;
+mod resource;
+mod timer;
 
 use crate::{
     arch::{self, exceptions::TrapFrame, uaccess},
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc};
+use kernel_core::{
+    abi::{KernelSigAction, Timespec, UtsName, clock_id, errno, map_flags, nr, rlimit},
+    jobctl::{self, WaitEventFlags},
+};
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
 #[expect(
@@ -46,18 +51,25 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::WRITEV => fs::sys_writev(args[0], args[1], args[2]),
         nr::PREAD64 => fs::sys_pread64(args[0], args[1], args[2], args[3]),
         nr::PWRITE64 => fs::sys_pwrite64(args[0], args[1], args[2], args[3]),
+        nr::PREADV => fs::sys_preadv(args[0], args[1], args[2], args[3], args[4]),
+        nr::PWRITEV => fs::sys_pwritev(args[0], args[1], args[2], args[3], args[4]),
         nr::LSEEK => fs::sys_lseek(args[0], args[1], args[2]),
+        nr::TRUNCATE => fs::sys_truncate(args[0], args[1]),
         nr::FTRUNCATE => fs::sys_ftruncate(args[0], args[1]),
+        nr::FALLOCATE => fs::sys_fallocate(args[0], args[1], args[2], args[3]),
         nr::FSTAT => fs::sys_fstat(args[0], args[1]),
         nr::NEWFSTATAT => fs::sys_newfstatat(args[0], args[1], args[2], args[3]),
         nr::STATX | nr::SPLICE | nr::COPY_FILE_RANGE | nr::PIDFD_OPEN | nr::CHROOT => {
             -errno::ENOSYS
         }
         nr::STATFS => fs::sys_statfs(args[0], args[1]),
+        nr::FSTATFS => fs::sys_fstatfs(args[0], args[1]),
         nr::GETDENTS64 => fs::sys_getdents64(args[0], args[1], args[2]),
+        nr::MKNODAT => fs::sys_mknodat(args[0], args[1], args[2], args[3]),
         nr::MKDIRAT => fs::sys_mkdirat(args[0], args[1], args[2]),
         nr::UNLINKAT => fs::sys_unlinkat(args[0], args[1], args[2]),
         nr::SYMLINKAT => fs::sys_symlinkat(args[0], args[1], args[2]),
+        nr::LINKAT => fs::sys_linkat(args[0], args[1], args[2], args[3], args[4]),
         nr::RENAMEAT => fs::sys_renameat(args[0], args[1], args[2], args[3], 0),
         nr::RENAMEAT2 => fs::sys_renameat(args[0], args[1], args[2], args[3], args[4]),
         nr::FACCESSAT | nr::FACCESSAT2 => fs::sys_faccessat(args[0], args[1]),
@@ -65,6 +77,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::FCHMODAT => fs::sys_fchmodat(args[0], args[1], args[2]),
         nr::GETCWD => fs::sys_getcwd(args[0], args[1]),
         nr::CHDIR => fs::sys_chdir(args[0]),
+        nr::FCHDIR => fs::sys_fchdir(args[0]),
         nr::READLINKAT => fs::sys_readlinkat(args[0], args[1], args[2], args[3]),
         nr::UMOUNT2 => fs::sys_umount2(args[0], args[1]),
         nr::PIVOT_ROOT => fs::sys_pivot_root(args[0], args[1]),
@@ -73,11 +86,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::DUP3 => fs::sys_dup3(args[0], args[1], args[2]),
         nr::FCNTL => fs::sys_fcntl(args[0], args[1], args[2]),
         nr::IOCTL => fs::sys_ioctl(args[0], args[1], args[2]),
+        nr::FLOCK => fs::sys_flock(args[0], args[1]),
         nr::PIPE2 => ipc::sys_pipe2(args[0], args[1]),
         nr::EVENTFD2 => ipc::sys_eventfd2(args[0], args[1]),
         nr::EPOLL_CREATE1 => ipc::sys_epoll_create1(args[0]),
         nr::EPOLL_CTL => ipc::sys_epoll_ctl(args[0], args[1], args[2], args[3]),
         nr::EPOLL_PWAIT => ipc::sys_epoll_pwait(args[0], args[1], args[2], args[3]),
+        nr::PSELECT6 => ipc::sys_pselect6(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::PPOLL => ipc::sys_ppoll(args[0], args[1], args[2]),
         nr::SOCKET => ipc::sys_socket(args[0], args[1]),
         nr::SOCKETPAIR => ipc::sys_socketpair(args[0], args[1], args[3]),
@@ -95,6 +110,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::SHUTDOWN => ipc::sys_shutdown(args[0]),
         nr::SENDMSG => ipc::sys_sendmsg(args[0], args[1], args[2]),
         nr::RECVMSG => ipc::sys_recvmsg(args[0], args[1], args[2]),
+        nr::SENDMMSG => ipc::sys_sendmmsg(args[0], args[1], args[2], args[3]),
+        nr::RECVMMSG => ipc::sys_recvmmsg(args[0], args[1], args[2], args[3], args[4]),
         nr::BRK => sys_brk(args[0]),
         nr::MMAP => sys_mmap(args[0], args[1], args[2], args[3], args[4], args[5]),
         nr::MUNMAP => sys_munmap(args[0], args[1]),
@@ -117,16 +134,35 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETPPID => sched::with_current(|t| i64::from(t.ppid)).unwrap_or(0),
         nr::SET_TID_ADDRESS => sys_set_tid_address(args[0]),
         nr::NANOSLEEP => sys_nanosleep(args[0]),
+        nr::GETITIMER => timer::sys_getitimer(args[0], args[1]),
+        nr::SETITIMER => timer::sys_setitimer(args[0], args[1], args[2]),
+        nr::TIMER_CREATE => timer::sys_timer_create(args[0], args[1], args[2]),
+        nr::TIMER_GETTIME => timer::sys_timer_gettime(args[0], args[1]),
+        nr::TIMER_GETOVERRUN => timer::sys_timer_getoverrun(args[0]),
+        nr::TIMER_SETTIME => timer::sys_timer_settime(args[0], args[1], args[2], args[3]),
+        nr::TIMER_DELETE => timer::sys_timer_delete(args[0]),
         nr::CLOCK_NANOSLEEP => sys_clock_nanosleep(args[1], args[2]),
         nr::CLOCK_SETTIME => sys_clock_settime(args[0], args[1]),
         nr::CLOCK_GETTIME => sys_clock_gettime(args[0], args[1]),
+        nr::CLOCK_GETRES => timer::sys_clock_getres(args[0], args[1]),
         nr::FUTEX => sys_futex(args[0], args[1], args[2], args[3]),
         nr::SCHED_YIELD => {
             sched::yield_now();
             0
         }
+        nr::SCHED_SETPARAM => resource::sys_sched_setparam(args[0], args[1]),
+        nr::SCHED_SETSCHEDULER => resource::sys_sched_setscheduler(args[0], args[1], args[2]),
+        nr::SCHED_GETSCHEDULER => resource::sys_sched_getscheduler(args[0]),
+        nr::SCHED_GETPARAM => resource::sys_sched_getparam(args[0], args[1]),
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
-        nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
+        nr::SCHED_GET_PRIORITY_MAX => resource::sys_sched_get_priority_max(args[0]),
+        nr::SCHED_GET_PRIORITY_MIN => resource::sys_sched_get_priority_min(args[0]),
+        nr::SCHED_RR_GET_INTERVAL => resource::sys_sched_rr_get_interval(args[0], args[1]),
+        nr::SETPRIORITY => resource::sys_setpriority(args[0], args[1], args[2]),
+        nr::GETPRIORITY => resource::sys_getpriority(args[0], args[1]),
+        nr::TIMES => resource::sys_times(args[0]),
+        nr::GETRUSAGE => resource::sys_getrusage(args[0], args[1]),
+        nr::PRLIMIT64 => resource::sys_prlimit64(args[0], args[1], args[2], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
         nr::UMASK => sched::set_umask(args[0]),
         nr::SYNC => {
@@ -192,38 +228,58 @@ pub fn dispatch(frame: &mut TrapFrame) {
             }
             -errno::EPERM
         }
-        _ => {
-            kprintln!(
-                "syscall: unimplemented pid={} nr={syscall_nr} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
-                sched::current_pid(),
-                args[0],
-                args[1],
-                args[2],
-                args[3]
-            );
-            -errno::ENOSYS
-        }
+        _ => -errno::ENOSYS,
     };
     frame.regs[0] = ret.cast_unsigned();
+}
+
+fn within_rlimit_as(vm: &crate::mm::vm::VmSpace, growth_bytes: u64) -> bool {
+    let limit = sched::current_rlimit(rlimit::RLIMIT_AS).rlim_cur;
+    if limit == rlimit::RLIM_INFINITY {
+        return true;
+    }
+    let current_bytes = (vm.mapped_page_count() as u64).saturating_mul(4096);
+    current_bytes.saturating_add(growth_bytes) <= limit
 }
 
 fn sys_brk(addr: u64) -> i64 {
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.lock().set_brk(addr).cast_signed()
+    let mut vm_guard = vm.lock();
+    let cur = vm_guard.set_brk(0);
+    if addr > cur {
+        let aligned_new = addr.checked_next_multiple_of(4096).unwrap_or(addr);
+        if !within_rlimit_as(&vm_guard, aligned_new.saturating_sub(cur)) {
+            return cur.cast_signed();
+        }
+    }
+    vm_guard.set_brk(addr).cast_signed()
 }
 
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if let Err(e) = kernel_core::pmap::validate_mmap_stack_flags(flags) {
+        return e;
+    }
     let fixed = (flags & map_flags::FIXED) != 0;
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
     if (flags & map_flags::ANONYMOUS) != 0 {
-        return vm
-            .lock()
-            .mmap_anon(addr, len, prot, fixed)
-            .map_or(-errno::ENOMEM, u64::cast_signed);
+        let mut vm_guard = vm.lock();
+        let aligned_len = len
+            .max(1)
+            .checked_next_multiple_of(4096)
+            .unwrap_or(u64::MAX);
+        if !fixed
+            && (flags & map_flags::FIXED_NOREPLACE) == 0
+            && !within_rlimit_as(&vm_guard, aligned_len)
+        {
+            return -errno::ENOMEM;
+        }
+        return vm_guard
+            .mmap_anon(addr, len, prot, flags)
+            .map_or_else(|e| e, u64::cast_signed);
     }
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -267,7 +323,11 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.lock()
+    let mut vm_guard = vm.lock();
+    if new_size > old_size && !within_rlimit_as(&vm_guard, new_size.saturating_sub(old_size)) {
+        return -errno::ENOMEM;
+    }
+    vm_guard
         .mremap(old_addr, old_size, new_size, flags, new_addr)
         .map_or_else(|e| e, u64::cast_signed)
 }
@@ -300,8 +360,8 @@ fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
         reason = "Linux wait4 pid is a signed 32-bit int"
     )]
     let target = pid as i32;
-    let wnohang = (options & proc::WNOHANG) != 0;
-    match sched::wait4(target, wnohang) {
+    let flags = WaitEventFlags::from_wait4_options(options);
+    match sched::wait4(target, flags) {
         Ok(Some((child_pid, status))) => {
             if wstatus_va != 0
                 && let Err(err) = uaccess::copy_to_user(wstatus_va, &status.to_le_bytes())
@@ -316,8 +376,6 @@ fn sys_wait4(pid: u64, wstatus_va: u64, options: u64) -> i64 {
 }
 
 fn sys_waitid(idtype: u64, id: u64, infop_va: u64, options: u64) -> i64 {
-    const WEXITED: u64 = 4;
-    const WNOWAIT: u64 = 0x0100_0000;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "Linux waitid PID/PGID fits in signed 32 bits"
@@ -328,24 +386,15 @@ fn sys_waitid(idtype: u64, id: u64, infop_va: u64, options: u64) -> i64 {
         2 => -(id as i32).max(1), // P_PGID
         _ => return -errno::EINVAL,
     };
-    let wnohang = (options & proc::WNOHANG) != 0;
-    // Do not reap exited children if caller only queried stopped/continued status (no WEXITED).
-    if (options & WEXITED) == 0 {
-        if infop_va != 0 {
-            let _ = uaccess::copy_to_user(infop_va, &[0u8; 128]);
-        }
-        return if wnohang { 0 } else { -errno::ECHILD };
-    }
-    let nowait = (options & WNOWAIT) != 0;
-    match sched::wait4_ex(target, wnohang, nowait) {
+    let flags = match WaitEventFlags::from_waitid_options(options) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    match sched::wait4_ex(target, flags) {
         Ok(Some((child_pid, status))) => {
             if infop_va != 0 {
                 let mut siginfo = [0u8; 128];
-                let (si_code, si_status) = if status.trailing_zeros() >= 7 {
-                    (1i32, (status >> 8) & 0xff) // CLD_EXITED
-                } else {
-                    (2i32, status & 0x7f) // CLD_KILLED
-                };
+                let (si_code, si_status) = jobctl::wait_status_to_siginfo(status);
                 siginfo[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
                 siginfo[8..12].copy_from_slice(&si_code.to_le_bytes());
                 siginfo[16..20].copy_from_slice(&child_pid.to_le_bytes());
@@ -634,27 +683,6 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
     }
 }
 
-fn sys_prlimit64(resource: u64, old_limit_va: u64) -> i64 {
-    if old_limit_va == 0 {
-        return 0;
-    }
-    let limit = match resource {
-        3 => RLimit64 {
-            rlim_cur: 256 * 1024,
-            rlim_max: 8 * 1024 * 1024,
-        },
-        7 => RLimit64 {
-            rlim_cur: 1024,
-            rlim_max: 4096,
-        },
-        _ => RLimit64 {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        },
-    };
-    uaccess::write_pod(old_limit_va, &limit).map_or_else(|e| e, |()| 0)
-}
-
 fn sys_sched_getaffinity(cpusetsize: u64, mask_va: u64) -> i64 {
     if usize::try_from(cpusetsize).unwrap_or(0) < 8 {
         return -errno::EINVAL;
@@ -683,11 +711,12 @@ fn sys_clock_settime(clock_id: u64, tp_va: u64) -> i64 {
     0
 }
 
-fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
-    let ns = if clock_id == 0 {
-        drivers::timer::realtime_ns()
-    } else {
-        drivers::timer::uptime_ns()
+fn sys_clock_gettime(clock_id_val: u64, tp_va: u64) -> i64 {
+    let ns = match clock_id_val {
+        clock_id::CLOCK_REALTIME | clock_id::CLOCK_REALTIME_COARSE => drivers::timer::realtime_ns(),
+        clock_id::CLOCK_PROCESS_CPUTIME_ID => sched::process_cputime_ns(),
+        clock_id::CLOCK_THREAD_CPUTIME_ID => sched::thread_cputime_ns(),
+        _ => drivers::timer::uptime_ns(),
     };
     let ts = Timespec {
         tv_sec: (ns / 1_000_000_000).cast_signed(),

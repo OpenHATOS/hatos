@@ -630,8 +630,8 @@ fn register(dev: SdHostDevice) -> (Disk, CardLayout) {
     (disk, layout)
 }
 
-/// Probe the BCM2835 SDHOST microSD card and mount its Linux `ext2` (`0x83`) or `FAT32` volume at `/data`.
-pub fn init() {
+/// Register SD partitions and optionally mount a legacy volume at `/data`.
+pub fn init(explicit_root: bool) {
     let Some(dev) = SdHostDevice::probe() else {
         kprintln!("sdhost: no microSD card detected (skipping /data mount)");
         return;
@@ -652,6 +652,11 @@ pub fn init() {
 
     if layout == CardLayout::Invalid {
         kprintln!("sdhost: unreadable or invalid partition table; /data auto-mount skipped");
+        return;
+    }
+
+    if explicit_root {
+        kprintln!("sdhost: explicit system root; /data auto-mount skipped");
         return;
     }
 
@@ -956,6 +961,28 @@ pub fn statfs() -> StatFs {
         DataFs::Ext2 { fs, .. } => Ok(fs.statfs()),
     })
     .unwrap_or_default()
+}
+
+/// Create a hard link inside `/data` (`EPERM` on FAT32).
+///
+/// # Errors
+/// Returns `-EPERM` on FAT32 or an ext2 error.
+pub fn link(old_path: &str, new_path: &str) -> Result<(), i64> {
+    with_fs(|data| match data {
+        DataFs::Fat32 { .. } => Err(-errno::EPERM),
+        DataFs::Ext2 { fs, .. } => fs.link(old_path, new_path),
+    })
+}
+
+/// Create a named pipe (FIFO) inside `/data` (`EPERM` on FAT32).
+///
+/// # Errors
+/// Returns `-EPERM` on FAT32 or an ext2 error.
+pub fn mkfifo(rel_path: &str, perm: u32) -> Result<(), i64> {
+    with_fs(|data| match data {
+        DataFs::Fat32 { .. } => Err(-errno::EPERM),
+        DataFs::Ext2 { fs, .. } => fs.create_fifo(rel_path, perm),
+    })
 }
 
 /// Serialize pending storage operations and confirm the microSD card is idle.

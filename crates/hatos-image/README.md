@@ -60,8 +60,23 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   smokes and for `e2fsck`. It checks the partition against the image's length
   first, then opens the output without truncating, and refuses an output that is
   the image itself (the same inode through any name, hard link or symlink) or
-  not a regular file, before it truncates or writes anything. `fsck` staging
-  files are created exclusively (an existing name or planted link is an error).
+  not a regular file, before it truncates or writes anything. Exclusive range
+  extraction (`extract_range`, used by `fsck` and `corrupt-for-test`) stages a
+  mode `0600` file (`extract-XXXXXX`) under an exclusive `F_OFD_SETLK` write
+  lock inside a private (`0700`) temporary directory
+  (`.hatos-extract-<scope-hash>-<pid>-XXXXXX`, where `<scope-hash>` is a
+  16-hex-char domain-separated SHA-256 tag over the operation kind and raw
+  basename bytes) in the destination's parent directory on the same filesystem,
+  verifies bounds and copies the range first, and publishes with
+  namespace-atomic no-clobber semantics (`renameat2` `RENAME_NOREPLACE` or
+  hard-link fallback, without `fsync`, so namespace-atomic rather than
+  power-loss durable) only after the copy succeeds. Normal error cleanup removes
+  only the private staging directory and never unlinks the final output path;
+  before staging (after bounds and destination checks pass), it reclaims stale
+  canonical directories for that scope (see `Known limits`); this assumes a
+  trusted parent directory and a filesystem supporting private subdirectories
+  plus `RENAME_NOREPLACE` or hard links. `fsck` staging files are created
+  exclusively (an existing name or planted link is an error).
 - `probe` prints p4's label, block count, state, feature masks and journal mask,
   and p1's `generation`. `--p1-only` prints only `generation=<id>` and succeeds
   when p4 cannot be probed (for example after a torn superblock).
@@ -118,10 +133,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   an ASCII escape). Both reach `debugfs` on its stdin, never through a script
   file, so concurrent builds share nothing. A symlink target is compared whole
   (only the quotes `debugfs` prints around it are removed), so a target that
-  contains a quote verifies. The working copy of p4 is created exclusively; if
-  the copy fails part-way, the file it created is removed, but only while the
-  name still refers to that file (same device and inode, symlinks not
-  followed), so a file renamed over the name meanwhile is kept.
+  contains a quote verifies. The working copy of p4 is staged exclusively under
+  the same private `extract_range` staging rules (`.hatos-extract-<scope-hash>-<pid>-XXXXXX`,
+  reclaimed on subsequent `corrupt-for-test` runs for that image scope).
 
 `probe` and `extract` open the image read-only and take no lock; `build`,
 `fsck` (including `--check`), `lock` and `corrupt-for-test` lock.
@@ -138,7 +152,9 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   (compared without case) a directory, and each source must be a regular file that the builder can open. For an
   update, `build` probes p4 before it builds any slot image, so a p4 refusal
   costs no `mke2fs` run either. A new image is built under a private exclusive
-  name beside it (`.<image>.new-XXXXXX`), locked through the descriptor that
+  name beside it (`.<image>.new-<pid>-XXXXXX`, where `<pid>` is a canonical
+  positive signed `pid_t` without leading zeros and `XXXXXX` is six ASCII
+  alphanumeric characters), locked through the descriptor that
   created it, and published with `link(2)` only when it is complete, then the
   private name is removed and the directory synced. If removing the private
   name or syncing fails after the link, the error says the image is published
@@ -146,12 +162,72 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   (or lock) a half-built or empty file at the public path; a build that fails
   removes only its own private file; and if another builder published an image
   meanwhile, the link fails, nothing is replaced, and the build reports
-  `created meanwhile`. An existing empty image is a truncated one and is
-  refused without `--reset`. Under the lock, `build` (with or without
+  `created meanwhile`. Both create and update/reset flows clean abandoned
+  `.<image>.new-<pid>-XXXXXX` files in the resolved image's directory once the
+  build holds its own lock (the image lock on updates/resets, after resolving
+  symlinks and checking for pending `sd-fsck` links and before refusing
+  remaining extra hard links; or the new private file's lock on creates,
+  including cleaning standalone names beside a dangling symlink while
+  preserving the symlink itself). Assuming a trusted parent directory, cleanup
+  only touches regular files matching that exact canonical name whose owning
+  process is dead and owned by the current effective UID: standalone files
+  (`nlink == 1`, not the locked inode) are unlinked only after acquiring an
+  exclusive `F_OFD_SETLK` write lock and re-verifying `lstat`/`fstat` under the
+  lock, and on existing-image builds any canonical dead-PID private link equal
+  to the already-locked public image inode (left by a crash between `link` and
+  private `unlink`) is re-verified under the held image lock and unlinked
+  before refusing unrelated extra hard links. Active builders, legacy
+  `.<image>.new-XXXXXX` or unrecognized names, non-regular files, symlinks,
+  unrelated hard-linked aliases, and `.hatos-extract-*` directories (reclaimed
+  scoped to extraction operations, not `build`) are
+  left untouched. An existing empty image is a truncated one and is refused
+  without `--reset`. Under the lock, `build` (with or without
   `--reset`) refuses while an interrupted `fsck` publication is pending
   (a `<image>.pre-fsck.new-<pid>` link): the next `fsck` would promote that
   pre-repair image and a rollback would restore it over the new build. Run
   `just sd-fsck` or `just sd-fsck-rollback` first; the retained image is kept.
+  When no publication is pending, before the first irreversible image mutation
+  (after preflight, input validation, p4 probe, and staged slot/data
+  preparation succeed) on an update, `--reset`, or fresh publication over an
+  abandoned backup, `build` durably retires any finished `<image>.pre-fsck`
+  under its own `ImageLock` (with `O_NOFOLLOW`, regular-file and non-alias
+  checks, and—for fresh creates—pinning the canonical parent directory checked
+  at preflight, publishing through that same checked canonical target, refusing
+  if a parent symlink retargets mid-build, and returning `AlreadyExists`
+  immediately if a competitor or dangling symlink is seen before or inside the
+  backup lock) by flushing the locked backup file (`fsync`) and calling atomic
+  `renameat2` `RENAME_NOREPLACE` + `fsync_dir` to a unique
+  `<image>.pre-fsck.retired-<pid>-<6hex>` (or bounded
+  hidden `.hatos-retired-<16hex>-<pid>-<6hex>` when the primary name would
+  exceed `NAME_MAX`). If the host lacks `renameat2` `RENAME_NOREPLACE`,
+  retirement fails closed before publishing or mutating the target image (no
+  unsafe `link`/`unlink` fallback). When `.pre-fsck` is writable it takes an
+  exclusive `F_OFD_SETLK` write lock; if opening read-write fails with
+  `PermissionDenied`, `build`/`--reset` falls back (without changing file
+  permissions) to `O_RDONLY` (`O_NOFOLLOW | O_NONBLOCK`) with a shared
+  `F_OFD_SETLK` read lock (conflicting with `F_WRLCK` writers/rollbacks) plus a
+  non-blocking exclusive `flock(2)` (serializing concurrent read-only retirees),
+  preserving the backup's mode and bytes. Host tests verify this fallback on
+  local Linux ext4; it requires exclusive `flock(2)` on an `O_RDONLY` descriptor
+  and fails safely without mutating the image or backup if the filesystem
+  rejects that lock (for example, NFS `flock(2)` emulation via `fcntl`
+  byte-range locks). An unreadable `.pre-fsck`
+  (such as mode `0000`) is still refused with a path-specific
+  `PermissionDenied` error without mutating the image.
+  An active `.pre-fsck` path returning `ENAMETOOLONG` is treated as
+  absent (with parent `fsync_dir`) only when the `.pre-fsck` basename itself
+  exceeds `NAME_MAX` (255 bytes; image basename >= 247 bytes), while path-level
+  `ENAMETOOLONG` propagates as an error; `ENOENT` is likewise treated as absent
+  and still syncs the parent directory before writing so any prior retirement is
+  durable on retry.
+  On fresh create, a competing publication appearing after the final absent
+  check can still leave the abandoned backup retired while preserving both the
+  competing image and the retired backup bytes. Non-regular, aliased, or locked
+  `.pre-fsck` paths are refused without mutating the image (and `fsck
+  --rollback` reuses the same `O_NOFOLLOW` regular-file, read-write lock, and
+  non-image-alias checks under the lock), failed preflight/prep leaves
+  `.pre-fsck` intact and rollable, prior backup bytes are preserved, and
+  unrelated paths are never clobbered.
   The link is named after the image file itself, so a symlink operand is
   resolved to its target first, and an existing image with more than one hard
   link is refused (from another name its links cannot be found). Updating an
@@ -236,8 +312,10 @@ was restored by `--rollback`; and that durability is uncertain.
 The next run removes stale staging files (exactly `<image>.fsck-<pid>` and
 `<image>.fsck-<pid>.p4` of a process that is gone, with names compared as bytes
 and the pid spelled as the tool writes it, without leading zeros, from 1 to
-2147483647 (a positive `pid_t`); any other
-name is left alone, and a pending link must have the same canonical pid) and its own pid's leftovers (each is
+2147483647 (a positive `pid_t`), plus stale canonical
+`.hatos-extract-<scope-hash>-<pid>-XXXXXX` extraction staging directories for
+that image's `fsck` scope; any other name is left alone, and a pending link
+must have the same canonical pid) and its own pid's leftovers (each is
 locked first and stays locked until it is unlinked; a leftover another open file
 description holds is an error and is never removed) and finishes an interrupted publication. A leftover
 `.pre-fsck.new-*` link is treated as abandoned whatever pid its name carries:
@@ -289,11 +367,35 @@ that environment, so no test changes its own environment.
   subdirectory (found by walking the directory entries from the root); file
   payload clusters are never scanned or rewritten. A volume too small for
   FAT32 (`fatfs` lays it out as FAT12/16) is left as `fatfs` wrote it.
-- A build that is killed before it publishes leaves its private
-  `.<image>.new-XXXXXX` file (sparse) beside the image; remove it by hand.
-- A finished `<image>.pre-fsck` is not tied to the image it was taken from:
-  `--rollback` after a later `build` or `--reset` restores the pre-repair image
-  over that build. Only a pending publication is refused (see Safety rules).
+- A killed build leaves its canonical `.<image>.new-<pid>-XXXXXX` file (sparse,
+  or still hard-linked to the published image if killed between `link` and
+  private `unlink`) beside the image, and the next create/update/reset build
+  removes or reclaims it automatically under the dead-PID, ownership,
+  lock/inode, and `F_OFD_SETLK` checks above; legacy `.<image>.new-XXXXXX`,
+  unrecognized, foreign, or unrelated aliased leftovers are left untouched for
+  manual cleanup.
+- A killed exclusive range extraction (`extract_range`, `fsck`, or
+  `corrupt-for-test`) leaves its canonical
+  `.hatos-extract-<scope-hash>-<pid>-XXXXXX` staging directory beside the output,
+  and the next extraction for the same scope reclaims it automatically once the
+  owning PID is dead, the directory is private (`0700`) and owned by the
+  current effective UID on the same device, and its sole `extract-XXXXXX`
+  regular file (`nlink == 1`, no group/other bits) is unlocked under
+  `F_OFD_SETLK` (the child is inspected and unlinked relative to the verified
+  stage directory fd, and the stage directory pathname is revalidated against
+  its verified inode before `rmdir`). If the kernel reuses that PID for another
+  live process,
+  cleanup is conservatively skipped until that PID exits (no lock-probing
+  fallback overrides a live PID). Legacy `.hatos-extract-XXXXXX` directories,
+  other scopes, symlinks, non-private directories or child files, extra hard
+  links, and directories with unexpected contents are left untouched for manual
+  cleanup.
+- Retired `.pre-fsck` backups (`<image>.pre-fsck.retired-<pid>-<6hex>` or the
+  bounded `.hatos-retired-<16hex>-<pid>-<6hex>` fallback) are preserved
+  on disk for manual recovery or cleanup and are never clobbered or
+  auto-deleted. Pre-upgrade (legacy) `.pre-fsck` backups have no retroactive
+  proof tying them to a pre-upgrade build and remain rollable until a
+  subsequent `build` or `--reset` retires them.
 - Only the host tools above are used; the Pi firmware files and the card writer
   arrive with later tasks.
 

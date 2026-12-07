@@ -2697,6 +2697,7 @@ dependencies = [
  "hatos-graphics",
  "hatos-otel",
  "hatos-service",
+ "hatos-xdg",
  "memmap2",
  "proptest",
  "rustix 1.1.6",
@@ -2791,10 +2792,53 @@ dependencies = [
  "hatos-fsprobe",
  "hatos-mount",
  "libc",
+ "rustix 1.1.6",
  "serde",
  "sha2",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "hatos-imager-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hatos-imager-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "hatos-imager-core"
+version = "0.1.0"
+dependencies = [
+ "fatfs",
+ "flate2",
+ "hatos-image",
+ "rustls",
+ "rustls-rustcrypto",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "hatos-imager-gui"
+version = "0.1.0"
+dependencies = [
+ "hatos-imager-core",
+ "iced_core",
+ "iced_renderer",
+ "iced_widget",
+ "serde",
+ "serde_json",
+ "softbuffer",
+ "tempfile",
 ]
 
 [[package]]
@@ -2805,6 +2849,7 @@ dependencies = [
  "hatos-mount",
  "hatos-service",
  "hatos-syslog",
+ "hatos-xdg",
  "libc",
  "proptest",
  "serde_json",
@@ -2820,6 +2865,7 @@ dependencies = [
  "hatos-syslog",
  "proptest",
  "rusqlite",
+ "rustix 1.1.6",
  "serde_json",
  "tempfile",
  "ureq",
@@ -2881,6 +2927,10 @@ dependencies = [
  "rustls-rustcrypto",
  "tempfile",
 ]
+
+[[package]]
+name = "hatos-pe"
+version = "0.1.0"
 
 [[package]]
 name = "hatos-rg"
@@ -2986,6 +3036,7 @@ dependencies = [
 name = "hatos-shell"
 version = "0.1.0"
 dependencies = [
+ "hatos-xdg",
  "tempfile",
 ]
 
@@ -2995,6 +3046,7 @@ version = "0.1.0"
 dependencies = [
  "hatos-russh",
  "hatos-service",
+ "hatos-xdg",
  "libc",
  "proptest",
  "rand 0.10.4",
@@ -3032,6 +3084,7 @@ dependencies = [
  "hatos-graphics",
  "hatos-otel",
  "hatos-telemetry",
+ "hatos-xdg",
  "iced_core",
  "iced_graphics",
  "iced_renderer",
@@ -3047,6 +3100,26 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+]
+
+[[package]]
+name = "hatos-win32"
+version = "0.1.0"
+dependencies = [
+ "hatos-pe",
+ "hatos-winsrv",
+ "libc",
+]
+
+[[package]]
+name = "hatos-winsrv"
+version = "0.1.0"
+
+[[package]]
+name = "hatos-xdg"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

@@ -62,10 +62,10 @@ fn in_use(path: &Path) -> io::Error {
 }
 
 #[expect(unsafe_code, reason = "fcntl(2) F_OFD_SETLK has no safe std wrapper")]
-fn try_lock(file: &File) -> io::Result<bool> {
+fn try_lock_kind(file: &File, lock_type: libc::c_int) -> io::Result<bool> {
     // SAFETY: a zeroed `flock` is a valid initial value; every field the call reads is set below.
     let mut request: libc::flock = unsafe { std::mem::zeroed() };
-    request.l_type = i16::try_from(libc::F_WRLCK).expect("a small constant");
+    request.l_type = i16::try_from(lock_type).expect("a small constant");
     request.l_whence = i16::try_from(libc::SEEK_SET).expect("a small constant");
     request.l_start = 0;
     request.l_len = 0; // to the end of the file and beyond
@@ -79,6 +79,18 @@ fn try_lock(file: &File) -> io::Result<bool> {
     match err.raw_os_error() {
         Some(libc::EAGAIN | libc::EACCES) => Ok(false),
         _ => Err(err),
+    }
+}
+
+pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+    try_lock_kind(file, libc::F_WRLCK)
+}
+
+fn try_flock_exclusive(file: &File) -> io::Result<bool> {
+    match rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::AGAIN) => Ok(false),
+        Err(err) => Err(io::Error::from(err)),
     }
 }
 
@@ -119,6 +131,19 @@ pub fn lock_image_with(path: &Path, mut after_open: impl FnMut(u32)) -> io::Resu
     )))
 }
 
+fn finish_open_file_lock(file: File, path: &Path) -> io::Result<ImageLock> {
+    if !names_same_inode(&file, path)? {
+        return Err(io::Error::other(format!(
+            "HATOS image {} changed while locking; retry",
+            path.display()
+        )));
+    }
+    Ok(ImageLock {
+        file,
+        path: path.to_path_buf(),
+    })
+}
+
 /// Lock an already open descriptor of `path` (the creator's own `create_new`
 /// descriptor), then check that the path still names it. There is no reopen:
 /// the caller holds the inode it created and must not follow a replacement.
@@ -132,16 +157,19 @@ pub fn lock_open_file(file: File, path: &Path) -> io::Result<ImageLock> {
     if !try_lock(&file)? {
         return Err(in_use(path));
     }
-    if !names_same_inode(&file, path)? {
-        return Err(io::Error::other(format!(
-            "HATOS image {} changed while locking; retry",
-            path.display()
-        )));
+    finish_open_file_lock(file, path)
+}
+
+/// Lock an already open read-only descriptor of `path` for backup retirement:
+/// takes a shared `F_OFD_SETLK` read lock (conflicting with any `F_WRLCK`
+/// writer or rollback) and a non-blocking exclusive `flock(2)` (serializing
+/// concurrent read-only retirees on the same inode), then checks that `path`
+/// still names the descriptor's file.
+pub(crate) fn lock_open_file_readonly_retire(file: File, path: &Path) -> io::Result<ImageLock> {
+    if !try_lock_kind(&file, libc::F_RDLCK)? || !try_flock_exclusive(&file)? {
+        return Err(in_use(path));
     }
-    Ok(ImageLock {
-        file,
-        path: path.to_path_buf(),
-    })
+    finish_open_file_lock(file, path)
 }
 
 /// Lock `path` for writing: see [`lock_image_with`].

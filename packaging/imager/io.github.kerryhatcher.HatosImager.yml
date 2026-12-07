@@ -1,0 +1,27 @@
+id: io.github.kerryhatcher.HatosImager
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: hatos-imager-gui
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home:ro
+  - --talk-name=org.freedesktop.Flatpak
+modules:
+  - name: hatos-imager
+    buildsystem: simple
+    build-commands:
+      - install -Dm0755 bin/hatos-imager /app/bin/hatos-imager
+      - install -Dm0755 bin/hatos-imager-gui /app/bin/hatos-imager-gui
+      - install -Dm0644 share/applications/io.github.kerryhatcher.HatosImager.desktop /app/share/applications/io.github.kerryhatcher.HatosImager.desktop
+      - install -Dm0644 share/metainfo/io.github.kerryhatcher.HatosImager.metainfo.xml /app/share/metainfo/io.github.kerryhatcher.HatosImager.metainfo.xml
+      - install -Dm0644 share/icons/hicolor/scalable/apps/io.github.kerryhatcher.HatosImager.svg /app/share/icons/hicolor/scalable/apps/io.github.kerryhatcher.HatosImager.svg
+      - install -Dm0644 LICENSE-MIT /app/share/licenses/hatos-imager/LICENSE-MIT
+      - install -Dm0644 LICENSE-APACHE /app/share/licenses/hatos-imager/LICENSE-APACHE
+    sources:
+      - type: dir
+        path: stage

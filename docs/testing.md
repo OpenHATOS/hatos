@@ -68,6 +68,7 @@ file. Both kernels finish with a clean data filesystem check.
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
 | OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
+| Cargo dependency change (`Cargo.toml` or `Cargo.lock`, including `kernel/`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 
 A host unit test does not establish ARM64 boot compatibility. A kernel log that
@@ -181,6 +182,21 @@ Manager tests cover shutdown and reboot request idempotence, request refusal, st
 The `hatosctl` tests exercise command parsing, status rendering, `play` source/Annex-B/HTTP streaming, fake control-server
 replies, timeouts, and client socket cleanup in temporary directories. The client
 removes a stale socket at its PID-derived path before binding; other entry types are preserved and reported.
+Run `cargo nextest run --locked -p hatosctl` separately to test its own feature
+set without workspace feature unification. Journal filter tests cover Unicode
+classes, word boundaries, case folding, and unsupported look-around. To inspect
+the guest build's feature graph, run:
+
+```sh
+cargo tree --locked -p hatosctl --target aarch64-unknown-linux-musl -e normal,build,features -i regex -i regex-automata
+```
+
+The isolated graph should contain the Unicode features and no `perf`, hybrid,
+DFA, or bounded-backtracking acceleration features. Both guest build scripts
+reject those acceleration features before building `hatosctl` separately; the
+isolated tests exercise the Unicode behavior. The Rust SSH smoke also checks
+guest journal grep, Unicode classes, and invalid
+patterns; the Linux services smoke checks grep and follow behavior.
 
 Network host tests cover interface-name validation, ioctl argument encoding,
 missing-interface failures, and TCP/UDP probes using loopback fixtures with a
@@ -205,7 +221,7 @@ capture complete Notes and Telemetry markers in memory. The Iced harness uses
 a temporary Files root and `/bin/sh` for Console round trips and Files browsing
 scenarios. Parity search completion is controlled, so those scenarios do not
 exercise the background search worker. Guest defaults are
-`/run/hatos`, `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
+`/run/user/0` (with `/run/hatos` for system-wide markers such as `degraded`), `/proc`, `/`, `/bin/brush`, and `/dev/ttyAMA0`; the UART is opened
 for each marker and an open failure drops that marker silently. Host tests do
 not establish guest boot or UART behavior. `just smoke-wayland` checks guest
 Telemetry and `just smoke-launcher` checks guest Notes callbacks on Linux QEMU.
@@ -247,7 +263,18 @@ nested `overlays/` paths. Fixture damage (`corrupt-for-test`) binds its
 `--debugfs-script` tests run the real `debugfs`: a script with `jo` on a p4
 needing recovery is refused, a comment longer than `debugfs`'s 8,191-byte read
 chunk runs nothing, and a silently ignored `sif` is caught by the `stat` check
-before p4 is written back.
+before p4 is written back. The checksum rejection test flips a bit in the
+fixture’s existing ext4 superblock byte. This guarantees the checksum is
+invalidated regardless of the fixture timestamp.
+
+`hatos-logd` host unit tests cover startup directory validation in `Store::open`:
+missing state and archive directories (including newly created state ancestors)
+are created with mode `0700` subject to `umask`; existing `0700`, `0750`, and
+`0755` directories are accepted without `chmod` or `chown`; symlinks (including
+with a trailing slash or dangling), non-directories, group/other-writable modes,
+and injected foreign owner UIDs are rejected before opening SQLite while leaving
+existing contents untouched; and existing ancestor directories are treated as
+trusted and left unvalidated.
 
 Run `just coverage` to generate `build/sonar/lcov.info`; it requires
 `cargo-nextest`, `cargo-llvm-cov`, and `llvm-tools-preview`. Coverage excludes
@@ -334,7 +361,7 @@ scripts exercise, not every error branch in the range.
 | --- | --- | --- |
 | `hatos-logd/src/main.rs:81-93,110-148` TLS stream setup, `run`, accept loop and maintenance timer | Framing, batching, acknowledgement decisions, arguments and maintenance logic are tested separately. | `just smoke-forwarding` exercises startup, handshake, valid delivery and recovery from an initial connection failure. The 60-second periodic maintenance firing is a gap. |
 | `hatos-logd/src/main.rs:41-93` acknowledgement after a stall inside a frame (D3) | Scripted partial-frame timeout pins the no-acknowledgement decision and prior-frame commit. | Gap: no smoke scripts the stall; guest page loss under the shipped timeouts is inferred. |
-| `hatos-logd/src/store.rs:62-90` deduplication of a committed and resent page | A regression inserts the same formatted frame twice and checks it is stored once. | Gap: no smoke forces a resend after a commit. |
+| `hatos-logd/src/store.rs:146-174` deduplication of a committed and resent page | A regression inserts the same formatted frame twice and checks it is stored once. | Gap: no smoke forces a resend after a commit. |
 | `hatos-init/src/forward.rs:24-74,100-125` forwarding thread, random boot ID, send and TLS session | Formatting, cursor, retry and expiry decisions use injected seams. | `just smoke-forwarding` covers ordinary delivery and initial-connection recovery. |
 | `hatos-init/src/main.rs:143-184` mounts, `control::bind`, `/proc/cmdline`, 50 ms loop and fatal-error park | Boot option, clock, forwarding and shutdown decisions have injected host tests. | `just smoke-services` exercises normal startup and service lifecycle; the fatal-error park loop is a gap. |
 | `hatos-syslog/src/lib.rs:46-89` TLS configuration and mutual authentication; `hatos-init/src/forward.rs:100-125` and `hatos-logd/src/main.rs:81-93` handshake | Configuration errors and framing are tested without certificates. | `just smoke-forwarding` exercises the handshake and mutual authentication. T1 rejected committed private keys, so there are no host handshake tests. |
@@ -491,12 +518,17 @@ just smoke          # default Rust kernel (scripts/smoke-rust-kernel.py)
 just smoke-linux    # upstream Linux fallback (scripts/smoke-qemu.py)
 ```
 
-With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`
-and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in
-headless QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to
-run [scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux
-submodule instead. Both check startup evidence, kernel output, four CPU entries,
-and memory information, and terminate their own emulator in cleanup.
+With the default `HATOS_KERNEL=rust`, `just smoke` builds `build/rust-kernel/Image`,
+runs `just smoke-rust-enosys`
+([scripts/smoke-rust-enosys.py](../scripts/smoke-rust-enosys.py) using a
+3-entry disposable `-initrd` with [tests/rust-unimplemented-syscall.rs](../tests/rust-unimplemented-syscall.rs)
+as `/init` to verify 1,000 repeated unimplemented syscalls return `ENOSYS`
+without per-call UART log lines), and then runs
+[scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) in headless
+QEMU. Pass `HATOS_KERNEL=linux just smoke` (or `just smoke-linux`) to run
+[scripts/smoke-qemu.py](../scripts/smoke-qemu.py) against the Linux submodule
+instead. Both check startup evidence, kernel output, four CPU entries, and
+memory information, and terminate their own emulator in cleanup.
 
 The shell is a child of PID 1. The `PID 1` startup evidence in the log belongs
 to init; do not interpret the shell's own PID command as proof it is init.
@@ -606,7 +638,9 @@ For a new interactive behavior, exercise it in `just gui` as well.
 
 ```sh
 just check-kernel
-just smoke               # or: just smoke-rust-kernel
+just smoke               # or: just smoke-rust-kernel (includes smoke-rust-enosys and smoke-rust-pselect6)
+just smoke-rust-enosys   # 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-pselect6 # AArch64 pselect6 / select validation, fd sets, timeout writeback, atomic sigmask/EINTR
 just smoke-gui           # or: just smoke-rust-gui
 just smoke-hid           # or: just smoke-rust-hid
 just smoke-ssh           # or: just smoke-rust-ssh
@@ -618,17 +652,29 @@ just smoke-uartboot
 
 `just check-kernel` formats, lints (`kernel-core` on the host and the full
 `kernel/` workspace for `aarch64-unknown-none-softfloat`), runs `kernel-core`
-host unit tests (ABI struct sizes, CPIO, DTB including `/chosen/linux,initrd-*`,
+host unit tests (ABI struct sizes, `pselect6` bitsets/timeout/sigmask state machine, CPIO, DTB including `/chosen/linux,initrd-*`,
 ELF64, frame allocator, ring buffer, and in-memory VFS), and builds kernel
 rustdoc with warnings denied.
 
-`just smoke-rust-kernel` builds `build/rust-kernel/Image` with the embedded
-HATOS initramfs and runs [scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py),
-verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init` (`hatos-init` PID 1)
-activating `console.target`, spawning `hatos-console` → `hatos-shell`,
-interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`), four online
-CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating with PID 1
-over `/run/hatos-init/control.sock`. Logs are saved to
+`just smoke-rust-enosys` packs [tests/rust-unimplemented-syscall.rs](../tests/rust-unimplemented-syscall.rs)
+into a 3-entry disposable `-initrd` (`/dev`, `/dev/console`, `/init`) and runs
+[scripts/smoke-rust-enosys.py](../scripts/smoke-rust-enosys.py) against
+`build/rust-kernel/Image`, verifying 1,000 repeated calls to an unimplemented
+syscall (`nr=9999`) return `ENOSYS` with zero `syscall: unimplemented` UART log
+lines; its log is saved to `build/rust-enosys-smoke.log`.
+`just smoke-rust-pselect6` packs [tests/rust-pselect6.rs](../tests/rust-pselect6.rs)
+into a 3-entry disposable `-initrd` and runs
+[scripts/smoke-rust-pselect6.py](../scripts/smoke-rust-pselect6.py) against
+`build/rust-kernel/Image-slim`, verifying `pselect6`/`select` validation,
+high/closed FDs, timeout remaining writeback, and atomic temporary signal-mask
+`EINTR` delivery/restoration; its log is saved to `build/rust-pselect6-smoke.log`.
+`just smoke-rust-kernel` runs `just smoke-rust-enosys` and `just smoke-rust-pselect6` first and then runs
+[scripts/smoke-rust-kernel.py](../scripts/smoke-rust-kernel.py) with the full
+HATOS initramfs, verifying Milestone 1 on QEMU `raspi3b`: unmodified `/init`
+(`hatos-init` PID 1) activating `console.target`, spawning `hatos-console` →
+`hatos-shell`, interactive serial commands (`pid`, `uname`, `cpuinfo`, `meminfo`),
+four online CPUs (`processor\t: 0..3`), and `/bin/hatosctl status` communicating
+with PID 1 over `/run/hatos-init/control.sock`. Logs are saved to
 `build/rust-kernel-smoke.log`.
 
 `just smoke-uartboot` verifies the [hatos-uartboot](../kernel/crates/hatos-uartboot)
@@ -652,7 +698,7 @@ and Wayland compositor/launcher readiness markers, and verifying a QEMU
 `screendump` PPM contains the rendered HATOS Iced launcher palette.
 `just smoke-pi3-gui` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3 --boards`), verifying active `graphical.target`,
-`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/hatos/wayland-0`, and
+`compositor.service`, `sshd.service`, `/dev/fb0`, `/run/user/0/wayland-0` (mode `0700` runtime dir), and
 capturing the physical HDMI output through the Flint capture card (`bench.sh hdmi`)
 and bench webcam (`bench.sh boards`).
 
@@ -663,7 +709,7 @@ Console, `Super` returning to the launcher, and framebuffer pixel diff.
 `just smoke-pi3-hid` runs the same script against a live Raspberry Pi 3 B
 (`--target pi3`), verifying `/dev/input/event{0,1}`, ESP32-S3 hotplug
 re-enumeration (`STATUS usb=configured`), mouse clicks on Console and System
-Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/hatos/running`
+Monitor, keyboard typing (`uname -sr`), `Super` return, `/run/user/0/running`
 state over SSH, and Flint HDMI frame diffs.
 
 `just smoke-rust-audio` runs [scripts/smoke-rust-audio.py](../scripts/smoke-rust-audio.py)
@@ -725,6 +771,12 @@ serial recovery console responds even when the requested target is graphical.
 Those logs are `build/rust-sd-degraded.log` and
 `build/rust-sd-boot-recovery.log`.
 
+`just smoke-sdroot-ssh` builds a headless Rust SD image in a disposable fixture.
+It provisions an alternate login key under `/etc/local/ssh` over SSH, powers off
+and rebuilds the root, then uses the provisioned key with strict host-key
+checking. It checks that SSH rejects the image's embedded login key after the
+rebuild. Serial logs on failure go under `build/fixtures/sd-launch-*-failure/`.
+
 `just smoke-rust-swap` uses a disposable QEMU SD snapshot. It writes a
 recognizable value on every page of a mapping larger than available RAM,
 checks nonzero swap usage, moves the mapping, and verifies those values.
@@ -766,6 +818,53 @@ via Flint captures (`bench.sh hdmi`), audible non-static room audio via the C920
 microphone (`bench.sh audio` RMS delta and zero-crossing rate), and zero MMAL
 errors in `/proc/video`.
 
+## Snyk dependency and code scan
+
+```sh
+npm install --global snyk@1.1309.1   # the version CI pins; install once per machine
+snyk auth      # once per machine; CI uses the SNYK_TOKEN secret instead
+just snyk
+```
+
+`just snyk` runs `scripts/snyk-scan.sh`, which writes its reports to `build/snyk/`:
+
+1. `scripts/snyk-cargo-sbom.py` writes `hatos-cargo.cdx.json`, a CycloneDX 1.5
+   SBOM. It covers two workspaces with separate lockfiles: the userspace
+   `Cargo.toml` and the bare-metal `kernel/Cargo.toml`. For each one it lists the
+   crates.io packages that Cargo resolves for the three build targets:
+   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and
+   `aarch64-unknown-none-softfloat`. Snyk has no Cargo support in `snyk test`,
+   so the SBOM is the input. HATOS path crates inside this repository (for
+   example `crates/hatos-fsprobe`) are first-party and left out. A git source or
+   a path dependency outside the repository stops the script rather than
+   passing unscanned.
+2. `snyk sbom test` writes `sbom-test.json`. Snyk's CLI help lists SBOM testing
+   as an Enterprise-plan feature. The account that set this up ran it, but a
+   CI authorization error for this command means the plan needs checking.
+3. `snyk code test .` writes `code.sarif`. This covers Python under `scripts/`
+   and `tools/`. Snyk Code's Rust support is Enterprise early access, so Rust
+   sources are covered by Clippy and SonarCloud instead.
+4. `scripts/snyk-gate.py` fails the run on an open-source finding at high or
+   critical severity, or on an `error`-level Snyk Code finding, unless
+   `config/snyk/accepted-risks.json` accepts it. Each accepted risk needs a
+   reason and an `expires` date. The gate also fails on an expired entry or on
+   an entry that no longer matches a finding, so stale exceptions are removed.
+
+The `snyk sbom test` step ignores `.snyk` policy files, so exceptions are kept
+in the reviewed JSON file instead. Current accepted risks are
+`SNYK-RUST-NAGA-7251687` (no upstream fix; reached only through the unused
+`wgpu` path in the workspace-wide feature graph; tracked in
+[#210](https://github.com/kerryhatcher/hatos/issues/210)) and one `python/XSS` false
+positive in `scripts/smoke-hgit.py`. Both expire on 2027-03-06.
+
+The `snyk` job in `.github/workflows/snyk.yml` runs `just snyk` on pushes to
+`main` and on pull requests from this repository. It needs the repository secret
+`SNYK_TOKEN` and is skipped on forks, which cannot read secrets. It uploads the
+`build/snyk/` reports as the `snyk-reports` artifact. The scan is not part of
+`just check`, because `just check` runs on forks too. The gate logic is covered
+by `tests/test_snyk_gate.py` and `tests/test_snyk_cargo_sbom.py`, which
+`just check-python` runs.
+
 ## Before committing
 
 ```sh
@@ -779,6 +878,10 @@ Keep generated artifacts out of the commit. Update relevant wiki pages and
 README, then commit on the current branch as described in [development workflow](development.md).
 
 For failures, use [troubleshooting](troubleshooting.md).
+
+## Linux 7.3.7 AArch64 ABI reference
+
+`just abi-reference` regenerates [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from the pinned `linux/` submodule (`v7.3.7`), out-of-tree `allnoconfig` against [config/qemu-pi3.config](../config/qemu-pi3.config), exported arm64 UAPI headers, and [config/linux-abi-support.json](../config/linux-abi-support.json); `just abi-reference-check` verifies byte-for-byte reproducibility (override `linux/` with `HATOS_LINUX_SRC` in worktrees). `just check-python` runs the fixture-only ABI unit tests in [tests/test_linux_abi_reference.py](../tests/test_linux_abi_reference.py). See the [Linux ABI reference](linux-abi-reference.md) for status definitions, QEMU vs Pi 3 B applicability, and Linux version-bump delta review instructions.
 
 ## C-free guest check
 
@@ -867,7 +970,7 @@ They also exercise hostile damage, truncated pool files, server-observed disconn
 
 The compositor rejects presentation damage rectangles outside the display bounds.
 
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest resolves `XDG_RUNTIME_DIR` (defaulting to `/run/user/0`, mode `0700`) and uses its normal UI spawner.
 
 Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
 

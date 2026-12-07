@@ -17,7 +17,7 @@ if [[ ! -x "$guest_tools/bin/brush" || ! -x "$guest_tools/bin/coreutils" ]]; the
     install_guest_tools "$root" "$guest_tools" "$root/target/guest-tools"
 fi
 guest_packages=(
-    -p hatos-init -p hatos-mount -p hatos-console -p hatosctl -p hatos-net
+    -p hatos-init -p hatos-mount -p hatos-console -p hatos-net
     -p hatos-sshd -p hatos-shell -p hatos-ff -p hatos-git -p hatos-rg
 )
 if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
@@ -27,10 +27,13 @@ fi
 HATOS_BUILD_COMMIT=$(git describe --always --dirty --abbrev=12 2>/dev/null || echo unknown)
 export HATOS_BUILD_COMMIT
 cargo build --locked --release --target aarch64-unknown-linux-musl "${guest_packages[@]}"
+# Isolate hatosctl so hatos-ff-search cannot unify regex performance features into it.
+bash scripts/build-hatosctl.sh
 cp target/aarch64-unknown-linux-musl/release/hatos-init "$root/build/rootfs/init"
 
 cat > "$root/build/initramfs.list" <<LIST
 dir /etc 755 0 0
+dir /etc/xdg 755 0 0
 dir /etc/hatos 755 0 0
 file /etc/hatos/full-system $root/config/full-system 644 0 0
 dir /etc/hatos/units 755 0 0
@@ -74,7 +77,19 @@ if [[ ${HATOS_RUST_KERNEL_HEADLESS:-0} != 1 ]]; then
     cat >> "$root/build/initramfs.list" <<LIST
 file /bin/hatos-compositor $root/target/aarch64-unknown-linux-musl/release/hatos-compositor 755 0 0
 file /bin/hatos-ui $root/target/aarch64-unknown-linux-musl/release/hatos-ui 755 0 0
+dir /usr/share 755 0 0
+dir /usr/share/applications 755 0 0
+dir /usr/share/icons 755 0 0
+dir /usr/share/icons/hicolor 755 0 0
+dir /usr/share/icons/hicolor/scalable 755 0 0
+dir /usr/share/icons/hicolor/scalable/apps 755 0 0
 LIST
+    for desktop in "$root"/config/applications/*.desktop; do
+        printf 'file /usr/share/applications/%s %s 644 0 0\n' "$(basename "$desktop")" "$desktop" >> "$root/build/initramfs.list"
+    done
+    for icon in "$root"/crates/hatos-ui/assets/icons/*.svg; do
+        printf 'file /usr/share/icons/hicolor/scalable/apps/hatos-%s %s 644 0 0\n' "$(basename "$icon")" "$icon" >> "$root/build/initramfs.list"
+    done
 fi
 for applet in "${coreutils_applets[@]}"; do
     printf 'slink /bin/%s coreutils 777 0 0\n' "$applet" >> "$root/build/initramfs.list"

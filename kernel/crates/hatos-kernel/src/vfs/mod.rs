@@ -494,8 +494,13 @@ impl Drop for FileObject {
     }
 }
 
+static NEXT_OFD_ID: AtomicU64 = AtomicU64::new(1);
+pub static LOCK_TABLE: IrqSpinLock<kernel_core::lock::LockTable> =
+    IrqSpinLock::new(kernel_core::lock::LockTable::new());
+
 /// Shared open file description (duplicated across `dup`/`fork`).
 pub struct OpenFile {
+    pub ofd_id: u64,
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
     /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
@@ -503,15 +508,27 @@ pub struct OpenFile {
     mount: Option<(MountId, Arc<()>)>,
 }
 
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        release_ofd_locks(self.ofd_id);
+    }
+}
+
 impl OpenFile {
     #[must_use]
     pub fn new(object: FileObject, status_flags: u32) -> Arc<Self> {
         Arc::new(Self {
+            ofd_id: NEXT_OFD_ID.fetch_add(1, Ordering::Relaxed),
             object: IrqSpinLock::new(object),
             status_flags: IrqSpinLock::new(kernel_core::vfs::OpenFlags::new(status_flags)),
             io_seq: AtomicU64::new(0),
             mount: None,
         })
+    }
+
+    #[must_use]
+    pub fn access_mode(&self) -> u32 {
+        self.status_flags.lock().get() & open_flags::O_ACCMODE
     }
 
     fn require_writable(&self, vfs: &VfsState) -> Result<(), i64> {
@@ -577,10 +594,15 @@ impl FdTable {
         }
     }
 
-    /// Reserve an open descriptor before performing filesystem side effects.
+    /// Reserve an open descriptor before performing filesystem side effects, respecting `RLIMIT_NOFILE`.
     pub fn reserve_open(&mut self) -> Option<i32> {
+        let limit = i32::try_from(
+            crate::sched::current_rlimit(kernel_core::abi::rlimit::RLIMIT_NOFILE).rlim_cur,
+        )
+        .unwrap_or(1024)
+        .min(1024);
         let fd =
-            (0..1024).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
+            (0..limit).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
         self.reserved.insert(fd);
         Some(fd)
     }
@@ -598,6 +620,25 @@ impl FdTable {
         self.reserved.contains(&fd)
     }
 
+    /// Allocate the lowest unused descriptor >= `min_fd` within `max_fds` (`RLIMIT_NOFILE`).
+    pub fn try_insert_from(
+        &mut self,
+        min_fd: i32,
+        max_fds: u64,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Option<i32> {
+        let mut fd = min_fd.max(0);
+        while u64::from(fd.cast_unsigned()) < max_fds {
+            if !self.entries.contains_key(&fd) && !self.reserved.contains(&fd) {
+                self.entries.insert(fd, FdEntry { file, cloexec });
+                return Some(fd);
+            }
+            fd = fd.checked_add(1)?;
+        }
+        None
+    }
+
     /// Allocate the lowest unused descriptor >= `min_fd`.
     pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
         let mut fd = min_fd.max(0);
@@ -608,9 +649,16 @@ impl FdTable {
         fd
     }
 
-    /// Install `file` at exact descriptor `fd`, closing any previous descriptor there.
-    pub fn insert_at(&mut self, fd: i32, file: Arc<OpenFile>, cloexec: bool) {
-        self.entries.insert(fd, FdEntry { file, cloexec });
+    /// Install `file` at exact descriptor `fd`, returning any previous descriptor there.
+    pub fn insert_at(
+        &mut self,
+        fd: i32,
+        file: Arc<OpenFile>,
+        cloexec: bool,
+    ) -> Option<Arc<OpenFile>> {
+        self.entries
+            .insert(fd, FdEntry { file, cloexec })
+            .map(|e| e.file)
     }
 
     #[must_use]
@@ -624,8 +672,11 @@ impl FdTable {
         Ok(())
     }
 
-    pub fn close(&mut self, fd: i32) -> Result<(), i64> {
-        self.entries.remove(&fd).map(|_| ()).ok_or(-errno::EBADF)
+    pub fn close(&mut self, fd: i32) -> Result<Arc<OpenFile>, i64> {
+        self.entries
+            .remove(&fd)
+            .map(|e| e.file)
+            .ok_or(-errno::EBADF)
     }
 
     /// Close all open descriptors (used on process exit).
@@ -769,13 +820,19 @@ pub fn open_path(path: &PathRequest, flags: u32, mode: u32) -> Result<Arc<OpenFi
         if exclusive {
             return Err(-errno::EEXIST);
         }
-        let file = open_mem(
-            memory,
-            fs,
-            backend::inode(&location.vnode)?,
-            &location,
-            flags,
-        )?;
+        let ino = backend::inode(&location.vnode)?;
+        if memory
+            .inode(ino)
+            .is_some_and(|i| matches!(i.kind, InodeKind::Fifo))
+            && (flags & open_flags::O_PATH) == 0
+        {
+            if (flags & open_flags::O_DIRECTORY) != 0 {
+                return Err(-errno::ENOTDIR);
+            }
+            drop(guard);
+            return Ok(hold_open(open_fifo((fs, ino), flags)?, held));
+        }
+        let file = open_mem(memory, fs, ino, &location, flags)?;
         return Ok(hold_open(file, held));
     }
     let sub = backend::path(&location.vnode)?;
@@ -850,11 +907,25 @@ fn hold_open(mut file: Arc<OpenFile>, path: PathRef) -> Arc<OpenFile> {
 }
 
 fn is_live_device(fs: FsId, sub: &str) -> bool {
-    (fs == PROC_FS && matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video"))
+    (fs == PROC_FS
+        && (matches!(sub, "/self/stat" | "/wifi" | "/vchiq" | "/video")
+            || proc::is_owner_maps(sub)))
         || (fs == DEV_FS && sub == "/video0")
 }
 
 fn open_live_device(fs: FsId, sub: &str, flags: u32) -> Result<Arc<OpenFile>, i64> {
+    if fs == PROC_FS && proc::is_owner_maps(sub) {
+        let data = sched::current_vm().map_or_default(|vm| vm.lock().format_maps().into_bytes());
+        let stat = synthetic_stat(27, 3, file_mode::S_IFREG | 0o444, data.len());
+        return Ok(OpenFile::new(
+            FileObject::SyntheticFile {
+                data,
+                offset: 0,
+                stat,
+            },
+            flags,
+        ));
+    }
     if fs == PROC_FS && sub == "/self/stat" {
         let data = sched::current_proc_stat().into_bytes();
         let stat = synthetic_stat(11, 3, file_mode::S_IFREG | 0o444, data.len());
@@ -970,6 +1041,10 @@ fn open_mem(
             _ => Err(-errno::ENOENT),
         };
     }
+    if (stat.st_mode & file_mode::S_IFMT) == file_mode::S_IFIFO && (flags & open_flags::O_PATH) == 0
+    {
+        return open_fifo((DATA_FS, stat.st_ino), flags);
+    }
     if trunc {
         fs.truncate(ino, 0)?;
     }
@@ -1027,6 +1102,10 @@ fn open_data(rel_path: &str, location: &Loc, flags: u32) -> Result<Arc<OpenFile>
             },
             flags,
         ));
+    }
+    if (stat.st_mode & file_mode::S_IFMT) == file_mode::S_IFIFO && (flags & open_flags::O_PATH) == 0
+    {
+        return open_fifo((DATA_FS, stat.st_ino), flags);
     }
     if trunc {
         drivers::sdhost::truncate_file(rel_path, 0)?;
@@ -1108,6 +1187,10 @@ fn mount_table_stat(len: usize) -> Stat {
 }
 
 fn stat_live_proc(sub: &str) -> Result<Stat, i64> {
+    if proc::is_owner_maps(sub) {
+        let len = sched::current_vm().map_or(0, |vm| vm.lock().format_maps().len());
+        return Ok(synthetic_stat(27, 3, file_mode::S_IFREG | 0o444, len));
+    }
     if sub == "/self/stat" {
         let data = sched::current_proc_stat();
         return Ok(synthetic_stat(
@@ -1222,6 +1305,37 @@ pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
     let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     let node = vfs.resolve(path, true)?;
     let mount = vfs.filesystem(&node)?;
+    statfs_mount(guard, mount)
+}
+
+/// Return `StatFs` for an already-open file descriptor (`fstatfs`).
+///
+/// # Errors
+/// Returns `-ENOENT` if the VFS is uninitialized.
+pub fn fstatfs_file(file: &OpenFile) -> Result<StatFs, i64> {
+    let Some((mount_id, _)) = &file.mount else {
+        return Ok(StatFs {
+            f_type: 0x0102_1994,
+            f_bsize: 4096,
+            f_frsize: 4096,
+            f_namelen: 255,
+            ..StatFs::default()
+        });
+    };
+    let guard = VFS.lock();
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
+    let fs_id = vfs.filesystem(&Loc {
+        mount: *mount_id,
+        vnode: VnodeKey::Ino(1),
+    })?;
+    statfs_mount(guard, fs_id)
+}
+
+fn statfs_mount(
+    guard: crate::sync::IrqSpinGuard<'_, Option<VfsState>>,
+    mount: FsId,
+) -> Result<StatFs, i64> {
+    let vfs = guard.as_ref().ok_or(-errno::ENOENT)?;
     if let Some(memory) = vfs.memfs(mount) {
         return Ok(memory.statfs());
     }
@@ -1243,6 +1357,151 @@ pub fn statfs_path(path: &PathRequest) -> Result<StatFs, i64> {
         f_namelen: 255,
         ..StatFs::default()
     })
+}
+
+/// Create a hard link (`linkat`).
+///
+/// # Errors
+/// Returns `-ENOENT`, `-EEXIST`, `-EXDEV`, `-EPERM`, or `-EACCES`.
+pub fn link_path(
+    old_path: &PathRequest,
+    new_path: &PathRequest,
+    follow_symlinks: bool,
+) -> Result<(), i64> {
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let target = vfs.resolve(old_path, follow_symlinks)?;
+    let (new_parent, new_mount, new_sub) = vfs.entry(new_path)?;
+    if target.mount != new_parent.mount {
+        return Err(-errno::EXDEV);
+    }
+    vfs.require_writable(new_parent.mount)?;
+    if new_mount == DATA_FS {
+        let old_sub = backend::path(&target.vnode)?.to_string();
+        drop(guard);
+        return drivers::sdhost::link(&old_sub, &new_sub);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&new_mount) {
+        let target_ino = ext4::node_id(&target.vnode)?;
+        let parent_ino = ext4::node_id(&new_parent.vnode)?;
+        return volume.link(target_ino, parent_ino, &new_sub);
+    }
+    let old_sub = {
+        let (_, _, s) = vfs.entry(old_path)?;
+        s
+    };
+    let fs = vfs.memfs_mut(new_mount).ok_or(-errno::EACCES)?;
+    fs.link(&old_sub, &new_sub, follow_symlinks).map(|_| ())
+}
+
+/// Create a FIFO (`mknodat` with `S_IFIFO`).
+///
+/// # Errors
+/// Returns `-EINVAL`, `-EPERM`, `-EEXIST`, `-ENOENT`, or `-EACCES`.
+pub fn mknod_path(path: &PathRequest, mode: u32) -> Result<(), i64> {
+    let ftype = mode & file_mode::S_IFMT;
+    if ftype != 0 && ftype != file_mode::S_IFIFO {
+        return Err(-errno::EPERM);
+    }
+    let mut guard = VFS.lock();
+    let vfs = guard.as_mut().ok_or(-errno::ENOENT)?;
+    let (parent, mount, sub) = vfs.entry(path)?;
+    vfs.require_writable(parent.mount)?;
+    if mount == DATA_FS {
+        drop(guard);
+        return drivers::sdhost::mkfifo(&sub, mode);
+    }
+    if let Some(Backend::Ext4(volume)) = vfs.filesystems.get(&mount) {
+        return volume.mkfifo(ext4::node_id(&parent.vnode)?, &sub, mode);
+    }
+    let fs = vfs.memfs_mut(mount).ok_or(-errno::EACCES)?;
+    let ino = fs.create_fifo(&sub, mode)?;
+    let cred = sched::current_cred();
+    fs.set_created_owner(ino, cred.euid, cred.egid);
+    Ok(())
+}
+
+/// Truncate a regular file by path (`truncate`).
+///
+/// # Errors
+/// Returns `-ENOENT`, `-EISDIR`, `-EINVAL`, or `-EACCES`.
+pub fn truncate_path(path: &PathRequest, len: usize) -> Result<(), i64> {
+    let file = open_path(path, open_flags::O_WRONLY, 0)?;
+    ftruncate_file(&file, len)
+}
+
+#[derive(Default)]
+struct FifoEntry {
+    pipe: Option<Arc<IrqSpinLock<crate::ipc::Pipe>>>,
+    readers: usize,
+    writers: usize,
+}
+
+static FIFOS: IrqSpinLock<BTreeMap<(FsId, u64), FifoEntry>> = IrqSpinLock::new(BTreeMap::new());
+
+/// Open a named pipe (FIFO) following POSIX `O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_NONBLOCK` rules.
+///
+/// # Errors
+/// Returns `-ENXIO`, `-EINTR`, or `-EINVAL`.
+pub fn open_fifo(key: (FsId, u64), flags: u32) -> Result<Arc<OpenFile>, i64> {
+    let acc = flags & open_flags::O_ACCMODE;
+    let nonblock = (flags & open_flags::O_NONBLOCK) != 0;
+    let pipe = {
+        let mut map = FIFOS.lock();
+        let entry = map.entry(key).or_default();
+        let pipe = entry.pipe.get_or_insert_with(crate::ipc::Pipe::new).clone();
+        match acc {
+            open_flags::O_RDONLY => entry.readers += 1,
+            open_flags::O_WRONLY => {
+                if nonblock && entry.readers == 0 {
+                    return Err(-errno::ENXIO);
+                }
+                entry.writers += 1;
+            }
+            open_flags::O_RDWR => {
+                entry.readers += 1;
+                entry.writers += 1;
+            }
+            _ => return Err(-errno::EINVAL),
+        }
+        pipe
+    };
+
+    if !nonblock && acc != open_flags::O_RDWR {
+        loop {
+            let ready = {
+                let map = FIFOS.lock();
+                map.get(&key).is_some_and(|e| match acc {
+                    open_flags::O_RDONLY => e.writers > 0,
+                    open_flags::O_WRONLY => e.readers > 0,
+                    _ => true,
+                })
+            };
+            if ready {
+                break;
+            }
+            sched::check_pending_signals();
+            if sched::has_deliverable_signal() {
+                let mut map = FIFOS.lock();
+                if let Some(e) = map.get_mut(&key) {
+                    if acc == open_flags::O_RDONLY {
+                        e.readers = e.readers.saturating_sub(1);
+                    } else {
+                        e.writers = e.writers.saturating_sub(1);
+                    }
+                }
+                return Err(-errno::EINTR);
+            }
+            sched::sleep_ns(2_000_000);
+        }
+    }
+
+    let obj = if acc == open_flags::O_WRONLY {
+        FileObject::PipeWrite(pipe)
+    } else {
+        FileObject::PipeRead(pipe)
+    };
+    Ok(OpenFile::new(obj, flags))
 }
 
 /// Create a directory at a requested path.
@@ -1468,6 +1727,18 @@ pub fn pwrite_file(file: &OpenFile, offset: usize, src: &[u8]) -> Result<usize, 
 ///
 /// # Errors
 /// Returns `-EINVAL` or `-ENOSPC`.
+/// Return the current file offset if `file` is a regular writable file (`MemFile`/`FatFile`/`Ext4File`),
+/// or `None` for pipes, sockets, and character/block devices (used for `RLIMIT_FSIZE`).
+#[must_use]
+pub fn regular_write_offset(file: &OpenFile) -> Option<usize> {
+    match &*file.object.lock() {
+        FileObject::MemFile { offset, .. }
+        | FileObject::FatFile { offset, .. }
+        | FileObject::Ext4File { offset, .. } => Some(*offset),
+        _ => None,
+    }
+}
+
 pub fn ftruncate_file(file: &OpenFile, len: usize) -> Result<(), i64> {
     let fat_path = {
         let guard = file.object.lock();
@@ -1605,6 +1876,42 @@ pub fn lseek_file(file: &OpenFile, offset: i64, whence: u64) -> Result<i64, i64>
 ///
 /// # Errors
 /// Returns `-EBADF` on failure.
+/// Return `(FileKey, file_size)` for advisory locking.
+///
+/// # Errors
+/// Returns `-EBADF` if the file cannot be stat'd.
+pub fn file_key(file: &OpenFile) -> Result<(kernel_core::lock::FileKey, u64), i64> {
+    let st = fstat_file(file)?;
+    Ok((
+        kernel_core::lock::FileKey {
+            dev: st.st_dev,
+            ino: st.st_ino,
+        },
+        u64::try_from(st.st_size).unwrap_or(0),
+    ))
+}
+
+/// Release all POSIX record locks held by `pid` on `file`'s underlying inode.
+pub fn release_process_file_locks(file: &OpenFile, pid: u32) {
+    if let Ok((key, _)) = file_key(file) {
+        LOCK_TABLE.lock().release_process_file(key, pid);
+    }
+}
+
+/// Release all POSIX record locks held by `pid` across all files (on process exit).
+pub fn release_process_locks(pid: u32) {
+    LOCK_TABLE
+        .lock()
+        .release_owner(kernel_core::lock::LockOwner::Process(pid));
+}
+
+/// Release all OFD record locks and `flock` entries for `ofd_id` (when `OpenFile` drops).
+pub fn release_ofd_locks(ofd_id: u64) {
+    LOCK_TABLE
+        .lock()
+        .release_owner(kernel_core::lock::LockOwner::Ofd(ofd_id));
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Flat per-FileObject fstat metadata dispatch"

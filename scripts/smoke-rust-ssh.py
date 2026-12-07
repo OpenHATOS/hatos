@@ -129,6 +129,16 @@ def _wait_for_sshd(base: list[str], host: str) -> None:
     journal = _require_ok(_run_ssh_cmd(base, host, "/bin/hatosctl logs"))
     if "NETWORK READY:" not in journal or "SSH READY:" not in journal:
         raise RuntimeError(f"Missing readiness markers in guest journal:\n{journal}")
+    for pattern, flags in (("SSH READY:", ""), ("ssh ready:", "-i"), (r"\p{Lu}SH READY:", "")):
+        result = _require_ok(_run_ssh_cmd(base, host, f"/bin/hatosctl logs {flags} --grep '{pattern}' -n 1"))
+        if "SSH READY:" not in result:
+            raise RuntimeError(f"Journal regex {pattern!r} missed SSH readiness: {result!r}")
+    no_match = _require_ok(_run_ssh_cmd(base, host, "/bin/hatosctl logs --grep '^HATOS-IMPOSSIBLE-MARKER-9F7D$'"))
+    if no_match:
+        raise RuntimeError(f"Journal regex returned unexpected entries: {no_match!r}")
+    invalid = _run_ssh_cmd(base, host, "/bin/hatosctl logs --grep '('")
+    if invalid.returncode == 0 or "regex parse error" not in invalid.stderr:
+        raise RuntimeError(f"Invalid journal regex was not rejected: {invalid!r}")
 
 
 def _check_basic_exec(base: list[str], host: str) -> None:
@@ -257,6 +267,25 @@ def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool)
         raise RuntimeError(f"Outbound probe failed: reply={reply!r} errors={errors!r}")
 
 
+def _check_xdg_env(base: list[str], host: str) -> None:
+    xdg = _require_ok(
+        _run_ssh_cmd(
+            base,
+            host,
+            'printf "%s|%s|%s|%s|%s|%s|%s\\n" "$XDG_RUNTIME_DIR" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_DIRS" "$XDG_DATA_DIRS" && stat -c "%a" "$XDG_RUNTIME_DIR" && test -d /etc/xdg',
+        )
+    ).splitlines()
+    if len(xdg) < 2:
+        raise RuntimeError(f"Unexpected XDG check output: {xdg!r}")
+    fields = xdg[0].split("|")
+    if len(fields) != 7 or fields[0] != "/run/user/0" or fields[5] != "/etc/xdg" or fields[6] != "/usr/local/share:/usr/share":
+        raise RuntimeError(f"Unexpected XDG environment variables: {fields!r}")
+    if any(not f.startswith("/") for f in fields[:5]):
+        raise RuntimeError(f"Expected absolute XDG_*_HOME/RUNTIME paths: {fields!r}")
+    if xdg[1].strip() != "700":
+        raise RuntimeError(f"Expected XDG_RUNTIME_DIR mode 700, got {xdg[1]!r}")
+
+
 def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "pi3") -> int:
     keys = ROOT / "build/ssh"
     base = [
@@ -284,6 +313,7 @@ def run_ssh_suite(host: str, port: int, peer_host: str | None, *, label: str = "
     ]
     _wait_for_sshd(base, host)
     _check_basic_exec(base, host)
+    _check_xdg_env(base, host)
     _check_binary_stdin_pipe(base, host)
     _check_pty_and_auth(base, host)
     if peer_host:

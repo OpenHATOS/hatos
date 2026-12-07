@@ -1,0 +1,180 @@
+# `hatos-boot`: Pure-Rust U-Boot Reimplementation Plan
+
+**Goal:** Replace the C U-Boot second-stage bootloader (`https://github.com/u-boot/u-boot`) on Raspberry Pi 3 B and QEMU `raspi3b` with `hatos-boot` (`kernel/crates/hatos-boot`), a pure-Rust `#![no_std]` AArch64 bootloader that implements U-Boot's core architecture, CLI, redundant CRC32 MMC environment, SD/ext4/FAT32 loading, FDT patching, BCM2837 hardware watchdog handoff, and `booti` kernel launch—while reusing HATOS's existing `kernel-core` parsers and keeping zero C dependencies.
+
+**Context & Motivation:**
+- HATOS already runs pure Rust from EL1 (`hatos-kernel`) through PID 1, compositor, and Iced GUI.
+- Recent two-slot A/B update experiments (`worklog.md` 2026-12-05, `docs/system-updates.md`, #93) validated U-Boot v2026.10 on QEMU and physical Pi 3 B Rev 1.2 (loading a 30.5 MiB kernel from ext4 in 1.26 s at 23.2 MiB/s, saving trial consumption to a redundant MMC environment at 128 KiB / 512 KiB, and handing off with the BCM2837 watchdog armed for 9 seconds).
+- Reimplementing those U-Boot subsystems in Rust under `kernel/crates/hatos-boot` keeps the entire HATOS boot chain memory-safe, auditable, host-testable, and C-free, and lets `hatos-boot` eventually unify both the A/B production bootloader and the `hatos-uartboot` bench chainloader.
+
+**License & Workspace:**
+- Lives in `kernel/crates/hatos-boot` (member of `kernel/Cargo.toml`, `GPL-2.0-or-later`, `publish = false`, Rust Edition 2024, workspace `unsafe_code = "deny"`).
+- Hardware-independent logic lives in `src/lib.rs` (zero `unsafe`, `#![cfg_attr(not(test), no_std)]`, tested on `x86_64-unknown-linux-gnu`).
+- Bare-metal entry, MMIO, cache/MMU control, and kernel jump live in `#[cfg(target_os = "none")]` modules with narrow `#[expect(unsafe_code, reason = ...)]` and `// SAFETY:` comments on every `unsafe` block.
+
+---
+
+## Upstream U-Boot to `hatos-boot` Subsystem Map
+
+| Upstream U-Boot (`u-boot/u-boot`) | `hatos-boot` Rust Module | Status |
+| --- | --- | --- |
+| `arch/arm/cpu/armv8/start.S`, `common/board_f.c` | `src/main.rs` (`_start`, self-relocation to `0x0400_0000`, BSS zero, 64 KiB stack, 256 KiB static heap) | Phase 0 done |
+| `include/image.h`, `arch/arm/lib/image.c` (`booti_setup`) | `src/image.rs` (`Arm64ImageHeader`, `compute_load_range`) | Phase 0 done |
+| `env/common.c`, `env/mmc.c`, `lib/crc32.c` | `src/env.rs` + `src/mmc_env.rs` (`EnvStore`, IEEE CRC32, redundant A/B MMC `0x20000`/`0x80000` `saveenv`) | Phase 2 done |
+| `common/cli.c`, `common/cli_hush.c`, `cmd/*.c` | `src/cmd.rs` (tokenizer, `;` chaining, `$var`/`${var}` expansion, built-in dispatch) | Phases 0–2 done; Phases 3–6 remaining |
+| `boot/bootstd` + HATOS A/B policy | `src/boot.rs` + `src/autoboot.rs` + `src/main.rs` (`boot`, `bootdelay`, A/B trial consumption + watchdog + fallback) | Phase 4 done |
+| `drivers/serial/serial_pl011.c` | `src/main.rs` (PL011 UART0 + non-blocking `try_getc` for autoboot countdown) | Phase 4 done |
+| `arch/arm/cpu/armv8/cache_v8.c` | `src/mmu.rs` + `src/main.rs` (identity-mapped D-cache/I-cache MMU + EL1 drop) | Phase 1 done (handoff disable in Phase 3) |
+| `drivers/watchdog/bcm2835_wdt.c`, `cmd/wdt.c` | `src/wdt.rs` + `src/main.rs` (`PM_WDOG` / `PM_RSTC`, `wdt start/stop/expire`) | Phase 1 done |
+| `drivers/mmc/bcm2835_sdhost.c`, `disk/part_dos.c`, `cmd/mmc.c` | `src/sdhost.rs` + `kernel-core::block` + `src/fs.rs` (`mmc info`, `mmc part`) | Phase 2 done |
+| `fs/ext4/`, `fs/fat/`, `cmd/ext4.c`, `cmd/fat.c` | `src/fs.rs` wrapping `kernel-core::{ext4, fat32}` (`ext4load`, `fatload`) | Phase 2 done |
+| `lib/libfdt/`, `common/fdt_support.c`, `cmd/fdt.c` | `src/fdt_edit.rs` (`FDT_NOP`-safe FDT editor + `fdt addr`/`print`/`set`) | Phase 3 done |
+| `cmd/booti.c`, `arch/arm/lib/bootm.c` | `src/main.rs` (`booti`, `go`, `dc cvac` clean, MMU/D-cache off, `ic iallu`, `x0 = dtb_pa`) | Phase 3 done |
+| `common/autoboot.c` | `src/autoboot.rs` + `src/main.rs` (`bootdelay` countdown, `bootcmd` / A/B `boot`, serial recovery on invalid MMC env) | Phase 4 done |
+| `boot/image-fit.c`, `lib/rsa/`, `lib/sha256.c` | `src/fit.rs` + `bootm` (FIT `.itb` parser + pure-Rust FIPS 180-4 SHA-256 verification) | Phase 5 done |
+| `net/` (`dhcp`, `tftp`, `ping`), `drivers/usb/` | `src/hbt.rs` (`HBT1` UART recovery `loadhbt`); optional `smoltcp` netboot / HDMI splash deferred | Phase 6 (`loadhbt` done) |
+| `drivers/video/`, `drivers/usb/host/dwc2.c` | HDMI framebuffer boot splash + USB keyboard autoboot interrupt | Phase 6 |
+
+---
+
+## Memory Map (Raspberry Pi 3 B & QEMU `raspi3b`)
+
+`hatos-boot` must never collide with firmware DTBs, loaded kernels, or initramfs archives:
+
+| Physical Range | Owner | Notes |
+| --- | --- | --- |
+| `0x0000_0000 .. 0x0000_1000` | Spin tables & firmware stubs | Secondary CPU release mailboxes (`0xd8`, `0xe0`, `0xe8`, `0xf0`) |
+| `0x0008_0000 .. 0x0260_0000` | Kernel `Image` (`kernel_addr_r`) | Up to ~37.5 MiB (HATOS `Image` is ~30.5 MiB) |
+| `0x0260_0000 .. 0x0280_0000` | QEMU DTB (`fdt_addr_r`) | Default QEMU `raspi3b` DTB placement |
+| `0x0400_0000 .. 0x0420_0000` | **`hatos-boot` relocated image** | `.text`, `.rodata`, `.data`, `.bss`, 64 KiB stack, 256 KiB heap |
+| `0x0800_0000 .. 0x1000_0000` | External initramfs (`ramdisk_addr_r`) | Optional initrd when not embedded in `Image` |
+| `0x2eff_7400` (approx) | Pi 3 B firmware DTB | Passed in `x0` by `start.elf` |
+| `0x3c00_0000 .. 0x3f00_0000` | VideoCore / HDMI framebuffer | Normal Non-Cacheable |
+| `0x3f00_0000 .. 0x4100_0000` | BCM2837 & ARM Local MMIO | Device-nGnRnE |
+
+---
+
+## Phased Implementation Plan
+
+### Phase 0 — Crate Scaffold & Host-Testable Core (Complete)
+- [x] Create `kernel/crates/hatos-boot` (`Cargo.toml`, `build.rs`, `linker.ld`).
+- [x] Implement `image::Arm64ImageHeader` parsing & `compute_load_range` overlap checks.
+- [x] Implement `env::EnvStore` with U-Boot binary format, IEEE CRC32, and redundant `flags` wrap-around arbitration.
+- [x] Implement `cmd` tokenizer, `;`-separated command lists, `$var`/`${var}` expansion, and `BuiltinCmd` registry.
+- [x] Implement `boot::select_boot_slot` A/B trial-consumption state machine.
+- [x] Implement self-relocating AArch64 `_start` (`0x0400_0000`), PL011 UART0, DTB summary (`bdinfo`), and interactive `hatos-boot>` prompt.
+- [x] Wire into `just check-kernel` and `just build-boot`.
+
+**Gate:** Host unit tests (`cargo test -p hatos-boot`), `clippy -D warnings` on both `x86_64-unknown-linux-gnu` and `aarch64-unknown-none-softfloat`, and `just check-licenses`.
+
+---
+
+### Phase 1 — Early Platform: EL Drop, Identity MMU/Caches, Generic Timer, Watchdog, Memory Commands (Complete)
+**Goal:** Bring `hatos-boot` to full bare-metal parity with U-Boot's early board init on both QEMU and Pi 3 B, including D-cache enablement (required so Phase 2 ext4 loads hit ~20+ MiB/s instead of ~1 MiB/s) and BCM2837 hardware watchdog control.
+
+- [x] **EL3/EL2 → EL1 normalization** (`src/main.rs`): handle entry at EL3, EL2, or EL1 cleanly (matching `hatos-kernel/src/arch/boot.rs`), preserving `x0` (`dtb_pa`) and secondary-core spin-table mailboxes (`0xd8..0xf0`).
+- [x] **Identity-mapped MMU + D-cache/I-cache** (`src/mmu.rs`, `src/main.rs`):
+  - Build static 2 MiB block L1/L2 identity tables: `0x0000_0000..0x3c00_0000` Normal-WB-WA, `0x3c00_0000..0x3f00_0000` Normal-NC, `0x3f00_0000..0x4100_0000` Device-nGnRnE.
+  - Enable `SCTLR_EL1` M/C/I bits cleanly; `flush_dcache_range` / `disable_mmu_and_caches` will be wired with `booti` in Phase 3.
+- [x] **ARM Generic Timer** (`src/main.rs`): read `CNTFRQ_EL0` and `CNTPCT_EL0` for millisecond uptime (`get_timer_ms`), reported in `bdinfo`.
+- [x] **BCM2837 Watchdog driver** (`src/wdt.rs`, `src/main.rs`):
+  - Implement `wdt start <ms>`, `wdt stop`, `wdt expire` against `PM_WDOG` (`0x24`) and `PM_RSTC` (`0x1c`) with `PM_PASSWORD` (`0x5a00_0000`) and 65,536 ticks/s scaling (max 15,000 ms).
+  - Verified in QEMU 11.1.3 (`wdt start 9000` resets immediately back to a second `hatos-boot>` banner); timed 9 s expiry will be verified on physical Pi 3 B in Phase 4.
+- [x] **Memory inspection & scripting commands** (`src/mem.rs`, `src/main.rs`): implement aligned `md[.b|.w|.l|.q]` / `mw[.b|.w|.l|.q]` with RAM/MMIO bounds and bootloader-region write protection, plus depth-bounded `run <var>`.
+- [x] **QEMU smoke test** (`scripts/smoke-hatos-boot.py`, `just smoke-boot`): boot `hatos-boot.img` in QEMU `-M raspi3b`, verify banner, EL1 + MMU on, `bdinfo`, `setenv`/`printenv`/`run`, `mw.l`/`md.l` round-trip, and `wdt start 9000` hardware reset.
+
+**Gate:** `just smoke-boot` passes in QEMU; `just check` passes.
+
+---
+
+### Phase 2 — Storage, Redundant MMC Environment & Filesystems (`mmc`, `saveenv`, `ext4load`, `fatload`) (Complete)
+**Goal:** Read/write raw SD sectors, persist the redundant U-Boot-format environment at 128 KiB and 512 KiB, and load kernels from MBR ext4 (`p2`/`p3`) and FAT32 (`p1`) partitions.
+
+- [x] **BCM2835 SDHOST driver** (`src/sdhost.rs`):
+  - Polled BCM2835 SDHOST driver (`0x3f20_2000`, GPIO48..53 `Alt0` muxing) implementing `kernel_core::block::BlockDevice` (4-bit 25 MHz bus negotiation, SDSC/SDHC support).
+  - Clean `BlockDevice` trait boundary allows host unit tests to drive `mmc`, `saveenv`, `ext4load`, and `fatload` against in-memory disk images.
+- [x] **MBR partition table inspection** (`src/fs.rs` + `kernel-core::block::parse_mbr`): `mmc info`, `mmc part`, and `0:<part>` device addressing.
+- [x] **Redundant MMC environment persistence** (`src/mmc_env.rs`, `saveenv`, startup load):
+  - Loads primary copy at `0x20000` (128 KiB, 16 KiB size) and redundant copy at `0x80000` (512 KiB, 16 KiB size) via `EnvStore::load_redundant`.
+  - `saveenv` writes **only to the inactive copy** with incremented `flags` and fresh IEEE CRC32, then flushes the SD card; torn-write fallback verified in host tests and cross-reboot persistence verified in QEMU.
+- [x] **Filesystem loaders** (`src/fs.rs`):
+  - `ext4load mmc 0:<part> <addr> <path>` via `kernel_core::ext4::Ext4Fs` (read-only mount, extent tree lookup, bounds-checked RAM load).
+  - `fatload mmc 0:<part> <addr> <path>` via `kernel_core::fat32::Fat32Fs`.
+  - Sets `$filesize` (hex) after every load.
+- [ ] **Physical Pi 3 B throughput check** (deferred to Phase 4 physical bench run alongside `booti` + watchdog): measure 30.5 MiB ext4 kernel load time on physical Pi 3 B (target ≤ 2.0 s).
+
+**Gate:** Host tests against real `mke2fs`-formatted ext4 + `mkfs.vfat` FAT32 MBR images pass; `just smoke-boot` verifies `mmc info`, `mmc part`, `ext4load`, `md.l`, redundant `saveenv` (Primary + Redundant copies), and env reload across `wdt start 9000` reset in QEMU.
+
+---
+
+### Phase 3 — FDT Editor & ARM64 Kernel Handoff (`fdt`, `booti`, `go`) (Complete)
+**Goal:** Patch `/chosen/bootargs` and initrd ranges in the hardware DTB and boot AArch64 ARM64 `Image` payloads cleanly.
+
+- [x] **Pure-Rust `#![no_std]` FDT Editor** (`src/fdt_edit.rs`):
+  - `FDT_NOP`-safe `FdtEditor::from_blob`, `get_prop`, `set_prop` (auto-creating `/chosen` if absent), `set_bootargs`, `set_initrd`, and 8-byte-aligned v17 `to_dtb()`.
+  - Implemented `fdt addr <addr>`, `fdt print <path> <prop>`, `fdt set <path> <prop> <val>`.
+  - Host unit tests round-trip patched DTBs through both `kernel_core::dtb::parse_dtb` and `dtc -I dtb -O dts`.
+- [x] **ARM64 `booti` & `go` handoff** (`src/main.rs`):
+  - Validates kernel header with `Arm64ImageHeader::parse` and RAM/bootloader bounds.
+  - Patches `$bootargs` into `/chosen/bootargs` and optional `<initrd_addr>:<size>` into `linux,initrd-start`/`linux,initrd-end`.
+  - Cleans D-cache (`dc cvac`) over kernel + DTB + initrd, disables MMU and D-cache (`SCTLR_EL1.{M,C}=0`), invalidates I-cache (`ic iallu`), and branches with `x0 = dtb_pa, x1 = x2 = x3 = 0`.
+  - `go <addr>` validates 4-byte alignment and RAM bounds, cleans cache, disables MMU, and jumps to raw payload.
+- [x] **QEMU verification** (`scripts/smoke-hatos-boot.py`, `just smoke-boot`): verifies `fdt set`, `fdt print`, `ext4load` of an ARM64 `Image` from ext4 `p2`, and `booti` handoff confirming `[x0] == 0xd00dfeed` and `BOOTI-OK` output over PL011. (Full HATOS/Linux kernel end-to-end boot from A/B ext4 slots is verified in Phase 4.)
+
+**Gate:** Host `FdtEditor` tests (`kernel-core` + `dtc`) and `just smoke-boot` pass.
+
+---
+
+### Phase 4 — Autoboot, A/B Slot Selector & Pi Staging Integration (Complete; physical card bench run manual)
+**Goal:** Full drop-in replacement for U-Boot in HATOS's two-slot update flow (`docs/system-updates.md`, #93).
+
+- [x] **Autoboot loop** (`src/autoboot.rs`, `src/main.rs`):
+  - `parse_bootdelay`: supports `bootdelay` (`0` = immediate, `-1` = disabled, `-2` = no interrupt, `1..=30` = countdown).
+  - Prints `Hit any key to stop autoboot: N` with 1-second ticks via `CNTPCT_EL0`; any UART byte drops to `hatos-boot>`.
+- [x] **Integrated A/B boot flow** (`boot` command, `exec_hatos_ab_boot`):
+  - Invalid/absent redundant MMC env enters serial recovery (`hatos-boot>`) rather than booting an unknown slot.
+  - Trial boots durably persist `hatos_trial_left=0` to the inactive MMC env copy via `save_to_mmc` **before** loading/arming/jumping.
+  - Load/header failure on a trial slot falls back immediately to the confirmed slot; watchdog reset after trial consumption boots confirmed slot A automatically on the next boot.
+- [x] **`install-pi3-sd.py` integration**: added `--variant hatos-boot` (`kernel8.img` = `hatos-boot.img`) with unit test coverage in `tests/test_hatos_launch.py`.
+- [ ] **Physical Pi 3 B bench verification** (manual owner-approved step on a spare/backed-up card; agents never flash physical media without explicit per-session permission).
+
+**Gate:** `just smoke-boot` verifies 3-partition MBR (p1 FAT32, p2 Slot A, p3 Slot B), trial consumption (`Primary` -> `Redundant`), watchdog arm + reset, automatic confirmed Slot A autoboot, and `booti` handoff in QEMU.
+
+---
+
+### Phase 5 — Verified Boot (FIT Images & Pure-Rust SHA-256 Verification) (Complete)
+**Goal:** Reimplement U-Boot's FIT (`bootm`) verified boot in pure Rust without OpenSSL/C.
+
+- [x] **FIT (Flattened Image Tree) parser & pure-Rust SHA-256** (`src/fit.rs`):
+  - FIPS 180-4 SHA-256 verified against NIST vectors (zero external dependencies, zero `unsafe`).
+  - Parses `.itb` FDT containers (`/images/*`, `/configurations/*`, `/configurations/default`, `hash-1` `algo = "sha256"`, `value`) with constant-time digest comparison.
+- [x] **`bootm <fit_addr> [config]` command** (`src/cmd.rs`, `src/main.rs`): verifies SHA-256 before copying kernel (and optional embedded FDT) to RAM and handing off via `booti`.
+- [x] **Host & QEMU verification**: host tests verify NIST SHA-256 vectors, valid `dtc`-compiled `.itb`, and 1-bit tamper rejection (`FitError::HashMismatch`); `just smoke-boot` verifies both `tampered.itb` rejection and valid `kernel.itb` `bootm` -> `BOOTI-OK` in QEMU.
+
+**Gate:** Host FIT/SHA-256 tests and `just smoke-boot` pass.
+
+---
+
+### Phase 6 — Built-in `HBT1` UART Recovery (`loadhbt`) & Extended Parity
+**Goal:** Allow `hatos-boot` to receive CRC32-verified UART uploads directly, with optional future network/display extensions tracked separately.
+
+- [x] **Built-in `HBT1` UART recovery** (`src/hbt.rs`, `loadhbt` command): implements `hatos-uartboot`'s `HBT1` framed CRC32 load protocol (`SYNC_MAGIC`, 16-byte header validation, 4 KiB chunk `K` ACKs, IEEE CRC32 check, and `$filesize` update) with host unit tests.
+- [ ] **Optional future extensions** (not required for HATOS A/B SD boot): `smoltcp` DHCP/TFTP netboot (`dhcp`, `tftpboot`, `ping`) and HDMI framebuffer boot splash + USB HID keyboard interrupt.
+
+---
+
+## Explicit Non-Goals
+
+To keep `hatos-boot` small, auditable, and maintainable, it intentionally does **not** aim to reimplement:
+- Multi-architecture or multi-board support beyond `AArch64` BCM2837 / Raspberry Pi 3 B and QEMU `raspi3b` (keep board MMIO DTB-driven so Pi 4/5 can be added cleanly later, without premature abstraction).
+- U-Boot SPL/TPL (on Raspberry Pi 3 B, VideoCore `bootcode.bin` + `start.elf` already initialize SDRAM and load `kernel8.img`).
+- UEFI (`EFI_LOADER`), ACPI, legacy `uImage` (CRC32 pre-FIT), or full POSIX Hush scripting (keep command chaining, variables, and `run` simple and deterministic).
+- C code or bindgen wrappers of upstream U-Boot.
+
+---
+
+## Verification & Quality Rules
+
+- Every phase adds host unit tests (`cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p hatos-boot`) before bare-metal integration.
+- `just check-kernel` and `just check-licenses` must remain green at every commit.
+- Update `docs/architecture.md`, `docs/system-updates.md`, `README.md`, and append milestones/measurements to `worklog.md` as each phase lands.

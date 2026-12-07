@@ -1,26 +1,27 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
-    <img src="assets/header.svg" alt="HATOS: Rust kernel and userspace from EL1 to Iced on Raspberry Pi 3 B" width="100%">
-  </picture>
+  <img src="assets/hatos-hat.svg" alt="HATOS baseball cap with a terminal prompt" width="160" height="160">
 </p>
+<h1 align="center">HATOS</h1>
+<p align="center">Rust kernel and userspace from EL1 to Iced</p>
 
 <p align="center">
   <a href="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kerryhatcher/hatos/actions/workflows/ci.yml/badge.svg"></a>
   <a href="#-license"><img alt="License: kernel GPL-2.0-or-later, userspace MIT OR Apache-2.0" src="https://img.shields.io/badge/license-kernel%20GPL--2.0--or--later%20%7C%20userspace%20MIT%20OR%20Apache--2.0-blue.svg"></a>
   <img alt="Rust 1.100, edition 2024" src="https://img.shields.io/badge/rust-1.100%20%7C%20edition%202024-orange.svg">
   <img alt="Target: aarch64 bare-metal + musl" src="https://img.shields.io/badge/target-aarch64%20rust%20kernel%20%2B%20musl-informational.svg">
-  <img alt="Hardware: QEMU + Pi 3 B verified" src="https://img.shields.io/badge/hardware-QEMU%20%2B%20Pi%203%20B-brightgreen.svg">
+  <img alt="First board: Raspberry Pi 3 B, verified in QEMU and on hardware" src="https://img.shields.io/badge/first%20board-Pi%203%20B%20%2B%20QEMU-brightgreen.svg">
   <a href="https://coderabbit.ai"><img alt="CodeRabbit pull request reviews" src="https://img.shields.io/coderabbit/prs/github/kerryhatcher/hatos"></a>
-  <a href="https://sonarcloud.io/project/overview?id=kerryhatcher_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=kerryhatcher_hatos&metric=alert_status"></a>
+  <a href="https://sonarcloud.io/project/overview?id=OpenHATOS_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=OpenHATOS_hatos&metric=alert_status"></a>
 </p>
 
-**HATOS** (the HATcher Operating System) is a Raspberry Pi 3 B operating system
+**HATOS** (the HATcher Operating System) is a general-purpose operating system
 written in Rust from the bare-metal AArch64 kernel up through PID 1, a custom
 Wayland compositor, and a multi-app Iced GUI, with an optional Linux fallback.
+It started on the Raspberry Pi 3 B, its first supported board; support for
+more hardware is planned.
 
 <p align="center">
-  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps on an emulated Raspberry Pi 3 B" width="48%">
+  <img src="assets/screenshot-launcher.png" alt="The HATOS app launcher showing six apps" width="48%">
   <img src="assets/screenshot-monitor.png" alt="System Monitor with live temperature, CPU, RAM and filesystem gauges" width="48%">
 </p>
 
@@ -80,7 +81,7 @@ HATOS_KERNEL=linux just gui
 ## 💡 Why HATOS
 
 Most small systems carry a large C kernel and C userspace. HATOS explores how
-clean and small a graphical Raspberry Pi OS can be when you write both the
+clean and small a graphical OS can be when you write both the
 bare-metal kernel and every userspace service in Rust.
 
 The Rust kernel implements the Linux AArch64 ABI directly, so the exact same
@@ -133,7 +134,7 @@ just run            # Build and start the headless serial shell
 just boot           # Start headless QEMU from the existing SD image
 just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
 just check-licenses # Check dependency licence policy and fixtures
-just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell)
+just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
 
 `just build`, `just run` and `just gui` preserve the SD image's data partition.
@@ -218,6 +219,7 @@ just smoke-linux-root-handoff  # Linux QEMU switches root and tests console reco
 just smoke-linux-sd-persistence  # Linux QEMU hard-stop recovery and a degraded GUI session
 just smoke-video     # QEMU Rust kernel VCHIQ/MMAL clean degradation check
 just smoke-uartboot  # QEMU hatos-uartboot + slim kernel + external initrd
+just smoke-boot      # QEMU hatos-boot (EL1, MMU, SDHOST, ext4load, fdt, A/B autoboot + wdt rollback, booti)
 just install-pi3-sd  # Stage standalone Pi 3 B SD boot files in build/pi3-sd/
 just deploy-pi3      # Stream slim Rust kernel to Pi 3 B via XIAO UART bridge
 just smoke-pi3-ssh   # Pi 3 B OpenSSH over Ethernet (keys, PTY, concurrency)
@@ -303,7 +305,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
-| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer |
+| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer and AccessKit-compatible semantic tree (`a11y`) |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
@@ -337,6 +339,19 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
+- Unicode-capable journal regex matching keeps the guest `hatosctl` at about
+  1.18 MB stripped; its size-focused build disables regex acceleration, so
+  matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
+  and [#9](https://github.com/kerryhatcher/hatos/issues/9).
+- Snyk does not scan Rust source here: Snyk Code's Rust support is Enterprise early access.
+  Cargo dependencies are scanned through `snyk sbom test`, which the CLI lists as an
+  Enterprise-plan feature. The advisory for `naga` (SNYK-RUST-NAGA-7251687) has no upstream
+  fix, so it is accepted until 2027-03-06 in `config/snyk/accepted-risks.json`. It enters the
+  build only through the `wgpu` path that the workspace-wide feature graph enables, which
+  HATOS does not use at runtime. Removing that path is tracked in
+  [#210](https://github.com/kerryhatcher/hatos/issues/210). See
+  [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
+
 HATOS is a focused research OS and hardware bring-up platform, not a full
 desktop distribution.
 
@@ -345,21 +360,24 @@ desktop distribution.
 - Basic US key map; Boot HID verified in hardware/QEMU while non-boot HID, USB mass storage (`/dev/sda`), USB audio (`/dev/audio-usb`), BT HCI (`/dev/hci0`), and CSI camera (`/dev/camera0`) await physical peripheral testing
 - VideoCore IV H.264 hardware decode supports up to 1080p High Profile (4K Level 5.1 exceeds BCM2837 hardware limits)
 - UI host fixtures exercise Console and Files using temporary directories and a test shell. Guest smoke tests cover boot, the UART, guest Brush, and real file search.
-- The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
+- The Rust kernel's legacy `/data` auto-mount accepts plain ext2 and falls back to FAT32 when the first ext-family partition requires a journal or unsupported features. An explicit `hatos.root=` leaves `/data` mounting to userspace. Changes to entries in ext2 directories with an HTree index return `EROFS` ([#52](https://github.com/kerryhatcher/hatos/issues/52)).
+- The Rust kernel dispatches `pselect6` (`select`/`pselect`, [#83](https://github.com/kerryhatcher/hatos/issues/83)) on the same readiness path as `ppoll`, enforcing `0 <= nfds <= FD_SETSIZE` (`1024`, matching `RLIMIT_NOFILE`) with `EINVAL` above `1024`; no current HATOS file object emits `POLLPRI` for `exceptfds`, though a descriptor closed concurrently after prevalidation may report `POLLNVAL` in `exceptfds`, matching Linux.
+- The pinned Linux `v7.3.7` native AArch64 ABI reference, `CONFIG_*` feature gates, AArch32 exclusion (`CONFIG_COMPAT` unset), and per-interface compatibility status are tracked in the [Linux ABI reference](docs/linux-abi-reference.md) and [baseline JSON](docs/baselines/linux-7.3.7-arm64-abi.json) ([#106](https://github.com/kerryhatcher/hatos/issues/106)).
 - The SD-image builder (`hatos-image`) needs `e2fsprogs` 1.47.x and a Linux host. Both kernels switch to the read-only SD root from an embedded minimal boot archive and can run a graphical session with storage unavailable in QEMU. The Rust kernel skips the optional FAT mount at `/boot` and provides recovery over serial. [FAT mount](https://github.com/kerryhatcher/hatos/issues/69) · [Framebuffer recovery](https://github.com/kerryhatcher/hatos/issues/70)
 - `just sd-image-pi` stages an image using locally supplied firmware. Guarded flashing and Rust SD-root boot were verified on a physical Pi 3 B. The Linux fallback was tested in QEMU. An interrupted first flash can resume at readback with the [original token and image](docs/storage.md). [Firmware for published images](https://github.com/kerryhatcher/hatos/issues/71)
-- The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`. [Userland compatibility plan](https://github.com/kerryhatcher/hatos/issues/72)
+- The current Pi SD card has one system root. [A/B network updates and boot rollback](docs/system-updates.md) are planned in [#93](https://github.com/kerryhatcher/hatos/issues/93). [Persistent SSH credentials](docs/networking-ssh.md#rust-ssh-server-and-keys) can already survive host image rebuilds.
+- The Rust kernel runs statically linked userspace. The on-device toolchain needs dynamic ELF loading and file-backed `mmap`: see [Plan D4](docs/superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md) ([#72](https://github.com/kerryhatcher/hatos/issues/72), [#47](https://github.com/kerryhatcher/hatos/issues/47), [#95](https://github.com/kerryhatcher/hatos/issues/95)).
 - The Rust kernel keeps the SD root read-only and mounts the HATOS ext4 data partition read/write. It replays the internal JBD2 journal and reclaims legacy ext4 orphans on writable media. Journal recovery can continue on the Linux fallback after a hard stop. Directory opens build a snapshot of at most 4 MiB. The writer supports extent trees up to depth one. An ordered data write failure disables further writes on that mount. The Rust fstab activates one SD swap partition. The Linux fallback also mounts the FAT32 boot partition.
 - The Rust kernel resolves guest paths through a vnode mount tree and supports tmpfs, bind and move mounts, lazy unmount, and the dot-to-dot root pivot. See [the kernel build guide](docs/kernel-build.md).
 - The default Rust kernel still ignores `O_NOFOLLOW`, so the descriptor-relative symlink confinement in `hgit` and `hatos-ff-search` is race-safe only on the Linux fallback kernel ([#20](https://github.com/kerryhatcher/hatos/issues/20))
 - `hgit` checkout and restore are not transactional, and concurrent writers inside the worktree are outside their trust boundary ([#30](https://github.com/kerryhatcher/hatos/issues/30))
-- `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31)); `hatos-logd` does not enforce state directory ownership ([#32](https://github.com/kerryhatcher/hatos/issues/32))
+- `hatos-init` stop signals only the service's process group and does not contain detached descendants ([#31](https://github.com/kerryhatcher/hatos/issues/31))
 - The Rust kernel has known open gaps in OOM lock ordering, fork rollback, IRQ-off latency, PTY and descriptor limits, SCM_RIGHTS, netboot (HTTP netboot is unauthenticated and opt-in), FAT32/ext2 rename and VCHIQ port reuse ([#21](https://github.com/kerryhatcher/hatos/issues/21)-[#28](https://github.com/kerryhatcher/hatos/issues/28)); the new hardening is host-tested but lacks guest and hardware tests ([#29](https://github.com/kerryhatcher/hatos/issues/29))
 - SSH DATA delivery can stall on a full application queue, and a locally closed channel with deferred output holds its quota slot until the peer grants window or closes ([#33](https://github.com/kerryhatcher/hatos/issues/33)); some build-time dependency advisories are accepted ([#34](https://github.com/kerryhatcher/hatos/issues/34)); Windows watcher confinement in `hatos-ff-search` is best effort ([#35](https://github.com/kerryhatcher/hatos/issues/35)); under QEMU, non-PTY SSH output can stall after 16–80 KiB, so `smoke-rust-ssh` is flaky ([#38](https://github.com/kerryhatcher/hatos/issues/38)); signal handlers that leave through `siglongjmp` at 64 distinct stack addresses exhaust the signal-frame record bound, and the next delivery raises SIGSEGV ([#46](https://github.com/kerryhatcher/hatos/issues/46)); netboot metadata allocation is infallible, so heap exhaustion while validating a downloaded initramfs panics instead of falling back ([#26](https://github.com/kerryhatcher/hatos/issues/26)); the Rust kernel has no file-backed `mmap`, so `hgit status`, `commit` and `restore` fail there ([#47](https://github.com/kerryhatcher/hatos/issues/47)); VM page-map metadata allocation and OOM reclaim under the VM lock can panic or deadlock the Rust kernel ([#50](https://github.com/kerryhatcher/hatos/issues/50))
 - The kernel is licensed `GPL-2.0-or-later`, not `GPL-2.0-only`; the kernel's dependencies are all permissive, so `GPL-2.0-only` remains possible, and the choice is tracked in [#40](https://github.com/kerryhatcher/hatos/issues/40)
 
 ## Host test notes
-The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap header probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, staged `fsck`); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. `just smoke-linux-sd` exercises the builder and mounter together. See [hatos-image](crates/hatos-image/README.md) for the builder commands.
+The SD-image builder crates are `hatos-fsprobe` (C-free ext4, FAT32 and swap header probes shared with the guest), `hatos-mount` (the guest's label-aware fstab mounter with ext4 superblock checks; see [hatos-mount](crates/hatos-mount/README.md)) and `hatos-image` (host-only: MBR layout, locked data-preserving updates, abandoned private new-image build cleanup, durable `.pre-fsck` retirement on build/reset including readable read-only backups on local Linux filesystems, staged `fsck`, and privately staged namespace-atomic no-clobber exclusive partition extraction with scoped dead-PID stage directory reclaim assuming a trusted parent directory); run `cargo nextest run --locked -p hatos-fsprobe -p hatos-image -p hatos-mount`. `just smoke-linux-sd` exercises the builder and mounter together. See [hatos-image](crates/hatos-image/README.md) for the builder commands.
 
 The compositor host tests exercise Wayland globals, first-frame presentation, damage, pixel conversion, focus, input, and shared-memory and session protocol errors, client disconnects, windowless frame requests, and input isolation with in-process clients; run `cargo nextest run --locked -p hatos-compositor`. UI tests use injected run and proc paths and an in-memory serial writer to check distinct state files, marker lines, and UART open retry; the Iced harness runs toolkit-neutral parity scenarios for launcher, app behavior, input, and rendering. Run `cargo nextest run --locked -p hatos-ui`. See the [baseline instructions](docs/testing.md#slint-ui-baseline) for the Linux QEMU comparison. `just ui-snapshots` exports optional Iced frames to `build/ui-snapshots/iced/` for layout review. `just smoke-wayland` and `just smoke-launcher` exercise guest Telemetry and Notes callbacks respectively; see [testing](docs/testing.md).
 
@@ -367,7 +385,7 @@ The SSH server uses a shared configuration constructor for its authentication po
 
 The compositor rejects presentation damage rectangles outside the display bounds.
 
-Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest uses `/run/hatos` and its normal UI spawner.
+Compositor session supervision accepts an injected runtime directory and application spawner for host tests; the guest resolves `XDG_RUNTIME_DIR` (defaulting to `/run/user/0`, mode `0700`) and uses its normal UI spawner.
 
 Launched UI applications do not inherit `HATOS_NOTIFY_SOCKET`, the service readiness notification socket.
 
@@ -385,7 +403,10 @@ Host tests assert session rejection diagnostics for isolated invalid requests, s
 
 ## 📚 Documentation
 
-Start at the [documentation wiki](docs/README.md).
+Start with the [repository documentation](docs/README.md). Port plans and
+research are also available in the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki).
+See the [development workflow](docs/development.md#live-github-wiki) for how
+wiki changes are published after a pull request merges.
 
 | Your goal | Read |
 | --- | --- |
@@ -397,11 +418,12 @@ Start at the [documentation wiki](docs/README.md).
 | Manage system services | [Services and targets](docs/services.md) |
 | Kernel & Pi 3 B build | [Kernel build](docs/kernel-build.md) |
 | Open boot firmware | [bootcode/README.md](bootcode/README.md) |
+| Linux 7.3.7 arm64 ABI | [Linux ABI reference](docs/linux-abi-reference.md) |
+| Windows compatibility | [Windows compat](docs/wincompat.md) |
 | Add a sensor | [Telemetry](docs/telemetry.md) |
 | Measure speed | [Performance](docs/performance.md) |
 | Verify a change | [Testing](docs/testing.md) |
 | Fix a problem | [Troubleshooting](docs/troubleshooting.md) |
-| Engineering journal | [Worklog](worklog.md) |
 
 ## 🤝 Contributing
 
@@ -420,6 +442,14 @@ rule-and-file scoped findings (upstream russh test keys, an upstream ripgrep
 macro, a deliberate umask probe, a developer-run script) are suppressed in
 `sonar-project.properties`; all other code, including the vendored copies, is
 analysed. The default quality gate requires 80% coverage of new code.
+
+Pull requests from this repository (not forks, which cannot read the `SNYK_TOKEN` secret)
+are also scanned by Snyk (`.github/workflows/snyk.yml`, run locally with `just snyk` after
+`snyk auth`). Cargo dependencies of the userspace and kernel workspaces are checked through
+a CycloneDX SBOM, and Python code through Snyk Code. The gate fails on unaccepted high or critical
+dependency findings and on high Snyk Code findings. Exceptions are reviewed entries in
+`config/snyk/accepted-risks.json`, each with an expiry date. See
+[Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 Questions, bug reports, and ideas go to
 [GitHub Issues](https://github.com/kerryhatcher/hatos/issues). Project intent

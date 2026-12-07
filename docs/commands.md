@@ -19,16 +19,26 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just sd-flash-plan DEVICE` | No | Checks the removable disk, its fingerprint and current use, and prints a token if ready |
 | `just sd-flash DEVICE TOKEN` | No | Writes the staged Pi image to the approved card and verifies the result |
 | `just sd-verify DEVICE [IMAGE]` | No | Checks a released card against the recorded fingerprint and source image |
+| `just imager-targets` / `just imager-catalog` / `just imager-devices` | No | Runs the `hatos-imager` CLI to list supported targets, images, and safe removable destinations |
+| `just check-imager` | No | Formats, lints, tests, documents, and runs the Iced GUI self-check across `hatos-imager-{core,cli,gui}` |
+| `just imager-package-rpm` / `just imager-package-dnf` | Yes (release) | Builds an `.rpm` under `build/packages/` (and a local DNF repo with `createrepo_c`) |
+| `just imager-package-deb` | Yes (release) | Builds a Debian/Ubuntu `.deb` under `build/packages/` (uses `dpkg-deb`, or `ar` + `tar` fallback) |
+| `just imager-package-appimage` / `just imager-package-flatpak` | Yes (release) | Stages and builds `.AppImage` (`appimagetool`) or `.flatpak` (`flatpak-builder`) bundles under `build/packages/` (supports `--stage-only`) |
+| `just imager-package-windows` / `just imager-package-macos-arm` | Yes (release) | Builds Windows x86_64 (`.zip` + `.msi` via WiX v4) and macOS ARM64 (`.app` + `.tar.gz` + `.dmg`) packages |
+| `just imager-publish-rpm` | No (uses built RPM) | Mirrors, signs (`kudzu-fedora`), and atomically publishes the RPM to `https://rpm.kerryhatcher.com` (supports `--dry-run`) |
+| `just check-imager-packaging` | Yes (release) | Validates `.desktop`, AppStream `.metainfo.xml`, Polkit/WiX/Info.plist XML, builds `.deb`, and stages AppImage/Flatpak payloads |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
 | `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
-| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image |
+| `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image until a later build or reset retires it |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |
 | `just check` | No guest image | Rust format, Clippy, nextest workspace tests, doctests, rustdoc, `kernel/` checks, and dependency licence checks (needs `cargo-nextest` and `cargo-deny`; CI selects profile `ci`) |
 | `just check-licenses` | No guest image | Checks locked dependency licences and policy fixtures with `cargo-deny` |
 | `just check-no-c` | No | Fails if the listed C-free guest packages or crates.io guest tools (`brush`, `coreutils`) compile any C code |
+| `just abi-reference` / `just abi-reference-check` | No | Regenerates or verifies [docs/baselines/linux-7.3.7-arm64-abi.json](baselines/linux-7.3.7-arm64-abi.json) from `config/qemu-pi3.config` and `HATOS_LINUX_SRC` |
 | `just coverage` | No guest image | Writes LCOV coverage to `build/sonar/lcov.info` (needs `cargo-nextest`, `cargo-llvm-cov`, `llvm-tools-preview`) |
 | `just smoke` | Yes | Boots and verifies the headless guest (`HATOS_KERNEL=rust` default, or `linux`) |
+| `just smoke-rust-pselect6` | Yes | Verifies `pselect6`/`select` validation, fd sets, timeout writeback, and atomic sigmask/`EINTR` in a disposable QEMU guest |
 | `just smoke-gui` | Yes | Verifies `graphical.target` + Iced rendering (`smoke-rust-gui` default, or `smoke-wayland` on Linux) |
 | `just smoke-hid` | Yes | Verifies Rust kernel DWC2 USB HID keyboard -> evdev -> compositor in QEMU |
 | `just smoke-ssh` | Yes | Verifies SSH/brush/coreutils (`smoke-rust-ssh` default, or `smoke-ssh-linux` on Linux) |
@@ -37,6 +47,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just smoke-rust-mounts` | Yes | Checks Rust mount operations, busy and detached mounts, and root pivot in a drive-less QEMU guest |
 | `just smoke-rust-ext4-ro` | Yes | Checks read-only ext4, access checks, execution, and partition lifetime on the Rust kernel |
 | `just smoke-sd-launch` | Yes (both kernels) | Checks the standard boot recipes, generation checks, clean poweroff and data kept across kernel switches |
+| `just smoke-sdroot-ssh` | Yes (headless Rust) | Checks that persistent SSH credentials take precedence after an SD root rebuild |
 | `just smoke-image-lock` | Yes | Checks mutual lock refusal between QEMU and the image builder for writable and snapshot drives |
 | `just smoke-sdroot-faults` | Yes | Checks degraded console boots and offline p4 repair for the selected kernel |
 | `just smoke-sdroot-degraded-gui` | Yes | Uses virtual USB keyboard input in the graphical session after the selected kernel refuses p4 |

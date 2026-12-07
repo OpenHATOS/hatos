@@ -165,6 +165,45 @@ include:
   `uaccess`, preemptive SMP scheduling with eager `fork()`/`execve()`/NEON
   preservation, VFS (`/` CPIO rootfs, 64 MiB `/run` tmpfs, `/proc`, `/sys`,
   `/dev`, `/dev/pts` stub), pipes, and `AF_UNIX` sockets.
+- **Per-process resource accounting, `nice`, scheduling policy, and `prlimit64`
+  ([#87](https://github.com/OpenHATOS/hatos/issues/87)):**
+  The scheduler accounts EL0 user and EL1 kernel CPU time per thread, folding
+  terminated subthreads into their thread-group leader and reaped zombies into
+  the parent's child counters; `times`, `getrusage` (`RUSAGE_SELF`,
+  `RUSAGE_CHILDREN`, `RUSAGE_THREAD`), and `clock_gettime`
+  (`CLOCK_PROCESS_CPUTIME_ID`, `CLOCK_THREAD_CPUTIME_ID`) report them.
+  `getpriority` / `setpriority` (`PRIO_PROCESS`, `PRIO_PGRP`, `PRIO_USER`) enforce
+  POSIX ownership / `CAP_SYS_NICE` checks and scale per-task scheduler time
+  slices (`1..=8` 10 ms ticks across `nice` `-20..=19`). `sched_getscheduler`,
+  `sched_setscheduler`, `sched_getparam`, `sched_setparam`,
+  `sched_get_priority_min`/`max`, and `sched_rr_get_interval` support
+  `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE` (priority `0`), and return
+  `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
+  and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
+  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`). The main-thread
+  stack commits 64 KiB on `execve` and grows lazily on fault up to `RLIMIT_STACK`
+  (8 MiB default) with a 64 KiB guard gap and `SIGSEGV` on overflow
+  ([#146](https://github.com/OpenHATOS/hatos/issues/146)); `mmap` accepts
+  `MAP_STACK`/`MAP_GROWSDOWN` on private mappings and rejects
+  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`. `mprotect` and `mremap` clean
+  D-cache to PoU and invalidate I-cache for resident executable pages, and
+  `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
+  (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
+  verified in QEMU, Pi 3 B hardware bench smoke pending).
+- **Hard links, FIFOs, `truncate`, `fchdir`, and `fstatfs`
+  ([#81](https://github.com/OpenHATOS/hatos/issues/81)):**
+  `linkat` (with `AT_SYMLINK_FOLLOW` and `-EPERM` on directories/FAT32),
+  `mknodat` (`S_IFIFO` named pipes on tmpfs/ext2/ext4 with POSIX
+  `O_RDONLY`/`O_WRONLY`/`O_NONBLOCK` open rendezvous), `truncate`, `fchdir`,
+  and `fstatfs` are implemented.
+- **Interval timers, POSIX timers, and `clock_getres`
+  ([#86](https://github.com/OpenHATOS/hatos/issues/86)):**
+  `getitimer` / `setitimer` (`ITIMER_REAL` -> `SIGALRM`, `ITIMER_VIRTUAL` ->
+  `SIGVTALRM`, `ITIMER_PROF` -> `SIGPROF`, preserved across `execve`), POSIX
+  timers (`timer_create`/`settime`/`gettime`/`getoverrun`/`delete` for
+  `CLOCK_REALTIME`/`CLOCK_MONOTONIC` with `SIGEV_SIGNAL`/`NONE`/`THREAD_ID` and
+  overrun counts, cleared on `execve`), and `clock_getres` are implemented.
+
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
   temperature in `/sys/class/thermal/thermal_zone0/temp`, USB HCD power),
@@ -177,7 +216,12 @@ include:
   plus `CLONE_THREAD` pthreads, `futex`, `CLOCK_SETTIME`/`CLOCK_REALTIME`,
   `epoll_*`, `eventfd2`, Unix98 PTYs (`/dev/ptmx`, `/dev/pts/*`, 36-byte kernel
   `termios`, `winsize`, `TIOCSCTTY`, `/proc/self/stat`), symlink resolution,
-  `waitid`, `uname`, and AArch64 user signal delivery (`rt_sigaction`/
+  `waitid`, `uname`, `pselect6` ([#83](https://github.com/kerryhatcher/hatos/issues/83),
+  implementing `select`/`pselect` over the same `vfs::poll_file` readiness
+  helper as `ppoll`, with `FD_SETSIZE` bitsets, `poll_select_finish` remaining
+  timeout writeback, and atomic temporary signal masks whose `saved_sigmask` is
+  restored via `UserSignalFrame`/`rt_sigreturn` on `EINTR` or directly on
+  non-signal exits), and AArch64 user signal delivery (`rt_sigaction`/
   `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
   existing authorization at the same address; distinct addresses remain recorded
   regardless of stack order. At the 64-record limit, delivery of a distinct
@@ -198,7 +242,19 @@ include:
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded). `openat`
-  observes the reported 1024 descriptor soft limit. Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
+  observes the reported 1024 descriptor soft limit. `pselect6` enforces
+  `0 <= nfds <= FD_SETSIZE` (1024, matching `RLIMIT_NOFILE`) and returns `EINVAL`
+  above 1024. Upstream Linux instead clamps `nfds` to the process's open
+  descriptor table (`max_fds`). No current HATOS file object emits `POLLPRI`
+  for `exceptfds` (a descriptor closed concurrently after prevalidation may still
+  report `POLLNVAL` in `exceptfds`, matching Linux), waits wake on the 100 Hz
+  scheduler tick (~10 ms tick
+  granularity; ~1 ms sleep chunk), and POSIX job-control stop/continue signals
+  (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`, `SIGCONT`) stop and resume
+  thread groups with `SIGCHLD`/`SA_NOCLDSTOP`, `wait4`/`waitid`
+  (`WUNTRACED`/`WSTOPPED`, `WCONTINUED`, `WNOWAIT`), unmaskable
+  `SIGKILL`/`SIGSTOP`, and `SIGHUP`+`SIGCONT` for orphaned stopped process
+  groups ([#78](https://github.com/OpenHATOS/hatos/issues/78)). Hardware RNG exhaustion makes nonblocking `getrandom` and exec fail with `EAGAIN`;
   blocking `getrandom` retries with paced waits interrupted by unmasked signals that are not ignored; `GRND_INSECURE` is accepted with the same hardware RNG behavior. Netboot retries deferred Ethernet
   initialization within its DHCP deadline. PID 1 waits up to two seconds for hardware entropy before halting. After the wait
   succeeds and before PID 1 is spawned, the kernel retries deferred network initialization
@@ -337,8 +393,11 @@ include:
   `/sys/class/block/mmcblk0*` provides the device number, sector count,
   and partition index used for label discovery. A card with the
   FAT/Unix/swap/Unix partition order and the `hatos-root` ext4 label
-  bypasses legacy `/data` auto-mounting. Unreadable, overlapping, or
-  out-of-range partition tables also bypass auto-mounting.
+  bypasses legacy `/data` auto-mounting. The kernel also skips it when
+  the command line supplies `hatos.root=`, so the SD-root userspace can
+  mount the selected data volume even with a different partition order.
+  Unreadable, overlapping, or out-of-range partition tables also bypass
+  auto-mounting.
 - **SDHOST completion:** Disk and partition reads share a clean-sector
   cache of up to 8,192 sectors. Writes pass through to the controller
   before updating the cache. Data commands check the card's R1 status
@@ -473,7 +532,8 @@ include:
   `CAP_SYS_ADMIN`. The Rust kernel supports `pivot_root(".", ".")` when the
   caller is at the root of an attached mount. It moves tasks referring to
   the old namespace root to the new one, then the caller can detach the old
-  root with `umount2(".", MNT_DETACH)`. `chroot` returns `ENOSYS`.
+  root with `umount2(".", MNT_DETACH)`. `chroot` and other unimplemented syscalls
+  return `-ENOSYS` without per-call UART logging.
   `/proc/self/mountinfo`, `/proc/<own pid>/mountinfo`, and `/proc/mounts`
   expose the live topology. `readlink /proc/<pid>/root` reports the task's
   root. The QEMU mount smoke exercises the switch using tmpfs, and the ext4
@@ -565,7 +625,8 @@ just build-rust-kernel-slim # fast ~326 KiB kernel-only Image (uses external DTB
                             # netboot needs HATOS_ALLOW_INSECURE_NETBOOT=1, see below)
 just build-uartboot         # build 4 KiB AArch64 UART chainloader (hatos-uartboot)
 just boot-rust-kernel      # boot the existing Rust SD image in headless QEMU
-just smoke-rust-kernel      # build and verify Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
+just smoke-rust-enosys       # verify 1000x unimplemented syscall ENOSYS + zero UART spam
+just smoke-rust-kernel      # run smoke-rust-enosys + Milestone 1 PID 1, shell, 4 CPUs, and hatosctl
 just smoke-rust-mounts      # verify mount operations and pivot in a disposable QEMU guest
 just smoke-rust-ext4-ro     # mount, read and execute from a HATOS ext4 image in QEMU
 just smoke-rust-sd          # verify Rust ext4 data persistence in QEMU
@@ -658,6 +719,15 @@ Related: [troubleshooting](troubleshooting.md) · [GUI and Wayland](gui-wayland.
 Rust-kernel ELF loading rejects PT_LOAD ranges outside the 39-bit user address
 space and limits the sum of page-aligned segment sizes to 128 MiB per image.
 Overlapping segment pages count toward this limit more than once.
+Currently, the Rust kernel runs static AArch64 ELF64 binaries only (`PT_INTERP`
+is ignored) and supports `mmap` only for anonymous memory (honoring address hints,
+page-aligned `MAP_FIXED`, `MAP_FIXED_NOREPLACE`, and `USER_VA_LIMIT`, with
+`/proc/self/maps` and `/proc/<pid>/maps` exposed for the owner) and `/dev/fb0`
+([#47](https://github.com/kerryhatcher/hatos/issues/47)); dynamic musl
+userspace and regular-file `mmap` are planned in
+[Plan D4](superpowers/plans/2026-12-06-rust-kernel-dynamic-userspace.md)
+([#72](https://github.com/kerryhatcher/hatos/issues/72),
+[#95](https://github.com/kerryhatcher/hatos/issues/95)).
 ELF loading builds a separate address space and publishes it only after the
 entire image has loaded; the destination must initially have no mapped pages.
 Write-only user mapping requests are normalized to read-write; mappings without

@@ -5,7 +5,12 @@ use hatos_russh::{
     keys::PublicKey,
     server::{self, Msg, PublicKeyOffer, Session, VerifiedPublicKey},
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 struct Context {
     channel: Option<Channel<Msg>>,
     size: Option<(pty::Size, String)>,
@@ -275,10 +280,11 @@ pub(crate) fn server_config(host: hatos_russh::keys::PrivateKey) -> server::Conf
     }
 }
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let authorized = Arc::new(load_authorized_keys(std::path::Path::new(
-        "/etc/ssh/authorized_keys",
-    ))?);
-    let host = hatos_russh::keys::load_secret_key("/etc/ssh/host_key", None)?;
+    let credentials =
+        crate::keys::credential_directory(Path::new("/etc/local/ssh"), Path::new("/etc/ssh"))?;
+    eprintln!("SSH credentials: {}", credentials.display());
+    let authorized = Arc::new(load_authorized_keys(&credentials.join("authorized_keys"))?);
+    let host = hatos_russh::keys::load_secret_key(credentials.join("host_key"), None)?;
     let config = server_config(host);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 22)).await?;
     eprintln!("SSH READY: 0.0.0.0:22 user=hatos public-key-only");

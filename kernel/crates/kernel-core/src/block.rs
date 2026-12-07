@@ -283,6 +283,14 @@ pub enum CardLayout {
     Invalid,
 }
 
+/// An explicit system root leaves data mounting to userspace.
+#[must_use]
+pub fn has_explicit_root(cmdline: &str) -> bool {
+    cmdline
+        .split_whitespace()
+        .any(|arg| arg.starts_with("hatos.root="))
+}
+
 /// Reject out-of-range and overlapping primary partitions before exposing devices.
 ///
 /// # Errors
@@ -570,4 +578,15 @@ mod tests {
         assert_eq!(deadline.remaining(3), 0);
         assert_eq!(deadline.remaining(15), 0);
     }
+}
+#[test]
+fn only_a_hatos_root_argument_disables_legacy_mounts() {
+    assert!(has_explicit_root(
+        "console=ttyAMA0 hatos.root=/dev/mmcblk0p3"
+    ));
+    assert!(has_explicit_root("hatos.root="));
+    assert!(!has_explicit_root("other.hatos.root=/dev/mmcblk0p3"));
+    assert!(!has_explicit_root(
+        "hatos.root_extra=/dev/mmcblk0p3 hatos.root"
+    ));
 }

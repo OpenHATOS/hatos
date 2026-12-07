@@ -1,0 +1,12 @@
+[package]
+name = "hatos-winsrv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Userspace Win32 server daemon for handles, synchronization objects, and registry state in HATOS wincompat"
+publish = false
+
+[lints]
+workspace = true

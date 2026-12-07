@@ -1,20 +1,27 @@
 use std::{
     cell::Cell,
+    ffi::OsStr,
     fmt::Write as _,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
-    os::unix::fs::MetadataExt,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, Barrier, mpsc},
 };
 
 use super::support::{Env, MIB, TestDir, dead_pid, debugfs, env, env_with, ofd_lock, peek, poke};
 use crate::{
+    install::current_euid,
     probe::{VolumeState, probe_data, read_generation_of},
     repair::{
-        CHECK_ARGS, CheckerMode, PublishFs, REPAIR_ARGS, RealFs, RepairMode, RepairOutcome,
-        SimulatedCrash, checker_args, extract_partition, extract_range, fsck, fsck_real,
-        fsck_real_gated, real_e2fsck, remove_if_created,
+        CHECK_ARGS, CheckerMode, ExtractScopeKind, PreFsckLockMode, PublishFs, REPAIR_ARGS, RealFs,
+        RepairMode, RepairOutcome, SimulatedCrash, checker_args, extract_partition, extract_range,
+        extract_range_with, extract_scope_tag, fsck, fsck_real, fsck_real_gated,
+        open_and_lock_pre_fsck, parse_extract_stage_file_name, parse_extract_stage_name,
+        real_e2fsck, reclaim_stale_extract_stages_with,
     },
     sparse::{ranges_equal, sha256_file},
     testing::{CorruptOp, corrupt_for_test},
@@ -196,6 +203,14 @@ impl PublishFs for Faulty {
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         self.gate("rename", format!("rename({} -> {})", base(from), base(to)))?;
         RealFs.rename(from, to)
+    }
+
+    fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.gate(
+            "rename_noreplace",
+            format!("rename_noreplace({} -> {})", base(from), base(to)),
+        )?;
+        RealFs.rename_noreplace(from, to)
     }
 
     fn unlink(&mut self, path: &Path) -> io::Result<()> {
@@ -860,6 +875,16 @@ mod positive {
         assert_eq!(hash_of(env.image()), before);
     }
 
+    fn no_extract_staging(env: &Env) {
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+    }
+
     #[test]
     fn an_exclusive_extract_that_fails_removes_its_own_file() {
         let env = fixture("extract-fail");
@@ -871,11 +896,13 @@ mod positive {
             .unwrap();
         assert!(extract_range(&write_only, &env.parts[3], &out).is_err());
         assert!(!out.exists(), "the partial copy is gone");
+        no_extract_staging(&env);
         // A name that already existed is never removed.
         fs::write(&out, "theirs").unwrap();
         let e = extract_range(&File::open(env.image()).unwrap(), &env.parts[3], &out).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&out).unwrap(), b"theirs");
+        no_extract_staging(&env);
     }
 
     #[test]
@@ -903,30 +930,66 @@ mod positive {
     }
 
     #[test]
-    fn cleanup_never_removes_a_name_replaced_after_creation() {
-        let env = fixture("extract-replaced");
+    fn extract_range_does_not_publish_if_destination_appears_before_publish() {
+        let env = fixture("extract-race-file");
         let out = env.dir.path("work.p4");
-        let ours = File::create_new(&out).unwrap();
-        // Another process renames its own file over the name.
-        let theirs = env.dir.path("theirs");
-        fs::write(&theirs, "theirs").unwrap();
-        fs::rename(&theirs, &out).unwrap();
-        remove_if_created(&out, &ours);
-        assert_eq!(fs::read(&out).unwrap(), b"theirs", "the replacement stays");
-        // A symlink in its place is not followed or removed either.
-        fs::remove_file(&out).unwrap();
-        let ours = File::create_new(&out).unwrap();
-        fs::remove_file(&out).unwrap();
-        std::os::unix::fs::symlink(env.image(), &out).unwrap();
-        remove_if_created(&out, &ours);
-        assert!(fs::symlink_metadata(&out).unwrap().is_symlink());
-        assert!(env.image().exists());
-        // The name this call created is removed; a missing name is no error.
-        fs::remove_file(&out).unwrap();
-        let ours = File::create_new(&out).unwrap();
-        remove_if_created(&out, &ours);
-        assert!(fs::symlink_metadata(&out).is_err());
-        remove_if_created(&out, &ours);
+        let file = File::open(env.image()).unwrap();
+        let e = extract_range_with(&file, &env.parts[3], &out, || {
+            assert!(!out.exists(), "destination must not exist before publish");
+            let stage_dirs: Vec<_> = names(&env.dir)
+                .into_iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .collect();
+            assert_eq!(stage_dirs.len(), 1);
+            let stage_mode = fs::metadata(env.dir.path(&stage_dirs[0])).unwrap().mode() & 0o777;
+            assert_eq!(stage_mode, 0o700);
+            fs::write(&out, "theirs").unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&out).unwrap(), b"theirs");
+        no_extract_staging(&env);
+    }
+
+    #[test]
+    fn extract_range_preserves_aliases_and_symlinks_without_clobber() {
+        let env = fixture("extract-race-links");
+        let image = env.image().to_path_buf();
+        let before = hash_of(&image);
+        let file = File::open(&image).unwrap();
+
+        // Pre-existing hard link, symlink to image, and dangling symlink are preserved.
+        let hard = env.dir.path("pre-hard.p4");
+        fs::hard_link(&image, &hard).unwrap();
+        let sym = env.dir.path("pre-sym.p4");
+        std::os::unix::fs::symlink(&image, &sym).unwrap();
+        let dangling = env.dir.path("pre-dangling.p4");
+        std::os::unix::fs::symlink(env.dir.path("missing-target"), &dangling).unwrap();
+        for existing in [&hard, &sym, &dangling] {
+            let e = extract_range(&file, &env.parts[3], existing).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{existing:?}: {e}");
+            assert!(fs::symlink_metadata(existing).is_ok(), "{existing:?}");
+            no_extract_staging(&env);
+        }
+        assert!(fs::symlink_metadata(&sym).unwrap().is_symlink());
+        assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+        assert_eq!(hash_of(&image), before);
+
+        // A symlink appearing after staging and before publication is not followed or removed.
+        let raced_sym = env.dir.path("raced-sym.p4");
+        let e = extract_range_with(&file, &env.parts[3], &raced_sym, || {
+            std::os::unix::fs::symlink(&image, &raced_sym).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert!(fs::symlink_metadata(&raced_sym).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_link(&raced_sym).unwrap(),
+            image,
+            "symlink target stays intact"
+        );
+        assert_eq!(hash_of(&image), before);
+        no_extract_staging(&env);
     }
 
     fn no_corrupt_leftovers(env: &Env) {
@@ -1261,12 +1324,24 @@ mod positive {
         let e = extract_range(&file, &env.parts[3], &sym).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!(hash_of(&image), before);
-        // The mode is private.
+        // The mode is private and the staging directory is cleaned up.
         let fresh = env.dir.path("fresh.out");
         extract_range(&file, &env.parts[3], &fresh).unwrap();
         assert_eq!(
             std::os::unix::fs::MetadataExt::mode(&fs::metadata(&fresh).unwrap()) & 0o777,
             0o600
+        );
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+        let p4 = env.parts[3];
+        assert_eq!(
+            hash_range(&File::open(&fresh).unwrap(), 0, p4.len()),
+            hash_range(&file, p4.offset(), p4.len())
         );
     }
 
@@ -2066,5 +2141,1433 @@ mod negative {
             before,
             "a failed script changes nothing"
         );
+    }
+
+    fn mk_stage_dir(
+        parent: &TestDir,
+        kind: ExtractScopeKind,
+        scope_name: &OsStr,
+        pid: u32,
+        suffix: &str,
+    ) -> PathBuf {
+        let tag = extract_scope_tag(kind, scope_name).unwrap();
+        let dir = parent.path(&format!(".hatos-extract-{tag}-{pid}-{suffix}"));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn mk_stage_file(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+        let f = dir.join(name);
+        fs::write(&f, data).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).unwrap();
+        f
+    }
+
+    #[test]
+    fn extract_stage_name_parser_accepts_canonical_and_rejects_legacy_or_malformed() {
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("work.p4")).unwrap();
+        assert_eq!(out_tag.len(), 16);
+        assert!(
+            out_tag
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        // Domain separation: Output("x.fsck") != Fsck("x") != Corrupt("x") != Output("x").
+        let out_x_fsck = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("x.fsck")).unwrap();
+        let fsck_x = extract_scope_tag(ExtractScopeKind::Fsck, OsStr::new("x")).unwrap();
+        let corrupt_x = extract_scope_tag(ExtractScopeKind::Corrupt, OsStr::new("x")).unwrap();
+        let out_x = extract_scope_tag(ExtractScopeKind::Output, OsStr::new("x")).unwrap();
+        assert_ne!(out_x_fsck, fsck_x);
+        assert_ne!(fsck_x, corrupt_x);
+        assert_ne!(out_x, fsck_x);
+        assert_ne!(out_x, corrupt_x);
+
+        // Non-UTF-8 basenames hash losslessly and stay distinct.
+        let raw_a =
+            extract_scope_tag(ExtractScopeKind::Output, OsStr::from_bytes(b"out-\xfe.p4")).unwrap();
+        let raw_b =
+            extract_scope_tag(ExtractScopeKind::Output, OsStr::from_bytes(b"out-\xff.p4")).unwrap();
+        assert_ne!(raw_a, raw_b);
+        assert!(extract_scope_tag(ExtractScopeKind::Output, OsStr::new("")).is_none());
+
+        for (candidate, expected) in [
+            (format!(".hatos-extract-{out_tag}-1-aB3dE9"), Some(1)),
+            (
+                format!(".hatos-extract-{out_tag}-2147483647-012345"),
+                Some(2_147_483_647),
+            ),
+            (".hatos-extract-aB12cD".to_owned(), None),
+            (format!(".hatos-extract-{out_tag}-0123-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-0-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-2147483648-AbCdEf"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdE"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdEfG"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCd_f"), None),
+            (format!(".hatos-extract-{out_tag}-123-AbCdEf.p4"), None),
+            (format!(".hatos-extract-{fsck_x}-123-AbCdEf"), None),
+            (format!("hatos-extract-{out_tag}-123-AbCdEf"), None),
+        ] {
+            assert_eq!(
+                parse_extract_stage_name(&out_tag, OsStr::new(&candidate)),
+                expected,
+                "{candidate}"
+            );
+        }
+        assert_eq!(
+            parse_extract_stage_name("", OsStr::new(".hatos-extract--123-AbCdEf")),
+            None
+        );
+        assert_eq!(
+            parse_extract_stage_name(
+                "not-hex-tag-1234",
+                OsStr::new(".hatos-extract-not-hex-tag-1234-123-AbCdEf")
+            ),
+            None
+        );
+        let mut raw_candidate = format!(".hatos-extract-{out_tag}-123-AbCd").into_bytes();
+        raw_candidate.push(0xff);
+        assert_eq!(
+            parse_extract_stage_name(&out_tag, OsStr::from_bytes(&raw_candidate)),
+            None
+        );
+
+        for (file_name, valid) in [
+            ("extract-AbCd12", true),
+            ("extract-012345", true),
+            ("extract-AbCd1", false),
+            ("extract-AbCd123", false),
+            ("extract-AbCd_2", false),
+            ("other-AbCd12", false),
+        ] {
+            assert_eq!(
+                parse_extract_stage_file_name(OsStr::new(file_name)),
+                valid,
+                "{file_name}"
+            );
+        }
+    }
+
+    fn seed_protected_extract_entries(
+        env: &Env,
+        dead: u32,
+        out_name: &OsStr,
+    ) -> (Vec<PathBuf>, File, PathBuf, PathBuf) {
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+        let mut kept = Vec::new();
+        for (kind, scope, pid, sfx, fname) in [
+            (
+                ExtractScopeKind::Output,
+                out_name,
+                std::os::unix::process::parent_id(),
+                "LiVe01",
+                "extract-LiVe01",
+            ),
+            (
+                ExtractScopeKind::Output,
+                out_name,
+                std::process::id(),
+                "SeLf01",
+                "extract-SeLf01",
+            ),
+            (
+                ExtractScopeKind::Output,
+                OsStr::new("other.p4"),
+                dead,
+                "OtHeR1",
+                "extract-OtHeR1",
+            ),
+            (
+                ExtractScopeKind::Fsck,
+                out_name,
+                dead,
+                "DoMaIn",
+                "extract-DoMaIn",
+            ),
+        ] {
+            let d = mk_stage_dir(&env.dir, kind, scope, pid, sfx);
+            mk_stage_file(&d, fname, b"keep");
+            kept.push(d);
+        }
+        let locked_dir = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "LoCk01");
+        let locked_open = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mk_stage_file(&locked_dir, "extract-LoCk01", b"locked"))
+            .unwrap();
+        ofd_lock(&locked_open, libc::F_WRLCK, 0, 0);
+        kept.push(locked_dir);
+
+        let legacy = env.dir.path(".hatos-extract-aB12cD");
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("extract-LeG001"), b"legacy").unwrap();
+        kept.push(legacy);
+
+        let leading_zero = env
+            .dir
+            .path(&format!(".hatos-extract-{out_tag}-0{dead}-ZeRo01"));
+        fs::create_dir(&leading_zero).unwrap();
+        kept.push(leading_zero);
+
+        let real_target = env.dir.path("real-target-dir");
+        fs::create_dir(&real_target).unwrap();
+        fs::write(real_target.join("keep"), b"keep").unwrap();
+        kept.push(real_target.clone());
+        for (sfx, target) in [
+            ("SyMd01", real_target.clone()),
+            ("SyMd02", env.dir.path("no-such")),
+        ] {
+            let sym = env
+                .dir
+                .path(&format!(".hatos-extract-{out_tag}-{dead}-{sfx}"));
+            std::os::unix::fs::symlink(target, &sym).unwrap();
+            kept.push(sym);
+        }
+        let reg = env
+            .dir
+            .path(&format!(".hatos-extract-{out_tag}-{dead}-ReG001"));
+        fs::write(&reg, b"regular-not-dir").unwrap();
+        kept.push(reg);
+
+        let non_priv_dir =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "PuB755");
+        mk_stage_file(&non_priv_dir, "extract-PuB755", b"pub");
+        fs::set_permissions(&non_priv_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        kept.push(non_priv_dir);
+
+        let non_priv_file =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "ChM644");
+        let pub_child = mk_stage_file(&non_priv_file, "extract-ChM644", b"pub-child");
+        fs::set_permissions(&pub_child, fs::Permissions::from_mode(0o644)).unwrap();
+        kept.push(non_priv_file);
+
+        let sub = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "SuB001");
+        fs::create_dir(sub.join("extract-SuB001")).unwrap();
+        let sym_in = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "SyMiN1");
+        std::os::unix::fs::symlink(env.image(), sym_in.join("extract-SyMiN1")).unwrap();
+        let extra = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "ExTrA1");
+        mk_stage_file(&extra, "extract-ExTrA1", b"1");
+        mk_stage_file(&extra, "extract-ExTrA2", b"2");
+        let weird = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "WeIrD1");
+        fs::write(weird.join("notes.txt"), b"weird").unwrap();
+        kept.extend([sub, sym_in, extra, weird]);
+
+        let hard_other = env.dir.path("precious-alias");
+        fs::write(&hard_other, b"precious").unwrap();
+        let hard_dir = mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "HaRd01");
+        fs::hard_link(&hard_other, hard_dir.join("extract-HaRd01")).unwrap();
+        kept.extend([hard_other.clone(), hard_dir]);
+        (kept, locked_open, hard_other, real_target)
+    }
+
+    #[test]
+    fn extract_range_reclaims_stale_stages_and_preserves_protected_entries() {
+        let env = fixture("extract-reclaim");
+        let dead = dead_pid();
+        let out_name = OsStr::new("work.p4");
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+        let stale_with_file =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "StAlE1");
+        mk_stage_file(&stale_with_file, "extract-PaRt01", b"partial");
+        let stale_empty =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Output, out_name, dead, "EmPtY1");
+        let (kept, locked_open, hard_other, real_target) =
+            seed_protected_extract_entries(&env, dead, out_name);
+
+        for (uid, alive) in [
+            (current_euid().wrapping_add(1), false),
+            (current_euid(), true),
+        ] {
+            reclaim_stale_extract_stages_with(&env.dir.0, &out_tag, None, uid, |_| alive).unwrap();
+            assert!(stale_with_file.exists() && stale_empty.exists());
+        }
+
+        let image_file = File::open(env.image()).unwrap();
+        extract_range(&image_file, &env.parts[3], &env.dir.path("work.p4")).unwrap();
+        assert!(!stale_with_file.exists() && !stale_empty.exists());
+        for p in &kept {
+            assert!(
+                fs::symlink_metadata(p).is_ok(),
+                "must remain: {}",
+                p.display()
+            );
+        }
+        assert_eq!(fs::read(&hard_other).unwrap(), b"precious");
+        assert_eq!(fs::metadata(&hard_other).unwrap().nlink(), 2);
+        assert_eq!(fs::read(real_target.join("keep")).unwrap(), b"keep");
+        drop(locked_open);
+    }
+
+    #[test]
+    fn reclaim_refuses_when_pid_becomes_alive_after_lock_or_before_rmdir() {
+        let dead = dead_pid();
+        let out_name = OsStr::new("work.p4");
+        let out_tag = extract_scope_tag(ExtractScopeKind::Output, out_name).unwrap();
+
+        let dir_non_empty = TestDir::new("reclaim-pid-race-file");
+        let staged_dir = mk_stage_dir(
+            &dir_non_empty,
+            ExtractScopeKind::Output,
+            out_name,
+            dead,
+            "RaCe01",
+        );
+        let staged_file = mk_stage_file(&staged_dir, "extract-RaCe01", b"partial");
+        let checks = Cell::new(0_usize);
+        reclaim_stale_extract_stages_with(&dir_non_empty.0, &out_tag, None, current_euid(), |_| {
+            let n = checks.get();
+            checks.set(n + 1);
+            n > 0
+        })
+        .unwrap();
+        assert_eq!(checks.get(), 2);
+        assert!(
+            staged_file.exists(),
+            "post-lock PID recheck must preserve child"
+        );
+        assert!(
+            staged_dir.exists(),
+            "post-lock PID recheck must preserve dir"
+        );
+
+        let dir_empty = TestDir::new("reclaim-pid-race-empty");
+        let empty_stage = mk_stage_dir(
+            &dir_empty,
+            ExtractScopeKind::Output,
+            out_name,
+            dead,
+            "RaCe02",
+        );
+        let empty_checks = Cell::new(0_usize);
+        reclaim_stale_extract_stages_with(&dir_empty.0, &out_tag, None, current_euid(), |_| {
+            let n = empty_checks.get();
+            empty_checks.set(n + 1);
+            n > 0
+        })
+        .unwrap();
+        assert_eq!(empty_checks.get(), 2);
+        assert!(
+            empty_stage.exists(),
+            "pre-rmdir PID recheck must preserve empty dir"
+        );
+    }
+
+    #[test]
+    fn extract_range_handles_long_and_non_utf8_output_names() {
+        let env = fixture("extract-long-raw");
+        let dead = dead_pid();
+        let image_file = File::open(env.image()).unwrap();
+
+        let long_name = format!("{}.p4", "a".repeat(235));
+        let long_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Output,
+            OsStr::new(&long_name),
+            dead,
+            "LoNg01",
+        );
+        mk_stage_file(&long_stale, "extract-LoNg01", b"long");
+        let long_out = env.dir.path(&long_name);
+        extract_range(&image_file, &env.parts[3], &long_out).unwrap();
+        assert!(!long_stale.exists() && long_out.exists());
+
+        let raw_name = OsStr::from_bytes(b"out-\xff-raw.p4");
+        let raw_stale = mk_stage_dir(&env.dir, ExtractScopeKind::Output, raw_name, dead, "RaW001");
+        mk_stage_file(&raw_stale, "extract-RaW001", b"raw");
+        let raw_out = env.dir.0.join(raw_name);
+        extract_range(&image_file, &env.parts[3], &raw_out).unwrap();
+        assert!(!raw_stale.exists() && raw_out.exists());
+    }
+
+    #[test]
+    fn fsck_and_corrupt_for_test_reclaim_scoped_orphan_extract_stages() {
+        let env = fixture("fsck-corrupt-reclaim");
+        let dead = dead_pid();
+        let img_name = env.image().file_name().unwrap();
+
+        let fsck_stale = mk_stage_dir(&env.dir, ExtractScopeKind::Fsck, img_name, dead, "FsCk01");
+        mk_stage_file(&fsck_stale, "extract-FsCk01", b"fsck-orphan");
+
+        let corrupt_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Corrupt,
+            img_name,
+            dead,
+            "CoRr01",
+        );
+        mk_stage_file(&corrupt_stale, "extract-CoRr01", b"corrupt-orphan");
+
+        let out_collision_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Output,
+            OsStr::new(&format!("{}.fsck", img_name.to_string_lossy())),
+            dead,
+            "OuT001",
+        );
+        mk_stage_file(&out_collision_stale, "extract-OuT001", b"out-orphan");
+
+        let other_img_fsck_stale = mk_stage_dir(
+            &env.dir,
+            ExtractScopeKind::Fsck,
+            OsStr::new("other.img"),
+            dead,
+            "OtH001",
+        );
+        mk_stage_file(&other_img_fsck_stale, "extract-OtH001", b"other-fsck");
+
+        // Real fsck rerun across a synthetic dead prior PID reclaims only its own fsck-scoped dir.
+        let mut fake = |_p: &Path, _m: CheckerMode| Ok(0);
+        assert!(matches!(
+            fsck(env.image(), RepairMode::Check, &mut fake, &mut RealFs).unwrap(),
+            RepairOutcome::Checked { .. }
+        ));
+        assert!(!fsck_stale.exists(), "fsck reclaims its own orphan stage");
+        assert!(
+            corrupt_stale.exists(),
+            "fsck leaves corrupt-for-test orphan stage untouched"
+        );
+        assert!(
+            out_collision_stale.exists(),
+            "fsck leaves Output(<image>.fsck) orphan stage untouched"
+        );
+        assert!(
+            other_img_fsck_stale.exists(),
+            "fsck leaves other image's fsck orphan stage untouched"
+        );
+
+        // corrupt_for_test (DebugfsScript) reclaims its own corrupt-scoped orphan stage.
+        let fsck_stale_again =
+            mk_stage_dir(&env.dir, ExtractScopeKind::Fsck, img_name, dead, "FsCk02");
+        mk_stage_file(&fsck_stale_again, "extract-FsCk02", b"fsck-orphan-2");
+
+        let script = env.dir.path("nop.script");
+        fs::write(&script, "sif / uid 0\n").unwrap();
+        corrupt_for_test(env.image(), &CorruptOp::DebugfsScript(script)).unwrap();
+        assert!(
+            !corrupt_stale.exists(),
+            "corrupt-for-test reclaims its own orphan stage"
+        );
+        assert!(
+            fsck_stale_again.exists(),
+            "corrupt-for-test leaves fsck orphan stage untouched"
+        );
+    }
+
+    #[test]
+    fn extract_range_concurrent_operations_preserve_active_staging_and_no_clobber() {
+        let env = fixture("extract-concurrent");
+        let out_same = env.dir.path("shared.p4");
+        let out_other = env.dir.path("sibling.p4");
+        let image_path = env.image().to_path_buf();
+        let part = env.parts[3];
+
+        // Barrier pauses both threads after staging + locking, right before publish.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let img1 = image_path.clone();
+        let img2 = image_path.clone();
+        let out1 = out_same.clone();
+        let out2 = out_same.clone();
+
+        let t1 = std::thread::spawn(move || {
+            let f = File::open(img1).unwrap();
+            extract_range_with(&f, &part, &out1, || {
+                b1.wait();
+            })
+        });
+        let t2 = std::thread::spawn(move || {
+            let f = File::open(img2).unwrap();
+            extract_range_with(&f, &part, &out2, || {
+                b2.wait();
+            })
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        match (r1, r2) {
+            (Ok(()), Err(e)) | (Err(e), Ok(())) => {
+                assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+            }
+            other => panic!("expected one winner and one AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(
+            crate::sparse::sha256_range(&File::open(&out_same).unwrap(), 0, part.len()).unwrap(),
+            crate::sparse::sha256_range(
+                &File::open(&image_path).unwrap(),
+                part.offset(),
+                part.len()
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+
+        // Concurrent sibling extractions both succeed without interfering.
+        let out_a = env.dir.path("sib-a.p4");
+        let sib_barrier = Arc::new(Barrier::new(2));
+        let sb1 = Arc::clone(&sib_barrier);
+        let sb2 = Arc::clone(&sib_barrier);
+        let sa = std::thread::spawn({
+            let img = image_path.clone();
+            let out = out_a.clone();
+            move || {
+                let f = File::open(img).unwrap();
+                extract_range_with(&f, &part, &out, || {
+                    sb1.wait();
+                })
+            }
+        });
+        let sb = std::thread::spawn({
+            let img = image_path.clone();
+            let out = out_other.clone();
+            move || {
+                let f = File::open(img).unwrap();
+                extract_range_with(&f, &part, &out, || {
+                    sb2.wait();
+                })
+            }
+        });
+        sa.join().unwrap().unwrap();
+        sb.join().unwrap().unwrap();
+        assert!(out_a.exists());
+        assert!(out_other.exists());
+        assert_eq!(
+            names(&env.dir)
+                .iter()
+                .filter(|n| n.starts_with(".hatos-extract-"))
+                .count(),
+            0
+        );
+    }
+
+    fn retired_backups(dir: &Path, image_name: &str) -> Vec<PathBuf> {
+        let primary = format!("{image_name}.pre-fsck.retired-");
+        let short = crate::repair::retired_short_prefix(OsStr::new(image_name));
+        let mut found: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let e = e.ok()?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(&primary) || name.starts_with(&short)).then_some(e.path())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn repaired_fixture(name: &str) -> (Env, PathBuf, String) {
+        let env = fixture(name);
+        let image = env.image().to_path_buf();
+        let h0 = hash_of(&image);
+        let tag = Cell::new(0);
+        repair_with(&env, &mut RealFs, &tag).unwrap();
+        (env, image, h0)
+    }
+
+    fn assert_no_rollback(image: &Path) {
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        let err = fsck(
+            image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no rollback"), "{err}");
+    }
+
+    fn fake_inputs_for(env: &Env) -> crate::install::Inputs {
+        let boot = env.dir.path("fake-boot.img");
+        fs::write(&boot, vec![0x11_u8; 4096]).unwrap();
+        let root = env.dir.path("fake-root.img");
+        fs::write(&root, vec![0x22_u8; 4096]).unwrap();
+        let swap = env.dir.path("fake-swap.img");
+        fs::write(&swap, vec![0x33_u8; 4096]).unwrap();
+        crate::install::Inputs {
+            boot_files: env.args.boot_files.clone(),
+            boot,
+            root,
+            swap,
+            rootfs_list: env.args.rootfs_list.clone(),
+            data_layout: env.args.data_layout.clone(),
+            data_label: "hatos-data".to_owned(),
+        }
+    }
+
+    fn fake_data_for(env: &Env) -> impl FnOnce() -> io::Result<PathBuf> + use<> {
+        let path = env.dir.path("fake-data.img");
+        move || {
+            fs::write(&path, vec![0x44_u8; 4096])?;
+            Ok(path)
+        }
+    }
+
+    fn run_ops(
+        env: &Env,
+        image: &Path,
+        reset: bool,
+        ops: &mut impl PublishFs,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<crate::install::Outcome> {
+        crate::install::install_with_ops(
+            &env.parts,
+            image,
+            env.size,
+            reset,
+            &fake_inputs_for(env),
+            fake_data_for(env),
+            &mut |_| {},
+            ops,
+            before_publish,
+        )
+    }
+
+    #[test]
+    fn update_and_reset_retire_pre_fsck_even_with_identical_generation() {
+        for reset in [false, true] {
+            let (env, image, h0) = repaired_fixture(&format!("retire-identical-gen-{reset}"));
+            let mut args = env.args.clone();
+            args.reset = reset;
+            let outcome =
+                crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap();
+            assert_eq!(
+                outcome,
+                if reset {
+                    crate::install::Outcome::Reset
+                } else {
+                    crate::install::Outcome::Updated
+                }
+            );
+            let h_built = hash_of(&image);
+            assert!(!with(&image, ".pre-fsck").exists(), "{reset}");
+            let retired = retired_backups(&env.dir.0, &base(&image));
+            assert_eq!(retired.len(), 1, "{reset}");
+            assert_eq!(hash_of(&retired[0]), h0, "{reset}");
+            assert_no_rollback(&image);
+            assert_eq!(hash_of(&image), h_built, "{reset}");
+        }
+    }
+
+    #[test]
+    fn fresh_create_retires_abandoned_pre_fsck_and_handles_races() {
+        struct LateRaceFs {
+            target: PathBuf,
+        }
+        impl PublishFs for LateRaceFs {
+            fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+                RealFs.fsync_file(file)
+            }
+            fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.target {
+                    fs::write(&self.target, b"late-winner").unwrap();
+                }
+                RealFs.link(from, to)
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                RealFs.rename(from, to)
+            }
+            fn unlink(&mut self, path: &Path) -> io::Result<()> {
+                RealFs.unlink(path)
+            }
+            fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+                RealFs.fsync_dir(dir)
+            }
+        }
+
+        // 1. Fresh create over abandoned .pre-fsck retires it.
+        let (env1, image1, h0) = repaired_fixture("retire-fresh-abandoned");
+        fs::remove_file(&image1).unwrap();
+        let outcome =
+            crate::install::run_build(&env1.args, &env1.parts, env1.size, 4, &mut |_| {}).unwrap();
+        assert_eq!(outcome, crate::install::Outcome::Created);
+        assert!(!with(&image1, ".pre-fsck").exists());
+        let retired = retired_backups(&env1.dir.0, &base(&image1));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(hash_of(&retired[0]), h0);
+        assert_no_rollback(&image1);
+
+        // 2. Racing target before retire_pre_fsck & dangling symlink: fail AlreadyExists immediately, keep .pre-fsck.
+        for kind in ["racer", "dangling"] {
+            let (env, image, h0_k) = repaired_fixture(&format!("retire-fresh-{kind}"));
+            fs::remove_file(&image).unwrap();
+            if kind == "dangling" {
+                std::os::unix::fs::symlink(env.dir.path("missing"), &image).unwrap();
+            }
+            let mut rec = Faulty::default();
+            let err = run_ops(&env, &image, false, &mut rec, || {
+                if kind == "racer" {
+                    fs::write(&image, b"racer").unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{kind}");
+            assert!(rec.ops.is_empty(), "{kind}: {:?}", rec.ops);
+            assert_eq!(hash_of(&with(&image, ".pre-fsck")), h0_k, "{kind}");
+            assert_eq!(
+                retired_backups(&env.dir.0, &base(&image)),
+                Vec::<PathBuf>::new()
+            );
+        }
+
+        // 3. Locked abandoned .pre-fsck refuses WouldBlock.
+        let (env4, image4, h0_4) = repaired_fixture("retire-fresh-locked");
+        fs::remove_file(&image4).unwrap();
+        let _guard = crate::lock::lock_image(&with(&image4, ".pre-fsck")).unwrap();
+        let err = crate::install::run_build(&env4.args, &env4.parts, env4.size, 4, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert_eq!(hash_of(&with(&image4, ".pre-fsck")), h0_4);
+        assert!(!image4.exists());
+
+        // 4. Late race in PublishFs::link: competing image & retired backup both preserved.
+        let (env5, image5, h0_5) = repaired_fixture("retire-fresh-late-race");
+        fs::remove_file(&image5).unwrap();
+        let mut late_fs = LateRaceFs {
+            target: fs::canonicalize(&env5.dir.0).unwrap().join(base(&image5)),
+        };
+        let err = run_ops(&env5, &image5, false, &mut late_fs, || {}).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&image5).unwrap(), b"late-winner");
+        assert!(!with(&image5, ".pre-fsck").exists());
+        let retired5 = retired_backups(&env5.dir.0, &base(&image5));
+        assert_eq!(retired5.len(), 1);
+        assert_eq!(hash_of(&retired5[0]), h0_5);
+        assert!(
+            !names(&env5.dir).iter().any(|n| n.contains(".new-")),
+            "private staging file removed"
+        );
+    }
+
+    #[test]
+    fn fresh_create_refuses_midbuild_parent_symlink_retarget() {
+        let (env_p, image_p, h0_p) = repaired_fixture("retire-fresh-parent-retarget");
+        fs::remove_file(&image_p).unwrap();
+        let other_dir = TestDir::new("retire-fresh-parent-retarget-other");
+        let holder = TestDir::new("retire-fresh-parent-retarget-holder");
+        let dir_link = holder.path("dir-link");
+        std::os::unix::fs::symlink(&env_p.dir.0, &dir_link).unwrap();
+        let target_via_link = dir_link.join(base(&image_p));
+        let mut rec_p = Faulty::default();
+        let err = run_ops(&env_p, &target_via_link, false, &mut rec_p, || {
+            fs::remove_file(&dir_link).unwrap();
+            std::os::unix::fs::symlink(&other_dir.0, &dir_link).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(
+            err.to_string().contains("parent directory changed"),
+            "{err}"
+        );
+        assert!(rec_p.ops.is_empty(), "{:?}", rec_p.ops);
+        assert_eq!(hash_of(&with(&image_p, ".pre-fsck")), h0_p);
+        assert!(!image_p.exists());
+        assert!(!other_dir.path(&base(&image_p)).exists());
+        assert!(
+            !names(&env_p.dir).iter().any(|n| n.contains(".new-")),
+            "canonical private staging file cleaned up after parent retarget"
+        );
+    }
+
+    #[test]
+    fn fresh_create_late_parent_retarget_publishes_to_pinned_canonical_dir() {
+        struct LateRetargetFs {
+            dir_link: PathBuf,
+            other_dir: PathBuf,
+            retargeted: bool,
+        }
+        impl PublishFs for LateRetargetFs {
+            fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+                RealFs.fsync_file(file)
+            }
+            fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                if !self.retargeted {
+                    self.retargeted = true;
+                    fs::remove_file(&self.dir_link).unwrap();
+                    std::os::unix::fs::symlink(&self.other_dir, &self.dir_link).unwrap();
+                }
+                RealFs.link(from, to)
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                RealFs.rename(from, to)
+            }
+            fn unlink(&mut self, path: &Path) -> io::Result<()> {
+                RealFs.unlink(path)
+            }
+            fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+                RealFs.fsync_dir(dir)
+            }
+        }
+
+        let (env, image, h0) = repaired_fixture("retire-fresh-late-retarget");
+        fs::remove_file(&image).unwrap();
+        let other_dir = TestDir::new("retire-fresh-late-retarget-other");
+        let holder = TestDir::new("retire-fresh-late-retarget-holder");
+        let dir_link = holder.path("dir-link");
+        std::os::unix::fs::symlink(&env.dir.0, &dir_link).unwrap();
+        let target_via_link = dir_link.join(base(&image));
+
+        let mut fs_ops = LateRetargetFs {
+            dir_link,
+            other_dir: other_dir.0.clone(),
+            retargeted: false,
+        };
+        let outcome = run_ops(&env, &target_via_link, false, &mut fs_ops, || {}).unwrap();
+        assert_eq!(outcome, crate::install::Outcome::Created);
+        assert!(fs_ops.retargeted);
+        assert!(image.exists(), "published to pinned canonical dir");
+        assert!(!with(&image, ".pre-fsck").exists());
+        let retired = retired_backups(&env.dir.0, &base(&image));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(hash_of(&retired[0]), h0);
+        assert!(!names(&env.dir).iter().any(|n| n.contains(".new-")));
+        assert!(names(&other_dir).is_empty(), "{:?}", names(&other_dir));
+        assert_no_rollback(&image);
+    }
+
+    #[test]
+    fn open_locked_with_pins_canonical_public_and_private_parent() {
+        let dir1 = TestDir::new("open-locked-pin-1");
+        let dir2 = TestDir::new("open-locked-pin-2");
+        let holder = TestDir::new("open-locked-pin-holder");
+        let dir_link = holder.path("dir-link");
+        std::os::unix::fs::symlink(&dir1.0, &dir_link).unwrap();
+        let canonical_dir1 = fs::canonicalize(&dir1.0).unwrap();
+        let target_via_link = dir_link.join("hatos-sd.img");
+
+        let (lock, publish_to) = crate::install::open_locked_with(&target_via_link, || {
+            fs::remove_file(&dir_link).unwrap();
+            std::os::unix::fs::symlink(&dir2.0, &dir_link).unwrap();
+        })
+        .unwrap();
+        assert_eq!(publish_to, Some(canonical_dir1.join("hatos-sd.img")));
+        assert_eq!(lock.path().parent(), Some(canonical_dir1.as_path()));
+        lock.unlink_if_still_named().unwrap();
+    }
+
+    #[test]
+    fn symlink_alias_build_retires_canonical_pre_fsck() {
+        for reset in [false, true] {
+            let (env, image, h0) = repaired_fixture(&format!("retire-symlink-alias-{reset}"));
+            let other = TestDir::new(&format!("retire-symlink-alias-dir-{reset}"));
+            let alias = other.path("alias.img");
+            std::os::unix::fs::symlink(&image, &alias).unwrap();
+
+            let mut args = env.args.clone();
+            args.image = alias;
+            args.reset = reset;
+            crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap();
+
+            assert!(!with(&image, ".pre-fsck").exists());
+            let retired = retired_backups(&env.dir.0, &base(&image));
+            assert_eq!(retired.len(), 1);
+            assert_eq!(hash_of(&retired[0]), h0);
+            assert!(!names(&other).iter().any(|n| n.contains(".pre-fsck")));
+            assert_no_rollback(&image);
+        }
+
+        let (env, image, h0) = repaired_fixture("retire-parent-symlink-create");
+        fs::remove_file(&image).unwrap();
+        let link_parent = TestDir::new("retire-parent-symlink-holder");
+        let dir_link = link_parent.path("dir-link");
+        std::os::unix::fs::symlink(&env.dir.0, &dir_link).unwrap();
+        let mut args = env.args.clone();
+        args.image = dir_link.join(base(&image));
+        let outcome =
+            crate::install::run_build(&args, &env.parts, env.size, 4, &mut |_| {}).unwrap();
+        assert_eq!(outcome, crate::install::Outcome::Created);
+        let retired = retired_backups(&env.dir.0, &base(&image));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(hash_of(&retired[0]), h0);
+    }
+
+    #[test]
+    fn failed_preflight_or_staged_prep_preserves_pre_fsck() {
+        let (env, image, h0) = repaired_fixture("retire-preflight-fail");
+        let h1 = hash_of(&image);
+        let pre = with(&image, ".pre-fsck");
+
+        let mut bad_args = env.args.clone();
+        bad_args.boot_files.retain(|(name, _)| name != "generation");
+        assert!(
+            crate::install::run_build(&bad_args, &env.parts, env.size, 4, &mut |_| {}).is_err()
+        );
+        assert_eq!(hash_of(&image), h1);
+
+        assert!(
+            crate::install::install_with(
+                &env.parts,
+                &image,
+                env.size + 4096,
+                false,
+                &fake_inputs_for(&env),
+                fake_data_for(&env),
+                &mut |_| {},
+            )
+            .is_err()
+        );
+
+        assert!(
+            crate::install::install_with(
+                &env.parts,
+                &image,
+                env.size,
+                true,
+                &fake_inputs_for(&env),
+                || Err(io::Error::other("make_data failed")),
+                &mut |_| {},
+            )
+            .is_err()
+        );
+
+        corrupt_for_test(&image, &CorruptOp::GrowBlocks).unwrap();
+        assert!(
+            crate::install::run_build(&env.args, &env.parts, env.size, 4, &mut |_| {}).is_err()
+        );
+
+        assert!(pre.exists());
+        assert_eq!(
+            retired_backups(&env.dir.0, &base(&image)),
+            Vec::<PathBuf>::new()
+        );
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        let out = fsck(
+            &image,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(hash_of(&image), h0);
+    }
+
+    #[test]
+    fn retire_pre_fsck_and_rollback_safety_and_no_clobber() {
+        struct RetryOnceFs {
+            sentinel: Option<PathBuf>,
+        }
+        impl PublishFs for RetryOnceFs {
+            fn fsync_file(&mut self, file: &File) -> io::Result<()> {
+                RealFs.fsync_file(file)
+            }
+            fn link(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                RealFs.link(from, to)
+            }
+            fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                RealFs.rename(from, to)
+            }
+            fn rename_noreplace(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+                if self.sentinel.is_none() {
+                    fs::write(to, b"sentinel").unwrap();
+                    self.sentinel = Some(to.to_path_buf());
+                }
+                RealFs.rename_noreplace(from, to)
+            }
+            fn unlink(&mut self, path: &Path) -> io::Result<()> {
+                RealFs.unlink(path)
+            }
+            fn fsync_dir(&mut self, dir: &Path) -> io::Result<()> {
+                RealFs.fsync_dir(dir)
+            }
+        }
+
+        // 1. Pre-existing retired file and unrelated file preserved; real RENAME_NOREPLACE EEXIST retries.
+        let (env, image, h0) = repaired_fixture("retire-no-clobber");
+        let unrelated = env.dir.path("unrelated.txt");
+        let existing_retired = with(&image, ".pre-fsck.retired-1-000000");
+        fs::write(&unrelated, b"keep-me").unwrap();
+        fs::write(&existing_retired, b"old-retired").unwrap();
+
+        let mut retry_fs = RetryOnceFs { sentinel: None };
+        run_ops(&env, &image, false, &mut retry_fs, || {}).unwrap();
+        let sentinel = retry_fs
+            .sentinel
+            .expect("sentinel created on first candidate");
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep-me");
+        assert_eq!(fs::read(&existing_retired).unwrap(), b"old-retired");
+        let retired = retired_backups(&env.dir.0, &base(&image));
+        assert_eq!(retired.len(), 3);
+        assert!(retired.iter().any(|p| hash_of(p) == h0));
+
+        // 2. Non-regular .pre-fsck (symlink, dir) refused by BOTH build and rollback; hardlink alias refused too.
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        for kind in ["symlink", "dir", "hardlink"] {
+            let env_nr = fixture(&format!("retire-nonreg-{kind}"));
+            let img_nr = env_nr.image().to_path_buf();
+            let h_nr = hash_of(&img_nr);
+            let pre_nr = with(&img_nr, ".pre-fsck");
+            let sym_target = env_nr.dir.path("sym-target");
+            fs::write(&sym_target, b"untouched").unwrap();
+            match kind {
+                "symlink" => std::os::unix::fs::symlink(&sym_target, &pre_nr).unwrap(),
+                "dir" => fs::create_dir(&pre_nr).unwrap(),
+                "hardlink" => fs::hard_link(&img_nr, &pre_nr).unwrap(),
+                _ => unreachable!(),
+            }
+            let e_build =
+                crate::install::run_build(&env_nr.args, &env_nr.parts, env_nr.size, 4, &mut |_| {})
+                    .unwrap_err();
+            let e_rb = fsck(
+                &img_nr,
+                RepairMode::Rollback,
+                repairer(&tag, &modes),
+                &mut RealFs,
+            )
+            .unwrap_err();
+            if kind == "hardlink" {
+                assert!(e_build.to_string().contains("2 names"), "{e_build}");
+                assert!(e_rb.to_string().contains("aliases the image"), "{e_rb}");
+            } else {
+                assert!(
+                    e_build.to_string().contains("not a regular file"),
+                    "{e_build}"
+                );
+                assert!(e_rb.to_string().contains("not a regular file"), "{e_rb}");
+            }
+            assert_eq!(hash_of(&img_nr), h_nr);
+            assert_eq!(fs::read(&sym_target).unwrap(), b"untouched");
+        }
+
+        // 3. Locked .pre-fsck is refused with WouldBlock without touching image.
+        let (env_lk, img_lk, _) = repaired_fixture("retire-locked-pre");
+        let h_lk = hash_of(&img_lk);
+        let pre_lk = with(&img_lk, ".pre-fsck");
+        let _guard = crate::lock::lock_image(&pre_lk).unwrap();
+        let err =
+            crate::install::run_build(&env_lk.args, &env_lk.parts, env_lk.size, 4, &mut |_| {})
+                .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WouldBlock);
+        assert_eq!(hash_of(&img_lk), h_lk);
+        assert!(pre_lk.exists());
+    }
+
+    #[test]
+    fn retire_pre_fsck_allows_readonly_on_build_and_reset_while_rollback_refuses() {
+        if current_euid() == 0 {
+            return;
+        }
+        // 1. Rollback still refuses a mode-0444 .pre-fsck without mutating image or backup.
+        let (_env_rb, img_rb, orig_rb) = repaired_fixture("retire-ro-rb");
+        let built_rb = hash_of(&img_rb);
+        let pre_rb = with(&img_rb, ".pre-fsck");
+        fs::set_permissions(&pre_rb, fs::Permissions::from_mode(0o444)).unwrap();
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        let e_rb = fsck(
+            &img_rb,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap_err();
+        assert_eq!(e_rb.kind(), ErrorKind::PermissionDenied, "{e_rb}");
+        assert!(e_rb.to_string().contains(".pre-fsck"), "{e_rb}");
+        assert_eq!(
+            fs::symlink_metadata(&pre_rb).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(hash_of(&img_rb), built_rb);
+        assert_eq!(hash_of(&pre_rb), orig_rb);
+
+        // 2. Update, --reset, and fresh create all retire a real mode-0444 .pre-fsck
+        //    in fsync_file -> rename_noreplace -> fsync_dir order, preserving mode and bytes.
+        for (label, reset, delete_first) in [
+            ("update", false, false),
+            ("reset", true, false),
+            ("create", false, true),
+        ] {
+            let (env, image, orig_hash) = repaired_fixture(&format!("retire-ro-{label}"));
+            let pre = with(&image, ".pre-fsck");
+            fs::set_permissions(&pre, fs::Permissions::from_mode(0o444)).unwrap();
+            if delete_first {
+                fs::remove_file(&image).unwrap();
+            }
+            let mut rec = Faulty::default();
+            run_ops(&env, &image, reset, &mut rec, || {}).unwrap();
+            assert_eq!(rec.ops[0], "fsync_file(clone)", "{label}: {:?}", rec.ops);
+            assert!(
+                rec.ops[1].starts_with("rename_noreplace("),
+                "{label}: {:?}",
+                rec.ops
+            );
+            assert_eq!(rec.ops[2], "fsync_dir", "{label}: {:?}", rec.ops);
+            assert!(!pre.exists());
+            let retired = retired_backups(&env.dir.0, &base(&image));
+            assert_eq!(retired.len(), 1, "{label}: {retired:?}");
+            assert_eq!(
+                fs::symlink_metadata(&retired[0])
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert_eq!(hash_of(&retired[0]), orig_hash);
+            assert_no_rollback(&image);
+        }
+
+        // 3. Unreadable mode-0000 .pre-fsck is still refused with PermissionDenied.
+        let (env_0000, img_0000, orig_0000) = repaired_fixture("retire-ro-0000");
+        let built_0000 = hash_of(&img_0000);
+        let pre_0000 = with(&img_0000, ".pre-fsck");
+        fs::set_permissions(&pre_0000, fs::Permissions::from_mode(0o000)).unwrap();
+        let e_0000 = crate::install::run_build(
+            &env_0000.args,
+            &env_0000.parts,
+            env_0000.size,
+            4,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(e_0000.kind(), ErrorKind::PermissionDenied, "{e_0000}");
+        assert!(e_0000.to_string().contains(".pre-fsck"), "{e_0000}");
+        assert_eq!(
+            fs::symlink_metadata(&pre_0000)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o000
+        );
+        fs::set_permissions(&pre_0000, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(hash_of(&img_0000), built_0000);
+        assert_eq!(hash_of(&pre_0000), orig_0000);
+    }
+
+    #[test]
+    fn retire_pre_fsck_readonly_contention_and_serialization() {
+        if current_euid() == 0 {
+            return;
+        }
+        // 1. Existing exclusive F_WRLCK writer/rollback blocks read-only retirement.
+        let (env_w, img_w, orig_w) = repaired_fixture("retire-ro-writer-lk");
+        let built_w = hash_of(&img_w);
+        let pre_w = with(&img_w, ".pre-fsck");
+        let writer_guard = crate::lock::lock_image(&pre_w).unwrap();
+        fs::set_permissions(&pre_w, fs::Permissions::from_mode(0o444)).unwrap();
+        let err_w =
+            crate::install::run_build(&env_w.args, &env_w.parts, env_w.size, 4, &mut |_| {})
+                .unwrap_err();
+        assert_eq!(err_w.kind(), ErrorKind::WouldBlock, "{err_w}");
+        assert_eq!(hash_of(&img_w), built_w);
+        assert_eq!(hash_of(&pre_w), orig_w);
+        assert_eq!(
+            fs::symlink_metadata(&pre_w).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        drop(writer_guard);
+
+        // 2. Held read-only retiree lock blocks F_WRLCK writers and serializes competing retirees.
+        let (env_c, img_c, orig_c) = repaired_fixture("retire-ro-compete");
+        let pre_c = with(&img_c, ".pre-fsck");
+        let rw_probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&pre_c)
+            .unwrap();
+        fs::set_permissions(&pre_c, fs::Permissions::from_mode(0o444)).unwrap();
+        let img_lock = crate::lock::lock_image(&img_c).unwrap();
+        let ro_guard = open_and_lock_pre_fsck(&img_c, &pre_c, &img_lock, PreFsckLockMode::Retire)
+            .unwrap()
+            .expect("read-only .pre-fsck lock");
+        assert!(
+            !crate::lock::try_lock(&rw_probe).unwrap(),
+            "read-only retiree F_RDLCK must block F_WRLCK"
+        );
+        let err_peer_lock =
+            open_and_lock_pre_fsck(&img_c, &pre_c, &img_lock, PreFsckLockMode::Retire).unwrap_err();
+        assert_eq!(
+            err_peer_lock.kind(),
+            ErrorKind::WouldBlock,
+            "{err_peer_lock}"
+        );
+        drop(img_lock);
+
+        fs::remove_file(&img_c).unwrap();
+        let err_peer_build =
+            crate::install::run_build(&env_c.args, &env_c.parts, env_c.size, 4, &mut |_| {})
+                .unwrap_err();
+        assert_eq!(
+            err_peer_build.kind(),
+            ErrorKind::WouldBlock,
+            "{err_peer_build}"
+        );
+        assert!(!img_c.exists());
+        assert!(pre_c.exists());
+        assert_eq!(
+            fs::symlink_metadata(&pre_c).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(hash_of(&pre_c), orig_c);
+        drop(ro_guard);
+    }
+
+    #[test]
+    fn retire_pre_fsck_readonly_crash_and_refusal_recovery() {
+        if current_euid() == 0 {
+            return;
+        }
+        // 1. Failure at fsync_file before rename_noreplace: image and 0444 .pre-fsck untouched.
+        let (env_0, img_0, h0_0) = repaired_fixture("retire-ro-fail-fsync");
+        let h1_0 = hash_of(&img_0);
+        let pre_0 = with(&img_0, ".pre-fsck");
+        fs::set_permissions(&pre_0, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut fail_fsync_file = Faulty::failing("fsync_file", 1, Kind::Error);
+        assert!(run_ops(&env_0, &img_0, false, &mut fail_fsync_file, || {}).is_err());
+        assert_eq!(hash_of(&img_0), h1_0);
+        assert_eq!(hash_of(&pre_0), h0_0);
+        assert_eq!(
+            fs::symlink_metadata(&pre_0).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            retired_backups(&env_0.dir.0, &base(&img_0)),
+            Vec::<PathBuf>::new()
+        );
+
+        // 2. Crash at rename_noreplace: image and 0444 .pre-fsck untouched; retry retires cleanly.
+        let (env_1, img_1, h0_1) = repaired_fixture("retire-ro-crash-rename");
+        let h1_1 = hash_of(&img_1);
+        let pre_1 = with(&img_1, ".pre-fsck");
+        fs::set_permissions(&pre_1, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut crash_rename = Faulty::failing("rename_noreplace", 1, Kind::Crash);
+        let err_1 = run_ops(&env_1, &img_1, false, &mut crash_rename, || {}).unwrap_err();
+        assert!(crate::repair::is_crash(&err_1));
+        assert_eq!(hash_of(&img_1), h1_1);
+        assert_eq!(hash_of(&pre_1), h0_1);
+        assert_eq!(
+            fs::symlink_metadata(&pre_1).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+        crate::install::run_build(&env_1.args, &env_1.parts, env_1.size, 4, &mut |_| {}).unwrap();
+        assert!(!pre_1.exists());
+        let retired_1 = retired_backups(&env_1.dir.0, &base(&img_1));
+        assert_eq!(retired_1.len(), 1);
+        assert_eq!(hash_of(&retired_1[0]), h0_1);
+        assert_eq!(
+            fs::symlink_metadata(&retired_1[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+
+        // 3. Crash at fsync_dir after rename_noreplace: 0444 backup retired, ENOENT retry syncs dir.
+        let (env_2, img_2, h0_2) = repaired_fixture("retire-ro-crash-fsync-dir");
+        let h1_2 = hash_of(&img_2);
+        let pre_2 = with(&img_2, ".pre-fsck");
+        fs::set_permissions(&pre_2, fs::Permissions::from_mode(0o444)).unwrap();
+        let mut crash_dir = Faulty::failing("fsync_dir", 1, Kind::Crash);
+        let err_2 = run_ops(&env_2, &img_2, false, &mut crash_dir, || {}).unwrap_err();
+        assert!(crate::repair::is_crash(&err_2));
+        assert_eq!(hash_of(&img_2), h1_2);
+        assert!(!pre_2.exists());
+        let retired_2 = retired_backups(&env_2.dir.0, &base(&img_2));
+        assert_eq!(retired_2.len(), 1);
+        assert_eq!(hash_of(&retired_2[0]), h0_2);
+        assert_eq!(
+            fs::symlink_metadata(&retired_2[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert_no_rollback(&img_2);
+
+        let mut rec_retry = Faulty::default();
+        run_ops(&env_2, &img_2, false, &mut rec_retry, || {}).unwrap();
+        assert_eq!(rec_retry.ops, vec!["fsync_dir"]);
+    }
+
+    #[test]
+    fn retire_pre_fsck_ordering() {
+        for (label, reset, delete_first) in [
+            ("update", false, false),
+            ("reset", true, false),
+            ("create", false, true),
+        ] {
+            let (env, image, _) = repaired_fixture(&format!("retire-order-{label}"));
+            if delete_first {
+                fs::remove_file(&image).unwrap();
+            }
+            let mut rec = Faulty::default();
+            run_ops(&env, &image, reset, &mut rec, || {}).unwrap();
+            assert_eq!(rec.ops[0], "fsync_file(clone)", "{label}: {:?}", rec.ops);
+            assert!(
+                rec.ops[1].starts_with("rename_noreplace("),
+                "{label}: {:?}",
+                rec.ops
+            );
+            assert_eq!(rec.ops[2], "fsync_dir", "{label}: {:?}", rec.ops);
+            if delete_first {
+                assert!(rec.ops[3].starts_with("link("), "{label}: {:?}", rec.ops);
+                assert!(rec.ops[4].starts_with("unlink("), "{label}: {:?}", rec.ops);
+                assert_eq!(rec.ops[5], "fsync_dir", "{label}: {:?}", rec.ops);
+            } else {
+                assert_eq!(rec.ops.len(), 3, "{label}: {:?}", rec.ops);
+            }
+        }
+    }
+
+    #[test]
+    fn retire_pre_fsck_crash_durability_and_enoent_retry() {
+        // 0. Failure at fsync_file before rename_noreplace: image and .pre-fsck untouched.
+        let (env_c0, img_c0, h0_c0) = repaired_fixture("retire-fail-fsync-file");
+        let h1_c0 = hash_of(&img_c0);
+        let mut fail_fsync_file = Faulty::failing("fsync_file", 1, Kind::Error);
+        assert!(run_ops(&env_c0, &img_c0, false, &mut fail_fsync_file, || {}).is_err());
+        assert_eq!(hash_of(&img_c0), h1_c0);
+        assert_eq!(hash_of(&with(&img_c0, ".pre-fsck")), h0_c0);
+        assert_eq!(
+            retired_backups(&env_c0.dir.0, &base(&img_c0)),
+            Vec::<PathBuf>::new()
+        );
+        // 1. Crash at rename_noreplace: image and .pre-fsck untouched; retry succeeds.
+        let (env_c1, img_c1, h0_c1) = repaired_fixture("retire-crash-rename");
+        let h1_c1 = hash_of(&img_c1);
+        let mut crash_rename = Faulty::failing("rename_noreplace", 1, Kind::Crash);
+        let err = run_ops(&env_c1, &img_c1, false, &mut crash_rename, || {}).unwrap_err();
+        assert!(crate::repair::is_crash(&err));
+        assert_eq!(hash_of(&img_c1), h1_c1);
+        assert_eq!(hash_of(&with(&img_c1, ".pre-fsck")), h0_c1);
+        assert_eq!(
+            retired_backups(&env_c1.dir.0, &base(&img_c1)),
+            Vec::<PathBuf>::new()
+        );
+        crate::install::run_build(&env_c1.args, &env_c1.parts, env_c1.size, 4, &mut |_| {})
+            .unwrap();
+        assert!(!with(&img_c1, ".pre-fsck").exists());
+
+        // 2. Crash at fsync_dir after rename_noreplace: image untouched, .pre-fsck retired, ENOENT retry syncs dir.
+        let (env_c2, img_c2, h0_c2) = repaired_fixture("retire-crash-fsync");
+        let h1_c2 = hash_of(&img_c2);
+        let mut crash_fsync = Faulty::failing("fsync_dir", 1, Kind::Crash);
+        let err = run_ops(&env_c2, &img_c2, false, &mut crash_fsync, || {}).unwrap_err();
+        assert!(crate::repair::is_crash(&err));
+        assert_eq!(hash_of(&img_c2), h1_c2);
+        assert!(!with(&img_c2, ".pre-fsck").exists());
+        let retired = retired_backups(&env_c2.dir.0, &base(&img_c2));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(hash_of(&retired[0]), h0_c2);
+        assert_no_rollback(&img_c2);
+
+        let mut fail_retry_fsync = Faulty::failing("fsync_dir", 1, Kind::Error);
+        assert!(run_ops(&env_c2, &img_c2, false, &mut fail_retry_fsync, || {}).is_err());
+        assert_eq!(hash_of(&img_c2), h1_c2);
+
+        let mut rec_retry = Faulty::default();
+        run_ops(&env_c2, &img_c2, false, &mut rec_retry, || {}).unwrap();
+        assert_eq!(rec_retry.ops, vec!["fsync_dir"]);
+    }
+
+    #[test]
+    fn retire_pre_fsck_long_basenames() {
+        // 1. 230-byte basename: .pre-fsck fits NAME_MAX, retired primary exceeds it -> hidden .hatos-retired-* fallback.
+        let env1 = fixture("retire-long-230");
+        let long_230 = format!("{}.img", "a".repeat(226));
+        assert_eq!(long_230.len(), 230);
+        let img_230 = env1.dir.path(&long_230);
+        fs::rename(env1.image(), &img_230).unwrap();
+        let h0 = hash_of(&img_230);
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        fsck(
+            &img_230,
+            RepairMode::Repair,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        let mut args1 = env1.args.clone();
+        args1.image = img_230.clone();
+        crate::install::run_build(&args1, &env1.parts, env1.size, 4, &mut |_| {}).unwrap();
+        assert!(!with(&img_230, ".pre-fsck").exists());
+        let retired = retired_backups(&env1.dir.0, &long_230);
+        assert_eq!(retired.len(), 1);
+        let rname = base(&retired[0]);
+        assert!(rname.starts_with(&crate::repair::retired_short_prefix(OsStr::new(&long_230))));
+        assert!(!rname.ends_with(".pre-fsck"), "{rname}");
+        assert_eq!(hash_of(&retired[0]), h0);
+        assert_no_rollback(&img_230);
+
+        // 2. 247-byte basename: <name>.pre-fsck is 256 bytes (ENAMETOOLONG), treated as absent with parent fsync_dir.
+        let env2 = fixture("retire-long-247");
+        let long_247 = format!("{}.img", "b".repeat(243));
+        assert_eq!(long_247.len(), 247);
+        let img_247 = env2.dir.path(&long_247);
+        fs::rename(env2.image(), &img_247).unwrap();
+        let mut rec = Faulty::default();
+        let outcome = run_ops(&env2, &img_247, false, &mut rec, || {}).unwrap();
+        assert_eq!(outcome, crate::install::Outcome::Updated);
+        assert_eq!(rec.ops, vec!["fsync_dir"]);
+        assert_no_rollback(&img_247);
+
+        // 3. Path-level ENAMETOOLONG (basename <= NAME_MAX, total path > PATH_MAX) propagates.
+        let lock2 = crate::lock::lock_image(&img_247).unwrap();
+        let long_dir = format!("{}/", "c".repeat(200)).repeat(22);
+        let over_path_max = PathBuf::from(format!("{long_dir}hatos-sd.img.pre-fsck"));
+        let err = open_and_lock_pre_fsck(&img_247, &over_path_max, &lock2, PreFsckLockMode::Retire)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
+    }
+
+    #[test]
+    fn legacy_pre_fsck_policy_and_subsequent_fresh_repair_rollable() {
+        let env1 = fixture("retire-legacy-rollable");
+        let img1 = env1.image().to_path_buf();
+        let legacy1 = with(&img1, ".pre-fsck");
+        fs::copy(&img1, &legacy1).unwrap();
+        let h_legacy1 = hash_of(&legacy1);
+        poke(&img1, env1.parts[3].offset() + JUNK, &[0x55; 4096]);
+        let tag = Cell::new(0);
+        let modes = std::cell::RefCell::new(Vec::new());
+        let out = fsck(
+            &img1,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(hash_of(&img1), h_legacy1);
+
+        let env2 = fixture("retire-legacy-then-repair");
+        let img2 = env2.image().to_path_buf();
+        let legacy2 = with(&img2, ".pre-fsck");
+        fs::copy(&img2, &legacy2).unwrap();
+        let h_legacy2 = hash_of(&legacy2);
+        crate::install::run_build(&env2.args, &env2.parts, env2.size, 4, &mut |_| {}).unwrap();
+        assert!(!legacy2.exists());
+        let retired = retired_backups(&env2.dir.0, &base(&img2));
+        assert_eq!(retired.len(), 1);
+        assert_eq!(hash_of(&retired[0]), h_legacy2);
+
+        let h_built = hash_of(&img2);
+        repair_with(&env2, &mut RealFs, &tag).unwrap();
+        assert_ne!(hash_of(&img2), h_built);
+        assert_eq!(hash_of(&with(&img2, ".pre-fsck")), h_built);
+        let out = fsck(
+            &img2,
+            RepairMode::Rollback,
+            repairer(&tag, &modes),
+            &mut RealFs,
+        )
+        .unwrap();
+        assert_eq!(out, RepairOutcome::RolledBack);
+        assert_eq!(hash_of(&img2), h_built);
+        assert_eq!(hash_of(&retired[0]), h_legacy2);
     }
 }

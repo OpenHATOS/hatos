@@ -23,7 +23,7 @@ use crate::{
     lock::{ImageLock, lock_image},
     mbr::{Partition, decode_mbr},
     probe::{PartReader, VolumeState, probe_data},
-    repair::extract_range,
+    repair::{ExtractScopeKind, extract_range_scoped, extract_scope_tag},
     sparse::{ZeroMode, copy_range},
 };
 
@@ -178,8 +178,12 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
                 image,
                 &format!(".corrupt-{}.p4", std::process::id()),
             );
+            let scope_tag = image
+                .file_name()
+                .and_then(|name| extract_scope_tag(ExtractScopeKind::Corrupt, name))
+                .ok_or_else(|| invalid("image path has no file name"))?;
             // Exclusive creation: an existing name (or a link planted there) is an error.
-            extract_range(file, &p4, &work)?;
+            extract_range_scoped(file, &p4, &work, &scope_tag, true)?;
             let result = (|| {
                 apply_and_verify(&parsed, &work)?;
                 let edited = File::open(&work)?;

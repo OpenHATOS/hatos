@@ -1,4 +1,4 @@
-//! Local development key material; no private key is checked into the source tree.
+//! Device SSH credentials and local development key generation.
 use hatos_russh::keys::{Algorithm, PrivateKey, PublicKey, ssh_key::LineEnding};
 use std::{
     fs, io,
@@ -6,6 +6,19 @@ use std::{
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
 };
+
+pub fn credential_directory<'a>(local: &'a Path, image: &'a Path) -> io::Result<&'a Path> {
+    match fs::symlink_metadata(local) {
+        Ok(metadata) if metadata.is_dir() => Ok(local),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must be an SSH credentials directory", local.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(image),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn generate(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // Reviewed (Aikido path traversal): `directory` is the operator-chosen key
     // directory from the command line; every file name below is a constant.
@@ -114,6 +127,37 @@ mod tests {
     mod negative {
         use super::*;
         #[test]
+        fn a_present_credentials_path_must_be_a_directory() {
+            let temp = tempfile::tempdir().unwrap();
+            let local = temp.path().join("local");
+            let image = temp.path().join("image");
+            fs::write(&local, "").unwrap();
+            assert_eq!(
+                credential_directory(&local, &image).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            fs::remove_file(&local).unwrap();
+            std::os::unix::fs::symlink(&image, &local).unwrap();
+            assert_eq!(
+                credential_directory(&local, &image).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+
+        #[test]
+        fn lookup_errors_do_not_select_image_credentials() {
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join("file");
+            fs::write(&file, "").unwrap();
+            assert_eq!(
+                credential_directory(&file.join("local"), temp.path())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::NotADirectory
+            );
+        }
+
+        #[test]
         fn authorized_rejects_the_whole_file_on_one_bad_line() {
             let temp = tempfile::tempdir().unwrap();
             generate(temp.path()).unwrap();
@@ -152,6 +196,20 @@ mod tests {
     }
     mod robustness {
         use super::*;
+        #[test]
+        fn a_local_directory_replaces_the_whole_image_credential_set() {
+            let temp = tempfile::tempdir().unwrap();
+            let local = temp.path().join("local");
+            let image = temp.path().join("image");
+            assert_eq!(credential_directory(&local, &image).unwrap(), image);
+            fs::create_dir(&local).unwrap();
+            let selected = credential_directory(&local, &image).unwrap();
+            assert_eq!(selected, local);
+            let error =
+                crate::server::load_authorized_keys(&selected.join("authorized_keys")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+
         #[test]
         fn empty_authorized_file_parses_to_no_keys() {
             let temp = tempfile::tempdir().unwrap();

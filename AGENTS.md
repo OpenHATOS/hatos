@@ -2,7 +2,7 @@
 
 ## Intent
 
-HATOS is a Raspberry Pi 3 B operating system written in Rust from the bare-metal
+HATOS is a general-purpose operating system written in Rust from the bare-metal
 AArch64 Linux-ABI kernel (`kernel/`) up through PID 1, system services, a custom
 Wayland compositor, and a multi-app Iced GUI. Open-source crates and statically
 linked native libraries (including musl) are acceptable. The bare-metal Rust
@@ -10,8 +10,10 @@ kernel is the default (`HATOS_KERNEL=rust`); the pinned upstream Linux submodule
 (`linux/`) remains clean and ready to swap back in at any time via
 `HATOS_KERNEL=linux` or the `just *-linux` recipes.
 
-The core runtime targets both QEMU `raspi3b` and physical Raspberry Pi 3 Model B
-Rev 1.2 hardware. Keep UI, application logic, Wayland protocol handling, and
+The Raspberry Pi 3 Model B is the first supported board, not the only intended
+one. The core runtime currently targets both QEMU `raspi3b` and physical
+Raspberry Pi 3 Model B Rev 1.2 hardware; keep board-specific code behind board
+boundaries so more hardware can be added. Keep UI, application logic, Wayland protocol handling, and
 display/input access separate. This is a small purpose-built OS and compositor,
 not a full desktop environment.
 
@@ -28,17 +30,27 @@ Describe the actual tested implementation separately from planned capabilities;
 remove stale instructions and document material limitations. Before finishing,
 check that documented build, test, and launch commands match the implementation.
 
-## Worklog (append-only engineering journal)
+### Live GitHub Wiki
 
-Keep [worklog.md](worklog.md) updated as we go with discoveries, hardware/QEMU
-bugs, root causes, actions taken, measurements, and ideas (it serves as raw
-material for a future blog series).
+- Review the [HATOS GitHub Wiki](https://github.com/kerryhatcher/hatos/wiki)
+  while working on a change. Identify pages and links affected by the work.
+  Draft any edits in the topic branch or pull request, and list the affected
+  pages and planned updates in the PR description. If no pages need changes,
+  record that result in the PR.
+- Keep drafts off the live wiki while the PR is open. After every PR merge
+  into `main`, the person or agent completing the merge must check the merged
+  changes against the current wiki. Publish any affected updates promptly in
+  the separate wiki repository, using the merged revision as the source.
+- Verify the published pages and links, and record the wiki page or revision
+  in the merged PR. If no update is needed, record the review result. If
+  publishing is blocked, record the outstanding pages and the blocker in the
+  merged PR so a maintainer can finish the update.
 
-- **Strictly append-only:** Never rewrite, edit, or delete prior entries in
-  `worklog.md`. If new evidence contradicts or refines an earlier note, append a
-  new dated entry explaining the correction and referencing the earlier entry.
-- Append new entries alongside code/hardware milestones and include `worklog.md`
-  in the corresponding commit.
+## Engineering journal (retired)
+
+`worklog.md` was removed; it remains in git history (`git log --follow -- worklog.md`).
+Do not recreate it or append journal entries. Record discoveries, root causes and
+measurements in the relevant `docs/` page, the commit message, or a GitHub issue.
 
 ## Vendored and modified upstream code
 
@@ -58,6 +70,25 @@ customize it (for example to remove C dependencies), follow this pattern:
   section, saying plainly that it is based on upstream but modified.
 - Keep the diff from upstream small so upstream updates can be merged.
 
+## Backlog selection
+
+Use the [HATOS backlog skill](.agents/skills/hatos-backlog/SKILL.md) for
+backlog campaigns and one-issue-at-a-time work.
+
+- Read the issue, its acceptance criteria, and its open blockers before
+  claiming it. Choose product features, accessibility, documentation,
+  packaging, or routine functional tests with a clear non-security scope.
+- Skip issues that call for cybersecurity research. This includes
+  investigating whether a vulnerability is exploitable, reproducing an
+  exploit, writing a proof of concept for an attack, or testing intrusion
+  or evasion techniques. Apply this rule to local and emulated targets too.
+- When a task's scope is ambiguous, choose a different issue. If work
+  shifts into cybersecurity research, stop that work. Preserve eligible
+  changes in a linked draft PR, record the progress and stated hold reason
+  on the issue, and reassess the backlog.
+- Leave issues held for ChatGPT Daybreak approval and their draft PRs on
+  hold until the maintainer confirms approval and asks to resume.
+
 ## Development
 
 - Use Cargo workspaces with Rust Edition 2024 and shared package/lint settings
@@ -69,6 +100,14 @@ customize it (for example to remove C dependencies), follow this pattern:
   fallback).
 - Run `just check` (userspace + kernel checks) and the appropriate QEMU or
   physical Pi 3 B verification checks after relevant changes.
+- When the user asks to run all tests locally, run at least all of the same
+  checks and tests that GitHub Actions runs (`.github/workflows/ci.yml`,
+  `.github/workflows/qemu-smoke.yml`, and local equivalents of
+  `.github/workflows/sonarcloud.yml`, such as `just check` and relevant
+  smoke/coverage checks).
+- Run that same full local CI-equivalent test suite before pushing to GitHub.
+  If no code has changed since the last passing local test run, do not rerun it
+  before pushing.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project

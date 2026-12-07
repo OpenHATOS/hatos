@@ -39,6 +39,7 @@ pub enum NodeKind {
     Symlink,
     Device,
     Socket,
+    Fifo,
 }
 
 /// Per-mount restrictions. Filesystem-wide options are stored separately.

@@ -72,7 +72,8 @@ run `hatosctl logs storage.service` in the guest. A pending journal normally
 replays on boot. Recorded filesystem errors and superblock checksum mismatches
 require an offline repair. Shut down the guest, then run `just sd-fsck-check`
 to inspect p4 or `just sd-fsck` to repair it. `just sd-fsck-rollback` restores the
-image saved by the previous repair. The Rust kernel skips the optional FAT
+image saved by the previous repair unless a later build or `just sd-reset`
+retired it. The Rust kernel skips the optional FAT
 mount at `/boot`. See [SD storage](storage.md).
 
 ## GUI will not open
@@ -101,7 +102,7 @@ Run `just smoke-wayland` and inspect `build/wayland-smoke.log`. Useful milestone
 ```text
 Run /init as init process
 HATOS init PID 1 starting /bin/hatos-compositor
-WAYLAND COMPOSITOR READY: /run/hatos/wayland-0
+WAYLAND COMPOSITOR READY: /run/user/0/wayland-0
 WAYLAND FRAME PRESENTED: xdg-shell wl_shm 1024x768
 ```
 
@@ -178,13 +179,21 @@ switching; it does not survive app exit or VM shutdown. Inspect `APP START`,
 `APP FOCUS`, `APP RESUME`, and `APP EXIT` diagnostics in
 `build/launcher-smoke.log`. Repeated starts for the same app during a resume
 sequence indicate a lifecycle failure. The compositor's status file is
-`/run/hatos/running`, and the catalog is in `hatos-apps`.
+`$XDG_RUNTIME_DIR/running` (`/run/user/0/running`), and the catalog is in `hatos-apps`.
 
 ## Physical SD flash refused
 
 - A fingerprint mismatch means an on-disk identifier or device property
   differs from the approved one. Check the by-id link and the physical card
-  before retrying. An initial fingerprint cannot override a saved record.
+  before retrying. An initial fingerprint cannot override a saved record; if you
+  inserted a replacement card into a reader that already has a record at
+  `${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/<by-id>.toml`, retire
+  (back up or delete) that stale `<by-id>.toml` file and set
+  `HATOS_CARD_INITIAL_FINGERPRINT` for the new card's first flash.
+- A permission error on `cards/<by-id>.toml` (naming the record path) usually
+  means an earlier `sudo` flash left the record owned by `root` (`0600`). Run
+  `sudo chown "$USER" <path>` (or remove the stale record) before running
+  `just sd-flash-plan` again.
 - A busy device lists visible mount points or swap areas. The owner releases
   them and runs `just sd-flash-plan` again for a fresh token.
 - A permission error means the owner needs an account that can open the

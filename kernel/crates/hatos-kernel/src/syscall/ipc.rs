@@ -1,4 +1,4 @@
-//! IPC and networking system calls (`pipe2`, `AF_UNIX`, `AF_INET`, `ppoll`).
+//! IPC and networking system calls (`pipe2`, `AF_UNIX`, `AF_INET`, `ppoll`, `pselect6`).
 
 use crate::{
     arch::uaccess,
@@ -7,12 +7,18 @@ use crate::{
     net::InetSocket,
     sched,
     sync::{IrqSpinLock, SpinLock},
-    vfs::{self, FileObject, OpenFile},
+    vfs::{self, FdTable, FileObject, OpenFile},
 };
 use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use kernel_core::{
     abi::{
-        CMsgHdr, EpollEvent, IoVec, MsgHdr, UCred, epoll, errno, eventfd, open_flags, poll, sock,
+        CMsgHdr, EpollEvent, IoVec, MsgHdr, Timespec, UCred, epoll, errno, eventfd, open_flags,
+        poll, rlimit, sock,
+    },
+    select::{
+        FD_SET_WORDS, PselectSigmaskArg, SelectSets, SelectTimeout, decode_fd_set, encode_fd_set,
+        evaluate_sets, fd_set_bytes, parse_timeout, remaining_timeout, validate_nfds,
+        validate_open_fds, validate_sigmask_arg,
     },
     vfs::normalize_path,
 };
@@ -111,6 +117,36 @@ fn get_socket(fd: u64) -> Result<(Arc<OpenFile>, AnySocket), i64> {
     Ok((entry.file, sock))
 }
 
+fn alloc_fd(
+    fds: &Arc<IrqSpinLock<FdTable>>,
+    file: Arc<OpenFile>,
+    cloexec: bool,
+) -> Result<i32, i64> {
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+    fds.lock()
+        .try_insert_from(0, nofile, file, cloexec)
+        .ok_or(-errno::EMFILE)
+}
+
+fn alloc_fd_pair(
+    fds: &Arc<IrqSpinLock<FdTable>>,
+    fa: Arc<OpenFile>,
+    fb: Arc<OpenFile>,
+    cloexec: bool,
+) -> Result<(i32, i32), i64> {
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+    let mut table = fds.lock();
+    let fd0 = table
+        .try_insert_from(0, nofile, fa, cloexec)
+        .ok_or(-errno::EMFILE)?;
+    if let Some(fd1) = table.try_insert_from(0, nofile, fb, cloexec) {
+        Ok((fd0, fd1))
+    } else {
+        let _ = table.close(fd0);
+        Err(-errno::EMFILE)
+    }
+}
+
 pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
     let pipe = Pipe::new();
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
@@ -124,11 +160,9 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    let (rfd, wfd) = {
-        let mut table = fds.lock();
-        let r = table.insert_from(0, read_file, cloexec);
-        let w = table.insert_from(0, write_file, cloexec);
-        (r, w)
+    let (rfd, wfd) = match alloc_fd_pair(&fds, read_file, write_file, cloexec) {
+        Ok(pair) => pair,
+        Err(e) => return e,
     };
     let mut pair = [0u8; 8];
     pair[0..4].copy_from_slice(&rfd.to_le_bytes());
@@ -144,8 +178,11 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
 
 pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     let kind = raw_type & 0xff;
-    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM {
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
         return -errno::EINVAL;
+    }
+    if domain == sock::AF_INET && kind == sock::SOCK_SEQPACKET {
+        return -errno::EOPNOTSUPP;
     }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
@@ -165,7 +202,7 @@ pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
@@ -173,6 +210,9 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
         return -errno::EAFNOSUPPORT;
     }
     let kind = raw_type & 0xff;
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
+        return -errno::EINVAL;
+    }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
         open_flags::O_NONBLOCK
@@ -191,12 +231,9 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    let (fd0, fd1) = {
-        let mut table = fds.lock();
-        (
-            table.insert_from(0, fa, cloexec),
-            table.insert_from(0, fb, cloexec),
-        )
+    let (fd0, fd1) = match alloc_fd_pair(&fds, fa, fb, cloexec) {
+        Ok(pair) => pair,
+        Err(e) => return e,
     };
     let mut pair = [0u8; 8];
     pair[0..4].copy_from_slice(&fd0.to_le_bytes());
@@ -329,7 +366,7 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 FileObject::UnixSocket(Arc::new(IrqSpinLock::new(peer))),
                 status,
             );
-            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+            alloc_fd(&fds, peer_file, cloexec).map_or_else(|e| e, i64::from)
         }
         AnySocket::Inet(inet) => {
             let (peer, peer_ip, peer_port) = loop {
@@ -353,7 +390,7 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 FileObject::InetSocket(Arc::new(SpinLock::new(peer))),
                 status,
             );
-            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+            alloc_fd(&fds, peer_file, cloexec).map_or_else(|e| e, i64::from)
         }
     }
 }
@@ -814,6 +851,50 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+pub fn sys_sendmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let mut sent = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let n = sys_sendmsg(fd, slot_va, flags);
+        if n < 0 {
+            return if sent > 0 { sent } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if sent > 0 { sent } else { err };
+        }
+        sent += 1;
+    }
+    sent
+}
+
+pub fn sys_recvmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64, _timeout_va: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let wait_for_one = (flags & sock::MSG_WAITFORONE) != 0;
+    let mut recvd = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let iter_flags = if wait_for_one && recvd > 0 {
+            flags | sock::MSG_DONTWAIT
+        } else {
+            flags
+        };
+        let n = sys_recvmsg(fd, slot_va, iter_flags);
+        if n < 0 {
+            return if recvd > 0 { recvd } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if recvd > 0 { recvd } else { err };
+        }
+        recvd += 1;
+    }
+    recvd
+}
+
 pub fn sys_getsockname(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {
     let (_, sock) = match get_socket(fd) {
         Ok(v) => v,
@@ -948,6 +1029,236 @@ pub fn sys_shutdown(fd: u64) -> i64 {
     0
 }
 
+fn poll_open_fd(fd_table: &Arc<IrqSpinLock<FdTable>>, fd: i32, events: i16) -> Option<i16> {
+    let guard = fd_table.lock();
+    let entry = guard.get(fd)?;
+    Some(vfs::poll_file(&entry.file, events))
+}
+
+struct SavedSigmaskGuard {
+    active: bool,
+}
+
+impl SavedSigmaskGuard {
+    fn install(mask: Option<u64>) -> Self {
+        if let Some(new_mask) = mask {
+            sched::set_temporary_sigmask(new_mask);
+            Self { active: true }
+        } else {
+            Self { active: false }
+        }
+    }
+
+    fn disarm_for_signal_delivery(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for SavedSigmaskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            sched::restore_saved_sigmask();
+        }
+    }
+}
+
+fn read_pselect_sigmask_arg(sigmask_va: u64) -> Result<Option<PselectSigmaskArg>, i64> {
+    if sigmask_va == 0 {
+        return Ok(None);
+    }
+    Ok(Some(uaccess::read_pod::<PselectSigmaskArg>(sigmask_va)?))
+}
+
+fn read_pselect_user_sigmask(arg: Option<PselectSigmaskArg>) -> Result<Option<u64>, i64> {
+    let Some(arg) = arg else {
+        return Ok(None);
+    };
+    if !validate_sigmask_arg(arg)? {
+        return Ok(None);
+    }
+    let raw = uaccess::read_user_bytes::<8>(arg.ss_va)?;
+    Ok(Some(u64::from_le_bytes(raw)))
+}
+
+fn read_pselect_timeout(timeout_va: u64) -> Result<SelectTimeout, i64> {
+    if timeout_va == 0 {
+        return Ok(SelectTimeout::Infinite);
+    }
+    let raw = uaccess::read_user_bytes::<16>(timeout_va)?;
+    let ts = Timespec {
+        tv_sec: i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default()),
+        tv_nsec: i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()),
+    };
+    parse_timeout(ts, drivers::timer::uptime_ns())
+}
+
+fn write_pselect_timeout(timeout_va: u64, timeout: SelectTimeout) {
+    if timeout_va != 0
+        && let Some(rem) = remaining_timeout(timeout, drivers::timer::uptime_ns())
+    {
+        // Match Linux poll_select_finish: ignore EFAULT if userspace placed timespec in RO memory.
+        let _ = uaccess::write_pod(timeout_va, &rem);
+    }
+}
+
+fn read_fd_set(user_va: u64, nfds: usize) -> Result<[u64; FD_SET_WORDS], i64> {
+    let nbytes = fd_set_bytes(nfds);
+    if user_va == 0 || nbytes == 0 {
+        return Ok([0u64; FD_SET_WORDS]);
+    }
+    let mut buf = [0u8; FD_SET_WORDS * 8];
+    uaccess::copy_from_user(&mut buf[..nbytes], user_va)?;
+    Ok(decode_fd_set(&buf[..nbytes], nfds))
+}
+
+fn write_fd_sets(
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    nfds: usize,
+    sets: &SelectSets,
+) -> Result<(), i64> {
+    let nbytes = fd_set_bytes(nfds);
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let mut buf = [0u8; FD_SET_WORDS * 8];
+    for (va, words) in [
+        (readfds_va, &sets.read),
+        (writefds_va, &sets.write),
+        (exceptfds_va, &sets.except),
+    ] {
+        if va != 0 {
+            encode_fd_set(words, nfds, &mut buf[..nbytes]);
+            uaccess::copy_to_user(va, &buf[..nbytes])?;
+        }
+    }
+    Ok(())
+}
+
+fn pselect6_core(
+    nfds_raw: u64,
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    timeout: SelectTimeout,
+) -> i64 {
+    let nfds = match validate_nfds(nfds_raw) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+
+    let input_sets = SelectSets {
+        read: match read_fd_set(readfds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+        write: match read_fd_set(writefds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+        except: match read_fd_set(exceptfds_va, nfds) {
+            Ok(s) => s,
+            Err(e) => return e,
+        },
+    };
+
+    let Some(fd_table_arc) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+
+    {
+        let table = fd_table_arc.lock();
+        if let Err(e) = validate_open_fds(nfds, &input_sets, |fd| table.get(fd).is_some()) {
+            return e;
+        }
+    }
+
+    loop {
+        let (ready, out_sets) = match evaluate_sets(nfds, &input_sets, |fd, ev| {
+            poll_open_fd(&fd_table_arc, fd, ev)
+        }) {
+            Ok(res) => res,
+            Err(e) => return e,
+        };
+
+        if ready > 0 {
+            if let Err(e) = write_fd_sets(readfds_va, writefds_va, exceptfds_va, nfds, &out_sets) {
+                return e;
+            }
+            return i64::try_from(ready).unwrap_or(0);
+        }
+
+        sched::check_pending_signals();
+        if sched::has_interrupting_signal() {
+            return -errno::EINTR;
+        }
+
+        let timed_out = match timeout {
+            SelectTimeout::Zero => true,
+            SelectTimeout::Deadline(end) => drivers::timer::uptime_ns() >= end,
+            SelectTimeout::Infinite => false,
+        };
+        if timed_out {
+            if let Err(e) = write_fd_sets(
+                readfds_va,
+                writefds_va,
+                exceptfds_va,
+                nfds,
+                &SelectSets::default(),
+            ) {
+                return e;
+            }
+            return 0;
+        }
+
+        let chunk = match timeout {
+            SelectTimeout::Deadline(end) => {
+                let rem = end.saturating_sub(drivers::timer::uptime_ns());
+                if rem == 0 {
+                    continue;
+                }
+                rem.min(1_000_000)
+            }
+            SelectTimeout::Infinite => 1_000_000,
+            SelectTimeout::Zero => continue,
+        };
+        let _ = sched::sleep_interruptible_ns(chunk);
+    }
+}
+
+pub fn sys_pselect6(
+    nfds_raw: u64,
+    readfds_va: u64,
+    writefds_va: u64,
+    exceptfds_va: u64,
+    timeout_va: u64,
+    sigmask_va: u64,
+) -> i64 {
+    let sigmask_arg = match read_pselect_sigmask_arg(sigmask_va) {
+        Ok(arg) => arg,
+        Err(e) => return e,
+    };
+    let timeout = match read_pselect_timeout(timeout_va) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let temp_sigmask = match read_pselect_user_sigmask(sigmask_arg) {
+        Ok(m) => m,
+        Err(e) => return e,
+    };
+
+    let mut sig_guard = SavedSigmaskGuard::install(temp_sigmask);
+    let ret = pselect6_core(nfds_raw, readfds_va, writefds_va, exceptfds_va, timeout);
+    if ret == -errno::EINTR {
+        sig_guard.disarm_for_signal_delivery();
+    } else {
+        drop(sig_guard);
+    }
+    write_pselect_timeout(timeout_va, timeout);
+    ret
+}
+
 pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
     let count = usize::try_from(nfds).unwrap_or(0).min(1024);
     let deadline = if timeout_va != 0 {
@@ -982,10 +1293,8 @@ pub fn sys_ppoll(fds_va: u64, nfds: u64, timeout_va: u64) -> i64 {
             let events = i16::from_le_bytes(raw[4..6].try_into().unwrap_or_default());
             let revents = if fd < 0 {
                 0
-            } else if let Some(entry) = fd_table_arc.lock().get(fd) {
-                vfs::poll_file(&entry.file, events)
             } else {
-                poll::POLLNVAL
+                poll_open_fd(&fd_table_arc, fd, events).unwrap_or(poll::POLLNVAL)
             };
             if revents != 0 {
                 ready += 1;
@@ -1023,7 +1332,7 @@ pub fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_epoll_create1(flags: u64) -> i64 {
@@ -1033,7 +1342,7 @@ pub fn sys_epoll_create1(flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64 {

@@ -199,10 +199,16 @@ just run-forwarding
 just gui-forwarding
 ```
 
-The collector's state and archive directories must be owned by the collector
-user and must not be writable by other users; this deployment requirement is
-not yet enforced at startup. Archive staging uses exclusively created random
-temporary files in the archive directory.
+The collector's state and archive directories must be real directories owned by
+the collector's effective UID with group and other write bits clear (for example,
+`0700`, `0750`, or `0755`). Startup rejects symlinks and non-directories at
+either path, reports invalid directories before opening SQLite, and does not
+automatically `chmod` or `chown` existing directories. It creates missing state
+and archive directories (and any missing ancestors created along the state path)
+with mode `0700` subject to `umask`. Configure both paths beneath trusted
+ancestors; existing ancestor directories are trusted and left unvalidated.
+Archive staging uses exclusively created random temporary files in the archive
+directory.
 
 `hatos-logd.service` runs under the current user's systemd manager. By default
 it listens on `127.0.0.1:6514`. QEMU user networking exposes that host address
@@ -473,4 +479,14 @@ Pattern references: [systemd services](https://www.freedesktop.org/software/syst
 
 ### hatosctl size
 
-Measured with the locked release build for aarch64-unknown-linux-musl (stripped with `aarch64-linux-gnu-strip`): `hatosctl` is 1,446,072 bytes with the log-query changes, against 463,016 bytes at the commit before them (4f7a863), about 983 KB larger.
+With Rust 1.100.0, the locked `aarch64-unknown-linux-musl` release build and
+`aarch64-linux-gnu-strip`, the full guest build previously produced a
+1,577,256-byte `hatosctl`; the isolated default-feature build was 1,446,184
+bytes. Building `hatosctl` separately with the complete Unicode features but
+without `regex` performance features produces 1,184,040 bytes, a 393,216-byte
+(24.9%) reduction from the full guest build. The 800,000-byte target is a
+working target, not a build limit. The Unicode tables and regex parser still
+have a material size cost; matching may be slower without the performance
+features. Separate Cargo invocations prevent `hatos-ff-search` and other guest
+packages from re-enabling those features through feature unification. Both
+kernel build paths check the isolated feature graph before packaging.

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kerryhatcher.HatosImager</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>HATOS Imager</name>
+  <summary>Create and verify bootable HATOS media for Raspberry Pi and other targets</summary>
+  <description>
+    <p>
+      HATOS Imager is a Rust media creation utility (CLI and Iced GUI wizard)
+      for writing and verifying bootable HATOS images. Raspberry Pi 3 Model B
+      microSD cards are the primary target, with extensible support for local
+      disk images and future hardware targets.
+    </p>
+    <p>
+      It enforces removable-device safety checks, supports streaming gzip
+      decompression with SHA-256 readback verification, and delegates raw
+      block-device writes to a minimal privilege-separated helper.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.kerryhatcher.HatosImager.desktop</launchable>
+  <url type="homepage">https://github.com/kerryhatcher/hatos</url>
+  <developer id="io.github.kerryhatcher">
+    <name>HATOS Project</name>
+  </developer>
+  <provides>
+    <binary>hatos-imager</binary>
+    <binary>hatos-imager-gui</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.0" date="2026-12-06">
+      <description>
+        <p>Initial release with Raspberry Pi 3 B SD card support, gzip streaming, FAT32 first-boot customization, and privilege-separated helper.</p>
+      </description>
+    </release>
+  </releases>
+</component>

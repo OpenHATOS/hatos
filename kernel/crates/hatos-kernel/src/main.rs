@@ -136,7 +136,9 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 
     drivers::rng::init(board.rng_base);
     drivers::watchdog::init(board.pm_base);
-    init_network_stack(&board);
+    let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
+    let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
+    init_network_stack(&board, &full_cmdline);
     arch::smp::boot_secondary_cpus(&board);
     kprintln!(
         "smp: online_cpus={} ticks=[{}, {}, {}, {}]",
@@ -147,8 +149,6 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
 
-    let extra_cmdline = option_env!("HATOS_EXTRA_CMDLINE").unwrap_or("");
-    let full_cmdline = merge_bootargs(board.bootargs.as_str(), extra_cmdline);
     // Netboot downloads an unauthenticated initramfs that becomes PID 1's filesystem, so it is
     // compiled in only when the build explicitly sets `HATOS_ALLOW_INSECURE_NETBOOT=1`.
     let net_initrd = if netboot_allowed(option_env!("HATOS_ALLOW_INSECURE_NETBOOT")) {
@@ -240,7 +240,7 @@ fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {
     out
 }
 
-fn init_network_stack(board: &BoardInfo) {
+fn init_network_stack(board: &BoardInfo, cmdline: &str) {
     drivers::mailbox::init(board.mailbox_base);
     if let (Some(cur_hz), Some(max_hz)) = (
         drivers::mailbox::get_clock_rate(drivers::mailbox::CLOCK_ARM),
@@ -270,7 +270,7 @@ fn init_network_stack(board: &BoardInfo) {
     drivers::v3d::init();
     drivers::audio::init();
     drivers::bt_hci::init();
-    drivers::sdhost::init();
+    drivers::sdhost::init(kernel_core::block::has_explicit_root(cmdline));
     drivers::i2c::init();
     drivers::spi::init();
     let mac = drivers::mailbox::get_board_mac();
