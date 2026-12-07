@@ -441,9 +441,10 @@ macro, a deliberate umask probe, a developer-run script) are suppressed in
 `sonar-project.properties`; all other code, including the vendored copies, is
 analysed. The default quality gate requires 80% coverage of new code.
 
-Pull requests are also scanned by Snyk (`.github/workflows/snyk.yml`, run locally with
-`just snyk` after `snyk auth`). Cargo dependencies are checked through a CycloneDX SBOM,
-and Python code through Snyk Code. The gate fails on unaccepted high or critical
+Pull requests from this repository (not forks, which cannot read the `SNYK_TOKEN` secret)
+are also scanned by Snyk (`.github/workflows/snyk.yml`, run locally with `just snyk` after
+`snyk auth`). Cargo dependencies of the userspace and kernel workspaces are checked through
+a CycloneDX SBOM, and Python code through Snyk Code. The gate fails on unaccepted high or critical
 dependency findings and on high Snyk Code findings. Exceptions are reviewed entries in
 `config/snyk/accepted-risks.json`, each with an expiry date. See
 [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).

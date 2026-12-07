@@ -68,7 +68,7 @@ file. Both kernels finish with a clean data filesystem check.
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
 | OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
-| Cargo dependency change (`Cargo.toml` or `Cargo.lock`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
+| Cargo dependency change (`Cargo.toml` or `Cargo.lock`, including `kernel/`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 
 A host unit test does not establish ARM64 boot compatibility. A kernel log that
@@ -821,6 +821,7 @@ errors in `/proc/video`.
 ## Snyk dependency and code scan
 
 ```sh
+npm install --global snyk@1.1309.1   # the version CI pins; install once per machine
 snyk auth      # once per machine; CI uses the SNYK_TOKEN secret instead
 just snyk
 ```
@@ -828,11 +829,15 @@ just snyk
 `just snyk` runs `scripts/snyk-scan.sh`, which writes its reports to `build/snyk/`:
 
 1. `scripts/snyk-cargo-sbom.py` writes `hatos-cargo.cdx.json`, a CycloneDX 1.5
-   SBOM. It lists the crates.io packages that Cargo resolves for the three
-   build targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and
+   SBOM. It covers two workspaces with separate lockfiles: the userspace
+   `Cargo.toml` and the bare-metal `kernel/Cargo.toml`. For each one it lists the
+   crates.io packages that Cargo resolves for the three build targets:
+   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and
    `aarch64-unknown-none-softfloat`. Snyk has no Cargo support in `snyk test`,
-   so the SBOM is the input. Git or path dependencies would stop the script
-   rather than pass unscanned.
+   so the SBOM is the input. HATOS path crates inside this repository (for
+   example `crates/hatos-fsprobe`) are first-party and left out. A git source or
+   a path dependency outside the repository stops the script rather than
+   passing unscanned.
 2. `snyk sbom test` writes `sbom-test.json`. Snyk's CLI help lists SBOM testing
    as an Enterprise-plan feature. The account that set this up ran it, but a
    CI authorization error for this command means the plan needs checking.
