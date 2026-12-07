@@ -304,7 +304,7 @@ HATOS Rust Kernel (EL1) [or Linux fallback]
 | `crates/hatos-compositor` | Wayland server library, app supervision, focus, evdev input, and framebuffer binary |
 | `crates/hatos-graphics` | Shared damage geometry and event waits |
 | `crates/hatos-apps` | App catalog and launch allowlist |
-| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer |
+| `crates/hatos-ui` | Iced launcher and apps with a tiny-skia software renderer and AccessKit-compatible semantic tree (`a11y`) |
 | `crates/hatos-telemetry` | Thermal, CPU, memory, and filesystem sampling |
 | `crates/hatos-net` | IPv4 configuration and TCP/UDP probes |
 | `crates/hatos-sshd` | SSH server with public-key auth, exec, and PTY sessions |
