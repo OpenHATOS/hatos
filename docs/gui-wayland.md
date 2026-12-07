@@ -27,11 +27,19 @@ its text keyboard processing. It creates a private runtime directory and
 Wayland socket, opens `/dev/fb0`, and launches the launcher role of `/bin/hatos-ui` with:
 
 ```text
-XDG_RUNTIME_DIR=/run/hatos
+XDG_RUNTIME_DIR=/run/user/0
 WAYLAND_DISPLAY=wayland-0
+XDG_CONFIG_HOME=/root/.config
+XDG_DATA_HOME=/root/.local/share
+XDG_STATE_HOME=/root/.local/state
+XDG_CACHE_HOME=/root/.cache
+XDG_CONFIG_DIRS=/etc/xdg
+XDG_DATA_DIRS=/usr/local/share:/usr/share
 HATOS_UI_BACKEND=wayland
 HATOS_APP_ID=launcher
 ```
+
+(When `/root` is absent, such as in minimal initramfs boots, `HOME` defaults to `/`.)
 
 These variables are supplied to that child process by Rust's `Command`. Merely
 setting `WAYLAND_DISPLAY` on Fedora does not move rendering into the guest.

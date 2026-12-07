@@ -1,5 +1,6 @@
 //! Shared Iced input, model, effects and software rendering loop.
 use crate::{
+    a11y::A11yBridge,
     apps,
     display::Modifiers,
     env::Env,
@@ -61,6 +62,7 @@ pub struct Shell {
     last_focus_rect: Option<hatos_graphics::Rect>,
     dirty: bool,
     first: bool,
+    a11y: Option<A11yBridge>,
 }
 
 impl Shell {
@@ -84,6 +86,11 @@ impl Shell {
             .then(|| terminal::Console::new(&mut state.terminal, &env));
         let focus_rect = view::focus_rect(&state);
         env.write_focus(focus_rect);
+        let a11y = if cfg!(test) {
+            None
+        } else {
+            A11yBridge::from_env(role)
+        };
         Self {
             state,
             surface: Surface::new(),
@@ -102,6 +109,7 @@ impl Shell {
             last_focus_rect: Some(focus_rect),
             dirty: true,
             first: true,
+            a11y,
         }
     }
 
@@ -161,6 +169,12 @@ impl Shell {
                 if self.state.mode == Mode::Monitor {
                     self.sample(activation);
                 }
+            }
+        }
+        if let Some(bridge) = self.a11y.as_mut() {
+            let msgs = bridge.sync(&self.state);
+            if !msgs.is_empty() {
+                self.apply(msgs);
             }
         }
     }
@@ -300,7 +314,7 @@ impl Shell {
             match ui::update(&mut self.state, message) {
                 Effect::None => {}
                 Effect::Launch(id) => {
-                    self.state.launch_status = apps::request_to(&self.env.launch_socket(), id)
+                    self.state.launch_status = apps::request_to(&self.env.launch_socket(), &id)
                         .map_or_else(|error| error.to_string(), |()| format!("Opening {id}..."));
                 }
                 Effect::Home => {

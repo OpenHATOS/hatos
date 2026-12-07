@@ -114,15 +114,15 @@ or startup integration.
 
 ## Graphics and IPC
 
-The compositor creates `/run/hatos/wayland-0`, starts the launcher role of
+The compositor creates `wayland-0` inside `XDG_RUNTIME_DIR` (`/run/user/0/wayland-0`, mode `0700`), starts the launcher role of
 `hatos-ui`, and accepts connections from the processes it launches. Each app
 gets independent protocol state and a cached fullscreen frame. Only the active
 surface is displayed, and only its client receives normal input. Super is a
 global compositor action that focuses the launcher.
 
-The launcher requests allowed app IDs through `/run/hatos/launch`, a private
+The launcher requests allowed app IDs through `$XDG_RUNTIME_DIR/launch` (`/run/user/0/launch`), a private
 Unix datagram endpoint. Existing processes resume; missing ones are spawned.
-`/run/hatos/running` reports process IDs for launcher badges. Six built-in roles
+`$XDG_RUNTIME_DIR/running` reports process IDs for launcher badges. Six built-in roles
 share one Iced binary but run as separate processes. They are not separate
 windows simulated within a single launcher process.
 
@@ -153,8 +153,10 @@ app is active.
 | `/dev` | devtmpfs device nodes created by Linux |
 | `/run` | 64 MiB tmpfs mounted by PID 1; recreated each boot |
 | `/etc/hatos/units` | Unit definitions embedded from `config/units/` |
+| `/etc/xdg` | System-wide XDG configuration directory (`XDG_CONFIG_DIRS=/etc/xdg`) on the read-only rootfs |
 | `/run/hatos-init` | System-manager control and readiness sockets, mode 0700 |
-| `/run/hatos` | Compositor's private runtime directory, mode 0700 |
+| `/run/hatos` | System-level runtime markers (`degraded`, `stage1.log`, `resolv.conf`) |
+| `/run/user/0` | Per-user `XDG_RUNTIME_DIR` (mode 0700) for Wayland and session IPC (`wayland-0`, `launch`, `running`, `rejected`) |
 
 There is no persistent guest disk or host-directory mount. The [filesystem gauge](telemetry.md)
 measures `/run`, not the host checkout or a virtual SD card.

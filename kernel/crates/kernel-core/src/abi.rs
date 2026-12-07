@@ -31,6 +31,7 @@ pub mod errno {
     pub const EPIPE: i64 = 32;
     pub const EMLINK: i64 = 31;
     pub const ERANGE: i64 = 34;
+    pub const EDEADLK: i64 = 35;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
@@ -63,17 +64,24 @@ pub mod nr {
     pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
+    pub const FLOCK: u64 = 32;
+    pub const MKNODAT: u64 = 33;
     pub const MKDIRAT: u64 = 34;
     pub const UNLINKAT: u64 = 35;
     pub const SYMLINKAT: u64 = 36;
+    pub const LINKAT: u64 = 37;
     pub const RENAMEAT: u64 = 38;
     pub const UMOUNT2: u64 = 39;
     pub const MOUNT: u64 = 40;
     pub const PIVOT_ROOT: u64 = 41;
     pub const STATFS: u64 = 43;
+    pub const FSTATFS: u64 = 44;
+    pub const TRUNCATE: u64 = 45;
     pub const FTRUNCATE: u64 = 46;
+    pub const FALLOCATE: u64 = 47;
     pub const FACCESSAT: u64 = 48;
     pub const CHDIR: u64 = 49;
+    pub const FCHDIR: u64 = 50;
     pub const CHROOT: u64 = 51;
     pub const FCHMOD: u64 = 52;
     pub const FCHMODAT: u64 = 53;
@@ -90,6 +98,8 @@ pub mod nr {
     pub const WRITEV: u64 = 66;
     pub const PREAD64: u64 = 67;
     pub const PWRITE64: u64 = 68;
+    pub const PREADV: u64 = 69;
+    pub const PWRITEV: u64 = 70;
     pub const PSELECT6: u64 = 72;
     pub const PPOLL: u64 = 73;
     pub const SPLICE: u64 = 76;
@@ -108,11 +118,26 @@ pub mod nr {
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
     pub const NANOSLEEP: u64 = 101;
+    pub const GETITIMER: u64 = 102;
+    pub const SETITIMER: u64 = 103;
+    pub const TIMER_CREATE: u64 = 107;
+    pub const TIMER_GETTIME: u64 = 108;
+    pub const TIMER_GETOVERRUN: u64 = 109;
+    pub const TIMER_SETTIME: u64 = 110;
+    pub const TIMER_DELETE: u64 = 111;
     pub const CLOCK_SETTIME: u64 = 112;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
     pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
+    pub const SCHED_RR_GET_INTERVAL: u64 = 127;
     pub const KILL: u64 = 129;
     pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
@@ -120,6 +145,8 @@ pub mod nr {
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGRETURN: u64 = 139;
+    pub const SETPRIORITY: u64 = 140;
+    pub const GETPRIORITY: u64 = 141;
     pub const REBOOT: u64 = 142;
     pub const SETGID: u64 = 144;
     pub const SETUID: u64 = 146;
@@ -128,6 +155,7 @@ pub mod nr {
     pub const SETRESGID: u64 = 149;
     pub const GETRESGID: u64 = 150;
     pub const SETPGID: u64 = 154;
+    pub const TIMES: u64 = 153;
     pub const GETPGID: u64 = 155;
     pub const SETSID: u64 = 157;
     pub const UNAME: u64 = 160;
@@ -171,8 +199,10 @@ pub mod nr {
     pub const MUNLOCK: u64 = 229;
     pub const MADVISE: u64 = 233;
     pub const ACCEPT4: u64 = 242;
+    pub const RECVMMSG: u64 = 243;
     pub const WAIT4: u64 = 260;
     pub const PRLIMIT64: u64 = 261;
+    pub const SENDMMSG: u64 = 269;
     pub const RENAMEAT2: u64 = 276;
     pub const GETRANDOM: u64 = 278;
     pub const COPY_FILE_RANGE: u64 = 285;
@@ -210,6 +240,9 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+    pub const GROWSDOWN: u64 = 0x0100;
+    pub const STACK: u64 = 0x0002_0000;
+    pub const FIXED_NOREPLACE: u64 = 0x10_0000;
 }
 
 /// `mremap` flags.
@@ -223,6 +256,7 @@ pub mod mremap {
 pub mod open_flags {
     pub const AT_FDCWD: i32 = -100;
     pub const AT_REMOVEDIR: u32 = 0x200;
+    pub const AT_SYMLINK_FOLLOW: u32 = 0x400;
     pub const O_ACCMODE: u32 = 0x3;
     pub const O_RDONLY: u32 = 0;
     pub const O_WRONLY: u32 = 1;
@@ -284,8 +318,36 @@ pub mod fcntl {
     pub const F_SETFD: u64 = 2;
     pub const F_GETFL: u64 = 3;
     pub const F_SETFL: u64 = 4;
+    pub const F_GETLK: u64 = 5;
+    pub const F_SETLK: u64 = 6;
+    pub const F_SETLKW: u64 = 7;
+    pub const F_OFD_GETLK: u64 = 36;
+    pub const F_OFD_SETLK: u64 = 37;
+    pub const F_OFD_SETLKW: u64 = 38;
     pub const F_DUPFD_CLOEXEC: u64 = 1030;
     pub const FD_CLOEXEC: u32 = 1;
+    pub const F_RDLCK: i16 = 0;
+    pub const F_WRLCK: i16 = 1;
+    pub const F_UNLCK: i16 = 2;
+}
+
+/// BSD `flock(2)` operation flags.
+pub mod flock_op {
+    pub const LOCK_SH: u32 = 1;
+    pub const LOCK_EX: u32 = 2;
+    pub const LOCK_NB: u32 = 4;
+    pub const LOCK_UN: u32 = 8;
+}
+
+/// Linux `AArch64` `struct flock` (32 bytes, matching `musl/b64/aarch64`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flock {
+    pub l_type: i16,
+    pub l_whence: i16,
+    pub l_start: i64,
+    pub l_len: i64,
+    pub l_pid: i32,
 }
 
 /// `lseek` whence values.
@@ -301,6 +363,7 @@ pub mod sock {
     pub const AF_INET: u64 = 2;
     pub const SOCK_STREAM: u64 = 1;
     pub const SOCK_DGRAM: u64 = 2;
+    pub const SOCK_SEQPACKET: u64 = 5;
     pub const SOCK_NONBLOCK: u64 = 0o4000;
     pub const SOCK_CLOEXEC: u64 = 0o200_0000;
     pub const SOL_SOCKET: u64 = 1;
@@ -310,6 +373,7 @@ pub mod sock {
     pub const SO_SNDTIMEO: u64 = 21;
     pub const SCM_RIGHTS: i32 = 1;
     pub const MSG_DONTWAIT: u64 = 0x40;
+    pub const MSG_WAITFORONE: u64 = 0x1_0000;
     pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 }
 
@@ -324,9 +388,78 @@ pub mod proc {
     pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
     pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
     pub const WNOHANG: u64 = 1;
+    pub const WUNTRACED: u64 = 2;
+    pub const WSTOPPED: u64 = 2;
+    pub const WEXITED: u64 = 4;
+    pub const WCONTINUED: u64 = 8;
+    pub const WNOWAIT: u64 = 0x0100_0000;
     pub const SIGKILL: u32 = 9;
     pub const SIGTERM: u32 = 15;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
+    pub const SIGXCPU: u32 = 24;
+    pub const SIGXFSZ: u32 = 25;
+}
+
+/// POSIX `clock_gettime` / `clock_settime` clock IDs (`AArch64` Linux).
+pub mod clock_id {
+    pub const CLOCK_REALTIME: u64 = 0;
+    pub const CLOCK_MONOTONIC: u64 = 1;
+    pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+    pub const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
+    pub const CLOCK_MONOTONIC_RAW: u64 = 4;
+    pub const CLOCK_REALTIME_COARSE: u64 = 5;
+    pub const CLOCK_MONOTONIC_COARSE: u64 = 6;
+    pub const CLOCK_BOOTTIME: u64 = 7;
+}
+
+/// `getrusage` `who` values (`AArch64` Linux).
+pub mod rusage {
+    pub const RUSAGE_SELF: i32 = 0;
+    pub const RUSAGE_CHILDREN: i32 = -1;
+    pub const RUSAGE_THREAD: i32 = 1;
+}
+
+/// `getpriority` / `setpriority` `which` values and POSIX nice bounds.
+pub mod prio {
+    pub const PRIO_PROCESS: u64 = 0;
+    pub const PRIO_PGRP: u64 = 1;
+    pub const PRIO_USER: u64 = 2;
+    pub const NICE_MIN: i32 = -20;
+    pub const NICE_MAX: i32 = 19;
+}
+
+/// Linux scheduling policies (`sched_setscheduler` / `sched_getscheduler`).
+pub mod sched_policy {
+    pub const SCHED_OTHER: u32 = 0;
+    pub const SCHED_FIFO: u32 = 1;
+    pub const SCHED_RR: u32 = 2;
+    pub const SCHED_BATCH: u32 = 3;
+    pub const SCHED_IDLE: u32 = 5;
+    pub const SCHED_RESET_ON_FORK: u32 = 0x4000_0000;
+}
+
+/// `prlimit64` / `getrlimit` / `setrlimit` resource IDs (`AArch64` Linux).
+pub mod rlimit {
+    pub const RLIMIT_CPU: usize = 0;
+    pub const RLIMIT_FSIZE: usize = 1;
+    pub const RLIMIT_DATA: usize = 2;
+    pub const RLIMIT_STACK: usize = 3;
+    pub const RLIMIT_CORE: usize = 4;
+    pub const RLIMIT_RSS: usize = 5;
+    pub const RLIMIT_NPROC: usize = 6;
+    pub const RLIMIT_NOFILE: usize = 7;
+    pub const RLIMIT_MEMLOCK: usize = 8;
+    pub const RLIMIT_AS: usize = 9;
+    pub const RLIMIT_LOCKS: usize = 10;
+    pub const RLIMIT_SIGPENDING: usize = 11;
+    pub const RLIMIT_MSGQUEUE: usize = 12;
+    pub const RLIMIT_NICE: usize = 13;
+    pub const RLIMIT_RTPRIO: usize = 14;
+    pub const RLIMIT_RTTIME: usize = 15;
+    pub const RLIM_NLIMITS: usize = 16;
+    pub const RLIM_INFINITY: u64 = u64::MAX;
 }
 
 /// `poll` event mask bits.
@@ -367,14 +500,43 @@ pub mod signal {
     pub const SIG_BLOCK: u64 = 0;
     pub const SIG_UNBLOCK: u64 = 1;
     pub const SIG_SETMASK: u64 = 2;
+    pub const SA_NOCLDSTOP: u64 = 1;
     pub const SA_RESTORER: u64 = 0x0400_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SA_RESETHAND: u64 = 0x8000_0000;
+    pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGPIPE: u32 = 13;
+    pub const SIGALRM: u32 = 14;
     pub const SIGCHLD: u32 = 17;
+    pub const SIGCONT: u32 = 18;
+    pub const SIGSTOP: u32 = 19;
+    pub const SIGTSTP: u32 = 20;
+    pub const SIGTTIN: u32 = 21;
+    pub const SIGTTOU: u32 = 22;
     pub const SIGURG: u32 = 23;
+    pub const SIGVTALRM: u32 = 26;
+    pub const SIGPROF: u32 = 27;
     pub const SIGWINCH: u32 = 28;
+    pub const CLD_EXITED: i32 = 1;
+    pub const CLD_KILLED: i32 = 2;
+    pub const CLD_STOPPED: i32 = 5;
+    pub const CLD_CONTINUED: i32 = 6;
+}
+
+/// `getitimer` / `setitimer` timer indices.
+pub mod itimer {
+    pub const ITIMER_REAL: usize = 0;
+    pub const ITIMER_VIRTUAL: usize = 1;
+    pub const ITIMER_PROF: usize = 2;
+}
+
+/// POSIX timer `sigevent` notification modes and `timer_settime` flags.
+pub mod sigev {
+    pub const SIGEV_SIGNAL: i32 = 0;
+    pub const SIGEV_NONE: i32 = 1;
+    pub const SIGEV_THREAD_ID: i32 = 4;
+    pub const TIMER_ABSTIME: u64 = 1;
 }
 
 /// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).
@@ -486,6 +648,49 @@ pub struct MsgHdr {
     pub pad1: u32,
 }
 
+/// Linux `AArch64` `struct mmsghdr` for `sendmmsg` / `recvmmsg` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MMsgHdr {
+    pub msg_hdr: MsgHdr,
+    pub msg_len: u32,
+    pub pad: u32,
+}
+
+/// `fallocate(2)` mode flags.
+pub mod falloc {
+    pub const KEEP_SIZE: u32 = 0x01;
+    pub const PUNCH_HOLE: u32 = 0x02;
+}
+
+/// Validate `fallocate(mode, offset, len)` arguments and return the target end offset.
+///
+/// # Errors
+/// - `-EINVAL` if `offset < 0` or `len <= 0`.
+/// - `-EFBIG` if `offset + len` overflows `i64`.
+/// - `-EOPNOTSUPP` if `mode != 0`.
+pub fn validate_fallocate(mode: u32, offset: i64, len: i64) -> Result<u64, i64> {
+    if offset < 0 || len <= 0 {
+        return Err(-errno::EINVAL);
+    }
+    let end = offset.checked_add(len).ok_or(-errno::EFBIG)?;
+    if mode != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    u64::try_from(end).map_err(|_| -errno::EINVAL)
+}
+
+/// Validate the split `pos_l` / `pos_h` offset passed to `preadv` / `pwritev` on 64-bit `AArch64`.
+///
+/// # Errors
+/// Returns `-EINVAL` when the signed offset is negative.
+pub const fn validate_preadv_offset(pos_l: u64, _pos_h: u64) -> Result<u64, i64> {
+    if pos_l.cast_signed() < 0 {
+        return Err(-errno::EINVAL);
+    }
+    Ok(pos_l)
+}
+
 /// Linux `AArch64` `struct cmsghdr` for ancillary control messages such as `SCM_RIGHTS` (16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -506,7 +711,7 @@ pub struct UCred {
 
 /// `struct timespec` for `clock_gettime` / `nanosleep`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
@@ -514,7 +719,7 @@ pub struct Timespec {
 
 /// `struct rlimit64` for `prlimit64`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RLimit64 {
     pub rlim_cur: u64,
     pub rlim_max: u64,
@@ -563,6 +768,80 @@ pub struct StatFs {
     pub f_spare: [u64; 4],
 }
 
+/// Linux `AArch64` `struct timeval` (16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timeval {
+    pub tv_sec: i64,
+    pub tv_usec: i64,
+}
+
+/// Linux `AArch64` `struct rusage` (144 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RUsage {
+    pub ru_utime: Timeval,
+    pub ru_stime: Timeval,
+    pub ru_maxrss: i64,
+    pub ru_ixrss: i64,
+    pub ru_idrss: i64,
+    pub ru_isrss: i64,
+    pub ru_minflt: i64,
+    pub ru_majflt: i64,
+    pub ru_nswap: i64,
+    pub ru_inblock: i64,
+    pub ru_oublock: i64,
+    pub ru_msgsnd: i64,
+    pub ru_msgrcv: i64,
+    pub ru_nsignals: i64,
+    pub ru_nvcsw: i64,
+    pub ru_nivcsw: i64,
+}
+
+/// Linux `AArch64` `struct tms` (32 bytes, `CLK_TCK = 100`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tms {
+    pub tms_utime: i64,
+    pub tms_stime: i64,
+    pub tms_cutime: i64,
+    pub tms_cstime: i64,
+}
+
+/// Linux `AArch64` `struct sched_param` (4 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedParam {
+    pub sched_priority: i32,
+}
+
+/// Linux `AArch64` `struct itimerval` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ITimerVal {
+    pub it_interval: Timeval,
+    pub it_value: Timeval,
+}
+
+/// Linux `AArch64` `struct itimerspec` (32 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ITimerSpec {
+    pub it_interval: Timespec,
+    pub it_value: Timespec,
+}
+
+/// Linux `AArch64` `struct sigevent` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SigEvent {
+    pub sigev_value: u64,
+    pub sigev_signo: i32,
+    pub sigev_notify: i32,
+    pub sigev_tid: i32,
+    pub pad: [u32; 11],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,7 +849,15 @@ mod tests {
     #[test]
     fn aarch64_musl_struct_sizes_match_linux_abi() {
         assert_eq!(core::mem::size_of::<Stat>(), 128);
+        assert_eq!(core::mem::size_of::<Flock>(), 32);
         assert_eq!(core::mem::size_of::<StatFs>(), 120);
+        assert_eq!(core::mem::size_of::<Timeval>(), 16);
+        assert_eq!(core::mem::size_of::<RUsage>(), 144);
+        assert_eq!(core::mem::size_of::<Tms>(), 32);
+        assert_eq!(core::mem::size_of::<SchedParam>(), 4);
+        assert_eq!(core::mem::size_of::<ITimerVal>(), 32);
+        assert_eq!(core::mem::size_of::<ITimerSpec>(), 32);
+        assert_eq!(core::mem::size_of::<SigEvent>(), 64);
         assert_eq!(core::mem::size_of::<IoVec>(), 16);
         assert_eq!(core::mem::size_of::<Timespec>(), 16);
         assert_eq!(core::mem::size_of::<RLimit64>(), 16);
@@ -581,6 +868,21 @@ mod tests {
         assert_eq!(core::mem::size_of::<Termios>(), 36);
         assert_eq!(core::mem::size_of::<UtsName>(), 390);
         assert_eq!(core::mem::size_of::<MsgHdr>(), 56);
+        assert_eq!(core::mem::size_of::<MMsgHdr>(), 64);
+        assert_eq!(core::mem::offset_of!(MMsgHdr, msg_len), 56);
+        assert_eq!(validate_fallocate(0, 10, 20), Ok(30));
+        assert_eq!(validate_fallocate(0, -1, 10), Err(-errno::EINVAL));
+        assert_eq!(validate_fallocate(0, 0, 0), Err(-errno::EINVAL));
+        assert_eq!(validate_fallocate(0, i64::MAX, 1), Err(-errno::EFBIG));
+        assert_eq!(
+            validate_fallocate(falloc::KEEP_SIZE, 0, 10),
+            Err(-errno::EOPNOTSUPP)
+        );
+        assert_eq!(validate_preadv_offset(128, 0), Ok(128));
+        assert_eq!(
+            validate_preadv_offset((-1i64).cast_unsigned(), 0),
+            Err(-errno::EINVAL)
+        );
         assert_eq!(core::mem::offset_of!(MsgHdr, msg_iov), 16);
         assert_eq!(core::mem::offset_of!(MsgHdr, msg_control), 32);
         assert_eq!(core::mem::size_of::<CMsgHdr>(), 16);

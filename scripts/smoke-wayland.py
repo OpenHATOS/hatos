@@ -66,7 +66,7 @@ try:
 
     def type_command(line):
         keys = {' ': 'spc', '-': 'minus', '/': 'slash', '|': 'shift-backslash',
-                '>': 'shift-dot', 'A': 'shift-a', 'M': 'shift-m'}
+                '>': 'shift-dot', 'A': 'shift-a', 'M': 'shift-m', '%': 'shift-5'}
         for letter in line:
             key(keys.get(letter, letter))
         key('ret')
@@ -85,6 +85,11 @@ try:
     while b'\n/dev/pts/' not in log_path.read_bytes():
         if process.poll() is not None or time.monotonic() > deadline:
             raise RuntimeError('Console shell has no PTY')
+        time.sleep(0.1)
+    type_command('stat -c %a /run/user/0 >/dev/ttyAMA0')
+    while b'\n700\r\n' not in log_path.read_bytes():
+        if process.poll() is not None or time.monotonic() > deadline:
+            raise RuntimeError('XDG_RUNTIME_DIR /run/user/0 mode 700 check timed out')
         time.sleep(0.1)
     type_command('seq 40')
     type_command('ls -l /bin/brush')

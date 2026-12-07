@@ -72,6 +72,9 @@ customize it (for example to remove C dependencies), follow this pattern:
 
 ## Backlog selection
 
+Use the [HATOS backlog skill](.agents/skills/hatos-backlog/SKILL.md) for
+backlog campaigns and one-issue-at-a-time work.
+
 - Read the issue, its acceptance criteria, and its open blockers before
   claiming it. Choose product features, accessibility, documentation,
   packaging, or routine functional tests with a clear non-security scope.

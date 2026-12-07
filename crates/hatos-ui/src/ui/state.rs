@@ -3,6 +3,7 @@ use hatos_graphics::accessibility::{
     AccessibilitySettings, ContrastTheme, step_text_scale_down, step_text_scale_up,
 };
 use iced_widget::text_editor::{Action, Content};
+use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Launcher,
@@ -27,9 +28,10 @@ impl Mode {
     }
 }
 pub struct AppEntry {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon_path: Option<PathBuf>,
     pub pid: Option<String>,
 }
 pub struct Gauge {
@@ -82,6 +84,15 @@ pub struct State {
 }
 impl State {
     pub fn new(mode: Mode) -> Self {
+        if cfg!(test) {
+            Self::with_data_dirs(mode, &[])
+        } else {
+            let dirs = hatos_apps::desktop::xdg_data_dirs_from_env();
+            Self::with_data_dirs(mode, &dirs)
+        }
+    }
+
+    pub fn with_data_dirs(mode: Mode, data_dirs: &[PathBuf]) -> Self {
         let role = match mode {
             Mode::Launcher => "launcher",
             Mode::Console => "console",
@@ -97,19 +108,35 @@ impl State {
             Mode::Files => FocusControl::FilesPath,
             Mode::Console | Mode::Monitor | Mode::Clock | Mode::About => FocusControl::None,
         };
+        let discovered = if data_dirs.is_empty() {
+            Vec::new()
+        } else {
+            hatos_apps::desktop::discover_applications(data_dirs, "HATOS")
+        };
+        let desktop_entries = if discovered.is_empty() {
+            hatos_apps::desktop::builtin_desktop_entries()
+        } else {
+            discovered
+        };
         Self {
             mode,
             app_title: hatos_apps::find(role)
                 .map_or("Applications", |app| app.name)
                 .into(),
             session_pid: String::new(),
-            entries: hatos_apps::APPS
-                .iter()
-                .map(|app| AppEntry {
-                    id: app.id,
-                    name: app.name,
-                    description: app.description,
-                    pid: None,
+            entries: desktop_entries
+                .into_iter()
+                .map(|app| {
+                    let icon_path = app.icon.as_deref().and_then(|icon_name| {
+                        hatos_apps::desktop::resolve_icon(icon_name, data_dirs, "hicolor")
+                    });
+                    AppEntry {
+                        id: app.id,
+                        name: app.name,
+                        description: app.comment,
+                        icon_path,
+                        pid: None,
+                    }
                 })
                 .collect(),
             readings: Vec::new(),
@@ -142,7 +169,7 @@ pub enum Direction {
 }
 #[derive(Clone)]
 pub enum Message {
-    Launch(&'static str),
+    Launch(String),
     Select(usize),
     Navigate(Direction),
     Activate,
@@ -164,7 +191,7 @@ pub enum Message {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Effect {
     None,
-    Launch(&'static str),
+    Launch(String),
     Home,
     NoteEdited(usize),
     Browse { path: String, query: String },
@@ -203,7 +230,7 @@ pub fn update(state: &mut State, message: Message) -> Effect {
         Message::Activate => state
             .entries
             .get(state.selected)
-            .map_or(Effect::None, |entry| Effect::Launch(entry.id)),
+            .map_or(Effect::None, |entry| Effect::Launch(entry.id.clone())),
         Message::Home => Effect::Home,
         Message::NoteAction(action) => {
             let edited = action.is_edit();
@@ -347,7 +374,7 @@ fn activate_focused(state: &mut State) -> Effect {
         FocusControl::LauncherGrid => state
             .entries
             .get(state.selected)
-            .map_or(Effect::None, |entry| Effect::Launch(entry.id)),
+            .map_or(Effect::None, |entry| Effect::Launch(entry.id.clone())),
         FocusControl::A11yToggle => update(state, Message::ToggleA11yPanel),
         FocusControl::A11yTheme => update(state, Message::CycleTheme),
         FocusControl::A11yScaleDown => update(state, Message::ScaleDown),
@@ -392,15 +419,15 @@ mod tests {
     fn activate_launches_selected_entry() {
         let mut state = State::new(Mode::Launcher);
         state.selected = 3;
-        let id = state.entries[3].id;
+        let id = state.entries[3].id.clone();
         assert_eq!(update(&mut state, Message::Activate), Effect::Launch(id));
     }
     #[test]
     fn launch_selects_clicked_tile() {
         let mut state = State::new(Mode::Launcher);
         assert_eq!(
-            update(&mut state, Message::Launch("files")),
-            Effect::Launch("files")
+            update(&mut state, Message::Launch("files".into())),
+            Effect::Launch("files".into())
         );
         assert_eq!(state.entries[state.selected].id, "files");
     }

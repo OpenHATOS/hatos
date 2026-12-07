@@ -33,6 +33,7 @@ impl<F: FnMut() -> io::Result<Box<dyn Write>>> Write for SerialWriter<F> {
 #[derive(Clone)]
 pub struct Env {
     pub run_dir: PathBuf,
+    pub system_run_dir: PathBuf,
     pub proc_dir: PathBuf,
     pub files_root: PathBuf,
     pub shell: PathBuf,
@@ -45,6 +46,16 @@ pub struct Env {
 
 impl Env {
     pub fn guest() -> Self {
+        Self::guest_from(|key| std::env::var_os(key))
+    }
+
+    pub fn guest_from<F>(lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<std::ffi::OsString>,
+    {
+        let uid = hatos_xdg::current_uid();
+        let dirs =
+            hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), uid, lookup);
         let serial = SerialWriter::new(|| {
             OpenOptions::new()
                 .write(true)
@@ -52,7 +63,8 @@ impl Env {
                 .map(|file| Box::new(file) as Box<dyn Write>)
         });
         Self {
-            run_dir: "/run/hatos".into(),
+            run_dir: dirs.runtime_dir_or_default(uid),
+            system_run_dir: "/run/hatos".into(),
             proc_dir: "/proc".into(),
             files_root: "/".into(),
             shell: "/bin/brush".into(),
@@ -73,7 +85,7 @@ impl Env {
         fs::read_to_string(self.run_dir.join("running")).unwrap_or_default()
     }
     pub fn storage_unavailable(&self) -> bool {
-        fs::read_to_string(self.run_dir.join("degraded")).is_ok_and(|text| {
+        fs::read_to_string(self.system_run_dir.join("degraded")).is_ok_and(|text| {
             text.lines()
                 .any(|line| line.starts_with("storage.service: "))
         })
@@ -117,8 +129,10 @@ mod tests {
     use std::{cell::RefCell, path::Path, rc::Rc};
 
     fn test_env(run: impl Into<std::path::PathBuf>, proc: impl Into<std::path::PathBuf>) -> Env {
+        let run = run.into();
         Env {
-            run_dir: run.into(),
+            system_run_dir: run.clone(),
+            run_dir: run,
             proc_dir: proc.into(),
             files_root: "/".into(),
             shell: "/bin/brush".into(),
@@ -174,6 +188,7 @@ mod tests {
         });
         let env = Env {
             run_dir: "/tmp/run".into(),
+            system_run_dir: "/tmp/system-run".into(),
             proc_dir: "/tmp/proc".into(),
             files_root: "/tmp/files".into(),
             shell: "/bin/sh".into(),
@@ -208,5 +223,16 @@ mod tests {
         assert_eq!(env.rejected(), "clock\n");
         assert_eq!(env.uptime().as_deref(), Some("3661.42 100.00\n"));
         assert_eq!(env.kernel_version(), "Linux version test\n");
+    }
+
+    #[test]
+    fn guest_env_honors_xdg_runtime_dir_while_keeping_system_run_dir() {
+        let env = Env::guest_from(|key| match key {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            _ => None,
+        });
+        assert_eq!(env.run_dir, Path::new("/run/user/1000"));
+        assert_eq!(env.launch_socket(), Path::new("/run/user/1000/launch"));
+        assert_eq!(env.system_run_dir, Path::new("/run/hatos"));
     }
 }

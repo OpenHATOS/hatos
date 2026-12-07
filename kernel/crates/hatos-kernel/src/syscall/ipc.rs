@@ -13,7 +13,7 @@ use alloc::{string::String, sync::Arc, vec, vec::Vec};
 use kernel_core::{
     abi::{
         CMsgHdr, EpollEvent, IoVec, MsgHdr, Timespec, UCred, epoll, errno, eventfd, open_flags,
-        poll, sock,
+        poll, rlimit, sock,
     },
     select::{
         FD_SET_WORDS, PselectSigmaskArg, SelectSets, SelectTimeout, decode_fd_set, encode_fd_set,
@@ -117,6 +117,36 @@ fn get_socket(fd: u64) -> Result<(Arc<OpenFile>, AnySocket), i64> {
     Ok((entry.file, sock))
 }
 
+fn alloc_fd(
+    fds: &Arc<IrqSpinLock<FdTable>>,
+    file: Arc<OpenFile>,
+    cloexec: bool,
+) -> Result<i32, i64> {
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+    fds.lock()
+        .try_insert_from(0, nofile, file, cloexec)
+        .ok_or(-errno::EMFILE)
+}
+
+fn alloc_fd_pair(
+    fds: &Arc<IrqSpinLock<FdTable>>,
+    fa: Arc<OpenFile>,
+    fb: Arc<OpenFile>,
+    cloexec: bool,
+) -> Result<(i32, i32), i64> {
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+    let mut table = fds.lock();
+    let fd0 = table
+        .try_insert_from(0, nofile, fa, cloexec)
+        .ok_or(-errno::EMFILE)?;
+    if let Some(fd1) = table.try_insert_from(0, nofile, fb, cloexec) {
+        Ok((fd0, fd1))
+    } else {
+        let _ = table.close(fd0);
+        Err(-errno::EMFILE)
+    }
+}
+
 pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
     let pipe = Pipe::new();
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
@@ -130,11 +160,9 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    let (rfd, wfd) = {
-        let mut table = fds.lock();
-        let r = table.insert_from(0, read_file, cloexec);
-        let w = table.insert_from(0, write_file, cloexec);
-        (r, w)
+    let (rfd, wfd) = match alloc_fd_pair(&fds, read_file, write_file, cloexec) {
+        Ok(pair) => pair,
+        Err(e) => return e,
     };
     let mut pair = [0u8; 8];
     pair[0..4].copy_from_slice(&rfd.to_le_bytes());
@@ -150,8 +178,11 @@ pub fn sys_pipe2(fds_va: u64, flags: u64) -> i64 {
 
 pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     let kind = raw_type & 0xff;
-    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM {
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
         return -errno::EINVAL;
+    }
+    if domain == sock::AF_INET && kind == sock::SOCK_SEQPACKET {
+        return -errno::EOPNOTSUPP;
     }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
@@ -171,7 +202,7 @@ pub fn sys_socket(domain: u64, raw_type: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
@@ -179,6 +210,9 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
         return -errno::EAFNOSUPPORT;
     }
     let kind = raw_type & 0xff;
+    if kind != sock::SOCK_STREAM && kind != sock::SOCK_DGRAM && kind != sock::SOCK_SEQPACKET {
+        return -errno::EINVAL;
+    }
     let cloexec = (raw_type & sock::SOCK_CLOEXEC) != 0;
     let status = if (raw_type & sock::SOCK_NONBLOCK) != 0 {
         open_flags::O_NONBLOCK
@@ -197,12 +231,9 @@ pub fn sys_socketpair(domain: u64, raw_type: u64, sv_va: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    let (fd0, fd1) = {
-        let mut table = fds.lock();
-        (
-            table.insert_from(0, fa, cloexec),
-            table.insert_from(0, fb, cloexec),
-        )
+    let (fd0, fd1) = match alloc_fd_pair(&fds, fa, fb, cloexec) {
+        Ok(pair) => pair,
+        Err(e) => return e,
     };
     let mut pair = [0u8; 8];
     pair[0..4].copy_from_slice(&fd0.to_le_bytes());
@@ -335,7 +366,7 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 FileObject::UnixSocket(Arc::new(IrqSpinLock::new(peer))),
                 status,
             );
-            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+            alloc_fd(&fds, peer_file, cloexec).map_or_else(|e| e, i64::from)
         }
         AnySocket::Inet(inet) => {
             let (peer, peer_ip, peer_port) = loop {
@@ -359,7 +390,7 @@ pub fn sys_accept4(fd: u64, addr_va: u64, addrlen_va: u64, flags: u64) -> i64 {
                 FileObject::InetSocket(Arc::new(SpinLock::new(peer))),
                 status,
             );
-            i64::from(fds.lock().insert_from(0, peer_file, cloexec))
+            alloc_fd(&fds, peer_file, cloexec).map_or_else(|e| e, i64::from)
         }
     }
 }
@@ -820,6 +851,50 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+pub fn sys_sendmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let mut sent = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let n = sys_sendmsg(fd, slot_va, flags);
+        if n < 0 {
+            return if sent > 0 { sent } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if sent > 0 { sent } else { err };
+        }
+        sent += 1;
+    }
+    sent
+}
+
+pub fn sys_recvmmsg(fd: u64, msgvec_va: u64, vlen: u64, flags: u64, _timeout_va: u64) -> i64 {
+    let count = usize::try_from(vlen).unwrap_or(usize::MAX).min(1024);
+    let wait_for_one = (flags & sock::MSG_WAITFORONE) != 0;
+    let mut recvd = 0i64;
+    for idx in 0..count {
+        let slot_va = msgvec_va.saturating_add((idx * 64) as u64);
+        let iter_flags = if wait_for_one && recvd > 0 {
+            flags | sock::MSG_DONTWAIT
+        } else {
+            flags
+        };
+        let n = sys_recvmsg(fd, slot_va, iter_flags);
+        if n < 0 {
+            return if recvd > 0 { recvd } else { n };
+        }
+        let msg_len = u32::try_from(n).unwrap_or(u32::MAX);
+        if let Err(err) = uaccess::copy_to_user(slot_va.saturating_add(56), &msg_len.to_le_bytes())
+        {
+            return if recvd > 0 { recvd } else { err };
+        }
+        recvd += 1;
+    }
+    recvd
+}
+
 pub fn sys_getsockname(fd: u64, addr_va: u64, addrlen_va: u64) -> i64 {
     let (_, sock) = match get_socket(fd) {
         Ok(v) => v,
@@ -1257,7 +1332,7 @@ pub fn sys_eventfd2(initval: u64, flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_epoll_create1(flags: u64) -> i64 {
@@ -1267,7 +1342,7 @@ pub fn sys_epoll_create1(flags: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
-    i64::from(fds.lock().insert_from(0, file, cloexec))
+    alloc_fd(&fds, file, cloexec).map_or_else(|e| e, i64::from)
 }
 
 pub fn sys_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64 {

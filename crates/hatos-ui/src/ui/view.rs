@@ -443,14 +443,14 @@ fn tile(
     };
     button(
         column![
-            svg(icons::icon(entry.id))
+            svg(icons::icon_for(&entry.id, entry.icon_path.as_deref()))
                 .width(icon_size)
                 .height(icon_size),
-            text(entry.name)
+            text(&entry.name)
                 .size(22.0 * factor)
                 .wrapping(Wrapping::WordOrGlyph)
                 .color(pal.text),
-            text(entry.description)
+            text(&entry.description)
                 .size(14.0 * factor)
                 .wrapping(Wrapping::WordOrGlyph)
                 .color(pal.muted),
@@ -464,7 +464,7 @@ fn tile(
     .width(467)
     .height(tile_height)
     .padding(20)
-    .on_press(Message::Launch(entry.id))
+    .on_press(Message::Launch(entry.id.clone()))
     .style(move |_, status| style::tile(pal, status, selected))
     .into()
 }

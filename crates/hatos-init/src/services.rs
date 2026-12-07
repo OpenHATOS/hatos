@@ -541,6 +541,10 @@ fn start(name: &str, runtime: &mut Runtime) -> io::Result<()> {
         .current_dir("/")
         .env("PATH", "/bin")
         .process_group(0);
+    hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+        std::env::var_os(key)
+    })
+    .apply_to_command(&mut command);
     command.stdin(if service.console {
         Stdio::inherit()
     } else {
@@ -1368,6 +1372,69 @@ mod process_tests {
         manager.tick();
         assert_eq!(manager.units["test.service"].starts, starts);
         assert!(manager.units["test.service"].pid.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn spawned_services_receive_xdg_environment() -> io::Result<()> {
+        let unit = Unit {
+            description: "xdg env check".into(),
+            requires: vec![],
+            after: vec![],
+            conflicts: vec![],
+            service: Some(hatos_service::Service {
+                exec: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf '%s|%s|%s|%s|%s|%s|%s\\n' \"$XDG_RUNTIME_DIR\" \"$XDG_CONFIG_HOME\" \"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\" \"$XDG_CACHE_HOME\" \"$XDG_CONFIG_DIRS\" \"$XDG_DATA_DIRS\"".into(),
+                ],
+                kind: Kind::Oneshot,
+                restart: Restart::No,
+                restart_ms: 1,
+                timeout_start_ms: 5_000,
+                console: false,
+            }),
+        };
+        let dir = tempfile::tempdir()?;
+        let mut manager = Manager::new(BTreeMap::from([("test.service".into(), unit)]), dir.path());
+        manager.activate("test.service", false)?;
+        drive_until(&mut manager, State::Active)?;
+        let page = manager.journal.lock().expect("journal available").page(
+            0,
+            Some("test.service"),
+            CONTROL_PAGE_SIZE,
+        );
+        let expected_dirs =
+            hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+                std::env::var_os(key)
+            });
+        let expected = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            expected_dirs.runtime_dir_or_default(0).display(),
+            expected_dirs.config_home.display(),
+            expected_dirs.data_home.display(),
+            expected_dirs.state_home.display(),
+            expected_dirs.cache_home.display(),
+            expected_dirs
+                .config_dirs
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(":"),
+            expected_dirs
+                .data_dirs
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(":"),
+        );
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.stream == "stdout" && entry.message == expected),
+            "expected {expected} in {:?}",
+            page.entries
+        );
         Ok(())
     }
 }
