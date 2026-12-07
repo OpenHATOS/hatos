@@ -67,6 +67,20 @@ done
 for unit in "$root"/config/units/*; do
     printf 'file /etc/hatos/units/%s %s 644 0 0\n' "$(basename "$unit")" "$unit" >> "$root/build/initramfs.list"
 done
+cat >> "$root/build/initramfs.list" <<LIST
+dir /usr/share 755 0 0
+dir /usr/share/applications 755 0 0
+dir /usr/share/icons 755 0 0
+dir /usr/share/icons/hicolor 755 0 0
+dir /usr/share/icons/hicolor/scalable 755 0 0
+dir /usr/share/icons/hicolor/scalable/apps 755 0 0
+LIST
+for desktop in "$root"/config/applications/*.desktop; do
+    printf 'file /usr/share/applications/%s %s 644 0 0\n' "$(basename "$desktop")" "$desktop" >> "$root/build/initramfs.list"
+done
+for icon in "$root"/crates/hatos-ui/assets/icons/*.svg; do
+    printf 'file /usr/share/icons/hicolor/scalable/apps/hatos-%s %s 644 0 0\n' "$(basename "$icon")" "$icon" >> "$root/build/initramfs.list"
+done
 if [[ -n ${HATOS_JOURNAL_TLS_DIR:-} ]]; then
     tls=$(realpath -e -- "$HATOS_JOURNAL_TLS_DIR")
     cat >> "$root/build/initramfs.list" <<LIST

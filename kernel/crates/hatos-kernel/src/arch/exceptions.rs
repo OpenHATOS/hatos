@@ -114,8 +114,10 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         // Keep peripheral IRQs (e.g. PL011 UART RX) serviced during slow syscalls
         // such as serial console writes or `execve` ELF loading; `RESTORE_TRAP_FRAME`
         // masks IRQs before restoring `ELR_EL1`/`SPSR_EL1`.
+        sched::account_user_time();
         arch::irq_enable();
         syscall::dispatch(frame);
+        sched::account_sys_time();
         sched::deliver_pending_signals(frame);
         let _ = arch::irq_save_disable();
         return;
