@@ -109,6 +109,7 @@ pub mod nr {
     pub const EXIT: u64 = 93;
     pub const EXIT_GROUP: u64 = 94;
     pub const WAITID: u64 = 95;
+    pub const RT_TGSIGQUEUEINFO: u64 = 240;
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
@@ -129,8 +130,12 @@ pub mod nr {
     pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
     pub const SIGALTSTACK: u64 = 132;
+    pub const RT_SIGSUSPEND: u64 = 133;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGPENDING: u64 = 136;
+    pub const RT_SIGTIMEDWAIT: u64 = 137;
+    pub const RT_SIGQUEUEINFO: u64 = 138;
     pub const RT_SIGRETURN: u64 = 139;
     pub const SETPRIORITY: u64 = 140;
     pub const GETPRIORITY: u64 = 141;
@@ -487,6 +492,72 @@ pub mod signal {
     pub const SIGCHLD: u32 = 17;
     pub const SIGURG: u32 = 23;
     pub const SIGWINCH: u32 = 28;
+    pub const SIGRTMIN: u32 = 32;
+    pub const SIGRTMAX: u32 = 64;
+    pub const SI_USER: i32 = 0;
+    pub const SI_QUEUE: i32 = -1;
+    pub const SI_TKILL: i32 = -6;
+}
+
+/// Linux `AArch64` `siginfo_t` (128 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SigInfo {
+    pub si_signo: i32,
+    pub si_errno: i32,
+    pub si_code: i32,
+    pub pad0: i32,
+    pub si_pid: i32,
+    pub si_uid: u32,
+    pub si_value: u64,
+    pub pad: [u8; 96],
+}
+
+impl Default for SigInfo {
+    fn default() -> Self {
+        Self {
+            si_signo: 0,
+            si_errno: 0,
+            si_code: 0,
+            pad0: 0,
+            si_pid: 0,
+            si_uid: 0,
+            si_value: 0,
+            pad: [0; 96],
+        }
+    }
+}
+
+impl SigInfo {
+    /// Construct a `SigInfo` with sender PID/UID and `sigval_t`.
+    #[must_use]
+    pub const fn new(si_signo: i32, si_code: i32, pid: i32, owner_uid: u32, si_value: u64) -> Self {
+        Self {
+            si_signo,
+            si_errno: 0,
+            si_code,
+            pad0: 0,
+            si_pid: pid,
+            si_uid: owner_uid,
+            si_value,
+            pad: [0; 96],
+        }
+    }
+
+    /// Encode as a 128-byte little-endian array matching `siginfo_t`.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[0..4].copy_from_slice(&self.si_signo.to_le_bytes());
+        out[4..8].copy_from_slice(&self.si_errno.to_le_bytes());
+        out[8..12].copy_from_slice(&self.si_code.to_le_bytes());
+        out[12..16].copy_from_slice(&self.pad0.to_le_bytes());
+        out[16..20].copy_from_slice(&self.si_pid.to_le_bytes());
+        out[20..24].copy_from_slice(&self.si_uid.to_le_bytes());
+        out[24..32].copy_from_slice(&self.si_value.to_le_bytes());
+        out[32..128].copy_from_slice(&self.pad);
+        out
+    }
 }
 
 /// Linux `AArch64` `struct epoll_event` (16 bytes; naturally aligned, unlike `x86_64`).
@@ -784,6 +855,10 @@ mod tests {
         assert_eq!(core::mem::size_of::<EpollEvent>(), 16);
         assert_eq!(core::mem::offset_of!(EpollEvent, data), 8);
         assert_eq!(core::mem::size_of::<KernelSigAction>(), 32);
+        assert_eq!(core::mem::size_of::<SigInfo>(), 128);
+        assert_eq!(core::mem::offset_of!(SigInfo, si_pid), 16);
+        assert_eq!(core::mem::offset_of!(SigInfo, si_uid), 20);
+        assert_eq!(core::mem::offset_of!(SigInfo, si_value), 24);
         assert_eq!(core::mem::size_of::<WinSize>(), 8);
         assert_eq!(core::mem::size_of::<Termios>(), 36);
         assert_eq!(core::mem::size_of::<UtsName>(), 390);

@@ -31,7 +31,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel_core::{
-    abi::{KernelSigAction, RLimit64, errno, prio, proc, rlimit, sched_policy, signal},
+    abi::{KernelSigAction, RLimit64, SigInfo, errno, prio, proc, rlimit, sched_policy, signal},
     dtb::MAX_CPUS,
     resource::{CpuAccounting, CpuLimitAction, ResourceLimits},
 };
@@ -68,6 +68,7 @@ pub struct Task {
     pub exe_path: String,
     pub ctty: Option<u32>,
     pub pending_signals: u64,
+    pub sig_queue: kernel_core::sigqueue::SignalQueue,
     /// Kernel-created signal frames awaiting `rt_sigreturn` (see `kernel_core::sigframe`).
     pub sig_frames: kernel_core::sigframe::SigFrameStack,
     pub sig_mask: u64,
@@ -405,6 +406,7 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         exe_path: path.to_string(),
         ctty: None,
         pending_signals: 0,
+        sig_queue: kernel_core::sigqueue::SignalQueue::new(),
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: 0,
@@ -571,6 +573,7 @@ pub fn clone_current(
         exe_path: parent_exe,
         ctty: parent_ctty,
         pending_signals: 0,
+        sig_queue: kernel_core::sigqueue::SignalQueue::new(),
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: parent_mask,
@@ -1001,6 +1004,85 @@ pub fn restore_saved_sigmask() {
     });
 }
 
+/// Return the calling thread's pending, currently blocked signal bitmask (`rt_sigpending`).
+#[must_use]
+pub fn rt_sigpending() -> u64 {
+    with_current(|task| task.pending_signals & task.sig_mask).unwrap_or(0)
+}
+
+/// Dequeue one pending signal matching `wait_mask` (`rt_sigtimedwait`).
+#[must_use]
+pub fn dequeue_pending_signal(wait_mask: u64) -> Option<SigInfo> {
+    with_current_mut(|task| task.sig_queue.dequeue(&mut task.pending_signals, wait_mask)).flatten()
+}
+
+/// Queue a signal with `SigInfo` to a process (`thread_id == None`) or thread (`thread_id == Some(tid)`).
+///
+/// # Errors
+/// Returns `-EINVAL`, `-ESRCH`, `-EPERM`, or `-EAGAIN` when the RT queue is full.
+pub fn queue_siginfo(
+    proc_id: i32,
+    thread_id: Option<i32>,
+    sig: u32,
+    mut info: SigInfo,
+) -> Result<(), i64> {
+    if sig > 64 || proc_id <= 0 || thread_id.is_some_and(|tid| tid <= 0) {
+        return Err(-errno::EINVAL);
+    }
+    let caller_pid = current_pid();
+    let mut sched = SCHEDULER.lock();
+    let (caller_cred, caller_tgid) = sched.tasks.get(&caller_pid).map_or_else(
+        || (kernel_core::cred::Credentials::root(), 0),
+        |t| (t.cred, t.tgid),
+    );
+    let tgid_u32 = proc_id.cast_unsigned();
+    let dest_pid = if let Some(tid) = thread_id {
+        let thread_u32 = tid.cast_unsigned();
+        sched
+            .tasks
+            .get(&thread_u32)
+            .filter(|t| {
+                t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
+            })
+            .map(|t| t.pid)
+    } else if sched.tasks.get(&tgid_u32).is_some_and(|t| {
+        t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
+    }) {
+        Some(tgid_u32)
+    } else {
+        sched
+            .tasks
+            .values()
+            .find(|t| {
+                t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
+            })
+            .map(|t| t.pid)
+    };
+    let Some(dest_pid) = dest_pid else {
+        return Err(-errno::ESRCH);
+    };
+    let mut wake = false;
+    {
+        let task = sched.tasks.get_mut(&dest_pid).ok_or(-errno::ESRCH)?;
+        if !caller_cred.can_signal(&task.cred) {
+            return Err(-errno::EPERM);
+        }
+        kernel_core::sigqueue::validate_sigqueueinfo(info.si_code, task.tgid == caller_tgid)?;
+        if sig > 0 && task.pid != 1 {
+            info.si_signo = sig.cast_signed();
+            task.sig_queue.enqueue(&mut task.pending_signals, info)?;
+            if matches!(task.state, TaskState::Sleeping(_)) {
+                task.state = TaskState::Ready;
+                wake = true;
+            }
+        }
+    }
+    if wake {
+        sched.ready.push_back(dest_pid);
+    }
+    Ok(())
+}
+
 /// Terminate the current task if an unmasked fatal signal with default action is pending.
 pub fn check_pending_signals() {
     let sig = with_current(|task| {
@@ -1023,16 +1105,23 @@ const fn is_default_ignored(sig: u32) -> bool {
 pub fn deliver_pending_signals(frame: &mut TrapFrame) {
     loop {
         let next = with_current_mut(|task| {
-            let sig = if let Some(s) = first_deliverable_signal(task) {
-                s
+            let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
+            let mut deliverable = !task.sig_mask | sigkill_bit;
+            let info = if let Some(si) = task
+                .sig_queue
+                .dequeue(&mut task.pending_signals, deliverable)
+            {
+                si
             } else {
                 kernel_core::select::restore_saved_sigmask(
                     &mut task.sig_mask,
                     &mut task.saved_sigmask,
                 );
-                first_deliverable_signal(task)?
+                deliverable = !task.sig_mask | sigkill_bit;
+                task.sig_queue
+                    .dequeue(&mut task.pending_signals, deliverable)?
             };
-            task.pending_signals &= !(1u64 << (sig - 1));
+            let sig = u32::try_from(info.si_signo).ok()?;
             let mut actions = task.sig_actions.lock();
             let act = actions[(sig - 1) as usize];
             if (act.flags & signal::SA_RESETHAND) != 0 && act.handler >= 2 {
@@ -1050,11 +1139,11 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
             } else {
                 task.sig_mask
             };
-            Some((sig, act, old_mask))
+            Some((sig, info, act, old_mask))
         })
         .flatten();
 
-        let Some((sig, act, old_mask)) = next else {
+        let Some((sig, info, act, old_mask)) = next else {
             return;
         };
         if act.handler == 1 {
@@ -1072,13 +1161,11 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         // Push UserSignalFrame onto the EL0 stack (below a 128-byte margin, 16-byte aligned).
         let frame_size = core::mem::size_of::<UserSignalFrame>() as u64;
         let sp = (frame.sp_el0.saturating_sub(128).saturating_sub(frame_size)) & !0xf;
-        let mut siginfo = [0u8; 128];
-        siginfo[0..4].copy_from_slice(&sig.cast_signed().to_le_bytes());
         let uframe = UserSignalFrame {
             saved_frame: *frame,
             saved_mask: old_mask,
             _pad: 0,
-            siginfo,
+            siginfo: info.to_bytes(),
         };
         if uaccess::write_pod(sp, &uframe).is_err() {
             exit_group(11); // SIGSEGV on bad user signal stack
