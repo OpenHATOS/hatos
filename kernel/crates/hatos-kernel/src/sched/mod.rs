@@ -31,9 +31,13 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel_core::{
-    abi::{KernelSigAction, RLimit64, errno, prio, proc, rlimit, sched_policy, signal},
+    abi::{
+        ITimerSpec, ITimerVal, KernelSigAction, RLimit64, SigEvent, clock_id, errno, itimer, prio,
+        proc, rlimit, sched_policy, signal,
+    },
     dtb::MAX_CPUS,
     resource::{CpuAccounting, CpuLimitAction, ResourceLimits},
+    timer::{ItimerState, PosixTimerTable, TimerNotify},
 };
 
 const KERNEL_STACK_BYTES: usize = 32 * 1024;
@@ -85,6 +89,8 @@ pub struct Task {
     pub nice: i32,
     pub sched_policy: u32,
     pub quantum_left: u8,
+    pub itimers: Arc<IrqSpinLock<ItimerState>>,
+    pub posix_timers: Arc<IrqSpinLock<PosixTimerTable>>,
 }
 
 impl Task {
@@ -118,12 +124,61 @@ impl Scheduler {
     }
 
     fn wake_sleepers(&mut self, now_ns: u64) {
+        self.poll_process_timers(now_ns);
         for task in self.tasks.values_mut() {
             if let TaskState::Sleeping(wake_ns) = task.state
                 && (now_ns >= wake_ns || task_has_interrupting_signal(task))
             {
                 task.state = TaskState::Ready;
                 self.ready.push_back(task.pid);
+            }
+        }
+    }
+
+    fn poll_process_timers(&mut self, mono_ns: u64) {
+        type LeaderTimers = (
+            u32,
+            Arc<IrqSpinLock<ItimerState>>,
+            Arc<IrqSpinLock<PosixTimerTable>>,
+        );
+        let rt_ns = drivers::timer::realtime_ns();
+        let mut group_cpu: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        let mut leaders: Vec<LeaderTimers> = Vec::new();
+        for task in self.tasks.values() {
+            if matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
+                continue;
+            }
+            let entry = group_cpu.entry(task.tgid).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(task.cpu_acct.user_ns);
+            entry.1 = entry.1.saturating_add(task.cpu_acct.sys_ns);
+            if task.pid == task.tgid {
+                leaders.push((task.tgid, task.itimers.clone(), task.posix_timers.clone()));
+            }
+        }
+
+        let mut pending_sigs: Vec<(u32, u32)> = Vec::new();
+        for (tgid, itimers, posix_timers) in leaders {
+            let (user_ns, sys_ns) = group_cpu.get(&tgid).copied().unwrap_or((0, 0));
+            let fired_it =
+                itimers
+                    .lock()
+                    .poll_expired(mono_ns, user_ns, user_ns.saturating_add(sys_ns));
+            for sig in fired_it.into_iter().flatten() {
+                pending_sigs.push((tgid, sig));
+            }
+            posix_timers
+                .lock()
+                .poll_expired(rt_ns, mono_ns, |notify| match notify {
+                    TimerNotify::None => {}
+                    TimerNotify::ProcessSignal(sig) => pending_sigs.push((tgid, sig)),
+                    TimerNotify::ThreadSignal { tid, sig } => pending_sigs.push((tid, sig)),
+                });
+        }
+        for (target_pid, sig) in pending_sigs {
+            if let Some(target) = self.tasks.get_mut(&target_pid)
+                && !matches!(target.state, TaskState::Zombie(_) | TaskState::Dead)
+            {
+                target.pending_signals |= 1u64 << (sig - 1);
             }
         }
     }
@@ -401,6 +456,8 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         nice: 0,
         sched_policy: sched_policy::SCHED_OTHER,
         quantum_left: kernel_core::resource::nice_to_quantum_ticks(0),
+        itimers: Arc::new(IrqSpinLock::new(ItimerState::default())),
+        posix_timers: Arc::new(IrqSpinLock::new(PosixTimerTable::new())),
     });
     sched.tasks.insert(pid, task);
     sched.ready.push_back(pid);
@@ -441,6 +498,8 @@ pub fn clone_current(
         parent_rlimits,
         parent_nice,
         parent_policy,
+        parent_itimers,
+        parent_posix_timers,
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
@@ -463,6 +522,8 @@ pub fn clone_current(
             parent.rlimits.clone(),
             parent.nice,
             parent.sched_policy,
+            parent.itimers.clone(),
+            parent.posix_timers.clone(),
         )
     };
 
@@ -495,6 +556,16 @@ pub fn clone_current(
     } else {
         let copy = *parent_rlimits.lock();
         Arc::new(IrqSpinLock::new(copy))
+    };
+    let child_itimers = if share_vm {
+        parent_itimers
+    } else {
+        Arc::new(IrqSpinLock::new(ItimerState::default()))
+    };
+    let child_posix_timers = if share_vm {
+        parent_posix_timers
+    } else {
+        Arc::new(IrqSpinLock::new(PosixTimerTable::new()))
     };
 
     let mut child_frame = *parent_frame;
@@ -571,6 +642,8 @@ pub fn clone_current(
         nice: parent_nice,
         sched_policy: parent_policy,
         quantum_left: kernel_core::resource::nice_to_quantum_ticks(parent_nice),
+        itimers: child_itimers,
+        posix_timers: child_posix_timers,
     });
     let mut sched = SCHEDULER.lock();
     if share_vm
@@ -617,6 +690,7 @@ pub fn exec_current(
         task.clear_child_tid = 0;
         task.sig_frames.clear();
         task.saved_sigmask = None;
+        task.posix_timers.lock().clear_all();
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {
@@ -1746,4 +1820,97 @@ pub fn setparam(pid: i32, priority: i32) -> Result<(), i64> {
     let policy = getscheduler(pid)?;
     let _ = kernel_core::resource::validate_sched_setscheduler(policy, priority)?;
     Ok(())
+}
+
+fn itimer_now_ns(which: usize) -> Result<u64, i64> {
+    match which {
+        itimer::ITIMER_REAL => Ok(drivers::timer::uptime_ns()),
+        itimer::ITIMER_VIRTUAL => Ok(get_cpu_acct(kernel_core::abi::rusage::RUSAGE_SELF)?.user_ns),
+        itimer::ITIMER_PROF => Ok(get_cpu_acct(kernel_core::abi::rusage::RUSAGE_SELF)?.total_ns()),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// `getitimer(which)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn getitimer(which: usize) -> Result<ITimerVal, i64> {
+    let now_ns = itimer_now_ns(which)?;
+    let timers = with_current(|t| t.itimers.clone()).ok_or(-errno::ESRCH)?;
+    let val = timers.lock().get(which, now_ns)?;
+    Ok(val)
+}
+
+/// `setitimer(which, new_val)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn setitimer(which: usize, new_val: ITimerVal) -> Result<ITimerVal, i64> {
+    let now_ns = itimer_now_ns(which)?;
+    let timers = with_current(|t| t.itimers.clone()).ok_or(-errno::ESRCH)?;
+    let prev = timers.lock().set(which, new_val, now_ns)?;
+    Ok(prev)
+}
+
+fn posix_clock_now(clock: u64) -> u64 {
+    if clock == clock_id::CLOCK_REALTIME {
+        drivers::timer::realtime_ns()
+    } else {
+        drivers::timer::uptime_ns()
+    }
+}
+
+/// `timer_create(clockid, sevp)`.
+///
+/// # Errors
+/// Returns `-EINVAL`, `-EAGAIN`, or `-ESRCH`.
+pub fn timer_create(clock: u64, ev: Option<SigEvent>) -> Result<i32, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let id = table.lock().create(clock, ev)?;
+    Ok(id)
+}
+
+/// `timer_settime(timer_id, flags, new_spec)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_settime(timer_id: i32, flags: u64, new_spec: ITimerSpec) -> Result<ITimerSpec, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let mut guard = table.lock();
+    let clock = guard.clock_of(timer_id)?;
+    let now_ns = posix_clock_now(clock);
+    guard.settime(timer_id, flags, new_spec, now_ns)
+}
+
+/// `timer_gettime(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_gettime(timer_id: i32) -> Result<ITimerSpec, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let guard = table.lock();
+    let clock = guard.clock_of(timer_id)?;
+    let now_ns = posix_clock_now(clock);
+    guard.gettime(timer_id, now_ns)
+}
+
+/// `timer_getoverrun(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_getoverrun(timer_id: i32) -> Result<i32, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let guard = table.lock();
+    guard.getoverrun(timer_id)
+}
+
+/// `timer_delete(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_delete(timer_id: i32) -> Result<(), i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let mut guard = table.lock();
+    guard.delete(timer_id)
 }
