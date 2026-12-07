@@ -2,13 +2,16 @@
 
 mod fs;
 mod ipc;
+mod resource;
 
 use crate::{
     arch::{self, exceptions::TrapFrame, uaccess},
     drivers, kprintln, sched,
 };
 use alloc::vec;
-use kernel_core::abi::{KernelSigAction, RLimit64, Timespec, UtsName, errno, map_flags, nr, proc};
+use kernel_core::abi::{
+    KernelSigAction, Timespec, UtsName, clock_id, errno, map_flags, nr, proc, rlimit,
+};
 
 /// Dispatch an `AArch64` Linux syscall invoked from EL0, writing the return value into `frame.regs[0]`.
 #[expect(
@@ -131,8 +134,19 @@ pub fn dispatch(frame: &mut TrapFrame) {
             sched::yield_now();
             0
         }
+        nr::SCHED_SETPARAM => resource::sys_sched_setparam(args[0], args[1]),
+        nr::SCHED_SETSCHEDULER => resource::sys_sched_setscheduler(args[0], args[1], args[2]),
+        nr::SCHED_GETSCHEDULER => resource::sys_sched_getscheduler(args[0]),
+        nr::SCHED_GETPARAM => resource::sys_sched_getparam(args[0], args[1]),
         nr::SCHED_GETAFFINITY => sys_sched_getaffinity(args[1], args[2]),
-        nr::PRLIMIT64 => sys_prlimit64(args[1], args[3]),
+        nr::SCHED_GET_PRIORITY_MAX => resource::sys_sched_get_priority_max(args[0]),
+        nr::SCHED_GET_PRIORITY_MIN => resource::sys_sched_get_priority_min(args[0]),
+        nr::SCHED_RR_GET_INTERVAL => resource::sys_sched_rr_get_interval(args[0], args[1]),
+        nr::SETPRIORITY => resource::sys_setpriority(args[0], args[1], args[2]),
+        nr::GETPRIORITY => resource::sys_getpriority(args[0], args[1]),
+        nr::TIMES => resource::sys_times(args[0]),
+        nr::GETRUSAGE => resource::sys_getrusage(args[0], args[1]),
+        nr::PRLIMIT64 => resource::sys_prlimit64(args[0], args[1], args[2], args[3]),
         nr::GETRANDOM => sys_getrandom(args[0], args[1], args[2]),
         nr::UMASK => sched::set_umask(args[0]),
         nr::SYNC => {
@@ -203,21 +217,48 @@ pub fn dispatch(frame: &mut TrapFrame) {
     frame.regs[0] = ret.cast_unsigned();
 }
 
+fn within_rlimit_as(vm: &crate::mm::vm::VmSpace, growth_bytes: u64) -> bool {
+    let limit = sched::current_rlimit(rlimit::RLIMIT_AS).rlim_cur;
+    if limit == rlimit::RLIM_INFINITY {
+        return true;
+    }
+    let current_bytes = (vm.mapped_page_count() as u64).saturating_mul(4096);
+    current_bytes.saturating_add(growth_bytes) <= limit
+}
+
 fn sys_brk(addr: u64) -> i64 {
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.lock().set_brk(addr).cast_signed()
+    let mut vm_guard = vm.lock();
+    let cur = vm_guard.set_brk(0);
+    if addr > cur {
+        let aligned_new = addr.checked_next_multiple_of(4096).unwrap_or(addr);
+        if !within_rlimit_as(&vm_guard, aligned_new.saturating_sub(cur)) {
+            return cur.cast_signed();
+        }
+    }
+    vm_guard.set_brk(addr).cast_signed()
 }
 
 fn sys_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> i64 {
+    if let Err(e) = kernel_core::pmap::validate_mmap_stack_flags(flags) {
+        return e;
+    }
     let fixed = (flags & map_flags::FIXED) != 0;
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
     if (flags & map_flags::ANONYMOUS) != 0 {
-        return vm
-            .lock()
+        let mut vm_guard = vm.lock();
+        let aligned_len = len
+            .max(1)
+            .checked_next_multiple_of(4096)
+            .unwrap_or(u64::MAX);
+        if !fixed && !within_rlimit_as(&vm_guard, aligned_len) {
+            return -errno::ENOMEM;
+        }
+        return vm_guard
             .mmap_anon(addr, len, prot, fixed)
             .map_or(-errno::ENOMEM, u64::cast_signed);
     }
@@ -263,7 +304,11 @@ fn sys_mremap(old_addr: u64, old_size: u64, new_size: u64, flags: u64, new_addr:
     let Some(vm) = sched::current_vm() else {
         return -errno::ENOMEM;
     };
-    vm.lock()
+    let mut vm_guard = vm.lock();
+    if new_size > old_size && !within_rlimit_as(&vm_guard, new_size.saturating_sub(old_size)) {
+        return -errno::ENOMEM;
+    }
+    vm_guard
         .mremap(old_addr, old_size, new_size, flags, new_addr)
         .map_or_else(|e| e, u64::cast_signed)
 }
@@ -630,27 +675,6 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout_va: u64) -> i64 {
     }
 }
 
-fn sys_prlimit64(resource: u64, old_limit_va: u64) -> i64 {
-    if old_limit_va == 0 {
-        return 0;
-    }
-    let limit = match resource {
-        3 => RLimit64 {
-            rlim_cur: 256 * 1024,
-            rlim_max: 8 * 1024 * 1024,
-        },
-        7 => RLimit64 {
-            rlim_cur: 1024,
-            rlim_max: 4096,
-        },
-        _ => RLimit64 {
-            rlim_cur: u64::MAX,
-            rlim_max: u64::MAX,
-        },
-    };
-    uaccess::write_pod(old_limit_va, &limit).map_or_else(|e| e, |()| 0)
-}
-
 fn sys_sched_getaffinity(cpusetsize: u64, mask_va: u64) -> i64 {
     if usize::try_from(cpusetsize).unwrap_or(0) < 8 {
         return -errno::EINVAL;
@@ -679,11 +703,12 @@ fn sys_clock_settime(clock_id: u64, tp_va: u64) -> i64 {
     0
 }
 
-fn sys_clock_gettime(clock_id: u64, tp_va: u64) -> i64 {
-    let ns = if clock_id == 0 {
-        drivers::timer::realtime_ns()
-    } else {
-        drivers::timer::uptime_ns()
+fn sys_clock_gettime(clock_id_val: u64, tp_va: u64) -> i64 {
+    let ns = match clock_id_val {
+        clock_id::CLOCK_REALTIME | clock_id::CLOCK_REALTIME_COARSE => drivers::timer::realtime_ns(),
+        clock_id::CLOCK_PROCESS_CPUTIME_ID => sched::process_cputime_ns(),
+        clock_id::CLOCK_THREAD_CPUTIME_ID => sched::thread_cputime_ns(),
+        _ => drivers::timer::uptime_ns(),
     };
     let ts = Timespec {
         tv_sec: (ns / 1_000_000_000).cast_signed(),

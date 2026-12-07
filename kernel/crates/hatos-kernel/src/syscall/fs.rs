@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::{string::String, vec};
 use kernel_core::{
-    abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags},
+    abi::{IoVec, Termios, WinSize, errno, fcntl, open_flags, proc, rlimit},
     periph,
 };
 
@@ -114,6 +114,15 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
     }
 }
 
+fn check_fsize(end_offset: u64) -> Result<(), i64> {
+    let limit = sched::current_rlimit(rlimit::RLIMIT_FSIZE).rlim_cur;
+    if limit != rlimit::RLIM_INFINITY && end_offset > limit {
+        sched::queue_signal_current(proc::SIGXFSZ);
+        return Err(-errno::EFBIG);
+    }
+    Ok(())
+}
+
 pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -125,6 +134,12 @@ pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
         return -errno::EBADF;
     };
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
+    if len > 0
+        && let Some(off) = vfs::regular_write_offset(&entry.file)
+        && let Err(e) = check_fsize((off as u64).saturating_add(len as u64))
+    {
+        return e;
+    }
     let mut kbuf = vec![0u8; len];
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
@@ -216,6 +231,12 @@ pub fn sys_pread64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
         return -errno::EINVAL;
     };
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
+    if len > 0
+        && vfs::regular_write_offset(&entry.file).is_some()
+        && let Err(e) = check_fsize(offset.saturating_add(len as u64))
+    {
+        return e;
+    }
     let mut kbuf = vec![0u8; len];
     match vfs::pread_file(&entry.file, off, &mut kbuf) {
         Ok(n) => uaccess::copy_to_user(buf_va, &kbuf[..n])
@@ -238,6 +259,12 @@ pub fn sys_pwrite64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
         return -errno::EINVAL;
     };
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
+    if len > 0
+        && vfs::regular_write_offset(&entry.file).is_some()
+        && let Err(e) = check_fsize(offset.saturating_add(len as u64))
+    {
+        return e;
+    }
     let mut kbuf = vec![0u8; len];
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
@@ -380,6 +407,11 @@ pub fn sys_ftruncate(fd: u64, length: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd_i32) else {
         return -errno::EBADF;
     };
+    if vfs::regular_write_offset(&entry.file).is_some()
+        && let Err(e) = check_fsize(length)
+    {
+        return e;
+    }
     vfs::ftruncate_file(&entry.file, len).map_or_else(|e| e, |()| 0)
 }
 
@@ -671,11 +703,14 @@ pub fn sys_dup(oldfd: u64) -> i64 {
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
     };
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
     let mut table = fds.lock();
     let Some(entry) = table.get(old) else {
         return -errno::EBADF;
     };
-    i64::from(table.insert_from(0, entry.file, false))
+    table
+        .try_insert_from(0, nofile, entry.file, false)
+        .map_or(-errno::EMFILE, i64::from)
 }
 
 pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
@@ -684,6 +719,10 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
     };
     if old == new {
         return -errno::EINVAL;
+    }
+    let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+    if new < 0 || u64::from(new.cast_unsigned()) >= nofile {
+        return -errno::EBADF;
     }
     let Some(fds) = sched::current_fds() else {
         return -errno::EBADF;
@@ -713,9 +752,15 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
     };
     match cmd {
         fcntl::F_DUPFD | fcntl::F_DUPFD_CLOEXEC => {
+            let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+            if arg >= nofile {
+                return -errno::EINVAL;
+            }
             let min = i32::try_from(arg).unwrap_or(0);
             let cloexec = cmd == fcntl::F_DUPFD_CLOEXEC;
-            i64::from(table.insert_from(min, entry.file, cloexec))
+            table
+                .try_insert_from(min, nofile, entry.file, cloexec)
+                .map_or(-errno::EMFILE, i64::from)
         }
         fcntl::F_GETFD => i64::from(u32::from(entry.cloexec)),
         fcntl::F_SETFD => {

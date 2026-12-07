@@ -20,6 +20,10 @@ pub const CAP_NET_ADMIN: u64 = 1 << 12;
 pub const CAP_SYS_ADMIN: u64 = 1 << 21;
 /// Capability bit: reboot/halt the system (`CAP_SYS_BOOT`).
 pub const CAP_SYS_BOOT: u64 = 1 << 22;
+/// Capability bit: alter process priority/nice and scheduling policies (`CAP_SYS_NICE`).
+pub const CAP_SYS_NICE: u64 = 1 << 23;
+/// Capability bit: override or raise hard resource limits (`CAP_SYS_RESOURCE`).
+pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
 /// Full capability mask granted to root (`UID = 0`).
 pub const ALL_CAPS: u64 = (1u64 << 41) - 1;
 

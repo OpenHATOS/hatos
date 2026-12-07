@@ -22,7 +22,12 @@ fn retry_user_abort(frame: &TrapFrame, execute: bool) -> Result<bool, i64> {
     {
         return Ok(false);
     }
-    sched::handle_user_fault(frame.far_el1, !execute && esr & (1 << 6) != 0, execute)
+    sched::handle_user_fault(
+        frame.far_el1,
+        !execute && esr & (1 << 6) != 0,
+        execute,
+        frame.sp_el0,
+    )
 }
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
@@ -114,8 +119,10 @@ extern "C" fn handle_el0_sync(frame: &mut TrapFrame) {
         // Keep peripheral IRQs (e.g. PL011 UART RX) serviced during slow syscalls
         // such as serial console writes or `execve` ELF loading; `RESTORE_TRAP_FRAME`
         // masks IRQs before restoring `ELR_EL1`/`SPSR_EL1`.
+        sched::account_user_time();
         arch::irq_enable();
         syscall::dispatch(frame);
+        sched::account_sys_time();
         sched::deliver_pending_signals(frame);
         let _ = arch::irq_save_disable();
         return;
