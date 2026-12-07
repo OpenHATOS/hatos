@@ -108,6 +108,7 @@ backlog campaigns and one-issue-at-a-time work.
 - Run that same full local CI-equivalent test suite before pushing to GitHub.
   If no code has changed since the last passing local test run, do not rerun it
   before pushing.
+- Local tests and pre-push checks must run without sudo or privileged devices.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
 - Commit completed changes once the relevant checks establish that the project

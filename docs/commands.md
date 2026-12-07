@@ -28,7 +28,7 @@ Run these from the repository root. The [justfile](../justfile) is authoritative
 | `just imager-publish-rpm` | No (uses built RPM) | Mirrors, signs (`kudzu-fedora`), and atomically publishes the RPM to `https://rpm.kerryhatcher.com` (supports `--dry-run`) |
 | `just check-imager-packaging` | Yes (release) | Validates `.desktop`, AppStream `.metainfo.xml`, Polkit/WiX/Info.plist XML, builds `.deb`, and stages AppImage/Flatpak payloads |
 | `hatos-image recover-card --device DEVICE --image IMAGE --token TOKEN` | No | Verifies and records an interrupted first flash using its original attachment token |
-| `just sd-flash-selftest` | Yes (fixture) | Runs the guarded flash and full verification on a disposable loop device in CI |
+| `just sd-flash-selftest` | No | Runs unprivileged guarded-flash logic tests using regular-file fixtures |
 | `just sd-fsck-check` | No | Checks the data partition without writing |
 | `just sd-fsck` / `just sd-fsck-rollback` | No | Repairs the data filesystem offline or restores the preceding repair image until a later build or reset retires it |
 | `just sd-reset` | Yes | Recreates the image and discards its saved data |

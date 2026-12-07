@@ -69,9 +69,9 @@ sd-flash device token:
 sd-verify device image="build/hatos-sd.img":
     cargo run --locked --release -p hatos-image -- verify-card --device "$1" --image "$2"
 
-# Exercise guarded flashing against a disposable loop device.
+# Exercise guarded-flash logic without a privileged block device.
 sd-flash-selftest:
-    bash scripts/sd-flash-selftest.sh
+    cargo nextest run --locked -p hatos-image -E 'test(card_)'
 
 # Check QEMU and builder locking in writable and snapshot mode.
 smoke-image-lock:

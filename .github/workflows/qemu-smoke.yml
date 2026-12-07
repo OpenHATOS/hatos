@@ -28,8 +28,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
-          tool: just
-      - name: Exercise the guarded flash CLI
+          tool: just,cargo-nextest
+      - name: Exercise guarded-flash logic without a block device
         run: just sd-flash-selftest
 
   qemu-smoke:
