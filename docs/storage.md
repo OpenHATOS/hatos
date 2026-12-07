@@ -154,7 +154,9 @@ has not been tried. The expected route, which no card has run yet, is file level
 1. Before reflashing, copy `/home`, `/var`, `/usr/local` and `/etc/local` off
    the running card over SSH (this includes `/etc/local/ssh`, the SSH host
    identity and authorized keys).
-2. Provision the `ab1` card, boot it, and copy the files back over SSH.
+2. Provision the `ab1` card, boot it, and copy the files back over SSH. Keep
+   the new card's provisioned `/etc/local/update` verification files when
+   restoring `/etc/local`.
 
 What is tested is the other direction of preservation: rebuilding an `ab1`
 image file keeps its p4 and its valid environment pair, as the single layout

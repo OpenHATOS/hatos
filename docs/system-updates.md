@@ -42,7 +42,8 @@ described in [Plan, flash and verify](storage.md#plan-flash-and-verify). Flash
 and verify need raw device access. Flash also needs permission to refresh
 the partition table. Keep the old card for recovery. Provision the
 device's [persistent SSH credentials](networking-ssh.md#rust-ssh-server-and-keys)
-before staging a public release, and copy user data to the new card separately.
+before staging a public release. To migrate an existing installation, follow
+the [data restore procedure](storage.md#restore-existing-data-onto-an-ab-card).
 
 Connect wired Ethernet and confirm the Pi has a DHCP address, gateway and DNS
 server in `/proc/net/ip`. The Pi needs an accurate UTC clock for HTTPS
