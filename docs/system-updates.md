@@ -113,6 +113,51 @@ signed JSON payload as a string. Its signature covers a fixed context for the
 demo channel, `rpi3b` and `ab1`, followed by the payload. The payload binds the
 version, generation, encoded length and SHA-256, and expiration.
 
+## Manage release signing keys
+
+Keep the offline root key and delegated release signing key on a controlled
+signing machine. Transfer the slot image and matching kernel from the build
+machine to the signer. Transfer only the signed bundle, channel and trust
+policy to the publisher. Give the publisher a bucket-scoped R2 credential.
+
+Use `hatos-image release keygen` on the signing machine to generate separate
+root and release keypairs. Sign the initial delegation with the offline root.
+Use an epoch of 1 on a new deployment, and set expiration to UTC seconds.
+
+```sh
+hatos-image release trust-policy --key root.key --release-key release.pub \
+  --epoch 1 --expires-unix UNIX_SECONDS --out trust.json
+```
+
+For a new managed card, set `HATOS_UPDATE_ROOT_KEY` to the offline root's
+public key when building the `ab1` image. The image builder writes it to
+`/etc/local/update/root.pub` when creating or resetting p4. Leave
+`HATOS_UPDATE_KEY` unset. On existing managed devices, verify the provisioned
+root key through a trusted local provisioning path. Install the signed
+policy with `hatosctl update trust trust.json`. Both system slots should
+support managed trust before deployment. Managed cards use the delegated
+key for both network and local staging.
+
+Set the current UTC clock before installing or using a trust policy. On a
+Pi without a real-time clock or time synchronization, set UTC on each boot
+from the trusted operator's clock. Do this within the watchdog window before
+confirming a trial, or supply a fresh `hatos.clock_unix` boot argument.
+
+To rotate, issue a policy with the new release public key and increment its
+epoch. Send the policy over the operator's authenticated connection and apply
+it to the managed devices before switching their release channel to the new
+signer. To suspend staging, trial and confirmation, issue a higher-epoch
+policy with `--revoke` in place of `--release-key`. Restore service with
+another higher-epoch delegation. Renew expiring policies before their expiration.
+
+The device saves the policy on shared storage. Release generation continues
+to increase across rotations. A stage started under a previous key must be
+restaged if the key rotates before trial or confirmation. Replacing the
+offline root itself uses trusted provisioning. Keep a verified copy of the
+latest policy when restoring shared data. When migrating a development card,
+remove its legacy `trusted.pub` after the offline root has been provisioned
+and verified.
+
 ## Boot and storage design
 
 On the Pi 3 B, `hatos-boot` and the board firmware live on the FAT boot
@@ -205,8 +250,7 @@ leaves no release under its final name.
 
 `stage` order: verify the header and signature; for a named file, read the whole
 bundle once and check length and digest before any device is touched; take the
-lock (`/run/hatos-update.lock`, an exclusively created file holding the
-owner PID, with a separate acquisition lock); choose the slot that is neither the
+lock (`/run/hatos-update.lock`, an exclusively created symlink naming the owner PID); choose the slot that is neither the
 running nor the confirmed slot (refused if an unconfirmed trial is running);
 check `slot size >= max(min_slot_size, slot_image_len)`; clear
 `hatos_trial_slot`, `hatos_trial_left` and `hatos_staged_digest` in the boot
@@ -274,7 +318,7 @@ torn write; a tear in the zero tail is indistinguishable from a complete one.
   HTTP retries use a temporary file on the data partition to resume an
   interrupted response.
 - Bootloader and FAT updates use card provisioning or serial recovery.
-  Key rotation and revocation are tracked in [#191](https://github.com/OpenHATOS/hatos/issues/191).
+  The operator applies offline-root policies over a trusted connection.
 - Shared user data persists across both slots. A system rollback requires
   application data to remain compatible with the older release.
 
@@ -298,16 +342,7 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 ## Acceptance checks
 
 A spare Pi 3 B bench card passed `verify-card --full` on December 7, 2026.
-The physical Pi booted the spare into slot A and verified the signed generation
-5 channel over Ethernet. An initial fetch timed out before staging. A follow-up
-measurement received 42,139,261 of 94,655,035 bytes in the first 120-second
-attempt and 71,007,869 bytes by the second. A third request resumed the
-download, verified the release and staged slot B. The client now adds time
-based on the signed bundle size, budgeting for 256 KiB/s with a two-minute
-allowance per attempt. It reports bytes received when an attempt fails.
-The revised client downloaded and verified all 94,655,035 bytes on the Pi
-without retrying.
-Physical trial acceptance is tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
+Physical boot and trial acceptance are tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
 
 - Use host fixtures for interrupted transfers, corrupt or wrong-board bundles,
   torn boot records, confirmation with a failed required service, and rollback

@@ -123,12 +123,18 @@ def build_image(kernel, image, fd, reset=False, pi=False):
         # The slots carry the kernel as /boot/Image; p1 holds only firmware and hatos-boot.
         boot_files = [("generation", directory / "generation")]
         args.extend(("--layout", "ab1", "--slot-kernel", str(binary)))
-        key = update_key()
-        if key is not None:
-            args.extend(("--update-key", str(key)))
+        root_key = os.environ.get("HATOS_UPDATE_ROOT_KEY")
+        if root_key:
+            if os.environ.get("HATOS_UPDATE_KEY"):
+                raise ValueError("Set only one of HATOS_UPDATE_ROOT_KEY and HATOS_UPDATE_KEY")
+            args.extend(("--update-root-key", root_key))
         else:
-            print("HATOS SD: no update key (set HATOS_UPDATE_KEY or create build/update-keys/update.pub); "
-                  "the card will not verify signed releases")
+            key = update_key()
+            if key is not None:
+                args.extend(("--update-key", str(key)))
+            else:
+                print("HATOS SD: no update key; set HATOS_UPDATE_ROOT_KEY for managed cards "
+                      "or HATOS_UPDATE_KEY for demo cards")
         run_build(("just", "build-boot"), fd)
     if boot_dir is not None:
         if pi_variant == "uartboot":

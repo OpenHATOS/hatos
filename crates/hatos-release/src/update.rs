@@ -51,6 +51,20 @@ pub trait Host {
     /// # Errors
     /// Another update is running, or the lock file cannot be used.
     fn lock(&mut self) -> io::Result<Box<dyn Any>>;
+    /// Recheck the release key under the update lock before writing a slot.
+    ///
+    /// # Errors
+    /// The release key has rotated, expired or been revoked.
+    fn recheck_release_key(&mut self, _expected: &VerifyingKey) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Recheck the key recorded for the staged slot before trial or confirmation.
+    ///
+    /// # Errors
+    /// The staged release is no longer authorized.
+    fn recheck_staged_key(&mut self, _expected: Option<&str>) -> Result<(), Error> {
+        Ok(())
+    }
     /// Required units that have not reached the active state.
     ///
     /// # Errors
@@ -183,6 +197,7 @@ fn stage_inner(
     let bundle = VerifiedBundle::open(input, trusted)?;
     let manifest = bundle.manifest().clone();
     let _lock = host.lock()?;
+    host.recheck_release_key(trusted)?;
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
 
@@ -259,6 +274,8 @@ fn stage_inner(
         ));
     }
 
+    boot.env
+        .set(state::KEY_STAGED_KEY, &hex::encode(&trusted.to_bytes()))?;
     state::finish_stage(&mut boot.env, &hex::encode(&digest))?;
     state::record_generation(&mut boot.env, target, manifest.generation)?;
     boot.save(&mut *env_dev)?;
@@ -276,6 +293,7 @@ pub fn trial(host: &mut dyn Host) -> Result<Slot, Error> {
     let _lock = host.lock()?;
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
+    host.recheck_staged_key(boot.env.get(state::KEY_STAGED_KEY))?;
     let mut planned = boot.env.clone();
     let target = state::begin_trial(&mut planned, running)?;
     if !slot_has_ext4(host, target) {
@@ -298,6 +316,7 @@ pub fn confirm(host: &mut dyn Host) -> Result<Slot, Error> {
     let _lock = host.lock()?;
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
+    host.recheck_staged_key(boot.env.get(state::KEY_STAGED_KEY))?;
     let mut planned = boot.env.clone();
     state::confirm(&mut planned, running)?;
     let unready = host.unready_units()?;

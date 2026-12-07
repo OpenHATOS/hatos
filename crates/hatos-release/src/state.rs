@@ -18,6 +18,8 @@ pub const KEY_TRIAL_SLOT: &str = "hatos_trial_slot";
 pub const KEY_TRIAL_LEFT: &str = "hatos_trial_left";
 /// Hex SHA-256 of the staged slot image.
 pub const KEY_STAGED: &str = "hatos_staged_digest";
+/// Signing key that verified the staged slot, encoded in lowercase hex.
+pub const KEY_STAGED_KEY: &str = "hatos_staged_key";
 /// Result of the last trial.
 pub const KEY_LAST_TRIAL: &str = "hatos_last_trial";
 
@@ -186,6 +188,7 @@ pub fn begin_stage(env: &mut EnvStore, running: Slot) -> Result<Slot, Error> {
     }
     clear_trial(env);
     env.unset(KEY_STAGED);
+    env.unset(KEY_STAGED_KEY);
     env.unset(KEY_PREVIOUS_CONFIRMED);
     Ok(target)
 }
@@ -308,6 +311,7 @@ pub fn confirm(env: &mut EnvStore, running: Slot) -> Result<(), Error> {
     remember_generation(env, floor)?;
     clear_trial(env);
     env.unset(KEY_STAGED);
+    env.unset(KEY_STAGED_KEY);
     set(env, KEY_LAST_TRIAL, &format!("ok:{running}"))?;
     Ok(())
 }
@@ -342,6 +346,7 @@ pub fn rollback(env: &mut EnvStore, running: Slot, other_valid: bool) -> Result<
     };
     clear_trial(env);
     env.unset(KEY_STAGED);
+    env.unset(KEY_STAGED_KEY);
     set(env, KEY_LAST_TRIAL, &format!("rolledback:{}", view.running))?;
     Ok(next)
 }

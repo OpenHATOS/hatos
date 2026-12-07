@@ -1,13 +1,12 @@
 //! Signed repository metadata for operator-triggered network updates.
 
-use crate::{Error, SigningKey, VerifyingKey, hex};
-use ed25519_dalek::{Signature, Signer};
+use crate::{Error, SigningKey, VerifyingKey, hex, signed_json};
 use serde::{Deserialize, Serialize};
 
 /// Canonical board and layout path for the first OTA channel.
 pub const CHANNEL_PATH: &str = "/channels/demo/rpi3b/ab1.json";
 /// Limit on the complete signed metadata document.
-pub const MAX_METADATA: u64 = 16 * 1024;
+pub const MAX_METADATA: u64 = signed_json::MAX_METADATA;
 /// Upper bound on the encoded download, including framing, for a 4 GiB slot.
 pub const MAX_BUNDLE: u64 = 5 * 1024 * 1024 * 1024;
 const CONTEXT: &[u8] = b"HATOS-OTA-DEMO-RPI3B-AB1-v1\0";
@@ -21,17 +20,6 @@ pub struct Channel {
     pub bundle_len: u64,
     pub bundle_sha256: String,
     pub expires_unix: u64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Envelope {
-    payload: String,
-    signature: String,
-}
-
-fn message(payload: &str) -> Vec<u8> {
-    [CONTEXT, payload.as_bytes()].concat()
 }
 
 impl Channel {
@@ -74,11 +62,7 @@ impl Channel {
     /// The metadata is invalid or serialization fails.
     pub fn sign(&self, key: &SigningKey, now: u64) -> Result<Vec<u8>, Error> {
         self.validate(now)?;
-        let payload = serde_json::to_string(self).map_err(std::io::Error::other)?;
-        let signature = hex::encode(&key.sign(&message(&payload)).to_bytes());
-        serde_json::to_vec(&Envelope { payload, signature })
-            .map_err(std::io::Error::other)
-            .map_err(Error::from)
+        signed_json::sign(CONTEXT, self, key)
     }
 
     /// Verify the envelope with the provisioned release key before using the metadata.
@@ -86,21 +70,7 @@ impl Channel {
     /// # Errors
     /// The metadata is oversized, invalid, expired, or has an invalid signature.
     pub fn verify(document: &[u8], key: &VerifyingKey, now: u64) -> Result<Self, Error> {
-        if document.len() as u64 > MAX_METADATA {
-            return Err(Error::Refused(
-                "update channel metadata is too large".into(),
-            ));
-        }
-        let envelope: Envelope = serde_json::from_slice(document).map_err(std::io::Error::other)?;
-        let signature = hex::decode_array::<64>(&envelope.signature)
-            .ok_or_else(|| Error::Refused("invalid channel signature encoding".into()))?;
-        key.verify_strict(
-            &message(&envelope.payload),
-            &Signature::from_bytes(&signature),
-        )
-        .map_err(|_| Error::Refused("invalid update channel signature".into()))?;
-        let channel: Self =
-            serde_json::from_str(&envelope.payload).map_err(std::io::Error::other)?;
+        let channel: Self = signed_json::verify(CONTEXT, document, key)?;
         channel.validate(now)?;
         Ok(channel)
     }

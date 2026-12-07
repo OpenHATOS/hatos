@@ -970,6 +970,8 @@ pub struct BuildArgs {
     /// `ab1`: the update verification key, stored at
     /// `/etc/local/update/trusted.pub` (in the data partition) on a create or reset.
     pub update_key: Option<PathBuf>,
+    /// `ab1`: offline root verification key, stored as `/etc/local/update/root.pub`.
+    pub update_root_key: Option<PathBuf>,
 }
 
 impl BuildArgs {
@@ -986,6 +988,7 @@ impl BuildArgs {
             layout: LayoutKind::Single,
             slot_kernel: None,
             update_key: None,
+            update_root_key: None,
         }
     }
 }
@@ -1023,7 +1026,7 @@ fn slot_entries(mut entries: Vec<Entry>, kernel: &Path) -> io::Result<Vec<Entry>
 }
 
 /// HATOS (ab1): the data entries plus the key file and the directories above it.
-fn data_entries_with_key(mut entries: Vec<Entry>, key: &Path) -> Vec<Entry> {
+fn data_entries_with_key(mut entries: Vec<Entry>, key: &Path, name: &str) -> Vec<Entry> {
     let mut dir = PathBuf::new();
     for part in KEY_DIR.split('/') {
         dir.push(part);
@@ -1038,7 +1041,7 @@ fn data_entries_with_key(mut entries: Vec<Entry>, key: &Path) -> Vec<Entry> {
         }
     }
     entries.push(Entry {
-        path: Path::new(KEY_DIR).join("trusted.pub"),
+        path: Path::new(KEY_DIR).join(name),
         kind: EntryKind::File(key.to_path_buf()),
         mode: 0o644,
         uid: 0,
@@ -1051,8 +1054,13 @@ fn data_entries_with_key(mut entries: Vec<Entry>, key: &Path) -> Vec<Entry> {
 fn check_layout_args(args: &BuildArgs) -> io::Result<()> {
     match args.layout {
         LayoutKind::Single => {
-            if args.slot_kernel.is_some() || args.update_key.is_some() {
-                return Err(invalid("--slot-kernel and --update-key need --layout ab1"));
+            if args.slot_kernel.is_some()
+                || args.update_key.is_some()
+                || args.update_root_key.is_some()
+            {
+                return Err(invalid(
+                    "--slot-kernel, --update-key and --update-root-key need --layout ab1",
+                ));
             }
         }
         LayoutKind::Ab1 => {
@@ -1060,6 +1068,16 @@ fn check_layout_args(args: &BuildArgs) -> io::Result<()> {
                 invalid("--layout ab1 needs --slot-kernel PATH (the /boot/Image of both slots)")
             })?;
             check_regular(kernel, "--slot-kernel", 1)?;
+            if let Some(root) = &args.update_root_key {
+                if args.update_key.is_some() {
+                    return Err(invalid(
+                        "--update-root-key and --update-key are mutually exclusive",
+                    ));
+                }
+                check_regular(root, "update root key", MAX_KEY_BYTES)?;
+                hatos_release::bundle::parse_public_key(&std::fs::read_to_string(root)?)
+                    .map_err(io::Error::other)?;
+            }
             if let Some(key) = &args.update_key {
                 check_regular(key, "update key", MAX_KEY_BYTES)?;
             }
@@ -1193,7 +1211,10 @@ fn build_and_write(
     }
     let mut data_entries: Vec<_> = data_layout.dirs;
     if let Some(key) = &args.update_key {
-        data_entries = data_entries_with_key(data_entries, key);
+        data_entries = data_entries_with_key(data_entries, key, "trusted.pub");
+    }
+    if let Some(key) = &args.update_root_key {
+        data_entries = data_entries_with_key(data_entries, key, "root.pub");
     }
     let inputs = Inputs {
         boot_files: args.boot_files.clone(),

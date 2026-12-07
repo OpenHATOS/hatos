@@ -35,7 +35,7 @@ requirement, at every entry point that formats or checks a filesystem (`build`,
 
 ```text
 hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
-      [--layout single|ab1 [--slot-kernel P] [--update-key P]]
+      [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
 hatos-image fsck --image P [--check | --rollback]
 hatos-image extract --image P --part N --out F
 hatos-image probe --image P [--p1-only]
@@ -441,3 +441,6 @@ After building a minimized signed release, use `hatos-image release channel
 --bundle FILE --key KEY --out ab1.json --expires-unix SECONDS` to sign its
 demo-channel pointer. It prints the immutable object path to publish before
 uploading the channel. See [the update publishing procedure](../../docs/system-updates.md#publish-a-demo-release).
+
+Use `--update-root-key P` when provisioning a managed card. It installs the offline root at `/etc/local/update/root.pub` on p4. Use `hatos-image release trust-policy` on the offline signing machine to
+delegate or revoke a release key. See [release signing key management](../../docs/system-updates.md#manage-release-signing-keys).
