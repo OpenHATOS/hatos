@@ -220,6 +220,8 @@ pub mod map_flags {
     pub const PRIVATE: u64 = 0x02;
     pub const FIXED: u64 = 0x10;
     pub const ANONYMOUS: u64 = 0x20;
+    pub const GROWSDOWN: u64 = 0x0100;
+    pub const STACK: u64 = 0x0002_0000;
 }
 
 /// `mremap` flags.

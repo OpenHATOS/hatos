@@ -271,15 +271,25 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a user translation fault and recheck the requested access.
-pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> Result<bool, i64> {
+/// Resolve a user translation fault (including lazy main-stack growth) and recheck access.
+pub fn handle_user_fault(
+    fault_va: u64,
+    write: bool,
+    execute: bool,
+    sp_el0: u64,
+) -> Result<bool, i64> {
     let Some(vm) = current_vm() else {
         return Ok(false);
     };
+    let rlim_stack = current_rlimit(rlimit::RLIMIT_STACK).rlim_cur;
     {
         let mut space = vm.lock();
         if !space.needs_frame(fault_va, write, execute) {
-            return Ok(space.retry_user_fault(fault_va, write, execute));
+            if !execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack) {
+                // Fall through to allocate and map the newly grown stack page.
+            } else {
+                return Ok(space.retry_user_fault(fault_va, write, execute));
+            }
         }
     }
     let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;

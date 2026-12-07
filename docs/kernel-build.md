@@ -180,7 +180,12 @@ include:
   `SCHED_OTHER`, `SCHED_BATCH`, and `SCHED_IDLE` (priority `0`), and return
   `-EPERM` for `SCHED_FIFO`/`SCHED_RR`. `prlimit64` stores per-process limits
   and enforces `RLIMIT_NOFILE`, `RLIMIT_STACK`, `RLIMIT_AS`, `RLIMIT_CPU`
-  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`).
+  (`SIGXCPU`/`SIGKILL`), and `RLIMIT_FSIZE` (`SIGXFSZ`/`EFBIG`). The main-thread
+  stack commits 64 KiB on `execve` and grows lazily on fault up to `RLIMIT_STACK`
+  (8 MiB default) with a 64 KiB guard gap and `SIGSEGV` on overflow
+  ([#146](https://github.com/OpenHATOS/hatos/issues/146)); `mmap` accepts
+  `MAP_STACK`/`MAP_GROWSDOWN` on private mappings and rejects
+  `MAP_SHARED | MAP_GROWSDOWN` with `-EINVAL`.
 
 - **Bare-metal Pi 3 B VideoCore Mailbox, Copper Ethernet, HTTP Netboot, TLS Syslog & Native SSH:**
   VideoCore Property Mailbox (`0x3f00_b880`: factory MAC, live SoC die
