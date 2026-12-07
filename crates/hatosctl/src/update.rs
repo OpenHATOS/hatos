@@ -103,12 +103,14 @@ pub fn run_system(
     };
     match args {
         [verb] if verb == "check" || verb == "fetch" => {
-            let data = paths
-                .lock
-                .parent()
-                .expect("update lock has a data directory");
-            return network::run(verb == "fetch", &mut host, &paths.trusted_key()?, data, out)
-                .map_err(Into::into);
+            return network::run(
+                verb == "fetch",
+                &mut host,
+                &paths.trusted_key()?,
+                Path::new("/data"),
+                out,
+            )
+            .map_err(Into::into);
         }
         _ => {}
     }

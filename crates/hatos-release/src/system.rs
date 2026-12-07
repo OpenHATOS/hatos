@@ -16,7 +16,7 @@ use crate::device::{FileDevice, RawDevice};
 use crate::error::Error;
 use crate::state::{Slot, running_slot_from_cmdline};
 
-/// Removes the lock file when the update ends.
+/// Removes the lock when its owner releases it.
 struct LockGuard(PathBuf);
 
 impl Drop for LockGuard {
@@ -25,16 +25,33 @@ impl Drop for LockGuard {
     }
 }
 
-/// Whether the process that wrote `lock` still exists. An unreadable or
-/// unparsable lock counts as alive, so a half-written lock is never stolen.
+fn busy_lock() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "another update is in progress")
+}
+
+fn create_lock(path: &Path) -> io::Result<(File, LockGuard)> {
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                busy_lock()
+            } else {
+                error
+            }
+        })?;
+    Ok((file, LockGuard(path.to_owned())))
+}
+
+/// Treat unreadable or incomplete owner records as held.
 fn lock_owner_alive(lock: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(lock) else {
-        return true;
+    let owner = match std::fs::read_to_string(lock) {
+        Ok(text) => text.trim().parse::<u32>().ok(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => None,
     };
-    match text.trim().parse::<u32>() {
-        Ok(pid) => Path::new(&format!("/proc/{pid}")).exists(),
-        Err(_) => !text.trim().is_empty(),
-    }
+    owner.is_none_or(|pid| Path::new(&format!("/proc/{pid}")).exists())
 }
 
 /// Locations of the update-related device nodes and files.
@@ -50,7 +67,7 @@ pub struct Paths {
     pub slot_b: PathBuf,
     /// Watchdog node.
     pub watchdog: PathBuf,
-    /// Lock file on the data partition.
+    /// Single-writer lock in the current boot's runtime directory.
     pub lock: PathBuf,
     /// Trusted ed25519 public key (hex).
     pub trusted_key: PathBuf,
@@ -64,7 +81,7 @@ impl Default for Paths {
             slot_a: Slot::A.device_path().into(),
             slot_b: Slot::B.device_path().into(),
             watchdog: "/dev/watchdog".into(),
-            lock: "/data/.hatos-update.lock".into(),
+            lock: "/run/hatos-update.lock".into(),
             trusted_key: "/etc/local/update/trusted.pub".into(),
         }
     }
@@ -102,41 +119,25 @@ impl Paths {
 
     /// Take the exclusive update lock; it is released when the value drops.
     ///
-    /// HATOS: the lock is a file created with `O_EXCL` that records the owner's
-    /// process ID, not `flock(2)`, because the Rust kernel does not implement
-    /// `flock`. A lock whose owner no longer exists is taken over.
+    /// A short-lived exclusive claim covers every acquisition and PID write.
+    /// Removing a stale lock cannot delete a new owner's record or interrupt
+    /// a PID write. The runtime filesystem clears both records on reboot.
     ///
     /// # Errors
-    /// The lock file cannot be created, or another update holds the lock.
+    /// The lock cannot be created, or another update holds it.
     pub fn lock(&self) -> io::Result<Box<dyn Any>> {
-        for _ in 0..2 {
-            match OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&self.lock)
-            {
-                Ok(mut file) => {
-                    file.write_all(std::process::id().to_string().as_bytes())?;
-                    return Ok(Box::new(LockGuard(self.lock.clone())));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !lock_owner_alive(&self.lock) {
-                        // Stale: its owner died without releasing it.
-                        let _ = std::fs::remove_file(&self.lock);
-                        continue;
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::WouldBlock,
-                        "another update is in progress",
-                    ));
-                }
-                Err(e) => return Err(e),
-            }
+        let (_file, _claim) = create_lock(&self.lock.with_extension("acquire"))?;
+        if lock_owner_alive(&self.lock) {
+            return Err(busy_lock());
         }
-        Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "another update is in progress",
-        ))
+        match std::fs::remove_file(&self.lock) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let (mut file, guard) = create_lock(&self.lock)?;
+        file.write_all(std::process::id().to_string().as_bytes())?;
+        Ok(Box::new(guard))
     }
 
     /// Disarm the watchdog by writing `V`.
@@ -210,6 +211,32 @@ mod tests {
         // A lock owned by a live process (this one) is respected.
         std::fs::write(&p.lock, std::process::id().to_string()).unwrap();
         assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn an_acquisition_claim_blocks_new_writers_and_stale_lock_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = paths(dir.path());
+        let claim = create_lock(&p.lock.with_extension("acquire")).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(std::fs::symlink_metadata(&p.lock).is_err());
+
+        std::fs::write(&p.lock, u32::MAX.to_string()).unwrap();
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            std::fs::read_to_string(&p.lock).unwrap(),
+            u32::MAX.to_string()
+        );
+        drop(claim);
+
+        let owner = p.lock().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p.lock).unwrap(),
+            std::process::id().to_string()
+        );
+        assert_eq!(p.lock().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(owner);
+        assert!(std::fs::symlink_metadata(&p.lock).is_err());
     }
 
     #[test]
