@@ -185,7 +185,15 @@ sequence indicate a lifecycle failure. The compositor's status file is
 
 - A fingerprint mismatch means an on-disk identifier or device property
   differs from the approved one. Check the by-id link and the physical card
-  before retrying. An initial fingerprint cannot override a saved record.
+  before retrying. An initial fingerprint cannot override a saved record; if you
+  inserted a replacement card into a reader that already has a record at
+  `${XDG_STATE_HOME:-$HOME/.local/state}/hatos/cards/<by-id>.toml`, retire
+  (back up or delete) that stale `<by-id>.toml` file and set
+  `HATOS_CARD_INITIAL_FINGERPRINT` for the new card's first flash.
+- A permission error on `cards/<by-id>.toml` (naming the record path) usually
+  means an earlier `sudo` flash left the record owned by `root` (`0600`). Run
+  `sudo chown "$USER" <path>` (or remove the stale record) before running
+  `just sd-flash-plan` again.
 - A busy device lists visible mount points or swap areas. The owner releases
   them and runs `just sd-flash-plan` again for a fresh token.
 - A permission error means the owner needs an account that can open the
