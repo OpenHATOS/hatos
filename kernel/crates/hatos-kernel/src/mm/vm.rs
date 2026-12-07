@@ -670,6 +670,7 @@ impl VmSpace {
         } else {
             MmapPlacement::Free { hint: addr_hint }
         };
+        let mut used_cursor = false;
         let (base, end) = place_mmap_range(
             addr_hint,
             len,
@@ -678,6 +679,7 @@ impl VmSpace {
             placement,
             |s, e| self.pages.range(s..e).next().is_some(),
             |aligned| {
+                used_cursor = true;
                 self.find_vacant(self.mmap_cursor, aligned)
                     .or_else(|| self.find_vacant(MMAP_BASE, aligned))
             },
@@ -692,7 +694,7 @@ impl VmSpace {
             self.unmap_range(base, end);
         }
         self.reserve_zeroed_range(base, end, map_flags_hw);
-        if matches!(placement, MmapPlacement::Free { .. }) && base >= self.mmap_cursor {
+        if used_cursor {
             self.mmap_cursor = if end >= crate::arch::uaccess::USER_VA_LIMIT {
                 MMAP_BASE
             } else {
@@ -712,7 +714,7 @@ impl VmSpace {
                 let read = page.flags.contains(MapFlags::READ);
                 let write = page.flags.contains(MapFlags::WRITE);
                 let execute = page.flags.contains(MapFlags::EXEC);
-                (va, read, write, execute, false)
+                (va, read, write, execute, !page.owned)
             }),
             PAGE_SIZE as u64,
         );
