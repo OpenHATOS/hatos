@@ -156,5 +156,7 @@ partition and its four binds on `mmcblk0p4`. All four fsynced test files
 survived a guest reboot, and UART reported clean storage teardown. The Linux
 fallback was verified in QEMU.
 
-`just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
-only a disposable loop device backed by a file under `build/fixtures/`.
+`just sd-flash-selftest` runs the unprivileged `hatos-image` card tests. They
+exercise fingerprint and token decisions, image writes and readback with regular
+files, and record handling. They do not exercise real block-device ioctls or the
+complete privileged flash CLI path. `just check` already includes these tests.

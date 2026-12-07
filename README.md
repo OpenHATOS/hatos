@@ -148,6 +148,9 @@ The SD system and its recovery console include `/bin/sync`. See the
 `just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
 including Linux framebuffer recovery with a USB keyboard.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
+`just sd-flash-selftest` exercises card safety and image readback using unprivileged
+fixtures; it does not exercise the privileged block-device flash path. These tests
+also run in `just check`. See the [storage guide](docs/storage.md) for details.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
@@ -177,9 +180,10 @@ Ctrl+A, then X.
 <details>
 <summary><b>Swap to the upstream Linux kernel fallback</b></summary>
 
-The pinned upstream Linux v7.3.7 submodule (`linux/`) stays untouched and ready
-for A/B comparison. Set `HATOS_KERNEL=linux` or call the explicit `*-linux`
-recipes:
+The pinned upstream Linux v7.3.7 submodule (`linux/`) stays untouched for A/B
+comparison. Linux-fallback smoke tests are optional locally, and its
+build currently has an AArch64 compatibility failure ([#213](https://github.com/OpenHATOS/hatos/issues/213)).
+Set `HATOS_KERNEL=linux` or call the explicit `*-linux` recipes:
 
 ```sh
 HATOS_KERNEL=linux just build    # or: just build-linux

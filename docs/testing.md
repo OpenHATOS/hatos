@@ -2,6 +2,12 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+Linux-fallback builds and smoke tests, including tests that switch between both
+kernels, are optional when running the local CI-equivalent suite or checking a
+change before pushing. Their recipes remain available and the QEMU CI workflow
+still runs them. The fallback currently fails to build because an x86-64-only
+crate is selected for AArch64; see [#213](https://github.com/OpenHATOS/hatos/issues/213).
+
 The ordinary `just boot` and `just boot-linux` commands use the minimal
 initramfs embedded in each kernel. Initramfs-only smoke tests pass a full
 external archive to QEMU. The Rust test archive is

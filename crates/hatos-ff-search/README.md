@@ -66,3 +66,7 @@ race-safe there. On
 non-Unix platforms the canonical-path fallback does not prevent replacement races.
 
 Watcher confinement on Windows is best effort and not race-safe.
+
+## Development
+
+From the repository root, run `cargo nextest run --locked -p hatos-ff-search`. The [project README](../../README.md) describes guest builds and kernel limitations. Keep upstream attribution and the change log above when updating the vendored engine.

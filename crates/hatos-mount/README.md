@@ -7,10 +7,10 @@ filesystems, bind mounts and `tmpfs`, enables swap, and keeps the `/data`
 directory layout current. It is a C-free static guest crate (`just
 check-no-c`) and runs unchanged on the Rust kernel and on the Linux fallback.
 
-**Status:** the crate, its tests and the shipped `config/fstab` exist and are
-tested on the host against fake platforms and real `mke2fs` volumes. Nothing in
-the initramfs or the root image runs it yet, so no boot behaviour changes; the
-boot wiring comes with the later SD-root tasks.
+**Status:** `storage.service` runs `/bin/hatos-mount` as a oneshot service.
+The crate is tested on the host against fake platforms and real `mke2fs`
+volumes; see the [storage guide](../../docs/storage.md) for the boot and
+persistent-storage behavior of each kernel.
 
 ## Usage
 

@@ -140,3 +140,9 @@ on the host. `just smoke-hgit` boots the QEMU guest and runs restore, rm, mv, ta
   transport behavior. Linked-worktree and included remote configuration and
   distinct push URLs are not fully supported. A stalled response body has no
   inactivity timeout or cancellation guarantee.
+
+## Development
+
+From the repository root, run `cargo nextest run --locked -p hatos-git` for host tests. The [testing guide](../../docs/testing.md) describes the guest smoke test and its kernel-specific limits.
+
+Licensed under MIT OR Apache-2.0, as specified in the workspace manifest.

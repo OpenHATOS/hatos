@@ -1,8 +1,8 @@
 # hatos-fsprobe
 
 Dependency-free, C-free probes for the three filesystem formats on a HATOS SD
-card. One implementation serves the host image builder (`hatos-image`) and,
-later, the guest mounter (`hatos-mount`), so both agree on what a HATOS volume
+card. One implementation serves the host image builder (`hatos-image`) and
+the guest mounter (`hatos-mount`), so both agree on what a HATOS volume
 is. It has no dependencies and builds for the host and for
 `aarch64-unknown-linux-musl` (`just check-no-c` includes it).
 

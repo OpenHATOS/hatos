@@ -60,3 +60,7 @@ callers must provide their own admission limit; both deadlines still apply.
 established server-initiated channels. Agent channel opens are denied unless an
 active client-opened session requested agent forwarding with a reply and that
 request succeeded. Closing that session revokes its authorization.
+
+## Development
+
+From the repository root, run `cargo nextest run --locked -p hatos-russh` for library tests. See [services](../../docs/services.md) for the HATOS SSH service and preserve the upstream notices and HATOS change log when updating the vendored library.

@@ -39,9 +39,9 @@ Options are read in one pass, each option with its value, so a value that looks
 like an option (`--out --part`) is the value. Path operands are OS strings and
 need not be UTF-8; an option without its value is a usage error.
 
-These are the commands of this first version. The `just` recipes that call them
-(`sd-image`, `sd-reset`, `sd-fsck`) and the card writer (`flash`) are separate,
-later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
+Run the binary with `cargo run --locked -p hatos-image -- ...`, or use the
+`just` recipes documented in the [storage guide](../../docs/storage.md). The
+physical-card commands are described below.
 
 - `build` creates the image, updates it, or with `--reset` rebuilds it. The boot
   inputs must include `generation=PATH` (the selected kernel's generation file,
@@ -396,8 +396,8 @@ that environment, so no test changes its own environment.
   auto-deleted. Pre-upgrade (legacy) `.pre-fsck` backups have no retroactive
   proof tying them to a pre-upgrade build and remain rollable until a
   subsequent `build` or `--reset` retires them.
-- Only the host tools above are used; the Pi firmware files and the card writer
-  arrive with later tasks.
+- The filesystem operations depend on the host tools listed above; Pi firmware
+  and guarded card writing are covered by the storage workflow below.
 
 ## Physical SD cards
 
