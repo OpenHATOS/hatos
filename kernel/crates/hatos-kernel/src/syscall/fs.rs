@@ -71,8 +71,11 @@ pub fn sys_close(fd: u64) -> i64 {
         return -errno::EBADF;
     };
     let result = fds.lock().close(fd_i32);
+    if let Ok(closed_file) = &result {
+        vfs::release_process_file_locks(closed_file, sched::current_tgid());
+    }
     vfs::reap_mounts();
-    result.map_or_else(|e| e, |()| 0)
+    result.map_or_else(|e| e, |_| 0)
 }
 
 pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
@@ -309,6 +312,112 @@ pub fn sys_pwrite64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
     }
 }
 
+fn read_iovec_entry(iov_va: u64, idx: usize) -> Result<IoVec, i64> {
+    let entry_va = iov_va.saturating_add((idx * core::mem::size_of::<IoVec>()) as u64);
+    let raw = uaccess::read_user_bytes::<16>(entry_va).map_err(|_| -errno::EFAULT)?;
+    Ok(IoVec {
+        base: u64::from_le_bytes(raw[0..8].try_into().unwrap_or_default()),
+        len: u64::from_le_bytes(raw[8..16].try_into().unwrap_or_default()),
+    })
+}
+
+pub fn sys_preadv(fd: u64, iov_va: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let mut offset = match kernel_core::abi::validate_preadv_offset(pos_l, pos_h) {
+        Ok(off) => off,
+        Err(e) => return e,
+    };
+    let count = usize::try_from(iovcnt).unwrap_or(0).min(1024);
+    let mut total = 0i64;
+    for idx in 0..count {
+        let iov = match read_iovec_entry(iov_va, idx) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if iov.len == 0 {
+            continue;
+        }
+        let n = sys_pread64(fd, iov.base, iov.len, offset);
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        let n_u64 = n.cast_unsigned();
+        total = total.saturating_add(n);
+        offset = offset.saturating_add(n_u64);
+        if n_u64 < iov.len {
+            break;
+        }
+    }
+    total
+}
+
+pub fn sys_pwritev(fd: u64, iov_va: u64, iovcnt: u64, pos_l: u64, pos_h: u64) -> i64 {
+    let mut offset = match kernel_core::abi::validate_preadv_offset(pos_l, pos_h) {
+        Ok(off) => off,
+        Err(e) => return e,
+    };
+    let count = usize::try_from(iovcnt).unwrap_or(0).min(1024);
+    let mut total = 0i64;
+    for idx in 0..count {
+        let iov = match read_iovec_entry(iov_va, idx) {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total } else { e },
+        };
+        if iov.len == 0 {
+            continue;
+        }
+        let n = sys_pwrite64(fd, iov.base, iov.len, offset);
+        if n < 0 {
+            return if total > 0 { total } else { n };
+        }
+        let n_u64 = n.cast_unsigned();
+        total = total.saturating_add(n);
+        offset = offset.saturating_add(n_u64);
+        if n_u64 < iov.len {
+            break;
+        }
+    }
+    total
+}
+
+pub fn sys_fallocate(fd: u64, mode: u64, offset: u64, len: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    let mode_u32 = u32::try_from(mode).unwrap_or(u32::MAX);
+    let end = match kernel_core::abi::validate_fallocate(
+        mode_u32,
+        offset.cast_signed(),
+        len.cast_signed(),
+    ) {
+        Ok(end) => end,
+        Err(e) => return e,
+    };
+    let acc = entry.file.status_flags.lock().get() & open_flags::O_ACCMODE;
+    if acc != open_flags::O_WRONLY && acc != open_flags::O_RDWR {
+        return -errno::EBADF;
+    }
+    let Ok(st) = vfs::fstat_file(&entry.file) else {
+        return -errno::EBADF;
+    };
+    if (st.st_mode & kernel_core::abi::file_mode::S_IFMT) != kernel_core::abi::file_mode::S_IFREG {
+        return -errno::EOPNOTSUPP;
+    }
+    let cur_size = u64::try_from(st.st_size).unwrap_or(0);
+    if end <= cur_size {
+        return 0;
+    }
+    let Ok(end_usize) = usize::try_from(end) else {
+        return -errno::EFBIG;
+    };
+    vfs::ftruncate_file(&entry.file, end_usize).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -387,6 +496,71 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
         Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
         Err(e) => e,
     }
+}
+
+pub fn sys_fstatfs(fd: u64, buf_va: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    match vfs::fstatfs_file(&entry.file) {
+        Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
+        Err(e) => e,
+    }
+}
+
+pub fn sys_truncate(path_va: u64, length: u64) -> i64 {
+    let Ok(len) = usize::try_from(length) else {
+        return -errno::EINVAL;
+    };
+    let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
+        return -errno::EFAULT;
+    };
+    let abs = current_path(raw);
+    if let Err(e) = check_fsize(length) {
+        return e;
+    }
+    vfs::truncate_path(&abs, len).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_linkat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    let follow = (flags & u64::from(open_flags::AT_SYMLINK_FOLLOW)) != 0;
+    let old_path = match resolve_user_path(olddirfd, oldpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_path = match resolve_user_path(newdirfd, newpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::link_path(&old_path, &new_path, follow).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_mknodat(dirfd: u64, path_va: u64, mode: u64, _dev: u64) -> i64 {
+    let path = match resolve_user_path(dirfd, path_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux file mode fits in u32"
+    )]
+    let mode_u32 = mode as u32;
+    let umask = sched::current_umask();
+    let effective =
+        (mode_u32 & kernel_core::abi::file_mode::S_IFMT) | ((mode_u32 & 0o7777) & !umask);
+    vfs::mknod_path(&path, effective).map_or_else(|e| e, |()| 0)
 }
 
 pub fn sys_getdents64(fd: u64, buf_va: u64, count: u64) -> i64 {
@@ -515,6 +689,22 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     };
     let abs = current_path(raw);
     let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
+        Err(e) => return e,
+    };
+    sched::with_current_mut(|task| task.cwd = Some(directory));
+    vfs::reap_mounts();
+    0
+}
+
+pub fn sys_fchdir(fd: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let directory = match vfs::fd_directory(&fds.lock(), fd_i32) {
         Ok(dir) => dir,
         Err(e) => return e,
     };
@@ -663,7 +853,11 @@ pub fn sys_dup3(oldfd: u64, newfd: u64, flags: u64) -> i64 {
         return -errno::EBUSY;
     }
     let cloexec = (flags & u64::from(open_flags::O_CLOEXEC)) != 0;
-    table.insert_at(new, entry.file, cloexec);
+    let replaced = table.insert_at(new, entry.file, cloexec);
+    drop(table);
+    if let Some(old_file) = replaced {
+        vfs::release_process_file_locks(&old_file, sched::current_tgid());
+    }
     i64::from(new)
 }
 
@@ -708,7 +902,201 @@ pub fn sys_fcntl(fd: u64, cmd: u64, arg: u64) -> i64 {
             flags.set_status_flags(new_flags);
             0
         }
-        _ => 0,
+        fcntl::F_GETLK
+        | fcntl::F_SETLK
+        | fcntl::F_SETLKW
+        | fcntl::F_OFD_GETLK
+        | fcntl::F_OFD_SETLK
+        | fcntl::F_OFD_SETLKW => {
+            let file = entry.file;
+            drop(table);
+            fcntl_record_lock(&file, cmd, arg)
+        }
+        _ => -errno::EINVAL,
+    }
+}
+
+fn read_user_flock(arg: u64) -> Result<kernel_core::abi::Flock, i64> {
+    let raw = uaccess::read_user_bytes::<32>(arg).map_err(|_| -errno::EFAULT)?;
+    Ok(kernel_core::abi::Flock {
+        l_type: i16::from_le_bytes([raw[0], raw[1]]),
+        l_whence: i16::from_le_bytes([raw[2], raw[3]]),
+        l_start: i64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        l_len: i64::from_le_bytes(raw[16..24].try_into().unwrap()),
+        l_pid: i32::from_le_bytes(raw[24..28].try_into().unwrap()),
+    })
+}
+
+fn write_user_flock(arg: u64, flock: &kernel_core::abi::Flock) -> i64 {
+    let mut bytes = [0u8; 32];
+    bytes[0..2].copy_from_slice(&flock.l_type.to_le_bytes());
+    bytes[2..4].copy_from_slice(&flock.l_whence.to_le_bytes());
+    bytes[8..16].copy_from_slice(&flock.l_start.to_le_bytes());
+    bytes[16..24].copy_from_slice(&flock.l_len.to_le_bytes());
+    bytes[24..28].copy_from_slice(&flock.l_pid.to_le_bytes());
+    uaccess::copy_to_user(arg, &bytes).map_or_else(|e| e, |()| 0)
+}
+
+fn fcntl_record_lock(file: &vfs::OpenFile, cmd: u64, arg: u64) -> i64 {
+    use kernel_core::{
+        abi::seek,
+        lock::{LockKind, LockOwner, resolve_byte_range},
+    };
+
+    let mut flock = match read_user_flock(arg) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let is_ofd = matches!(
+        cmd,
+        fcntl::F_OFD_GETLK | fcntl::F_OFD_SETLK | fcntl::F_OFD_SETLKW
+    );
+    if is_ofd && flock.l_pid != 0 {
+        return -errno::EINVAL;
+    }
+    let is_get = matches!(cmd, fcntl::F_GETLK | fcntl::F_OFD_GETLK);
+    let is_wait = matches!(cmd, fcntl::F_SETLKW | fcntl::F_OFD_SETLKW);
+    let kind = match flock.l_type {
+        fcntl::F_RDLCK => {
+            let mode = file.access_mode();
+            if !is_get && mode != open_flags::O_RDONLY && mode != open_flags::O_RDWR {
+                return -errno::EBADF;
+            }
+            Some(LockKind::Read)
+        }
+        fcntl::F_WRLCK => {
+            let mode = file.access_mode();
+            if !is_get && mode != open_flags::O_WRONLY && mode != open_flags::O_RDWR {
+                return -errno::EBADF;
+            }
+            Some(LockKind::Write)
+        }
+        fcntl::F_UNLCK if !is_get => None,
+        _ => return -errno::EINVAL,
+    };
+
+    let Ok((key, file_size)) = vfs::file_key(file) else {
+        return -errno::EBADF;
+    };
+    let cur_offset = match vfs::lseek_file(file, 0, seek::SEEK_CUR) {
+        Ok(off) => u64::try_from(off).unwrap_or(0),
+        Err(_) => 0,
+    };
+    let range = match resolve_byte_range(
+        flock.l_whence,
+        flock.l_start,
+        flock.l_len,
+        cur_offset,
+        file_size,
+    ) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let tgid = sched::current_tgid();
+    let owner = if is_ofd {
+        LockOwner::Ofd(file.ofd_id)
+    } else {
+        LockOwner::Process(tgid)
+    };
+
+    if is_get {
+        let conflict =
+            vfs::LOCK_TABLE
+                .lock()
+                .getlk(key, owner, kind.expect("checked above"), range);
+        if let Some(c) = conflict {
+            flock.l_type = c.kind.to_fcntl_type();
+            flock.l_whence = i16::try_from(seek::SEEK_SET).unwrap_or(0);
+            flock.l_start = i64::try_from(c.range.start).unwrap_or(i64::MAX);
+            flock.l_len = c.len_for_getlk();
+            flock.l_pid = c.pid();
+        } else {
+            flock.l_type = fcntl::F_UNLCK;
+        }
+        return write_user_flock(arg, &flock);
+    }
+
+    apply_record_lock(key, owner, kind, range, is_ofd, is_wait, tgid)
+}
+
+fn apply_record_lock(
+    key: kernel_core::lock::FileKey,
+    owner: kernel_core::lock::LockOwner,
+    kind: Option<kernel_core::lock::LockKind>,
+    range: kernel_core::lock::ByteRange,
+    is_ofd: bool,
+    is_wait: bool,
+    tgid: u32,
+) -> i64 {
+    use kernel_core::lock::LockOwner;
+
+    loop {
+        let res = {
+            let mut locks = vfs::LOCK_TABLE.lock();
+            match locks.setlk(key, owner, kind, range) {
+                Ok(()) => {
+                    if !is_ofd {
+                        locks.clear_waiter(tgid);
+                    }
+                    Ok(())
+                }
+                Err(Some(conflict)) if is_wait => {
+                    if !is_ofd && let LockOwner::Process(blocker_pid) = conflict.owner {
+                        if locks.would_deadlock(tgid, blocker_pid) {
+                            locks.clear_waiter(tgid);
+                            return -errno::EDEADLK;
+                        }
+                        locks.set_waiter(tgid, blocker_pid);
+                    }
+                    Err(-errno::EAGAIN)
+                }
+                Err(Some(_)) => Err(-errno::EAGAIN),
+                Err(None) => Err(-errno::ENOMEM),
+            }
+        };
+        match res {
+            Ok(()) => return 0,
+            Err(e) if e == -errno::EAGAIN && is_wait => {
+                if sched::has_deliverable_signal() {
+                    vfs::LOCK_TABLE.lock().clear_waiter(tgid);
+                    return -errno::EINTR;
+                }
+                sched::sleep_ns(2_000_000);
+            }
+            Err(e) => return e,
+        }
+    }
+}
+
+pub fn sys_flock(fd: u64, op: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    let Ok(op_u32) = u32::try_from(op) else {
+        return -errno::EINVAL;
+    };
+    let Ok((key, _)) = vfs::file_key(&entry.file) else {
+        return -errno::EBADF;
+    };
+    let nonblocking = (op_u32 & kernel_core::abi::flock_op::LOCK_NB) != 0;
+    loop {
+        let res = vfs::LOCK_TABLE.lock().flock(key, entry.file.ofd_id, op_u32);
+        match res {
+            Ok(()) => return 0,
+            Err(e) if e == -errno::EAGAIN && !nonblocking => {
+                if sched::has_deliverable_signal() {
+                    return -errno::EINTR;
+                }
+                sched::sleep_ns(2_000_000);
+            }
+            Err(e) => return e,
+        }
     }
 }
 

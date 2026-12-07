@@ -31,9 +31,14 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use kernel_core::{
-    abi::{KernelSigAction, RLimit64, errno, prio, proc, rlimit, sched_policy, signal},
+    abi::{
+        ITimerSpec, ITimerVal, KernelSigAction, RLimit64, SigEvent, clock_id, errno, itimer, prio,
+        proc, rlimit, sched_policy, signal,
+    },
     dtb::MAX_CPUS,
+    jobctl::{self, WaitEventFlags},
     resource::{CpuAccounting, CpuLimitAction, ResourceLimits},
+    timer::{ItimerState, PosixTimerTable, TimerNotify},
 };
 
 const KERNEL_STACK_BYTES: usize = 32 * 1024;
@@ -44,6 +49,7 @@ pub enum TaskState {
     Ready,
     Running(usize),
     Sleeping(u64),
+    Stopped(u32),
     Zombie(i32),
     Dead,
 }
@@ -79,12 +85,16 @@ pub struct Task {
     /// this thread or published this leader's status. Its own exit then ends
     /// only this thread and leaves the published group status in place.
     pub group_exit: bool,
+    pub wait_stopped: Option<u32>,
+    pub wait_continued: bool,
     pub rlimits: Arc<IrqSpinLock<ResourceLimits>>,
     pub cpu_acct: CpuAccounting,
     pub last_acct_ns: u64,
     pub nice: i32,
     pub sched_policy: u32,
     pub quantum_left: u8,
+    pub itimers: Arc<IrqSpinLock<ItimerState>>,
+    pub posix_timers: Arc<IrqSpinLock<PosixTimerTable>>,
 }
 
 impl Task {
@@ -118,12 +128,61 @@ impl Scheduler {
     }
 
     fn wake_sleepers(&mut self, now_ns: u64) {
+        self.poll_process_timers(now_ns);
         for task in self.tasks.values_mut() {
             if let TaskState::Sleeping(wake_ns) = task.state
                 && (now_ns >= wake_ns || task_has_interrupting_signal(task))
             {
                 task.state = TaskState::Ready;
                 self.ready.push_back(task.pid);
+            }
+        }
+    }
+
+    fn poll_process_timers(&mut self, mono_ns: u64) {
+        type LeaderTimers = (
+            u32,
+            Arc<IrqSpinLock<ItimerState>>,
+            Arc<IrqSpinLock<PosixTimerTable>>,
+        );
+        let rt_ns = drivers::timer::realtime_ns();
+        let mut group_cpu: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+        let mut leaders: Vec<LeaderTimers> = Vec::new();
+        for task in self.tasks.values() {
+            if matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
+                continue;
+            }
+            let entry = group_cpu.entry(task.tgid).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(task.cpu_acct.user_ns);
+            entry.1 = entry.1.saturating_add(task.cpu_acct.sys_ns);
+            if task.pid == task.tgid {
+                leaders.push((task.tgid, task.itimers.clone(), task.posix_timers.clone()));
+            }
+        }
+
+        let mut pending_sigs: Vec<(u32, u32)> = Vec::new();
+        for (tgid, itimers, posix_timers) in leaders {
+            let (user_ns, sys_ns) = group_cpu.get(&tgid).copied().unwrap_or((0, 0));
+            let fired_it =
+                itimers
+                    .lock()
+                    .poll_expired(mono_ns, user_ns, user_ns.saturating_add(sys_ns));
+            for sig in fired_it.into_iter().flatten() {
+                pending_sigs.push((tgid, sig));
+            }
+            posix_timers
+                .lock()
+                .poll_expired(rt_ns, mono_ns, |notify| match notify {
+                    TimerNotify::None => {}
+                    TimerNotify::ProcessSignal(sig) => pending_sigs.push((tgid, sig)),
+                    TimerNotify::ThreadSignal { tid, sig } => pending_sigs.push((tid, sig)),
+                });
+        }
+        for (target_pid, sig) in pending_sigs {
+            if let Some(target) = self.tasks.get_mut(&target_pid)
+                && !matches!(target.state, TaskState::Zombie(_) | TaskState::Dead)
+            {
+                target.pending_signals |= 1u64 << (sig - 1);
             }
         }
     }
@@ -158,9 +217,8 @@ static CPU_SLOTS: [CpuSchedSlot; MAX_CPUS] = [
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 
 fn first_deliverable_signal(task: &Task) -> Option<u32> {
-    let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
-    let deliverable =
-        (task.pending_signals & !task.sig_mask) | (task.pending_signals & sigkill_bit);
+    let deliverable = (task.pending_signals & !task.sig_mask)
+        | (task.pending_signals & jobctl::UNMASKABLE_SIGNAL_MASK);
     if deliverable == 0 {
         None
     } else {
@@ -243,6 +301,12 @@ pub fn current_pid() -> u32 {
         .load(Ordering::Acquire)
 }
 
+/// Return the thread-group ID (POSIX process ID) of the currently running task.
+#[must_use]
+pub fn current_tgid() -> u32 {
+    with_current(|t| t.tgid).unwrap_or_else(current_pid)
+}
+
 /// Run a closure with immutable access to the current task's fields under the scheduler lock.
 pub fn with_current<R>(f: impl FnOnce(&Task) -> R) -> Option<R> {
     let pid = current_pid();
@@ -271,15 +335,25 @@ pub fn current_vm() -> Option<Arc<IrqSpinLock<VmSpace>>> {
     with_current(|t| t.vm.clone()).flatten()
 }
 
-/// Resolve a user translation fault and recheck the requested access.
-pub fn handle_user_fault(fault_va: u64, write: bool, execute: bool) -> Result<bool, i64> {
+/// Resolve a user translation fault (including lazy main-stack growth) and recheck access.
+pub fn handle_user_fault(
+    fault_va: u64,
+    write: bool,
+    execute: bool,
+    sp_el0: u64,
+) -> Result<bool, i64> {
     let Some(vm) = current_vm() else {
         return Ok(false);
     };
+    let rlim_stack = current_rlimit(rlimit::RLIMIT_STACK).rlim_cur;
     {
         let mut space = vm.lock();
         if !space.needs_frame(fault_va, write, execute) {
-            return Ok(space.retry_user_fault(fault_va, write, execute));
+            if !execute && space.try_grow_stack(fault_va, sp_el0, rlim_stack) {
+                // Fall through to allocate and map the newly grown stack page.
+            } else {
+                return Ok(space.retry_user_fault(fault_va, write, execute));
+            }
         }
     }
     let pa = crate::mm::alloc_user_frame().ok_or(-errno::ENOMEM)?;
@@ -395,12 +469,16 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         saved_sigmask: None,
         sig_actions: Arc::new(IrqSpinLock::new([KernelSigAction::default(); 64])),
         clear_child_tid: 0,
+        wait_stopped: None,
+        wait_continued: false,
         rlimits: Arc::new(IrqSpinLock::new(ResourceLimits::new())),
         cpu_acct: CpuAccounting::default(),
         last_acct_ns: 0,
         nice: 0,
         sched_policy: sched_policy::SCHED_OTHER,
         quantum_left: kernel_core::resource::nice_to_quantum_ticks(0),
+        itimers: Arc::new(IrqSpinLock::new(ItimerState::default())),
+        posix_timers: Arc::new(IrqSpinLock::new(PosixTimerTable::new())),
     });
     sched.tasks.insert(pid, task);
     sched.ready.push_back(pid);
@@ -441,6 +519,8 @@ pub fn clone_current(
         parent_rlimits,
         parent_nice,
         parent_policy,
+        parent_itimers,
+        parent_posix_timers,
     ) = {
         let sched = SCHEDULER.lock();
         let parent = sched.tasks.get(&caller_id).ok_or(-errno::ESRCH)?;
@@ -463,6 +543,8 @@ pub fn clone_current(
             parent.rlimits.clone(),
             parent.nice,
             parent.sched_policy,
+            parent.itimers.clone(),
+            parent.posix_timers.clone(),
         )
     };
 
@@ -495,6 +577,16 @@ pub fn clone_current(
     } else {
         let copy = *parent_rlimits.lock();
         Arc::new(IrqSpinLock::new(copy))
+    };
+    let child_itimers = if share_vm {
+        parent_itimers
+    } else {
+        Arc::new(IrqSpinLock::new(ItimerState::default()))
+    };
+    let child_posix_timers = if share_vm {
+        parent_posix_timers
+    } else {
+        Arc::new(IrqSpinLock::new(PosixTimerTable::new()))
     };
 
     let mut child_frame = *parent_frame;
@@ -565,12 +657,16 @@ pub fn clone_current(
         } else {
             0
         },
+        wait_stopped: None,
+        wait_continued: false,
         rlimits: child_rlimits,
         cpu_acct: CpuAccounting::default(),
         last_acct_ns: 0,
         nice: parent_nice,
         sched_policy: parent_policy,
         quantum_left: kernel_core::resource::nice_to_quantum_ticks(parent_nice),
+        itimers: child_itimers,
+        posix_timers: child_posix_timers,
     });
     let mut sched = SCHEDULER.lock();
     if share_vm
@@ -617,6 +713,7 @@ pub fn exec_current(
         task.clear_child_tid = 0;
         task.sig_frames.clear();
         task.saved_sigmask = None;
+        task.posix_timers.lock().clear_all();
         let mut actions = task.sig_actions.lock();
         for act in actions.iter_mut() {
             if act.handler >= 2 {
@@ -647,6 +744,13 @@ pub fn exit_group(wait_status: i32) -> ! {
     exit_impl(wait_status, true)
 }
 
+fn teardown_process_fds(tgid: u32) {
+    crate::vfs::release_process_locks(tgid);
+    if let Some(fds) = current_fds() {
+        fds.lock().clear();
+    }
+}
+
 fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     let pid = current_pid();
     let (tgid, is_subthread, clear_tid, group_killed) =
@@ -668,8 +772,8 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     }
 
     let teardown_process = whole_group || !is_subthread;
-    if teardown_process && let Some(fds) = current_fds() {
-        fds.lock().clear();
+    if teardown_process {
+        teardown_process_fds(tgid);
     }
 
     let empty_ttbr0 = SCHEDULER.lock().empty_ttbr0;
@@ -719,6 +823,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     }
 
     let old_ctx = if let Some(task) = sched.tasks.get_mut(&pid) {
+        let exited_sid = task.sid;
         let exited_acct = task.cpu_acct;
         (task.root, task.cwd) = (None, None);
         if let Some(vm) = task.vm.take() {
@@ -735,6 +840,9 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
             task.state = TaskState::Zombie(wait_status);
         }
         let ctx_ptr = &raw mut task.ctx;
+        if teardown_process {
+            notify_orphaned_stopped_groups(sched, exited_sid);
+        }
         if is_subthread && let Some(leader) = sched.tasks.get_mut(&tgid) {
             leader.cpu_acct.add_thread(&exited_acct);
         }
@@ -747,7 +855,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     };
 
     if let Some(ppid) = notify_parent {
-        notify_parent_sigchld(sched, ppid);
+        notify_parent_sigchld(sched, ppid, false);
     }
 
     // Release `dropped_vms` via `drop` safely on this kernel stack before switching out.
@@ -764,14 +872,13 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     arch::halt_forever()
 }
 
-fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32) {
+fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32, is_jobctl: bool) {
     if ppid == 0 {
         return;
     }
     if let Some(parent) = sched.tasks.get_mut(&ppid) {
-        let ignored = parent.sig_actions.lock()[usize::try_from(signal::SIGCHLD - 1).unwrap_or(0)]
-            .handler
-            == 1;
+        let act = parent.sig_actions.lock()[usize::try_from(signal::SIGCHLD - 1).unwrap_or(0)];
+        let ignored = act.handler == 1 || (is_jobctl && (act.flags & signal::SA_NOCLDSTOP) != 0);
         if !ignored {
             parent.pending_signals |= 1u64 << (signal::SIGCHLD - 1);
             if matches!(parent.state, TaskState::Sleeping(_)) {
@@ -782,26 +889,66 @@ fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32) {
     }
 }
 
-/// Reap (or peek if `nowait`) an exited child matching `target_pid`.
-///
-/// # Errors
-/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
-pub fn wait4(target_pid: i32, wnohang: bool) -> Result<Option<(u32, i32)>, i64> {
-    wait4_ex(target_pid, wnohang, false)
+fn notify_orphaned_stopped_groups(sched: &mut Scheduler, session_id: u32) {
+    let live_procs: Vec<(u32, u32, u32, u32)> = sched
+        .tasks
+        .values()
+        .filter(|t| t.pid == t.tgid && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead))
+        .map(|t| (t.tgid, t.ppid, t.pgid, t.sid))
+        .collect();
+    let mut orphaned_stopped_pgids = Vec::new();
+    for task in sched.tasks.values() {
+        if task.sid == session_id
+            && matches!(task.state, TaskState::Stopped(_))
+            && !orphaned_stopped_pgids.contains(&task.pgid)
+            && jobctl::is_orphaned_pgrp(task.pgid, session_id, &live_procs)
+        {
+            orphaned_stopped_pgids.push(task.pgid);
+        }
+    }
+    if orphaned_stopped_pgids.is_empty() {
+        return;
+    }
+    let mut wake_list = Vec::new();
+    for task in sched.tasks.values_mut() {
+        if task.sid == session_id
+            && orphaned_stopped_pgids.contains(&task.pgid)
+            && !matches!(task.state, TaskState::Zombie(_) | TaskState::Dead)
+        {
+            jobctl::queue_signal_bits(&mut task.pending_signals, signal::SIGHUP);
+            jobctl::queue_signal_bits(&mut task.pending_signals, signal::SIGCONT);
+            if matches!(task.state, TaskState::Stopped(_) | TaskState::Sleeping(_)) {
+                task.state = TaskState::Ready;
+                wake_list.push(task.pid);
+            }
+            task.wait_stopped = None;
+        }
+    }
+    for pid in wake_list {
+        sched.ready.push_back(pid);
+    }
 }
 
-/// Extended `wait4`/`waitid` supporting `WNOWAIT` (leave zombie intact when `nowait` is true).
+/// Reap (or peek if `nowait`) an exited, stopped, or continued child matching `target_pid`.
 ///
 /// # Errors
 /// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
-pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(u32, i32)>, i64> {
+pub fn wait4(target_pid: i32, flags: WaitEventFlags) -> Result<Option<(u32, i32)>, i64> {
+    wait4_ex(target_pid, flags)
+}
+
+/// Extended `wait4`/`waitid` supporting `WEXITED`, `WUNTRACED`/`WSTOPPED`, `WCONTINUED`, and `WNOWAIT`.
+///
+/// # Errors
+/// Returns `-ECHILD` if no matching children exist, or `-EINTR` if interrupted by a signal.
+pub fn wait4_ex(target_pid: i32, flags: WaitEventFlags) -> Result<Option<(u32, i32)>, i64> {
     let parent_tgid = with_current(|t| t.tgid).unwrap_or_else(current_pid);
     loop {
         check_pending_signals();
         let result = {
             let mut sched = SCHEDULER.lock();
             let mut has_child = false;
-            let mut zombie: Option<(u32, i32)> = None;
+            let mut found: Option<(u32, i32, WaitHitKind)> = None;
             for task in sched.tasks.values() {
                 if task.ppid != parent_tgid || task.pid != task.tgid {
                     continue;
@@ -815,20 +962,55 @@ pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(
                 };
                 if matches {
                     has_child = true;
-                    if let TaskState::Zombie(status) = task.state {
-                        zombie = Some((task.pid, status));
+                    if flags.exited
+                        && let TaskState::Zombie(status) = task.state
+                    {
+                        found = Some((task.pid, status, WaitHitKind::Zombie));
+                        break;
+                    }
+                    if flags.stopped
+                        && let Some(sig) = task.wait_stopped
+                    {
+                        found = Some((
+                            task.pid,
+                            jobctl::encode_wait_stopped(sig),
+                            WaitHitKind::Stopped,
+                        ));
+                        break;
+                    }
+                    if flags.continued && task.wait_continued {
+                        found = Some((
+                            task.pid,
+                            jobctl::encode_wait_continued(),
+                            WaitHitKind::Continued,
+                        ));
                         break;
                     }
                 }
             }
-            if let Some((zpid, status)) = zombie {
-                if !nowait
-                    && let Some(reaped_task) = sched.tasks.remove(&zpid)
-                    && let Some(parent) = sched.tasks.get_mut(&parent_tgid)
-                {
-                    parent.cpu_acct.add_child(&reaped_task.cpu_acct);
+            if let Some((cpid, status, kind)) = found {
+                if !flags.nowait {
+                    match kind {
+                        WaitHitKind::Zombie => {
+                            if let Some(reaped_task) = sched.tasks.remove(&cpid)
+                                && let Some(parent) = sched.tasks.get_mut(&parent_tgid)
+                            {
+                                parent.cpu_acct.add_child(&reaped_task.cpu_acct);
+                            }
+                        }
+                        WaitHitKind::Stopped => {
+                            if let Some(t) = sched.tasks.get_mut(&cpid) {
+                                t.wait_stopped = None;
+                            }
+                        }
+                        WaitHitKind::Continued => {
+                            if let Some(t) = sched.tasks.get_mut(&cpid) {
+                                t.wait_continued = false;
+                            }
+                        }
+                    }
                 }
-                Ok(Some((zpid, status)))
+                Ok(Some((cpid, status)))
             } else if !has_child {
                 Err(-errno::ECHILD)
             } else {
@@ -839,7 +1021,7 @@ pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(
         match result {
             Ok(Some(reaped)) => return Ok(Some(reaped)),
             Err(e) => return Err(e),
-            Ok(None) if wnohang => return Ok(None),
+            Ok(None) if flags.wnohang => return Ok(None),
             Ok(None) => {
                 if has_deliverable_signal() {
                     return Err(-errno::EINTR);
@@ -848,6 +1030,12 @@ pub fn wait4_ex(target_pid: i32, wnohang: bool, nowait: bool) -> Result<Option<(
             }
         }
     }
+}
+
+enum WaitHitKind {
+    Zombie,
+    Stopped,
+    Continued,
 }
 
 /// Deliver signal `sig` to a process (`target > 0`) or process group (`target < -1`).
@@ -886,16 +1074,51 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
             }
             permitted = true;
             if sig > 0 && task.pid != 1 {
-                task.pending_signals |= 1u64 << (sig - 1);
-                if matches!(task.state, TaskState::Sleeping(_)) {
+                jobctl::queue_signal_bits(&mut task.pending_signals, sig);
+                let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
+                if matches!(task.state, TaskState::Sleeping(_))
+                    || (wake_for_sig && matches!(task.state, TaskState::Stopped(_)))
+                {
                     task.state = TaskState::Ready;
                     wake_list.push(task.pid);
                 }
             }
         }
     }
+    if sig == signal::SIGCONT {
+        let mut resumed_tgids = Vec::new();
+        for pid in &wake_list {
+            if let Some(t) = sched.tasks.get(pid)
+                && !resumed_tgids.contains(&t.tgid)
+            {
+                resumed_tgids.push(t.tgid);
+            }
+        }
+        // Also resume any sibling threads in the same thread group.
+        for task in sched.tasks.values_mut() {
+            if resumed_tgids.contains(&task.tgid) {
+                task.wait_stopped = None;
+                if task.pid == task.tgid {
+                    task.wait_continued = true;
+                }
+                if matches!(task.state, TaskState::Stopped(_)) {
+                    task.state = TaskState::Ready;
+                    wake_list.push(task.pid);
+                }
+            }
+        }
+        let parents: Vec<u32> = resumed_tgids
+            .iter()
+            .filter_map(|tgid| sched.tasks.get(tgid).map(|t| t.ppid))
+            .collect();
+        for ppid in parents {
+            notify_parent_sigchld(&mut sched, ppid, true);
+        }
+    }
     for pid in wake_list {
-        sched.ready.push_back(pid);
+        if !sched.ready.contains(&pid) {
+            sched.ready.push_back(pid);
+        }
     }
     if !matched {
         Err(-errno::ESRCH)
@@ -929,7 +1152,7 @@ pub fn rt_sigaction(sig: u32, new_act: Option<KernelSigAction>) -> Result<Kernel
     let mut table = actions.lock();
     let old = table[idx];
     if let Some(act) = new_act {
-        if sig == proc::SIGKILL || sig == 19 {
+        if sig == proc::SIGKILL || sig == signal::SIGSTOP {
             return Err(-errno::EINVAL);
         }
         table[idx] = act;
@@ -942,7 +1165,7 @@ pub fn rt_sigaction(sig: u32, new_act: Option<KernelSigAction>) -> Result<Kernel
 /// # Errors
 /// Returns `-EINVAL` for unknown `how`.
 pub fn rt_sigprocmask(how: u64, new_set: Option<u64>) -> Result<u64, i64> {
-    let unmaskable = (1u64 << (proc::SIGKILL - 1)) | (1u64 << 18);
+    let unmaskable = jobctl::UNMASKABLE_SIGNAL_MASK;
     with_current_mut(|task| {
         let old = task.sig_mask;
         if let Some(set) = new_set {
@@ -983,7 +1206,7 @@ pub fn check_pending_signals() {
     let sig = with_current(|task| {
         let s = first_deliverable_signal(task)?;
         let act = task.sig_actions.lock()[(s - 1) as usize];
-        (act.handler == 0 && !is_default_ignored(s)).then_some(s)
+        (act.handler == 0 && !is_default_ignored(s) && !jobctl::is_stop_signal(s)).then_some(s)
     })
     .flatten();
     if let Some(s) = sig {
@@ -993,7 +1216,31 @@ pub fn check_pending_signals() {
 }
 
 const fn is_default_ignored(sig: u32) -> bool {
-    matches!(sig, signal::SIGCHLD | signal::SIGURG | signal::SIGWINCH)
+    jobctl::is_default_ignored(sig)
+}
+
+fn stop_current_group(sig: u32) {
+    let pid = current_pid();
+    let tgid = with_current(|t| t.tgid).unwrap_or(pid);
+    {
+        let mut sched = SCHEDULER.lock();
+        let mut parent_pid = 0;
+        for task in sched.tasks.values_mut() {
+            if task.tgid == tgid && !matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
+                task.pending_signals &= !(1u64 << (signal::SIGCONT - 1));
+                if task.pid == task.tgid {
+                    parent_pid = task.ppid;
+                    task.wait_stopped = Some(sig);
+                    task.wait_continued = false;
+                }
+                if task.pid != pid && !matches!(task.state, TaskState::Stopped(_)) {
+                    task.state = TaskState::Stopped(sig);
+                }
+            }
+        }
+        notify_parent_sigchld(&mut sched, parent_pid, true);
+    }
+    let _ = switch_out_inner(TaskState::Stopped(sig), false);
 }
 
 /// Deliver one pending unmasked signal right before returning to EL0 (`handle_el0_sync`/`irq`).
@@ -1016,7 +1263,7 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
                 actions[(sig - 1) as usize] = KernelSigAction::default();
             }
             drop(actions);
-            let old_mask = if act.handler >= 2 {
+            let old_mask = if act.handler >= 2 && sig != signal::SIGSTOP {
                 kernel_core::select::deliver_handler_sigmask(
                     &mut task.sig_mask,
                     &mut task.saved_sigmask,
@@ -1034,6 +1281,10 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         let Some((sig, act, old_mask)) = next else {
             return;
         };
+        if sig == signal::SIGSTOP || (act.handler == 0 && jobctl::is_stop_signal(sig)) {
+            stop_current_group(sig);
+            continue;
+        }
         if act.handler == 1 {
             // SIG_IGN
             continue;
@@ -1373,7 +1624,9 @@ pub fn setpgid(target_pid: u32, group_id: u32) -> Result<(), i64> {
     let new_group = if group_id == 0 { resolved } else { group_id };
     let mut sched = SCHEDULER.lock();
     let task = sched.tasks.get_mut(&resolved).ok_or(-errno::ESRCH)?;
+    let sid = task.sid;
     task.pgid = new_group;
+    notify_orphaned_stopped_groups(&mut sched, sid);
     Ok(())
 }
 
@@ -1746,4 +1999,97 @@ pub fn setparam(pid: i32, priority: i32) -> Result<(), i64> {
     let policy = getscheduler(pid)?;
     let _ = kernel_core::resource::validate_sched_setscheduler(policy, priority)?;
     Ok(())
+}
+
+fn itimer_now_ns(which: usize) -> Result<u64, i64> {
+    match which {
+        itimer::ITIMER_REAL => Ok(drivers::timer::uptime_ns()),
+        itimer::ITIMER_VIRTUAL => Ok(get_cpu_acct(kernel_core::abi::rusage::RUSAGE_SELF)?.user_ns),
+        itimer::ITIMER_PROF => Ok(get_cpu_acct(kernel_core::abi::rusage::RUSAGE_SELF)?.total_ns()),
+        _ => Err(-errno::EINVAL),
+    }
+}
+
+/// `getitimer(which)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn getitimer(which: usize) -> Result<ITimerVal, i64> {
+    let now_ns = itimer_now_ns(which)?;
+    let timers = with_current(|t| t.itimers.clone()).ok_or(-errno::ESRCH)?;
+    let val = timers.lock().get(which, now_ns)?;
+    Ok(val)
+}
+
+/// `setitimer(which, new_val)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn setitimer(which: usize, new_val: ITimerVal) -> Result<ITimerVal, i64> {
+    let now_ns = itimer_now_ns(which)?;
+    let timers = with_current(|t| t.itimers.clone()).ok_or(-errno::ESRCH)?;
+    let prev = timers.lock().set(which, new_val, now_ns)?;
+    Ok(prev)
+}
+
+fn posix_clock_now(clock: u64) -> u64 {
+    if clock == clock_id::CLOCK_REALTIME {
+        drivers::timer::realtime_ns()
+    } else {
+        drivers::timer::uptime_ns()
+    }
+}
+
+/// `timer_create(clockid, sevp)`.
+///
+/// # Errors
+/// Returns `-EINVAL`, `-EAGAIN`, or `-ESRCH`.
+pub fn timer_create(clock: u64, ev: Option<SigEvent>) -> Result<i32, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let id = table.lock().create(clock, ev)?;
+    Ok(id)
+}
+
+/// `timer_settime(timer_id, flags, new_spec)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_settime(timer_id: i32, flags: u64, new_spec: ITimerSpec) -> Result<ITimerSpec, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let mut guard = table.lock();
+    let clock = guard.clock_of(timer_id)?;
+    let now_ns = posix_clock_now(clock);
+    guard.settime(timer_id, flags, new_spec, now_ns)
+}
+
+/// `timer_gettime(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_gettime(timer_id: i32) -> Result<ITimerSpec, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let guard = table.lock();
+    let clock = guard.clock_of(timer_id)?;
+    let now_ns = posix_clock_now(clock);
+    guard.gettime(timer_id, now_ns)
+}
+
+/// `timer_getoverrun(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_getoverrun(timer_id: i32) -> Result<i32, i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let guard = table.lock();
+    guard.getoverrun(timer_id)
+}
+
+/// `timer_delete(timer_id)`.
+///
+/// # Errors
+/// Returns `-EINVAL` or `-ESRCH`.
+pub fn timer_delete(timer_id: i32) -> Result<(), i64> {
+    let table = with_current(|t| t.posix_timers.clone()).ok_or(-errno::ESRCH)?;
+    let mut guard = table.lock();
+    guard.delete(timer_id)
 }

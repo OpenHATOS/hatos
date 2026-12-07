@@ -25,6 +25,7 @@ hatos-graphics = { path = "../hatos-graphics" }
 hatos-apps = { path = "../hatos-apps" }
 hatos-otel = { path = "../hatos-otel" }
 hatos-telemetry = { path = "../hatos-telemetry" }
+hatos-xdg = { path = "../hatos-xdg" }
 wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.13", features = ["client"] }
 

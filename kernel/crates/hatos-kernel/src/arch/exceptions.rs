@@ -22,7 +22,12 @@ fn retry_user_abort(frame: &TrapFrame, execute: bool) -> Result<bool, i64> {
     {
         return Ok(false);
     }
-    sched::handle_user_fault(frame.far_el1, !execute && esr & (1 << 6) != 0, execute)
+    sched::handle_user_fault(
+        frame.far_el1,
+        !execute && esr & (1 << 6) != 0,
+        execute,
+        frame.sp_el0,
+    )
 }
 
 /// Saved CPU register context pushed onto the kernel stack on every exception or IRQ.
