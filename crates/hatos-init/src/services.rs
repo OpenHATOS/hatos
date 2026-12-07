@@ -541,8 +541,10 @@ fn start(name: &str, runtime: &mut Runtime) -> io::Result<()> {
         .current_dir("/")
         .env("PATH", "/bin")
         .process_group(0);
-    hatos_xdg::BaseDirs::guest_defaults(&hatos_xdg::default_guest_home(), 0)
-        .apply_to_command(&mut command);
+    hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+        std::env::var_os(key)
+    })
+    .apply_to_command(&mut command);
     command.stdin(if service.console {
         Stdio::inherit()
     } else {
@@ -1402,13 +1404,29 @@ mod process_tests {
             Some("test.service"),
             CONTROL_PAGE_SIZE,
         );
-        let home = hatos_xdg::default_guest_home();
+        let expected_dirs =
+            hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), 0, |key| {
+                std::env::var_os(key)
+            });
         let expected = format!(
-            "/run/user/0|{}|{}|{}|{}|/etc/xdg|/usr/local/share:/usr/share",
-            home.join(".config").display(),
-            home.join(".local/share").display(),
-            home.join(".local/state").display(),
-            home.join(".cache").display(),
+            "{}|{}|{}|{}|{}|{}|{}",
+            expected_dirs.runtime_dir_or_default(0).display(),
+            expected_dirs.config_home.display(),
+            expected_dirs.data_home.display(),
+            expected_dirs.state_home.display(),
+            expected_dirs.cache_home.display(),
+            expected_dirs
+                .config_dirs
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(":"),
+            expected_dirs
+                .data_dirs
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(":"),
         );
         assert!(
             page.entries

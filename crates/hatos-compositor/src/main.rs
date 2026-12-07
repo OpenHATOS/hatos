@@ -83,6 +83,16 @@ fn bind_runtime_sockets(
     runtime_dir: &Path,
     display_name: &str,
 ) -> Result<(UnixListener, UnixDatagram, std::path::PathBuf), Box<dyn std::error::Error>> {
+    if matches!(
+        display_name,
+        "launch" | "running" | "running.tmp" | "rejected"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("WAYLAND_DISPLAY={display_name} collides with compositor runtime file"),
+        )
+        .into());
+    }
     hatos_xdg::ensure_runtime_dir(runtime_dir)?;
     let wayland_socket = hatos_xdg::wayland_socket_path(runtime_dir, display_name);
     let launch_socket = runtime_dir.join("launch");

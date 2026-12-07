@@ -58,9 +58,11 @@ fn cat(path: &str) -> io::Result<()> {
 
 fn resolve_xdg_dirs() -> hatos_xdg::BaseDirs {
     let uid = hatos_xdg::current_uid();
-    hatos_xdg::BaseDirs::resolve_guest(&hatos_xdg::default_guest_home(), uid, |key| {
-        std::env::var_os(key)
-    })
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(hatos_xdg::default_guest_home);
+    hatos_xdg::BaseDirs::resolve_guest(&home, uid, |key| std::env::var_os(key))
 }
 
 fn execute(line: &str, pid1: bool, dirs: &hatos_xdg::BaseDirs) -> io::Result<()> {

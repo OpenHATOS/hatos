@@ -185,11 +185,7 @@ fn absolute_env_path(value: Option<&OsStr>) -> Option<PathBuf> {
 }
 
 fn parse_path_list(value: &OsStr) -> Vec<PathBuf> {
-    value
-        .to_string_lossy()
-        .split(':')
-        .filter(|entry| !entry.is_empty())
-        .map(PathBuf::from)
+    std::env::split_paths(value)
         .filter(|path| path.is_absolute())
         .collect()
 }
