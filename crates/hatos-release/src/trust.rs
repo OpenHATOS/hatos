@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const CONTEXT: &[u8] = b"HATOS-OTA-TRUST-RPI3B-AB1-v1\0";
+const MIN_CLOCK_UNIX: u64 = 1_577_836_800; // Same minimum as hatos.clock_unix.
 /// Maximum encoded trust policy size.
 pub const MAX_POLICY: u64 = signed_json::MAX_METADATA;
 
@@ -24,12 +25,21 @@ pub struct Policy {
 /// Read UTC in seconds for validating certificate and release metadata times.
 ///
 /// # Errors
-/// The system clock precedes the Unix epoch.
+/// The system clock has not been set to a plausible UTC time.
 pub fn now_unix() -> Result<u64, Error> {
-    Ok(SystemTime::now()
+    checked_unix_time(SystemTime::now())
+}
+
+fn checked_unix_time(clock: SystemTime) -> Result<u64, Error> {
+    let seconds = clock
         .duration_since(UNIX_EPOCH)
-        .map_err(std::io::Error::other)?
-        .as_secs())
+        .ok()
+        .map(|elapsed| elapsed.as_secs())
+        .filter(|seconds| *seconds >= MIN_CLOCK_UNIX)
+        .ok_or_else(|| {
+            Error::Refused("set the current UTC clock before using a release trust policy".into())
+        })?;
+    Ok(seconds)
 }
 
 impl Policy {
@@ -104,6 +114,15 @@ impl Policy {
 mod tests {
     use super::*;
     use crate::hex;
+    use std::time::Duration;
+
+    #[test]
+    fn trust_requires_the_clock_to_be_set_after_boot() {
+        assert!(checked_unix_time(UNIX_EPOCH + Duration::from_secs(60)).is_err());
+        assert!(checked_unix_time(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+        let initialized = UNIX_EPOCH + Duration::from_secs(MIN_CLOCK_UNIX);
+        assert_eq!(checked_unix_time(initialized).unwrap(), MIN_CLOCK_UNIX);
+    }
 
     #[test]
     fn root_delegates_rotates_and_revokes_with_monotonic_epochs() {

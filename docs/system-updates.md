@@ -137,6 +137,11 @@ policy with `hatosctl update trust trust.json`. Both system slots should
 support managed trust before deployment. Managed cards use the delegated
 key for both network and local staging.
 
+Set the current UTC clock before installing or using a trust policy. On a
+Pi without a real-time clock or time synchronization, set UTC on each boot
+from the trusted operator's clock. Do this within the watchdog window before
+confirming a trial, or supply a fresh `hatos.clock_unix` boot argument.
+
 To rotate, issue a policy with the new release public key and increment its
 epoch. Send the policy over the operator's authenticated connection and apply
 it to the managed devices before switching their release channel to the new
