@@ -464,6 +464,71 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
     }
 }
 
+pub fn sys_fstatfs(fd: u64, buf_va: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    match vfs::fstatfs_file(&entry.file) {
+        Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
+        Err(e) => e,
+    }
+}
+
+pub fn sys_truncate(path_va: u64, length: u64) -> i64 {
+    let Ok(len) = usize::try_from(length) else {
+        return -errno::EINVAL;
+    };
+    let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
+        return -errno::EFAULT;
+    };
+    let abs = current_path(raw);
+    if let Err(e) = check_fsize(length) {
+        return e;
+    }
+    vfs::truncate_path(&abs, len).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_linkat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    let follow = (flags & u64::from(open_flags::AT_SYMLINK_FOLLOW)) != 0;
+    let old_path = match resolve_user_path(olddirfd, oldpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_path = match resolve_user_path(newdirfd, newpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::link_path(&old_path, &new_path, follow).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_mknodat(dirfd: u64, path_va: u64, mode: u64, _dev: u64) -> i64 {
+    let path = match resolve_user_path(dirfd, path_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux file mode fits in u32"
+    )]
+    let mode_u32 = mode as u32;
+    let umask = sched::current_umask();
+    let effective =
+        (mode_u32 & kernel_core::abi::file_mode::S_IFMT) | ((mode_u32 & 0o7777) & !umask);
+    vfs::mknod_path(&path, effective).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_getdents64(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -590,6 +655,22 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     };
     let abs = current_path(raw);
     let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
+        Err(e) => return e,
+    };
+    sched::with_current_mut(|task| task.cwd = Some(directory));
+    vfs::reap_mounts();
+    0
+}
+
+pub fn sys_fchdir(fd: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let directory = match vfs::fd_directory(&fds.lock(), fd_i32) {
         Ok(dir) => dir,
         Err(e) => return e,
     };

@@ -963,6 +963,28 @@ pub fn statfs() -> StatFs {
     .unwrap_or_default()
 }
 
+/// Create a hard link inside `/data` (`EPERM` on FAT32).
+///
+/// # Errors
+/// Returns `-EPERM` on FAT32 or an ext2 error.
+pub fn link(old_path: &str, new_path: &str) -> Result<(), i64> {
+    with_fs(|data| match data {
+        DataFs::Fat32 { .. } => Err(-errno::EPERM),
+        DataFs::Ext2 { fs, .. } => fs.link(old_path, new_path),
+    })
+}
+
+/// Create a named pipe (FIFO) inside `/data` (`EPERM` on FAT32).
+///
+/// # Errors
+/// Returns `-EPERM` on FAT32 or an ext2 error.
+pub fn mkfifo(rel_path: &str, perm: u32) -> Result<(), i64> {
+    with_fs(|data| match data {
+        DataFs::Fat32 { .. } => Err(-errno::EPERM),
+        DataFs::Ext2 { fs, .. } => fs.create_fifo(rel_path, perm),
+    })
+}
+
 /// Serialize pending storage operations and confirm the microSD card is idle.
 pub fn sync() -> Result<(), i64> {
     let _storage = STORAGE.lock();

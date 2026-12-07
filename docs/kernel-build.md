@@ -190,6 +190,12 @@ include:
   `SCTLR_EL1.UCT`/`UCI` are enabled so EL0 `CTR_EL0` / `DC CVAU` / `IC IVAU`
   (`__clear_cache`) work without trapping ([#142](https://github.com/OpenHATOS/hatos/issues/142);
   verified in QEMU, Pi 3 B hardware bench smoke pending).
+- **Hard links, FIFOs, `truncate`, `fchdir`, and `fstatfs`
+  ([#81](https://github.com/OpenHATOS/hatos/issues/81)):**
+  `linkat` (with `AT_SYMLINK_FOLLOW` and `-EPERM` on directories/FAT32),
+  `mknodat` (`S_IFIFO` named pipes on tmpfs/ext2/ext4 with POSIX
+  `O_RDONLY`/`O_WRONLY`/`O_NONBLOCK` open rendezvous), `truncate`, `fchdir`,
+  and `fstatfs` are implemented.
 - **Interval timers, POSIX timers, and `clock_getres`
   ([#86](https://github.com/OpenHATOS/hatos/issues/86)):**
   `getitimer` / `setitimer` (`ITIMER_REAL` -> `SIGALRM`, `ITIMER_VIRTUAL` ->
