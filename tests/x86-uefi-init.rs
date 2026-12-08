@@ -44,6 +44,7 @@ extern "C" fn main(
             if getpid() > 1
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
                 && core::ffi::CStr::from_ptr(*env) == c"HATOS_EXEC=1"
+                && syscall(24) == 0
                 && syscall(72, 42_i32, 1_u64) == -1
                 && *__errno_location() == 9
             {
@@ -674,8 +675,18 @@ fn test_exec() -> bool {
             0x4111,
             ptr::null_mut(),
         );
+        let sibling = clone(
+            exec_probe,
+            stack.as_mut_ptr().add(stack.len()),
+            0x4111,
+            ptr::null_mut(),
+        );
         pid > 1
+            && sibling > pid
+            && syscall(61, pid, &raw mut status, 1_u64, 0_u64) == 0
             && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 43 << 8
+            && syscall(61, sibling, &raw mut status, 0_u64, 0_u64) == i64::from(sibling)
             && status == 43 << 8
             && getpid() == 1
             && syscall(72, 42_i32, 1_u64) == 1

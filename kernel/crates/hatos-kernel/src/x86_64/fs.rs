@@ -113,7 +113,7 @@ struct Namespace {
     files: BTreeMap<u64, File>,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
-    suspended: Option<SuspendedFiles>,
+    suspended: BTreeMap<i32, SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
     devpts: Option<(FsId, u32)>,
@@ -193,7 +193,7 @@ pub(super) fn init(root: MemFs) {
                 ),
             ]),
             cwd,
-            suspended: None,
+            suspended: BTreeMap::new(),
             next_file: 2,
             next_fs: FIRST_MOUNT,
             devpts: None,
@@ -877,7 +877,7 @@ impl Namespace {
             .values()
             .chain(
                 self.suspended
-                    .iter()
+                    .values()
                     .flat_map(|files| files.descriptors.values()),
             )
             .any(|other| other.file == descriptor.file)
@@ -986,30 +986,41 @@ pub(super) fn close_on_exec() {
     });
 }
 
-pub(super) fn begin_child() -> Result<(), i64> {
+pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
     with_root(|ns| {
-        if ns.suspended.is_some() {
+        if ns.suspended.contains_key(&parent) {
             return Err(-errno::EAGAIN);
         }
-        ns.suspended = Some(SuspendedFiles {
-            descriptors: ns.descriptors.clone(),
-            cwd: ns.cwd.clone(),
-        });
+        ns.suspended.insert(
+            parent,
+            SuspendedFiles {
+                descriptors: ns.descriptors.clone(),
+                cwd: ns.cwd.clone(),
+            },
+        );
         Ok(())
     })
 }
 
-pub(super) fn finish_child() {
-    let _ = with_root(|ns| {
-        while let Some((&fd, _)) = ns.descriptors.first_key_value() {
-            // The descriptor is removed even if backend cleanup reports an error.
-            let _ = ns.close(fd);
+pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
+    with_root(|ns| {
+        if exiting {
+            while let Some((&fd, _)) = ns.descriptors.first_key_value() {
+                // Removal precedes backend cleanup, even on error.
+                let _ = ns.close(fd);
+            }
         }
-        let parent = ns.suspended.take().ok_or(-errno::ECHILD)?;
-        ns.descriptors = parent.descriptors;
-        ns.cwd = parent.cwd;
+        let next = ns.suspended.remove(&to).ok_or(-errno::ESRCH)?;
+        let previous = SuspendedFiles {
+            descriptors: core::mem::replace(&mut ns.descriptors, next.descriptors),
+            cwd: core::mem::replace(&mut ns.cwd, next.cwd),
+        };
+        if !exiting {
+            ns.suspended.insert(from, previous);
+        }
         Ok(())
-    });
+    })
+    .unwrap_or_else(|_| super::fail("task has no descriptor context"));
 }
 
 pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {

@@ -1,6 +1,6 @@
 //! Single-address-space userspace entry and syscall dispatch for the UEFI bring-up.
 use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::{
     arch::{asm, naked_asm},
     ptr::{addr_of_mut, copy_nonoverlapping},
@@ -78,7 +78,7 @@ fn validate_image(elf: &[u8]) -> Result<ElfImage, i64> {
 }
 
 fn install_image(elf: &[u8], image: &ElfImage) {
-    let backing = addr_of_mut!(USER).cast::<u8>();
+    let backing = active_backing();
     if backing as usize + USER_SIZE > FOUR_GIB {
         fail("user backing image above 4 GiB");
     }
@@ -132,7 +132,7 @@ fn install_image(elf: &[u8], image: &ElfImage) {
 }
 
 fn initial_stack(image: &ElfImage, path: &str, argv: &[&str], env: &[&str]) -> Entry {
-    let backing = addr_of_mut!(USER).cast::<u8>();
+    let backing = active_backing();
     let random = USER_SIZE - 16;
     let mut cursor = random;
     let mut push = |value: &str| {
@@ -184,7 +184,7 @@ fn initial_stack(image: &ElfImage, path: &str, argv: &[&str], env: &[&str]) -> E
 }
 
 fn refresh_user_pages() {
-    let backing = addr_of_mut!(USER).cast::<u8>();
+    let backing = active_backing();
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     // SAFETY: This runs after paging initialization. The only active userspace
     // mappings correspond to these backing pages and per-page permissions.
@@ -204,7 +204,7 @@ fn refresh_user_pages() {
 
 /// Map the probe's fixed ring-3 region, with supervisor-only kernel leaves.
 pub(super) unsafe fn map(root: *mut u64) {
-    let backing = addr_of_mut!(USER).cast::<u8>();
+    let backing = active_backing();
     // SAFETY: The caller allocated 14 aligned pages. The first six hold the
     // identity map, and the remaining eight hold the 16 MiB of probe mappings.
     unsafe {
@@ -341,26 +341,141 @@ struct SyscallFrame {
 
 const _: () = assert!(size_of::<SyscallFrame>() == 128);
 
-struct SuspendedParent {
+#[derive(Clone, Copy)]
+struct Identity {
+    pid: i32,
+    group: i32,
+}
+
+#[derive(Clone, Copy)]
+struct Context {
+    id: Identity,
     frame: SyscallFrame,
     floating_point: FloatingPointState,
     fs_base: u64,
     clear_child_tid: u64,
-    child_pid: i32,
-    child_group: i32,
-    image: Option<SavedImage>,
+    result: i64,
 }
 
-static mut PARENT: Option<SuspendedParent> = None;
+struct Image {
+    memory: Option<Vec<u8>>,
+    rights: Vec<u64>,
+    next_mapping: usize,
+}
+
+struct Task {
+    context: Context,
+    image: Image,
+}
+
+static mut ACTIVE: Identity = Identity { pid: 1, group: 1 };
+static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
+static mut VFORK_PARENT: Option<Context> = None;
+static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
+
 #[derive(Clone, Copy)]
 struct ChildExit {
-    pid: i32,
-    group: i32,
+    id: Identity,
     status: i32,
 }
 
 static mut EXITED_CHILDREN: [Option<ChildExit>; 16] = [None; 16];
+
+fn active_backing() -> *mut u8 {
+    // SAFETY: Image ownership changes only at a syscall boundary on this CPU.
+    unsafe {
+        (*addr_of_mut!(ACTIVE_MEMORY)).as_mut().map_or_else(
+            || addr_of_mut!(USER).cast::<u8>(),
+            |memory| {
+                let p = memory.as_mut_ptr();
+                p.add(p.align_offset(PAGE_SIZE))
+            },
+        )
+    }
+}
+
+fn new_image() -> Result<Image, i64> {
+    let mut memory = Vec::new();
+    memory
+        .try_reserve_exact(USER_SIZE + PAGE_SIZE)
+        .map_err(|_| -errno::ENOMEM)?;
+    memory.resize(USER_SIZE + PAGE_SIZE, 0);
+    let mut rights = Vec::new();
+    rights
+        .try_reserve_exact(PAGE_COUNT)
+        .map_err(|_| -errno::ENOMEM)?;
+    rights.resize(PAGE_COUNT, 0);
+    Ok(Image {
+        memory: Some(memory),
+        rights,
+        next_mapping: 0,
+    })
+}
+
+fn exchange_image(image: &mut Image) {
+    // SAFETY: The dispatcher owns both images. The rights vector has one
+    // entry per page and the two allocations cannot overlap.
+    unsafe {
+        core::ptr::swap(addr_of_mut!(ACTIVE_MEMORY), &raw mut image.memory);
+        core::ptr::swap_nonoverlapping(
+            addr_of_mut!(RIGHTS).cast::<u64>(),
+            image.rights.as_mut_ptr(),
+            PAGE_COUNT,
+        );
+        core::ptr::swap(addr_of_mut!(NEXT_MAPPING), &raw mut image.next_mapping);
+    }
+    refresh_user_pages();
+}
+
+fn save_context(frame: &SyscallFrame, result: i64) -> Context {
+    let (low, high): (u32, u32);
+    // SAFETY: CPL0 can read the FS base MSR. Only this dispatcher changes task state.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0xc000_0100_u32, out("eax") low, out("edx") high, options(nostack));
+        Context {
+            id: ACTIVE,
+            frame: *frame,
+            floating_point: FLOATING_POINT_STATE,
+            fs_base: (u64::from(high) << 32) | u64::from(low),
+            clear_child_tid: CLEAR_CHILD_TID,
+            result,
+        }
+    }
+}
+
+fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
+    *frame = context.frame;
+    // SAFETY: Context originated from this dispatcher on the same CPU.
+    unsafe {
+        ACTIVE = context.id;
+        FLOATING_POINT_STATE = context.floating_point;
+        CLEAR_CHILD_TID = context.clear_child_tid;
+        write_msr(0xc000_0100, context.fs_base);
+    }
+    context.result
+}
+
+fn schedule(frame: &mut SyscallFrame, result: i64) -> i64 {
+    // SAFETY: Task switches occur only at syscall boundaries on one CPU.
+    unsafe {
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() {
+            return result;
+        }
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        let Some(mut next) = runnable.pop_front() else {
+            return result;
+        };
+        let previous = save_context(frame, result);
+        super::fs::switch_task(previous.id.pid, next.context.id.pid, false);
+        exchange_image(&mut next.image);
+        runnable.push_back(Task {
+            context: previous,
+            image: next.image,
+        });
+        restore_context(frame, &next.context)
+    }
+}
 
 fn pid_arg(value: u64) -> i32 {
     let [a, b, c, d, ..] = value.to_le_bytes();
@@ -369,30 +484,29 @@ fn pid_arg(value: u64) -> i32 {
 
 fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
-    unsafe {
-        (*addr_of_mut!(PARENT))
-            .as_ref()
-            .map_or(1, |parent| parent.child_pid)
-    }
+    unsafe { ACTIVE.pid }
 }
 
 fn getpgid(pid: i32) -> i64 {
-    use kernel_core::abi::errno;
     // SAFETY: The process records belong to the synchronous dispatcher.
     unsafe {
-        if pid == 1 || (pid == 0 && current_pid() == 1) {
+        if pid == 0 || pid == ACTIVE.pid {
+            return i64::from(ACTIVE.group);
+        }
+        if pid == 1 {
             return 1;
         }
-        if let Some(parent) = (*addr_of_mut!(PARENT)).as_ref()
-            && (pid == 0 || pid == parent.child_pid)
-        {
-            return i64::from(parent.child_group);
-        }
-        (*addr_of_mut!(EXITED_CHILDREN))
+        (*addr_of_mut!(RUNNABLE))
             .iter()
-            .flatten()
-            .find(|child| child.pid == pid)
-            .map_or(-errno::ESRCH, |child| i64::from(child.group))
+            .map(|task| task.context.id)
+            .chain(
+                (*addr_of_mut!(EXITED_CHILDREN))
+                    .iter()
+                    .flatten()
+                    .map(|child| child.id),
+            )
+            .find(|id| id.pid == pid)
+            .map_or(-errno::ESRCH, |id| i64::from(id.group))
     }
 }
 
@@ -415,19 +529,19 @@ fn setpgid(pid: i32, group: i32) -> i64 {
     let group = if group == 0 { current } else { group };
     // SAFETY: The process records belong to the synchronous dispatcher.
     unsafe {
-        let Some(parent) = (*addr_of_mut!(PARENT)).as_mut() else {
-            return -errno::ESRCH;
-        };
         if group != current
             && group != 1
             && !(*addr_of_mut!(EXITED_CHILDREN))
                 .iter()
                 .flatten()
-                .any(|child| child.group == group)
+                .any(|child| child.id.group == group)
+            && !(*addr_of_mut!(RUNNABLE))
+                .iter()
+                .any(|task| task.context.id.group == group)
         {
             return -errno::EPERM;
         }
-        parent.child_group = group;
+        ACTIVE.group = group;
     }
     0
 }
@@ -447,37 +561,29 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU.
     unsafe {
-        if current_pid() != 1 || (*addr_of_mut!(EXITED_CHILDREN)).iter().all(Option::is_some) {
+        if current_pid() != 1
+            || (*addr_of_mut!(RUNNABLE)).len()
+                + (*addr_of_mut!(EXITED_CHILDREN)).iter().flatten().count()
+                >= 16
+        {
             return -errno::EAGAIN;
         }
         let Some(next) = NEXT_PID.checked_add(1) else {
             return -errno::EAGAIN;
         };
-        if let Err(error) = super::fs::begin_child() {
+        if let Err(error) = super::fs::begin_child(1) {
             return error;
         }
-        let (low, high): (u32, u32);
-        asm!("rdmsr", in("ecx") 0xc000_0100_u32, out("eax") low, out("edx") high, options(nostack));
-        PARENT = Some(SuspendedParent {
-            frame: *frame,
-            floating_point: FLOATING_POINT_STATE,
-            fs_base: (u64::from(high) << 32) | u64::from(low),
-            clear_child_tid: CLEAR_CHILD_TID,
-            child_pid: NEXT_PID,
-            child_group: 1,
-            image: None,
-        });
+        VFORK_PARENT = Some(save_context(frame, i64::from(NEXT_PID)));
+        ACTIVE = Identity {
+            pid: NEXT_PID,
+            group: 1,
+        };
         NEXT_PID = next;
         CLEAR_CHILD_TID = 0;
     }
     frame.stack = stack;
     0
-}
-
-struct SavedImage {
-    bytes: Vec<u8>,
-    rights: Vec<u64>,
-    next_mapping: usize,
 }
 
 fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
@@ -498,7 +604,7 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
     Err(-errno::E2BIG)
 }
 
-fn exec_child(frame: &mut SyscallFrame) -> Result<(), i64> {
+fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     if current_pid() == 1 {
         return Err(-errno::ENOSYS);
     }
@@ -516,28 +622,18 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<(), i64> {
     let elf = super::fs::executable(&path, USER_SIZE)?;
     let image = validate_image(&elf)?;
 
-    // SAFETY: The synchronous dispatcher owns the active image and suspended
-    // parent. The backing and permissions remain mapped to the kernel.
+    // Allocate a private image before changing the vfork shared mapping.
+    // SAFETY: Only syscall dispatch on this CPU can change the parent context.
+    let mut previous_image = if unsafe { (*addr_of_mut!(VFORK_PARENT)).is_some() } {
+        Some(new_image()?)
+    } else {
+        None
+    };
+    if let Some(image) = &mut previous_image {
+        exchange_image(image);
+    }
+    // SAFETY: The dispatcher now owns the active task's private image.
     unsafe {
-        let parent = (*addr_of_mut!(PARENT)).as_mut().ok_or(-errno::ECHILD)?;
-        if parent.image.is_none() {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(USER_SIZE)
-                .map_err(|_| -errno::ENOMEM)?;
-            bytes.extend_from_slice(core::slice::from_raw_parts(
-                addr_of_mut!(USER).cast::<u8>(),
-                USER_SIZE,
-            ));
-            let rights =
-                core::slice::from_raw_parts(addr_of_mut!(RIGHTS).cast::<u64>(), PAGE_COUNT)
-                    .to_vec();
-            parent.image = Some(SavedImage {
-                bytes,
-                rights,
-                next_mapping: NEXT_MAPPING,
-            });
-        }
         install_image(&elf, &image);
         refresh_user_pages();
         let entry = initial_stack(&image, &path, &argv, &env);
@@ -562,50 +658,66 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<(), i64> {
         write_msr(0xc000_0100, 0);
     }
     super::fs::close_on_exec();
-    Ok(())
+    if let Some(mut image) = previous_image {
+        let child = save_context(frame, 0);
+        // SAFETY: This is the vfork parent observed before the address-space swap.
+        let parent = unsafe { (*addr_of_mut!(VFORK_PARENT)).take() }
+            .unwrap_or_else(|| fail("missing vfork parent"));
+        super::fs::switch_task(child.id.pid, parent.id.pid, false);
+        exchange_image(&mut image);
+        // SAFETY: Only this dispatcher manages the runnable queue.
+        unsafe {
+            (*addr_of_mut!(RUNNABLE)).push_back(Task {
+                context: child,
+                image,
+            });
+        };
+        Ok(restore_context(frame, &parent))
+    } else {
+        Ok(0)
+    }
 }
 
 fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
-    // SAFETY: Only the synchronous dispatcher changes the active child.
+    if current_pid() == 1 {
+        return None;
+    }
+    // SAFETY: Only the synchronous dispatcher manages task state.
     unsafe {
-        let parent = (*addr_of_mut!(PARENT)).take()?;
-        super::fs::finish_child();
-        let exited = &mut *addr_of_mut!(EXITED_CHILDREN);
-        let slot = exited
+        let slot = (*addr_of_mut!(EXITED_CHILDREN))
             .iter_mut()
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fail("child exit slot was not reserved"));
         *slot = Some(ChildExit {
-            pid: parent.child_pid,
-            group: parent.child_group,
+            id: ACTIVE,
             status: i32::from(status.to_le_bytes()[0]) << 8,
         });
-        if let Some(image) = parent.image {
-            copy_nonoverlapping(
-                image.bytes.as_ptr(),
-                addr_of_mut!(USER).cast::<u8>(),
-                USER_SIZE,
-            );
-            copy_nonoverlapping(
-                image.rights.as_ptr(),
-                addr_of_mut!(RIGHTS).cast::<u64>(),
-                PAGE_COUNT,
-            );
-            NEXT_MAPPING = image.next_mapping;
-            refresh_user_pages();
+        if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).take() {
+            super::fs::switch_task(ACTIVE.pid, parent.id.pid, true);
+            return Some(restore_context(frame, &parent));
         }
-        *frame = parent.frame;
-        FLOATING_POINT_STATE = parent.floating_point;
-        CLEAR_CHILD_TID = parent.clear_child_tid;
-        write_msr(0xc000_0100, parent.fs_base);
-        Some(i64::from(parent.child_pid))
+        let mut next = (*addr_of_mut!(RUNNABLE))
+            .pop_front()
+            .unwrap_or_else(|| fail("no runnable task after child exit"));
+        super::fs::switch_task(ACTIVE.pid, next.context.id.pid, true);
+        exchange_image(&mut next.image);
+        Some(restore_context(frame, &next.context))
     }
 }
 
-fn wait_child(args: [u64; 6]) -> i64 {
+fn matches_child(pid: i32, id: Identity) -> bool {
+    match pid {
+        -1 => true,
+        0 => id.group == 1,
+        1.. => id.pid == pid,
+        _ => pid.checked_neg() == Some(id.group),
+    }
+}
+
+fn wait_child(frame: &mut SyscallFrame) -> i64 {
     use kernel_core::abi::{errno, proc};
     const WAIT_FLAGS: u64 = proc::WNOHANG | proc::WUNTRACED | proc::WCONTINUED | 0xe000_0000;
-    let [pid, status, flags, usage, ..] = args;
+    let [pid, status, flags, usage, ..] = frame.args;
     let pid = pid_arg(pid);
     if flags & u64::from(u32::MAX) & !WAIT_FLAGS != 0 {
         return -errno::EINVAL;
@@ -615,15 +727,24 @@ fn wait_child(args: [u64; 6]) -> i64 {
     }
     // SAFETY: Only the synchronous dispatcher accesses this child table.
     let exited = unsafe { &mut *addr_of_mut!(EXITED_CHILDREN) };
-    let Some(slot) = exited.iter_mut().find(|slot| {
-        slot.is_some_and(|child| match pid {
-            -1 => true,
-            0 => child.group == 1,
-            1.. => child.pid == pid,
-            _ => pid.checked_neg() == Some(child.group),
-        })
-    }) else {
-        return -errno::ECHILD;
+    let Some(slot) = exited
+        .iter_mut()
+        .find(|slot| slot.is_some_and(|child| matches_child(pid, child.id)))
+    else {
+        // SAFETY: The run queue belongs to this synchronous dispatcher.
+        if !unsafe {
+            (*addr_of_mut!(RUNNABLE))
+                .iter()
+                .any(|task| matches_child(pid, task.context.id))
+        } {
+            return -errno::ECHILD;
+        }
+        if flags & proc::WNOHANG != 0 {
+            return 0;
+        }
+        // Reenter wait4 once this task is rescheduled, using the saved syscall arguments.
+        frame.instruction -= 2;
+        return schedule(frame, 61);
     };
     let Some(child) = *slot else {
         return -errno::ECHILD;
@@ -649,7 +770,7 @@ fn wait_child(args: [u64; 6]) -> i64 {
         unsafe { output.cast::<i32>().write_unaligned(child.status) };
     }
     *slot = None;
-    i64::from(child.pid)
+    i64::from(child.id.pid)
 }
 
 #[unsafe(naked)]
@@ -719,7 +840,7 @@ fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
         }
     }
     // SAFETY: The validated range is within the static backing allocation.
-    Some(unsafe { addr_of_mut!(USER).cast::<u8>().add(start) })
+    Some(unsafe { active_backing().add(start) })
 }
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
@@ -743,7 +864,7 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
         else {
             return -12;
         };
-        let backing = addr_of_mut!(USER).cast::<u8>();
+        let backing = active_backing();
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
         for offset in (start..end).step_by(PAGE_SIZE) {
             let index = offset / PAGE_SIZE;
@@ -1146,6 +1267,30 @@ fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
     super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
 }
 
+fn exit_task(frame: &mut SyscallFrame, status: u64) -> i64 {
+    // SAFETY: The active task owns the pointer, which is checked again at exit.
+    if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
+        // SAFETY: user_buffer checked four writable bytes.
+        unsafe { tid.cast::<u32>().write_unaligned(0) };
+    }
+    if let Some(result) = exit_child(frame, status) {
+        return result;
+    }
+    serial("HATOS x86 kernel: /init exit=");
+    serial_hex(status);
+    serial("\r\n");
+    super::halt()
+}
+
+fn sleep_task(frame: &mut SyscallFrame, clock: u64, flags: u64, request: u64) -> i64 {
+    let result = clock_sleep(clock, flags, request);
+    if result == 0 {
+        schedule(frame, 0)
+    } else {
+        result
+    }
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i64 {
     // SAFETY: The entry shim saved a complete, aligned frame on the kernel stack.
     let frame = unsafe { &mut *frame };
@@ -1200,8 +1345,14 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         ),
         217 => getdents64(args[0], args[1], args[2]),
         228 => clock_gettime(args[0], args[1]),
-        35 => clock_sleep(kernel_core::abi::clock_id::CLOCK_MONOTONIC, 0, args[0]),
-        230 => clock_sleep(args[0], args[1], args[2]),
+        24 => schedule(frame, 0),
+        35 => sleep_task(
+            frame,
+            kernel_core::abi::clock_id::CLOCK_MONOTONIC,
+            0,
+            args[0],
+        ),
+        230 => sleep_task(frame, args[0], args[1], args[2]),
         257 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {
@@ -1215,26 +1366,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => i64::from(current_pid()),
         56 => clone_child(frame),
-        59 => exec_child(frame).map_or_else(|error| error, |()| 0),
-        61 => wait_child(args),
+        59 => exec_child(frame).unwrap_or_else(|error| error),
+        61 => wait_child(frame),
         109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
         111 => getpgid(0),
         121 => getpgid(pid_arg(args[0])),
-        60 | 231 => {
-            // SAFETY: The only CPU owns the stored pointer. Revalidate the
-            // range before clearing it at exit.
-            if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
-                // SAFETY: user_buffer checked four writable bytes.
-                unsafe { tid.cast::<u32>().write_unaligned(0) };
-            }
-            if let Some(pid) = exit_child(frame, args[0]) {
-                return pid;
-            }
-            serial("HATOS x86 kernel: /init exit=");
-            serial_hex(args[0]);
-            serial("\r\n");
-            super::halt()
-        }
+        60 | 231 => exit_task(frame, args[0]),
         158 if args[0] == 0x1002 && user_buffer(args[1], 8, false).is_some() => {
             // SAFETY: Userspace requested a checked, canonical FS base.
             unsafe { write_msr(0xc000_0100, args[1]) };
