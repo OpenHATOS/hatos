@@ -238,6 +238,15 @@ Linux (`ubuntu-latest`) GitHub Actions jobs also run StepSecurity Harden-Runner
 `egress-policy: audit` mode as their first step to log outbound network egress
 before any future transition to `block` mode with an allow-list.
 
+Imager release builds (`.github/workflows/imager-release.yml`) publish SLSA
+build provenance attestations for Linux, macOS, and Windows artifacts via
+`actions/attest-build-provenance` (MIT-licensed, keyless OIDC). Verify any
+downloaded release artifact with:
+
+```sh
+gh attestation verify <artifact-file> --repo OpenHATOS/hatos
+```
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host

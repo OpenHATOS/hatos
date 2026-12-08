@@ -12,6 +12,10 @@ permissions:
 jobs:
   linux-deb-appimage:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
     steps:
       - name: Harden Runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -39,6 +43,12 @@ jobs:
           output-file: build/packages/hatos-imager-linux-deb.spdx.json
           upload-artifact: false
           upload-release-assets: false
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            build/packages/*.deb
+            build/packages/*.spdx.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hatos-imager-linux-deb
@@ -48,6 +58,10 @@ jobs:
 
   macos-arm64:
     runs-on: macos-15
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -56,6 +70,12 @@ jobs:
         run: rustup target add aarch64-apple-darwin
       - name: Build macOS ARM64 DMG and tarball
         run: bash scripts/package-imager-macos.sh
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            build/packages/*-macos-arm64.dmg
+            build/packages/*-macos-arm64.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hatos-imager-macos-arm64
@@ -65,6 +85,10 @@ jobs:
 
   windows-x86_64:
     runs-on: windows-latest
+    permissions:
+      id-token: write
+      attestations: write
+      contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -78,6 +102,12 @@ jobs:
       - name: Build Windows ZIP and MSI
         shell: bash
         run: bash scripts/package-imager-windows.sh
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            build/packages/*-windows-x86_64.zip
+            build/packages/*-windows-x86_64.msi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hatos-imager-windows-x86_64
