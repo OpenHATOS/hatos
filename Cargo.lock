@@ -2861,7 +2861,7 @@ dependencies = [
 name = "hatos-logd"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "hatos-syslog",
  "proptest",
@@ -2877,7 +2877,7 @@ name = "hatos-mcp"
 version = "0.1.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "rmcp",
  "serde",
  "serde_json",
