@@ -258,3 +258,30 @@ fn build_takes_the_ab1_layout_options() {
     r.unwrap();
     assert!(out.contains("generation=gen-ab1"), "{out}");
 }
+
+#[test]
+fn build_volume_uses_the_selected_manifest_and_preserves_existing_output() {
+    let env = env("cli-volume");
+    let manifest = env.dir.path("manifest");
+    let output = env.dir.path("volume.ext4");
+    for (flag, manifest_text, label, directory) in [
+        ("--rootfs-list", "dir /etc 755 0 0\n", "hatos-root", "/etc"),
+        (
+            "--data-layout",
+            "version 1\ndir /home 755\n",
+            "hatos-data",
+            "/home",
+        ),
+    ] {
+        fs::write(&manifest, manifest_text).unwrap();
+        let args = ["--out", p(&output), flag, p(&manifest)];
+        go("build-volume", &args).0.unwrap();
+        assert!(debugfs("stats", &output).contains(label));
+        assert!(debugfs(&format!("stat {directory}"), &output).contains("Type: directory"));
+        assert!(go("build-volume", &args).0.is_err());
+        assert!(debugfs("stats", &output).contains(label));
+        fs::remove_file(&output).unwrap();
+    }
+    assert!(go("build-volume", &["--out", p(&output)]).0.is_err());
+    assert!(!output.exists());
+}

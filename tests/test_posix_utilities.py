@@ -107,7 +107,7 @@ class TestPosixUtilities(unittest.TestCase):
     def test_diffutils_packaging_and_manifests(self) -> None:
         self.assertTrue((REPO_ROOT / "config/licenses/diffutils.txt").is_file())
         rust_build = (REPO_ROOT / "scripts/build-rust-kernel.sh").read_text(encoding="utf-8")
-        linux_build = (REPO_ROOT / "scripts/build-qemu.sh").read_text(encoding="utf-8")
+        linux_build = (REPO_ROOT / "scripts/linux-guest-manifest.sh").read_text(encoding="utf-8")
         self.assertIn('$guest_tools/bin/diffutils', rust_build)
         for script_text in (rust_build, linux_build):
             self.assertIn(

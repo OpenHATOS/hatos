@@ -2,6 +2,30 @@
 
 [Wiki home](README.md) · [Development workflow](development.md)
 
+## x86-64 Linux VM
+
+Install the normal build dependencies, the Rust target
+`x86_64-unknown-linux-musl`, QEMU x86-64, OVMF, `sfdisk`, `readelf`,
+`mkfs.fat`, and mtools. The runner expects `OVMF_CODE.fd` and
+`OVMF_VARS.fd` in `/usr/share/edk2/ovmf`. Set `OVMF_DIR` to the directory
+that provides the matching pair on your host.
+
+`just run-x86-linux` opens the desktop in GTK and prints the loopback SSH
+command. Pass `--disk /path/to/storage.raw` to keep one guest disk across
+invocations. The runner initializes this path only if it is absent. It
+reuses the root and data already on an existing disk; use a new image to test
+a rebuilt root filesystem. The runner creates a fresh OVMF variables file
+and EFI boot disk on each launch.
+
+`just smoke-x86-linux` runs headlessly with KVM and a disposable disk. Pass
+`--accel tcg` on a host without KVM. The smoke uses SSH to check the native
+architecture, read-only root, writable data, console target and clean
+shutdown. It opens Notes with virtual USB pointer input, sends USB keyboard
+input and checks rendered output. It boots again to verify data persistence.
+Serial logs and screenshots are saved under `build/x86-linux/`.
+
+## Raspberry Pi 3 B VM and hardware
+
 The ordinary `just boot` and `just boot-linux` commands use the minimal
 initramfs embedded in each kernel. Initramfs-only smoke tests pass a full
 external archive to QEMU. The Rust test archive is
