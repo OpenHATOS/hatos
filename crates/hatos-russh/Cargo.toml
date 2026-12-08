@@ -186,7 +186,7 @@ version = "0.62.0"
 features = ["ssh-encoding"]
 
 [dependencies.russh-util]
-version = "0.52.0"
+version = "0.66.0"
 
 [dependencies.salsa20]
 version = "0.11.0"
