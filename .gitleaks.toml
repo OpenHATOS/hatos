@@ -1,0 +1,29 @@
+title = "HATOS Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude generated build and Cargo target directories from directory scans"
+paths = [
+  '''^build/''',
+  '''^target/''',
+]
+
+[[allowlists]]
+description = "Upstream russh test key fixtures vendored in hatos-russh (no live credentials)"
+paths = [
+  '''^crates/hatos-russh/src/helpers\.rs$''',
+  '''^crates/hatos-russh/src/keys/format/mod\.rs$''',
+  '''^crates/hatos-russh/src/keys/format/tests\.rs$''',
+  '''^crates/hatos-russh/src/keys/mod\.rs$''',
+]
+
+[[allowlists]]
+description = "Kernel disposable-VM cmdline token in storage plan doc (false positive on generic-api-key)"
+paths = [
+  '''^docs/superpowers/plans/2026-12-04-rust-kernel-storage-1-blockdev-vfs\.md$''',
+]
+regexes = [
+  '''hatos\.disposable_vm=1''',
+]

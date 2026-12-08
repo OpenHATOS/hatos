@@ -252,6 +252,15 @@ GitHub secret scanning (`secret_scanning: enabled`) and push protection
 repository settings (verified `2026-12-08`, free for public repositories; no
 workflow required).
 
+The non-required `Gitleaks` workflow (`.github/workflows/gitleaks.yml`) runs
+MIT-licensed `gitleaks` (`v8.30.1`, SHA256-verified) on pull-request commit
+ranges (`pull_request`) and full git history (`push` to `main`, weekly
+schedule, and `workflow_dispatch`). Known non-secret fixtures are allowlisted
+with rationale in [`.gitleaks.toml`](../.gitleaks.toml) (`crates/hatos-russh/`
+upstream test keys, `docs/superpowers/plans/2026-12-04-rust-kernel-storage-1-blockdev-vfs.md`
+`hatos.disposable_vm=1` cmdline token, and generated `build/`/`target/`
+directories). Run `just secrets` locally when `gitleaks` is installed.
+
 Automated dependency and GitHub Actions updates are managed by Renovate
 (`renovate.json`: `config:recommended`, 3-day `minimumReleaseAge`, squash
 auto-merge for `minor`, `patch`, `pin`, and `digest` updates) alongside GitHub
