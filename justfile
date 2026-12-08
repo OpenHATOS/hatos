@@ -309,6 +309,10 @@ check-kernel:
     cargo test --manifest-path kernel/Cargo.toml --target x86_64-unknown-linux-gnu -p kernel-core -p hatos-boot --locked
     RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path kernel/Cargo.toml --target aarch64-unknown-none-softfloat --workspace --no-deps --locked
 
+# Boot the experimental x86-64 UEFI kernel with a static musl /init in QEMU.
+smoke-x86-rust-uefi:
+    python3 scripts/smoke-x86-rust-uefi.py
+
 # Build the ARM64 Rust kernel Image, embedded initramfs, and standalone QEMU DTB.
 build-rust-kernel:
     bash scripts/build-rust-kernel.sh

@@ -1,4 +1,4 @@
-//! Zero-allocation static `AArch64` ELF64 parser for loading `aarch64-unknown-linux-musl` binaries.
+//! Zero-allocation ELF64 parser for static Linux executables.
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -6,6 +6,7 @@ const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
+const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
@@ -35,7 +36,15 @@ pub struct LoadSegment {
     pub exec: bool,
 }
 
-/// Parsed static `AArch64` ELF64 metadata and `PT_LOAD` table.
+/// The userspace instruction set expected by a kernel's ELF loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Machine {
+    Aarch64 = EM_AARCH64,
+    X86_64 = EM_X86_64,
+}
+
+/// Parsed static ELF64 metadata and `PT_LOAD` table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElfImage {
     pub entry: u64,
@@ -118,6 +127,14 @@ fn checked_load_bytes(start: u64, end: u64, memsz: usize, total: u64) -> Result<
 /// # Errors
 /// Returns [`ElfError`] if the ELF header or `PT_LOAD` segments are invalid or unsupported.
 pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
+    parse_for_machine(bytes, Machine::Aarch64)
+}
+
+/// Parse and validate a static ELF64 image for the selected machine.
+///
+/// # Errors
+/// Returns [`ElfError`] for an unsupported header or invalid load segment.
+pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, ElfError> {
     if bytes.len() < 64 {
         return Err(ElfError::Truncated);
     }
@@ -129,7 +146,7 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
     }
     let e_type = read_u16(bytes, 16)?;
     let e_machine = read_u16(bytes, 18)?;
-    if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != EM_AARCH64 {
+    if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != machine as u16 {
         return Err(ElfError::UnsupportedFormat);
     }
     let load_bias = if e_type == ET_DYN { PIE_LOAD_BASE } else { 0 };
@@ -226,13 +243,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_synthetic_aarch64_elf64() {
+    fn parses_static_elf64_for_the_selected_machine() {
         let mut buf = vec![0u8; 256];
         buf[0..4].copy_from_slice(&ELF_MAGIC);
         buf[4] = ELFCLASS64;
         buf[5] = ELFDATA2LSB;
         buf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
-        buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
         buf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes()); // entry
         buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
         buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
@@ -246,13 +262,24 @@ mod tests {
         buf[96..104].copy_from_slice(&200u64.to_le_bytes()); // p_filesz
         buf[104..112].copy_from_slice(&0x2000u64.to_le_bytes()); // p_memsz
 
-        let image = parse(&buf).expect("valid elf64");
-        assert_eq!(image.entry, 0x40_1000);
-        assert_eq!(image.phdr_vaddr, 0x40_0040);
-        assert_eq!(image.highest_vaddr, 0x40_2000);
-        assert_eq!(image.segments().len(), 1);
-        assert!(image.segments()[0].exec);
-        assert!(!image.segments()[0].write);
+        for (machine, other) in [
+            (Machine::Aarch64, Machine::X86_64),
+            (Machine::X86_64, Machine::Aarch64),
+        ] {
+            buf[18..20].copy_from_slice(&(machine as u16).to_le_bytes());
+            let image = parse_for_machine(&buf, machine).expect("valid elf64");
+            assert_eq!(image.entry, 0x40_1000);
+            assert_eq!(image.phdr_vaddr, 0x40_0040);
+            assert_eq!(image.highest_vaddr, 0x40_2000);
+            assert_eq!(image.segments().len(), 1);
+            assert!(image.segments()[0].exec);
+            assert!(!image.segments()[0].write);
+            assert_eq!(
+                parse_for_machine(&buf, other),
+                Err(ElfError::UnsupportedFormat)
+            );
+        }
+        assert_eq!(parse(&buf), Err(ElfError::UnsupportedFormat));
     }
 
     #[test]
