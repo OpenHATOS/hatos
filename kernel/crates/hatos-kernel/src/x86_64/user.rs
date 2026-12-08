@@ -886,6 +886,7 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
         }
+        0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
         0x5421 => {
             let Some(input) = user_buffer(address, 4, false) else {
                 return -14;

@@ -61,6 +61,10 @@ struct Descriptor {
 enum File {
     Console {
         access: u32,
+        rdev: u64,
+    },
+    Null {
+        access: u32,
     },
     Stream {
         peer: Option<u64>,
@@ -85,6 +89,14 @@ enum File {
         access: u32,
         stat: Stat,
     },
+}
+
+fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
+    match rdev {
+        0x0401 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0103 => Ok(File::Null { access }),
+        _ => Err(-errno::ENODEV),
+    }
 }
 
 pub(super) const TIOCGPTN: u32 = 0x8004_5430;
@@ -146,12 +158,14 @@ pub(super) fn init(root: MemFs) {
                     0,
                     File::Console {
                         access: open_flags::O_RDONLY,
+                        rdev: (5 << 8) | 1,
                     },
                 ),
                 (
                     1,
                     File::Console {
                         access: open_flags::O_WRONLY,
+                        rdev: (5 << 8) | 1,
                     },
                 ),
             ]),
@@ -262,10 +276,16 @@ impl Namespace {
 
     fn stat_fd(&self, fd: u64) -> Result<Stat, i64> {
         match self.file(fd)? {
-            File::Console { .. } => Ok(Stat {
+            File::Console { rdev, .. } => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o600,
                 st_nlink: 1,
-                st_rdev: (5 << 8) | 1,
+                st_rdev: *rdev,
+                ..Stat::default()
+            }),
+            File::Null { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_rdev: (1 << 8) | 3,
                 ..Stat::default()
             }),
             File::Regular {
@@ -332,6 +352,9 @@ impl Namespace {
             }
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
+                volume.create_char_dev("/console", 0o600, 5, 1)?;
+                volume.create_char_dev("/tty1", 0o600, 4, 1)?;
+                volume.create_char_dev("/null", 0o666, 1, 3)?;
             }
             "tmpfs" => {
                 if let Some(mode) = data
@@ -541,8 +564,7 @@ impl Namespace {
 
     fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
-        let create = flags & open_flags::O_CREAT != 0;
-        let exclusive = create && flags & open_flags::O_EXCL != 0;
+        let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
         let fd = self.allocate_fd(0)?;
         let (filesystem, inode, read_only, fstype, location) =
             match self.lookup_at(dir, path, !exclusive && flags & O_NOFOLLOW == 0) {
@@ -564,7 +586,7 @@ impl Namespace {
                 }
                 Err(error)
                     if error == -errno::ENOENT
-                        && create
+                        && flags & open_flags::O_CREAT != 0
                         && !path.is_empty()
                         && !path.ends_with('/')
                         && flags & O_DIRECTORY == 0 =>
@@ -603,6 +625,9 @@ impl Namespace {
             NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
                 let stat = volume.stat(inode)?;
                 self.open_master(access, stat)?
+            }
+            NodeKind::Device if fstype == "devtmpfs" => {
+                console_device(volume.stat(inode)?.st_rdev, access)?
             }
             NodeKind::Device if fstype == "devpts" => {
                 let path = volume.node_path(inode)?;
@@ -696,11 +721,21 @@ impl Namespace {
                 }
                 Ok(count)
             }
-            File::Console { access } if *access == open_flags::O_RDONLY && output.is_empty() => {
-                Ok(0)
+            File::Console { access, .. } | File::Null { access }
+                if *access == open_flags::O_WRONLY =>
+            {
+                Err(-errno::EBADF)
             }
-            File::Console { access } if *access == open_flags::O_RDONLY => Err(-errno::EAGAIN),
-            File::Console { .. } => Err(-errno::EBADF),
+            File::Null { .. } => Ok(0),
+            File::Console { .. } if output.is_empty() => Ok(0),
+            File::Console { .. } => {
+                let count = super::serial_read(output);
+                if count == 0 {
+                    Err(-errno::EAGAIN)
+                } else {
+                    Ok(count)
+                }
+            }
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
@@ -751,7 +786,14 @@ impl Namespace {
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
-        if let Some(File::Console { access }) = self.files.get(&id) {
+        if let Some(File::Null { access }) = self.files.get(&id) {
+            return if *access == open_flags::O_RDONLY {
+                Err(-errno::EBADF)
+            } else {
+                Ok(input.len())
+            };
+        }
+        if let Some(File::Console { access, .. }) = self.files.get(&id) {
             if *access == open_flags::O_RDONLY {
                 return Err(-errno::EBADF);
             }
@@ -1087,6 +1129,19 @@ pub(super) fn close(fd: u64) -> i64 {
     with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Console { rdev: 0x0401, .. }) {
+            return Err(-errno::ENOTTY);
+        }
+        match (request, value & u64::from(u32::MAX)) {
+            (0x4b3a, 0) | (0x4b45, 1) => Ok(0), // KD_TEXT and K_XLATE
+            _ => Err(-errno::EINVAL),
+        }
+    })
+    .unwrap_or_else(|error| error)
+}
+
 pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
     with_root(|ns| {
         let file = ns.file(fd)?;
@@ -1253,7 +1308,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
         let (status, extra) = match ns.file_mut(fd)? {
             File::Datagram(socket) => (&mut socket.flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
-            File::Console { access } | File::Terminal { access, .. }
+            File::Console { access, .. }
+            | File::Null { access }
+            | File::Terminal { access, .. }
                 if command == fd_cmd::F_GETFL =>
             {
                 return Ok(i64::from(*access));

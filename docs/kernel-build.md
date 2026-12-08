@@ -37,6 +37,9 @@ descriptor retains its own close-on-exec flag. File unlink supports absolute and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
 RAM files support create, truncate, append and same-filesystem rename.
 Timer waits spin on the calibrated counter in this single-task VM path.
+The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
+`/dev/null`. The serial tty accepts text mode and translated keyboard mode.
+Reads return `EAGAIN` when COM1 has no byte ready.
 PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.

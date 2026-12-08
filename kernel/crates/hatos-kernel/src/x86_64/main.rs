@@ -231,6 +231,23 @@ fn serial_bytes(value: &[u8]) {
     }
 }
 
+fn serial_read(output: &mut [u8]) -> usize {
+    let mut count = 0;
+    for slot in output {
+        let status: u8;
+        // SAFETY: These are the QEMU COM1 status and receive registers.
+        unsafe {
+            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 1 == 0 {
+                break;
+            }
+            asm!("in al, dx", in("dx") 0x3f8_u16, out("al") *slot, options(nomem, nostack, preserves_flags));
+        }
+        count += 1;
+    }
+    count
+}
+
 fn serial_hex(mut value: u64) {
     let mut ascii = [b'0'; 16];
     for digit in ascii.iter_mut().rev() {

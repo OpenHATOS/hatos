@@ -173,6 +173,9 @@ extern "C" fn main(
     if !test_exec() {
         return 23;
     }
+    if !test_console_devices() {
+        return 24;
+    }
     let message =
         b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork and exec: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
@@ -677,5 +680,25 @@ fn test_exec() -> bool {
             && getpid() == 1
             && syscall(72, 42_i32, 1_u64) == 1
             && close(42) == 0
+    }
+}
+
+fn test_console_devices() -> bool {
+    let mut byte = 0;
+    // SAFETY: Paths are static C strings and the I/O buffers contain one byte.
+    unsafe {
+        let console = open(c"/dev/tty1".as_ptr(), 2);
+        let null = open(c"/dev/null".as_ptr(), 2);
+        console >= 0
+            && null >= 0
+            && ioctl(console, 0x4b3a, 0_i32) == 0
+            && ioctl(console, 0x4b45, 1_i32) == 0
+            && ioctl(null, 0x4b3a, 0_i32) == -1
+            && *__errno_location() == 25
+            && read(null, &raw mut byte, 1) == 0
+            && write(null, b"x".as_ptr(), 1) == 1
+            && write(console, b"serial tty: PASS\n".as_ptr(), 17) == 17
+            && close(console) == 0
+            && close(null) == 0
     }
 }
