@@ -52,6 +52,10 @@ boots without a drive and without a root selector with serial disabled. In
 those cases the test powers off through the framebuffer console on `tty1`
 using the virtual USB keyboard.
 
+The host preflight tests accept a synthetic ELF64 header for the running
+architecture and reject an otherwise valid header for the other supported
+architecture. The SD-root smoke tests exercise the AArch64 boot path in QEMU.
+
 `just smoke-sdroot-interchange` writes two files while booted under
 Linux. The host builds two committed journal transactions and revokes one
 of their writes. The smoke verifies that rebuilding for Rust preserved the
