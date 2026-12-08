@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn read(fd: i32, data: *mut u8, length: usize) -> isize;
     fn ioctl(fd: i32, request: i32, ...) -> i32;
+    fn __errno_location() -> *mut core::ffi::c_int;
     fn syscall(number: i64, ...) -> i64;
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
@@ -113,8 +114,17 @@ extern "C" fn main() -> i32 {
     if !test_clock() {
         return 14;
     }
+    // SAFETY: PID 1 has no children, so neither optional output is written.
+    if unsafe {
+        syscall(61, -1_i64, 0_u64, 1_u64, 0_u64) != -1
+            || *__errno_location() != 10
+            || syscall(61, -1_i64, 0_u64, 4_u64, 0_u64) != -1
+            || *__errno_location() != 22
+    } {
+        return 15;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory and clock: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock and wait4: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0

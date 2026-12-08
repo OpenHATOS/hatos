@@ -760,6 +760,17 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         16 => ioctl(args[0], args[1], args[2]),
         9 => mmap(args),
         39 | 186 => 1,
+        61 => {
+            use kernel_core::abi::{errno, proc};
+            // The x86 guest currently runs only PID 1, with no children to reap.
+            const LINUX_WAIT_FLAGS: u64 =
+                proc::WNOHANG | proc::WUNTRACED | proc::WCONTINUED | 0xe000_0000;
+            if args[2] & u64::from(u32::MAX) & !LINUX_WAIT_FLAGS == 0 {
+                -errno::ECHILD
+            } else {
+                -errno::EINVAL
+            }
+        }
         60 | 231 => {
             // SAFETY: The only CPU owns the stored pointer. Revalidate the
             // range before clearing it at exit.

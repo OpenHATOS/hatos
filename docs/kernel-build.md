@@ -28,7 +28,7 @@ exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file
 opens and metadata. Monotonic time uses the VM timestamp counter calibrated
 with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
-both clocks. Abstract addresses and blocking socket waits are pending.
+both clocks and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
 PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.
