@@ -288,6 +288,28 @@ Excluded from Miri:
   (`dtb::tests::`, `ext2::tests::`, `tests/ext4.rs`) or scan multi-megabyte
   synthetic disk images (`fat32::tests::`, `jbd2::tests::`).
 
+Run `just geiger` (requires `cargo-geiger` `0.14.0`, installable via
+`cargo binstall --no-confirm cargo-geiger@0.14.0`) to run `scripts/cargo-geiger.py`
+and print per-crate `unsafe` usage counts across all 33 userspace crates and all
+4 kernel crates (`aarch64-unknown-none-softfloat` for bare-metal kernel crates).
+The non-required `Cargo Geiger` workflow (`.github/workflows/cargo-geiger.yml`)
+publishes this Markdown table to `$GITHUB_STEP_SUMMARY` on pull requests,
+pushes to `main`, weekly schedules, and `workflow_dispatch`. Measured baseline
+(`2026-12-08`, `Functions / Expressions / Impls / Traits / Methods` used/total):
+- Kernel crates (expected `unsafe` for MMIO, inline AArch64 assembly, page tables,
+  and boot): `hatos-kernel` (`0/0 / 702/702 / 6/6 / 0/0 / 3/3`), `hatos-boot`
+  (`0/0 / 151/151 / 2/2 / 0/0 / 3/3`), `hatos-uartboot` (`0/0 / 19/19 / 0/0 / 0/0 / 0/0`),
+  `kernel-core` (`0/0 / 0/0 / 0/0 / 0/0 / 0/0`).
+- Userspace crates: 18 of 33 crates report `0/0` across all metrics (including
+  `hatos-pe` and `hatos-winsrv` with `#![forbid(unsafe_code)]`); the remaining 15
+  crates have bounded `unsafe` primarily for Linux/Win32 ABI shims and syscalls
+  (`hatos-win32` `13/13 / 1029/1029`, `hatos-ff-search` `10/10 / 685/685 / 10/10 / 0/0 / 1/1`,
+  `hatos-init` `0/0 / 76/76`, `hatos-sshd` `0/0 / 36/36`, `hatos-image` `0/0 / 34/39`,
+  `hatos-net` `0/0 / 29/29`, `hatos-ui` `0/0 / 16/16`, `hatos-mount` `0/0 / 11/11`,
+  `hatos-compositor` `0/0 / 9/9`, `hatos-shell` `0/0 / 8/8`, `hatos-console` `0/0 / 4/4`,
+  `hatos-telemetry` `0/0 / 4/4`, `hatos-graphics` `0/0 / 2/2`, `hatos-russh` `0/0 / 2/2`,
+  `hatos-rg` `0/0 / 1/1` — 15 crates with non-zero counts, 18 with `0/0`).
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
