@@ -233,6 +233,11 @@ SPDX JSON SBOM with Syft (`anchore/sbom-action`) on pull requests, pushes to
 workflow artifact, and scans it with Grype. `.github/workflows/imager-release.yml`
 also generates an SPDX SBOM alongside packaged Linux release artifacts.
 
+Linux (`ubuntu-latest`) GitHub Actions jobs also run StepSecurity Harden-Runner
+(`step-security/harden-runner`, Apache-2.0, free for public repositories) in
+`egress-policy: audit` mode as their first step to log outbound network egress
+before any future transition to `block` mode with an allow-list.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
