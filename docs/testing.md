@@ -222,6 +222,11 @@ runs OpenSSF Scorecard on `main`, `branch_protection_rule` changes, weekly
 schedules, and `workflow_dispatch`, publishing SARIF results to GitHub Code
 Scanning and updating the OpenSSF Scorecard badge.
 
+The non-required `Grype` workflow (`.github/workflows/grype.yml`) scans the
+repository filesystem on pull requests, pushes to `main`, weekly schedules, and
+`workflow_dispatch` with `anchore/scan-action` (MIT-licensed, SHA-pinned) and
+uploads SARIF results to GitHub Code Scanning.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
