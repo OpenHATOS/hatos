@@ -75,7 +75,7 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
-                        if ("HATOS x86 musl CRT, PID, mmap and virtual mounts: PASS" in log
+                        if ("HATOS x86 musl CRT, PID, mmap, virtual mounts and PTY: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return

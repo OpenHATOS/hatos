@@ -432,6 +432,56 @@ fn read_file(fd: u64, address: u64, length: u64) -> i64 {
     })
 }
 
+fn write_file(fd: u64, address: u64, length: u64) -> i64 {
+    let Ok(length) = usize::try_from(length) else {
+        return -22;
+    };
+    let input = if length == 0 {
+        &[]
+    } else {
+        let Some(data) = user_buffer(address, length, false) else {
+            return -14;
+        };
+        // SAFETY: The checked range is readable and there is only one task.
+        unsafe { core::slice::from_raw_parts(data, length) }
+    };
+    if matches!(fd, 1 | 2) {
+        super::serial_bytes(input);
+        i64::try_from(length).unwrap_or(-22)
+    } else {
+        super::fs::write(fd, input)
+    }
+}
+
+fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
+    let [a, b, c, d, ..] = request.to_le_bytes();
+    let request = u32::from_le_bytes([a, b, c, d]);
+    match request {
+        super::fs::TIOCGPTN => {
+            let Some(output) = user_buffer(address, 4, true) else {
+                return -14;
+            };
+            match super::fs::pty_ioctl(fd, request, 0) {
+                Ok(index) => {
+                    // SAFETY: Four writable bytes were validated above.
+                    unsafe { output.cast::<u32>().write_unaligned(index) };
+                    0
+                }
+                Err(error) => error,
+            }
+        }
+        super::fs::TIOCSPTLCK => {
+            let Some(input) = user_buffer(address, 4, false) else {
+                return -14;
+            };
+            // SAFETY: Four readable bytes were validated above.
+            let value = unsafe { input.cast::<u32>().read_unaligned() };
+            super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
+        }
+        _ => -25,
+    }
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
     let args = unsafe { &*args };
@@ -464,19 +514,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
                 }
             },
         ),
-        1 if matches!(args[0], 1 | 2) => {
-            let Ok(len) = usize::try_from(args[2]) else {
-                return -22;
-            };
-            let Some(data) = user_buffer(args[1], len, false) else {
-                return -14;
-            };
-            // SAFETY: user_buffer proved the buffer lies in mapped pages.
-            let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-            super::serial_bytes(bytes);
-            i64::try_from(len).unwrap_or_else(|_| fail("write count exceeds signed limit"))
-        }
-        1 => -9,
+        1 => write_file(args[0], args[1], args[2]),
+        16 => ioctl(args[0], args[1], args[2]),
         9 => mmap(args),
         39 | 186 => 1,
         60 | 231 => {

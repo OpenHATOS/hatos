@@ -162,7 +162,8 @@ on AArch64 and x86-64.
 
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
 single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
-checks console output, anonymous memory mapping, and the initial RAM-backed mounts. See the
+checks console output, anonymous memory mapping, the initial RAM-backed mounts,
+and a Unix98 pseudo-terminal round trip. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.

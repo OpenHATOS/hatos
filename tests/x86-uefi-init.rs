@@ -15,6 +15,7 @@ unsafe extern "C" {
     ) -> i32;
     fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn read(fd: i32, data: *mut u8, length: usize) -> isize;
+    fn ioctl(fd: i32, request: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
@@ -73,8 +74,7 @@ extern "C" fn main() -> i32 {
                 return 7;
             }
         }
-        if mkdir(c"/sys/test".as_ptr(), 0o755) == 0 || mkdir(c"/dev/pts".as_ptr(), 0o755) != 0
-        {
+        if mkdir(c"/sys/test".as_ptr(), 0o755) == 0 || mkdir(c"/dev/pts".as_ptr(), 0o755) != 0 {
             return 8;
         }
         if mount(
@@ -97,12 +97,60 @@ extern "C" fn main() -> i32 {
             return 9;
         }
     }
-    let message = b"HATOS x86 musl CRT, PID, mmap and virtual mounts: PASS\n";
+    if !test_pty() {
+        return 10;
+    }
+    let message = b"HATOS x86 musl CRT, PID, mmap, virtual mounts and PTY: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
     } else {
         4
+    }
+}
+
+fn test_pty() -> bool {
+    const TIOCGPTN: i32 = i32::from_ne_bytes(0x8004_5430_u32.to_ne_bytes());
+    const TIOCSPTLCK: i32 = 0x4004_5431;
+    // SAFETY: The paths and mount options are NUL-terminated C strings.
+    // ioctl receives initialized pointers of the requested size.
+    unsafe {
+        if mount(
+            c"devpts".as_ptr(),
+            c"/dev/pts".as_ptr(),
+            c"devpts".as_ptr(),
+            0,
+            c"mode=0620,ptmxmode=0666".as_ptr().cast(),
+        ) != 0
+        {
+            return false;
+        }
+        let master = open(c"/dev/ptmx".as_ptr(), 2);
+        let mut index = u32::MAX;
+        if master < 0 || ioctl(master, TIOCGPTN, &raw mut index) != 0 || index != 0 {
+            return false;
+        }
+        let unlocked = 0_u32;
+        if open(c"/dev/pts/0".as_ptr(), 2) >= 0
+            || ioctl(master, TIOCSPTLCK, &raw const unlocked) != 0
+        {
+            return false;
+        }
+        let slave = open(c"/dev/pts/0".as_ptr(), 2);
+        let mut buffer = [0_u8; 8];
+        slave >= 0
+            && write(master, b"in\n".as_ptr(), 3) == 3
+            && read(slave, buffer.as_mut_ptr(), buffer.len()) == 3
+            && &buffer[..3] == b"in\n"
+            && read(master, buffer.as_mut_ptr(), buffer.len()) == 4
+            && &buffer[..4] == b"in\r\n"
+            && write(slave, b"out\n".as_ptr(), 4) == 4
+            && read(master, buffer.as_mut_ptr(), buffer.len()) == 5
+            && &buffer[..5] == b"out\r\n"
+            && close(master) == 0
+            && read(slave, buffer.as_mut_ptr(), buffer.len()) == 0
+            && open(c"/dev/pts/0".as_ptr(), 2) < 0
+            && close(slave) == 0
     }
 }
 

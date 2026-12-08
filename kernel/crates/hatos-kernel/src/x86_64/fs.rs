@@ -10,6 +10,7 @@ use kernel_core::{
     abi::{errno, mount_flags, open_flags},
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
+    pty::{PTY_COUNT_MAX, PtyPair},
     vfs::{MemFs, parse_tmpfs_size},
 };
 
@@ -17,17 +18,30 @@ const RAM_ROOT: FsId = FsId(1);
 const FIRST_MOUNT: u32 = 2;
 const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-struct File {
-    filesystem: FsId,
-    inode: u64,
-    offset: usize,
+enum File {
+    Regular {
+        filesystem: FsId,
+        inode: u64,
+        offset: usize,
+    },
+    Terminal {
+        index: u32,
+        master: bool,
+        access: u32,
+    },
 }
+
+pub(super) const TIOCGPTN: u32 = 0x8004_5430;
+pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
 
 struct Namespace {
     tree: MountTree,
     volumes: BTreeMap<FsId, MemFs>,
     files: BTreeMap<u64, File>,
     next_fs: u32,
+    devpts: Option<(FsId, u32)>,
+    ptys: BTreeMap<u32, PtyPair>,
+    next_pty: u32,
 }
 
 fn spec(id: FsId, name: &str, flags: MountFlags) -> MountSpec {
@@ -62,6 +76,9 @@ pub(super) fn init(root: MemFs) {
             volumes: BTreeMap::from([(RAM_ROOT, root)]),
             files: BTreeMap::new(),
             next_fs: FIRST_MOUNT,
+            devpts: None,
+            ptys: BTreeMap::new(),
+            next_pty: 0,
         }));
     }
 }
@@ -96,6 +113,8 @@ impl Namespace {
             ("proc", "") => (0x9fa0, mount_flags::MS_RDONLY, None),
             ("sysfs", "") => (0x6265_6572, mount_flags::MS_RDONLY, None),
             ("devtmpfs", "") => (0x0102_1994, 0, Some(TMPFS_MAX_BYTES)),
+            ("devpts", _) if self.devpts.is_none() => (0x1cd1, 0, None),
+            ("devpts", _) => return Err(-errno::EBUSY),
             ("tmpfs", _) => (
                 0x0102_1994,
                 0,
@@ -116,6 +135,9 @@ impl Namespace {
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
             }
+            "devtmpfs" => {
+                volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
+            }
             "tmpfs" => {
                 if let Some(mode) = data
                     .split(',')
@@ -127,9 +149,25 @@ impl Namespace {
             }
             _ => {}
         }
+        let pts_mode = if kind == "devpts" {
+            let mut mode = 0o600;
+            for option in data.split(',').filter(|option| !option.is_empty()) {
+                if let Some(value) = option.strip_prefix("mode=") {
+                    mode = u32::from_str_radix(value, 8).map_err(|_| -errno::EINVAL)? & 0o777;
+                } else if option != "ptmxmode=0666" {
+                    return Err(-errno::EINVAL);
+                }
+            }
+            Some(mode)
+        } else {
+            None
+        };
         self.tree
             .attach(location, spec(id, kind, MountFlags::from_bits(flags)))?;
         self.volumes.insert(id, volume);
+        if let Some(mode) = pts_mode {
+            self.devpts = Some((id, mode));
+        }
         self.next_fs = next_fs;
         Ok(())
     }
@@ -155,35 +193,141 @@ impl Namespace {
         Ok(())
     }
 
-    fn open(&mut self, path: &str) -> Result<u64, i64> {
+    fn open(&mut self, path: &str, access: u32) -> Result<u64, i64> {
         let location = self.lookup(path)?;
-        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-        if self.volumes.kind(filesystem, &location.vnode)? != NodeKind::Regular {
-            return Err(-errno::EISDIR);
-        }
+        let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        let filesystem = spec.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
+        let volume = self.volumes.get(&filesystem).ok_or(-errno::ENOENT)?;
         let fd = (3..128)
             .find(|fd| !self.files.contains_key(fd))
             .ok_or(-errno::EMFILE)?;
-        self.files.insert(
-            fd,
-            File {
+        let file = match volume.node_kind(inode)? {
+            NodeKind::Regular if access == open_flags::O_RDONLY => File::Regular {
                 filesystem,
                 inode,
                 offset: 0,
             },
-        );
+            NodeKind::Regular => return Err(-errno::EACCES),
+            NodeKind::Device
+                if spec.fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" =>
+            {
+                self.open_master(access)?
+            }
+            NodeKind::Device if spec.fstype == "devpts" => {
+                let path = volume.node_path(inode)?;
+                let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
+                let pair = self.ptys.get_mut(&index).ok_or(-errno::ENOENT)?;
+                if pair.locked || !pair.master_open {
+                    return Err(-errno::EIO);
+                }
+                pair.slave_opens += 1;
+                pair.slave_ever_opened = true;
+                File::Terminal {
+                    index,
+                    master: false,
+                    access,
+                }
+            }
+            NodeKind::Directory => return Err(-errno::EISDIR),
+            _ => return Err(-errno::ENODEV),
+        };
+        self.files.insert(fd, file);
         Ok(fd)
     }
 
+    fn open_master(&mut self, access: u32) -> Result<File, i64> {
+        let (pts, mode) = self.devpts.ok_or(-errno::ENODEV)?;
+        if self.ptys.len() >= PTY_COUNT_MAX {
+            return Err(-errno::ENOSPC);
+        }
+        let index = self.next_pty;
+        let next = index.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let volume = self.volumes.get_mut(&pts).ok_or(-errno::ENODEV)?;
+        volume.create_char_dev(
+            &alloc::format!("/{index}"),
+            mode,
+            136 + index / 256,
+            index % 256,
+        )?;
+        self.ptys.insert(index, PtyPair::new(index));
+        self.next_pty = next;
+        Ok(File::Terminal {
+            index,
+            master: true,
+            access,
+        })
+    }
+
     fn read(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
-        let file = self.files.get_mut(&fd).ok_or(-errno::EBADF)?;
-        let root = self.volumes.get(&file.filesystem).ok_or(-errno::ENOENT)?;
-        let count = root.read_at(file.inode, file.offset, output)?;
-        file.offset += count;
-        Ok(count)
+        match self.files.get_mut(&fd).ok_or(-errno::EBADF)? {
+            File::Regular {
+                filesystem,
+                inode,
+                offset,
+            } => {
+                let root = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+                let count = root.read_at(*inode, *offset, output)?;
+                *offset += count;
+                Ok(count)
+            }
+            File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
+            File::Terminal { .. } if output.is_empty() => Ok(0),
+            File::Terminal { index, master, .. } => {
+                let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
+                if *master {
+                    pair.master_read(output)
+                } else {
+                    pair.slave_read(output)
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
+        let Some(File::Terminal {
+            index,
+            master,
+            access,
+        }) = self.files.get(&fd)
+        else {
+            return Err(-errno::EBADF);
+        };
+        if *access == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
+        if *master {
+            pair.master_write(input)
+        } else {
+            pair.slave_write(input)
+        }
+    }
+
+    fn close(&mut self, fd: u64) -> Result<(), i64> {
+        let file = self.files.remove(&fd).ok_or(-errno::EBADF)?;
+        if let File::Terminal { index, master, .. } = file {
+            let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+            if master {
+                pair.master_open = false;
+                let (id, _) = self.devpts.ok_or(-errno::EIO)?;
+                self.volumes
+                    .get_mut(&id)
+                    .ok_or(-errno::EIO)?
+                    .unlink(&alloc::format!("/{index}"), false)?;
+            } else {
+                pair.slave_opens -= 1;
+            }
+            if !pair.master_open && pair.slave_opens == 0 {
+                self.ptys.remove(&index);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -205,10 +349,21 @@ pub(super) fn mkdir(path: &str, mode: u32) -> i64 {
 }
 
 pub(super) fn open(path: &str, flags: u64) -> i64 {
-    if flags & !u64::from(open_flags::O_CLOEXEC | 0x8000) != 0 {
+    const O_NOCTTY: u32 = 0x100;
+    const O_LARGEFILE: u32 = 0x8000;
+    let allowed = open_flags::O_ACCMODE
+        | open_flags::O_CLOEXEC
+        | open_flags::O_NONBLOCK
+        | O_NOCTTY
+        | O_LARGEFILE;
+    let Ok(flags) = u32::try_from(flags) else {
+        return -errno::EINVAL;
+    };
+    let access = flags & open_flags::O_ACCMODE;
+    if flags & !allowed != 0 || access == open_flags::O_ACCMODE {
         return -errno::EINVAL;
     }
-    with_root(|ns| ns.open(path)).map_or_else(
+    with_root(|ns| ns.open(path, access)).map_or_else(
         |error| error,
         |fd| i64::try_from(fd).unwrap_or(-errno::EINVAL),
     )
@@ -221,6 +376,35 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     )
 }
 
+pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
+    with_root(|ns| ns.write(fd, input)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
 pub(super) fn close(fd: u64) -> i64 {
-    with_root(|ns| ns.files.remove(&fd).ok_or(-errno::EBADF)).map_or_else(|error| error, |_| 0)
+    with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
+    with_root(|ns| {
+        let file = ns.files.get(&fd).ok_or(-errno::EBADF)?;
+        let File::Terminal {
+            index,
+            master: true,
+            ..
+        } = file
+        else {
+            return Err(-errno::ENOTTY);
+        };
+        match request {
+            TIOCGPTN => Ok(*index),
+            TIOCSPTLCK => {
+                ns.ptys.get_mut(index).ok_or(-errno::EIO)?.locked = value != 0;
+                Ok(0)
+            }
+            _ => Err(-errno::ENOTTY),
+        }
+    })
 }
