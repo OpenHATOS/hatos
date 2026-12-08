@@ -196,8 +196,25 @@ extern "C" fn main(
     if !test_random() {
         return 30;
     }
+    const LARGE_MAP: usize = 20 * 1024 * 1024;
+    // SAFETY: The length is page-aligned and no file or address hint is supplied.
+    let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x22, -1, 0) };
+    if large.addr() == usize::MAX {
+        return 31;
+    }
+    // SAFETY: The successful mapping covers the first and last bytes.
+    unsafe {
+        let end = large.add(LARGE_MAP - 1);
+        if large.read_volatile() != 0 || end.read_volatile() != 0 {
+            return 32;
+        }
+        end.write_volatile(42);
+        if end.read_volatile() != 42 {
+            return 33;
+        }
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random and child ownership: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership and large maps: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0

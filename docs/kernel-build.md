@@ -74,7 +74,12 @@ A supported mode appears as `/dev/fb0` with Linux fixed and variable
 screen information and a shared, uncached pixel mapping. The VM framebuffer
 fixture verifies mode ioctls and pixel writeback.
 
-The VM path runs one task at a time in a fixed user address range. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+The VM path runs one task at a time. Each process has a 64 MiB private
+window for the executable, anonymous memory, heap, and stack. The first
+48 MiB cover the executable and anonymous maps. The kernel reserves a
+512 MiB heap below 1 GiB for process images and other kernel allocations.
+New processes can fail to allocate memory before the task table fills.
+The framebuffer mapping starts after the private window. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
 `/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
 command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
 pointer, return address, flags, arguments, and preserved integer registers

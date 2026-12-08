@@ -11,7 +11,7 @@ use core::{
 };
 use linked_list_allocator::Heap;
 
-pub(super) const HEAP_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const HEAP_BYTES: usize = 512 * 1024 * 1024;
 pub(super) const HEAP_PAGES: usize = HEAP_BYTES / 4096;
 
 struct Allocator(UnsafeCell<Heap>);

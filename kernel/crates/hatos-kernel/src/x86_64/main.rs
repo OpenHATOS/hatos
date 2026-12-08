@@ -40,7 +40,7 @@ type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
 struct MemoryMap([u8; 65536]);
 
 #[repr(C, align(4096))]
-struct PageTables([[u64; 512]; 14]);
+struct PageTables([[u64; 512]; 6 + user::USER_LEAF_TABLES]);
 
 #[repr(C, packed)]
 struct DescriptorTable {
@@ -49,7 +49,7 @@ struct DescriptorTable {
 }
 
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
-static mut TABLES: PageTables = PageTables([[0; 512]; 14]);
+static mut TABLES: PageTables = PageTables([[0; 512]; 6 + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 mod user;
 

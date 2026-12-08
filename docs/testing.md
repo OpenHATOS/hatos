@@ -98,7 +98,7 @@ file. Both kernels finish with a clean data filesystem check.
 
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. A pass requires the guest to verify PID 1, check
-that the first byte of an anonymous mapping is zero, write to that byte
+that the first byte of an anonymous mapping is zero, verify both ends of a 20 MiB mapping, write to that byte
 and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, mount procfs, read the default console command line, exercise
 read-only sysfs and writable devtmpfs and tmpfs, exercise the serial console and null device, check fbdev mode information and mapped pixel writes, verify a Unix98 PTY
 round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and

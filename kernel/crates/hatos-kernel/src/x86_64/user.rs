@@ -8,8 +8,8 @@ use core::{
 use kernel_core::{abi::errno, elf::ElfImage};
 
 pub(super) const USER_BASE: usize = 0x4000_0000;
-const USER_SIZE: usize = 16 * 1024 * 1024;
-const BRK_BASE: usize = 12 * 1024 * 1024;
+pub(super) const USER_SIZE: usize = 64 * 1024 * 1024;
+const BRK_BASE: usize = 48 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
 const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
@@ -18,6 +18,7 @@ const PRESENT: u64 = 1;
 const WRITE: u64 = 2;
 const USER_ACCESS: u64 = 4;
 const PAGE_COUNT: usize = USER_SIZE / PAGE_SIZE;
+pub(super) const USER_LEAF_TABLES: usize = USER_SIZE / HUGE_PAGE_SIZE;
 
 #[repr(C, align(4096))]
 struct Backing([u8; USER_SIZE]);
@@ -202,23 +203,25 @@ fn refresh_user_pages() {
                 backing.add(page * PAGE_SIZE) as u64 | flags
             };
             USER_PAGES.add(page).write(entry);
-            asm!("invlpg [{}]", in(reg) USER_BASE + page * PAGE_SIZE, options(nostack, preserves_flags));
         }
+        // Reloading CR3 invalidates all non-global entries for the replaced image.
+        asm!("mov {root}, cr3", "mov cr3, {root}",
+            root = out(reg) _, options(nostack, preserves_flags));
     }
 }
 
 /// Map the probe's fixed ring-3 region, with supervisor-only kernel leaves.
 pub(super) unsafe fn map(root: *mut u64) {
     let backing = active_backing();
-    // SAFETY: The caller allocated 14 aligned pages. The first six hold the
-    // identity map, and the remaining eight hold the 16 MiB of probe mappings.
+    // SAFETY: The caller allocated six aligned identity-map pages followed by
+    // USER_LEAF_TABLES pages for the private user window.
     unsafe {
         let directory = root.add(3 * 512);
         let pages = root.add(6 * 512);
         USER_PAGES = pages;
         super::gop::init_pages(directory);
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-        for index in 0..USER_SIZE / HUGE_PAGE_SIZE {
+        for index in 0..USER_LEAF_TABLES {
             directory
                 .add(index)
                 .write(pages.add(index * 512) as u64 | 7);

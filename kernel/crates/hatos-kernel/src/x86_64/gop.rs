@@ -120,7 +120,7 @@ impl Framebuffer {
     }
 }
 
-pub(super) const USER_FB_BASE: usize = 0x4100_0000;
+pub(super) const USER_FB_BASE: usize = super::user::USER_BASE + super::user::USER_SIZE;
 const PAGE_BYTES: usize = 4096;
 const TABLES: usize = 32;
 const PAGES_PER_TABLE: usize = 512;
