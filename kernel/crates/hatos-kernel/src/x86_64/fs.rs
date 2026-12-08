@@ -11,7 +11,7 @@ use alloc::{
 };
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{Stat, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
+    abi::{Stat, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
@@ -58,7 +58,16 @@ struct Descriptor {
     close_on_exec: bool,
 }
 
+struct EpollWatch {
+    fd: u64,
+    file: u64,
+    events: u32,
+    data: u64,
+    armed: bool,
+}
+
 enum File {
+    Epoll(VecDeque<EpollWatch>),
     Console {
         access: u32,
         rdev: u64,
@@ -333,6 +342,11 @@ impl Namespace {
                 st_mode: file_mode::S_IFCHR | 0o666,
                 st_nlink: 1,
                 st_rdev: (1 << 8) | 3,
+                ..Stat::default()
+            }),
+            File::Epoll(_) => Ok(Stat {
+                st_mode: 0o600,
+                st_nlink: 1,
                 ..Stat::default()
             }),
             File::Regular {
@@ -851,7 +865,7 @@ impl Namespace {
                 Err(-errno::EBADF)
             }
             File::Null { .. } => Ok(0),
-            File::Framebuffer { .. } => Err(-errno::EINVAL),
+            File::Framebuffer { .. } | File::Epoll(_) => Err(-errno::EINVAL),
             File::Console { .. } if output.is_empty() => Ok(0),
             File::Console { .. } => {
                 let count = super::serial_read(output);
@@ -1015,6 +1029,11 @@ impl Namespace {
 
     fn release_file(&mut self, id: u64) -> Result<(), i64> {
         let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
+        for open in self.files.values_mut() {
+            if let File::Epoll(watches) = open {
+                watches.retain(|watch| watch.file != id);
+            }
+        }
         match &file {
             File::Regular {
                 filesystem, inode, ..
@@ -1261,36 +1280,160 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     )
 }
 
-pub(super) fn poll(fd: u64, events: i16) -> i16 {
-    use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
-    with_root(|ns| {
-        let ready = match ns.file(fd)? {
-            File::Console { access, .. } => {
-                let readable = *access != open_flags::O_WRONLY && super::serial_input_ready();
-                let writable = *access != open_flags::O_RDONLY;
-                (i16::from(readable) * POLLIN) | (i16::from(writable) * POLLOUT)
-            }
-            File::Stream { peer, flags, incoming } => {
-                let access = flags & open_flags::O_ACCMODE;
-                let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
-                let write = access != open_flags::O_RDONLY && peer
+fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
+    use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+    let ready = match file {
+        File::Epoll(watches) => {
+            i16::from(watches.iter().any(|watch| epoll_ready(ns, watch) != 0)) * POLLIN
+        }
+        File::Console { access, .. } => {
+            let readable = *access != open_flags::O_WRONLY && super::serial_input_ready();
+            let writable = *access != open_flags::O_RDONLY;
+            (i16::from(readable) * POLLIN) | (i16::from(writable) * POLLOUT)
+        }
+        File::Stream {
+            peer,
+            flags,
+            incoming,
+        } => {
+            let access = flags & open_flags::O_ACCMODE;
+            let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
+            let write = access != open_flags::O_RDONLY && peer
                     .and_then(|id| ns.files.get(&id))
                     .is_some_and(|file| matches!(file, File::Stream { incoming, .. } if incoming.len() < STREAM_CAPACITY));
-                let hangup = if peer.is_none() {
-                    if access == open_flags::O_WRONLY { POLLERR } else { POLLHUP }
-                } else { 0 };
-                (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
+            let hangup = if peer.is_none() {
+                if access == open_flags::O_WRONLY {
+                    POLLERR
+                } else {
+                    POLLHUP
+                }
+            } else {
+                0
+            };
+            (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
+        }
+        File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
+        File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
+        File::Terminal { index, master, .. } => {
+            let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
+            if *master {
+                pair.poll_master(events)
+            } else {
+                pair.poll_slave(events)
             }
-            File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
-            File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
-            File::Terminal { index, master, .. } => {
-                let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
-                if *master { pair.poll_master(events) } else { pair.poll_slave(events) }
-            }
-            File::Directory { .. } | File::Regular { .. } | File::Null { .. } | File::Framebuffer { .. } => POLLIN | POLLOUT,
+        }
+        File::Directory { .. }
+        | File::Regular { .. }
+        | File::Null { .. }
+        | File::Framebuffer { .. } => POLLIN | POLLOUT,
+    };
+    Ok(ready & (events | POLLERR | POLLHUP))
+}
+
+pub(super) fn poll(fd: u64, events: i16) -> i16 {
+    with_root(|ns| poll_open(ns, ns.file(fd)?, events)).unwrap_or(kernel_core::abi::poll::POLLNVAL)
+}
+
+fn epoll_ready(ns: &Namespace, watch: &EpollWatch) -> u32 {
+    if !watch.armed {
+        return 0;
+    }
+    let Some(file) = ns.files.get(&watch.file) else {
+        return 0;
+    };
+    let events = i16::try_from(watch.events & 0x7fff).unwrap_or(0);
+    let ready = poll_open(ns, file, events).unwrap_or(0);
+    u32::try_from(ready).unwrap_or(0)
+}
+
+pub(super) fn epoll_create(flags: u64) -> i64 {
+    if flags & !epoll::EPOLL_CLOEXEC != 0 {
+        return -errno::EINVAL;
+    }
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        ns.install(fd, File::Epoll(VecDeque::new()), flags != 0);
+        i64::try_from(fd).map_err(|_| -errno::EMFILE)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, events: u32, data: u64) -> i64 {
+    const SUPPORTED: u32 = epoll::EPOLLIN
+        | epoll::EPOLLOUT
+        | epoll::EPOLLERR
+        | epoll::EPOLLHUP
+        | epoll::EPOLLRDHUP
+        | epoll::EPOLLONESHOT;
+    with_root(|ns| {
+        if events & !SUPPORTED != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let file = ns.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        match ns.file(fd)? {
+            File::Epoll(_) => return Err(-errno::EINVAL),
+            File::Directory { .. } | File::Regular { .. } => return Err(-errno::EPERM),
+            _ => {}
+        }
+        let File::Epoll(watches) = ns.file_mut(epfd)? else {
+            return Err(-errno::EINVAL);
         };
-        Ok(ready & (events | POLLERR | POLLHUP))
-    }).unwrap_or(POLLNVAL)
+        let index = watches
+            .iter()
+            .position(|watch| watch.fd == fd && watch.file == file);
+        let watch = EpollWatch {
+            fd,
+            file,
+            events,
+            data,
+            armed: true,
+        };
+        match (op, index) {
+            (epoll::EPOLL_CTL_ADD, None) => watches.push_back(watch),
+            (epoll::EPOLL_CTL_ADD, Some(_)) => return Err(-errno::EEXIST),
+            (epoll::EPOLL_CTL_MOD, Some(index)) => watches[index] = watch,
+            (epoll::EPOLL_CTL_DEL, Some(index)) => {
+                watches.remove(index);
+            }
+            (epoll::EPOLL_CTL_MOD | epoll::EPOLL_CTL_DEL, None) => return Err(-errno::ENOENT),
+            _ => return Err(-errno::EINVAL),
+        }
+        Ok(())
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
+    with_root(|ns| {
+        let File::Epoll(watches) = ns.file_mut(fd)? else {
+            return Err(-errno::EINVAL);
+        };
+        let mut watches = core::mem::take(watches);
+        let mut emitted = 0;
+        for _ in 0..watches.len() {
+            if emitted == output.len() / 12 {
+                break;
+            }
+            let Some(mut watch) = watches.pop_front() else {
+                break;
+            };
+            let events = epoll_ready(ns, &watch);
+            if events != 0 {
+                let offset = emitted * 12;
+                output[offset..offset + 4].copy_from_slice(&events.to_le_bytes());
+                output[offset + 4..offset + 12].copy_from_slice(&watch.data.to_le_bytes());
+                emitted += 1;
+                watch.armed = watch.events & epoll::EPOLLONESHOT == 0;
+            }
+            watches.push_back(watch);
+        }
+        let File::Epoll(slot) = ns.file_mut(fd)? else {
+            return Err(-errno::EINVAL);
+        };
+        *slot = watches;
+        i64::try_from(emitted).map_err(|_| -errno::EOVERFLOW)
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {

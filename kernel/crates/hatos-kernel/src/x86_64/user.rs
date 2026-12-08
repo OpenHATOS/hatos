@@ -1228,25 +1228,106 @@ fn poll_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
                 slot.write_unaligned(fd);
             }
         }
-        // SAFETY: Deadline and queue belong to the active syscall dispatcher.
-        unsafe {
-            if ready > 0 || timeout == 0 {
+        let duration = (timeout >= 0).then(|| i128::from(timeout) * 1_000_000);
+        if let Some(result) = readiness_wait(frame, 7, duration, ready)? {
+            return Ok(result);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn readiness_wait(
+    frame: &mut SyscallFrame,
+    number: i64,
+    duration: Option<i128>,
+    ready: i64,
+) -> Result<Option<i64>, i64> {
+    // SAFETY: Deadline and queue belong to the active syscall dispatcher.
+    unsafe {
+        if ready != 0 || duration == Some(0) {
+            POLL_DEADLINE = None;
+            return Ok(Some(ready));
+        }
+        if let Some(duration) = duration {
+            let now = monotonic_ns()?;
+            let deadline = (*addr_of_mut!(POLL_DEADLINE)).get_or_insert(now + duration);
+            if now >= *deadline {
                 POLL_DEADLINE = None;
-                return Ok(ready);
+                return Ok(Some(0));
             }
-            if timeout > 0 {
-                let now = monotonic_ns()?;
-                let deadline = (*addr_of_mut!(POLL_DEADLINE))
-                    .get_or_insert(now + i128::from(timeout) * 1_000_000);
-                if now >= *deadline {
-                    POLL_DEADLINE = None;
-                    return Ok(0);
-                }
-            }
-            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
-                frame.instruction -= 2;
-                return Ok(schedule(frame, 7));
-            }
+        }
+        if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+            frame.instruction -= 2;
+            return Ok(Some(schedule(frame, number)));
+        }
+    }
+    Ok(None)
+}
+
+fn epoll_control(args: &[u64; 6]) -> Result<i64, i64> {
+    let [epfd, op, fd, address, ..] = *args;
+    let [events, data] = if op == kernel_core::abi::epoll::EPOLL_CTL_DEL {
+        [0, 0]
+    } else {
+        let input = user_buffer(address, 12, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: Linux x86 epoll_event is packed into twelve readable bytes.
+        let bytes = unsafe { input.cast::<[u8; 12]>().read() };
+        [
+            u64::from(u32::from_le_bytes(
+                bytes[..4].try_into().unwrap_or_default(),
+            )),
+            u64::from_le_bytes(bytes[4..].try_into().unwrap_or_default()),
+        ]
+    };
+    Ok(super::fs::epoll_ctl(
+        epfd,
+        op,
+        fd,
+        u32::try_from(events).unwrap_or(0),
+        data,
+    ))
+}
+
+fn epoll_timeout(number: u64, value: u64) -> Result<Option<i128>, i64> {
+    if number != 441 {
+        let millis = pid_arg(value);
+        return Ok((millis >= 0).then(|| i128::from(millis) * 1_000_000));
+    }
+    if value == 0 {
+        return Ok(None);
+    }
+    let input = user_buffer(value, 16, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The user pointer covers both Linux timespec fields.
+    let [seconds, nanos] = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+    if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return Err(-errno::EINVAL);
+    }
+    Ok(Some(
+        i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+    ))
+}
+
+fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let [fd, address, count, timeout, signal_mask, ..] = frame.args;
+    if number != 232 && signal_mask != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    let count = usize::try_from(pid_arg(count)).map_err(|_| -errno::EINVAL)?;
+    if count == 0 {
+        return Err(-errno::EINVAL);
+    }
+    let length = count.min(128) * 12;
+    let buffer = user_buffer(address, length, true).ok_or(-errno::EFAULT)?;
+    let duration = epoll_timeout(number, timeout)?;
+    loop {
+        // SAFETY: The event output stays valid in the active image until the
+        // readiness check yields or completes, and is not retained across a switch.
+        let output = unsafe { core::slice::from_raw_parts_mut(buffer, length) };
+        let ready = super::fs::epoll_wait(fd, output);
+        if let Some(result) =
+            readiness_wait(frame, i64::try_from(number).unwrap_or(232), duration, ready)?
+        {
+            return Ok(result);
         }
         core::hint::spin_loop();
     }
@@ -1728,6 +1809,9 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
         7 => poll_task(frame).unwrap_or_else(|error| error),
+        291 => super::fs::epoll_create(args[0]),
+        233 => epoll_control(&args).unwrap_or_else(|error| error),
+        232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
         9 => mmap(&args),
         11 => unmap_framebuffer(args[0], args[1]),
         12 => brk(args[0]),

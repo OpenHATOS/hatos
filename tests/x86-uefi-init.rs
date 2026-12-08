@@ -189,8 +189,11 @@ extern "C" fn main(
     if !test_unix_listener() {
         return 28;
     }
+    if !test_epoll() {
+        return 29;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev and Unix listen: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen and epoll: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -896,5 +899,53 @@ fn test_unix_listener() -> bool {
             && syscall(3, client) == 0
             && syscall(0, server, received.as_mut_ptr(), received.len()) == 0
             && syscall(3, server) == 0
+    }
+}
+
+fn test_epoll() -> bool {
+    let mut pipe = [-1_i32; 2];
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x4000_0001_u32.to_le_bytes());
+    event[4..].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
+    let mut output = [0_u8; 12];
+    let timeout = [0_i64; 2];
+    // SAFETY: The descriptor and packed x86-64 epoll buffers have the ABI sizes.
+    unsafe {
+        let epoll_fd = syscall(291, 0x80000_u64);
+        if epoll_fd < 0
+            || syscall(72, epoll_fd, 1_u64) != 1
+            || syscall(22, pipe.as_mut_ptr()) != 0
+            || syscall(233, epoll_fd, 1_u64, pipe[0], event.as_ptr()) != 0
+            || syscall(
+                441,
+                epoll_fd,
+                output.as_mut_ptr(),
+                1_i32,
+                timeout.as_ptr(),
+                0_u64,
+                0_u64,
+            ) != 0
+            || write(pipe[1], b"x".as_ptr(), 1) != 1
+        {
+            return false;
+        }
+        syscall(
+            441,
+            epoll_fd,
+            output.as_mut_ptr(),
+            1_i32,
+            timeout.as_ptr(),
+            0_u64,
+            0_u64,
+        ) == 1
+            && output[..4] == 1_u32.to_le_bytes()
+            && output[4..] == event[4..]
+            && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 0
+            && syscall(233, epoll_fd, 3_u64, pipe[0], event.as_ptr()) == 0
+            && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && close(pipe[0]) == 0
+            && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 0
+            && close(pipe[1]) == 0
+            && syscall(3, epoll_fd) == 0
     }
 }
