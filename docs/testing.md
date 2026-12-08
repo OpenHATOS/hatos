@@ -190,6 +190,16 @@ family by owner policy. Private (`publish = false`) HATOS crates are exempt, so
 all new HATOS crates must set `publish = false`. A publishable GPL-3.0-only
 fixture must be rejected and a GPL-2.0-only fixture must pass.
 
+Run `just audit` to run `cargo-audit` against the RustSec advisory database for
+`Cargo.lock`, `kernel/Cargo.lock`, and `bootcode/Cargo.lock` (checks for
+security advisories and yanked crates, complementing `cargo-deny` licence
+checks). The non-required `Cargo Audit` GitHub Actions workflow
+(`.github/workflows/cargo-audit.yml`) runs the same checks on pull requests,
+pushes to `main`, and weekly schedules. Transitive `unmaintained` and
+`unsound` advisories (`chrono`, `paste`, `rustybuzz`, `ttf-parser`, `lru`)
+remain warning-only in `cargo-audit` output while upstream UI/graphics crates
+pin them.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
