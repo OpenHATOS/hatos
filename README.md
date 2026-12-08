@@ -142,6 +142,7 @@ just miri           # Run Miri UB checks on host-testable crates (requires night
 just geiger         # Report unsafe Rust counts across userspace and kernel crates
 just semgrep        # Run Semgrep CE rulesets (Rust, Python, GitHub Actions)
 just vet            # Check Cargo dependency audits with cargo-vet
+just fuzz           # Run short cargo-fuzz smoke across parser targets (requires nightly + cargo-fuzz)
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
 
