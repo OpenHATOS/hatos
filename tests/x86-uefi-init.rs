@@ -18,6 +18,13 @@ unsafe extern "C" {
     fn ioctl(fd: i32, request: i32, ...) -> i32;
     fn __errno_location() -> *mut core::ffi::c_int;
     fn syscall(number: i64, ...) -> i64;
+    fn clone(
+        entry: extern "C" fn(*mut u8) -> i32,
+        stack: *mut u8,
+        flags: i32,
+        argument: *mut u8,
+        ...
+    ) -> i32;
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
@@ -141,8 +148,11 @@ extern "C" fn main() -> i32 {
     if !test_descriptor_duplication() {
         return 21;
     }
+    if !test_vfork() {
+        return 22;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes and dup2: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2 and vfork: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -541,5 +551,50 @@ fn test_descriptor_duplication() -> bool {
             && byte == [b'x']
             && read(reader, byte.as_mut_ptr(), 1) == 0
             && close(reader) == 0
+    }
+}
+
+extern "C" fn child(argument: *mut u8) -> i32 {
+    // SAFETY: The parent provides a live, aligned pointer to both pipe descriptors.
+    unsafe {
+        let [reader, writer] = argument.cast::<[i32; 2]>().read();
+        if getpid() <= 1
+            || close(reader) != 0
+            || write(writer, b"c".as_ptr(), 1) != 1
+            || close(writer) != 0
+        {
+            return 1;
+        }
+    }
+    37
+}
+
+fn test_vfork() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut child_stack = [0_u8; 16 * 1024];
+    let mut status = 0_i32;
+    let mut byte = [0_u8; 1];
+    // SAFETY: The parent keeps the isolated stack and syscall buffers alive until wait returns.
+    unsafe {
+        if syscall(22, fds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let pid = clone(
+            child,
+            child_stack.as_mut_ptr().add(child_stack.len()),
+            0x4111,
+            fds.as_mut_ptr().cast(),
+        );
+        pid > 1
+            && getpid() == 1
+            && syscall(61, pid, 1_u64, 0_u64, 0_u64) == -1
+            && *__errno_location() == 14
+            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 37 << 8
+            && read(fds[0], byte.as_mut_ptr(), 1) == 1
+            && byte == [b'c']
+            && close(fds[1]) == 0
+            && read(fds[0], byte.as_mut_ptr(), 1) == 0
+            && close(fds[0]) == 0
     }
 }

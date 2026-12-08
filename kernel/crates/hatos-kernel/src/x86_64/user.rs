@@ -283,6 +283,7 @@ pub(super) fn enter(program: Entry) -> ! {
 }
 
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 struct FloatingPointState([u8; 512]);
 
 static mut USER_RSP: u64 = 0;
@@ -291,6 +292,7 @@ static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512
 // Stack layout shared with syscall_entry. RAX carries the syscall number on
 // entry and the result on return. RCX and R11 hold the SYSRET PC and flags.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SyscallFrame {
     args: [u64; 6],
     instruction: u64,
@@ -306,6 +308,133 @@ struct SyscallFrame {
 }
 
 const _: () = assert!(size_of::<SyscallFrame>() == 128);
+
+struct SuspendedParent {
+    frame: SyscallFrame,
+    floating_point: FloatingPointState,
+    fs_base: u64,
+    clear_child_tid: u64,
+    child_pid: i32,
+}
+
+static mut PARENT: Option<SuspendedParent> = None;
+static mut NEXT_PID: i32 = 2;
+static mut EXITED_CHILDREN: [Option<(i32, i32)>; 16] = [None; 16];
+
+fn current_pid() -> i32 {
+    // SAFETY: The single CPU dispatches syscalls synchronously.
+    unsafe {
+        (*addr_of_mut!(PARENT))
+            .as_ref()
+            .map_or(1, |parent| parent.child_pid)
+    }
+}
+
+fn clone_child(frame: &mut SyscallFrame) -> i64 {
+    use kernel_core::abi::{errno, proc};
+    let [flags, stack, ..] = frame.args;
+    if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
+        return -errno::ENOSYS;
+    }
+    if stack
+        .checked_sub(8)
+        .and_then(|bottom| user_buffer(bottom, 8, true))
+        .is_none()
+    {
+        return -errno::EFAULT;
+    }
+    // SAFETY: These globals are private to the synchronous dispatcher on one CPU.
+    unsafe {
+        if current_pid() != 1 || (*addr_of_mut!(EXITED_CHILDREN)).iter().all(Option::is_some) {
+            return -errno::EAGAIN;
+        }
+        let Some(next) = NEXT_PID.checked_add(1) else {
+            return -errno::EAGAIN;
+        };
+        if let Err(error) = super::fs::begin_child() {
+            return error;
+        }
+        let (low, high): (u32, u32);
+        asm!("rdmsr", in("ecx") 0xc000_0100_u32, out("eax") low, out("edx") high, options(nostack));
+        PARENT = Some(SuspendedParent {
+            frame: *frame,
+            floating_point: FLOATING_POINT_STATE,
+            fs_base: (u64::from(high) << 32) | u64::from(low),
+            clear_child_tid: CLEAR_CHILD_TID,
+            child_pid: NEXT_PID,
+        });
+        NEXT_PID = next;
+        CLEAR_CHILD_TID = 0;
+    }
+    frame.stack = stack;
+    0
+}
+
+fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
+    // SAFETY: Only the synchronous dispatcher changes the active child.
+    unsafe {
+        let parent = (*addr_of_mut!(PARENT)).take()?;
+        super::fs::finish_child();
+        let exited = &mut *addr_of_mut!(EXITED_CHILDREN);
+        let slot = exited
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .unwrap_or_else(|| fail("child exit slot was not reserved"));
+        *slot = Some((parent.child_pid, i32::from(status.to_le_bytes()[0]) << 8));
+        *frame = parent.frame;
+        FLOATING_POINT_STATE = parent.floating_point;
+        CLEAR_CHILD_TID = parent.clear_child_tid;
+        write_msr(0xc000_0100, parent.fs_base);
+        Some(i64::from(parent.child_pid))
+    }
+}
+
+fn wait_child(args: [u64; 6]) -> i64 {
+    use kernel_core::abi::{errno, proc};
+    const WAIT_FLAGS: u64 = proc::WNOHANG | proc::WUNTRACED | proc::WCONTINUED | 0xe000_0000;
+    let [pid, status, flags, usage, ..] = args;
+    let [a, b, c, d, ..] = pid.to_le_bytes();
+    let pid = i32::from_le_bytes([a, b, c, d]);
+    if flags & u64::from(u32::MAX) & !WAIT_FLAGS != 0 {
+        return -errno::EINVAL;
+    }
+    if current_pid() != 1 || flags & 0xc000_0000 == 0x8000_0000 {
+        return -errno::ECHILD;
+    }
+    // SAFETY: Only the synchronous dispatcher accesses this child table.
+    let exited = unsafe { &mut *addr_of_mut!(EXITED_CHILDREN) };
+    let Some(slot) = exited
+        .iter_mut()
+        .find(|slot| slot.is_some_and(|(child, _)| matches!(pid, -1 | 0) || pid == child))
+    else {
+        return -errno::ECHILD;
+    };
+    let Some((child, code)) = *slot else {
+        return -errno::ECHILD;
+    };
+    let status_out = if status == 0 {
+        None
+    } else {
+        let Some(output) = user_buffer(status, size_of::<i32>(), true) else {
+            return -errno::EFAULT;
+        };
+        Some(output)
+    };
+    if usage != 0 {
+        const RUSAGE_BYTES: usize = 18 * size_of::<i64>();
+        let Some(output) = user_buffer(usage, RUSAGE_BYTES, true) else {
+            return -errno::EFAULT;
+        };
+        // SAFETY: The complete optional rusage output is writable.
+        unsafe { output.write_bytes(0, RUSAGE_BYTES) };
+    }
+    if let Some(output) = status_out {
+        // SAFETY: The optional status output was checked above.
+        unsafe { output.cast::<i32>().write_unaligned(code) };
+    }
+    *slot = None;
+    i64::from(child)
+}
 
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
@@ -776,9 +905,10 @@ fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
     super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
 }
 
-extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> i64 {
+extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i64 {
     // SAFETY: The entry shim saved a complete, aligned frame on the kernel stack.
-    let args = unsafe { &(*frame).args };
+    let frame = unsafe { &mut *frame };
+    let args = frame.args;
     match number {
         0 => read_file(args[0], args[1], args[2]),
         2 => read_path(args[0]).map_or_else(
@@ -789,10 +919,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> 
         4 => stat_path(args[0], args[1], true),
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
-        262 => newfstatat(args),
+        262 => newfstatat(&args),
         41 => super::fs::socket(args[0], args[1], args[2]),
-        44 => sendto(args),
-        45 => recvfrom(args),
+        44 => sendto(&args),
+        45 => recvfrom(&args),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),
         293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
         53 => descriptor_pair(args[3], || super::fs::socketpair(args[0], args[1], args[2])),
@@ -813,7 +943,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> 
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
-        165 => mount(args),
+        165 => mount(&args),
         258 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {
@@ -837,26 +967,20 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> 
         ),
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
-        9 => mmap(args),
+        9 => mmap(&args),
         33 => super::fs::dup2(args[0], args[1]),
-        39 | 186 => 1,
-        61 => {
-            use kernel_core::abi::{errno, proc};
-            // The x86 guest currently runs only PID 1, with no children to reap.
-            const LINUX_WAIT_FLAGS: u64 =
-                proc::WNOHANG | proc::WUNTRACED | proc::WCONTINUED | 0xe000_0000;
-            if args[2] & u64::from(u32::MAX) & !LINUX_WAIT_FLAGS == 0 {
-                -errno::ECHILD
-            } else {
-                -errno::EINVAL
-            }
-        }
+        39 | 186 => i64::from(current_pid()),
+        56 => clone_child(frame),
+        61 => wait_child(args),
         60 | 231 => {
             // SAFETY: The only CPU owns the stored pointer. Revalidate the
             // range before clearing it at exit.
             if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
                 // SAFETY: user_buffer checked four writable bytes.
                 unsafe { tid.cast::<u32>().write_unaligned(0) };
+            }
+            if let Some(pid) = exit_child(frame, args[0]) {
+                return pid;
             }
             serial("HATOS x86 kernel: /init exit=");
             serial_hex(args[0]);
@@ -872,7 +996,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> 
         218 => {
             // SAFETY: The single CPU stores this pointer for revalidation at exit.
             unsafe { CLEAR_CHILD_TID = args[0] };
-            1
+            i64::from(current_pid())
         }
         _ => {
             serial("HATOS x86 kernel: syscall unimplemented=");

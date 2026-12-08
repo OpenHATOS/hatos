@@ -95,6 +95,7 @@ struct Namespace {
     volumes: BTreeMap<FsId, MemFs>,
     files: BTreeMap<u64, File>,
     descriptors: BTreeMap<u64, Descriptor>,
+    suspended_descriptors: Option<BTreeMap<u64, Descriptor>>,
     next_file: u64,
     next_fs: u32,
     devpts: Option<(FsId, u32)>,
@@ -169,6 +170,7 @@ pub(super) fn init(root: MemFs) {
                     },
                 ),
             ]),
+            suspended_descriptors: None,
             next_file: 2,
             next_fs: FIRST_MOUNT,
             devpts: None,
@@ -819,6 +821,7 @@ impl Namespace {
         if self
             .descriptors
             .values()
+            .chain(self.suspended_descriptors.iter().flat_map(BTreeMap::values))
             .any(|other| other.file == descriptor.file)
         {
             return Ok(());
@@ -864,6 +867,27 @@ impl Namespace {
         }
         Ok(())
     }
+}
+
+pub(super) fn begin_child() -> Result<(), i64> {
+    with_root(|ns| {
+        if ns.suspended_descriptors.is_some() {
+            return Err(-errno::EAGAIN);
+        }
+        ns.suspended_descriptors = Some(ns.descriptors.clone());
+        Ok(())
+    })
+}
+
+pub(super) fn finish_child() {
+    let _ = with_root(|ns| {
+        while let Some((&fd, _)) = ns.descriptors.first_key_value() {
+            // The descriptor is removed even if backend cleanup reports an error.
+            let _ = ns.close(fd);
+        }
+        ns.descriptors = ns.suspended_descriptors.take().ok_or(-errno::ECHILD)?;
+        Ok(())
+    });
 }
 
 pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {
