@@ -62,6 +62,9 @@ class CargoGeigerScriptTests(unittest.TestCase):
                 target="aarch64-unknown-none-softfloat",
             )
         self.assertEqual(row["crate"], "hatos-kernel")
+        cmd = run_mock.call_args.args[0]
+        self.assertIn("--color", cmd)
+        self.assertIn("never", cmd)
         env = run_mock.call_args.kwargs["env"]
         self.assertEqual(env["CARGO_BUILD_TARGET"], "aarch64-unknown-none-softfloat")
 

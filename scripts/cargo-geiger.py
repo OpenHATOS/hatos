@@ -45,6 +45,8 @@ def scan_manifest(manifest_path: Path, target: str | None = None) -> dict[str, s
             "cargo",
             "geiger",
             "--locked",
+            "--color",
+            "never",
             "--output-format",
             "Ascii",
             "--manifest-path",
