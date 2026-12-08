@@ -400,6 +400,10 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     Err(-36)
 }
 
+fn unlink(fd: Option<u64>, address: u64) -> i64 {
+    read_path(address).map_or_else(|error| error, |path| super::fs::unlink(fd, &path))
+}
+
 fn mount(args: &[u64; 6]) -> i64 {
     let [source, target, kind, flags, data, _] = *args;
     let mount = || {
@@ -748,6 +752,11 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             |error| error,
             |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        87 => unlink(None, args[0]),
+        263 if args[2] & u64::from(u32::MAX) == 0 => {
+            let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
+            unlink((!cwd).then_some(args[0]), args[1])
+        }
         90 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
@@ -804,7 +813,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             unsafe { write_msr(0xc000_0100, args[1]) };
             0
         }
-        158 => -22,
+        158 | 263 => -22,
         218 => {
             // SAFETY: The single CPU stores this pointer for revalidation at exit.
             unsafe { CLEAR_CHILD_TID = args[0] };

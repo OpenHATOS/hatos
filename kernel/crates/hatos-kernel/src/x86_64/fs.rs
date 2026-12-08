@@ -301,13 +301,13 @@ impl Namespace {
         Ok(())
     }
 
-    fn writable_entry(&mut self, path: &str) -> Result<(FsId, String), i64> {
+    fn writable_entry(&mut self, fd: Option<u64>, path: &str) -> Result<(FsId, String), i64> {
         let path = path.trim_end_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
         if matches!(name, "" | "." | "..") {
             return Err(-errno::EEXIST);
         }
-        let location = self.lookup(if parent.is_empty() { "/" } else { parent })?;
+        let location = self.lookup_at(fd, if parent.is_empty() { "/" } else { parent }, true)?;
         let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
         if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
             return Err(-errno::EROFS);
@@ -323,8 +323,33 @@ impl Namespace {
         ))
     }
 
+    fn unlink(&mut self, fd: Option<u64>, path: &str) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
+        let location = self.lookup_at(fd, path, false)?;
+        if self.tree.root_loc(location.mount).as_ref() == Some(&location) {
+            return Err(-errno::EBUSY);
+        }
+        if path.ends_with('/') {
+            return Err(
+                if self.stat_location(&location)?.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR
+                {
+                    -errno::EISDIR
+                } else {
+                    -errno::ENOTDIR
+                },
+            );
+        }
+        let (filesystem, entry) = self.writable_entry(fd, path)?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .unlink(&entry, false)
+    }
+
     fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), i64> {
-        let (filesystem, path) = self.writable_entry(path)?;
+        let (filesystem, path) = self.writable_entry(None, path)?;
         self.volumes
             .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
@@ -349,7 +374,7 @@ impl Namespace {
         if self.datagram(fd)?.bound.is_some() {
             return Err(-errno::EINVAL);
         }
-        let (filesystem, entry) = self.writable_entry(path)?;
+        let (filesystem, entry) = self.writable_entry(None, path)?;
         let inode = self
             .volumes
             .get_mut(&filesystem)
@@ -362,6 +387,10 @@ impl Namespace {
                     error
                 }
             })?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .retain(inode);
         self.datagram(fd)?.bound = Some((filesystem, inode, path.into()));
         Ok(())
     }
@@ -458,6 +487,12 @@ impl Namespace {
             NodeKind::Symlink => return Err(-errno::ELOOP),
             _ => return Err(-errno::ENODEV),
         };
+        if matches!(file, File::Regular { .. }) {
+            self.volumes
+                .get_mut(&filesystem)
+                .ok_or(-errno::ENOENT)?
+                .retain(inode);
+        }
         self.files.insert(fd, file);
         Ok(fd)
     }
@@ -598,6 +633,21 @@ impl Namespace {
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
         let file = self.files.remove(&fd).ok_or(-errno::EBADF)?;
+        match &file {
+            File::Regular {
+                filesystem, inode, ..
+            }
+            | File::Datagram(DatagramSocket {
+                bound: Some((filesystem, inode, _)),
+                ..
+            }) => {
+                self.volumes
+                    .get_mut(filesystem)
+                    .ok_or(-errno::ENOENT)?
+                    .release(*inode);
+            }
+            _ => {}
+        }
         if let File::Stream {
             peer: Some(peer), ..
         } = &file
@@ -652,6 +702,10 @@ pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
 
 pub(super) fn chmod(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
+    with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn mkdir(path: &str, mode: u32) -> i64 {

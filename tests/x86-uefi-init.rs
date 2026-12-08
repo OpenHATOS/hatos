@@ -126,8 +126,11 @@ extern "C" fn main() -> i32 {
     if !test_stream_pair() {
         return 16;
     }
+    if !test_unlink() {
+        return 17;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4 and stream pairs: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs and unlink: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -385,5 +388,28 @@ fn test_stream_pair() -> bool {
             && syscall(1, reader, sent.as_ptr(), sent.len()) == -1
             && *__errno_location() == 32
             && syscall(3, reader) == 0
+    }
+}
+
+fn test_unlink() -> bool {
+    let mut elf = [0_u8; 4];
+    // SAFETY: Paths are static C strings and the read buffer has four bytes.
+    unsafe {
+        let root = open(c"/".as_ptr(), 0x10000);
+        let init = open(c"/init".as_ptr(), 0);
+        root >= 0
+            && init >= 0
+            && syscall(87, c"/init-link".as_ptr()) == 0
+            && syscall(87, c"/init-link".as_ptr()) == -1
+            && *__errno_location() == 2
+            && syscall(263, root, c"init".as_ptr(), 0_u64) == 0
+            && open(c"/init".as_ptr(), 0) == -1
+            && *__errno_location() == 2
+            && read(init, elf.as_mut_ptr(), elf.len()) == 4
+            && &elf == b"\x7fELF"
+            && syscall(87, c"/run".as_ptr()) == -1
+            && *__errno_location() == 16
+            && close(init) == 0
+            && close(root) == 0
     }
 }
