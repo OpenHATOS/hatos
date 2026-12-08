@@ -90,12 +90,18 @@ enum File {
 pub(super) const TIOCGPTN: u32 = 0x8004_5430;
 pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
 
+struct SuspendedFiles {
+    descriptors: BTreeMap<u64, Descriptor>,
+    cwd: Loc,
+}
+
 struct Namespace {
     tree: MountTree,
     volumes: BTreeMap<FsId, MemFs>,
     files: BTreeMap<u64, File>,
     descriptors: BTreeMap<u64, Descriptor>,
-    suspended_descriptors: Option<BTreeMap<u64, Descriptor>>,
+    cwd: Loc,
+    suspended: Option<SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
     devpts: Option<(FsId, u32)>,
@@ -128,10 +134,12 @@ unsafe impl Sync for Root {}
 static ROOT: Root = Root(UnsafeCell::new(None));
 
 pub(super) fn init(root: MemFs) {
+    let tree = MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default()));
+    let cwd = tree.root();
     // SAFETY: Boot has exclusive access and no driver starts another CPU.
     unsafe {
         ROOT.0.get().write(Some(Namespace {
-            tree: MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default())),
+            tree,
             volumes: BTreeMap::from([(RAM_ROOT, root)]),
             files: BTreeMap::from([
                 (
@@ -170,7 +178,8 @@ pub(super) fn init(root: MemFs) {
                     },
                 ),
             ]),
-            suspended_descriptors: None,
+            cwd,
+            suspended: None,
             next_file: 2,
             next_fs: FIRST_MOUNT,
             devpts: None,
@@ -199,12 +208,15 @@ impl Namespace {
             return Err(-errno::ENOENT);
         }
         let root = self.tree.root();
-        let start = match fd {
-            Some(fd) if !path.starts_with('/') => match self.file(fd)? {
+        let start = if path.starts_with('/') {
+            root.clone()
+        } else if let Some(fd) = fd {
+            match self.file(fd)? {
                 File::Directory { location, .. } => location.clone(),
                 _ => return Err(-errno::ENOTDIR),
-            },
-            _ => root.clone(),
+            }
+        } else {
+            self.cwd.clone()
         };
         walk(&self.tree, &root, &start, path, follow, &mut self.volumes)
     }
@@ -402,8 +414,8 @@ impl Namespace {
             .unlink(&entry, false)
     }
 
-    fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), i64> {
-        let (filesystem, path) = self.writable_entry(None, path)?;
+    fn mkdir(&mut self, fd: Option<u64>, path: &str, mode: u32) -> Result<(), i64> {
+        let (filesystem, path) = self.writable_entry(fd, path)?;
         self.volumes
             .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
@@ -821,7 +833,11 @@ impl Namespace {
         if self
             .descriptors
             .values()
-            .chain(self.suspended_descriptors.iter().flat_map(BTreeMap::values))
+            .chain(
+                self.suspended
+                    .iter()
+                    .flat_map(|files| files.descriptors.values()),
+            )
             .any(|other| other.file == descriptor.file)
         {
             return Ok(());
@@ -869,12 +885,31 @@ impl Namespace {
     }
 }
 
+pub(super) fn chdir(path: &str) -> i64 {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        if ns.stat_location(&location)?.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+            return Err(-errno::ENOTDIR);
+        }
+        ns.cwd = location;
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn cwd() -> Result<String, i64> {
+    with_root(|ns| ns.tree.path_of(&ns.cwd, &mut ns.volumes))
+}
+
 pub(super) fn begin_child() -> Result<(), i64> {
     with_root(|ns| {
-        if ns.suspended_descriptors.is_some() {
+        if ns.suspended.is_some() {
             return Err(-errno::EAGAIN);
         }
-        ns.suspended_descriptors = Some(ns.descriptors.clone());
+        ns.suspended = Some(SuspendedFiles {
+            descriptors: ns.descriptors.clone(),
+            cwd: ns.cwd.clone(),
+        });
         Ok(())
     })
 }
@@ -885,7 +920,9 @@ pub(super) fn finish_child() {
             // The descriptor is removed even if backend cleanup reports an error.
             let _ = ns.close(fd);
         }
-        ns.descriptors = ns.suspended_descriptors.take().ok_or(-errno::ECHILD)?;
+        let parent = ns.suspended.take().ok_or(-errno::ECHILD)?;
+        ns.descriptors = parent.descriptors;
+        ns.cwd = parent.cwd;
         Ok(())
     });
 }
@@ -950,8 +987,8 @@ pub(super) fn rename(old: &str, new: &str) -> i64 {
     .map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn mkdir(path: &str, mode: u32) -> i64 {
-    with_root(|ns| ns.mkdir(path, mode)).map_or_else(|error| error, |()| 0)
+pub(super) fn mkdir(fd: Option<u64>, path: &str, mode: u32) -> i64 {
+    with_root(|ns| ns.mkdir(fd, path, mode)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn open(dir: Option<u64>, path: &str, flags: u64, mode: u64) -> i64 {

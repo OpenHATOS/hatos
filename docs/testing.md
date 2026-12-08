@@ -78,7 +78,7 @@ that the first byte of an anonymous mapping is zero, write to that byte
 and read it back, mount procfs, read the expected command line, exercise
 read-only sysfs and writable devtmpfs and tmpfs, verify a Unix98 PTY
 round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and
-peer addresses, verify directory iteration and descriptor-relative lookup and monotonic and realtime clock queries, check PID 1 can reap an empty child list, check Unix stream pair transfer and peer close, verify file unlink preserves open descriptors, check relative and absolute timer waits, verify RAM file creation, truncation, append and rename, exercise pipe direction and EOF, verify stdout redirection and descriptor lifetime, run a vfork child and reap its exit status by process group, and print a
+peer addresses, verify directory iteration and descriptor-relative lookup and monotonic and realtime clock queries, check PID 1 can reap an empty child list, check Unix stream pair transfer and peer close, verify file unlink preserves open descriptors, check relative and absolute timer waits, verify RAM file creation, truncation, append and rename, exercise pipe direction and EOF, verify stdout redirection and descriptor lifetime, run a vfork child with its own working directory and reap its exit status by process group, and print a
 result to serial, and exit successfully. Each
 run keeps its own serial log under `build/x86-rust-kernel/`.
 

@@ -559,7 +559,14 @@ extern "C" fn child(argument: *mut u8) -> i32 {
     unsafe {
         let [reader, writer] = argument.cast::<[i32; 2]>().read();
         let pid = getpid();
+        let mut cwd = [0_u8; 5];
         if pid <= 1
+            || syscall(80, c"/run".as_ptr()) != 0
+            || syscall(79, cwd.as_mut_ptr(), cwd.len()) != 5
+            || &cwd != b"/run\0"
+            || mkdir(c"child".as_ptr(), 0o755) != 0
+            || syscall(80, c"/run/status".as_ptr()) != -1
+            || *__errno_location() != 20
             || syscall(111) != 1
             || syscall(109, 0_i32, 0_i32) != 0
             || syscall(121, 0_i32) != i64::from(pid)
@@ -591,6 +598,14 @@ fn test_vfork() -> bool {
         );
         pid > 1
             && getpid() == 1
+            && {
+                let mut cwd = [0_u8; 2];
+                syscall(79, cwd.as_mut_ptr(), cwd.len()) == 2 && &cwd == b"/\0"
+            }
+            && {
+                let dir = open(c"/run/child".as_ptr(), 0x10000);
+                dir >= 0 && syscall(258, dir, c"nested".as_ptr(), 0o755_u64) == 0 && close(dir) == 0
+            }
             && syscall(61, pid, 1_u64, 0_u64, 0_u64) == -1
             && *__errno_location() == 14
             && syscall(61, 0_i32, &raw mut status, 1_u64, 0_u64) == -1

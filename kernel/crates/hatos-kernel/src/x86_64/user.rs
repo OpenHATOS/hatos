@@ -621,6 +621,30 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     }
 }
 
+fn getcwd(address: u64, size: u64) -> i64 {
+    use kernel_core::abi::errno;
+    let path = match super::fs::cwd() {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let count = path.len() + 1;
+    if size == 0 {
+        return -errno::EINVAL;
+    }
+    if size < count as u64 {
+        return -errno::ERANGE;
+    }
+    let Some(output) = user_buffer(address, count, true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The output range includes the whole path and its terminator.
+    unsafe {
+        copy_nonoverlapping(path.as_ptr(), output, path.len());
+        output.add(path.len()).write(0);
+    }
+    i64::try_from(count).unwrap_or(-errno::EOVERFLOW)
+}
+
 fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     let mut bytes = alloc::vec::Vec::new();
     for offset in 0..4096 {
@@ -919,7 +943,7 @@ fn newfstatat(args: &[u64; 6]) -> i64 {
     let cwd = fd & u64::from(u32::MAX) == 0xffff_ff9c;
     let stat = if address == 0 && flags & AT_EMPTY_PATH != 0 {
         if cwd {
-            super::fs::stat("/", true)
+            super::fs::stat(".", true)
         } else {
             super::fs::fstat(fd)
         }
@@ -927,7 +951,7 @@ fn newfstatat(args: &[u64; 6]) -> i64 {
         read_path(address).and_then(|path| {
             if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
                 if cwd {
-                    super::fs::stat("/", true)
+                    super::fs::stat(".", true)
                 } else {
                     super::fs::fstat(fd)
                 }
@@ -1008,8 +1032,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         72 => super::fs::fcntl(args[0], args[1], args[2]),
         83 => read_path(args[0]).map_or_else(
             |error| error,
-            |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
+            |path| super::fs::mkdir(None, &path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        79 => getcwd(args[0], args[1]),
+        80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 => rename(args[0], args[1]),
         87 => unlink(None, args[0]),
         263 if args[2] & u64::from(u32::MAX) == 0 => {
@@ -1024,11 +1050,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         258 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {
-                if path.starts_with('/') || args[0] & u64::from(u32::MAX) == 0xffff_ff9c {
-                    super::fs::mkdir(&path, u32::try_from(args[2] & 0o7777).unwrap_or(0))
-                } else {
-                    -9
-                }
+                let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
+                super::fs::mkdir(
+                    (!cwd).then_some(args[0]),
+                    &path,
+                    u32::try_from(args[2] & 0o7777).unwrap_or(0),
+                )
             },
         ),
         217 => getdents64(args[0], args[1], args[2]),

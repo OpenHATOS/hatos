@@ -59,7 +59,7 @@ in a frame. Floating-point state is saved separately.
 In a diagnostic VM build with temporary syscall shims, stock PID 1 entered
 the service loop and attempted `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
 The kernel now runs this child context with its supplied stack and a separate
-descriptor table. It suspends the parent until child exit and reports exit
+descriptor table and working directory. It suspends the parent until child exit and reports exit
 status through `wait4`, including process-group selection. Child exec and concurrent service execution remain pending. Service launch and desktop startup are tracked in
 [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 
