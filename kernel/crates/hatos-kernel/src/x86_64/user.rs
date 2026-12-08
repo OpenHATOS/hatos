@@ -402,11 +402,18 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
 
 fn mount(args: &[u64; 6]) -> i64 {
     let [source, target, kind, flags, data, _] = *args;
-    let triple = || Ok((read_path(source)?, read_path(target)?, read_path(kind)?));
-    match triple() {
-        Ok((source, target, kind)) => super::fs::mount(&source, &target, &kind, flags, data),
-        Err(error) => error,
-    }
+    let mount = || {
+        let source = read_path(source)?;
+        let target = read_path(target)?;
+        let kind = read_path(kind)?;
+        let data = if data == 0 {
+            alloc::string::String::new()
+        } else {
+            read_path(data)?
+        };
+        Ok(super::fs::mount(&source, &target, &kind, flags, &data))
+    };
+    mount().unwrap_or_else(|error| error)
 }
 
 fn read_file(fd: u64, address: u64, length: u64) -> i64 {
@@ -432,7 +439,21 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         0 => read_file(args[0], args[1], args[2]),
         2 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::open(&path, args[1])),
         3 => super::fs::close(args[0]),
+        83 => read_path(args[0]).map_or_else(
+            |error| error,
+            |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
+        ),
         165 => mount(args),
+        258 => read_path(args[1]).map_or_else(
+            |error| error,
+            |path| {
+                if path.starts_with('/') || args[0] & u64::from(u32::MAX) == 0xffff_ff9c {
+                    super::fs::mkdir(&path, u32::try_from(args[2] & 0o7777).unwrap_or(0))
+                } else {
+                    -9
+                }
+            },
+        ),
         257 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {

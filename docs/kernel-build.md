@@ -18,7 +18,9 @@ QEMU/Q35 and OVMF. It takes ownership of the EFI memory map, switches to
 kernel page tables, unpacks the embedded initramfs into a RAM filesystem,
 and loads a static x86-64 ELF from it. Its smoke fixture tests musl startup,
 PID 1, anonymous mappings, serial writes, and process exit. It also mounts
-procfs and reads `/proc/cmdline`.
+procfs and reads `/proc/cmdline`, exercises read-only sysfs, and creates
+directories on the device and runtime RAM filesystems. The current x86
+namespace has no discovered devices, and `devpts` is pending.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl

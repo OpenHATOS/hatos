@@ -8,12 +8,14 @@ use alloc::collections::BTreeMap;
 use core::cell::UnsafeCell;
 use kernel_core::{
     abi::{errno, mount_flags, open_flags},
+    cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
-    vfs::MemFs,
+    vfs::{MemFs, parse_tmpfs_size},
 };
 
 const RAM_ROOT: FsId = FsId(1);
-const PROC: FsId = FsId(2);
+const FIRST_MOUNT: u32 = 2;
+const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 struct File {
     filesystem: FsId,
@@ -25,6 +27,7 @@ struct Namespace {
     tree: MountTree,
     volumes: BTreeMap<FsId, MemFs>,
     files: BTreeMap<u64, File>,
+    next_fs: u32,
 }
 
 fn spec(id: FsId, name: &str, flags: MountFlags) -> MountSpec {
@@ -58,6 +61,7 @@ pub(super) fn init(root: MemFs) {
             tree: MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default())),
             volumes: BTreeMap::from([(RAM_ROOT, root)]),
             files: BTreeMap::new(),
+            next_fs: FIRST_MOUNT,
         }));
     }
 }
@@ -77,23 +81,77 @@ impl Namespace {
         walk(&self.tree, &root, &root, path, true, &mut self.volumes)
     }
 
-    fn mount_proc(&mut self, target: &str) -> Result<(), i64> {
-        if self.volumes.contains_key(&PROC) {
+    fn mount(&mut self, target: &str, kind: &str, data: &str) -> Result<(), i64> {
+        let location = self.lookup(target)?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if location.vnode == mounted.root {
             return Err(-errno::EBUSY);
         }
-        let location = self.lookup(target)?;
-        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
-        if self.volumes.kind(mounted, &location.vnode)? != NodeKind::Directory {
+        if self.volumes.kind(mounted.fs, &location.vnode)? != NodeKind::Directory {
             return Err(-errno::ENOTDIR);
         }
-        let mut proc = MemFs::new(u64::from(PROC.0), 0x9fa0, None);
-        let cmdline = proc.create_file("/cmdline", 0o444, false)?;
-        proc.write_at(cmdline, 0, b"hatos.target=console.target\n")?;
-        self.tree.attach(
-            location,
-            spec(PROC, "proc", MountFlags::from_bits(mount_flags::MS_RDONLY)),
-        )?;
-        self.volumes.insert(PROC, proc);
+        let id = FsId(self.next_fs);
+        let next_fs = self.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let (magic, flags, limit) = match (kind, data) {
+            ("proc", "") => (0x9fa0, mount_flags::MS_RDONLY, None),
+            ("sysfs", "") => (0x6265_6572, mount_flags::MS_RDONLY, None),
+            ("devtmpfs", "") => (0x0102_1994, 0, Some(TMPFS_MAX_BYTES)),
+            ("tmpfs", _) => (
+                0x0102_1994,
+                0,
+                Some(parse_tmpfs_size(data, TMPFS_MAX_BYTES).unwrap_or(TMPFS_MAX_BYTES)),
+            ),
+            ("proc" | "sysfs" | "devtmpfs", _) => return Err(-errno::EINVAL),
+            _ => return Err(-errno::ENOSYS),
+        };
+        let mut volume = MemFs::new(u64::from(id.0), magic, limit);
+        match kind {
+            "proc" => {
+                let cmdline = volume.create_file("/cmdline", 0o444, false)?;
+                volume.write_at(cmdline, 0, b"hatos.target=console.target\n")?;
+            }
+            "sysfs" => {
+                // This VM path does not enumerate drivers yet. Expose class
+                // directories without claiming any devices.
+                volume.mkdir_all("/class/block", 0o755)?;
+                volume.mkdir_all("/class/net", 0o755)?;
+            }
+            "tmpfs" => {
+                if let Some(mode) = data
+                    .split(',')
+                    .find_map(|option| option.strip_prefix("mode="))
+                {
+                    let mode = u32::from_str_radix(mode, 8).map_err(|_| -errno::EINVAL)?;
+                    volume.chmod(1, mode, &Credentials::root())?;
+                }
+            }
+            _ => {}
+        }
+        self.tree
+            .attach(location, spec(id, kind, MountFlags::from_bits(flags)))?;
+        self.volumes.insert(id, volume);
+        self.next_fs = next_fs;
+        Ok(())
+    }
+
+    fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let path = path.trim_end_matches('/');
+        let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+        if matches!(name, "" | "." | "..") {
+            return Err(-errno::EEXIST);
+        }
+        let location = self.lookup(if parent.is_empty() { "/" } else { parent })?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        let volume = self.volumes.get_mut(&mounted.fs).ok_or(-errno::ENOENT)?;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        let parent = volume.node_path(inode)?;
+        let path = alloc::format!("{}/{name}", parent.trim_end_matches('/'));
+        volume.mkdir(&path, mode & 0o777)?;
         Ok(())
     }
 
@@ -129,17 +187,21 @@ impl Namespace {
     }
 }
 
-pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: u64) -> i64 {
-    if source != "proc" || kind != "proc" {
+pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {
+    if source != kind || flags != 0 {
+        return -errno::EINVAL;
+    }
+    let result = with_root(|ns| ns.mount(target, kind, data));
+    if result == Err(-errno::ENOSYS) {
         super::serial("HATOS x86 kernel: mount filesystem unsupported: ");
         super::serial(kind);
         super::serial("\r\n");
-        return -errno::ENOSYS;
     }
-    if flags != 0 || data != 0 {
-        return -errno::EINVAL;
-    }
-    with_root(|ns| ns.mount_proc(target)).map_or_else(|error| error, |()| 0)
+    result.map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn mkdir(path: &str, mode: u32) -> i64 {
+    with_root(|ns| ns.mkdir(path, mode)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn open(path: &str, flags: u64) -> i64 {

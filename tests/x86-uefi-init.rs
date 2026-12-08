@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn read(fd: i32, data: *mut u8, length: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
@@ -65,7 +66,38 @@ extern "C" fn main() -> i32 {
     {
         return 6;
     }
-    let message = b"HATOS x86 musl CRT, PID, mmap and procfs: PASS\n";
+    // SAFETY: Mount and mkdir arguments are static C strings.
+    unsafe {
+        for (kind, path) in [(c"sysfs", c"/sys"), (c"devtmpfs", c"/dev")] {
+            if mount(kind.as_ptr(), path.as_ptr(), kind.as_ptr(), 0, ptr::null()) != 0 {
+                return 7;
+            }
+        }
+        if mkdir(c"/sys/test".as_ptr(), 0o755) == 0 || mkdir(c"/dev/pts".as_ptr(), 0o755) != 0
+        {
+            return 8;
+        }
+        if mount(
+            c"tmpfs".as_ptr(),
+            c"/run".as_ptr(),
+            c"tmpfs".as_ptr(),
+            0,
+            c"mode=invalid".as_ptr().cast(),
+        ) == 0
+            || mount(
+                c"tmpfs".as_ptr(),
+                c"/run".as_ptr(),
+                c"tmpfs".as_ptr(),
+                0,
+                c"size=64m,mode=0755".as_ptr().cast(),
+            ) != 0
+            || mkdir(c"/run/test".as_ptr(), 0o755) != 0
+            || mkdir(c"/run/test".as_ptr(), 0o755) == 0
+        {
+            return 9;
+        }
+    }
+    let message = b"HATOS x86 musl CRT, PID, mmap and virtual mounts: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0

@@ -33,7 +33,10 @@ def main():
         )
         manifest = work / "initramfs.list"
         archive = work / "initramfs.cpio"
-        manifest.write_text(f"dir /proc 755 0 0\nfile /init {init.relative_to(ROOT)} 755 0 0\n")
+        manifest.write_text(
+            "".join(f"dir /{name} 755 0 0\n" for name in ("proc", "sys", "dev", "run"))
+            + f"file /init {init.relative_to(ROOT)} 755 0 0\n"
+        )
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
         target = work / "target"
         env = os.environ | {
@@ -72,7 +75,7 @@ def main():
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
-                        if ("HATOS x86 musl CRT, PID, mmap and procfs: PASS" in log
+                        if ("HATOS x86 musl CRT, PID, mmap and virtual mounts: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return
