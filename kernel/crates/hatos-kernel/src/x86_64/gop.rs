@@ -1,7 +1,10 @@
 //! Validated framebuffer geometry from UEFI before boot services exit.
-#![expect(unsafe_code, reason = "UEFI graphics protocol pointers")]
+#![expect(
+    unsafe_code,
+    reason = "UEFI graphics protocol pointers and framebuffer page tables"
+)]
 
-use core::ptr;
+use core::{arch::asm, ptr};
 
 #[repr(C)]
 struct Guid {
@@ -46,6 +49,7 @@ struct ModeInfo {
     pixels_per_scanline: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Framebuffer {
     pub base: u64,
     pub width: u32,
@@ -94,4 +98,80 @@ pub(super) fn discover(system_table: *const usize) -> Option<Framebuffer> {
         pitch,
         length,
     })
+}
+
+impl Framebuffer {
+    pub(super) fn fixed(self) -> [u8; 80] {
+        let mut bytes = [0; 80];
+        bytes[..9].copy_from_slice(b"UEFI GOP\0");
+        bytes[16..24].copy_from_slice(&self.base.to_le_bytes());
+        bytes[24..28].copy_from_slice(&self.length.to_le_bytes());
+        bytes[36..40].copy_from_slice(&2_u32.to_le_bytes()); // FB_VISUAL_TRUECOLOR
+        bytes[48..52].copy_from_slice(&self.pitch.to_le_bytes());
+        bytes
+    }
+
+    pub(super) fn variable(self) -> [u32; 42] {
+        let mut fields = [0; 42];
+        fields[..4].copy_from_slice(&[self.width, self.height, self.width, self.height]);
+        fields[6] = 32;
+        fields[8..20].copy_from_slice(&[16, 8, 0, 8, 8, 0, 0, 8, 0, 24, 0, 0]);
+        fields
+    }
+}
+
+pub(super) const USER_FB_BASE: usize = 0x4100_0000;
+const PAGE_BYTES: usize = 4096;
+const TABLES: usize = 32;
+const PAGES_PER_TABLE: usize = 512;
+
+#[repr(C, align(4096))]
+struct FbPages([u64; TABLES * PAGES_PER_TABLE]);
+
+static mut FB_PAGES: FbPages = FbPages([0; TABLES * PAGES_PER_TABLE]);
+static mut ACTIVE_PAGES: usize = 0;
+
+#[derive(Clone, Copy)]
+pub(super) struct Mapping {
+    pub base: u64,
+    pub length: usize,
+    pub writable: bool,
+}
+
+pub(super) unsafe fn init_pages(directory: *mut u64) {
+    let pages = (&raw mut FB_PAGES).cast::<u64>();
+    if pages.addr() + size_of::<FbPages>() > super::FOUR_GIB {
+        super::fail("framebuffer page tables above the identity map");
+    }
+    let first = (USER_FB_BASE - super::user::USER_BASE) / (PAGE_BYTES * PAGES_PER_TABLE);
+    // SAFETY: The caller owns the user page directory before CR3 is installed.
+    unsafe {
+        for table in 0..TABLES {
+            directory
+                .add(first + table)
+                .write(pages.add(table * PAGES_PER_TABLE) as u64 | 7);
+        }
+    }
+}
+
+pub(super) fn map(mapping: Option<Mapping>) {
+    let count = mapping.map_or(0, |map| map.length.div_ceil(PAGE_BYTES));
+    assert!(count <= TABLES * PAGES_PER_TABLE);
+    let entries = (&raw mut FB_PAGES).cast::<u64>();
+    // SAFETY: Only this CPU updates these reserved page-table entries.
+    unsafe {
+        for page in 0..count.max(ACTIVE_PAGES) {
+            let offset = page * PAGE_BYTES;
+            let value = if let Some(map) = mapping.filter(|_| page < count) {
+                // Present, user, cache-disabled, NX, and writable when requested.
+                let flags = (1 << 63) | 0x1d | (u64::from(map.writable) * 2);
+                (map.base + offset as u64) | flags
+            } else {
+                0
+            };
+            entries.add(page).write(value);
+            asm!("invlpg [{}]", in(reg) USER_FB_BASE + offset, options(nostack, preserves_flags));
+        }
+        ACTIVE_PAGES = count;
+    }
 }

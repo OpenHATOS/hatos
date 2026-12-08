@@ -214,6 +214,7 @@ pub(super) unsafe fn map(root: *mut u64) {
         let directory = root.add(3 * 512);
         let pages = root.add(6 * 512);
         USER_PAGES = pages;
+        super::gop::init_pages(directory);
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
         for index in 0..USER_SIZE / HUGE_PAGE_SIZE {
             directory
@@ -368,6 +369,7 @@ struct Image {
     rights: Vec<u64>,
     next_mapping: usize,
     program_break: usize,
+    framebuffer: Option<super::gop::Mapping>,
 }
 
 struct Task {
@@ -377,6 +379,7 @@ struct Task {
 
 static mut ACTIVE: Identity = Identity { pid: 1, group: 1 };
 static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
+static mut FRAMEBUFFER_MAPPING: Option<super::gop::Mapping> = None;
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
@@ -421,6 +424,7 @@ fn new_image() -> Result<Image, i64> {
         rights,
         next_mapping: 0,
         program_break: BRK_BASE,
+        framebuffer: None,
     })
 }
 
@@ -436,6 +440,11 @@ fn exchange_image(image: &mut Image) {
         );
         core::ptr::swap(addr_of_mut!(NEXT_MAPPING), &raw mut image.next_mapping);
         core::ptr::swap(addr_of_mut!(PROGRAM_BREAK), &raw mut image.program_break);
+        core::ptr::swap(
+            addr_of_mut!(FRAMEBUFFER_MAPPING),
+            &raw mut image.framebuffer,
+        );
+        super::gop::map(FRAMEBUFFER_MAPPING);
     }
     refresh_user_pages();
 }
@@ -652,6 +661,8 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     // SAFETY: The dispatcher now owns the active task's private image.
     unsafe {
+        FRAMEBUFFER_MAPPING = None;
+        super::gop::map(None);
         install_image(&elf, &image);
         refresh_user_pages();
         let entry = initial_stack(&image, &path, &argv, &env);
@@ -862,8 +873,70 @@ fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
     Some(unsafe { active_backing().add(start) })
 }
 
+fn map_framebuffer(fd: u64, length: u64, writable: bool) -> Result<i64, i64> {
+    let fb = super::fs::framebuffer(fd, writable)?;
+    let length = usize::try_from(length).map_err(|_| -errno::EINVAL)?;
+    if length == 0 || length > fb.length as usize {
+        return Err(-errno::EINVAL);
+    }
+    // SAFETY: The active mapping is private to this task.
+    unsafe {
+        if (*addr_of_mut!(FRAMEBUFFER_MAPPING)).is_some() {
+            return Err(-errno::ENOMEM);
+        }
+        FRAMEBUFFER_MAPPING = Some(super::gop::Mapping {
+            base: fb.base,
+            length,
+            writable,
+        });
+        super::gop::map(FRAMEBUFFER_MAPPING);
+    }
+    i64::try_from(super::gop::USER_FB_BASE).map_err(|_| -errno::EOVERFLOW)
+}
+
+fn unmap_framebuffer(address: u64, length: u64) -> i64 {
+    if address != super::gop::USER_FB_BASE as u64 {
+        return -errno::ENOSYS;
+    }
+    // SAFETY: Only this task's active mapping changes during dispatch.
+    unsafe {
+        let Some(mapping) = FRAMEBUFFER_MAPPING else {
+            return -errno::EINVAL;
+        };
+        if length != mapping.length as u64 {
+            return -errno::EINVAL;
+        }
+        FRAMEBUFFER_MAPPING = None;
+        super::gop::map(None);
+    }
+    0
+}
+
+fn framebuffer_ioctl(fd: u64, request: u32, address: u64) -> Result<(), i64> {
+    let fb = super::fs::framebuffer(fd, false)?;
+    let copy = |bytes: &[u8]| {
+        let output = user_buffer(address, bytes.len(), true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The validated output holds the entire structure.
+        unsafe { copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        Ok(())
+    };
+    if request == 0x4602 {
+        copy(&fb.fixed())
+    } else {
+        let fields = fb.variable();
+        // SAFETY: The populated ABI consists solely of native-endian u32 fields.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(fields.as_ptr().cast::<u8>(), size_of_val(&fields))
+        };
+        copy(bytes)
+    }
+}
+
 fn mmap(arguments: &[u64; 6]) -> i64 {
-    let [hint, length, protection, flags, _, offset] = *arguments;
+    let [hint, length, protection, flags, fd, offset] = *arguments;
+    if hint == 0 && matches!(protection, 1 | 3) && flags == 1 && offset == 0 {
+        return map_framebuffer(fd, length, protection == 3).unwrap_or_else(|error| error);
+    }
     if hint != 0 || flags != 0x22 || offset != 0 || protection != 3 || length == 0 {
         return -22;
     }
@@ -981,6 +1054,13 @@ fn rename(old: u64, new: u64) -> i64 {
     read_path(old)
         .and_then(|old| read_path(new).map(|new| super::fs::rename(&old, &new)))
         .unwrap_or_else(|error| error)
+}
+
+fn mkdir(fd: Option<u64>, address: u64, mode: u64) -> i64 {
+    read_path(address).map_or_else(
+        |error| error,
+        |path| super::fs::mkdir(fd, &path, u32::try_from(mode & 0o7777).unwrap_or(0)),
+    )
 }
 
 fn unlink(fd: Option<u64>, address: u64) -> i64 {
@@ -1228,6 +1308,9 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
     match request {
+        0x4600 | 0x4602 => {
+            framebuffer_ioctl(fd, request, address).map_or_else(|error| error, |()| 0)
+        }
         super::fs::TIOCGPTN => {
             let Some(output) = user_buffer(address, 4, true) else {
                 return -14;
@@ -1557,10 +1640,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         49 => unix_path(args[1], args[2])
             .map_or_else(|error| error, |path| super::fs::bind(args[0], &path)),
         72 => super::fs::fcntl(args[0], args[1], args[2]),
-        83 => read_path(args[0]).map_or_else(
-            |error| error,
-            |path| super::fs::mkdir(None, &path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
-        ),
+        83 => mkdir(None, args[0], args[1]),
         79 => getcwd(args[0], args[1]),
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 => rename(args[0], args[1]),
@@ -1574,17 +1654,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
         165 => mount(&args),
-        258 => read_path(args[1]).map_or_else(
-            |error| error,
-            |path| {
-                let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
-                super::fs::mkdir(
-                    (!cwd).then_some(args[0]),
-                    &path,
-                    u32::try_from(args[2] & 0o7777).unwrap_or(0),
-                )
-            },
-        ),
+        258 => {
+            let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
+            mkdir((!cwd).then_some(args[0]), args[1], args[2])
+        }
         217 => getdents64(args[0], args[1], args[2]),
         228 => clock_gettime(args[0], args[1]),
         24 => schedule(frame, 0),
@@ -1606,6 +1679,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         16 => ioctl(args[0], args[1], args[2]),
         7 => poll_task(frame).unwrap_or_else(|error| error),
         9 => mmap(&args),
+        11 => unmap_framebuffer(args[0], args[1]),
         12 => brk(args[0]),
         13 => sigaction(&args),
         14 => sigprocmask(&args),

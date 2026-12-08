@@ -83,7 +83,8 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         .unwrap_or_else(|| fail("invalid kernel heap address"));
 
     clock::init(system_table);
-    if let Some(fb) = gop::discover(system_table) {
+    let framebuffer = gop::discover(system_table);
+    if let Some(fb) = framebuffer {
         serial("HATOS x86 GOP: XRGB8888 base=");
         serial_hex(fb.base);
         serial(" width=");
@@ -124,7 +125,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
             unsafe { heap::init(heap_address as *mut u8) };
-            enter_kernel();
+            enter_kernel(framebuffer);
         }
         if status != INVALID_PARAMETER {
             fail("ExitBootServices failed");
@@ -133,7 +134,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     fail("memory map key kept changing");
 }
 
-fn enter_kernel() -> ! {
+fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     let root = addr_of_mut!(TABLES).cast::<u64>();
     let stack: usize;
     let cr4: u64;
@@ -152,7 +153,7 @@ fn enter_kernel() -> ! {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
 
-    let program = load_init();
+    let program = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The four page directories cover the first 4 GiB with 2 MiB
@@ -184,7 +185,7 @@ fn enter_kernel() -> ! {
     user::enter(program)
 }
 
-fn load_init() -> user::Entry {
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> user::Entry {
     let (root, entries) = kernel_core::cpio::prepare_boot_archive(INITRAMFS, None)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
@@ -203,7 +204,7 @@ fn load_init() -> user::Entry {
     serial_hex(entries as u64);
     serial("\r\n");
     let program = user::load(&elf);
-    fs::init(root);
+    fs::init(root, framebuffer);
     program
 }
 

@@ -169,7 +169,7 @@ pipes, descriptor duplication and redirection, working directories, directory re
 timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. The kernel logs supported
-OVMF framebuffer modes during boot.
+OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other

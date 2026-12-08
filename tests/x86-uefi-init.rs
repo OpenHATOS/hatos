@@ -183,8 +183,11 @@ extern "C" fn main(
     if !test_poll_and_signals() {
         return 26;
     }
+    if !test_framebuffer() {
+        return 27;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll and signals: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals and fbdev: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -797,5 +800,45 @@ fn test_poll_and_signals() -> bool {
             && close(pipe[0]) == 0
             && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
             && fd.revents == 0x20
+    }
+}
+
+fn test_framebuffer() -> bool {
+    let mut fixed = [0_u8; 80];
+    let mut variable = [0_u32; 42];
+    // SAFETY: The Linux fbdev buffers have the x86-64 ABI sizes. The checked
+    // mapping contains at least one writable pixel.
+    unsafe {
+        let fb = open(c"/dev/fb0".as_ptr(), 2);
+        let tty = open(c"/dev/tty1".as_ptr(), 2);
+        if fb < 0
+            || tty < 0
+            || ioctl(tty, 0x4b3a, 1_i32) != 0
+            || ioctl(tty, 0x4b45, 4_i32) != 0
+            || ioctl(fb, 0x4602, fixed.as_mut_ptr()) != 0
+            || ioctl(fb, 0x4600, variable.as_mut_ptr()) != 0
+            || variable[0] == 0
+            || variable[1] == 0
+            || variable[6] != 32
+            || variable[8..17] != [16, 8, 0, 8, 8, 0, 0, 8, 0]
+        {
+            return false;
+        }
+        let [a, b, c, d] = [fixed[24], fixed[25], fixed[26], fixed[27]];
+        let length = u32::from_le_bytes([a, b, c, d]) as usize;
+        if length < 4 {
+            return false;
+        }
+        let base = mmap(ptr::null_mut(), length, 3, 1, fb, 0);
+        if base.addr() == usize::MAX {
+            return false;
+        }
+        let pixel = base.cast::<u32>();
+        pixel.write_volatile(0x0011_2233);
+        pixel.read_volatile() & 0x00ff_ffff == 0x0011_2233
+            && syscall(11, base, length) == 0
+            && ioctl(tty, 0x4b3a, 0_i32) == 0
+            && close(tty) == 0
+            && close(fb) == 0
     }
 }

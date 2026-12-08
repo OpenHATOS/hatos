@@ -66,7 +66,9 @@ dosfstools and mtools. Build artifacts and the serial log are in
 
 Before leaving UEFI, the kernel probes the Graphics Output Protocol and logs
 the physical address, dimensions and pitch for a supported XRGB8888 mode.
-The probe does not publish an fbdev device yet.
+A supported mode appears as `/dev/fb0` with Linux fixed and variable
+screen information and a shared, uncached pixel mapping. The VM framebuffer
+fixture verifies mode ioctls and pixel writeback.
 
 The VM path runs one task at a time in a fixed user address range. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
 `/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot

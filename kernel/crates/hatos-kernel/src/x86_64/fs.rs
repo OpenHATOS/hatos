@@ -63,6 +63,9 @@ enum File {
         access: u32,
         rdev: u64,
     },
+    Framebuffer {
+        access: u32,
+    },
     Null {
         access: u32,
     },
@@ -94,6 +97,7 @@ enum File {
 fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
     match rdev {
         0x0401 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
     }
@@ -114,6 +118,7 @@ struct Namespace {
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
     cmdline: Vec<u8>,
+    framebuffer: Option<super::gop::Framebuffer>,
     suspended: BTreeMap<i32, SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
@@ -171,7 +176,7 @@ fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
     Ok(bytes)
 }
 
-pub(super) fn init(root: MemFs) {
+pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
     let cmdline =
         boot_cmdline(&root).unwrap_or_else(|_| super::fail("invalid /etc/hatos/x86-cmdline"));
     let tree = MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default()));
@@ -222,6 +227,7 @@ pub(super) fn init(root: MemFs) {
             ]),
             cwd,
             cmdline,
+            framebuffer,
             suspended: BTreeMap::new(),
             next_file: 2,
             next_fs: FIRST_MOUNT,
@@ -311,6 +317,12 @@ impl Namespace {
                 st_rdev: *rdev,
                 ..Stat::default()
             }),
+            File::Framebuffer { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: 29 << 8,
+                ..Stat::default()
+            }),
             File::Null { .. } => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o666,
                 st_nlink: 1,
@@ -384,6 +396,9 @@ impl Namespace {
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
+                if self.framebuffer.is_some() {
+                    volume.create_char_dev("/fb0", 0o600, 29, 0)?;
+                }
             }
             "tmpfs" => {
                 if let Some(mode) = data
@@ -756,6 +771,7 @@ impl Namespace {
                 Err(-errno::EBADF)
             }
             File::Null { .. } => Ok(0),
+            File::Framebuffer { .. } => Err(-errno::EINVAL),
             File::Console { .. } if output.is_empty() => Ok(0),
             File::Console { .. } => {
                 let count = super::serial_read(output);
@@ -1176,7 +1192,7 @@ pub(super) fn poll(fd: u64, events: i16) -> i16 {
                 let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
                 if *master { pair.poll_master(events) } else { pair.poll_slave(events) }
             }
-            File::Directory { .. } | File::Regular { .. } | File::Null { .. } => POLLIN | POLLOUT,
+            File::Directory { .. } | File::Regular { .. } | File::Null { .. } | File::Framebuffer { .. } => POLLIN | POLLOUT,
         };
         Ok(ready & (events | POLLERR | POLLHUP))
     }).unwrap_or(POLLNVAL)
@@ -1200,12 +1216,25 @@ pub(super) fn close(fd: u64) -> i64 {
     with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebuffer, i64> {
+    with_root(|ns| {
+        let File::Framebuffer { access } = ns.file(fd)? else {
+            return Err(-errno::ENODEV);
+        };
+        if *access == open_flags::O_WRONLY || (writable && *access != open_flags::O_RDWR) {
+            return Err(-errno::EACCES);
+        }
+        ns.framebuffer.ok_or(-errno::ENODEV)
+    })
+}
+
 pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {
     with_root(|ns| {
         if !matches!(ns.file(fd)?, File::Console { rdev: 0x0401, .. }) {
             return Err(-errno::ENOTTY);
         }
         match (request, value & u64::from(u32::MAX)) {
+            (0x4b3a, 1) | (0x4b45, 4) if ns.framebuffer.is_some() => Ok(0),
             (0x4b3a, 0) | (0x4b45, 1) => Ok(0), // KD_TEXT and K_XLATE
             _ => Err(-errno::EINVAL),
         }
