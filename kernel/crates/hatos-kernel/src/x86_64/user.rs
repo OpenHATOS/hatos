@@ -574,6 +574,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             |error| error,
             |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        90 => read_path(args[0]).map_or_else(
+            |error| error,
+            |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
+        ),
         165 => mount(args),
         258 => read_path(args[1]).map_or_else(
             |error| error,

@@ -115,6 +115,21 @@ impl Namespace {
         self.stat_inode(filesystem, inode)
     }
 
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let location = self.lookup(path)?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        self.volumes
+            .get_mut(&mounted.fs)
+            .ok_or(-errno::ENOENT)?
+            .chmod(inode, mode, &Credentials::root())
+    }
+
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
         self.volumes
             .get(&filesystem)
@@ -396,6 +411,10 @@ pub(super) fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
 
 pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
     with_root(|ns| ns.stat_fd(fd))
+}
+
+pub(super) fn chmod(path: &str, mode: u32) -> i64 {
+    with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
 }
 
 pub(super) fn mkdir(path: &str, mode: u32) -> i64 {

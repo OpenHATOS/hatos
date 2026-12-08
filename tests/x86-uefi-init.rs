@@ -125,6 +125,10 @@ fn test_metadata() -> bool {
             || syscall(4, c"/init-link".as_ptr(), output) != 0
             || mode(&bytes) != 0o100755
             || bytes[120..] != [0; 24]
+            || syscall(90, c"/run/test".as_ptr(), 0o700_u32) != 0
+            || syscall(4, c"/run/test".as_ptr(), output) != 0
+            || mode(&bytes) != 0o40700
+            || syscall(90, c"/proc/cmdline".as_ptr(), 0o600_u32) == 0
         {
             return false;
         }
