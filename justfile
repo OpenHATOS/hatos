@@ -214,12 +214,14 @@ build-x86-linux:
     bash scripts/build-x86-linux.sh
 
 # Launch the x86-64 Linux guest in a GTK window.
+[positional-arguments]
 run-x86-linux *args: build-x86-linux
-    python3 scripts/hatos-x86-linux.py {{args}}
+    python3 scripts/hatos-x86-linux.py "$@"
 
 # Verify the x86-64 Linux desktop, SSH, and disk persistence headlessly.
+[positional-arguments]
 smoke-x86-linux *args: build-x86-linux
-    python3 scripts/hatos-x86-linux.py --smoke {{args}}
+    python3 scripts/hatos-x86-linux.py --smoke "$@"
 
 # Build or boot the same persistent SD image with the Linux fallback.
 run-linux:
