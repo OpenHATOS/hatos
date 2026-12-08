@@ -184,6 +184,21 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
+### x86-64 Linux VM
+
+Use QEMU x86-64 and OVMF to run HATOS's Wayland desktop with the pinned Linux
+kernel. Install the `x86_64-unknown-linux-musl` Rust target and the host tools
+listed in the [x86-64 VM testing guide](docs/testing.md#x86-64-linux-vm).
+
+```sh
+just run-x86-linux
+just smoke-x86-linux
+just smoke-x86-linux --accel tcg
+```
+
+The guest uses software-rendered graphics and virtual USB input. The Rust
+kernel and physical Ryzen hardware have separate bring-up work.
+
 <details>
 <summary><b>Swap to the upstream Linux kernel fallback</b></summary>
 

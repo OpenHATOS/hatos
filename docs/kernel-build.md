@@ -11,6 +11,16 @@ set `HATOS_KERNEL=linux` (or invoke `just build-linux`, `just gui-linux`,
 `just run-linux`, `just smoke-linux`) to build and boot the Linux fallback at
 any time.
 
+## x86-64 Linux VM
+
+`just build-x86-linux` builds the pinned Linux submodule with
+[`config/qemu-x86-64.config`](../config/qemu-x86-64.config) and static
+`x86_64-unknown-linux-musl` HATOS userspace. The shared Linux guest manifest
+feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
+`root.ext4`, and `data.ext4` to `build/x86-linux/`. The VM runner packages
+the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
+on a separate GPT disk through virtio-blk.
+
 ## Linux fallback inputs and generated outputs
 
 The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),
@@ -18,7 +28,7 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 
 1. Build the guest workspace crates, Brush, and uutils coreutils for ARM64 musl.
    The host collector (`hatos-logd`) builds separately. No C compiler or sysroot is needed for the guest.
-2. Copy `hatos-init` into the generated rootfs staging directory as `init`.
+2. Reference the cross-built `hatos-init` directly as `/init` in the shared guest manifest.
 3. Generate the production ext4 root manifest, the full test initramfs, and
    the minimal boot initramfs.
 4. Copy the maintained kernel fragment and append the minimal archive path.
@@ -32,7 +42,6 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `linux/` | Pinned upstream Linux source submodule |
 | `config/qemu-pi3.config` | Maintained configuration input |
 | `target/aarch64-unknown-linux-musl/release/` | Cross-built Rust executables |
-| `build/rootfs/init` | Staging copy of PID 1 |
 | `build/linux-qemu/rootfs.list` | Production ext4 root manifest |
 | `build/linux-qemu/initramfs-test.cpio` | Full external test initramfs |
 | `build/linux-qemu/initramfs-boot.cpio` | Minimal embedded boot initramfs |
@@ -43,7 +52,7 @@ invoked by `just build-linux` (or `HATOS_KERNEL=linux just build`). It performs 
 | `build/qemu-pi3.dtb` | Generated Linux QEMU DTB with SDHOST as `mmc0` |
 | `build/qemu-pi3-display.dtb` | Linux QEMU SDHOST DTB plus framebuffer description |
 
-All Linux build commands use `O=build/linux-qemu` with an absolute path. Source
+The Raspberry Pi Linux build commands use `O=build/linux-qemu` with an absolute path. Source
 files and generated objects remain separate. There is no post-boot installation
 step and no guest package database.
 

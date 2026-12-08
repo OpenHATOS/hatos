@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{self, Write},
     os::unix::{ffi::OsStrExt, fs::FileExt},
     path::PathBuf,
@@ -23,6 +23,7 @@ use crate::{
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
       [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
+  hatos-image build-volume --out P (--rootfs-list P | --data-layout P)
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
   hatos-image probe --image P [--p1-only]
@@ -196,6 +197,7 @@ pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) 
         }
         "release" => crate::release_cmd::run(args, out),
         "build" => cmd_build(args, out, err),
+        "build-volume" => cmd_build_volume(args),
         "fsck" => cmd_fsck(args, out, err),
         "extract" => cmd_extract(args),
         "probe" => cmd_probe(args, out),
@@ -203,6 +205,35 @@ pub fn run(command: &str, args: Args, out: &mut dyn Write, err: &mut dyn Write) 
         "corrupt-for-test" => cmd_corrupt(args),
         other => Err(usage(&format!("unknown command {other:?}"))),
     }
+}
+
+fn cmd_build_volume(mut args: Args) -> io::Result<()> {
+    let output = args.required("--out")?;
+    let root = args.value_os("--rootfs-list")?.map(PathBuf::from);
+    let data = args.value_os("--data-layout")?.map(PathBuf::from);
+    args.finish()?;
+    let (entries, label, mib) = match (root, data) {
+        (Some(path), None) => {
+            let entries = crate::parse_list(&fs::read_to_string(path)?)?;
+            crate::check_root_entries(&entries)?;
+            (entries, "hatos-root", 512)
+        }
+        (None, Some(path)) => {
+            let layout = crate::parse_layout(&fs::read_to_string(path)?)?;
+            (layout.dirs, "hatos-data", 256)
+        }
+        _ => return Err(usage("build-volume requires one volume manifest")),
+    };
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    crate::ext4::make_ext4(&entries, temp.path(), mib * 1024 * 1024, label, JOURNAL_MIB)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(output)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn cmd_build(mut args: Args, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {

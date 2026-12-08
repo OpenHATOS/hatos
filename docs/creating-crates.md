@@ -73,19 +73,19 @@ target/aarch64-unknown-linux-musl/release/hatos-hello
 ### Put the command in the image
 
 Edit the generated-manifest heredoc in
-[scripts/build-qemu.sh](../scripts/build-qemu.sh), adding this line beside the
+[scripts/linux-guest-manifest.sh](../scripts/linux-guest-manifest.sh), adding this line beside the
 other `/bin` entries:
 
 ```text
-file /bin/hatos-hello $root/target/aarch64-unknown-linux-musl/release/hatos-hello 755 0 0
+file /bin/hatos-hello $guest_bins/hatos-hello 755 0 0
 ```
 
-This line belongs in the script's heredoc. `$root` expands when the build script
-runs. Do not paste it into the guest shell, and do not edit only
+This line belongs in the script's heredoc. `$guest_bins` points to the
+release output for the selected architecture. Do not paste it into the guest shell, and do not edit only
 `build/initramfs.list`: that generated file is overwritten on every build.
 
-The script already runs Cargo with `--workspace`, so an ordinary single-binary
-crate needs no extra build command. If you add several binary targets or require
+Add the package to the common Linux guest build list in `scripts/guest-tools.sh`
+when adding it to the shared manifest. If you add several binary targets or require
 Cargo features, explicitly verify which artifacts the script produces before
 referencing them in the manifest.
 
