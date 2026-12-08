@@ -634,19 +634,19 @@ fn sys_setgid(gid: u64) -> i64 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setresuid(ruid: u64, euid: u64, suid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setresuid(ruid as i32, euid as i32, suid as i32))
+    sched::update_current_cred(|c| c.setresuid(ruid as u32, euid as u32, suid as u32))
         .map_or_else(|e| e, |()| 0)
 }
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setresgid(rgid: u64, egid: u64, sgid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setresgid(rgid as i32, egid as i32, sgid as i32))
+    sched::update_current_cred(|c| c.setresgid(rgid as u32, egid as u32, sgid as u32))
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -676,28 +676,34 @@ fn sys_getresgid(rva: u64, eva: u64, sva: u64) -> i64 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setreuid(ruid: u64, euid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setreuid(ruid as i32, euid as i32)).map_or_else(|e| e, |()| 0)
+    sched::update_current_cred(|c| c.setreuid(ruid as u32, euid as u32)).map_or_else(|e| e, |()| 0)
 }
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setregid(rgid: u64, egid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setregid(rgid as i32, egid as i32)).map_or_else(|e| e, |()| 0)
+    sched::update_current_cred(|c| c.setregid(rgid as u32, egid as u32)).map_or_else(|e| e, |()| 0)
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "Linux 32-bit signed fsuid")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned fsuid"
+)]
 fn sys_setfsuid(fsuid: u64) -> i64 {
-    sched::update_current_cred_with(|c| Ok(c.setfsuid(fsuid as i32))).map_or_else(|e| e, i64::from)
+    sched::update_current_cred_with(|c| Ok(c.setfsuid(fsuid as u32))).map_or_else(|e| e, i64::from)
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "Linux 32-bit signed fsgid")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned fsgid"
+)]
 fn sys_setfsgid(fsgid: u64) -> i64 {
-    sched::update_current_cred_with(|c| Ok(c.setfsgid(fsgid as i32))).map_or_else(|e| e, i64::from)
+    sched::update_current_cred_with(|c| Ok(c.setfsgid(fsgid as u32))).map_or_else(|e| e, i64::from)
 }
 
 #[expect(

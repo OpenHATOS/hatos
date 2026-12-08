@@ -26,8 +26,12 @@ pub const CAP_SYS_NICE: u64 = 1 << 23;
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
 /// Full capability mask granted to root (`UID = 0`).
 pub const ALL_CAPS: u64 = (1u64 << 41) - 1;
+/// Sentinel passed to `setre*`/`setres*`/`setfs*` when leaving an ID unchanged (`(u32)-1`).
+pub const ID_UNCHANGED: u32 = u32::MAX;
 /// Maximum number of supplementary groups per task (`NGROUPS_MAX`).
 pub const NGROUPS_MAX: usize = 64;
+/// Linux filesystem capabilities cleared when `fsuid` leaves `UID 0` and restored when returning.
+const CAP_FS_MASK: u64 = CAP_CHOWN | CAP_DAC_OVERRIDE | (1 << 2) | CAP_FOWNER | (1 << 4);
 
 /// Per-process POSIX credentials and Linux capability masks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,7 +85,7 @@ impl Credentials {
     /// Check whether this process may change an inode mode.
     #[must_use]
     pub const fn may_chmod(&self, owner: u32) -> bool {
-        self.euid == owner || self.is_privileged(CAP_FOWNER)
+        self.fsuid == owner || self.is_privileged(CAP_FOWNER)
     }
 
     /// Return the sorted slice of supplementary group IDs for this task.
@@ -127,25 +131,35 @@ impl Credentials {
         false
     }
 
+    const fn apply_uid_caps(&mut self, prev_effective: u32) {
+        if self.uid != 0 && self.euid != 0 && self.suid != 0 {
+            self.caps_effective = 0;
+            self.caps_permitted = 0;
+        } else if prev_effective == 0 && self.euid != 0 {
+            self.caps_effective = 0;
+        } else if prev_effective != 0 && self.euid == 0 {
+            self.caps_effective = self.caps_permitted;
+        }
+    }
+
     /// Apply POSIX `setuid(uid)` rules, dropping capabilities when leaving `UID 0`.
     ///
     /// # Errors
     /// Returns `-EPERM` if an unprivileged caller requests an unauthorized UID.
     pub fn setuid(&mut self, new_uid: u32) -> Result<(), i64> {
+        let prev_effective = self.euid;
         if self.is_privileged(CAP_SETUID) || self.euid == 0 {
             self.uid = new_uid;
             self.euid = new_uid;
             self.suid = new_uid;
             self.fsuid = new_uid;
-            if new_uid != 0 {
-                self.caps_effective = 0;
-                self.caps_permitted = 0;
-            }
+            self.apply_uid_caps(prev_effective);
             return Ok(());
         }
         if new_uid == self.uid || new_uid == self.suid {
             self.euid = new_uid;
             self.fsuid = new_uid;
+            self.apply_uid_caps(prev_effective);
             Ok(())
         } else {
             Err(-errno::EPERM)
@@ -173,34 +187,28 @@ impl Credentials {
         }
     }
 
-    /// Apply POSIX/Linux `setreuid(ruid, euid)` (`-1` leaves field unchanged).
+    /// Apply POSIX/Linux `setreuid(ruid, euid)` (`ID_UNCHANGED` leaves field unchanged).
     ///
     /// # Errors
-    /// Returns `-EINVAL` for other negative IDs or `-EPERM` for unauthorized changes.
-    pub fn setreuid(&mut self, ruid: i32, euid: i32) -> Result<(), i64> {
+    /// Returns `-EPERM` for unauthorized changes.
+    pub fn setreuid(&mut self, ruid: u32, euid: u32) -> Result<(), i64> {
         let priv_ok = self.is_privileged(CAP_SETUID) || self.euid == 0;
-        let check_r = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check_r = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(u) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || u == self.uid || u == self.euid {
-                Ok(Some(u))
+            if priv_ok || v == self.uid || v == self.euid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
         };
-        let check_e = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check_e = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(u) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || u == self.uid || u == self.euid || u == self.suid {
-                Ok(Some(u))
+            if priv_ok || v == self.uid || v == self.euid || v == self.suid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
@@ -219,43 +227,32 @@ impl Credentials {
             self.suid = self.euid;
         }
         self.fsuid = self.euid;
-        if self.uid != 0 && self.euid != 0 && self.suid != 0 {
-            self.caps_effective = 0;
-            self.caps_permitted = 0;
-        } else if prev_effective == 0 && self.euid != 0 {
-            self.caps_effective = 0;
-        }
+        self.apply_uid_caps(prev_effective);
         Ok(())
     }
 
-    /// Apply POSIX/Linux `setregid(rgid, egid)` (`-1` leaves field unchanged).
+    /// Apply POSIX/Linux `setregid(rgid, egid)` (`ID_UNCHANGED` leaves field unchanged).
     ///
     /// # Errors
-    /// Returns `-EINVAL` for other negative IDs or `-EPERM` for unauthorized changes.
-    pub fn setregid(&mut self, rgid: i32, egid: i32) -> Result<(), i64> {
+    /// Returns `-EPERM` for unauthorized changes.
+    pub fn setregid(&mut self, rgid: u32, egid: u32) -> Result<(), i64> {
         let priv_ok = self.is_privileged(CAP_SETGID) || self.euid == 0;
-        let check_r = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check_r = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(g) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || g == self.gid || g == self.egid {
-                Ok(Some(g))
+            if priv_ok || v == self.gid || v == self.egid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
         };
-        let check_e = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check_e = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(g) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || g == self.gid || g == self.egid || g == self.sgid {
-                Ok(Some(g))
+            if priv_ok || v == self.gid || v == self.egid || v == self.sgid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
@@ -277,52 +274,54 @@ impl Credentials {
     }
 
     /// Apply Linux `setfsuid(fsuid)`, always returning the previous filesystem UID.
-    pub fn setfsuid(&mut self, fsuid: i32) -> u32 {
+    pub fn setfsuid(&mut self, fsuid: u32) -> u32 {
         let prev = self.fsuid;
-        if let Ok(u) = u32::try_from(fsuid)
+        if fsuid != ID_UNCHANGED
             && (self.is_privileged(CAP_SETUID)
                 || self.euid == 0
-                || u == self.uid
-                || u == self.euid
-                || u == self.suid
-                || u == self.fsuid)
+                || fsuid == self.uid
+                || fsuid == self.euid
+                || fsuid == self.suid
+                || fsuid == self.fsuid)
         {
-            self.fsuid = u;
+            self.fsuid = fsuid;
+            if prev == 0 && self.fsuid != 0 {
+                self.caps_effective &= !CAP_FS_MASK;
+            } else if prev != 0 && self.fsuid == 0 {
+                self.caps_effective |= self.caps_permitted & CAP_FS_MASK;
+            }
         }
         prev
     }
 
     /// Apply Linux `setfsgid(fsgid)`, always returning the previous filesystem GID.
-    pub fn setfsgid(&mut self, fsgid: i32) -> u32 {
+    pub fn setfsgid(&mut self, fsgid: u32) -> u32 {
         let prev = self.fsgid;
-        if let Ok(g) = u32::try_from(fsgid)
+        if fsgid != ID_UNCHANGED
             && (self.is_privileged(CAP_SETGID)
                 || self.euid == 0
-                || g == self.gid
-                || g == self.egid
-                || g == self.sgid
-                || g == self.fsgid)
+                || fsgid == self.gid
+                || fsgid == self.egid
+                || fsgid == self.sgid
+                || fsgid == self.fsgid)
         {
-            self.fsgid = g;
+            self.fsgid = fsgid;
         }
         prev
     }
 
-    /// Apply Linux `setresuid(ruid, euid, suid)` (`-1` leaves field unchanged).
+    /// Apply Linux `setresuid(ruid, euid, suid)` (`ID_UNCHANGED` leaves field unchanged).
     ///
     /// # Errors
     /// Returns `-EPERM` on unauthorized changes.
-    pub fn setresuid(&mut self, ruid: i32, euid: i32, suid: i32) -> Result<(), i64> {
+    pub fn setresuid(&mut self, ruid: u32, euid: u32, suid: u32) -> Result<(), i64> {
         let priv_ok = self.is_privileged(CAP_SETUID) || self.euid == 0;
-        let check = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(u) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || u == self.uid || u == self.euid || u == self.suid {
-                Ok(Some(u))
+            if priv_ok || v == self.uid || v == self.euid || v == self.suid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
@@ -330,6 +329,7 @@ impl Credentials {
         let nr = check(ruid)?;
         let ne = check(euid)?;
         let ns = check(suid)?;
+        let prev_effective = self.euid;
         if let Some(u) = nr {
             self.uid = u;
         }
@@ -340,28 +340,22 @@ impl Credentials {
             self.suid = u;
         }
         self.fsuid = self.euid;
-        if self.uid != 0 && self.euid != 0 && self.suid != 0 {
-            self.caps_effective = 0;
-            self.caps_permitted = 0;
-        }
+        self.apply_uid_caps(prev_effective);
         Ok(())
     }
 
-    /// Apply Linux `setresgid(rgid, egid, sgid)` (`-1` leaves field unchanged).
+    /// Apply Linux `setresgid(rgid, egid, sgid)` (`ID_UNCHANGED` leaves field unchanged).
     ///
     /// # Errors
     /// Returns `-EPERM` on unauthorized changes.
-    pub fn setresgid(&mut self, rgid: i32, egid: i32, sgid: i32) -> Result<(), i64> {
+    pub fn setresgid(&mut self, rgid: u32, egid: u32, sgid: u32) -> Result<(), i64> {
         let priv_ok = self.is_privileged(CAP_SETGID) || self.euid == 0;
-        let check = |v: i32| -> Result<Option<u32>, i64> {
-            if v == -1 {
+        let check = |v: u32| -> Result<Option<u32>, i64> {
+            if v == ID_UNCHANGED {
                 return Ok(None);
             }
-            let Ok(g) = u32::try_from(v) else {
-                return Err(-errno::EINVAL);
-            };
-            if priv_ok || g == self.gid || g == self.egid || g == self.sgid {
-                Ok(Some(g))
+            if priv_ok || v == self.gid || v == self.egid || v == self.sgid {
+                Ok(Some(v))
             } else {
                 Err(-errno::EPERM)
             }
@@ -461,7 +455,10 @@ mod tests {
         assert!(a.can_signal(&a));
         assert!(!a.can_signal(&b));
         assert!(!a.can_signal(&root));
-        assert_eq!(a.setresuid(0, -1, -1), Err(-errno::EPERM));
+        assert_eq!(
+            a.setresuid(0, ID_UNCHANGED, ID_UNCHANGED),
+            Err(-errno::EPERM)
+        );
     }
 }
 
@@ -473,9 +470,13 @@ mod chmod_tests {
     fn owner_or_effective_capability_can_chmod() {
         let mut cred = Credentials::root();
         cred.euid = 1000;
+        cred.fsuid = 1000;
         cred.caps_effective = 0;
         assert!(cred.may_chmod(1000));
         assert!(!cred.may_chmod(1001));
+        cred.fsuid = 1001;
+        assert!(cred.may_chmod(1001));
+        cred.fsuid = 1000;
         cred.caps_permitted = CAP_FOWNER;
         assert!(!cred.may_chmod(1001));
         cred.caps_effective = CAP_FOWNER;
@@ -512,23 +513,40 @@ mod chmod_tests {
     #[test]
     fn setreuid_setregid_and_fsuid_fsgid_follow_linux_rules() {
         let mut cred = Credentials::root();
-        assert_eq!(cred.setreuid(-2, -1), Err(-errno::EINVAL));
-        assert_eq!(cred.setregid(-1, -2), Err(-errno::EINVAL));
+        // High unsigned 32-bit IDs (above i32::MAX, != u32::MAX) are valid.
+        cred.setreuid(ID_UNCHANGED, 0x8000_0000).expect("high euid");
+        assert_eq!(cred.euid, 0x8000_0000);
+        // Temporary drop preserves caps_permitted and restores caps_effective on return to 0.
+        assert_eq!(cred.caps_effective, 0);
+        assert_ne!(cred.caps_permitted, 0);
+        cred.setreuid(ID_UNCHANGED, 0).expect("restore root euid");
+        assert_eq!(cred.caps_effective, cred.caps_permitted);
 
-        // Unprivileged swap of real/effective/saved IDs.
+        cred.setregid(ID_UNCHANGED, 0xffff_fffe).expect("high egid");
+        assert_eq!(cred.egid, 0xffff_fffe);
+
+        // setfsuid(1000) clears filesystem caps while retaining other caps; setfsuid(0) restores.
+        assert_eq!(cred.setfsuid(1000), 0);
+        assert_eq!(cred.fsuid, 1000);
+        assert!(!cred.may_chmod(2000));
+        assert!(!cred.can_access(2000, 2000, 0o600, true, false, false));
+        assert_eq!(cred.setfsuid(0), 1000);
+        assert!(cred.may_chmod(2000));
+
+        // Unprivileged swap of real/effective/saved IDs permanently clears caps.
         cred.setresgid(100, 200, 300).expect("setresgid");
         cred.setresuid(1000, 2000, 3000).expect("setresuid");
         assert_eq!(cred.caps_effective, 0);
         assert_eq!(cred.caps_permitted, 0);
 
         // Unprivileged setreuid/setregid rejects unauthorized targets.
-        assert_eq!(cred.setreuid(4000, -1), Err(-errno::EPERM));
-        assert_eq!(cred.setreuid(-1, 4000), Err(-errno::EPERM));
-        assert_eq!(cred.setregid(400, -1), Err(-errno::EPERM));
-        assert_eq!(cred.setregid(-1, 400), Err(-errno::EPERM));
+        assert_eq!(cred.setreuid(4000, ID_UNCHANGED), Err(-errno::EPERM));
+        assert_eq!(cred.setreuid(ID_UNCHANGED, 4000), Err(-errno::EPERM));
+        assert_eq!(cred.setregid(400, ID_UNCHANGED), Err(-errno::EPERM));
+        assert_eq!(cred.setregid(ID_UNCHANGED, 400), Err(-errno::EPERM));
 
         // Setting euid to suid != old ruid updates suid as well.
-        cred.setreuid(-1, 3000).expect("euid=suid");
+        cred.setreuid(ID_UNCHANGED, 3000).expect("euid=suid");
         assert_eq!(
             (cred.uid, cred.euid, cred.suid, cred.fsuid),
             (1000, 3000, 3000, 3000)

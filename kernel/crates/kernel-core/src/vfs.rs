@@ -1214,6 +1214,7 @@ mod fchmod_fd_tests {
         let id = fs.create_file("/f", 0o600, false).unwrap();
         let mut cred = crate::cred::Credentials::root();
         cred.euid = 42;
+        cred.fsuid = 42;
         cred.caps_effective = 0;
         assert_eq!(fs.chmod(id, 0o755, &cred), Err(-errno::EPERM));
         assert_eq!(fs.stat(id).unwrap().st_mode & 0o777, 0o600);
@@ -1234,7 +1235,9 @@ mod status_flag_tests {
         let dir = fs.mkdir("/dir", 0o700).unwrap();
         let mut creator = crate::cred::Credentials::root();
         creator.euid = 1000;
+        creator.fsuid = 1000;
         creator.egid = 1001;
+        creator.fsgid = 1001;
         creator.caps_effective = 0;
         for ino in [file, dir] {
             fs.set_created_owner(ino, creator.euid, creator.egid);
@@ -1243,6 +1246,7 @@ mod status_flag_tests {
             assert_eq!(fs.chmod(ino, 0o755, &creator), Ok(()));
             let mut stranger = creator;
             stranger.euid = 2000;
+            stranger.fsuid = 2000;
             assert_eq!(
                 fs.chmod(ino, 0o700, &stranger),
                 Err(-crate::abi::errno::EPERM)
