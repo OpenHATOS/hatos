@@ -1935,6 +1935,17 @@ pub fn update_current_cred<F>(f: F) -> Result<(), i64>
 where
     F: FnOnce(&mut kernel_core::cred::Credentials) -> Result<(), i64>,
 {
+    update_current_cred_with(f)
+}
+
+/// Apply a credential transition to the calling task and return a value from it.
+///
+/// # Errors
+/// Returns `-EPERM`, `-EINVAL`, or `-ESRCH`.
+pub fn update_current_cred_with<T, F>(f: F) -> Result<T, i64>
+where
+    F: FnOnce(&mut kernel_core::cred::Credentials) -> Result<T, i64>,
+{
     let pid = current_pid();
     let mut sched = SCHEDULER.lock();
     let task = sched.tasks.get_mut(&pid).ok_or(-errno::ESRCH)?;

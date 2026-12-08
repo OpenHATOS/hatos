@@ -647,9 +647,13 @@ include:
   smoke exercises it with a read-only SD root.
 
 - **POSIX Credentials, `ext2` Persistence, & OOM / Page Cache:**
-  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities, DAC
-    checks, and `setuid`/`setgid`/`setresuid`/`setresgid` enforcement (plus
-    signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on `reboot`).
+  - `kernel-core/src/cred.rs` adds `Credentials`, Linux capabilities,
+    supplementary group lists (`NGROUPS_MAX = 64`, preserved across
+    `fork`/`execve`), DAC checks (including supplementary groups and
+    `fsuid`/`fsgid`), and `setuid`/`setgid`/`setreuid`/`setregid`/
+    `setresuid`/`setresgid`/`setfsuid`/`setfsgid`/`getgroups`/`setgroups`
+    enforcement (plus signal isolation in `sched/mod.rs` and `CAP_SYS_BOOT` on
+    `reboot`).
   - `kernel-core/src/ext2.rs` adds read/write `ext2` over `BlockDevice` (with
     automatic MBR `0x83` detection in `drivers/sdhost.rs` and FAT32 fallback).
     The legacy writer refuses journaled volumes, including clean journals,
