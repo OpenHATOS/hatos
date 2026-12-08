@@ -27,10 +27,20 @@ jobs:
           bash scripts/package-imager-deb.sh
           HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-appimage.sh --stage-only
           HATOS_IMAGER_SKIP_BUILD=1 bash scripts/package-imager-flatpak.sh --stage-only
+      - name: Generate SPDX SBOM with Syft
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: build/packages
+          format: spdx-json
+          output-file: build/packages/hatos-imager-linux-deb.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hatos-imager-linux-deb
-          path: build/packages/*.deb
+          path: |
+            build/packages/*.deb
+            build/packages/*.spdx.json
 
   macos-arm64:
     runs-on: macos-15

@@ -227,6 +227,12 @@ repository filesystem on pull requests, pushes to `main`, weekly schedules, and
 `workflow_dispatch` with `anchore/scan-action` (MIT-licensed, SHA-pinned) and
 uploads SARIF results to GitHub Code Scanning.
 
+The non-required `SBOM` workflow (`.github/workflows/sbom.yml`) generates an
+SPDX JSON SBOM with Syft (`anchore/sbom-action`) on pull requests, pushes to
+`main`, weekly schedules, and `workflow_dispatch`, uploads it as a 14-day
+workflow artifact, and scans it with Grype. `.github/workflows/imager-release.yml`
+also generates an SPDX SBOM alongside packaged Linux release artifacts.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
