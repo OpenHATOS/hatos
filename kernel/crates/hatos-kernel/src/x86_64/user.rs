@@ -315,11 +315,24 @@ struct SuspendedParent {
     fs_base: u64,
     clear_child_tid: u64,
     child_pid: i32,
+    child_group: i32,
 }
 
 static mut PARENT: Option<SuspendedParent> = None;
 static mut NEXT_PID: i32 = 2;
-static mut EXITED_CHILDREN: [Option<(i32, i32)>; 16] = [None; 16];
+#[derive(Clone, Copy)]
+struct ChildExit {
+    pid: i32,
+    group: i32,
+    status: i32,
+}
+
+static mut EXITED_CHILDREN: [Option<ChildExit>; 16] = [None; 16];
+
+fn pid_arg(value: u64) -> i32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
+}
 
 fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
@@ -328,6 +341,62 @@ fn current_pid() -> i32 {
             .as_ref()
             .map_or(1, |parent| parent.child_pid)
     }
+}
+
+fn getpgid(pid: i32) -> i64 {
+    use kernel_core::abi::errno;
+    // SAFETY: The process records belong to the synchronous dispatcher.
+    unsafe {
+        if pid == 1 || (pid == 0 && current_pid() == 1) {
+            return 1;
+        }
+        if let Some(parent) = (*addr_of_mut!(PARENT)).as_ref()
+            && (pid == 0 || pid == parent.child_pid)
+        {
+            return i64::from(parent.child_group);
+        }
+        (*addr_of_mut!(EXITED_CHILDREN))
+            .iter()
+            .flatten()
+            .find(|child| child.pid == pid)
+            .map_or(-errno::ESRCH, |child| i64::from(child.group))
+    }
+}
+
+fn setpgid(pid: i32, group: i32) -> i64 {
+    use kernel_core::abi::errno;
+    if group < 0 {
+        return -errno::EINVAL;
+    }
+    let current = current_pid();
+    if pid != 0 && pid != current {
+        return if pid == 1 {
+            -errno::EPERM
+        } else {
+            -errno::ESRCH
+        };
+    }
+    if current == 1 {
+        return -errno::EPERM; // PID 1 leads the initial session.
+    }
+    let group = if group == 0 { current } else { group };
+    // SAFETY: The process records belong to the synchronous dispatcher.
+    unsafe {
+        let Some(parent) = (*addr_of_mut!(PARENT)).as_mut() else {
+            return -errno::ESRCH;
+        };
+        if group != current
+            && group != 1
+            && !(*addr_of_mut!(EXITED_CHILDREN))
+                .iter()
+                .flatten()
+                .any(|child| child.group == group)
+        {
+            return -errno::EPERM;
+        }
+        parent.child_group = group;
+    }
+    0
 }
 
 fn clone_child(frame: &mut SyscallFrame) -> i64 {
@@ -362,6 +431,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             fs_base: (u64::from(high) << 32) | u64::from(low),
             clear_child_tid: CLEAR_CHILD_TID,
             child_pid: NEXT_PID,
+            child_group: 1,
         });
         NEXT_PID = next;
         CLEAR_CHILD_TID = 0;
@@ -380,7 +450,11 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
             .iter_mut()
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fail("child exit slot was not reserved"));
-        *slot = Some((parent.child_pid, i32::from(status.to_le_bytes()[0]) << 8));
+        *slot = Some(ChildExit {
+            pid: parent.child_pid,
+            group: parent.child_group,
+            status: i32::from(status.to_le_bytes()[0]) << 8,
+        });
         *frame = parent.frame;
         FLOATING_POINT_STATE = parent.floating_point;
         CLEAR_CHILD_TID = parent.clear_child_tid;
@@ -393,8 +467,7 @@ fn wait_child(args: [u64; 6]) -> i64 {
     use kernel_core::abi::{errno, proc};
     const WAIT_FLAGS: u64 = proc::WNOHANG | proc::WUNTRACED | proc::WCONTINUED | 0xe000_0000;
     let [pid, status, flags, usage, ..] = args;
-    let [a, b, c, d, ..] = pid.to_le_bytes();
-    let pid = i32::from_le_bytes([a, b, c, d]);
+    let pid = pid_arg(pid);
     if flags & u64::from(u32::MAX) & !WAIT_FLAGS != 0 {
         return -errno::EINVAL;
     }
@@ -403,13 +476,17 @@ fn wait_child(args: [u64; 6]) -> i64 {
     }
     // SAFETY: Only the synchronous dispatcher accesses this child table.
     let exited = unsafe { &mut *addr_of_mut!(EXITED_CHILDREN) };
-    let Some(slot) = exited
-        .iter_mut()
-        .find(|slot| slot.is_some_and(|(child, _)| matches!(pid, -1 | 0) || pid == child))
-    else {
+    let Some(slot) = exited.iter_mut().find(|slot| {
+        slot.is_some_and(|child| match pid {
+            -1 => true,
+            0 => child.group == 1,
+            1.. => child.pid == pid,
+            _ => pid.checked_neg() == Some(child.group),
+        })
+    }) else {
         return -errno::ECHILD;
     };
-    let Some((child, code)) = *slot else {
+    let Some(child) = *slot else {
         return -errno::ECHILD;
     };
     let status_out = if status == 0 {
@@ -430,10 +507,10 @@ fn wait_child(args: [u64; 6]) -> i64 {
     }
     if let Some(output) = status_out {
         // SAFETY: The optional status output was checked above.
-        unsafe { output.cast::<i32>().write_unaligned(code) };
+        unsafe { output.cast::<i32>().write_unaligned(child.status) };
     }
     *slot = None;
-    i64::from(child)
+    i64::from(child.pid)
 }
 
 #[unsafe(naked)]
@@ -972,6 +1049,9 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         39 | 186 => i64::from(current_pid()),
         56 => clone_child(frame),
         61 => wait_child(args),
+        109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
+        111 => getpgid(0),
+        121 => getpgid(pid_arg(args[0])),
         60 | 231 => {
             // SAFETY: The only CPU owns the stored pointer. Revalidate the
             // range before clearing it at exit.

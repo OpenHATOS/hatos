@@ -558,7 +558,11 @@ extern "C" fn child(argument: *mut u8) -> i32 {
     // SAFETY: The parent provides a live, aligned pointer to both pipe descriptors.
     unsafe {
         let [reader, writer] = argument.cast::<[i32; 2]>().read();
-        if getpid() <= 1
+        let pid = getpid();
+        if pid <= 1
+            || syscall(111) != 1
+            || syscall(109, 0_i32, 0_i32) != 0
+            || syscall(121, 0_i32) != i64::from(pid)
             || close(reader) != 0
             || write(writer, b"c".as_ptr(), 1) != 1
             || close(writer) != 0
@@ -589,7 +593,9 @@ fn test_vfork() -> bool {
             && getpid() == 1
             && syscall(61, pid, 1_u64, 0_u64, 0_u64) == -1
             && *__errno_location() == 14
-            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && syscall(61, 0_i32, &raw mut status, 1_u64, 0_u64) == -1
+            && *__errno_location() == 10
+            && syscall(61, -pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
             && status == 37 << 8
             && read(fds[0], byte.as_mut_ptr(), 1) == 1
             && byte == [b'c']
