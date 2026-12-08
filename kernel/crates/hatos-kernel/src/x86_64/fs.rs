@@ -11,7 +11,7 @@ use alloc::{
 };
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{Stat, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
+    abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
@@ -80,12 +80,14 @@ enum File {
     },
     Stream {
         peer: Option<u64>,
+        peer_cred: Option<UCred>,
         incoming: VecDeque<u8>,
         flags: u32,
     },
     Datagram(DatagramSocket),
     Listener {
         bound: Option<(FsId, u64)>,
+        listener_cred: Option<UCred>,
         backlog: Option<usize>,
         pending: VecDeque<u64>,
         flags: u32,
@@ -605,7 +607,7 @@ impl Namespace {
         Ok(())
     }
 
-    fn connect(&mut self, fd: u64, path: &str) -> Result<(), i64> {
+    fn connect(&mut self, fd: u64, path: &str, credentials: UCred) -> Result<(), i64> {
         let flags = match self.file(fd)? {
             File::Listener {
                 bound: None, flags, ..
@@ -623,16 +625,17 @@ impl Namespace {
         };
         let pending_id = self.next_file;
         let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
-        let (pending, limit) = self
+        let (pending, limit, server_cred) = self
             .files
             .values_mut()
             .find_map(|file| match file {
                 File::Listener {
                     bound: Some(bound),
                     backlog: Some(limit),
+                    listener_cred: Some(credentials),
                     pending,
                     ..
-                } if *bound == (filesystem, inode) => Some((pending, *limit)),
+                } if *bound == (filesystem, inode) => Some((pending, *limit, *credentials)),
                 _ => None,
             })
             .ok_or(-errno::ECONNREFUSED)?;
@@ -645,6 +648,7 @@ impl Namespace {
             pending_id,
             File::Stream {
                 peer: Some(client_id),
+                peer_cred: Some(credentials),
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
             },
@@ -653,6 +657,7 @@ impl Namespace {
             client_id,
             File::Stream {
                 peer: Some(pending_id),
+                peer_cred: Some(server_cred),
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
             },
@@ -1295,6 +1300,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             peer,
             flags,
             incoming,
+            ..
         } => {
             let access = flags & open_flags::O_ACCMODE;
             let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
@@ -1519,6 +1525,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
         }),
         sock::SOCK_STREAM => File::Listener {
             bound: None,
+            listener_cred: None,
             backlog: None,
             pending: VecDeque::new(),
             flags,
@@ -1545,21 +1552,23 @@ pub(super) fn bind(fd: u64, path: &str) -> i64 {
     with_root(|ns| ns.bind(fd, path)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn connect(fd: u64, path: &str) -> i64 {
-    with_root(|ns| ns.connect(fd, path)).map_or_else(|error| error, |()| 0)
+pub(super) fn connect(fd: u64, path: &str, credentials: UCred) -> i64 {
+    with_root(|ns| ns.connect(fd, path, credentials)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn listen(fd: u64, backlog: i32) -> i64 {
+pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
     const MAX_PENDING: usize = 16;
     with_root(|ns| {
         let File::Listener {
             bound: Some(_),
             backlog: limit,
+            listener_cred,
             ..
         } = ns.file_mut(fd)?
         else {
             return Err(-errno::EINVAL);
         };
+        *listener_cred = Some(credentials);
         *limit = Some(
             usize::try_from(backlog)
                 .unwrap_or(MAX_PENDING)
@@ -1568,6 +1577,17 @@ pub(super) fn listen(fd: u64, backlog: i32) -> i64 {
         Ok(())
     })
     .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn peer_credentials(fd: u64) -> Result<UCred, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Stream {
+            peer_cred: Some(credentials),
+            ..
+        } => Ok(*credentials),
+        File::Listener { .. } | File::Datagram(_) => Err(-errno::ENOTCONN),
+        _ => Err(-errno::ENOTSOCK),
+    })
 }
 
 pub(super) fn accept(fd: u64, flags: u64) -> i64 {
@@ -1617,7 +1637,12 @@ pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<Strin
     })
 }
 
-pub(super) fn socketpair(domain: u64, kind: u64, protocol: u64) -> Result<[i32; 2], i64> {
+pub(super) fn socketpair(
+    domain: u64,
+    kind: u64,
+    protocol: u64,
+    credentials: UCred,
+) -> Result<[i32; 2], i64> {
     if domain != sock::AF_UNIX {
         return Err(-errno::EAFNOSUPPORT);
     }
@@ -1633,6 +1658,7 @@ pub(super) fn socketpair(domain: u64, kind: u64, protocol: u64) -> Result<[i32; 
         [open_flags::O_RDWR; 2],
         flags,
         kind & sock::SOCK_CLOEXEC != 0,
+        Some(credentials),
     )
 }
 
@@ -1645,10 +1671,16 @@ pub(super) fn pipe(flags: u64) -> Result<[i32; 2], i64> {
         [open_flags::O_RDONLY, open_flags::O_WRONLY],
         flags & open_flags::O_NONBLOCK,
         flags & open_flags::O_CLOEXEC != 0,
+        None,
     )
 }
 
-fn stream_pair(access: [u32; 2], flags: u32, close_on_exec: bool) -> Result<[i32; 2], i64> {
+fn stream_pair(
+    access: [u32; 2],
+    flags: u32,
+    close_on_exec: bool,
+    peer_cred: Option<UCred>,
+) -> Result<[i32; 2], i64> {
     with_root(|ns| {
         let first = ns.allocate_fd(0)?;
         let second = ns.allocate_fd(first + 1)?;
@@ -1665,6 +1697,7 @@ fn stream_pair(access: [u32; 2], flags: u32, close_on_exec: bool) -> Result<[i32
                 fd,
                 File::Stream {
                     peer: Some(peer),
+                    peer_cred,
                     incoming: VecDeque::new(),
                     flags: flags | access,
                 },

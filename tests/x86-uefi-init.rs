@@ -214,7 +214,7 @@ extern "C" fn main(
         }
     }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership and large maps: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps and peer credentials: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -818,7 +818,8 @@ fn test_poll_and_signals() -> bool {
             events: 1,
             revents: 0,
         };
-        syscall(7, &raw mut fd, 1_u64, 1_i32) == 0
+        let timeout = [0_i64, 1_000_000];
+        syscall(271, &raw mut fd, 1_u64, timeout.as_ptr(), 0_u64, 8_u64) == 0
             && fd.revents == 0
             && write(pipe[1], b"z".as_ptr(), 1) == 1
             && close(pipe[1]) == 0
@@ -870,6 +871,20 @@ fn test_framebuffer() -> bool {
     }
 }
 
+struct ConnectProbe {
+    fd: i64,
+    address: *const u8,
+    len: usize,
+}
+
+extern "C" fn connect_probe(argument: *mut u8) -> i32 {
+    // SAFETY: The parent keeps the context and address alive through vfork and exit.
+    unsafe {
+        let args = &*argument.cast::<ConnectProbe>();
+        i32::from(syscall(42, args.fd, args.address, args.len) != 0)
+    }
+}
+
 fn test_unix_listener() -> bool {
     let mut address = [0_u8; 110];
     address[0] = 1;
@@ -879,6 +894,10 @@ fn test_unix_listener() -> bool {
     let mut received = [0_u8; 2];
     let mut peer_len = 1_u32;
     let mut peer = [0_u8; 2];
+    let mut creds = [0_i32; 3];
+    let mut cred_len = 12_u32;
+    let mut stack = [0_u8; 16 * 1024];
+    let mut status = -1_i32;
     // SAFETY: The socket address and syscall output buffers are correctly sized.
     unsafe {
         let listener = syscall(41, 1_u64, 0x801_u64, 0_u64);
@@ -891,7 +910,23 @@ fn test_unix_listener() -> bool {
             || syscall(50, listener, 1_i32) != 0
             || syscall(43, listener, 0_u64, 0_u64) != -1
             || *__errno_location() != 11
-            || syscall(42, client, address.as_ptr(), len) != 0
+        {
+            return false;
+        }
+        let mut context = ConnectProbe {
+            fd: client,
+            address: address.as_ptr(),
+            len,
+        };
+        let child = clone(
+            connect_probe,
+            stack.as_mut_ptr().add(stack.len()),
+            0x4111,
+            (&raw mut context).cast(),
+        );
+        if child <= 1
+            || syscall(61, child, &raw mut status, 0_u64, 0_u64) != i64::from(child)
+            || status != 0
             || syscall(42, queued, address.as_ptr(), len) != -1
             || *__errno_location() != 11
             || syscall(1, client, b"hi".as_ptr(), 2_u64) != 2
@@ -908,6 +943,16 @@ fn test_unix_listener() -> bool {
         server >= 0
             && peer_len == 2
             && peer[0] == 1
+            && syscall(
+                55,
+                server,
+                1_u64,
+                17_u64,
+                creds.as_mut_ptr(),
+                &raw mut cred_len,
+            ) == 0
+            && cred_len == 12
+            && creds == [child, 0, 0]
             && syscall(72, server, 1_u64) == 1
             && syscall(72, server, 3_u64) == 2050
             && syscall(0, server, received.as_mut_ptr(), received.len()) == 2

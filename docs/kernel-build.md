@@ -45,7 +45,8 @@ writes atomically, and report EOF once the final writer descriptor closes.
 Descriptor duplication shares the open file and its status flags. Each
 descriptor retains its own close-on-exec flag. Pathname Unix stream sockets
 support bind, listen, connect and accept with a bounded queue. Unnamed peers
-can send bytes before accept. An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
+can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
+connect or listen and the guest’s current root-only UID and GID. An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
 readiness events, level-triggered watches and one-shot rearming. The current
 implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
@@ -94,7 +95,8 @@ The single-vCPU scheduler switches tasks at yield, sleep completion, blocking wa
 and exit. Services can spawn and reap their own children. Exiting tasks leave
 orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe writes.
-Poll checks descriptor readiness and uses cooperative rescheduling while waiting.
+Poll and ppoll check descriptor readiness and reschedule cooperatively while
+waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
 Signal delivery and userspace handlers are pending.
 The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.

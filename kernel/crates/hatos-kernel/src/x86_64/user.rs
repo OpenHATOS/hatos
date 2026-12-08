@@ -1233,13 +1233,16 @@ fn monotonic_ns() -> Result<i128, i64> {
     clippy::cast_ptr_alignment,
     reason = "The Linux poll array uses unaligned reads and writes"
 )]
-fn poll_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
-    let [address, count, timeout, ..] = frame.args;
+fn poll_task(frame: &mut SyscallFrame, number: u64) -> Result<i64, i64> {
+    let [address, count, timeout, signal_mask, ..] = frame.args;
+    if number == 271 && signal_mask != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    let duration = readiness_timeout(number, timeout)?;
     let count = usize::try_from(count).map_err(|_| -errno::EINVAL)?;
     if count > 128 {
         return Err(-errno::EINVAL);
     }
-    let timeout = pid_arg(timeout);
     let fds = if count == 0 {
         core::ptr::null_mut()
     } else {
@@ -1258,8 +1261,9 @@ fn poll_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
                 slot.write_unaligned(fd);
             }
         }
-        let duration = (timeout >= 0).then(|| i128::from(timeout) * 1_000_000);
-        if let Some(result) = readiness_wait(frame, 7, duration, ready)? {
+        if let Some(result) =
+            readiness_wait(frame, i64::try_from(number).unwrap_or(7), duration, ready)?
+        {
             return Ok(result);
         }
         core::hint::spin_loop();
@@ -1318,8 +1322,8 @@ fn epoll_control(args: &[u64; 6]) -> Result<i64, i64> {
     ))
 }
 
-fn epoll_timeout(number: u64, value: u64) -> Result<Option<i128>, i64> {
-    if number != 441 {
+fn readiness_timeout(number: u64, value: u64) -> Result<Option<i128>, i64> {
+    if !matches!(number, 271 | 441) {
         let millis = pid_arg(value);
         return Ok((millis >= 0).then(|| i128::from(millis) * 1_000_000));
     }
@@ -1348,7 +1352,7 @@ fn epoll_wait_task(number: u64, frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     let length = count.min(128) * 12;
     let buffer = user_buffer(address, length, true).ok_or(-errno::EFAULT)?;
-    let duration = epoll_timeout(number, timeout)?;
+    let duration = readiness_timeout(number, timeout)?;
     loop {
         // SAFETY: The event output stays valid in the active image until the
         // readiness check yields or completes, and is not retained across a switch.
@@ -1517,17 +1521,53 @@ fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
     result
 }
 
+fn socket_credentials() -> kernel_core::abi::UCred {
+    kernel_core::abi::UCred {
+        pid: current_pid(),
+        uid: 0,
+        gid: 0,
+    }
+}
+
+fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
+    use kernel_core::abi::sock;
+    let [fd, level, option, output, length, ..] = *args;
+    if level != sock::SOL_SOCKET || option != sock::SO_PEERCRED {
+        return Err(-92); // ENOPROTOOPT
+    }
+    let peer = super::fs::peer_credentials(fd)?;
+    let size = user_buffer(length, 4, true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The checked socklen_t can be read and updated.
+    let capacity = unsafe { size.cast::<u32>().read_unaligned() }.min(12);
+    let count = usize::try_from(capacity).unwrap_or(0);
+    let mut bytes = [0_u8; 12];
+    bytes[..4].copy_from_slice(&peer.pid.to_le_bytes());
+    bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
+    bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
+    if count != 0 {
+        let output = user_buffer(output, count, true).ok_or(-errno::EFAULT)?;
+        // SAFETY: Both ranges cover the copied prefix of struct ucred.
+        unsafe { copy_nonoverlapping(bytes.as_ptr(), output, count) };
+    }
+    // SAFETY: The writable socklen_t was checked before copying the payload.
+    unsafe { size.cast::<u32>().write_unaligned(capacity) };
+    Ok(0)
+}
+
 fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
     let [fd, address, length, flags, ..] = *args;
     match number {
         41 => super::fs::socket(fd, address, length),
-        42 => unix_path(address, length)
-            .map_or_else(|error| error, |path| super::fs::connect(fd, &path)),
+        42 => unix_path(address, length).map_or_else(
+            |error| error,
+            |path| super::fs::connect(fd, &path, socket_credentials()),
+        ),
         43 => accept_socket(fd, address, length, 0),
         49 => {
             unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
         }
-        50 => super::fs::listen(fd, pid_arg(address)),
+        50 => super::fs::listen(fd, pid_arg(address), socket_credentials()),
+        55 => getsockopt(args).unwrap_or_else(|error| error),
         288 => accept_socket(fd, address, length, flags),
         _ => -errno::ENOSYS,
     }
@@ -1817,12 +1857,14 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
         262 => newfstatat(&args),
-        41..=43 | 49 | 50 | 288 => unix_socket_call(number, &args),
+        41..=43 | 49 | 50 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
         45 => recvfrom(&args),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),
         293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
-        53 => descriptor_pair(args[3], || super::fs::socketpair(args[0], args[1], args[2])),
+        53 => descriptor_pair(args[3], || {
+            super::fs::socketpair(args[0], args[1], args[2], socket_credentials())
+        }),
         72 => super::fs::fcntl(args[0], args[1], args[2]),
         83 => mkdir(None, args[0], args[1]),
         79 => getcwd(args[0], args[1]),
@@ -1861,7 +1903,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         ),
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
-        7 => poll_task(frame).unwrap_or_else(|error| error),
+        7 | 271 => poll_task(frame, number).unwrap_or_else(|error| error),
         291 => super::fs::epoll_create(args[0]),
         318 => getrandom(args[0], args[1], args[2]),
         233 => epoll_control(&args).unwrap_or_else(|error| error),
