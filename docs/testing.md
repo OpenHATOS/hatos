@@ -222,6 +222,11 @@ runs OpenSSF Scorecard on `main`, `branch_protection_rule` changes, weekly
 schedules, and `workflow_dispatch`, publishing SARIF results to GitHub Code
 Scanning and updating the OpenSSF Scorecard badge.
 
+The non-required `TruffleHog` workflow (`.github/workflows/trufflehog.yml`) runs
+`trufflesecurity/trufflehog` with `--only-verified` on pull requests, pushes to
+`main`, weekly schedules, and `workflow_dispatch` so only live verified
+credentials fail the check.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
