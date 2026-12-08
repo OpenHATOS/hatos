@@ -1422,6 +1422,47 @@ fn writev(fd: u64, address: u64, count: u64) -> i64 {
     super::fs::write(fd, &bytes)
 }
 
+fn file_offset(offset: u64) -> Result<usize, i64> {
+    let signed = i64::from_ne_bytes(offset.to_ne_bytes());
+    usize::try_from(signed).map_err(|_| -errno::EINVAL)
+}
+
+fn file_io(number: u64, args: &[u64; 6]) -> i64 {
+    let [fd, address, length, ..] = *args;
+    match number {
+        0 => read_file(fd, address, length),
+        1 => write_file(fd, address, length),
+        77 => {
+            file_offset(address).map_or_else(|error| error, |size| super::fs::ftruncate(fd, size))
+        }
+        _ => positioned_io(number, args).unwrap_or_else(|error| error),
+    }
+}
+
+fn positioned_io(number: u64, args: &[u64; 6]) -> Result<i64, i64> {
+    let [fd, address, length, offset, ..] = *args;
+    let offset = file_offset(offset)?;
+    let length = usize::try_from(length).map_err(|_| -errno::EINVAL)?;
+    if length == 0 {
+        return Ok(if number == 17 {
+            super::fs::pread(fd, &mut [], offset)
+        } else {
+            super::fs::pwrite(fd, &[], offset)
+        });
+    }
+    let reading = number == 17;
+    let buffer = user_buffer(address, length, reading).ok_or(-errno::EFAULT)?;
+    // SAFETY: The supplied range has the requested access and stays mapped
+    // throughout the synchronous read or write.
+    Ok(unsafe {
+        if reading {
+            super::fs::pread(fd, core::slice::from_raw_parts_mut(buffer, length), offset)
+        } else {
+            super::fs::pwrite(fd, core::slice::from_raw_parts(buffer, length), offset)
+        }
+    })
+}
+
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
@@ -2004,7 +2045,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
     let frame = unsafe { &mut *frame };
     let args = frame.args;
     match number {
-        0 => read_file(args[0], args[1], args[2]),
+        0 | 1 | 17 | 18 | 77 => file_io(number, &args),
         2 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::open(None, &path, args[1], args[2]),
@@ -2060,7 +2101,6 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
                 super::fs::open((!cwd).then_some(args[0]), &path, args[2], args[3])
             },
         ),
-        1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
         7 | 271 => poll_task(frame, number).unwrap_or_else(|error| error),
         291 => super::fs::epoll_create(args[0]),

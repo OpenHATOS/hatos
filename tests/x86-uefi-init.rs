@@ -216,8 +216,11 @@ extern "C" fn main(
     if !test_socket_messages() {
         return 34;
     }
+    if !test_positioned_file_io() {
+        return 35;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials and SCM_RIGHTS: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS and positioned I/O: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -1115,5 +1118,28 @@ fn test_socket_messages() -> bool {
             && close(fd) == 0
             && close(pair[0]) == 0
             && close(pair[1]) == 0
+    }
+}
+
+fn test_positioned_file_io() -> bool {
+    let path = c"/run/pixel-test";
+    let mut bytes = [9_u8; 8];
+    // SAFETY: The static C path and all data buffers live through each syscall.
+    unsafe {
+        let fd = open(path.as_ptr(), 0x42, 0o600_u32);
+        fd >= 0
+            && syscall(87, path.as_ptr()) == 0
+            && syscall(77, fd, 8_u64) == 0
+            && syscall(18, fd, b"rgb".as_ptr(), 3_u64, 2_u64) == 3
+            && syscall(17, fd, bytes.as_mut_ptr(), 3_u64, 2_u64) == 3
+            && &bytes[..3] == b"rgb"
+            && read(fd, bytes.as_mut_ptr(), bytes.len()) == 8
+            && &bytes == b"\0\0rgb\0\0\0"
+            && syscall(77, fd, 4_u64) == 0
+            && syscall(17, fd, bytes.as_mut_ptr(), bytes.len(), 2_u64) == 2
+            && &bytes[..2] == b"rg"
+            && syscall(18, fd, b"x".as_ptr(), 1_u64, -1_i64) == -1
+            && *__errno_location() == 22
+            && close(fd) == 0
     }
 }

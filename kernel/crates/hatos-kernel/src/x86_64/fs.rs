@@ -1565,6 +1565,82 @@ pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
     .unwrap_or_else(|error| error)
 }
 
+pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::ESPIPE);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        let volume = ns.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+        volume.read_at(*inode, offset, output)
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::ESPIPE);
+        };
+        if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let volume = ns.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let start = if flags & open_flags::O_APPEND != 0 {
+            usize::try_from(volume.stat(inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
+        } else {
+            offset
+        };
+        volume.write_at(inode, start, input)
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+            return Err(-errno::EINVAL);
+        }
+        ns.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .truncate(inode, length)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
 pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {
     with_root(|ns| ns.getdents64(fd, output)).map_or_else(
         |error| error,
