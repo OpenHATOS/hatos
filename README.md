@@ -477,8 +477,9 @@ Dependency licences are checked against [`deny.toml`](deny.toml) by
 `just check-licenses`, and pull requests also run `actions/dependency-review-action`
 with the same licence allow-list alongside `cargo-audit`, `OSV-Scanner`,
 `Grype` vulnerability checks, Syft SPDX SBOM generation, StepSecurity
-Harden-Runner (`audit` mode on Linux CI runners), and SLSA build provenance
-attestations for imager release artifacts (`gh attestation verify <artifact> --repo OpenHATOS/hatos`).
+Harden-Runner (`audit` mode on Linux CI runners), SLSA build provenance
+attestations for imager release artifacts (`gh attestation verify <artifact> --repo OpenHATOS/hatos`),
+and GitHub secret scanning with push protection enabled in repository settings.
 
 Userspace programs are separate ELF files in the guest initramfs; they are not
 linked into the kernel. The image installs all three licence texts under
