@@ -207,6 +207,11 @@ to `main`. The pinned global CLI install (`npm install --global snyk@1.1309.1`)
 in `.github/workflows/snyk.yml` carries an inline `zizmor: ignore[adhoc-packages]`
 comment because the global npm CLI has no repository lockfile.
 
+Pull requests also run the non-required `Dependency Review` workflow
+(`.github/workflows/dependency-review.yml`) using `actions/dependency-review-action`,
+failing PRs that introduce moderate-or-higher known vulnerabilities or dependency
+licences outside the [`deny.toml`](../deny.toml) allow-list.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host

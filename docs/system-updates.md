@@ -415,6 +415,8 @@ Limits found while testing:
   SD controller.
 - The guest needs about 70 s to start sshd and about a minute more for the
   first SSH handshake in QEMU.
-- The healthy-trial path (a slot B kernel that runs, `update confirm`, and the
-  real watchdog window) is not testable in QEMU and is still untested on
-  hardware.
+- QEMU resets as soon as the selector arms the watchdog, which lets the
+  smoke test verify fallback. A separate QEMU run booted the same signed
+  generation 8 slot directly and reached PID 1 and storage readiness.
+  Use the physical Pi for the healthy trial and watchdog window. The
+  results are in [Acceptance checks](#acceptance-checks).
