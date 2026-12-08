@@ -68,9 +68,10 @@ and add it to the Roadmap when appropriate.
 - Verify the PR merged, the issue closed, and the Roadmap shows **Done**. For
   work that needs no PR, verify the requested outcome before recording closure.
   Count each finished issue once. Drafts, held issues, and new follow-ups do
-  not count. Report the count and links, then reread the backlog and reassess
-  which issue is best to take next. Stop selecting when the requested target
-  is reached.
+  not count. After every PR merge, immediately give the user a quick 1–2
+  sentence summary of what the PR was about alongside the count and links, then
+  reread the backlog and reassess which issue is best to take next. Stop
+  selecting when the requested target is reached.
 
 ## Handle a hold
 
