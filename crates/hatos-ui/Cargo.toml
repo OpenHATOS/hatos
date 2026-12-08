@@ -19,7 +19,7 @@ tiny-skia = "0.11"
 softbuffer = { version = "=0.4.8", default-features = false, features = ["kms"] }
 hatos-ff = { path = "../hatos-ff" }
 bytemuck = "1"
-nix = { version = "0.31.4", features = ["fs", "term"] }
+nix = { version = "0.32.0", features = ["fs", "term"] }
 vt100 = "0.18.1"
 hatos-graphics = { path = "../hatos-graphics" }
 hatos-apps = { path = "../hatos-apps" }
