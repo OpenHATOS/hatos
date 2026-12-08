@@ -41,8 +41,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
-        run: gitleaks git --no-banner --redact --config .gitleaks.toml --log-opts="${BASE_SHA}..${HEAD_SHA}"
+        run: gitleaks git --no-banner --redact --config .gitleaks.toml --log-opts="--diff-merges=first-parent ${BASE_SHA}..${HEAD_SHA}"
       - name: Scan full git history with Gitleaks
         if: github.event_name != 'pull_request'
         shell: bash
-        run: gitleaks git --no-banner --redact --config .gitleaks.toml
+        run: gitleaks git --no-banner --redact --config .gitleaks.toml --log-opts="--all --full-history --diff-merges=first-parent"

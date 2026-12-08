@@ -130,7 +130,7 @@ lint-workflows:
 
 # Scan git history and workspace files for secrets with gitleaks.
 secrets:
-    gitleaks git --no-banner --redact --config .gitleaks.toml
+    gitleaks git --no-banner --redact --config .gitleaks.toml --log-opts="--all --full-history --diff-merges=first-parent"
     gitleaks dir --no-banner --redact --config .gitleaks.toml .
 
 # Run Miri UB checks on host-testable crates (requires nightly toolchain with miri component).
