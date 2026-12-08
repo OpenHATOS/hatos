@@ -19,6 +19,7 @@ use heap::{HEAP_BYTES, HEAP_PAGES};
 
 mod clock;
 mod fs;
+mod gop;
 mod heap;
 
 #[cfg(has_initramfs)]
@@ -82,6 +83,19 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         .unwrap_or_else(|| fail("invalid kernel heap address"));
 
     clock::init(system_table);
+    if let Some(fb) = gop::discover(system_table) {
+        serial("HATOS x86 GOP: XRGB8888 base=");
+        serial_hex(fb.base);
+        serial(" width=");
+        serial_hex(u64::from(fb.width));
+        serial(" height=");
+        serial_hex(u64::from(fb.height));
+        serial(" pitch=");
+        serial_hex(u64::from(fb.pitch));
+        serial(" length=");
+        serial_hex(u64::from(fb.length));
+        serial("\r\n");
+    }
     for _ in 0..3 {
         let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
         // SAFETY: The caller owns the writable map buffer and all output slots.

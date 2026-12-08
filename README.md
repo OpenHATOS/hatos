@@ -168,7 +168,8 @@ pathname Unix datagram exchange. It also covers Unix stream pairs, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, rename and unlink, clock queries and
 timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
-select a boot target through `/etc/hatos/x86-cmdline`.
+select a boot target through `/etc/hatos/x86-cmdline`. The kernel logs supported
+OVMF framebuffer modes during boot.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
