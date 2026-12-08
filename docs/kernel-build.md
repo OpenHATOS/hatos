@@ -91,6 +91,8 @@ The smoke checks heap release and reuse, and vectored pipe writes.
 Poll checks descriptor readiness and uses cooperative rescheduling while waiting.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
 Signal delivery and userspace handlers are pending.
+The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.
+A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
 Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
 [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 

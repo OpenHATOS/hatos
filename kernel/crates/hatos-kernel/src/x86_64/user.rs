@@ -137,6 +137,8 @@ fn install_image(elf: &[u8], image: &ElfImage) {
 fn initial_stack(image: &ElfImage, path: &str, argv: &[&str], env: &[&str]) -> Entry {
     let backing = active_backing();
     let random = USER_SIZE - 16;
+    let mut entropy = [0_u8; 16];
+    let has_entropy = super::random::fill(&mut entropy) == Ok(entropy.len());
     let mut cursor = random;
     let mut push = |value: &str| {
         cursor -= value.len() + 1;
@@ -165,19 +167,19 @@ fn initial_stack(image: &ElfImage, path: &str, argv: &[&str], env: &[&str]) -> E
         image.entry,
         23,
         0,
-        25,
-        (USER_BASE + random) as u64,
         31,
         filename,
-        0,
-        0,
     ]);
+    if has_entropy {
+        words.extend([25, (USER_BASE + random) as u64]);
+        // SAFETY: The top sixteen bytes are reserved for AT_RANDOM.
+        unsafe { copy_nonoverlapping(entropy.as_ptr(), backing.add(random), entropy.len()) };
+    }
+    words.extend([0, 0]);
     let bytes = size_of_val(words.as_slice());
     let rsp = (cursor - bytes) & !15;
-    // SAFETY: Stack strings and words fit in the reserved stack. The random
-    // bytes are the existing fixed value for the experimental VM ABI.
+    // SAFETY: Stack strings and words fit in the reserved stack.
     unsafe {
-        copy_nonoverlapping(b"local ABI probe!".as_ptr(), backing.add(random), 16);
         copy_nonoverlapping(words.as_ptr().cast::<u8>(), backing.add(rsp), bytes);
     }
     Entry {
@@ -1725,6 +1727,29 @@ fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
     super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
 }
 
+fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
+    const GRND_RANDOM: u64 = 2;
+    const GRND_INSECURE: u64 = 4;
+    if flags & !7 != 0 || flags & (GRND_RANDOM | GRND_INSECURE) == (GRND_RANDOM | GRND_INSECURE) {
+        return -errno::EINVAL;
+    }
+    if length == 0 {
+        return 0;
+    }
+    let Ok(length) = usize::try_from(length) else {
+        return -errno::EINVAL;
+    };
+    let Some(output) = user_buffer(address, length, true) else {
+        return -errno::EFAULT;
+    };
+    // SAFETY: The checked buffer is writable and the task stays suspended.
+    let output = unsafe { core::slice::from_raw_parts_mut(output, length) };
+    super::random::fill(output).map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
 fn exit_task(frame: &mut SyscallFrame, status: u64) -> i64 {
     // SAFETY: The active task owns the pointer, which is checked again at exit.
     if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
@@ -1810,6 +1835,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         16 => ioctl(args[0], args[1], args[2]),
         7 => poll_task(frame).unwrap_or_else(|error| error),
         291 => super::fs::epoll_create(args[0]),
+        318 => getrandom(args[0], args[1], args[2]),
         233 => epoll_control(&args).unwrap_or_else(|error| error),
         232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
         9 => mmap(&args),

@@ -21,6 +21,7 @@ mod clock;
 mod fs;
 mod gop;
 mod heap;
+mod random;
 
 #[cfg(has_initramfs)]
 static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));

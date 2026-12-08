@@ -192,8 +192,11 @@ extern "C" fn main(
     if !test_epoll() {
         return 29;
     }
+    if !test_random() {
+        return 30;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen and epoll: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll and random: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -947,5 +950,20 @@ fn test_epoll() -> bool {
             && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 0
             && close(pipe[1]) == 0
             && syscall(3, epoll_fd) == 0
+    }
+}
+
+fn test_random() -> bool {
+    let mut first = [0_u8; 17];
+    let mut second = [0_u8; 17];
+    // SAFETY: The buffers are writable for the passed lengths.
+    unsafe {
+        syscall(318, first.as_mut_ptr(), first.len(), 0_u64) == 17
+            && syscall(318, second.as_mut_ptr(), second.len(), 1_u64) == 17
+            && first != second
+            && syscall(318, first.as_mut_ptr(), first.len(), 8_u64) == -1
+            && *__errno_location() == 22
+            && syscall(318, 0_u64, 1_u64, 0_u64) == -1
+            && *__errno_location() == 14
     }
 }
