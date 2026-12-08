@@ -21,6 +21,29 @@ feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.
 
+## Experimental x86-64 Rust kernel
+
+The optional `hatos-kernel-x86` binary boots as an EFI application under
+QEMU/Q35 and OVMF. It takes ownership of the EFI memory map, switches to
+kernel page tables, loads a static x86-64 ELF from the embedded initramfs,
+and enters ring 3. Its smoke fixture tests musl startup, PID 1, anonymous
+read/write mappings, serial writes and process exit.
+
+```sh
+rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl
+just smoke-x86-rust-uefi
+```
+
+The smoke uses QEMU x86-64 with TCG, OVMF (set `OVMF_DIR` if needed),
+dosfstools and mtools. Build artifacts and the serial log are in
+`build/x86-rust-kernel/`. The EFI binary is enabled by the
+`x86-uefi` Cargo feature in the kernel workspace.
+
+This VM bring-up path has one process, a fixed user address range and no
+kernel heap. It uses deterministic auxiliary-vector bytes for the smoke
+fixture. Stock HATOS PID 1 still needs additional Linux syscalls and a
+filesystem. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+
 ## Linux fallback inputs and generated outputs
 
 The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),

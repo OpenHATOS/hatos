@@ -160,6 +160,11 @@ Root preflight checks static ELF64 executables against the running architecture
 on AArch64 and x86-64.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
+`just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
+single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
+checks console output and anonymous memory mapping. See the
+[x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
+
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by

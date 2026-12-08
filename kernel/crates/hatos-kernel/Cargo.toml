@@ -8,6 +8,14 @@ repository.workspace = true
 description = "Minimal Linux-ABI AArch64 Rust kernel for HATOS on Raspberry Pi 3 B"
 publish = false
 
+[features]
+x86-uefi = []
+
+[[bin]]
+name = "hatos-kernel-x86"
+path = "src/x86_64/main.rs"
+required-features = ["x86-uefi"]
+
 [dependencies]
 bitflags.workspace = true
 kernel-core = { path = "../kernel-core" }
