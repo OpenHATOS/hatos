@@ -329,6 +329,17 @@ binaries). Four intentional Python smoke/bench findings are suppressed inline
 with `# nosemgrep` rationale (`scripts/deploy-pi3.py`, `scripts/smoke-ab-update.py`,
 `scripts/smoke-rust-ssh.py`).
 
+Run `just vet` (requires `cargo-vet`) to verify the userspace workspace
+dependency graph against `supply-chain/` (`config.toml`, `audits.toml`,
+`imports.lock`) using `cargo vet --locked`. The non-required `Cargo Vet`
+workflow (`.github/workflows/cargo-vet.yml`) runs this check on pull requests,
+pushes to `main`, weekly schedules, and `workflow_dispatch`. Trusted audit
+sets are imported from `google` and `mozilla`; existing unaudited crates are
+tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
+588 exempted on `2026-12-08`). Under this report-only baseline policy, new or
+upgraded dependencies must be covered by trusted imports, audited in
+`supply-chain/audits.toml`, or explicitly exempted during review.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
