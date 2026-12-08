@@ -154,6 +154,8 @@ The SD system and its recovery console include `/bin/sync`. See the
 `just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
 `just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
 including Linux framebuffer recovery with a USB keyboard.
+Root preflight checks static ELF64 executables against the running architecture
+on AArch64 and x86-64.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.

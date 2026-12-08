@@ -36,7 +36,9 @@ generation mismatch, rebuild the image for the kernel you want to run.
 `HATOS_KERNEL=linux` to select the Linux fallback.
 
 The embedded minimal initramfs mounts the SD root and transfers control to
-it. When the Rust kernel receives `hatos.root=`, it leaves `/data` for
+it. Before switching roots, HATOS PID 1 checks that the boot-critical
+executables are static ELF64 files for its own architecture (AArch64 or
+x86-64). When the Rust kernel receives `hatos.root=`, it leaves `/data` for
 the selected system to mount. If the initramfs cannot mount or validate the
 root, it opens a recovery console on
 the serial port. If storage setup fails after the handoff, the requested
