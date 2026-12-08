@@ -128,6 +128,11 @@ audit:
 lint-workflows:
     zizmor --offline .github/workflows/
 
+# Run Miri UB checks on host-testable crates (requires nightly toolchain with miri component).
+miri:
+    MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p hatos-pe -p hatos-apps -p hatos-xdg --lib
+    MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --manifest-path kernel/Cargo.toml --locked -p kernel-core --lib -- --skip dtb::tests:: --skip ext2::tests:: --skip fat32::tests:: --skip jbd2::tests::
+
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
     bash scripts/snyk-scan.sh
