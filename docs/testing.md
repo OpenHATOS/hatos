@@ -212,6 +212,11 @@ Pull requests also run the non-required `Dependency Review` workflow
 failing PRs that introduce moderate-or-higher known vulnerabilities or dependency
 licences outside the [`deny.toml`](../deny.toml) allow-list.
 
+The non-required `OSV-Scanner` workflow (`.github/workflows/osv-scanner.yml`)
+scans `Cargo.lock` files and Python requirements on pull requests (diff-scoped,
+fork-safe) and on `main` / weekly schedules (uploading SARIF to Code Scanning),
+complementing `cargo-audit`, `cargo-deny`, and Snyk.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
