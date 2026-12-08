@@ -162,6 +162,7 @@ fn plan(options: &Operation<'_>, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "fingerprint: match ({kind})")?;
     card.check_unused()?;
     let image = CardImage::open(options.image)?;
+    writeln!(out, "Image layout: {}", image.kind.name())?;
     writeln!(
         out,
         "This erases the first {} bytes of the device.",
@@ -209,6 +210,7 @@ fn flash(
         options.device.to_path_buf(),
         std::fs::canonicalize(options.image)?,
         image.generation,
+        image.kind,
         fingerprint,
     )?;
     report_recorded(&card, out)
@@ -247,6 +249,7 @@ fn recover(
         options.device.to_path_buf(),
         std::fs::canonicalize(options.image)?,
         image.generation,
+        image.kind,
         fingerprint,
     )?;
     report_recorded(&card, out)
@@ -291,6 +294,19 @@ fn busy_diagnostic(path: &Path, loop_fixture: bool) -> io::Error {
     )
 }
 
+/// A card flashed with one layout is verified only against an image of that layout.
+fn check_recorded_layout(record: &Record, image: crate::mbr::LayoutKind) -> io::Result<()> {
+    let recorded = record.layout_kind()?;
+    if recorded != image {
+        return Err(crate::invalid(format!(
+            "the card was flashed with the {} layout but the image is {}",
+            recorded.name(),
+            image.name()
+        )));
+    }
+    Ok(())
+}
+
 fn verify(options: &Operation<'_>, full: bool, out: &mut dyn Write) -> io::Result<()> {
     let file = open_readonly(options.device, "sd-verify")?;
     let card = options.inspect(&file)?;
@@ -303,6 +319,7 @@ fn verify(options: &Operation<'_>, full: bool, out: &mut dyn Write) -> io::Resul
         .disk_id
         .ok_or_else(|| crate::invalid("the record has no disk identifier"))?;
     let image = CardImage::open(options.image)?;
+    check_recorded_layout(record, image.kind)?;
     if image.generation != record.generation {
         return Err(crate::invalid(
             "image generation differs from the recorded card generation",
@@ -358,6 +375,7 @@ mod tests {
                 device.into(),
                 "test.img".into(),
                 "test-generation".into(),
+                crate::mbr::LayoutKind::Single,
                 CardFingerprint {
                     size_bytes: 4096,
                     logical_block: 512,
@@ -390,5 +408,32 @@ mod tests {
                 .contains("cannot override a recorded card")
         );
         assert_eq!(out, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn a_card_is_verified_only_against_its_recorded_layout() {
+        use crate::mbr::LayoutKind::{Ab1, Single};
+        let record = |layout: &str| Record {
+            device: "d".into(),
+            image: "i".into(),
+            generation: "g".into(),
+            layout: layout.into(),
+            flashed_at_unix: 0,
+            fingerprint: CardFingerprint {
+                size_bytes: 0,
+                logical_block: 512,
+                disk_id: None,
+                parts: Vec::new(),
+            },
+        };
+        assert!(check_recorded_layout(&record("ab1"), Ab1).is_ok());
+        assert!(check_recorded_layout(&record("single"), Single).is_ok());
+        let error = check_recorded_layout(&record("single"), Ab1).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("single layout but the image is ab1")
+        );
+        assert!(check_recorded_layout(&record("ab1"), Single).is_err());
     }
 }

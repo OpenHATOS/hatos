@@ -1,6 +1,6 @@
 use crate::{
     display::Modifiers,
-    ui::{Direction, Message, Mode},
+    ui::{Direction, FocusControl, Message, Mode, State},
 };
 use iced_core::{
     Event, Point,
@@ -150,6 +150,36 @@ pub fn keyboard_message(mode: Mode, event: &Event) -> Option<Message> {
         Key::Named(Named::Enter) | Key::Character(" ") => Message::Activate,
         _ => return None,
     })
+}
+
+pub fn keyboard_message_for_state(state: &State, event: &Event) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+        return None;
+    };
+    if matches!(key.as_ref(), Key::Named(Named::Tab)) {
+        return Some(if modifiers.shift() {
+            Message::FocusPrev
+        } else {
+            Message::FocusNext
+        });
+    }
+    if state.mode == Mode::Launcher {
+        if state.focus_target == FocusControl::LauncherGrid
+            && let Some(msg) = keyboard_message(state.mode, event)
+        {
+            return Some(msg);
+        }
+        if matches!(key.as_ref(), Key::Named(Named::Enter) | Key::Character(" ")) {
+            return Some(Message::ActivateFocused);
+        }
+        return None;
+    }
+    if state.focus_target == FocusControl::HomeButton
+        && matches!(key.as_ref(), Key::Named(Named::Enter) | Key::Character(" "))
+    {
+        return Some(Message::ActivateFocused);
+    }
+    None
 }
 
 #[cfg(test)]

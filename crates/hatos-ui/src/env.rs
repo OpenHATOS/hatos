@@ -1,3 +1,7 @@
+use hatos_graphics::{
+    Rect,
+    accessibility::{AccessibilitySettings, FocusTarget, write_focus_file},
+};
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
@@ -35,6 +39,7 @@ pub struct Env {
     pub shell: PathBuf,
     pub shell_args: Vec<String>,
     pub serial: Rc<RefCell<dyn Write>>,
+    pub persistent_a11y_dir: Option<PathBuf>,
     #[cfg(test)]
     pub search_control: Option<Rc<RefCell<crate::harness::SearchControl>>>,
 }
@@ -68,6 +73,7 @@ impl Env {
                 .map(String::from)
                 .collect(),
             serial: Rc::new(RefCell::new(serial)),
+            persistent_a11y_dir: Some("/etc/local/hatos".into()),
             #[cfg(test)]
             search_control: None,
         }
@@ -99,6 +105,22 @@ impl Env {
             .borrow_mut()
             .write_all(format!("{line}\n").as_bytes());
     }
+    #[must_use]
+    pub fn load_accessibility(&self) -> AccessibilitySettings {
+        AccessibilitySettings::load_from_dir(&self.run_dir, self.persistent_a11y_dir.as_deref())
+    }
+    /// # Errors
+    /// Returns an error if saving runtime accessibility settings fails.
+    pub fn save_accessibility(&self, settings: AccessibilitySettings) -> io::Result<()> {
+        settings.save_to_dir(&self.run_dir, self.persistent_a11y_dir.as_deref())
+    }
+    pub fn write_focus(&self, rect: Rect) {
+        let target = FocusTarget {
+            pid: std::process::id(),
+            rect,
+        };
+        let _ = write_focus_file(&self.run_dir, target);
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +141,7 @@ mod tests {
                 .map(String::from)
                 .collect(),
             serial: Rc::new(RefCell::new(Vec::<u8>::new())),
+            persistent_a11y_dir: None,
             search_control: None,
         }
     }
@@ -171,6 +194,7 @@ mod tests {
             shell: "/bin/sh".into(),
             shell_args: vec!["-i".into()],
             serial: Rc::new(RefCell::new(writer)),
+            persistent_a11y_dir: None,
             search_control: None,
         };
         env.serial_line("first");

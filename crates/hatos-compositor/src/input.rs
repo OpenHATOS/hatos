@@ -1,6 +1,7 @@
 //! QEMU USB tablet/keyboard input and compositor-owned Super shortcut.
 use super::latency::{event_time_ns, sanitize_event_ns};
 use super::{HEIGHT, State, WIDTH};
+use hatos_graphics::Rect;
 use std::time::Duration;
 use wayland_server::protocol::{wl_keyboard, wl_pointer};
 
@@ -20,6 +21,9 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
             state.pointer.0 = coordinate * (WIDTH - 1) as f64;
         } else {
             state.pointer.1 = coordinate * (HEIGHT - 1) as f64;
+        }
+        if state.magnifier.pan_for_pointer(state.pointer) {
+            state.damage.push(Rect::FULL);
         }
         if let Some(window) = state.active.as_ref().and_then(|id| state.windows.get(id)) {
             for pointer in &window.pointers {
@@ -56,56 +60,88 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
             }
         }
     } else if kind == 1 && code < 256 {
-        let read_ns = hatos_otel::monotonic_ns();
-        let event_ns = sanitize_event_ns(event_time_ns(&event).unwrap_or(0), read_ns);
+        dispatch_key(state, event, code, value, time);
+    }
+}
+
+fn dispatch_key(state: &mut State, event: [u8; 24], code: u16, value: i32, time: u32) {
+    let read_ns = hatos_otel::monotonic_ns();
+    let event_ns = sanitize_event_ns(event_time_ns(&event).unwrap_or(0), read_ns);
+    if value == 0 {
+        state.held.remove(&code);
+    } else {
+        state.held.insert(code);
+    }
+    // Both Super keys are compositor shortcuts; apps never receive either edge.
+    if code == 125 || code == 126 {
+        if value == 1 {
+            state.latency.super_pressed(event_ns, read_ns);
+            state.pending_app = Some("launcher".into());
+            if state.focus_app("launcher") {
+                state.pending_app = None;
+            }
+        }
+        return;
+    }
+    if value == 1 && handle_zoom_shortcut(state, code) {
+        state.suppressed.insert(code);
+        state.damage.push(Rect::FULL);
+        return;
+    }
+    if state.suppressed.contains(&code) {
         if value == 0 {
-            state.held.remove(&code);
-        } else {
-            state.held.insert(code);
+            state.suppressed.remove(&code);
         }
-        // Both Super keys are compositor shortcuts; apps never receive either edge.
-        if code == 125 || code == 126 {
-            if value == 1 {
-                state.latency.super_pressed(event_ns, read_ns);
-                state.pending_app = Some("launcher".into());
-                if state.focus_app("launcher") {
-                    state.pending_app = None;
-                }
-            }
-            return;
+        return;
+    }
+    if value != 0
+        && !hatos_otel::is_modifier_key(code)
+        && let Some(id) = state.active.clone()
+        && state
+            .windows
+            .get(&id)
+            .is_some_and(|w| !w.keyboards.is_empty())
+    {
+        state
+            .latency
+            .key_delivered(state.serial, event_ns, read_ns, id);
+    }
+    if let Some(window) = state.active.as_ref().and_then(|id| state.windows.get(id)) {
+        for keyboard in &window.keyboards {
+            keyboard.key(
+                state.serial,
+                time,
+                u32::from(code),
+                if value == 0 {
+                    wl_keyboard::KeyState::Released
+                } else {
+                    wl_keyboard::KeyState::Pressed
+                },
+            );
         }
-        if state.suppressed.contains(&code) {
-            if value == 0 {
-                state.suppressed.remove(&code);
-            }
-            return;
+    }
+}
+
+fn handle_zoom_shortcut(state: &mut State, code: u16) -> bool {
+    let ctrl_held = state.held.contains(&29) || state.held.contains(&97);
+    let alt_held = state.held.contains(&56) || state.held.contains(&100);
+    if !ctrl_held || !alt_held {
+        return false;
+    }
+    match code {
+        13 | 78 => {
+            let _ = state.magnifier.zoom_in(state.pointer);
+            true
         }
-        if value != 0
-            && !hatos_otel::is_modifier_key(code)
-            && let Some(id) = state.active.clone()
-            && state
-                .windows
-                .get(&id)
-                .is_some_and(|w| !w.keyboards.is_empty())
-        {
-            state
-                .latency
-                .key_delivered(state.serial, event_ns, read_ns, id);
+        12 | 74 => {
+            let _ = state.magnifier.zoom_out(state.pointer);
+            true
         }
-        if let Some(window) = state.active.as_ref().and_then(|id| state.windows.get(id)) {
-            for keyboard in &window.keyboards {
-                keyboard.key(
-                    state.serial,
-                    time,
-                    u32::from(code),
-                    if value == 0 {
-                        wl_keyboard::KeyState::Released
-                    } else {
-                        wl_keyboard::KeyState::Pressed
-                    },
-                );
-            }
+        11 | 82 => {
+            let _ = state.magnifier.reset();
+            true
         }
+        _ => false,
     }
 }
 
@@ -136,6 +172,29 @@ mod tests {
             assert_eq!(state.pointer.0, 1023.0);
             dispatch(&mut state, event(3, 1, 32767), Duration::ZERO);
             assert_eq!(state.pointer.1, 767.0);
+        }
+
+        #[test]
+        fn ctrl_alt_zoom_shortcuts_adjust_magnifier_and_suppress_release() {
+            let mut state = State {
+                pointer: (512.0, 384.0),
+                ..State::default()
+            };
+            dispatch(&mut state, event(1, 29, 1), Duration::ZERO); // Ctrl
+            dispatch(&mut state, event(1, 56, 1), Duration::ZERO); // Alt
+            dispatch(&mut state, event(1, 13, 1), Duration::ZERO); // '='
+            assert_eq!(state.magnifier.zoom(), 1.5);
+            assert!(state.suppressed.contains(&13));
+            assert!(state.damage.contains(&Rect::FULL));
+            dispatch(&mut state, event(1, 13, 0), Duration::ZERO);
+            assert!(!state.suppressed.contains(&13));
+
+            dispatch(&mut state, event(1, 12, 1), Duration::ZERO); // '-'
+            assert_eq!(state.magnifier.zoom(), 1.0);
+            dispatch(&mut state, event(1, 13, 1), Duration::ZERO); // '=' again
+            assert_eq!(state.magnifier.zoom(), 1.5);
+            dispatch(&mut state, event(1, 11, 1), Duration::ZERO); // '0' reset
+            assert_eq!(state.magnifier.zoom(), 1.0);
         }
     }
     mod negative {

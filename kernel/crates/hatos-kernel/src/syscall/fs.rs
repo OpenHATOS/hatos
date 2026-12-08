@@ -117,6 +117,34 @@ pub fn sys_read(fd: u64, buf_va: u64, count: u64) -> i64 {
     }
 }
 
+/// Raw slot and boot-environment writes complete in full or return an error: a
+/// large buffer is written in 64 KiB pieces instead of returning a short count
+/// (the `dd` finding in #93). `offset` selects `pwrite` instead of `write`.
+fn write_raw_all(file: &vfs::OpenFile, buf_va: u64, count: u64, offset: Option<usize>) -> i64 {
+    const CHUNK: usize = 64 * 1024;
+    let Ok(total) = usize::try_from(count) else {
+        return -errno::EINVAL;
+    };
+    let mut kbuf = vec![0u8; total.min(CHUNK)];
+    let mut done = 0usize;
+    while done < total {
+        let piece = (total - done).min(CHUNK);
+        if let Err(err) = uaccess::copy_from_user(&mut kbuf[..piece], buf_va + done as u64) {
+            return err;
+        }
+        let result = match offset {
+            Some(base) => vfs::pwrite_file(file, base + done, &kbuf[..piece]),
+            None => vfs::try_write_file(file, &kbuf[..piece]),
+        };
+        match result {
+            Ok(n) if n == piece => done += n,
+            Ok(_) => return -errno::EIO,
+            Err(err) => return err,
+        }
+    }
+    i64::try_from(done).unwrap_or(i64::MAX)
+}
+
 fn check_fsize(end_offset: u64) -> Result<(), i64> {
     let limit = sched::current_rlimit(rlimit::RLIMIT_FSIZE).rlim_cur;
     if limit != rlimit::RLIM_INFINITY && end_offset > limit {
@@ -136,6 +164,9 @@ pub fn sys_write(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Some(entry) = fds.lock().get(fd_i32) else {
         return -errno::EBADF;
     };
+    if vfs::is_raw_write_file(&entry.file) {
+        return write_raw_all(&entry.file, buf_va, count, None);
+    }
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
     if len > 0
         && let Some(off) = vfs::regular_write_offset(&entry.file)
@@ -261,6 +292,9 @@ pub fn sys_pwrite64(fd: u64, buf_va: u64, count: u64, offset: u64) -> i64 {
     let Ok(off) = usize::try_from(offset) else {
         return -errno::EINVAL;
     };
+    if vfs::is_raw_write_file(&entry.file) {
+        return write_raw_all(&entry.file, buf_va, count, Some(off));
+    }
     let len = usize::try_from(count).unwrap_or(usize::MAX).min(64 * 1024);
     if len > 0
         && vfs::regular_write_offset(&entry.file).is_some()
@@ -464,6 +498,71 @@ pub fn sys_statfs(path_va: u64, buf_va: u64) -> i64 {
     }
 }
 
+pub fn sys_fstatfs(fd: u64, buf_va: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let Some(entry) = fds.lock().get(fd_i32) else {
+        return -errno::EBADF;
+    };
+    match vfs::fstatfs_file(&entry.file) {
+        Ok(st) => uaccess::write_pod(buf_va, &st).map_or_else(|e| e, |()| 0),
+        Err(e) => e,
+    }
+}
+
+pub fn sys_truncate(path_va: u64, length: u64) -> i64 {
+    let Ok(len) = usize::try_from(length) else {
+        return -errno::EINVAL;
+    };
+    let Ok(raw) = uaccess::read_cstr(path_va, 4096) else {
+        return -errno::EFAULT;
+    };
+    let abs = current_path(raw);
+    if let Err(e) = check_fsize(length) {
+        return e;
+    }
+    vfs::truncate_path(&abs, len).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_linkat(
+    olddirfd: u64,
+    oldpath_va: u64,
+    newdirfd: u64,
+    newpath_va: u64,
+    flags: u64,
+) -> i64 {
+    let follow = (flags & u64::from(open_flags::AT_SYMLINK_FOLLOW)) != 0;
+    let old_path = match resolve_user_path(olddirfd, oldpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new_path = match resolve_user_path(newdirfd, newpath_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    vfs::link_path(&old_path, &new_path, follow).map_or_else(|e| e, |()| 0)
+}
+
+pub fn sys_mknodat(dirfd: u64, path_va: u64, mode: u64, _dev: u64) -> i64 {
+    let path = match resolve_user_path(dirfd, path_va) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux file mode fits in u32"
+    )]
+    let mode_u32 = mode as u32;
+    let umask = sched::current_umask();
+    let effective =
+        (mode_u32 & kernel_core::abi::file_mode::S_IFMT) | ((mode_u32 & 0o7777) & !umask);
+    vfs::mknod_path(&path, effective).map_or_else(|e| e, |()| 0)
+}
+
 pub fn sys_getdents64(fd: u64, buf_va: u64, count: u64) -> i64 {
     let Ok(fd_i32) = i32::try_from(fd) else {
         return -errno::EBADF;
@@ -590,6 +689,22 @@ pub fn sys_chdir(path_va: u64) -> i64 {
     };
     let abs = current_path(raw);
     let directory = match vfs::directory_location(&abs) {
+        Ok(dir) => dir,
+        Err(e) => return e,
+    };
+    sched::with_current_mut(|task| task.cwd = Some(directory));
+    vfs::reap_mounts();
+    0
+}
+
+pub fn sys_fchdir(fd: u64) -> i64 {
+    let Ok(fd_i32) = i32::try_from(fd) else {
+        return -errno::EBADF;
+    };
+    let Some(fds) = sched::current_fds() else {
+        return -errno::EBADF;
+    };
+    let directory = match vfs::fd_directory(&fds.lock(), fd_i32) {
         Ok(dir) => dir,
         Err(e) => return e,
     };

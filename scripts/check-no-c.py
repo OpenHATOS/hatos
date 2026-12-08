@@ -9,8 +9,8 @@ The linker is not replaced: it only links Rust objects.
 Usage: check-no-c.py [--tools] PACKAGE...
 
 With --tools it also installs the crates.io guest tools listed in
-scripts/guest-tools.sh (brush, coreutils) the same way, into a scratch directory
-under target/, because they are not workspace packages.
+scripts/guest-tools.sh (brush, coreutils, diffutils) the same way, into a
+scratch directory under target/, because they are not workspace packages.
 """
 
 import os
@@ -33,7 +33,7 @@ def check_tools(env: dict[str, str]) -> int:
         print("\n".join(failed) or result.stderr[-2000:])
         print("C code is compiled when building the crates.io guest tools.")
         return 1
-    print("No C compiled for the crates.io guest tools: brush-shell, coreutils")
+    print("No C compiled for the crates.io guest tools: brush-shell, coreutils, diffutils")
     return 0
 
 

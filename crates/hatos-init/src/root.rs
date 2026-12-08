@@ -29,8 +29,22 @@ pub fn boot_plan(cmdline: &str, full_system: bool) -> BootPlan<'_> {
     }
 }
 
+// The selector names the physical slot. An OTA image can carry either slot's
+// original ext4 label, so an A/B boot must resolve by partition number.
+fn physical_root_spec(spec: &str) -> &str {
+    match spec {
+        "LABEL=hatos-root-a" => "/dev/mmcblk0p2",
+        "LABEL=hatos-root-b" => "/dev/mmcblk0p3",
+        _ => spec,
+    }
+}
+
 fn find_block(spec: &str) -> io::Result<PathBuf> {
-    let device = hatos_mount::resolve_spec(spec, Path::new("/sys/class/block"), Path::new("/dev"))?;
+    let device = hatos_mount::resolve_spec(
+        physical_root_spec(spec),
+        Path::new("/sys/class/block"),
+        Path::new("/dev"),
+    )?;
     if !fs::metadata(&device)?.file_type().is_block_device() {
         return Err(io::Error::other(format!(
             "{} is not a block device",
@@ -138,6 +152,13 @@ pub fn switch_root(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_slot_names_resolve_to_fixed_partitions() {
+        assert_eq!(physical_root_spec("LABEL=hatos-root-a"), "/dev/mmcblk0p2");
+        assert_eq!(physical_root_spec("LABEL=hatos-root-b"), "/dev/mmcblk0p3");
+        assert_eq!(physical_root_spec("LABEL=hatos-root"), "LABEL=hatos-root");
+    }
 
     #[test]
     fn root_option_and_test_archive_select_distinct_paths() {

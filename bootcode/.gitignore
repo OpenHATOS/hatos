@@ -1,0 +1,4 @@
+/target/
+/build/
+# Generated from the Rust register map at build time.
+vc4/regs.h

@@ -3,6 +3,10 @@ use hatos_compositor::{
     Running, State, admit_client, diagnostic, input, launch_requests, output, reap_apps,
     register_globals, spawn_app_in, status_file,
 };
+use hatos_graphics::{
+    Rect,
+    accessibility::{AccessibilitySettings, read_focus_file},
+};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -168,31 +172,73 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if state.cursor_dirty {
-            state.damage.push(output::cursor_rect(state.cursor_drawn));
-            state.damage.push(output::cursor_rect(state.pointer));
+            if state.magnifier.is_active() {
+                state.damage.push(Rect::FULL);
+            } else {
+                state.damage.push(output::cursor_rect(state.cursor_drawn));
+                state.damage.push(output::cursor_rect(state.pointer));
+            }
             state.cursor_drawn = state.pointer;
             state.cursor_dirty = false;
         }
-        if !state.damage.is_empty() {
-            if let Some(cache) = state
-                .active
-                .as_ref()
-                .and_then(|id| state.windows.get(id))
-                .and_then(|w| w.pixels.as_ref())
-            {
-                output::present(&mut fb.bytes, cache, &state.damage, state.pointer)?;
-                state.cursor_drawn = state.pointer;
-                // Always drain so pending entries do not pile up when export is off.
-                for finished in state.latency.presented(hatos_otel::monotonic_ns()) {
-                    finished.record(&telemetry);
-                }
-            }
-            state.damage.clear();
-        }
+        sync_accessibility_and_focus(&mut state, &apps);
+        present_frame(&mut state, &mut fb, &telemetry)?;
         display.flush_clients()?;
         reap_apps(&mut apps, &mut state, &runtime_dir, &mut spawn)?;
         let mut fds = vec![listener.as_fd(), control.as_fd(), display.as_fd()];
         fds.extend(input.values().map(AsFd::as_fd));
         hatos_graphics::wait_for_input(&fds, Duration::from_millis(100))?;
+    }
+}
+
+fn present_frame(
+    state: &mut State,
+    fb: &mut framebuffer::Framebuffer,
+    telemetry: &hatos_otel::Telemetry,
+) -> io::Result<()> {
+    if state.damage.is_empty() {
+        return Ok(());
+    }
+    if let Some(cache) = state
+        .active
+        .as_ref()
+        .and_then(|id| state.windows.get(id))
+        .and_then(|w| w.pixels.as_ref())
+    {
+        output::present_magnified(
+            &mut fb.bytes,
+            cache,
+            &state.damage,
+            state.pointer,
+            &state.magnifier,
+        )?;
+        state.cursor_drawn = state.pointer;
+        // Always drain so pending entries do not pile up when export is off.
+        for finished in state.latency.presented(hatos_otel::monotonic_ns()) {
+            finished.record(telemetry);
+        }
+    }
+    state.damage.clear();
+    Ok(())
+}
+
+fn sync_accessibility_and_focus(state: &mut State, apps: &HashMap<String, Running>) {
+    let runtime = std::path::Path::new("/run/hatos");
+    let a11y = AccessibilitySettings::load_from_dir(
+        runtime,
+        Some(std::path::Path::new("/etc/local/hatos")),
+    );
+    state.magnifier.reduced_motion = a11y.reduced_motion;
+    if state.magnifier.is_active()
+        && let Some(active_id) = state.active.as_ref().and_then(|id| state.windows.get(id))
+        && let Some(running) = apps.get(&active_id.app)
+        && let Some(focus) = read_focus_file(runtime)
+        && focus.pid == running.child.id()
+        && state.last_focus != Some(focus)
+    {
+        state.last_focus = Some(focus);
+        if state.magnifier.pan_to_rect(focus.rect) {
+            state.damage.push(Rect::FULL);
+        }
     }
 }

@@ -15,6 +15,16 @@ The compositor consumes this shortcut; it is not delivered to the app. The
 on-screen **Apps** control provides the same return path. If Fedora intercepts
 Super, use QEMU's input grab or the Apps control. Ctrl+Alt+G releases a QEMU grab.
 
+Press **F2** or click **Accessibility** in the Launcher header to open the
+compact Accessibility panel (preserving the six-app catalog). From there you can
+cycle between four theme presets (**Dark**, **Light**, **High Contrast Dark**,
+**High Contrast Light**), step text scale from **100%** to **200%**, and toggle
+**Reduced motion** (suppressing blinking caret redraw timers). Press **Tab** /
+**Shift+Tab** to move visible high-contrast focus rings across controls, and
+**Shift+Tab** in Console to move focus to **< Apps** without interfering with
+shell **Tab** completion. Launcher tiles and System Monitor gauges include
+explicit text status tags alongside color cues.
+
 A tile marked `Running / PID ...` resumes that existing process. Clicking it
 again never intentionally creates a second instance. Background apps retain
 their view, terminal session, and in-memory state. Hidden periodic updates and rendering
@@ -89,6 +99,8 @@ is an internal return target, not a normal tile.
 | `$XDG_RUNTIME_DIR/wayland-0` (`/run/user/0/wayland-0`) | Wayland display socket |
 | `$XDG_RUNTIME_DIR/launch` (`/run/user/0/launch`) | Private Unix datagram endpoint; one allowed ID per request |
 | `$XDG_RUNTIME_DIR/running` (`/run/user/0/running`) | Atomic status snapshot: `APP_ID PID` per line |
+| `$XDG_RUNTIME_DIR/accessibility` (`/run/user/0/accessibility`) | Atomic visual accessibility preferences (`theme`, `text_scale`, `reduced_motion`) |
+| `$XDG_RUNTIME_DIR/focus` (`/run/user/0/focus`) | Active app PID and logical focus rectangle for compositor panning |
 
 The runtime directory has mode 0700. There is no per-app authentication or
 privilege boundary beyond this trusted-guest POC; the control endpoint and PID

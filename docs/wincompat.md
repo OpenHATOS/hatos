@@ -37,6 +37,9 @@ python3 tools/wincompat-oracle/oracle.py compare \
   --baseline build/wincompat-oracle/out -- target/debug/hatos-win
 ```
 
+The ARM64 Linux fallback image excludes the host-only `hatos-win32` runtime.
+Its native Win64 entry points require an x86-64 build.
+
 ## Tested Capabilities & Limits
 
 - **Tested (host x86-64 Linux, glibc & static `x86_64-unknown-linux-musl`):**
