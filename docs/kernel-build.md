@@ -64,8 +64,9 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
-The VM path runs one task at a time in a fixed user address range. Procfs exposes
-the fixed console boot command line. Syscall entry saves the user stack
+The VM path runs one task at a time in a fixed user address range. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+`/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
+command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
 pointer, return address, flags, arguments, and preserved integer registers
 in a frame. Floating-point state is saved separately.
 

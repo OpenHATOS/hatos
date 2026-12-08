@@ -113,6 +113,7 @@ struct Namespace {
     files: BTreeMap<u64, File>,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
+    cmdline: Vec<u8>,
     suspended: BTreeMap<i32, SuspendedFiles>,
     next_file: u64,
     next_fs: u32,
@@ -145,7 +146,34 @@ unsafe impl Sync for Root {}
 
 static ROOT: Root = Root(UnsafeCell::new(None));
 
+fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
+    let inode = match root.lookup_nofollow("/etc/hatos/x86-cmdline") {
+        Ok(inode) => inode,
+        Err(error) if error == -errno::ENOENT => {
+            return Ok(b"hatos.target=console.target\n".to_vec());
+        }
+        Err(error) => return Err(error),
+    };
+    let length = usize::try_from(root.stat(inode)?.st_size).map_err(|_| -errno::EINVAL)?;
+    if length == 0 || length > 4095 {
+        return Err(-errno::EINVAL);
+    }
+    let mut bytes = alloc::vec![0; length];
+    if root.read_at(inode, 0, &mut bytes)? != length
+        || core::str::from_utf8(&bytes).is_err()
+        || bytes.contains(&0)
+    {
+        return Err(-errno::EINVAL);
+    }
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
 pub(super) fn init(root: MemFs) {
+    let cmdline =
+        boot_cmdline(&root).unwrap_or_else(|_| super::fail("invalid /etc/hatos/x86-cmdline"));
     let tree = MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default()));
     let cwd = tree.root();
     // SAFETY: Boot has exclusive access and no driver starts another CPU.
@@ -193,6 +221,7 @@ pub(super) fn init(root: MemFs) {
                 ),
             ]),
             cwd,
+            cmdline,
             suspended: BTreeMap::new(),
             next_file: 2,
             next_fs: FIRST_MOUNT,
@@ -342,7 +371,7 @@ impl Namespace {
         match kind {
             "proc" => {
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
-                volume.write_at(cmdline, 0, b"hatos.target=console.target\n")?;
+                volume.write_at(cmdline, 0, &self.cmdline)?;
             }
             "sysfs" => {
                 // This VM path does not enumerate drivers yet. Expose class

@@ -99,7 +99,7 @@ file. Both kernels finish with a clean data filesystem check.
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. A pass requires the guest to verify PID 1, check
 that the first byte of an anonymous mapping is zero, write to that byte
-and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, mount procfs, read the expected command line, exercise
+and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, mount procfs, read the default console command line, exercise
 read-only sysfs and writable devtmpfs and tmpfs, exercise the serial console and null device, verify a Unix98 PTY
 round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and
 peer addresses, verify directory iteration and descriptor-relative lookup and monotonic and realtime clock queries, check PID 1 can reap an empty child list, check Unix stream pair transfer and peer close, verify file unlink preserves open descriptors, check relative and absolute timer waits, verify RAM file creation, truncation, append and rename, exercise pipe direction and EOF, verify stdout redirection and descriptor lifetime, run a vfork child with its own working directory and reap its exit status by process group, execute a static child ELF with arguments and environment, verify close-on-exec, parent resumption before child exit, and cooperative scheduling, and print a
