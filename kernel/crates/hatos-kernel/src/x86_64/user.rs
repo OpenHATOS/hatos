@@ -358,6 +358,9 @@ struct Context {
     fs_base: u64,
     clear_child_tid: u64,
     result: i64,
+    signal_mask: u64,
+    sigpipe: [u64; 4],
+    poll_deadline: Option<i128>,
 }
 
 struct Image {
@@ -377,6 +380,9 @@ static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
+static mut SIGNAL_MASK: u64 = 0;
+static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
+static mut POLL_DEADLINE: Option<i128> = None;
 
 #[derive(Clone, Copy)]
 struct ChildExit {
@@ -446,6 +452,9 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             fs_base: (u64::from(high) << 32) | u64::from(low),
             clear_child_tid: CLEAR_CHILD_TID,
             result,
+            signal_mask: SIGNAL_MASK,
+            sigpipe: SIGPIPE_ACTION,
+            poll_deadline: POLL_DEADLINE,
         }
     }
 }
@@ -457,6 +466,9 @@ fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
         ACTIVE = context.id;
         FLOATING_POINT_STATE = context.floating_point;
         CLEAR_CHILD_TID = context.clear_child_tid;
+        SIGNAL_MASK = context.signal_mask;
+        SIGPIPE_ACTION = context.sigpipe;
+        POLL_DEADLINE = context.poll_deadline;
         write_msr(0xc000_0100, context.fs_base);
     }
     context.result
@@ -661,6 +673,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         state.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
         FLOATING_POINT_STATE = state;
         CLEAR_CHILD_TID = 0;
+        POLL_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
     super::fs::close_on_exec();
@@ -1020,6 +1033,143 @@ fn write_file(fd: u64, address: u64, length: u64) -> i64 {
         unsafe { core::slice::from_raw_parts(data, length) }
     };
     super::fs::write(fd, input)
+}
+
+fn sigaction(args: &[u64; 6]) -> i64 {
+    let [signal, new, old, mask_size, ..] = *args;
+    if signal != 13 || mask_size != 8 {
+        return -errno::ENOSYS;
+    }
+    let mut next = None;
+    if new != 0 {
+        let Some(input) = user_buffer(new, 32, false) else {
+            return -errno::EFAULT;
+        };
+        // SAFETY: The user range holds a complete Linux x86-64 sigaction.
+        let action = unsafe { input.cast::<[u64; 4]>().read_unaligned() };
+        if action[0] > 1 {
+            return -errno::EOPNOTSUPP;
+        }
+        next = Some(action);
+    }
+    if old != 0 {
+        let Some(output) = user_buffer(old, 32, true) else {
+            return -errno::EFAULT;
+        };
+        // SAFETY: The checked output is writable and task state is single-CPU.
+        unsafe { output.cast::<[u64; 4]>().write_unaligned(SIGPIPE_ACTION) };
+    }
+    if let Some(action) = next {
+        // SAFETY: Only the active task's signal state is installed.
+        unsafe { SIGPIPE_ACTION = action };
+    }
+    0
+}
+
+fn sigprocmask(args: &[u64; 6]) -> i64 {
+    let [how, new, old, mask_size, ..] = *args;
+    if mask_size != 8 {
+        return -errno::EINVAL;
+    }
+    let next = if new == 0 {
+        None
+    } else {
+        let Some(input) = user_buffer(new, 8, false) else {
+            return -errno::EFAULT;
+        };
+        // SAFETY: The input holds one complete Linux signal mask.
+        Some(unsafe { input.cast::<u64>().read_unaligned() })
+    };
+    let previous = if old == 0 {
+        None
+    } else {
+        let Some(output) = user_buffer(old, 8, true) else {
+            return -errno::EFAULT;
+        };
+        Some(output)
+    };
+    // SAFETY: All userspace pointers were checked. This CPU owns signal state.
+    unsafe {
+        let current = SIGNAL_MASK;
+        if let Some(next) = next {
+            const UNBLOCKABLE: u64 = (1 << 8) | (1 << 18);
+            SIGNAL_MASK = match pid_arg(how) {
+                0 => current | next,
+                1 => current & !next,
+                2 => next,
+                _ => return -errno::EINVAL,
+            } & !UNBLOCKABLE;
+        }
+        if let Some(output) = previous {
+            output.cast::<u64>().write_unaligned(current);
+        }
+    }
+    0
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+fn monotonic_ns() -> Result<i128, i64> {
+    super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
+        .map(|[seconds, nanos]| i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
+}
+
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "The Linux poll array uses unaligned reads and writes"
+)]
+fn poll_task(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let [address, count, timeout, ..] = frame.args;
+    let count = usize::try_from(count).map_err(|_| -errno::EINVAL)?;
+    if count > 128 {
+        return Err(-errno::EINVAL);
+    }
+    let timeout = pid_arg(timeout);
+    let fds = if count == 0 {
+        core::ptr::null_mut()
+    } else {
+        user_buffer(address, count * size_of::<PollFd>(), true).ok_or(-errno::EFAULT)?
+    };
+    loop {
+        let mut ready = 0;
+        for index in 0..count {
+            // SAFETY: The complete array is checked and remains in the active image.
+            unsafe {
+                let slot = fds.add(index * size_of::<PollFd>()).cast::<PollFd>();
+                let mut fd = slot.read_unaligned();
+                fd.revents = u64::try_from(fd.fd)
+                    .map_or(0, |fd_number| super::fs::poll(fd_number, fd.events));
+                ready += i64::from(fd.revents != 0);
+                slot.write_unaligned(fd);
+            }
+        }
+        // SAFETY: Deadline and queue belong to the active syscall dispatcher.
+        unsafe {
+            if ready > 0 || timeout == 0 {
+                POLL_DEADLINE = None;
+                return Ok(ready);
+            }
+            if timeout > 0 {
+                let now = monotonic_ns()?;
+                let deadline = (*addr_of_mut!(POLL_DEADLINE))
+                    .get_or_insert(now + i128::from(timeout) * 1_000_000);
+                if now >= *deadline {
+                    POLL_DEADLINE = None;
+                    return Ok(0);
+                }
+            }
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                frame.instruction -= 2;
+                return Ok(schedule(frame, 7));
+            }
+        }
+        core::hint::spin_loop();
+    }
 }
 
 fn writev(fd: u64, address: u64, count: u64) -> i64 {
@@ -1454,8 +1604,11 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         ),
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
+        7 => poll_task(frame).unwrap_or_else(|error| error),
         9 => mmap(&args),
         12 => brk(args[0]),
+        13 => sigaction(&args),
+        14 => sigprocmask(&args),
         20 => writev(args[0], args[1], args[2]),
         33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => i64::from(current_pid()),

@@ -77,6 +77,9 @@ status through `wait4`, including process-group selection. Child exec loads a st
 The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
 and exit. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe writes.
+Poll checks descriptor readiness and uses cooperative rescheduling while waiting.
+The runtime supports signal masks and the default or ignored SIGPIPE disposition.
+Signal delivery and userspace handlers are pending.
 Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
 [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 

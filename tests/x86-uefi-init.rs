@@ -180,8 +180,11 @@ extern "C" fn main(
     if !test_heap_and_writev() {
         return 25;
     }
+    if !test_poll_and_signals() {
+        return 26;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk and writev: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll and signals: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -753,5 +756,46 @@ fn test_heap_and_writev() -> bool {
             && &output == b"ab"
             && close(fds[0]) == 0
             && close(fds[1]) == 0
+    }
+}
+
+fn test_poll_and_signals() -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut pipe = [-1_i32; 2];
+    let ignore = [1_u64, 0, 0, 0];
+    let mut old = [0_u64; 4];
+    let mut mask = 0_u64;
+    let requested = (1_u64 << 8) | (1_u64 << 11);
+    // SAFETY: The buffers are live values matching the Linux x86-64 syscall structures.
+    unsafe {
+        if syscall(13, 13_i32, ignore.as_ptr(), old.as_mut_ptr(), 8_u64) != 0
+            || syscall(13, 13_i32, 0_u64, old.as_mut_ptr(), 8_u64) != 0
+            || old != ignore
+            || syscall(14, 2_i32, &raw const requested, &raw mut mask, 8_u64) != 0
+            || syscall(14, 2_i32, 0_u64, &raw mut mask, 8_u64) != 0
+            || mask != 1_u64 << 11
+            || syscall(22, pipe.as_mut_ptr()) != 0
+        {
+            return false;
+        }
+        let mut fd = PollFd {
+            fd: pipe[0],
+            events: 1,
+            revents: 0,
+        };
+        syscall(7, &raw mut fd, 1_u64, 1_i32) == 0
+            && fd.revents == 0
+            && write(pipe[1], b"z".as_ptr(), 1) == 1
+            && close(pipe[1]) == 0
+            && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
+            && fd.revents == 0x11
+            && close(pipe[0]) == 0
+            && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
+            && fd.revents == 0x20
     }
 }

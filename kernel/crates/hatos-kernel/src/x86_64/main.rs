@@ -231,6 +231,15 @@ fn serial_bytes(value: &[u8]) {
     }
 }
 
+fn serial_input_ready() -> bool {
+    let status: u8;
+    // SAFETY: COM1 line status is safe to inspect without consuming input.
+    unsafe {
+        asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+    }
+    status & 1 != 0
+}
+
 fn serial_read(output: &mut [u8]) -> usize {
     let mut count = 0;
     for slot in output {

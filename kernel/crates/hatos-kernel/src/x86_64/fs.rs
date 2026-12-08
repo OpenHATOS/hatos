@@ -1122,6 +1122,37 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     )
 }
 
+pub(super) fn poll(fd: u64, events: i16) -> i16 {
+    use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+    with_root(|ns| {
+        let ready = match ns.file(fd)? {
+            File::Console { access, .. } => {
+                let readable = *access != open_flags::O_WRONLY && super::serial_input_ready();
+                let writable = *access != open_flags::O_RDONLY;
+                (i16::from(readable) * POLLIN) | (i16::from(writable) * POLLOUT)
+            }
+            File::Stream { peer, flags, incoming } => {
+                let access = flags & open_flags::O_ACCMODE;
+                let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
+                let write = access != open_flags::O_RDONLY && peer
+                    .and_then(|id| ns.files.get(&id))
+                    .is_some_and(|file| matches!(file, File::Stream { incoming, .. } if incoming.len() < STREAM_CAPACITY));
+                let hangup = if peer.is_none() {
+                    if access == open_flags::O_WRONLY { POLLERR } else { POLLHUP }
+                } else { 0 };
+                (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
+            }
+            File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
+            File::Terminal { index, master, .. } => {
+                let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
+                if *master { pair.poll_master(events) } else { pair.poll_slave(events) }
+            }
+            File::Directory { .. } | File::Regular { .. } | File::Null { .. } => POLLIN | POLLOUT,
+        };
+        Ok(ready & (events | POLLERR | POLLHUP))
+    }).unwrap_or(POLLNVAL)
+}
+
 pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {
     with_root(|ns| ns.getdents64(fd, output)).map_or_else(
         |error| error,
