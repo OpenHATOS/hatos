@@ -29,6 +29,8 @@ receives. It checks directory iteration and directory-relative file
 opens and metadata. Monotonic time uses the VM timestamp counter calibrated
 with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
 both clocks and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
+Unix stream socket pairs support bounded byte queues, descriptor flags, and
+peer close. Reads and writes that would block return `EAGAIN`.
 PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.

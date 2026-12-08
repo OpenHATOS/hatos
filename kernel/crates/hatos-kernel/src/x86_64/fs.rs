@@ -47,7 +47,15 @@ impl DatagramSocket {
     }
 }
 
+const STREAM_CAPACITY: usize = 64 * 1024;
+
 enum File {
+    Stream {
+        peer: Option<u64>,
+        incoming: VecDeque<u8>,
+        flags: u32,
+        close_on_exec: bool,
+    },
     Datagram(DatagramSocket),
     Directory {
         location: Loc,
@@ -203,6 +211,11 @@ impl Namespace {
             } => self.stat_inode(*filesystem, *inode),
             File::Terminal { stat, .. } => Ok(*stat),
             File::Directory { location, .. } => self.stat_location(location),
+            File::Stream { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFSOCK | 0o777,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
             File::Datagram(socket) => match &socket.bound {
                 Some((filesystem, inode, _)) => self.stat_inode(*filesystem, *inode),
                 None => Ok(Stat {
@@ -485,6 +498,16 @@ impl Namespace {
                 *offset += count;
                 Ok(count)
             }
+            File::Stream { peer, incoming, .. } => {
+                if !output.is_empty() && incoming.is_empty() && peer.is_some() {
+                    return Err(-errno::EAGAIN);
+                }
+                let count = output.len().min(incoming.len());
+                for (slot, byte) in output.iter_mut().zip(incoming.drain(..count)) {
+                    *slot = byte;
+                }
+                Ok(count)
+            }
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
@@ -534,6 +557,22 @@ impl Namespace {
     }
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
+        if let Some(File::Stream { peer, .. }) = self.files.get(&fd) {
+            if input.is_empty() {
+                return Ok(0);
+            }
+            let Some(File::Stream { incoming, .. }) =
+                peer.and_then(|peer| self.files.get_mut(&peer))
+            else {
+                return Err(-errno::EPIPE);
+            };
+            let count = input.len().min(STREAM_CAPACITY - incoming.len());
+            if count == 0 {
+                return Err(-errno::EAGAIN);
+            }
+            incoming.extend(&input[..count]);
+            return Ok(count);
+        }
         let Some(File::Terminal {
             index,
             master,
@@ -559,6 +598,13 @@ impl Namespace {
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
         let file = self.files.remove(&fd).ok_or(-errno::EBADF)?;
+        if let File::Stream {
+            peer: Some(peer), ..
+        } = &file
+            && let Some(File::Stream { peer, .. }) = self.files.get_mut(peer)
+        {
+            *peer = None;
+        }
         if let File::Terminal { index, master, .. } = file {
             let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
             if master {
@@ -721,23 +767,100 @@ pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
 }
 
 pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
-    with_root(|ns| ns.datagram(fd)?.receive(bytes))
+    with_root(|ns| match ns.files.get(&fd) {
+        Some(File::Stream { .. }) => ns.read(fd, bytes).map(|count| (count, None)),
+        _ => ns.datagram(fd)?.receive(bytes),
+    })
 }
 
-pub(super) fn set_nonblocking(fd: u64, enabled: bool) -> i64 {
+pub(super) fn socketpair(domain: u64, kind: u64, protocol: u64) -> Result<[i32; 2], i64> {
+    if domain != sock::AF_UNIX {
+        return Err(-errno::EAFNOSUPPORT);
+    }
+    if kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != sock::SOCK_STREAM || protocol != 0 {
+        return Err(-93); // EPROTONOSUPPORT
+    }
     with_root(|ns| {
-        let socket = ns.datagram(fd)?;
-        socket.flags = if enabled { open_flags::O_NONBLOCK } else { 0 };
-        Ok(0)
+        let first = ns.allocate_fd()?;
+        let second = ((first + 1)..128)
+            .find(|fd| !ns.files.contains_key(fd))
+            .ok_or(-errno::EMFILE)?;
+        let descriptors = [
+            i32::try_from(first).map_err(|_| -errno::EMFILE)?,
+            i32::try_from(second).map_err(|_| -errno::EMFILE)?,
+        ];
+        let flags = if kind & sock::SOCK_NONBLOCK != 0 {
+            open_flags::O_NONBLOCK
+        } else {
+            0
+        };
+        for (fd, peer) in [(first, second), (second, first)] {
+            ns.files.insert(
+                fd,
+                File::Stream {
+                    peer: Some(peer),
+                    incoming: VecDeque::new(),
+                    flags,
+                    close_on_exec: kind & sock::SOCK_CLOEXEC != 0,
+                },
+            );
+        }
+        Ok(descriptors)
+    })
+}
+
+pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
+    with_root(|ns| {
+        let socket = ns.files.get_mut(&fd).ok_or(-errno::EBADF)?;
+        let status = match socket {
+            File::Datagram(socket) => &mut socket.flags,
+            File::Stream { close_on_exec, .. } if command == 1 => {
+                return Ok(i64::from(*close_on_exec));
+            }
+            File::Stream { close_on_exec, .. } if command == 2 => {
+                *close_on_exec = flags & 1 != 0;
+                return Ok(0);
+            }
+            File::Stream { flags, .. } => flags,
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        match command {
+            3 => Ok(i64::from(*status | open_flags::O_RDWR)),
+            4 => {
+                *status = if flags & u64::from(open_flags::O_NONBLOCK) != 0 {
+                    open_flags::O_NONBLOCK
+                } else {
+                    0
+                };
+                Ok(0)
+            }
+            _ => Err(-errno::EINVAL),
+        }
     })
     .unwrap_or_else(|error| error)
 }
 
-pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
-    match command {
-        3 => with_root(|ns| Ok(i64::from(ns.datagram(fd)?.flags | open_flags::O_RDWR)))
-            .unwrap_or_else(|error| error),
-        4 => set_nonblocking(fd, flags & u64::from(open_flags::O_NONBLOCK) != 0),
-        _ => -errno::EINVAL,
-    }
+pub(super) fn set_nonblocking(fd: u64, enabled: bool) -> i64 {
+    fcntl(
+        fd,
+        4,
+        if enabled {
+            u64::from(open_flags::O_NONBLOCK)
+        } else {
+            0
+        },
+    )
+}
+
+pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
+    with_root(|ns| match ns.files.get(&fd) {
+        Some(File::Stream { .. }) => ns.write(fd, bytes),
+        Some(File::Datagram(_)) => Err(-89), // EDESTADDRREQ
+        Some(_) => Err(-errno::ENOTSOCK),
+        None => Err(-errno::EBADF),
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EINVAL),
+    )
 }

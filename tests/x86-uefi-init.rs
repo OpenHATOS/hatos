@@ -123,8 +123,11 @@ extern "C" fn main() -> i32 {
     } {
         return 15;
     }
+    if !test_stream_pair() {
+        return 16;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock and wait4: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4 and stream pairs: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -340,5 +343,47 @@ fn test_clock() -> bool {
 fn panic(_: &PanicInfo<'_>) -> ! {
     loop {
         core::hint::spin_loop();
+    }
+}
+
+fn test_stream_pair() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut bytes = [0_u8; 4];
+    // SAFETY: Both writable buffers have the sizes supplied to the Linux ABI.
+    unsafe {
+        let kind = 1_u64 | 0x80000 | 0x800;
+        if syscall(53, 1_u64, kind, 0_u64, fds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [reader, writer] = fds;
+        let sent = b"ping";
+        syscall(72, reader, 1_u64) == 1
+            && syscall(72, reader, 3_u64) == 2050
+            && syscall(0, reader, bytes.as_mut_ptr(), bytes.len()) == -1
+            && *__errno_location() == 11
+            && syscall(
+                44,
+                writer,
+                sent.as_ptr(),
+                sent.len(),
+                0x4000_u64,
+                0_u64,
+                0_u64,
+            ) == 4
+            && syscall(3, writer) == 0
+            && syscall(
+                45,
+                reader,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                0_u64,
+                0_u64,
+                0_u64,
+            ) == 4
+            && &bytes == sent
+            && syscall(0, reader, bytes.as_mut_ptr(), bytes.len()) == 0
+            && syscall(1, reader, sent.as_ptr(), sent.len()) == -1
+            && *__errno_location() == 32
+            && syscall(3, reader) == 0
     }
 }
