@@ -142,6 +142,12 @@ class CargoGeigerScriptTests(unittest.TestCase):
                 manifests = cargo_geiger.changed_userspace_manifests(root, "origin/main")
         self.assertEqual(manifests, [apps_manifest])
 
+    def test_changed_userspace_manifests_rejects_option_injection(self) -> None:
+        with self.assertRaises(ValueError):
+            cargo_geiger.changed_userspace_manifests(Path("."), "--output=/tmp/x")
+        with self.assertRaises(ValueError):
+            cargo_geiger.changed_userspace_manifests(Path("."), "main..HEAD")
+
 
 if __name__ == "__main__":
     unittest.main()

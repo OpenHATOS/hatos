@@ -65,10 +65,24 @@ def scan_manifest(manifest_path: Path, target: str | None = None) -> dict[str, s
     return row
 
 
+REF_RE = re.compile(r"^[0-9A-Za-z_./-]+$")
+
+
 def changed_userspace_manifests(root: Path, base_ref: str) -> list[Path]:
     """Return userspace crate manifests touched since base_ref, or hatos-init as baseline."""
+    if base_ref.startswith("-") or ".." in base_ref or not REF_RE.fullmatch(base_ref):
+        raise ValueError(f"invalid base ref: {base_ref!r}")
     proc = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-only", f"{base_ref}...HEAD"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "diff",
+            "--name-only",
+            "--end-of-options",
+            f"{base_ref}...HEAD",
+            "--",
+        ],
         capture_output=True,
         text=True,
         check=False,
