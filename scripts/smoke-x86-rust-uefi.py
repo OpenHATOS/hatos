@@ -16,9 +16,14 @@ def run(*args, **kwargs):
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 
+def qemu_path(path):
+    return str(path).replace(",", ",,")
+
+
 def main():
     BUILD.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="run-", dir=BUILD) as tmp:
+    results = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD))
+    with tempfile.TemporaryDirectory(dir=results) as tmp:
         work = Path(tmp)
         init = work / "init"
         run(
@@ -28,9 +33,9 @@ def main():
         )
         manifest = work / "initramfs.list"
         archive = work / "initramfs.cpio"
-        manifest.write_text(f"file /init {init} 755 0 0\n")
+        manifest.write_text(f"file /init {init.relative_to(ROOT)} 755 0 0\n")
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
-        target = BUILD / "target"
+        target = work / "target"
         env = os.environ | {
             "CARGO_TARGET_DIR": str(target),
             "HATOS_INITRAMFS_CPIO": str(archive),
@@ -49,17 +54,18 @@ def main():
         run("mcopy", "-i", disk, kernel, "::/EFI/BOOT/BOOTX64.EFI")
         variables = work / "vars.fd"
         shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
-        serial = work / "serial.log"
-        result_log = BUILD / "serial.log"
+        serial = results / "serial.log"
         args = [
             "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
             "-smp", "1", "-m", "1536", "-display", "none", "-monitor", "none",
             "-nic", "none", "-no-reboot", "-serial", f"file:{serial}",
-            "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF / 'OVMF_CODE.fd'}",
-            "-drive", f"if=pflash,format=raw,file={variables}",
-            "-drive", f"if=none,id=efi,format=raw,file={disk}",
+            "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
+            "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
+            "-drive", f"if=none,id=efi,format=raw,file={qemu_path(disk)}",
             "-device", "ide-hd,drive=efi,bootindex=0",
         ]
+        # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
+        # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
             try:
                 deadline = time.monotonic() + 45
@@ -68,16 +74,19 @@ def main():
                         log = serial.read_text(errors="replace")
                         if ("HATOS x86 musl CRT, PID and mmap: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
-                            print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {result_log}")
+                            print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return
                     time.sleep(0.1)
-                raise RuntimeError(f"x86 UEFI boot did not verify /init. See {result_log}")
+                details = f"See {serial}" if serial.is_file() else "QEMU did not create a serial log"
+                raise RuntimeError(f"x86 UEFI boot did not verify /init. {details}")
             finally:
                 if vm.poll() is None:
                     vm.terminate()
-                    vm.wait(timeout=10)
-                if serial.is_file():
-                    serial.replace(result_log)
+                    try:
+                        vm.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        vm.kill()
+                        vm.wait()
 
 
 if __name__ == "__main__":
