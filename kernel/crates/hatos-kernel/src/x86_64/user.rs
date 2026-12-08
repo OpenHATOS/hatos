@@ -478,8 +478,131 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
         }
+        0x5421 => {
+            let Some(input) = user_buffer(address, 4, false) else {
+                return -14;
+            };
+            // SAFETY: The four-byte integer lies within validated user memory.
+            let enabled = unsafe { input.cast::<i32>().read_unaligned() } != 0;
+            super::fs::set_nonblocking(fd, enabled)
+        }
         _ => -25,
     }
+}
+
+const UNIX_ADDRESS_BYTES: usize = 110;
+
+fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
+    let length = usize::try_from(length).map_err(|_| -22)?;
+    if !(3..=UNIX_ADDRESS_BYTES).contains(&length) {
+        return Err(-22);
+    }
+    let input = user_buffer(address, length, false).ok_or(-14)?;
+    // SAFETY: The entire address was checked and userspace is suspended.
+    let bytes = unsafe { core::slice::from_raw_parts(input, length) };
+    if bytes[..2] != 1_u16.to_le_bytes() {
+        return Err(-97);
+    }
+    let path = bytes[2..]
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or_default();
+    if path.is_empty() {
+        return Err(-95); // Abstract addresses are outside this pathname implementation.
+    }
+    core::str::from_utf8(path)
+        .map(alloc::string::String::from)
+        .map_err(|_| -22)
+}
+
+fn sendto(args: &[u64; 6]) -> i64 {
+    let [fd, buffer, length, flags, address, address_len] = *args;
+    if flags & !kernel_core::abi::sock::MSG_DONTWAIT != 0 {
+        return -95;
+    }
+    let Ok(length) = usize::try_from(length) else {
+        return -22;
+    };
+    let path = match unix_path(address, address_len) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let bytes = if length == 0 {
+        &[]
+    } else {
+        let Some(input) = user_buffer(buffer, length, false) else {
+            return -14;
+        };
+        // SAFETY: The checked buffer is readable and userspace is suspended.
+        unsafe { core::slice::from_raw_parts(input, length) }
+    };
+    super::fs::sendto(fd, &path, bytes)
+}
+
+fn recvfrom(args: &[u64; 6]) -> i64 {
+    let [fd, buffer, length, flags, address, address_len] = *args;
+    if flags & !kernel_core::abi::sock::MSG_DONTWAIT != 0 {
+        return -95;
+    }
+    let Ok(length) = usize::try_from(length) else {
+        return -22;
+    };
+    let peer = if address == 0 {
+        None
+    } else {
+        let Some(size) = user_buffer(address_len, 4, true) else {
+            return -14;
+        };
+        let Some(input) = user_buffer(address_len, 4, false) else {
+            return -14;
+        };
+        // SAFETY: Four readable bytes were checked even for an unaligned socklen_t.
+        let capacity =
+            (unsafe { input.cast::<u32>().read_unaligned() } as usize).min(UNIX_ADDRESS_BYTES);
+        let output = if capacity == 0 {
+            core::ptr::null_mut()
+        } else {
+            let Some(output) = user_buffer(address, capacity, true) else {
+                return -14;
+            };
+            output
+        };
+        Some((size, output, capacity))
+    };
+    let bytes = if length == 0 {
+        &mut []
+    } else {
+        let Some(output) = user_buffer(buffer, length, true) else {
+            return -14;
+        };
+        // SAFETY: The range is writable. The peer address remains raw until
+        // the borrow expires, so overlapping user buffers do not alias references.
+        unsafe { core::slice::from_raw_parts_mut(output, length) }
+    };
+    let (count, sender) = match super::fs::recvfrom(fd, bytes) {
+        Ok(received) => received,
+        Err(error) => return error,
+    };
+    if let Some((size, output, capacity)) = peer {
+        let mut encoded = [0_u8; UNIX_ADDRESS_BYTES];
+        encoded[..2].copy_from_slice(&1_u16.to_le_bytes());
+        let address_size = if let Some(sender) = sender {
+            let path = sender.as_bytes();
+            encoded[2..2 + path.len()].copy_from_slice(path);
+            (3 + path.len()).min(UNIX_ADDRESS_BYTES)
+        } else {
+            2
+        };
+        // SAFETY: These copies use only validated writable ranges.
+        unsafe {
+            if capacity != 0 {
+                copy_nonoverlapping(encoded.as_ptr(), output, address_size.min(capacity));
+            }
+            size.cast::<u32>()
+                .write_unaligned(u32::try_from(address_size).unwrap_or(0));
+        }
+    }
+    i64::try_from(count).unwrap_or(-22)
 }
 
 // The shared Stat layout matches AArch64. Linux x86-64 uses 144 bytes,
@@ -570,6 +693,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
         262 => newfstatat(args),
+        41 => super::fs::socket(args[0], args[1], args[2]),
+        44 => sendto(args),
+        45 => recvfrom(args),
+        49 => unix_path(args[1], args[2])
+            .map_or_else(|error| error, |path| super::fs::bind(args[0], &path)),
+        72 => super::fs::fcntl(args[0], args[1], args[2]),
         83 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),

@@ -104,7 +104,10 @@ extern "C" fn main() -> i32 {
     if !test_pty() {
         return 10;
     }
-    let message = b"HATOS x86 musl CRT, PID, mmap, mounts, metadata and PTY: PASS\n";
+    if !test_datagram() {
+        return 12;
+    }
+    let message = b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY and datagram: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -186,6 +189,78 @@ fn test_pty() -> bool {
             && read(slave, buffer.as_mut_ptr(), buffer.len()) == 0
             && open(c"/dev/pts/0".as_ptr(), 2) < 0
             && close(slave) == 0
+    }
+}
+
+fn test_datagram() -> bool {
+    fn address(path: &[u8]) -> [u8; 110] {
+        let mut bytes = [0; 110];
+        bytes[0] = 1;
+        bytes[2..2 + path.len()].copy_from_slice(path);
+        bytes
+    }
+
+    let receiver_address = address(b"/run/control.sock");
+    let sender_address = address(b"/run/client.sock");
+    let mut sender_output = [0; 110];
+    let mut sender_length = 110_u32;
+    let mut output = [0_u8; 8];
+    // SAFETY: Every address and data buffer is valid for its supplied length.
+    unsafe {
+        let receiver = syscall(41, 1_u64, 2_u64, 0_u64);
+        let sender = syscall(41, 1_u64, 2_u64, 0_u64);
+        receiver >= 0
+            && sender >= 0
+            && syscall(
+                49,
+                receiver,
+                receiver_address.as_ptr(),
+                receiver_address.len(),
+            ) == 0
+            && syscall(49, sender, sender_address.as_ptr(), sender_address.len()) == 0
+            && syscall(72, receiver, 4_u64, 2048_u64) == 0
+            && syscall(72, receiver, 3_u64, 0_u64) == 2050
+            && syscall(
+                44,
+                sender,
+                b"ping".as_ptr(),
+                4_usize,
+                0_u64,
+                receiver_address.as_ptr(),
+                receiver_address.len(),
+            ) == 4
+            && syscall(
+                45,
+                receiver,
+                output.as_mut_ptr(),
+                output.len(),
+                0_u64,
+                sender_output.as_mut_ptr(),
+                &raw mut sender_length,
+            ) == 4
+            && &output[..4] == b"ping"
+            && sender_length == 19
+            && sender_output == sender_address
+            && syscall(
+                45,
+                receiver,
+                output.as_mut_ptr(),
+                output.len(),
+                0_u64,
+                ptr::null_mut::<u8>(),
+                ptr::null_mut::<u32>(),
+            ) < 0
+            && close(receiver as i32) == 0
+            && syscall(
+                44,
+                sender,
+                b"ping".as_ptr(),
+                4_usize,
+                0_u64,
+                receiver_address.as_ptr(),
+                receiver_address.len(),
+            ) < 0
+            && close(sender as i32) == 0
     }
 }
 

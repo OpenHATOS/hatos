@@ -4,10 +4,14 @@
     reason = "The sole CPU owns its boot namespace and file descriptors"
 )]
 
-use alloc::collections::BTreeMap;
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{Stat, errno, file_mode, mount_flags, open_flags},
+    abi::{Stat, errno, file_mode, mount_flags, open_flags, sock},
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
@@ -18,7 +22,31 @@ const RAM_ROOT: FsId = FsId(1);
 const FIRST_MOUNT: u32 = 2;
 const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+const DATAGRAM_MAX_BYTES: usize = 64 * 1024;
+const DATAGRAM_MAX_QUEUE: usize = 16;
+
+struct Datagram {
+    bytes: Vec<u8>,
+    sender: Option<String>,
+}
+
+struct DatagramSocket {
+    bound: Option<(FsId, u64, String)>,
+    queue: VecDeque<Datagram>,
+    flags: u32,
+}
+
+impl DatagramSocket {
+    fn receive(&mut self, output: &mut [u8]) -> Result<(usize, Option<String>), i64> {
+        let packet = self.queue.pop_front().ok_or(-errno::EAGAIN)?;
+        let count = output.len().min(packet.bytes.len());
+        output[..count].copy_from_slice(&packet.bytes[..count]);
+        Ok((count, packet.sender))
+    }
+}
+
 enum File {
+    Datagram(DatagramSocket),
     Regular {
         filesystem: FsId,
         inode: u64,
@@ -152,6 +180,14 @@ impl Namespace {
                 filesystem, inode, ..
             } => self.stat_inode(*filesystem, *inode),
             File::Terminal { stat, .. } => Ok(*stat),
+            File::Datagram(socket) => match &socket.bound {
+                Some((filesystem, inode, _)) => self.stat_inode(*filesystem, *inode),
+                None => Ok(Stat {
+                    st_mode: file_mode::S_IFSOCK | 0o777,
+                    st_nlink: 1,
+                    ..Stat::default()
+                }),
+            },
         }
     }
 
@@ -229,7 +265,7 @@ impl Namespace {
         Ok(())
     }
 
-    fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+    fn writable_entry(&mut self, path: &str) -> Result<(FsId, String), i64> {
         let path = path.trim_end_matches('/');
         let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
         if matches!(name, "" | "." | "..") {
@@ -240,14 +276,98 @@ impl Namespace {
         if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
             return Err(-errno::EROFS);
         }
-        let volume = self.volumes.get_mut(&mounted.fs).ok_or(-errno::ENOENT)?;
+        let volume = self.volumes.get(&mounted.fs).ok_or(-errno::ENOENT)?;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
         let parent = volume.node_path(inode)?;
-        let path = alloc::format!("{}/{name}", parent.trim_end_matches('/'));
-        volume.mkdir(&path, mode & 0o777)?;
+        Ok((
+            mounted.fs,
+            alloc::format!("{}/{name}", parent.trim_end_matches('/')),
+        ))
+    }
+
+    fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let (filesystem, path) = self.writable_entry(path)?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .mkdir(&path, mode & 0o777)?;
         Ok(())
+    }
+
+    fn allocate_fd(&self) -> Result<u64, i64> {
+        (3..128)
+            .find(|fd| !self.files.contains_key(fd))
+            .ok_or(-errno::EMFILE)
+    }
+
+    fn datagram(&mut self, fd: u64) -> Result<&mut DatagramSocket, i64> {
+        match self.files.get_mut(&fd).ok_or(-errno::EBADF)? {
+            File::Datagram(socket) => Ok(socket),
+            _ => Err(-errno::ENOTSOCK),
+        }
+    }
+
+    fn bind_datagram(&mut self, fd: u64, path: &str) -> Result<(), i64> {
+        if self.datagram(fd)?.bound.is_some() {
+            return Err(-errno::EINVAL);
+        }
+        let (filesystem, entry) = self.writable_entry(path)?;
+        let inode = self
+            .volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .create_socket(&entry, 0o755)
+            .map_err(|error| {
+                if error == -errno::EEXIST {
+                    -errno::EADDRINUSE
+                } else {
+                    error
+                }
+            })?;
+        self.datagram(fd)?.bound = Some((filesystem, inode, path.into()));
+        Ok(())
+    }
+
+    fn send_datagram(&mut self, fd: u64, path: &str, bytes: &[u8]) -> Result<usize, i64> {
+        if bytes.len() > DATAGRAM_MAX_BYTES {
+            return Err(-90); // EMSGSIZE
+        }
+        let sender = self
+            .datagram(fd)?
+            .bound
+            .as_ref()
+            .map(|(_, _, name)| name.clone());
+        let location = self.lookup(path)?;
+        let fs = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ECONNREFUSED);
+        };
+        let queue = self
+            .files
+            .values_mut()
+            .find_map(|file| {
+                let File::Datagram(socket) = file else {
+                    return None;
+                };
+                let (bound_fs, bound_inode, _) = socket.bound.as_ref()?;
+                (*bound_fs == fs && *bound_inode == inode).then_some(&mut socket.queue)
+            })
+            .ok_or(-errno::ECONNREFUSED)?;
+        if queue.len() == DATAGRAM_MAX_QUEUE {
+            return Err(-errno::EAGAIN);
+        }
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| -errno::ENOBUFS)?;
+        message.extend_from_slice(bytes);
+        queue.push_back(Datagram {
+            bytes: message,
+            sender,
+        });
+        Ok(bytes.len())
     }
 
     fn open(&mut self, path: &str, access: u32) -> Result<u64, i64> {
@@ -258,9 +378,7 @@ impl Namespace {
             return Err(-errno::EINVAL);
         };
         let volume = self.volumes.get(&filesystem).ok_or(-errno::ENOENT)?;
-        let fd = (3..128)
-            .find(|fd| !self.files.contains_key(fd))
-            .ok_or(-errno::EMFILE)?;
+        let fd = self.allocate_fd()?;
         let file = match volume.node_kind(inode)? {
             NodeKind::Regular if access == open_flags::O_RDONLY => File::Regular {
                 filesystem,
@@ -333,6 +451,7 @@ impl Namespace {
                 *offset += count;
                 Ok(count)
             }
+            File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
             File::Terminal { index, master, .. } => {
@@ -480,4 +599,64 @@ pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
             _ => Err(-errno::ENOTTY),
         }
     })
+}
+
+pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
+    if domain != sock::AF_UNIX {
+        return -errno::EAFNOSUPPORT;
+    }
+    if kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != sock::SOCK_DGRAM || protocol != 0 {
+        return -93; // EPROTONOSUPPORT
+    }
+    with_root(|ns| {
+        let fd = ns.allocate_fd()?;
+        let flags = if kind & sock::SOCK_NONBLOCK != 0 {
+            open_flags::O_NONBLOCK
+        } else {
+            0
+        };
+        ns.files.insert(
+            fd,
+            File::Datagram(DatagramSocket {
+                bound: None,
+                queue: VecDeque::new(),
+                flags,
+            }),
+        );
+        i64::try_from(fd).map_err(|_| -errno::EINVAL)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn bind(fd: u64, path: &str) -> i64 {
+    with_root(|ns| ns.bind_datagram(fd, path)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
+    with_root(|ns| ns.send_datagram(fd, path, bytes)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
+pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
+    with_root(|ns| ns.datagram(fd)?.receive(bytes))
+}
+
+pub(super) fn set_nonblocking(fd: u64, enabled: bool) -> i64 {
+    with_root(|ns| {
+        let socket = ns.datagram(fd)?;
+        socket.flags = if enabled { open_flags::O_NONBLOCK } else { 0 };
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
+    match command {
+        3 => with_root(|ns| Ok(i64::from(ns.datagram(fd)?.flags | open_flags::O_RDWR)))
+            .unwrap_or_else(|error| error),
+        4 => set_nonblocking(fd, flags & u64::from(open_flags::O_NONBLOCK) != 0),
+        _ => -errno::EINVAL,
+    }
 }
