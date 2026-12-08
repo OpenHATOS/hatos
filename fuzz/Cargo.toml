@@ -1,0 +1,46 @@
+[package]
+name = "hatos-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1"
+toml = "1.2"
+hatos-fsprobe = { path = "../crates/hatos-fsprobe" }
+hatos-pe = { path = "../crates/hatos-pe" }
+hatos-service = { path = "../crates/hatos-service" }
+hatos-syslog = { path = "../crates/hatos-syslog" }
+kernel-core = { path = "../kernel/crates/kernel-core" }
+
+[[bin]]
+name = "pe_parse"
+path = "fuzz_targets/pe_parse.rs"
+doc = false
+
+[[bin]]
+name = "fsprobe_parse"
+path = "fuzz_targets/fsprobe_parse.rs"
+doc = false
+
+[[bin]]
+name = "syslog_frame"
+path = "fuzz_targets/syslog_frame.rs"
+doc = false
+
+[[bin]]
+name = "service_ipc"
+path = "fuzz_targets/service_ipc.rs"
+doc = false
+
+[[bin]]
+name = "kernel_elf_cpio"
+path = "fuzz_targets/kernel_elf_cpio.rs"
+doc = false
