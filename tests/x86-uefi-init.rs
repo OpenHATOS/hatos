@@ -33,7 +33,26 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn main() -> i32 {
+extern "C" fn main(
+    argc: i32,
+    argv: *const *const core::ffi::c_char,
+    env: *const *const core::ffi::c_char,
+) -> i32 {
+    if argc == 2 {
+        // SAFETY: The CRT receives NUL-terminated strings from the process stack.
+        return unsafe {
+            if getpid() > 1
+                && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
+                && core::ffi::CStr::from_ptr(*env) == c"HATOS_EXEC=1"
+                && syscall(72, 42_i32, 1_u64) == -1
+                && *__errno_location() == 9
+            {
+                43
+            } else {
+                2
+            }
+        };
+    }
     // SAFETY: No address hint is supplied. The mapping has no shared file and
     // is readable and writable for one page on success.
     let page = unsafe { mmap(ptr::null_mut(), 4096, 3, 0x22, -1, 0) };
@@ -151,8 +170,11 @@ extern "C" fn main() -> i32 {
     if !test_vfork() {
         return 22;
     }
+    if !test_exec() {
+        return 23;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2 and vfork: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork and exec: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -617,5 +639,43 @@ fn test_vfork() -> bool {
             && close(fds[1]) == 0
             && read(fds[0], byte.as_mut_ptr(), 1) == 0
             && close(fds[0]) == 0
+    }
+}
+
+extern "C" fn exec_probe(_: *mut u8) -> i32 {
+    let args = [c"/exec-child".as_ptr(), c"child-mode".as_ptr(), ptr::null()];
+    let env = [c"HATOS_EXEC=1".as_ptr(), ptr::null()];
+    // SAFETY: The pathname and null-terminated vectors are live for both calls.
+    unsafe {
+        if syscall(59, c"/missing".as_ptr(), args.as_ptr(), env.as_ptr()) != -1
+            || *__errno_location() != 2
+        {
+            return 3;
+        }
+        syscall(59, args[0], args.as_ptr(), env.as_ptr());
+    }
+    4
+}
+
+fn test_exec() -> bool {
+    let mut stack = [0_u8; 16 * 1024];
+    let mut status = 0;
+    // SAFETY: The child stack and wait output remain live until the child exits.
+    unsafe {
+        if syscall(72, 1_i32, 1030_u64, 42_u64) != 42 {
+            return false;
+        }
+        let pid = clone(
+            exec_probe,
+            stack.as_mut_ptr().add(stack.len()),
+            0x4111,
+            ptr::null_mut(),
+        );
+        pid > 1
+            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 43 << 8
+            && getpid() == 1
+            && syscall(72, 42_i32, 1_u64) == 1
+            && close(42) == 0
     }
 }

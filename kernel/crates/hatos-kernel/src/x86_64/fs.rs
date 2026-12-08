@@ -901,6 +901,49 @@ pub(super) fn cwd() -> Result<String, i64> {
     with_root(|ns| ns.tree.path_of(&ns.cwd, &mut ns.volumes))
 }
 
+pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        let stat = ns.stat_location(&location)?;
+        if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG || stat.st_mode & 0o111 == 0 {
+            return Err(-errno::EACCES);
+        }
+        let size = usize::try_from(stat.st_size).map_err(|_| -errno::ENOEXEC)?;
+        if size > limit {
+            return Err(-errno::E2BIG);
+        }
+        let spec = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if spec.flags.bits() & mount_flags::MS_NOEXEC != 0 {
+            return Err(-errno::EACCES);
+        }
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ENOEXEC);
+        };
+        let volume = ns.volumes.get(&spec.fs).ok_or(-errno::ENOENT)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| -errno::ENOMEM)?;
+        bytes.resize(size, 0);
+        let count = volume.read_at(inode, 0, &mut bytes)?;
+        if count != size {
+            return Err(-errno::EIO);
+        }
+        Ok(bytes)
+    })
+}
+
+pub(super) fn close_on_exec() {
+    let _ = with_root(|ns| {
+        while let Some((&fd, _)) = ns
+            .descriptors
+            .iter()
+            .find(|(_, descriptor)| descriptor.close_on_exec)
+        {
+            let _ = ns.close(fd);
+        }
+        Ok(())
+    });
+}
+
 pub(super) fn begin_child() -> Result<(), i64> {
     with_root(|ns| {
         if ns.suspended.is_some() {

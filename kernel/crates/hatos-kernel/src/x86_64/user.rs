@@ -1,9 +1,11 @@
 //! Single-address-space userspace entry and syscall dispatch for the UEFI bring-up.
 use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
+use alloc::{string::String, vec::Vec};
 use core::{
     arch::{asm, naked_asm},
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
+use kernel_core::{abi::errno, elf::ElfImage};
 
 pub(super) const USER_BASE: usize = 0x4000_0000;
 const USER_SIZE: usize = 16 * 1024 * 1024;
@@ -39,20 +41,53 @@ static mut NEXT_MAPPING: usize = 0;
 static mut CLEAR_CHILD_TID: u64 = 0;
 
 pub(super) fn load(elf: &[u8]) -> Entry {
+    let image = validate_image(elf).unwrap_or_else(|_| fail("expected a static x86-64 ELF"));
+    install_image(elf, &image);
+    initial_stack(&image, "/init", &["/init"], &[])
+}
+
+fn validate_image(elf: &[u8]) -> Result<ElfImage, i64> {
     let image = kernel_core::elf::parse_for_machine(elf, kernel_core::elf::Machine::X86_64)
-        .unwrap_or_else(|_| fail("expected a static x86-64 ELF"));
-    let end_of_image = USER_BASE + USER_SIZE - STACK_SIZE;
-    let instruction = image.entry;
-    if image.phdr_vaddr == 0 || image.highest_vaddr >= end_of_image as u64 {
-        fail("ELF exceeds bring-up address space");
+        .map_err(|_| -errno::ENOEXEC)?;
+    let end = (USER_BASE + USER_SIZE - STACK_SIZE) as u64;
+    if image.phdr_vaddr < USER_BASE as u64
+        || image.highest_vaddr >= end
+        || image
+            .segments()
+            .iter()
+            .any(|segment| segment.vaddr < USER_BASE as u64)
+        || !image.segments().iter().any(|segment| {
+            segment.exec
+                && (segment.vaddr..segment.vaddr + segment.memsz as u64).contains(&image.entry)
+        })
+    {
+        return Err(-errno::ENOEXEC);
     }
-    reject_interpreter(elf, &image);
+    let phoff = elf
+        .get(32..40)
+        .and_then(|p| p.try_into().ok())
+        .map(usize::from_le_bytes)
+        .ok_or(-errno::ENOEXEC)?;
+    if (0..usize::from(image.phnum)).any(|idx| {
+        let offset = phoff + idx * usize::from(image.phentsize);
+        elf.get(offset..offset + 4) == Some(&3_u32.to_le_bytes())
+    }) {
+        return Err(-errno::ENOEXEC);
+    }
+    Ok(image)
+}
+
+fn install_image(elf: &[u8], image: &ElfImage) {
     let backing = addr_of_mut!(USER).cast::<u8>();
     if backing as usize + USER_SIZE > FOUR_GIB {
         fail("user backing image above 4 GiB");
     }
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    let mut executable_entry = false;
+    // SAFETY: These allocations are the sole user backing and rights table.
+    unsafe {
+        backing.write_bytes(0, USER_SIZE);
+        rights.write_bytes(0, PAGE_COUNT);
+    }
     for segment in image.segments() {
         let offset = usize::try_from(segment.vaddr)
             .ok()
@@ -60,11 +95,6 @@ pub(super) fn load(elf: &[u8]) -> Entry {
             .unwrap_or_else(|| fail("ELF segment precedes bring-up address space"));
         if segment.memsz == 0 {
             continue;
-        }
-        if segment.exec
-            && (segment.vaddr..segment.vaddr + segment.memsz as u64).contains(&instruction)
-        {
-            executable_entry = true;
         }
         // SAFETY: The common parser bounds segment file ranges and sizes, and
         // this function bounds virtual addresses within the user backing.
@@ -89,9 +119,6 @@ pub(super) fn load(elf: &[u8]) -> Entry {
             );
         }
     }
-    if !executable_entry {
-        fail("ELF entry not covered by an executable segment");
-    }
     // SAFETY: The image ended below the reserved stack. Only this CPU uses
     // the rights and bump pointer during startup.
     unsafe {
@@ -102,35 +129,29 @@ pub(super) fn load(elf: &[u8]) -> Entry {
             .unwrap_or_else(|_| fail("ELF address exceeds native pointer width"));
         NEXT_MAPPING = (end - USER_BASE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     }
-    initial_stack(&image, backing)
 }
 
-fn reject_interpreter(elf: &[u8], image: &kernel_core::elf::ElfImage) {
-    let phoff = elf
-        .get(32..40)
-        .and_then(|p| p.try_into().ok())
-        .map_or_else(|| fail("missing ELF phoff"), usize::from_le_bytes);
-    for idx in 0..usize::from(image.phnum) {
-        let off = phoff + idx * usize::from(image.phentsize);
-        if elf.get(off..off + 4) == Some(&3_u32.to_le_bytes()) {
-            fail("dynamic ELF interpreter unsupported");
-        }
-    }
-}
-
-fn initial_stack(image: &kernel_core::elf::ElfImage, backing: *mut u8) -> Entry {
-    let argv = USER_SIZE - 64;
-    let random = USER_SIZE - 32;
-    // Fixed, non-secret bytes for this diagnostic process. Production AT_RANDOM
-    // requires a real random source.
-    let random_bytes = *b"local ABI probe!";
-    let words = [
-        1,
-        (USER_BASE + argv) as u64,
-        0,
-        0, // argc, argv, envp
+fn initial_stack(image: &ElfImage, path: &str, argv: &[&str], env: &[&str]) -> Entry {
+    let backing = addr_of_mut!(USER).cast::<u8>();
+    let random = USER_SIZE - 16;
+    let mut cursor = random;
+    let mut push = |value: &str| {
+        cursor -= value.len() + 1;
+        // SAFETY: The caller bounded the combined stack strings. The cleared
+        // backing supplies the trailing NUL.
+        unsafe { copy_nonoverlapping(value.as_ptr(), backing.add(cursor), value.len()) };
+        (USER_BASE + cursor) as u64
+    };
+    let filename = push(path);
+    let mut words = Vec::with_capacity(3 + argv.len() + env.len() + 16);
+    words.push(argv.len() as u64);
+    words.extend(argv.iter().map(|arg| push(arg)));
+    words.push(0);
+    words.extend(env.iter().map(|arg| push(arg)));
+    words.push(0);
+    words.extend([
         3,
-        image.phdr_vaddr, // AT_PHDR
+        image.phdr_vaddr,
         4,
         u64::from(image.phentsize),
         5,
@@ -140,33 +161,44 @@ fn initial_stack(image: &kernel_core::elf::ElfImage, backing: *mut u8) -> Entry 
         9,
         image.entry,
         23,
-        0, // AT_SECURE
+        0,
         25,
         (USER_BASE + random) as u64,
         31,
-        (USER_BASE + argv) as u64,
+        filename,
         0,
         0,
-    ];
-    let rsp = (argv - size_of_val(&words)) & !15;
-    // SAFETY: The argument string, random data and stack words occupy disjoint
-    // checked regions at the top of the probe's writable user backing.
+    ]);
+    let bytes = size_of_val(words.as_slice());
+    let rsp = (cursor - bytes) & !15;
+    // SAFETY: Stack strings and words fit in the reserved stack. The random
+    // bytes are the existing fixed value for the experimental VM ABI.
     unsafe {
-        copy_nonoverlapping(c"/init".as_ptr().cast(), backing.add(argv), 6);
-        copy_nonoverlapping(
-            random_bytes.as_ptr(),
-            backing.add(random),
-            random_bytes.len(),
-        );
-        copy_nonoverlapping(
-            words.as_ptr().cast::<u8>(),
-            backing.add(rsp),
-            size_of_val(&words),
-        );
+        copy_nonoverlapping(b"local ABI probe!".as_ptr(), backing.add(random), 16);
+        copy_nonoverlapping(words.as_ptr().cast::<u8>(), backing.add(rsp), bytes);
     }
     Entry {
         instruction: image.entry,
         stack: (USER_BASE + rsp) as u64,
+    }
+}
+
+fn refresh_user_pages() {
+    let backing = addr_of_mut!(USER).cast::<u8>();
+    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+    // SAFETY: This runs after paging initialization. The only active userspace
+    // mappings correspond to these backing pages and per-page permissions.
+    unsafe {
+        for page in 0..PAGE_COUNT {
+            let flags = rights.add(page).read();
+            let entry = if flags == 0 {
+                0
+            } else {
+                backing.add(page * PAGE_SIZE) as u64 | flags
+            };
+            USER_PAGES.add(page).write(entry);
+            asm!("invlpg [{}]", in(reg) USER_BASE + page * PAGE_SIZE, options(nostack, preserves_flags));
+        }
     }
 }
 
@@ -316,6 +348,7 @@ struct SuspendedParent {
     clear_child_tid: u64,
     child_pid: i32,
     child_group: i32,
+    image: Option<SavedImage>,
 }
 
 static mut PARENT: Option<SuspendedParent> = None;
@@ -432,12 +465,104 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             clear_child_tid: CLEAR_CHILD_TID,
             child_pid: NEXT_PID,
             child_group: 1,
+            image: None,
         });
         NEXT_PID = next;
         CLEAR_CHILD_TID = 0;
     }
     frame.stack = stack;
     0
+}
+
+struct SavedImage {
+    bytes: Vec<u8>,
+    rights: Vec<u64>,
+    next_mapping: usize,
+}
+
+fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
+    let mut strings = Vec::new();
+    if address == 0 {
+        return Ok(strings);
+    }
+    for offset in (0..128 * 8).step_by(8) {
+        let entry = address.checked_add(offset).ok_or(-errno::EFAULT)?;
+        let input = user_buffer(entry, 8, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: The argument pointer occupies the validated input bytes.
+        let pointer = unsafe { input.cast::<u64>().read_unaligned() };
+        if pointer == 0 {
+            return Ok(strings);
+        }
+        strings.push(read_path(pointer)?);
+    }
+    Err(-errno::E2BIG)
+}
+
+fn exec_child(frame: &mut SyscallFrame) -> Result<(), i64> {
+    if current_pid() == 1 {
+        return Err(-errno::ENOSYS);
+    }
+    let [path, argv, env, ..] = frame.args;
+    let path = read_path(path)?;
+    let argv = exec_vector(argv)?;
+    let env = exec_vector(env)?;
+    let stack_bytes =
+        argv.iter().chain(&env).map(|s| s.len() + 9).sum::<usize>() + path.len() + 512;
+    if stack_bytes > STACK_SIZE {
+        return Err(-errno::E2BIG);
+    }
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let env: Vec<&str> = env.iter().map(String::as_str).collect();
+    let elf = super::fs::executable(&path, USER_SIZE)?;
+    let image = validate_image(&elf)?;
+
+    // SAFETY: The synchronous dispatcher owns the active image and suspended
+    // parent. The backing and permissions remain mapped to the kernel.
+    unsafe {
+        let parent = (*addr_of_mut!(PARENT)).as_mut().ok_or(-errno::ECHILD)?;
+        if parent.image.is_none() {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(USER_SIZE)
+                .map_err(|_| -errno::ENOMEM)?;
+            bytes.extend_from_slice(core::slice::from_raw_parts(
+                addr_of_mut!(USER).cast::<u8>(),
+                USER_SIZE,
+            ));
+            let rights =
+                core::slice::from_raw_parts(addr_of_mut!(RIGHTS).cast::<u64>(), PAGE_COUNT)
+                    .to_vec();
+            parent.image = Some(SavedImage {
+                bytes,
+                rights,
+                next_mapping: NEXT_MAPPING,
+            });
+        }
+        install_image(&elf, &image);
+        refresh_user_pages();
+        let entry = initial_stack(&image, &path, &argv, &env);
+        *frame = SyscallFrame {
+            args: [0; 6],
+            instruction: entry.instruction,
+            flags: 0x202,
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            stack: entry.stack,
+            padding: 0,
+        };
+        let mut state = FloatingPointState([0; 512]);
+        state.0[..2].copy_from_slice(&0x037f_u16.to_le_bytes());
+        state.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        FLOATING_POINT_STATE = state;
+        CLEAR_CHILD_TID = 0;
+        write_msr(0xc000_0100, 0);
+    }
+    super::fs::close_on_exec();
+    Ok(())
 }
 
 fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
@@ -455,6 +580,20 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
             group: parent.child_group,
             status: i32::from(status.to_le_bytes()[0]) << 8,
         });
+        if let Some(image) = parent.image {
+            copy_nonoverlapping(
+                image.bytes.as_ptr(),
+                addr_of_mut!(USER).cast::<u8>(),
+                USER_SIZE,
+            );
+            copy_nonoverlapping(
+                image.rights.as_ptr(),
+                addr_of_mut!(RIGHTS).cast::<u64>(),
+                PAGE_COUNT,
+            );
+            NEXT_MAPPING = image.next_mapping;
+            refresh_user_pages();
+        }
         *frame = parent.frame;
         FLOATING_POINT_STATE = parent.floating_point;
         CLEAR_CHILD_TID = parent.clear_child_tid;
@@ -1075,6 +1214,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => i64::from(current_pid()),
         56 => clone_child(frame),
+        59 => exec_child(frame).map_or_else(|error| error, |()| 0),
         61 => wait_child(args),
         109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
         111 => getpgid(0),

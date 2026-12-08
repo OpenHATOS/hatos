@@ -166,7 +166,7 @@ checks console output, anonymous memory mapping, the initial RAM-backed mounts,
 file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, rename and unlink, clock queries and
-timer waits, and the no-child wait result. The kernel runs a vfork child with process-group support to exit while its parent waits. See the
+timer waits, and the no-child wait result. The kernel can execute a static ELF in a vfork child while its parent remains suspended. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
