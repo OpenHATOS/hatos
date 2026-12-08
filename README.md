@@ -12,6 +12,7 @@
   <img alt="First board: Raspberry Pi 3 B, verified in QEMU and on hardware" src="https://img.shields.io/badge/first%20board-Pi%203%20B%20%2B%20QEMU-brightgreen.svg">
   <a href="https://coderabbit.ai"><img alt="CodeRabbit pull request reviews" src="https://img.shields.io/coderabbit/prs/github/kerryhatcher/hatos"></a>
   <a href="https://sonarcloud.io/project/overview?id=OpenHATOS_hatos"><img alt="SonarQube quality gate" src="https://sonarcloud.io/api/project_badges/measure?project=OpenHATOS_hatos&metric=alert_status"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/OpenHATOS/hatos"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/OpenHATOS/hatos/badge"></a>
 </p>
 
 **HATOS** (the HATcher Operating System) is a general-purpose operating system
