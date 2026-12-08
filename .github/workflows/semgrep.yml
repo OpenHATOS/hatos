@@ -1,0 +1,48 @@
+name: Semgrep
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Semgrep CE v1.188.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "${RUNNER_TEMP}/semgrep-venv"
+          "${RUNNER_TEMP}/semgrep-venv/bin/pip" install --no-cache-dir "semgrep==1.188.0"
+      - name: Run Semgrep CE scan
+        shell: bash
+        # Exclude 5 noisy Rust audit rules: unsafe-usage is tracked by cargo-geiger
+        # and Cargo.toml lints; temp-dir/args/args-os/current-exe fire on normal CLI/test code.
+        run: |
+          "${RUNNER_TEMP}/semgrep-venv/bin/semgrep" scan \
+            --config p/rust \
+            --config p/python \
+            --config p/github-actions \
+            --metrics=off \
+            --error \
+            --exclude-rule rust.lang.security.unsafe-usage.unsafe-usage \
+            --exclude-rule rust.lang.security.temp-dir.temp-dir \
+            --exclude-rule rust.lang.security.args.args \
+            --exclude-rule rust.lang.security.args-os.args-os \
+            --exclude-rule rust.lang.security.current-exe.current-exe

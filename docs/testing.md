@@ -311,6 +311,20 @@ Measured baseline (`2026-12-08`, `Functions / Expressions / Impls / Traits / Met
   `hatos-telemetry` `0/0 / 4/4`, `hatos-graphics` `0/0 / 2/2`, `hatos-russh` `0/0 / 2/2`,
   `hatos-rg` `0/0 / 1/1` — 15 crates with non-zero counts, 18 with `0/0`).
 
+Run `just semgrep` (uses `uvx --from semgrep==1.188.0`, LGPL-2.1, no account
+required) to scan tracked Rust, Python, and GitHub Actions files with Semgrep
+Community Edition (`p/rust`, `p/python`, `p/github-actions`, `--metrics=off`).
+The non-required `Semgrep` workflow (`.github/workflows/semgrep.yml`) runs this
+scan on pull requests, pushes to `main`, weekly schedules, and
+`workflow_dispatch`. `.semgrepignore` skips generated/submodule trees (`build/`,
+`target/`, `kernel/target/`, `bootcode/target/`, `linux/`), and five noisy
+Rust audit rules are excluded (`rust.lang.security.unsafe-usage.unsafe-usage`,
+which is tracked by `cargo-geiger` and workspace `unsafe_code`/`undocumented_unsafe_blocks`
+lints, plus `temp-dir`, `args`, `args-os`, and `current-exe` across CLI/test
+binaries). Four intentional Python smoke/bench findings are suppressed inline
+with `# nosemgrep` rationale (`scripts/deploy-pi3.py`, `scripts/smoke-ab-update.py`,
+`scripts/smoke-rust-ssh.py`).
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host

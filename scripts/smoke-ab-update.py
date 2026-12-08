@@ -157,6 +157,7 @@ def main():
     image_len = minimized(slot_bytes(3), slot_image)
     print(f"release slot image: {image_len} bytes", flush=True)
     bundle = WORK / "release.hrel"
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args -- smoke test invokes fixed TOOL subcommand without a shell
     subprocess.run([*TOOL, "release", "build", "--root-image", str(slot_image), "--kernel", str(KERNEL),
                     "--key", str(KEY), "--out", str(bundle), "--version", "0.0.1-smoke",
                     "--generation", "1"], check=True)
