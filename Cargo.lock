@@ -2743,7 +2743,7 @@ dependencies = [
  "memmap2",
  "neo_frizbee",
  "notify",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "pathdiff",
  "rayon",
  "regex",
