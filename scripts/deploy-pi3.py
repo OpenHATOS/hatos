@@ -408,8 +408,9 @@ def main() -> int:
         image = os.environ.get("HATOS_SD_IMAGE", "build/hatos-sd.img")
         if not args.kernel.is_file() or not companion.is_file():
             parser.error("Stage an SD image with HATOS_PI_KERNEL8=uartboot just sd-image-pi first")
+        # Developer bench tool invokes IMAGE_TOOL without a shell.
         found = subprocess.check_output(
-            [*IMAGE_TOOL, "probe", "--image", image, "--p1-only"], text=True,
+            [*IMAGE_TOOL, "probe", "--image", image, "--p1-only"], text=True,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         ).strip()
         if found != f"generation={companion.read_text().strip()}":
             parser.error("Image-sdroot does not match the staged SD image generation")
@@ -449,8 +450,9 @@ def main() -> int:
             "-monitor",
             "none",
         ]
+        # Developer bench tool invokes qemu-system-aarch64 without a shell.
         proc = subprocess.Popen(
-            cmd,
+            cmd,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

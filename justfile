@@ -142,6 +142,10 @@ miri:
 geiger:
     python3 scripts/cargo-geiger.py
 
+# Run Semgrep CE security rulesets (Rust, Python, GitHub Actions) with tuned exclusions.
+semgrep:
+    uvx --from semgrep==1.188.0 semgrep scan --config p/rust --config p/python --config p/github-actions --metrics=off --error --exclude-rule rust.lang.security.unsafe-usage.unsafe-usage --exclude-rule rust.lang.security.temp-dir.temp-dir --exclude-rule rust.lang.security.args.args --exclude-rule rust.lang.security.args-os.args-os --exclude-rule rust.lang.security.current-exe.current-exe
+
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
     bash scripts/snyk-scan.sh

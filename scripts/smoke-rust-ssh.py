@@ -249,6 +249,8 @@ def _serve_tcp_probe(listener: socket.socket, errors: list[Exception]) -> None:
 
 
 def _check_outbound_probe(base: list[str], host: str, peer_host: str, udp: bool) -> None:
+    # Ephemeral probe listener must accept connections from QEMU SLIRP or LAN Pi bench.
+    # nosemgrep: python.lang.security.audit.network.bind.avoid-bind-to-all-interfaces
     listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM)
     listener.bind(("0.0.0.0", 0))
     listener.settimeout(15)
