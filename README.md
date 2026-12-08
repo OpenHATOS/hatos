@@ -137,6 +137,7 @@ just check          # Check userspace, Rust kernel, dependency licences, and Pyt
 just check-licenses # Check dependency licence policy and fixtures
 just audit          # Audit userspace, kernel, and bootcode lockfiles with cargo-audit (RustSec)
 just lint-workflows # Lint GitHub Actions workflows with zizmor
+just secrets        # Scan git history and workspace for secrets with gitleaks
 just miri           # Run Miri UB checks on host-testable crates (requires nightly + miri)
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
