@@ -579,6 +579,18 @@ impl SigInfo {
         }
     }
 
+    /// Construct a `SIGCHLD` `SigInfo` with child PID, UID, `CLD_*` code, and exit/signal status.
+    #[must_use]
+    pub fn child(si_code: i32, child_pid: i32, owner_uid: u32, si_status: i32) -> Self {
+        Self::new(
+            signal::SIGCHLD.cast_signed(),
+            si_code,
+            child_pid,
+            owner_uid,
+            u64::from(si_status.cast_unsigned()),
+        )
+    }
+
     /// Encode as a 128-byte little-endian array matching `siginfo_t`.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 128] {
@@ -939,6 +951,21 @@ mod tests {
         assert_eq!(core::mem::offset_of!(SigInfo, si_pid), 16);
         assert_eq!(core::mem::offset_of!(SigInfo, si_uid), 20);
         assert_eq!(core::mem::offset_of!(SigInfo, si_value), 24);
+        let child_si = SigInfo::child(signal::CLD_EXITED, 42, 1000, 7).to_bytes();
+        assert_eq!(
+            i32::from_le_bytes(child_si[0..4].try_into().unwrap()),
+            signal::SIGCHLD.cast_signed()
+        );
+        assert_eq!(
+            i32::from_le_bytes(child_si[8..12].try_into().unwrap()),
+            signal::CLD_EXITED
+        );
+        assert_eq!(i32::from_le_bytes(child_si[16..20].try_into().unwrap()), 42);
+        assert_eq!(
+            u32::from_le_bytes(child_si[20..24].try_into().unwrap()),
+            1000
+        );
+        assert_eq!(i32::from_le_bytes(child_si[24..28].try_into().unwrap()), 7);
         assert_eq!(core::mem::size_of::<WinSize>(), 8);
         assert_eq!(core::mem::size_of::<Termios>(), 36);
         assert_eq!(core::mem::size_of::<UtsName>(), 390);

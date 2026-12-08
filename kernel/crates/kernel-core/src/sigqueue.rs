@@ -1,7 +1,10 @@
 //! Bounded, allocation-free POSIX signal queue for standard coalescing and
 //! FIFO real-time (`SIGRTMIN..=SIGRTMAX`) signal delivery.
 
-use crate::abi::{SigInfo, errno, signal};
+use crate::{
+    abi::{SigInfo, errno, signal},
+    jobctl,
+};
 
 /// Maximum number of queued `siginfo_t` entries per thread/task.
 pub const SIGNAL_QUEUE_CAPACITY: usize = 64;
@@ -56,15 +59,54 @@ impl SignalQueue {
         self.len = 0;
     }
 
+    /// Cancel all pending bits and queued `siginfo_t` records matching `mask`.
+    pub fn cancel_mask(&mut self, pending_mask: &mut u64, mask: u64) {
+        *pending_mask &= !mask;
+        let mut write = 0;
+        let mut read = 0;
+        while read < self.len {
+            let keep = u32::try_from(self.entries[read].si_signo)
+                .ok()
+                .filter(|&s| (1..=64).contains(&s))
+                .is_none_or(|s| (mask & (1u64 << (s - 1))) == 0);
+            if keep {
+                self.entries[write] = self.entries[read];
+                write += 1;
+            }
+            read += 1;
+        }
+        self.len = write;
+    }
+
+    fn remaining_after_cancel(&self, cancel_mask: u64) -> usize {
+        if cancel_mask == 0 {
+            return self.len;
+        }
+        let mut count = 0;
+        let mut i = 0;
+        while i < self.len {
+            let cancelled = u32::try_from(self.entries[i].si_signo)
+                .ok()
+                .filter(|&s| (1..=64).contains(&s))
+                .is_some_and(|s| (cancel_mask & (1u64 << (s - 1))) != 0);
+            if !cancelled {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
     /// Enqueue a signal into `pending_mask` and this queue.
     ///
     /// Standard signals (`1..SIGRTMIN`) coalesce if already pending. Real-time
-    /// signals (`SIGRTMIN..=SIGRTMAX`) queue in FIFO order without merging and
-    /// return `-EAGAIN` when the queue reaches [`SIGNAL_QUEUE_CAPACITY`].
+    /// signals (`SIGRTMIN..=SIGRTMAX`) queue in FIFO order without merging.
+    /// Returns `-EAGAIN` before mutating `pending_mask` if the queue is at
+    /// [`SIGNAL_QUEUE_CAPACITY`].
     ///
     /// # Errors
     /// Returns `-EINVAL` if `sig` is outside `1..=64` or `-EAGAIN` if the
-    /// real-time queue is full.
+    /// queue is full.
     pub fn enqueue(&mut self, pending_mask: &mut u64, info: SigInfo) -> Result<(), i64> {
         let Ok(sig) = u32::try_from(info.si_signo) else {
             return Err(-errno::EINVAL);
@@ -73,25 +115,51 @@ impl SignalQueue {
             return Err(-errno::EINVAL);
         }
         let bit = 1u64 << (sig - 1);
-        if sig < signal::SIGRTMIN {
-            if (*pending_mask & bit) != 0 {
-                return Ok(());
-            }
-            *pending_mask |= bit;
-            if self.len < SIGNAL_QUEUE_CAPACITY {
-                self.entries[self.len] = info;
-                self.len += 1;
+        let cancel_bits = stop_continue_cancel_mask(sig);
+
+        if sig < signal::SIGRTMIN && (*pending_mask & bit) != 0 {
+            if cancel_bits != 0 {
+                self.cancel_mask(pending_mask, cancel_bits);
             }
             return Ok(());
         }
-
-        if self.len >= SIGNAL_QUEUE_CAPACITY {
+        if self.remaining_after_cancel(cancel_bits) >= SIGNAL_QUEUE_CAPACITY {
             return Err(-errno::EAGAIN);
+        }
+
+        if cancel_bits != 0 {
+            self.cancel_mask(pending_mask, cancel_bits);
         }
         self.entries[self.len] = info;
         self.len += 1;
         *pending_mask |= bit;
         Ok(())
+    }
+
+    /// Enqueue a kernel- or `kill(2)`-generated signal without failing when full.
+    ///
+    /// Still records `info` whenever capacity allows and always applies POSIX
+    /// stop/continue mutual cancellation and sets the pending bit.
+    pub fn enqueue_best_effort(&mut self, pending_mask: &mut u64, info: SigInfo) {
+        let Ok(sig) = u32::try_from(info.si_signo) else {
+            return;
+        };
+        if !(1..=64).contains(&sig) {
+            return;
+        }
+        let bit = 1u64 << (sig - 1);
+        let cancel_bits = stop_continue_cancel_mask(sig);
+        if cancel_bits != 0 {
+            self.cancel_mask(pending_mask, cancel_bits);
+        }
+        if sig < signal::SIGRTMIN && (*pending_mask & bit) != 0 {
+            return;
+        }
+        *pending_mask |= bit;
+        if self.len < SIGNAL_QUEUE_CAPACITY {
+            self.entries[self.len] = info;
+            self.len += 1;
+        }
     }
 
     /// Dequeue the highest-priority (lowest signal number, FIFO within a signal)
@@ -140,6 +208,69 @@ impl SignalQueue {
             i += 1;
         }
         self.len -= 1;
+    }
+}
+
+const fn stop_continue_cancel_mask(sig: u32) -> u64 {
+    if sig == signal::SIGCONT {
+        jobctl::STOP_SIGNAL_MASK
+    } else if jobctl::is_stop_signal(sig) {
+        1u64 << (signal::SIGCONT - 1)
+    } else {
+        0
+    }
+}
+
+/// Process-wide pending signal bitmask and queue shared across a thread group.
+#[derive(Debug, Clone)]
+pub struct SharedSignalQueue {
+    pending_mask: u64,
+    queue: SignalQueue,
+}
+
+impl Default for SharedSignalQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedSignalQueue {
+    /// Create an empty process-level signal queue.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending_mask: 0,
+            queue: SignalQueue::new(),
+        }
+    }
+
+    /// Return the current pending signal bitmask.
+    #[must_use]
+    pub const fn pending_mask(&self) -> u64 {
+        self.pending_mask
+    }
+
+    /// Enqueue a process-directed signal with `SigInfo`.
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` or `-EAGAIN` from [`SignalQueue::enqueue`].
+    pub fn enqueue(&mut self, info: SigInfo) -> Result<(), i64> {
+        self.queue.enqueue(&mut self.pending_mask, info)
+    }
+
+    /// Enqueue a best-effort process-directed signal (e.g., `SIGCHLD`).
+    pub fn enqueue_best_effort(&mut self, info: SigInfo) {
+        self.queue.enqueue_best_effort(&mut self.pending_mask, info);
+    }
+
+    /// Dequeue the highest-priority pending signal matching `deliverable_mask`.
+    pub fn dequeue(&mut self, deliverable_mask: u64) -> Option<SigInfo> {
+        self.queue.dequeue(&mut self.pending_mask, deliverable_mask)
+    }
+
+    /// Cancel all pending bits and queued records matching `mask`.
+    pub fn cancel_mask(&mut self, mask: u64) {
+        self.queue.cancel_mask(&mut self.pending_mask, mask);
     }
 }
 
@@ -268,5 +399,79 @@ mod tests {
             validate_sigqueueinfo(signal::SI_TKILL, false),
             Err(-errno::EPERM)
         );
+    }
+
+    #[test]
+    fn cancel_mask_clears_queued_records_and_prevents_exhaustion() {
+        let mut q = SignalQueue::new();
+        let mut pending = 0u64;
+        let tstp = signal::SIGTSTP.cast_signed();
+        let cont = signal::SIGCONT.cast_signed();
+
+        for i in 0..(SIGNAL_QUEUE_CAPACITY * 2) {
+            q.enqueue(
+                &mut pending,
+                SigInfo::new(tstp, signal::SI_QUEUE, 1, 0, i as u64),
+            )
+            .unwrap();
+            q.enqueue(
+                &mut pending,
+                SigInfo::new(cont, signal::SI_QUEUE, 1, 0, i as u64),
+            )
+            .unwrap();
+            assert_eq!(q.len(), 1);
+            let got = q.dequeue(&mut pending, u64::MAX).unwrap();
+            assert_eq!(got.si_signo, cont);
+            assert!(q.is_empty());
+        }
+
+        // Stop signal cancels pending SIGCONT as well.
+        q.enqueue(&mut pending, SigInfo::new(cont, signal::SI_QUEUE, 1, 0, 5))
+            .unwrap();
+        q.enqueue(&mut pending, SigInfo::new(tstp, signal::SI_QUEUE, 1, 0, 9))
+            .unwrap();
+        assert_eq!(q.len(), 1);
+        let got = q.dequeue(&mut pending, u64::MAX).unwrap();
+        assert_eq!(got.si_signo, tstp);
+        assert_eq!(got.si_value, 9);
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn standard_signal_returns_eagain_without_mutating_pending_when_full() {
+        let mut q = SignalQueue::new();
+        let mut pending = 0u64;
+        let rt = signal::SIGRTMIN.cast_signed();
+        for i in 0..SIGNAL_QUEUE_CAPACITY {
+            q.enqueue(
+                &mut pending,
+                SigInfo::new(rt, signal::SI_QUEUE, 1, 0, i as u64),
+            )
+            .unwrap();
+        }
+        let before = pending;
+        assert_eq!(
+            q.enqueue(&mut pending, SigInfo::new(10, signal::SI_QUEUE, 1, 0, 42)),
+            Err(-errno::EAGAIN)
+        );
+        assert_eq!(pending, before);
+
+        // Best-effort enqueue still sets the pending bit even when full.
+        q.enqueue_best_effort(&mut pending, SigInfo::new(10, signal::SI_USER, 2, 0, 0));
+        assert_ne!(pending & (1u64 << (10 - 1)), 0);
+    }
+
+    #[test]
+    fn shared_signal_queue_enqueues_cancels_and_dequeues() {
+        let mut shared = SharedSignalQueue::new();
+        shared.enqueue_best_effort(SigInfo::child(signal::CLD_EXITED, 55, 1000, 7));
+        assert_ne!(shared.pending_mask() & (1u64 << (signal::SIGCHLD - 1)), 0);
+        let got = shared.dequeue(u64::MAX).unwrap();
+        assert_eq!(got.si_signo, signal::SIGCHLD.cast_signed());
+        assert_eq!(got.si_code, signal::CLD_EXITED);
+        assert_eq!(got.si_pid, 55);
+        assert_eq!(got.si_uid, 1000);
+        assert_eq!(got.si_value, 7);
+        assert_eq!(shared.pending_mask(), 0);
     }
 }

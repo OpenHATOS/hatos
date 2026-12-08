@@ -515,7 +515,7 @@ fn sys_rt_sigsuspend(mask_va: u64, sigsetsize: u64) -> i64 {
     };
     sched::set_temporary_sigmask(new_mask);
     loop {
-        if sched::has_deliverable_signal() {
+        if sched::has_interrupting_signal() {
             return -errno::EINTR;
         }
         sched::sleep_ns(1_000_000);
@@ -527,7 +527,7 @@ fn sys_rt_sigtimedwait(set_va: u64, info_va: u64, timeout_va: u64, sigsetsize: u
         return -errno::EINVAL;
     }
     let wait_mask = match uaccess::read_user_bytes::<8>(set_va) {
-        Ok(raw) => u64::from_le_bytes(raw),
+        Ok(raw) => u64::from_le_bytes(raw) & !jobctl::UNMASKABLE_SIGNAL_MASK,
         Err(e) => return e,
     };
     let deadline_ns = if timeout_va != 0 {
@@ -558,7 +558,7 @@ fn sys_rt_sigtimedwait(set_va: u64, info_va: u64, timeout_va: u64, sigsetsize: u
             }
             return i64::from(si.si_signo);
         }
-        if sched::has_deliverable_signal() {
+        if sched::has_interrupting_signal() {
             return -errno::EINTR;
         }
         if let Some(dl) = deadline_ns

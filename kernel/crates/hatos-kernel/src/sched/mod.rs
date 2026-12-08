@@ -75,6 +75,7 @@ pub struct Task {
     pub ctty: Option<u32>,
     pub pending_signals: u64,
     pub sig_queue: kernel_core::sigqueue::SignalQueue,
+    pub shared_signals: Arc<IrqSpinLock<kernel_core::sigqueue::SharedSignalQueue>>,
     /// Kernel-created signal frames awaiting `rt_sigreturn` (see `kernel_core::sigframe`).
     pub sig_frames: kernel_core::sigframe::SigFrameStack,
     pub sig_mask: u64,
@@ -216,8 +217,8 @@ static CPU_SLOTS: [CpuSchedSlot; MAX_CPUS] = [
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 
 fn first_deliverable_signal(task: &Task) -> Option<u32> {
-    let deliverable = (task.pending_signals & !task.sig_mask)
-        | (task.pending_signals & jobctl::UNMASKABLE_SIGNAL_MASK);
+    let pending = task.pending_signals | task.shared_signals.lock().pending_mask();
+    let deliverable = (pending & !task.sig_mask) | (pending & jobctl::UNMASKABLE_SIGNAL_MASK);
     if deliverable == 0 {
         None
     } else {
@@ -232,11 +233,12 @@ pub fn has_deliverable_signal() -> bool {
 }
 
 fn task_has_interrupting_signal(task: &Task) -> bool {
+    let pending = task.pending_signals | task.shared_signals.lock().pending_mask();
     let actions = task.sig_actions.lock();
     (1..=64).any(|sig| {
         let bit = 1u64 << (sig - 1);
         kernel_core::retry::signal_interrupts(
-            task.pending_signals & bit != 0,
+            pending & bit != 0,
             task.sig_mask & bit != 0 && sig != proc::SIGKILL,
             actions[(sig - 1) as usize].handler,
             is_default_ignored(sig),
@@ -463,6 +465,9 @@ pub fn spawn_init(path: &str, argv: &[&str], envp: &[&str]) {
         ctty: None,
         pending_signals: 0,
         sig_queue: kernel_core::sigqueue::SignalQueue::new(),
+        shared_signals: Arc::new(IrqSpinLock::new(
+            kernel_core::sigqueue::SharedSignalQueue::new(),
+        )),
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: 0,
@@ -516,6 +521,7 @@ pub fn clone_current(
         parent_ctty,
         parent_mask,
         parent_actions,
+        parent_shared_signals,
         parent_rlimits,
         parent_nice,
         parent_policy,
@@ -540,6 +546,7 @@ pub fn clone_current(
             parent.ctty,
             parent.sig_mask,
             parent.sig_actions.clone(),
+            parent.shared_signals.clone(),
             parent.rlimits.clone(),
             parent.nice,
             parent.sched_policy,
@@ -571,6 +578,13 @@ pub fn clone_current(
     } else {
         let copy = *parent_actions.lock();
         Arc::new(IrqSpinLock::new(copy))
+    };
+    let child_shared_signals = if share_vm {
+        parent_shared_signals
+    } else {
+        Arc::new(IrqSpinLock::new(
+            kernel_core::sigqueue::SharedSignalQueue::new(),
+        ))
     };
     let child_rlimits = if share_vm {
         parent_rlimits
@@ -648,6 +662,7 @@ pub fn clone_current(
         ctty: parent_ctty,
         pending_signals: 0,
         sig_queue: kernel_core::sigqueue::SignalQueue::new(),
+        shared_signals: child_shared_signals,
         sig_frames: kernel_core::sigframe::SigFrameStack::new(),
         group_exit: false,
         sig_mask: parent_mask,
@@ -802,7 +817,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
             if task.tgid == tgid && task.pid != pid {
                 if task.pid == tgid {
                     // Subthread called exit_group: convert process leader into Zombie.
-                    notify_parent = Some(task.ppid);
+                    notify_parent = Some((task.ppid, task.cred.uid));
                     task.state = TaskState::Zombie(wait_status);
                     (task.root, task.cwd) = (None, None);
                     task.group_exit = true;
@@ -837,7 +852,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
         } else {
             // Also when a marked leader lost `Zombie` (exec/scheduling races, #39):
             // the final exit must always leave the leader waitable.
-            notify_parent = Some(task.ppid);
+            notify_parent = Some((task.ppid, task.cred.uid));
             task.state = TaskState::Zombie(wait_status);
         }
         let ctx_ptr = &raw mut task.ctx;
@@ -855,8 +870,14 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
         arch::halt_forever()
     };
 
-    if let Some(ppid) = notify_parent {
-        notify_parent_sigchld(sched, ppid, false);
+    if let Some((ppid, child_uid)) = notify_parent {
+        let (si_code, si_status) = jobctl::wait_status_to_siginfo(wait_status);
+        notify_parent_sigchld(
+            sched,
+            ppid,
+            false,
+            SigInfo::child(si_code, tgid.cast_signed(), child_uid, si_status),
+        );
     }
 
     // Release `dropped_vms` via `drop` safely on this kernel stack before switching out.
@@ -870,7 +891,7 @@ fn exit_impl(wait_status: i32, whole_group: bool) -> ! {
     arch::halt_forever()
 }
 
-fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32, is_jobctl: bool) {
+fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32, is_jobctl: bool, info: SigInfo) {
     if ppid == 0 {
         return;
     }
@@ -878,12 +899,48 @@ fn notify_parent_sigchld(sched: &mut Scheduler, ppid: u32, is_jobctl: bool) {
         let act = parent.sig_actions.lock()[usize::try_from(signal::SIGCHLD - 1).unwrap_or(0)];
         let ignored = act.handler == 1 || (is_jobctl && (act.flags & signal::SA_NOCLDSTOP) != 0);
         if !ignored {
-            parent.pending_signals |= 1u64 << (signal::SIGCHLD - 1);
+            parent.shared_signals.lock().enqueue_best_effort(info);
             if matches!(parent.state, TaskState::Sleeping(_)) {
                 parent.state = TaskState::Ready;
                 sched.ready.push_back(ppid);
             }
         }
+    }
+}
+
+fn resume_stopped_tgids(sched: &mut Scheduler, resumed_tgids: &[u32], wake_list: &mut Vec<u32>) {
+    if resumed_tgids.is_empty() {
+        return;
+    }
+    // Also resume any sibling threads in the same thread group.
+    for task in sched.tasks.values_mut() {
+        if resumed_tgids.contains(&task.tgid) {
+            task.wait_stopped = None;
+            if task.pid == task.tgid {
+                task.wait_continued = true;
+            }
+            if matches!(task.state, TaskState::Stopped(_)) {
+                task.state = TaskState::Ready;
+                wake_list.push(task.pid);
+            }
+        }
+    }
+    let parents: Vec<(u32, u32, u32)> = resumed_tgids
+        .iter()
+        .filter_map(|&tgid| sched.tasks.get(&tgid).map(|t| (t.ppid, tgid, t.cred.uid)))
+        .collect();
+    for (ppid, tgid, child_uid) in parents {
+        notify_parent_sigchld(
+            sched,
+            ppid,
+            true,
+            SigInfo::child(
+                signal::CLD_CONTINUED,
+                tgid.cast_signed(),
+                child_uid,
+                signal::SIGCONT.cast_signed(),
+            ),
+        );
     }
 }
 
@@ -913,8 +970,16 @@ fn notify_orphaned_stopped_groups(sched: &mut Scheduler, session_id: u32) {
             && orphaned_stopped_pgids.contains(&task.pgid)
             && !matches!(task.state, TaskState::Zombie(_) | TaskState::Dead)
         {
-            jobctl::queue_signal_bits(&mut task.pending_signals, signal::SIGHUP);
-            jobctl::queue_signal_bits(&mut task.pending_signals, signal::SIGCONT);
+            for sig in [signal::SIGHUP, signal::SIGCONT] {
+                let info = SigInfo::new(sig.cast_signed(), signal::SI_USER, 0, 0, 0);
+                task.sig_queue
+                    .enqueue_best_effort(&mut task.pending_signals, info);
+                if sig == signal::SIGCONT {
+                    task.shared_signals
+                        .lock()
+                        .cancel_mask(jobctl::STOP_SIGNAL_MASK);
+                }
+            }
             if matches!(task.state, TaskState::Stopped(_) | TaskState::Sleeping(_)) {
                 task.state = TaskState::Ready;
                 wake_list.push(task.pid);
@@ -1072,7 +1137,24 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
             }
             permitted = true;
             if sig > 0 && task.pid != 1 {
-                jobctl::queue_signal_bits(&mut task.pending_signals, sig);
+                let info = SigInfo::new(
+                    sig.cast_signed(),
+                    signal::SI_USER,
+                    caller.cast_signed(),
+                    caller_cred.euid,
+                    0,
+                );
+                task.sig_queue
+                    .enqueue_best_effort(&mut task.pending_signals, info);
+                if sig == signal::SIGCONT {
+                    task.shared_signals
+                        .lock()
+                        .cancel_mask(jobctl::STOP_SIGNAL_MASK);
+                } else if jobctl::is_stop_signal(sig) {
+                    task.shared_signals
+                        .lock()
+                        .cancel_mask(1u64 << (signal::SIGCONT - 1));
+                }
                 let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
                 if matches!(task.state, TaskState::Sleeping(_))
                     || (wake_for_sig && matches!(task.state, TaskState::Stopped(_)))
@@ -1092,26 +1174,7 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
                 resumed_tgids.push(t.tgid);
             }
         }
-        // Also resume any sibling threads in the same thread group.
-        for task in sched.tasks.values_mut() {
-            if resumed_tgids.contains(&task.tgid) {
-                task.wait_stopped = None;
-                if task.pid == task.tgid {
-                    task.wait_continued = true;
-                }
-                if matches!(task.state, TaskState::Stopped(_)) {
-                    task.state = TaskState::Ready;
-                    wake_list.push(task.pid);
-                }
-            }
-        }
-        let parents: Vec<u32> = resumed_tgids
-            .iter()
-            .filter_map(|tgid| sched.tasks.get(tgid).map(|t| t.ppid))
-            .collect();
-        for ppid in parents {
-            notify_parent_sigchld(&mut sched, ppid, true);
-        }
+        resume_stopped_tgids(&mut sched, &resumed_tgids, &mut wake_list);
     }
     for pid in wake_list {
         if !sched.ready.contains(&pid) {
@@ -1202,13 +1265,81 @@ pub fn restore_saved_sigmask() {
 /// Return the calling thread's pending, currently blocked signal bitmask (`rt_sigpending`).
 #[must_use]
 pub fn rt_sigpending() -> u64 {
-    with_current(|task| task.pending_signals & task.sig_mask).unwrap_or(0)
+    with_current(|task| {
+        (task.pending_signals | task.shared_signals.lock().pending_mask()) & task.sig_mask
+    })
+    .unwrap_or(0)
 }
 
 /// Dequeue one pending signal matching `wait_mask` (`rt_sigtimedwait`).
 #[must_use]
 pub fn dequeue_pending_signal(wait_mask: u64) -> Option<SigInfo> {
-    with_current_mut(|task| task.sig_queue.dequeue(&mut task.pending_signals, wait_mask)).flatten()
+    with_current_mut(|task| {
+        task.sig_queue
+            .dequeue(&mut task.pending_signals, wait_mask)
+            .or_else(|| task.shared_signals.lock().dequeue(wait_mask))
+    })
+    .flatten()
+}
+
+fn find_siginfo_target(sched: &Scheduler, tgid_u32: u32, thread_id: Option<i32>) -> Option<u32> {
+    let is_live_in_group =
+        |t: &Task| t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead);
+    if let Some(tid) = thread_id {
+        let thread_u32 = tid.cast_unsigned();
+        return sched
+            .tasks
+            .get(&thread_u32)
+            .filter(|t| is_live_in_group(t))
+            .map(|t| t.pid);
+    }
+    if sched
+        .tasks
+        .get(&tgid_u32)
+        .is_some_and(|t| is_live_in_group(t))
+    {
+        return Some(tgid_u32);
+    }
+    sched
+        .tasks
+        .values()
+        .find(|t| is_live_in_group(t))
+        .map(|t| t.pid)
+}
+
+fn wake_group_for_shared_signal(
+    sched: &mut Scheduler,
+    tgid_u32: u32,
+    sig: u32,
+    wake_list: &mut Vec<u32>,
+) -> bool {
+    let cancel_bits = if sig == signal::SIGCONT {
+        jobctl::STOP_SIGNAL_MASK
+    } else if jobctl::is_stop_signal(sig) {
+        1u64 << (signal::SIGCONT - 1)
+    } else {
+        0
+    };
+    let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
+    let mut resume_group = false;
+    for task in sched.tasks.values_mut() {
+        if task.tgid != tgid_u32 || matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
+            continue;
+        }
+        if cancel_bits != 0 {
+            task.sig_queue
+                .cancel_mask(&mut task.pending_signals, cancel_bits);
+        }
+        let was_stopped = matches!(task.state, TaskState::Stopped(_));
+        if matches!(task.state, TaskState::Sleeping(_)) || (wake_for_sig && was_stopped) {
+            task.state = TaskState::Ready;
+            wake_list.push(task.pid);
+        }
+        if sig == signal::SIGCONT && was_stopped {
+            resume_group = true;
+        }
+    }
+    resume_group
 }
 
 /// Queue a signal with `SigInfo` to a process (`thread_id == None`) or thread (`thread_id == Some(tid)`).
@@ -1231,32 +1362,12 @@ pub fn queue_siginfo(
         |t| (t.cred, t.tgid),
     );
     let tgid_u32 = proc_id.cast_unsigned();
-    let dest_pid = if let Some(tid) = thread_id {
-        let thread_u32 = tid.cast_unsigned();
-        sched
-            .tasks
-            .get(&thread_u32)
-            .filter(|t| {
-                t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
-            })
-            .map(|t| t.pid)
-    } else if sched.tasks.get(&tgid_u32).is_some_and(|t| {
-        t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
-    }) {
-        Some(tgid_u32)
-    } else {
-        sched
-            .tasks
-            .values()
-            .find(|t| {
-                t.tgid == tgid_u32 && !matches!(t.state, TaskState::Zombie(_) | TaskState::Dead)
-            })
-            .map(|t| t.pid)
-    };
-    let Some(dest_pid) = dest_pid else {
+    let Some(dest_pid) = find_siginfo_target(&sched, tgid_u32, thread_id) else {
         return Err(-errno::ESRCH);
     };
-    let mut wake = false;
+
+    let mut wake_list = Vec::new();
+    let mut resume_group = false;
     {
         let task = sched.tasks.get_mut(&dest_pid).ok_or(-errno::ESRCH)?;
         if !caller_cred.can_signal(&task.cred) {
@@ -1265,15 +1376,43 @@ pub fn queue_siginfo(
         kernel_core::sigqueue::validate_sigqueueinfo(info.si_code, task.tgid == caller_tgid)?;
         if sig > 0 && task.pid != 1 {
             info.si_signo = sig.cast_signed();
-            task.sig_queue.enqueue(&mut task.pending_signals, info)?;
-            if matches!(task.state, TaskState::Sleeping(_)) {
-                task.state = TaskState::Ready;
-                wake = true;
+            if thread_id.is_some() {
+                task.sig_queue.enqueue(&mut task.pending_signals, info)?;
+                if sig == signal::SIGCONT {
+                    task.shared_signals
+                        .lock()
+                        .cancel_mask(jobctl::STOP_SIGNAL_MASK);
+                } else if jobctl::is_stop_signal(sig) {
+                    task.shared_signals
+                        .lock()
+                        .cancel_mask(1u64 << (signal::SIGCONT - 1));
+                }
+                let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
+                let was_stopped = matches!(task.state, TaskState::Stopped(_));
+                if matches!(task.state, TaskState::Sleeping(_)) || (wake_for_sig && was_stopped) {
+                    task.state = TaskState::Ready;
+                    wake_list.push(dest_pid);
+                }
+                if sig == signal::SIGCONT && was_stopped {
+                    resume_group = true;
+                }
+            } else {
+                task.shared_signals.lock().enqueue(info)?;
             }
         }
     }
-    if wake {
-        sched.ready.push_back(dest_pid);
+
+    if sig > 0 && dest_pid != 1 && thread_id.is_none() {
+        resume_group = wake_group_for_shared_signal(&mut sched, tgid_u32, sig, &mut wake_list);
+    }
+
+    if resume_group {
+        resume_stopped_tgids(&mut sched, &[tgid_u32], &mut wake_list);
+    }
+    for wake_pid in wake_list {
+        if !sched.ready.contains(&wake_pid) {
+            sched.ready.push_back(wake_pid);
+        }
     }
     Ok(())
 }
@@ -1302,20 +1441,35 @@ fn stop_current_group(sig: u32) {
     {
         let mut sched = SCHEDULER.lock();
         let mut parent_pid = 0;
+        let mut child_uid = 0;
+        let sigcont_bit = 1u64 << (signal::SIGCONT - 1);
         for task in sched.tasks.values_mut() {
             if task.tgid == tgid && !matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
-                task.pending_signals &= !(1u64 << (signal::SIGCONT - 1));
+                task.sig_queue
+                    .cancel_mask(&mut task.pending_signals, sigcont_bit);
                 if task.pid == task.tgid {
                     parent_pid = task.ppid;
+                    child_uid = task.cred.uid;
                     task.wait_stopped = Some(sig);
                     task.wait_continued = false;
+                    task.shared_signals.lock().cancel_mask(sigcont_bit);
                 }
                 if task.pid != pid && !matches!(task.state, TaskState::Stopped(_)) {
                     task.state = TaskState::Stopped(sig);
                 }
             }
         }
-        notify_parent_sigchld(&mut sched, parent_pid, true);
+        notify_parent_sigchld(
+            &mut sched,
+            parent_pid,
+            true,
+            SigInfo::child(
+                signal::CLD_STOPPED,
+                tgid.cast_signed(),
+                child_uid,
+                sig.cast_signed(),
+            ),
+        );
     }
     let _ = switch_out_inner(TaskState::Stopped(sig), false);
 }
@@ -1326,10 +1480,12 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
         let next = with_current_mut(|task| {
             let sigkill_bit = 1u64 << (proc::SIGKILL - 1);
             let mut deliverable = !task.sig_mask | sigkill_bit;
-            let info = if let Some(si) = task
-                .sig_queue
-                .dequeue(&mut task.pending_signals, deliverable)
-            {
+            let dequeue_any = |task: &mut Task, mask: u64| {
+                task.sig_queue
+                    .dequeue(&mut task.pending_signals, mask)
+                    .or_else(|| task.shared_signals.lock().dequeue(mask))
+            };
+            let info = if let Some(si) = dequeue_any(task, deliverable) {
                 si
             } else {
                 kernel_core::select::restore_saved_sigmask(
@@ -1337,8 +1493,7 @@ pub fn deliver_pending_signals(frame: &mut TrapFrame) {
                     &mut task.saved_sigmask,
                 );
                 deliverable = !task.sig_mask | sigkill_bit;
-                task.sig_queue
-                    .dequeue(&mut task.pending_signals, deliverable)?
+                dequeue_any(task, deliverable)?
             };
             let sig = u32::try_from(info.si_signo).ok()?;
             let mut actions = task.sig_actions.lock();
