@@ -258,6 +258,27 @@ auto-merge for `minor`, `patch`, `pin`, and `digest` updates) alongside GitHub
 Dependabot security updates (`dependabot_security_updates: enabled`, verified
 `2026-12-08`).
 
+Run `just miri` (requires `rustup toolchain install nightly` with the `miri`
+component) to run Miri undefined-behavior checks on host-testable crates
+(`hatos-pe`, `hatos-apps`, `hatos-xdg`, and `kernel-core --lib`). The
+non-required `Miri` workflow (`.github/workflows/miri.yml`) runs `just miri` on
+pull requests, pushes to `main`, weekly schedules, and `workflow_dispatch`.
+Excluded from Miri:
+- Bare-metal firmware/kernel targets (`hatos-kernel`, `hatos-boot`,
+  `hatos-uartboot`, `bootcode/`, `tools/`) which target `aarch64-unknown-none-softfloat`
+  or embedded hardware.
+- Userspace crates whose unit tests invoke C FFI (`rusqlite`/`statvfs`), raw
+  Linux syscalls (`memfd_create`), Unix sockets, or external processes
+  (`hatos-compositor`, `hatos-console`, `hatos-ff`, `hatos-ff-search`,
+  `hatos-fsprobe`, `hatos-git`, `hatos-graphics`, `hatos-image`,
+  `hatos-imager-*`, `hatos-init`, `hatos-logd`, `hatos-mcp`, `hatos-mount`,
+  `hatos-net`, `hatos-otel*`, `hatos-release`, `hatos-rg`, `hatos-russh`,
+  `hatos-service`, `hatos-shell`, `hatos-sshd`, `hatos-syslog`,
+  `hatos-telemetry`, `hatos-ui`, `hatos-win32`, `hatos-winsrv`, `hatosctl`).
+- `kernel-core` tests that spawn external `dtc`/`mke2fs`/`debugfs` binaries
+  (`dtb::tests::`, `ext2::tests::`, `tests/ext4.rs`) or scan multi-megabyte
+  synthetic disk images (`fat32::tests::`, `jbd2::tests::`).
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
