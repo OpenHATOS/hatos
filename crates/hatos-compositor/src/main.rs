@@ -134,7 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_app: Some("launcher".into()),
         ..State::default()
     };
-    let mut fb = framebuffer::Framebuffer::open()?;
+    let mut fb = framebuffer::Framebuffer::open(Path::new("/dev/fb0"))?;
     let mut apps = HashMap::new();
     diagnostic(&format!(
         "WAYLAND COMPOSITOR READY: {}",
@@ -212,6 +212,8 @@ fn present_frame(
             state.pointer,
             &state.magnifier,
         )?;
+        #[cfg(target_arch = "x86_64")]
+        fb.submit();
         state.cursor_drawn = state.pointer;
         // Always drain so pending entries do not pile up when export is off.
         for finished in state.latency.presented(hatos_otel::monotonic_ns()) {
