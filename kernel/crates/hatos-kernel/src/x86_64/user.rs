@@ -729,6 +729,18 @@ fn clock_gettime(clock: u64, address: u64) -> i64 {
     0
 }
 
+fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
+    if flags & !1 != 0 {
+        return -22;
+    }
+    let Some(input) = user_buffer(request, size_of::<[i64; 2]>(), false) else {
+        return -14;
+    };
+    // SAFETY: The validated user range contains both timespec fields.
+    let request = unsafe { input.cast::<[i64; 2]>().read_unaligned() };
+    super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
     let args = unsafe { &*args };
@@ -774,6 +786,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         ),
         217 => getdents64(args[0], args[1], args[2]),
         228 => clock_gettime(args[0], args[1]),
+        35 => clock_sleep(kernel_core::abi::clock_id::CLOCK_MONOTONIC, 0, args[0]),
+        230 => clock_sleep(args[0], args[1], args[2]),
         257 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {

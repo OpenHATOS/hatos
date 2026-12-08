@@ -153,3 +153,35 @@ pub(super) fn gettime(clock: u64) -> Result<[i64; 2], i64> {
     let nanos = i64::try_from(ns % u128::from(NS_PER_SECOND)).map_err(|_| -errno::EOVERFLOW)?;
     Ok([seconds, nanos])
 }
+
+pub(super) fn sleep(clock: u64, absolute: bool, request: [i64; 2]) -> Result<(), i64> {
+    const NANOS_PER_SECOND: i128 = NS_PER_SECOND as i128;
+    let [seconds, nanos] = request;
+    if seconds < 0 || !(0..NANOS_PER_SECOND).contains(&i128::from(nanos)) {
+        return Err(-errno::EINVAL);
+    }
+    match clock {
+        clock_id::CLOCK_REALTIME | clock_id::CLOCK_MONOTONIC | clock_id::CLOCK_BOOTTIME => {}
+        clock_id::CLOCK_MONOTONIC_RAW => return Err(-errno::EOPNOTSUPP),
+        _ => return Err(-errno::EINVAL),
+    }
+    let to_nanos =
+        |[seconds, nanos]: [i64; 2]| i128::from(seconds) * NANOS_PER_SECOND + i128::from(nanos);
+    // A relative sleep uses monotonic elapsed time even with CLOCK_REALTIME.
+    let clock = if absolute {
+        clock
+    } else {
+        clock_id::CLOCK_MONOTONIC
+    };
+    let now = || gettime(clock).map(to_nanos);
+    let deadline = if absolute {
+        to_nanos(request)
+    } else {
+        now()? + to_nanos(request)
+    };
+    // This bring-up kernel has one task and no scheduler or timer interrupts.
+    while now()? < deadline {
+        core::hint::spin_loop();
+    }
+    Ok(())
+}

@@ -129,8 +129,11 @@ extern "C" fn main() -> i32 {
     if !test_unlink() {
         return 17;
     }
+    if !test_sleep() {
+        return 18;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs and unlink: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink and sleep: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -411,5 +414,30 @@ fn test_unlink() -> bool {
             && *__errno_location() == 16
             && close(init) == 0
             && close(root) == 0
+    }
+}
+
+fn test_sleep() -> bool {
+    let mut start = [0_i64; 2];
+    let mut end = [0_i64; 2];
+    let nanos = |[sec, ns]: [i64; 2]| sec * 1_000_000_000 + ns;
+    let delay = [0_i64, 2_000_000];
+    let invalid = [0_i64, 1_000_000_000];
+    // SAFETY: All pointers address live, correctly sized Linux timespec values.
+    unsafe {
+        if syscall(228, 1_u64, start.as_mut_ptr()) != 0
+            || syscall(35, delay.as_ptr(), 0_u64) != 0
+            || syscall(228, 1_u64, end.as_mut_ptr()) != 0
+            || nanos(end) - nanos(start) < delay[1]
+        {
+            return false;
+        }
+        let deadline = nanos(end) + delay[1];
+        let absolute = [deadline / 1_000_000_000, deadline % 1_000_000_000];
+        syscall(230, 1_u64, 1_u64, absolute.as_ptr(), 0_u64) == 0
+            && syscall(228, 1_u64, end.as_mut_ptr()) == 0
+            && nanos(end) >= deadline
+            && syscall(230, 0_u64, 0_u64, invalid.as_ptr(), 0_u64) == -1
+            && *__errno_location() == 22
     }
 }

@@ -28,10 +28,11 @@ exercises pathname Unix datagrams with bounded queues and nonblocking
 receives. It checks directory iteration and directory-relative file
 opens and metadata. Monotonic time uses the VM timestamp counter calibrated
 with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
-both clocks and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
+both clocks, relative and absolute timer waits, and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
 Unix stream socket pairs support bounded byte queues, descriptor flags, and
 peer close. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
+Timer waits spin on the calibrated counter in this single-task VM path.
 PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.
