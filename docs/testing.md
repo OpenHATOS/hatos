@@ -52,6 +52,10 @@ boots without a drive and without a root selector with serial disabled. In
 those cases the test powers off through the framebuffer console on `tty1`
 using the virtual USB keyboard.
 
+The host preflight tests accept a synthetic ELF64 header for the running
+architecture and reject an otherwise valid header for the other supported
+architecture. The SD-root smoke tests exercise the AArch64 boot path in QEMU.
+
 `just smoke-sdroot-interchange` writes two files while booted under
 Linux. The host builds two committed journal transactions and revokes one
 of their writes. The smoke verifies that rebuilding for Rust preserved the
@@ -265,6 +269,12 @@ with rationale in [`.gitleaks.toml`](../.gitleaks.toml) (`crates/hatos-russh/`
 upstream test keys, `docs/superpowers/plans/2026-12-04-rust-kernel-storage-1-blockdev-vfs.md`
 `hatos.disposable_vm=1` cmdline token, and generated `build/`/`target/`
 directories). Run `just secrets` locally when `gitleaks` is installed.
+
+The non-required `TruffleHog` workflow (`.github/workflows/trufflehog.yml`) runs
+`trufflehog` (`v3.100.1`, SHA256-verified CLI binary under a maintainer-approved
+CI-only AGPL-3.0 tool exception — not linked into or shipped with HATOS) with
+`--results=verified --fail --no-update` on PR commit ranges (`pull_request`) and
+full git history (`push` to `main`, weekly schedule, and `workflow_dispatch`).
 
 Automated dependency and GitHub Actions updates are managed by Renovate
 (`renovate.json`: `config:recommended`, 3-day `minimumReleaseAge`, squash

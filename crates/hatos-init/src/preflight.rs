@@ -10,6 +10,16 @@ use std::{
 
 use hatos_service::Unit;
 
+const X86_64_ELF_MACHINE: u16 = 62;
+const AARCH64_ELF_MACHINE: u16 = 183;
+const NATIVE_ELF_MACHINE: Option<u16> = if cfg!(target_arch = "aarch64") {
+    Some(AARCH64_ELF_MACHINE)
+} else if cfg!(target_arch = "x86_64") {
+    Some(X86_64_ELF_MACHINE)
+} else {
+    None
+};
+
 fn invalid(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
 }
@@ -103,13 +113,13 @@ fn loadable(file: &File, len: u64) -> io::Result<()> {
     file.read_exact_at(&mut header, 0)?;
     if header[..7] != *b"\x7fELF\x02\x01\x01"
         || !matches!(le16(&header, 16), 2 | 3)
-        || le16(&header, 18) != 183
+        || Some(le16(&header, 18)) != NATIVE_ELF_MACHINE
         || le32(&header, 20) != 1
         || le16(&header, 52) != 64
         || le16(&header, 54) != 56
     {
         return Err(invalid(
-            "expected a static little-endian AArch64 ELF64 executable",
+            "expected a static little-endian ELF64 executable for the running architecture",
         ));
     }
     let entry = le64(&header, 24);
@@ -244,7 +254,7 @@ mod tests {
         let mut bytes = [0; 128];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         bytes[16] = 2;
-        bytes[18] = 183;
+        bytes[18..20].copy_from_slice(&NATIVE_ELF_MACHINE.unwrap().to_le_bytes());
         bytes[20] = 1;
         bytes[24..32].copy_from_slice(&0x1040u64.to_le_bytes());
         bytes[32] = 64;
@@ -325,7 +335,17 @@ mod tests {
     fn malformed_elf_and_dynamic_interpreter_are_refused() {
         let dir = fixture();
         let path = dir.path().join("bin/hatos-console");
-        for (offset, value) in [(18, 62), (64, 3), (24, 0x80), (96, 129), (112, 3)] {
+        let foreign_machine = if NATIVE_ELF_MACHINE == Some(X86_64_ELF_MACHINE) {
+            AARCH64_ELF_MACHINE
+        } else {
+            X86_64_ELF_MACHINE
+        };
+        let mut bytes = elf();
+        bytes[18..20].copy_from_slice(&foreign_machine.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(check(dir.path(), "console.target").is_err());
+
+        for (offset, value) in [(64, 3), (24, 0x80), (96, 129), (112, 3)] {
             let mut bytes = elf();
             bytes[offset] = value;
             fs::write(&path, bytes).unwrap();

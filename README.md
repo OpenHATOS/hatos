@@ -155,6 +155,8 @@ The SD system and its recovery console include `/bin/sync`. See the
 `just smoke-sdroot-faults` exercises filesystem refusal and repair on a disposable image.
 `just smoke-sdroot-preflight` checks recovery with incomplete or invalid SD roots,
 including Linux framebuffer recovery with a USB keyboard.
+Root preflight checks static ELF64 executables against the running architecture
+on AArch64 and x86-64.
 `just smoke-sdroot-degraded-gui` opens the graphical Console and powers off with the data partition unavailable.
 
 `just smoke-x86-rust-uefi` boots the experimental x86-64 Rust kernel in a
@@ -489,7 +491,9 @@ with the same licence allow-list alongside `cargo-audit`, `OSV-Scanner`,
 `Grype` vulnerability checks, Syft SPDX SBOM generation, StepSecurity
 Harden-Runner (`audit` mode on Linux CI runners), SLSA build provenance
 attestations for imager release artifacts (`gh attestation verify <artifact> --repo OpenHATOS/hatos`),
-GitHub secret scanning with push protection enabled in repository settings, and
+GitHub secret scanning with push protection enabled in repository settings,
+Gitleaks and TruffleHog (`--results=verified`, CI-only AGPL-3.0 tool exception)
+secret scans, and
 automated Cargo and GitHub Actions updates via Renovate (`renovate.json`) and
 Dependabot security updates.
 
