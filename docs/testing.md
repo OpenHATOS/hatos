@@ -265,6 +265,12 @@ upstream test keys, `docs/superpowers/plans/2026-12-04-rust-kernel-storage-1-blo
 `hatos.disposable_vm=1` cmdline token, and generated `build/`/`target/`
 directories). Run `just secrets` locally when `gitleaks` is installed.
 
+The non-required `TruffleHog` workflow (`.github/workflows/trufflehog.yml`) runs
+`trufflehog` (`v3.100.1`, SHA256-verified CLI binary under a maintainer-approved
+CI-only AGPL-3.0 tool exception — not linked into or shipped with HATOS) with
+`--results=verified --fail --no-update` on PR commit ranges (`pull_request`) and
+full git history (`push` to `main`, weekly schedule, and `workflow_dispatch`).
+
 Automated dependency and GitHub Actions updates are managed by Renovate
 (`renovate.json`: `config:recommended`, 3-day `minimumReleaseAge`, squash
 auto-merge for `minor`, `patch`, `pin`, and `digest` updates) alongside GitHub
