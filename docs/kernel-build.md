@@ -65,7 +65,9 @@ The kernel now runs this child context with its supplied stack and a separate
 descriptor table and working directory. It suspends the parent until child exit and reports exit
 status through `wait4`, including process-group selection. Child exec loads a static ELF and passes argv and envp. A successful exec gives the child private backing pages and releases PID 1.
 The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
-and exit. Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
+and exit. Each task has its own program break in the top portion of the user address range.
+The smoke checks heap release and reuse, and vectored pipe writes.
+Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
 [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 
 ## Linux fallback inputs and generated outputs

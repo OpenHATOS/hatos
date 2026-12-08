@@ -9,6 +9,7 @@ use kernel_core::{abi::errno, elf::ElfImage};
 
 pub(super) const USER_BASE: usize = 0x4000_0000;
 const USER_SIZE: usize = 16 * 1024 * 1024;
+const BRK_BASE: usize = 12 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
 const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
@@ -38,6 +39,7 @@ pub(super) struct Entry {
 static mut RIGHTS: [u64; PAGE_COUNT] = [0; PAGE_COUNT];
 static mut USER_PAGES: *mut u64 = core::ptr::null_mut();
 static mut NEXT_MAPPING: usize = 0;
+static mut PROGRAM_BREAK: usize = BRK_BASE;
 static mut CLEAR_CHILD_TID: u64 = 0;
 
 pub(super) fn load(elf: &[u8]) -> Entry {
@@ -49,7 +51,7 @@ pub(super) fn load(elf: &[u8]) -> Entry {
 fn validate_image(elf: &[u8]) -> Result<ElfImage, i64> {
     let image = kernel_core::elf::parse_for_machine(elf, kernel_core::elf::Machine::X86_64)
         .map_err(|_| -errno::ENOEXEC)?;
-    let end = (USER_BASE + USER_SIZE - STACK_SIZE) as u64;
+    let end = (USER_BASE + BRK_BASE) as u64;
     if image.phdr_vaddr < USER_BASE as u64
         || image.highest_vaddr >= end
         || image
@@ -128,6 +130,7 @@ fn install_image(elf: &[u8], image: &ElfImage) {
         let end = usize::try_from(image.highest_vaddr)
             .unwrap_or_else(|_| fail("ELF address exceeds native pointer width"));
         NEXT_MAPPING = (end - USER_BASE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+        PROGRAM_BREAK = BRK_BASE;
     }
 }
 
@@ -361,6 +364,7 @@ struct Image {
     memory: Option<Vec<u8>>,
     rights: Vec<u64>,
     next_mapping: usize,
+    program_break: usize,
 }
 
 struct Task {
@@ -410,6 +414,7 @@ fn new_image() -> Result<Image, i64> {
         memory: Some(memory),
         rights,
         next_mapping: 0,
+        program_break: BRK_BASE,
     })
 }
 
@@ -424,6 +429,7 @@ fn exchange_image(image: &mut Image) {
             PAGE_COUNT,
         );
         core::ptr::swap(addr_of_mut!(NEXT_MAPPING), &raw mut image.next_mapping);
+        core::ptr::swap(addr_of_mut!(PROGRAM_BREAK), &raw mut image.program_break);
     }
     refresh_user_pages();
 }
@@ -858,10 +864,7 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     // to the unused span before the stack and syscalls run on only one CPU.
     unsafe {
         let start = NEXT_MAPPING;
-        let Some(end) = start
-            .checked_add(size)
-            .filter(|end| *end <= USER_SIZE - STACK_SIZE)
-        else {
+        let Some(end) = start.checked_add(size).filter(|end| *end <= BRK_BASE) else {
             return -12;
         };
         let backing = active_backing();
@@ -878,6 +881,43 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
         NEXT_MAPPING = end;
         i64::try_from(USER_BASE + start)
             .unwrap_or_else(|_| fail("mapping exceeds signed address limit"))
+    }
+}
+
+fn brk(address: u64) -> i64 {
+    // SAFETY: Only the current task's memory and page tables are active.
+    unsafe {
+        let current = PROGRAM_BREAK;
+        let Some(next) = usize::try_from(address)
+            .ok()
+            .and_then(|address| address.checked_sub(USER_BASE))
+            .filter(|next| (BRK_BASE..=USER_SIZE - STACK_SIZE).contains(next))
+        else {
+            return i64::try_from(USER_BASE + current).unwrap_or(-errno::EOVERFLOW);
+        };
+        let old_page = current.div_ceil(PAGE_SIZE);
+        let new_page = next.div_ceil(PAGE_SIZE);
+        let backing = active_backing();
+        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+        for page in old_page.min(new_page)..old_page.max(new_page) {
+            let offset = page * PAGE_SIZE;
+            let flags = if next > current {
+                PRESENT | USER_ACCESS | WRITE | NX
+            } else {
+                0
+            };
+            let entry = if flags == 0 {
+                0
+            } else {
+                backing.add(offset).write_bytes(0, PAGE_SIZE);
+                backing.add(offset) as u64 | flags
+            };
+            rights.add(page).write(flags);
+            USER_PAGES.add(page).write(entry);
+            asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+        }
+        PROGRAM_BREAK = next;
+        i64::try_from(address).unwrap_or(-errno::EOVERFLOW)
     }
 }
 
@@ -980,6 +1020,58 @@ fn write_file(fd: u64, address: u64, length: u64) -> i64 {
         unsafe { core::slice::from_raw_parts(data, length) }
     };
     super::fs::write(fd, input)
+}
+
+fn writev(fd: u64, address: u64, count: u64) -> i64 {
+    const IOV_MAX: u64 = 1024;
+    if count > IOV_MAX {
+        return -errno::EINVAL;
+    }
+    let count = usize::try_from(count).unwrap_or(0);
+    if count == 0 {
+        return super::fs::write(fd, &[]);
+    }
+    let vector_bytes = size_of::<[u64; 2]>();
+    let Some(vectors) = user_buffer(address, count * vector_bytes, false) else {
+        return -errno::EFAULT;
+    };
+    let mut total = 0_usize;
+    // SAFETY: The validated iovec table remains unchanged during dispatch.
+    let vector = |index: usize| unsafe {
+        vectors
+            .add(index * vector_bytes)
+            .cast::<[u64; 2]>()
+            .read_unaligned()
+    };
+    for index in 0..count {
+        let [base, size] = vector(index);
+        let Ok(size) = usize::try_from(size) else {
+            return -errno::EINVAL;
+        };
+        if size != 0 && user_buffer(base, size, false).is_none() {
+            return -errno::EFAULT;
+        }
+        let Some(next) = total.checked_add(size).filter(|size| *size <= USER_SIZE) else {
+            return -errno::EINVAL;
+        };
+        total = next;
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(total).is_err() {
+        return -errno::ENOMEM;
+    }
+    for index in 0..count {
+        let [base, size] = vector(index);
+        if size != 0 {
+            let size = usize::try_from(size).unwrap_or(0);
+            let Some(input) = user_buffer(base, size, false) else {
+                return -errno::EFAULT;
+            };
+            // SAFETY: The checked iovec range is readable for size bytes.
+            bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(input, size) });
+        }
+    }
+    super::fs::write(fd, &bytes)
 }
 
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
@@ -1363,6 +1455,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
         9 => mmap(&args),
+        12 => brk(args[0]),
+        20 => writev(args[0], args[1], args[2]),
         33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => i64::from(current_pid()),
         56 => clone_child(frame),

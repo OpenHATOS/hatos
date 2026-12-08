@@ -177,8 +177,11 @@ extern "C" fn main(
     if !test_console_devices() {
         return 24;
     }
+    if !test_heap_and_writev() {
+        return 25;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork and exec: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk and writev: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -711,5 +714,44 @@ fn test_console_devices() -> bool {
             && write(console, b"serial tty: PASS\n".as_ptr(), 17) == 17
             && close(console) == 0
             && close(null) == 0
+    }
+}
+
+fn test_heap_and_writev() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut output = [0_u8; 2];
+    #[repr(C)]
+    struct IoVec {
+        base: *const u8,
+        len: usize,
+    }
+    let vectors = [
+        IoVec {
+            base: b"a".as_ptr(),
+            len: 1,
+        },
+        IoVec {
+            base: b"b".as_ptr(),
+            len: 1,
+        },
+    ];
+    // SAFETY: The kernel checks the requested heap range and all buffers live through I/O.
+    unsafe {
+        let base = syscall(12, 0_u64);
+        if base <= 0 || syscall(12, base + 4096) != base + 4096 {
+            return false;
+        }
+        let heap = ptr::with_exposed_provenance_mut::<u8>(usize::try_from(base).unwrap_or(0));
+        heap.write_volatile(0x55);
+        syscall(12, base) == base
+            && syscall(12, base + 4096) == base + 4096
+            && heap.read_volatile() == 0
+            && syscall(12, base) == base
+            && syscall(22, fds.as_mut_ptr()) == 0
+            && syscall(20, fds[1], vectors.as_ptr(), vectors.len()) == 2
+            && read(fds[0], output.as_mut_ptr(), output.len()) == 2
+            && &output == b"ab"
+            && close(fds[0]) == 0
+            && close(fds[1]) == 0
     }
 }
