@@ -350,6 +350,7 @@ const _: () = assert!(size_of::<SyscallFrame>() == 128);
 #[derive(Clone, Copy)]
 struct Identity {
     pid: i32,
+    parent: i32,
     group: i32,
 }
 
@@ -379,7 +380,11 @@ struct Task {
     image: Image,
 }
 
-static mut ACTIVE: Identity = Identity { pid: 1, group: 1 };
+static mut ACTIVE: Identity = Identity {
+    pid: 1,
+    parent: 0,
+    group: 1,
+};
 static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
 static mut FRAMEBUFFER_MAPPING: Option<super::gop::Mapping> = None;
 static mut VFORK_PARENT: Option<Context> = None;
@@ -590,25 +595,30 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU.
     unsafe {
-        if current_pid() != 1
-            || (*addr_of_mut!(RUNNABLE)).len()
-                + (*addr_of_mut!(EXITED_CHILDREN)).iter().flatten().count()
-                >= 16
-        {
+        let children = (*addr_of_mut!(RUNNABLE))
+            .iter()
+            .filter(|task| task.context.id.pid != 1)
+            .count()
+            + (*addr_of_mut!(EXITED_CHILDREN)).iter().flatten().count()
+            + usize::from(ACTIVE.pid != 1);
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() || children >= 16 {
             return -errno::EAGAIN;
         }
         let Some(next) = NEXT_PID.checked_add(1) else {
             return -errno::EAGAIN;
         };
-        if let Err(error) = super::fs::begin_child(1) {
+        let previous = ACTIVE;
+        if let Err(error) = super::fs::begin_child(previous.pid) {
             return error;
         }
         VFORK_PARENT = Some(save_context(frame, i64::from(NEXT_PID)));
         ACTIVE = Identity {
             pid: NEXT_PID,
-            group: 1,
+            parent: previous.pid,
+            group: previous.group,
         };
         NEXT_PID = next;
+        POLL_DEADLINE = None;
         CLEAR_CHILD_TID = 0;
     }
     frame.stack = stack;
@@ -716,7 +726,19 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
     }
     // SAFETY: Only the synchronous dispatcher manages task state.
     unsafe {
-        let slot = (*addr_of_mut!(EXITED_CHILDREN))
+        let exiting = ACTIVE.pid;
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            if task.context.id.parent == exiting {
+                task.context.id.parent = 1;
+            }
+        }
+        let exited = &mut *addr_of_mut!(EXITED_CHILDREN);
+        for child in exited.iter_mut().flatten() {
+            if child.id.parent == exiting {
+                child.id.parent = 1;
+            }
+        }
+        let slot = exited
             .iter_mut()
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fail("child exit slot was not reserved"));
@@ -737,10 +759,13 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
     }
 }
 
-fn matches_child(pid: i32, id: Identity) -> bool {
+fn matches_child(caller: Identity, pid: i32, id: Identity) -> bool {
+    if id.parent != caller.pid {
+        return false;
+    }
     match pid {
         -1 => true,
-        0 => id.group == 1,
+        0 => id.group == caller.group,
         1.. => id.pid == pid,
         _ => pid.checked_neg() == Some(id.group),
     }
@@ -754,20 +779,20 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
     if flags & u64::from(u32::MAX) & !WAIT_FLAGS != 0 {
         return -errno::EINVAL;
     }
-    if current_pid() != 1 || flags & 0xc000_0000 == 0x8000_0000 {
+    if flags & 0xc000_0000 == 0x8000_0000 {
         return -errno::ECHILD;
     }
     // SAFETY: Only the synchronous dispatcher accesses this child table.
-    let exited = unsafe { &mut *addr_of_mut!(EXITED_CHILDREN) };
+    let (caller, exited) = unsafe { (ACTIVE, &mut *addr_of_mut!(EXITED_CHILDREN)) };
     let Some(slot) = exited
         .iter_mut()
-        .find(|slot| slot.is_some_and(|child| matches_child(pid, child.id)))
+        .find(|slot| slot.is_some_and(|child| matches_child(caller, pid, child.id)))
     else {
         // SAFETY: The run queue belongs to this synchronous dispatcher.
         if !unsafe {
             (*addr_of_mut!(RUNNABLE))
                 .iter()
-                .any(|task| matches_child(pid, task.context.id))
+                .any(|task| matches_child(caller, pid, task.context.id))
         } {
             return -errno::ECHILD;
         }
@@ -1846,6 +1871,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         20 => writev(args[0], args[1], args[2]),
         33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => i64::from(current_pid()),
+        // SAFETY: Parent identity changes only at a syscall boundary.
+        110 => i64::from(unsafe { ACTIVE.parent }),
         56 => clone_child(frame),
         59 => exec_child(frame).unwrap_or_else(|error| error),
         61 => wait_child(frame),

@@ -86,7 +86,8 @@ The kernel now runs this child context with its supplied stack and a separate
 descriptor table and working directory. It suspends the parent until child exit and reports exit
 status through `wait4`, including process-group selection. Child exec loads a static ELF and passes argv and envp. A successful exec gives the child private backing pages and releases PID 1.
 The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
-and exit. Each task has its own program break in the top portion of the user address range.
+and exit. Services can spawn and reap their own children. Exiting tasks leave
+orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe writes.
 Poll checks descriptor readiness and uses cooperative rescheduling while waiting.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.

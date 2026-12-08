@@ -45,6 +45,7 @@ extern "C" fn main(
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
                 && core::ffi::CStr::from_ptr(*env) == c"HATOS_EXEC=1"
                 && syscall(24) == 0
+                && test_grandchild()
                 && syscall(72, 42_i32, 1_u64) == -1
                 && *__errno_location() == 9
             {
@@ -196,7 +197,7 @@ extern "C" fn main(
         return 30;
     }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll and random: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random and child ownership: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -965,5 +966,36 @@ fn test_random() -> bool {
             && *__errno_location() == 22
             && syscall(318, 0_u64, 1_u64, 0_u64) == -1
             && *__errno_location() == 14
+    }
+}
+
+extern "C" fn grandchild(argument: *mut u8) -> i32 {
+    // SAFETY: The argument points to the caller's live PID in the shared vfork image.
+    let parent = unsafe { argument.cast::<i32>().read() };
+    // SAFETY: getppid takes no arguments.
+    if unsafe { syscall(110) } == i64::from(parent) {
+        41
+    } else {
+        1
+    }
+}
+
+fn test_grandchild() -> bool {
+    let mut stack = [0_u8; 16 * 1024];
+    let mut status = 0_i32;
+    // SAFETY: The caller's stack, argument and wait status remain live through vfork and wait.
+    unsafe {
+        let mut parent = getpid();
+        let pid = clone(
+            grandchild,
+            stack.as_mut_ptr().add(stack.len()),
+            0x4111,
+            (&raw mut parent).cast(),
+        );
+        pid > parent
+            && syscall(61, -1_i32, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 41 << 8
+            && syscall(61, -1_i32, &raw mut status, 1_u64, 0_u64) == -1
+            && *__errno_location() == 10
     }
 }
