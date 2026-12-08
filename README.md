@@ -135,6 +135,7 @@ just boot           # Start headless QEMU from the existing SD image
 just check          # Check userspace, Rust kernel, dependency licences, and Python UI comparison tests
 just check-licenses # Check dependency licence policy and fixtures
 just audit          # Audit userspace, kernel, and bootcode lockfiles with cargo-audit (RustSec)
+just lint-workflows # Lint GitHub Actions workflows with zizmor
 just smoke          # Verify headless Rust kernel boot (PID 1, 4 CPUs, shell, silent unimplemented-syscall ENOSYS)
 ```
 
