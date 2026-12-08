@@ -191,10 +191,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::GETEGID => i64::from(sched::current_cred().egid),
         nr::SETUID => sys_setuid(args[0]),
         nr::SETGID => sys_setgid(args[0]),
+        nr::SETREUID => sys_setreuid(args[0], args[1]),
+        nr::SETREGID => sys_setregid(args[0], args[1]),
         nr::SETRESUID => sys_setresuid(args[0], args[1], args[2]),
         nr::SETRESGID => sys_setresgid(args[0], args[1], args[2]),
         nr::GETRESUID => sys_getresuid(args[0], args[1], args[2]),
         nr::GETRESGID => sys_getresgid(args[0], args[1], args[2]),
+        nr::SETFSUID => sys_setfsuid(args[0]),
+        nr::SETFSGID => sys_setfsgid(args[0]),
+        nr::GETGROUPS => sys_getgroups(args[0], args[1]),
+        nr::SETGROUPS => sys_setgroups(args[0], args[1]),
         nr::EXIT => {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -628,19 +634,19 @@ fn sys_setgid(gid: u64) -> i64 {
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setresuid(ruid: u64, euid: u64, suid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setresuid(ruid as i32, euid as i32, suid as i32))
+    sched::update_current_cred(|c| c.setresuid(ruid as u32, euid as u32, suid as u32))
         .map_or_else(|e| e, |()| 0)
 }
 
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "Linux 32-bit signed IDs (-1 = unchanged)"
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
 )]
 fn sys_setresgid(rgid: u64, egid: u64, sgid: u64) -> i64 {
-    sched::update_current_cred(|c| c.setresgid(rgid as i32, egid as i32, sgid as i32))
+    sched::update_current_cred(|c| c.setresgid(rgid as u32, egid as u32, sgid as u32))
         .map_or_else(|e| e, |()| 0)
 }
 
@@ -666,6 +672,96 @@ fn sys_getresgid(rva: u64, eva: u64, sva: u64) -> i64 {
         }
     }
     0
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
+)]
+fn sys_setreuid(ruid: u64, euid: u64) -> i64 {
+    sched::update_current_cred(|c| c.setreuid(ruid as u32, euid as u32)).map_or_else(|e| e, |()| 0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned IDs (0xffff_ffff = unchanged)"
+)]
+fn sys_setregid(rgid: u64, egid: u64) -> i64 {
+    sched::update_current_cred(|c| c.setregid(rgid as u32, egid as u32)).map_or_else(|e| e, |()| 0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned fsuid"
+)]
+fn sys_setfsuid(fsuid: u64) -> i64 {
+    sched::update_current_cred_with(|c| Ok(c.setfsuid(fsuid as u32))).map_or_else(|e| e, i64::from)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux 32-bit unsigned fsgid"
+)]
+fn sys_setfsgid(fsgid: u64) -> i64 {
+    sched::update_current_cred_with(|c| Ok(c.setfsgid(fsgid as u32))).map_or_else(|e| e, i64::from)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Linux getgroups size argument is c_int"
+)]
+fn sys_getgroups(size: u64, list_va: u64) -> i64 {
+    let size_i32 = size as i32;
+    let Ok(size_usize) = usize::try_from(size_i32) else {
+        return -errno::EINVAL;
+    };
+    let cred = sched::current_cred();
+    let groups = cred.groups();
+    let count = groups.len();
+    if size_usize == 0 {
+        return i64::try_from(count).unwrap_or(i64::MAX);
+    }
+    if size_usize < count {
+        return -errno::EINVAL;
+    }
+    let mut bytes = [0u8; kernel_core::cred::NGROUPS_MAX * 4];
+    for (idx, gid) in groups.iter().enumerate() {
+        bytes[idx * 4..(idx + 1) * 4].copy_from_slice(&gid.to_le_bytes());
+    }
+    if let Err(e) = uaccess::copy_to_user(list_va, &bytes[..count * 4]) {
+        return e;
+    }
+    i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+fn sys_setgroups(size: u64, list_va: u64) -> i64 {
+    let cred = sched::current_cred();
+    if !cred.is_privileged(kernel_core::cred::CAP_SETGID) && cred.euid != 0 {
+        return -errno::EPERM;
+    }
+    let Ok(count) = usize::try_from(size) else {
+        return -errno::EINVAL;
+    };
+    if count > kernel_core::cred::NGROUPS_MAX {
+        return -errno::EINVAL;
+    }
+    let mut gids = [0u32; kernel_core::cred::NGROUPS_MAX];
+    if count > 0 {
+        let mut bytes = [0u8; kernel_core::cred::NGROUPS_MAX * 4];
+        if let Err(e) = uaccess::copy_from_user(&mut bytes[..count * 4], list_va) {
+            return e;
+        }
+        for (idx, slot) in gids[..count].iter_mut().enumerate() {
+            let chunk: [u8; 4] = [
+                bytes[idx * 4],
+                bytes[idx * 4 + 1],
+                bytes[idx * 4 + 2],
+                bytes[idx * 4 + 3],
+            ];
+            *slot = u32::from_le_bytes(chunk);
+        }
+    }
+    sched::update_current_cred(|c| c.setgroups(&gids[..count])).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_setpgid(target: u64, group: u64) -> i64 {
