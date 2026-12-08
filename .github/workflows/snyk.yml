@@ -23,7 +23,7 @@ jobs:
         with:
           tool: just
       - name: Install Snyk CLI
-        run: npm install --global snyk@1.1309.1
+        run: npm install --global snyk@1.1309.1 # zizmor: ignore[adhoc-packages] -- pinned exact snyk CLI version; global npm CLI has no repo lockfile
       - name: Scan dependencies and code with Snyk
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}

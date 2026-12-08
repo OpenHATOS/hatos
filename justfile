@@ -124,6 +124,10 @@ audit:
     cargo audit --file kernel/Cargo.lock
     cargo audit --file bootcode/Cargo.lock
 
+# Lint GitHub Actions workflows for security issues with zizmor.
+lint-workflows:
+    zizmor --offline .github/workflows/
+
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
     bash scripts/snyk-scan.sh

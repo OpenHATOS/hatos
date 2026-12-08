@@ -200,6 +200,13 @@ pushes to `main`, and weekly schedules. Transitive `unmaintained` and
 remain warning-only in `cargo-audit` output while upstream UI/graphics crates
 pin them.
 
+Run `just lint-workflows` to run `zizmor --offline .github/workflows/` against
+the GitHub Actions workflows. The non-required `Zizmor` workflow
+(`.github/workflows/zizmor.yml`) runs the same check on pull requests and pushes
+to `main`. The pinned global CLI install (`npm install --global snyk@1.1309.1`)
+in `.github/workflows/snyk.yml` carries an inline `zizmor: ignore[adhoc-packages]`
+comment because the global npm CLI has no repository lockfile.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
