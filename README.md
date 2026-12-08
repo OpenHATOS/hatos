@@ -479,7 +479,9 @@ with the same licence allow-list alongside `cargo-audit`, `OSV-Scanner`,
 `Grype` vulnerability checks, Syft SPDX SBOM generation, StepSecurity
 Harden-Runner (`audit` mode on Linux CI runners), SLSA build provenance
 attestations for imager release artifacts (`gh attestation verify <artifact> --repo OpenHATOS/hatos`),
-and GitHub secret scanning with push protection enabled in repository settings.
+GitHub secret scanning with push protection enabled in repository settings, and
+automated Cargo and GitHub Actions updates via Renovate (`renovate.json`) and
+Dependabot security updates.
 
 Userspace programs are separate ELF files in the guest initramfs; they are not
 linked into the kernel. The image installs all three licence texts under
