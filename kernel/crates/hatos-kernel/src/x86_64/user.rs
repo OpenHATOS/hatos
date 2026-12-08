@@ -5,7 +5,10 @@ use core::{
     arch::{asm, naked_asm},
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
-use kernel_core::{abi::errno, elf::ElfImage};
+use kernel_core::{
+    abi::{CMsgHdr, IoVec, MsgHdr, errno, sock},
+    elf::ElfImage,
+};
 
 pub(super) const USER_BASE: usize = 0x4000_0000;
 pub(super) const USER_SIZE: usize = 64 * 1024 * 1024;
@@ -1529,6 +1532,160 @@ fn socket_credentials() -> kernel_core::abi::UCred {
     }
 }
 
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_RIGHTS: usize = 253;
+type UserBuffers = Vec<(*mut u8, usize)>;
+
+fn message_vectors(message: &MsgHdr, writable: bool) -> Result<(UserBuffers, usize), i64> {
+    let count = usize::try_from(message.msg_iovlen).map_err(|_| -errno::EINVAL)?;
+    if count > 1024 {
+        return Err(-errno::EINVAL);
+    }
+    let mut buffers = Vec::new();
+    if count == 0 {
+        return Ok((buffers, 0));
+    }
+    let entry = size_of::<IoVec>();
+    let vectors = user_buffer(message.msg_iov, count * entry, false).ok_or(-errno::EFAULT)?;
+    let mut total = 0_usize;
+    for index in 0..count {
+        // SAFETY: The entire packed user iovec array was validated.
+        let vector = unsafe { vectors.add(index * entry).cast::<IoVec>().read_unaligned() };
+        let length = usize::try_from(vector.len).map_err(|_| -errno::EINVAL)?;
+        if length != 0 {
+            let pointer = user_buffer(vector.base, length, writable).ok_or(-errno::EFAULT)?;
+            buffers.push((pointer, length));
+            total = total.checked_add(length).ok_or(-errno::EINVAL)?;
+        }
+    }
+    Ok((buffers, total.min(MAX_MESSAGE_BYTES)))
+}
+
+fn message_rights(message: &MsgHdr) -> Result<Vec<i32>, i64> {
+    let mut descriptors = Vec::new();
+    let length = usize::try_from(message.msg_controllen).map_err(|_| -errno::EINVAL)?;
+    if length == 0 {
+        return Ok(descriptors);
+    }
+    if !(size_of::<CMsgHdr>()..=4096).contains(&length) {
+        return Err(-errno::EINVAL);
+    }
+    let input = user_buffer(message.msg_control, length, false).ok_or(-errno::EFAULT)?;
+    let mut offset = 0;
+    let header = size_of::<CMsgHdr>();
+    while length - offset >= header {
+        // SAFETY: The remaining validated input covers a control header.
+        let record = unsafe { input.add(offset).cast::<CMsgHdr>().read_unaligned() };
+        let size = usize::try_from(record.cmsg_len).map_err(|_| -errno::EINVAL)?;
+        if size < header || size > length - offset || !(size - header).is_multiple_of(4) {
+            return Err(-errno::EINVAL);
+        }
+        if u64::try_from(record.cmsg_level) != Ok(sock::SOL_SOCKET)
+            || record.cmsg_type != sock::SCM_RIGHTS
+        {
+            return Err(-errno::EOPNOTSUPP);
+        }
+        for byte in (header..size).step_by(4) {
+            if descriptors.len() == MAX_RIGHTS {
+                return Err(-errno::EINVAL);
+            }
+            // SAFETY: The complete i32 falls within the validated control record.
+            descriptors.push(unsafe { input.add(offset + byte).cast::<i32>().read_unaligned() });
+        }
+        offset += size.next_multiple_of(8).min(length - offset);
+    }
+    Ok(descriptors)
+}
+
+fn send_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
+    if flags & !(sock::MSG_DONTWAIT | 0x4000) != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    let input = user_buffer(address, size_of::<MsgHdr>(), false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The user range holds the complete x86-64 message header.
+    let message = unsafe { input.cast::<MsgHdr>().read_unaligned() };
+    if message.msg_name != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    let descriptors = message_rights(&message)?;
+    let (vectors, length) = message_vectors(&message, false)?;
+    let mut bytes = Vec::with_capacity(length);
+    for (pointer, size) in vectors {
+        let count = size.min(length - bytes.len());
+        // SAFETY: Each iovec was validated for the full size.
+        bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(pointer, count) });
+    }
+    Ok(super::fs::sendmsg(fd, &bytes, &descriptors))
+}
+
+fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
+    if flags & !(sock::MSG_DONTWAIT | sock::MSG_CMSG_CLOEXEC) != 0 {
+        return Err(-errno::EOPNOTSUPP);
+    }
+    let header = user_buffer(address, size_of::<MsgHdr>(), true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The writable user range is also readable and holds the entire header.
+    let message = unsafe { header.cast::<MsgHdr>().read_unaligned() };
+    let (vectors, length) = message_vectors(&message, true)?;
+    let control_length = usize::try_from(message.msg_controllen).map_err(|_| -errno::EINVAL)?;
+    let control = if control_length == 0 {
+        core::ptr::null_mut()
+    } else {
+        user_buffer(message.msg_control, control_length, true).ok_or(-errno::EFAULT)?
+    };
+    let capacity = (control_length.saturating_sub(size_of::<CMsgHdr>()) / 4).min(MAX_RIGHTS);
+    let mut bytes = alloc::vec![0; length];
+    let (count, received, truncated) = super::fs::recvmsg(
+        fd,
+        &mut bytes,
+        capacity,
+        flags & sock::MSG_CMSG_CLOEXEC != 0,
+    )?;
+    let mut offset = 0;
+    for (pointer, size) in vectors {
+        let sent = size.min(count - offset);
+        // SAFETY: The kernel buffer and validated writable iovec cannot overlap.
+        unsafe { copy_nonoverlapping(bytes.as_ptr().add(offset), pointer, sent) };
+        offset += sent;
+    }
+    // SAFETY: The control and header output ranges were validated above. The
+    // recorded capacity bounds the number of installed descriptors.
+    unsafe {
+        let written = if received.is_empty() {
+            0
+        } else {
+            let header_len = size_of::<CMsgHdr>();
+            let payload_len = received.len() * size_of::<i32>();
+            let size = header_len + payload_len;
+            control.cast::<CMsgHdr>().write_unaligned(CMsgHdr {
+                cmsg_len: size as u64,
+                cmsg_level: 1,
+                cmsg_type: sock::SCM_RIGHTS,
+            });
+            copy_nonoverlapping(
+                received.as_ptr().cast::<u8>(),
+                control.add(header_len),
+                payload_len,
+            );
+            let aligned = size.next_multiple_of(8).min(control_length);
+            control.add(size).write_bytes(0, aligned - size);
+            aligned as u64
+        };
+        header
+            .add(core::mem::offset_of!(MsgHdr, msg_controllen))
+            .cast::<u64>()
+            .write_unaligned(written);
+        header
+            .add(core::mem::offset_of!(MsgHdr, msg_namelen))
+            .cast::<u32>()
+            .write_unaligned(0);
+        header
+            .add(core::mem::offset_of!(MsgHdr, msg_flags))
+            .cast::<i32>()
+            .write_unaligned(if truncated { 8 } else { 0 });
+    }
+    i64::try_from(count).map_err(|_| -errno::EOVERFLOW)
+}
+
 fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
     use kernel_core::abi::sock;
     let [fd, level, option, output, length, ..] = *args;
@@ -1860,6 +2017,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         41..=43 | 49 | 50 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
         45 => recvfrom(&args),
+        46 => send_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
+        47 => receive_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),
         293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
         53 => descriptor_pair(args[3], || {

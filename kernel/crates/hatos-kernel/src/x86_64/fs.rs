@@ -49,6 +49,12 @@ impl DatagramSocket {
 
 const STREAM_CAPACITY: usize = 64 * 1024;
 const PIPE_BUF: usize = 4096;
+const MAX_RIGHTS_MESSAGES: usize = 64;
+
+struct RightsMessage {
+    position: usize,
+    files: Vec<u64>,
+}
 
 const FD_LIMIT: u64 = 128;
 
@@ -81,6 +87,7 @@ enum File {
     Stream {
         peer: Option<u64>,
         peer_cred: Option<UCred>,
+        rights: VecDeque<RightsMessage>,
         incoming: VecDeque<u8>,
         flags: u32,
     },
@@ -649,6 +656,7 @@ impl Namespace {
             File::Stream {
                 peer: Some(client_id),
                 peer_cred: Some(credentials),
+                rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: open_flags::O_RDWR,
             },
@@ -658,6 +666,7 @@ impl Namespace {
             File::Stream {
                 peer: Some(pending_id),
                 peer_cred: Some(server_cred),
+                rights: VecDeque::new(),
                 incoming: VecDeque::new(),
                 flags: flags | open_flags::O_RDWR,
             },
@@ -849,21 +858,9 @@ impl Namespace {
                 *offset += count;
                 Ok(count)
             }
-            File::Stream { flags, .. }
-                if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY =>
-            {
-                Err(-errno::EBADF)
-            }
-            File::Stream { peer, incoming, .. } => {
-                if !output.is_empty() && incoming.is_empty() && peer.is_some() {
-                    return Err(-errno::EAGAIN);
-                }
-                let count = output.len().min(incoming.len());
-                for (slot, byte) in output.iter_mut().zip(incoming.drain(..count)) {
-                    *slot = byte;
-                }
-                Ok(count)
-            }
+            File::Stream { .. } => self
+                .receive_stream(fd, output, 0, false)
+                .map(|(count, _, _)| count),
             File::Console { access, .. } | File::Null { access }
                 if *access == open_flags::O_WRONLY =>
             {
@@ -894,6 +891,114 @@ impl Namespace {
                 }
             }
         }
+    }
+
+    fn receive_stream(
+        &mut self,
+        fd: u64,
+        output: &mut [u8],
+        capacity: usize,
+        close_on_exec: bool,
+    ) -> Result<(usize, Vec<i32>, bool), i64> {
+        let File::Stream {
+            peer,
+            incoming,
+            flags,
+            rights,
+            ..
+        } = self.file_mut(fd)?
+        else {
+            return Err(-errno::ENOTCONN);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        if !output.is_empty() && incoming.is_empty() && peer.is_some() {
+            return Err(-errno::EAGAIN);
+        }
+        let limit = rights.get(1).map_or(output.len(), |next| next.position);
+        let count = output.len().min(incoming.len()).min(limit);
+        for (slot, byte) in output.iter_mut().zip(incoming.drain(..count)) {
+            *slot = byte;
+        }
+        let delivered = if rights
+            .front()
+            .is_some_and(|message| message.position < count)
+        {
+            rights.pop_front()
+        } else {
+            None
+        };
+        for remaining in rights {
+            remaining.position -= count;
+        }
+        let mut descriptors = Vec::new();
+        let mut truncated = false;
+        if let Some(message) = delivered {
+            let mut discarded = Vec::new();
+            for id in message.files {
+                if descriptors.len() < capacity
+                    && let Ok(fd) = self.allocate_fd(0)
+                {
+                    self.descriptors.insert(
+                        fd,
+                        Descriptor {
+                            file: id,
+                            close_on_exec,
+                        },
+                    );
+                    descriptors.push(i32::try_from(fd).unwrap_or_default());
+                } else {
+                    truncated = true;
+                    discarded.push(id);
+                }
+            }
+            for id in discarded {
+                self.release_if_unused(id)?;
+            }
+        }
+        Ok((count, descriptors, truncated))
+    }
+
+    fn send_stream(&mut self, fd: u64, bytes: &[u8], descriptors: &[i32]) -> Result<usize, i64> {
+        let File::Stream { peer, flags, .. } = self.file(fd)? else {
+            return Err(-errno::ENOTCONN);
+        };
+        if flags & open_flags::O_ACCMODE != open_flags::O_RDWR {
+            return Err(-errno::ENOTSOCK);
+        }
+        if descriptors.is_empty() {
+            return self.write(fd, bytes);
+        }
+        if bytes.is_empty() {
+            return Err(-errno::EINVAL);
+        }
+        let peer = peer.ok_or(-errno::EPIPE)?;
+        let mut files = Vec::new();
+        for &fd in descriptors {
+            let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
+            let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+            if !matches!(self.files.get(&descriptor.file), Some(File::Regular { .. })) {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            files.push(descriptor.file);
+        }
+        let Some(File::Stream {
+            incoming, rights, ..
+        }) = self.files.get_mut(&peer)
+        else {
+            return Err(-errno::EPIPE);
+        };
+        let count = bytes.len().min(STREAM_CAPACITY - incoming.len());
+        if count == 0 || rights.len() == MAX_RIGHTS_MESSAGES {
+            return Err(-errno::EAGAIN);
+        }
+        rights.push_back(RightsMessage {
+            position: incoming.len(),
+            files,
+        });
+        incoming.extend(&bytes[..count]);
+        Ok(count)
     }
 
     fn getdents64(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
@@ -1017,6 +1122,10 @@ impl Namespace {
 
     fn close(&mut self, fd: u64) -> Result<(), i64> {
         let descriptor = self.descriptors.remove(&fd).ok_or(-errno::EBADF)?;
+        self.release_if_unused(descriptor.file)
+    }
+
+    fn release_if_unused(&mut self, id: u64) -> Result<(), i64> {
         if self
             .descriptors
             .values()
@@ -1025,11 +1134,20 @@ impl Namespace {
                     .values()
                     .flat_map(|files| files.descriptors.values()),
             )
-            .any(|other| other.file == descriptor.file)
+            .any(|descriptor| descriptor.file == id)
+            || self.files.values().any(|file| match file {
+                File::Stream { rights, .. } => {
+                    rights.iter().any(|message| message.files.contains(&id))
+                }
+                _ => false,
+            })
         {
             return Ok(());
         }
-        self.release_file(descriptor.file)
+        if self.files.contains_key(&id) {
+            self.release_file(id)?;
+        }
+        Ok(())
     }
 
     fn release_file(&mut self, id: u64) -> Result<(), i64> {
@@ -1057,6 +1175,11 @@ impl Namespace {
                     .release(*inode);
             }
             _ => {}
+        }
+        if let File::Stream { rights, .. } = &file {
+            for id in rights.iter().flat_map(|message| message.files.iter()) {
+                self.release_if_unused(*id)?;
+            }
         }
         if let File::Listener { pending, .. } = &file {
             for id in pending {
@@ -1628,6 +1751,28 @@ pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
     )
 }
 
+pub(super) fn sendmsg(fd: u64, bytes: &[u8], descriptors: &[i32]) -> i64 {
+    with_root(|ns| ns.send_stream(fd, bytes, descriptors)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn recvmsg(
+    fd: u64,
+    output: &mut [u8],
+    capacity: usize,
+    close_on_exec: bool,
+) -> Result<(usize, Vec<i32>, bool), i64> {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR)
+        {
+            return Err(-errno::ENOTSOCK);
+        }
+        ns.receive_stream(fd, output, capacity, close_on_exec)
+    })
+}
+
 pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
     with_root(|ns| match ns.file(fd) {
         Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
@@ -1698,6 +1843,7 @@ fn stream_pair(
                 File::Stream {
                     peer: Some(peer),
                     peer_cred,
+                    rights: VecDeque::new(),
                     incoming: VecDeque::new(),
                     flags: flags | access,
                 },

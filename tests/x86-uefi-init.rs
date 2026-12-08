@@ -213,8 +213,11 @@ extern "C" fn main(
             return 33;
         }
     }
+    if !test_socket_messages() {
+        return 34;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps and peer credentials: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials and SCM_RIGHTS: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -1059,5 +1062,58 @@ fn test_grandchild() -> bool {
             && status == 41 << 8
             && syscall(61, -1_i32, &raw mut status, 1_u64, 0_u64) == -1
             && *__errno_location() == 10
+    }
+}
+
+fn test_socket_messages() -> bool {
+    let mut pair = [-1_i32; 2];
+    let outgoing = [b"a".as_ptr().addr(), 1, b"b".as_ptr().addr(), 1];
+    let mut incoming = [0_u8; 2];
+    let mut elf = [0_u8; 4];
+    let mut received = [0_i32; 6];
+    // SAFETY: These arrays match x86-64 msghdr, iovec and ancillary layouts.
+    unsafe {
+        let fd = open(c"/exec-child".as_ptr(), 0);
+        if fd < 0 || syscall(53, 1_u64, 1_u64, 0_u64, pair.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let rights = [20_i32, 0, 1, 1, fd, 0];
+        let message = [
+            0,
+            0,
+            outgoing.as_ptr().addr(),
+            2,
+            rights.as_ptr().addr(),
+            24,
+            0,
+        ];
+        if syscall(46, pair[0], message.as_ptr(), 0x4040_u64) != 2 || close(fd) != 0 {
+            return false;
+        }
+        let vectors = [incoming.as_mut_ptr().addr(), incoming.len()];
+        let mut output = [
+            0,
+            0,
+            vectors.as_ptr().addr(),
+            1,
+            received.as_mut_ptr().addr(),
+            24,
+            0,
+        ];
+        if syscall(47, pair[1], output.as_mut_ptr(), 0x4000_0040_u64) != 2
+            || &incoming != b"ab"
+            || output[5] != 24
+            || output[6] != 0
+            || received[..4] != [20, 0, 1, 1]
+        {
+            return false;
+        }
+        let fd = received[4];
+        syscall(72, fd, 1_u64) == 1
+            && read(fd, elf.as_mut_ptr(), elf.len()) == 4
+            && &elf == b"\x7fELF"
+            && close(fd) == 0
+            && close(pair[0]) == 0
+            && close(pair[1]) == 0
     }
 }

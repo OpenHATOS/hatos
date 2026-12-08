@@ -46,7 +46,10 @@ Descriptor duplication shares the open file and its status flags. Each
 descriptor retains its own close-on-exec flag. Pathname Unix stream sockets
 support bind, listen, connect and accept with a bounded queue. Unnamed peers
 can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
-connect or listen and the guest’s current root-only UID and GID. An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
+connect or listen and the guest’s current root-only UID and GID. Connected Unix streams support vectored `sendmsg` and `recvmsg`.
+`SCM_RIGHTS` passes regular file descriptors and retains them until receipt
+or discard. Socket and other special descriptors are currently excluded.
+An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
 readiness events, level-triggered watches and one-shot rearming. The current
 implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
