@@ -135,8 +135,11 @@ extern "C" fn main() -> i32 {
     if !test_file_write() {
         return 19;
     }
+    if !test_pipe() {
+        return 20;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep and file writes: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes and pipes: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -477,5 +480,36 @@ fn test_file_write() -> bool {
             && read(fd, output.as_mut_ptr(), output.len()) == 3
             && &output[..3] == b"ok!"
             && close(fd) == 0
+    }
+}
+
+fn test_pipe() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut byte = [0_u8; 1];
+    // SAFETY: Both writable buffers match the syscall output sizes.
+    unsafe {
+        if syscall(22, fds.as_mut_ptr()) != 0
+            || close(fds[0]) != 0
+            || close(fds[1]) != 0
+            || syscall(293, fds.as_mut_ptr(), 0x80800_u64) != 0
+        {
+            return false;
+        }
+        let [reader, writer] = fds;
+        syscall(72, reader, 1_u64) == 1
+            && syscall(72, reader, 3_u64) == 2048
+            && syscall(72, writer, 3_u64) == 2049
+            && read(reader, byte.as_mut_ptr(), 1) == -1
+            && *__errno_location() == 11
+            && read(writer, byte.as_mut_ptr(), 1) == -1
+            && *__errno_location() == 9
+            && write(reader, b"x".as_ptr(), 1) == -1
+            && *__errno_location() == 9
+            && write(writer, b"x".as_ptr(), 1) == 1
+            && close(writer) == 0
+            && read(reader, byte.as_mut_ptr(), 1) == 1
+            && byte == [b'x']
+            && read(reader, byte.as_mut_ptr(), 1) == 0
+            && close(reader) == 0
     }
 }

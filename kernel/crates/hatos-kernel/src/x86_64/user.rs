@@ -525,11 +525,11 @@ fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
         .map_err(|_| -22)
 }
 
-fn socketpair(args: &[u64; 6]) -> i64 {
-    let Some(output) = user_buffer(args[3], size_of::<[i32; 2]>(), true) else {
+fn descriptor_pair(address: u64, allocate: impl FnOnce() -> Result<[i32; 2], i64>) -> i64 {
+    let Some(output) = user_buffer(address, size_of::<[i32; 2]>(), true) else {
         return -14;
     };
-    match super::fs::socketpair(args[0], args[1], args[2]) {
+    match allocate() {
         Ok(descriptors) => {
             // SAFETY: The validated output holds two Linux int descriptors.
             unsafe { output.cast::<[i32; 2]>().write_unaligned(descriptors) };
@@ -764,7 +764,9 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         41 => super::fs::socket(args[0], args[1], args[2]),
         44 => sendto(args),
         45 => recvfrom(args),
-        53 => socketpair(args),
+        22 => descriptor_pair(args[0], || super::fs::pipe(0)),
+        293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
+        53 => descriptor_pair(args[3], || super::fs::socketpair(args[0], args[1], args[2])),
         49 => unix_path(args[1], args[2])
             .map_or_else(|error| error, |path| super::fs::bind(args[0], &path)),
         72 => super::fs::fcntl(args[0], args[1], args[2]),
