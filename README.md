@@ -473,7 +473,8 @@ HATOS is licensed by component:
   at your option (`MIT OR Apache-2.0`).
 
 Dependency licences are checked against [`deny.toml`](deny.toml) by
-`just check-licenses`.
+`just check-licenses`, and pull requests also run `actions/dependency-review-action`
+with the same licence allow-list.
 
 Userspace programs are separate ELF files in the guest initramfs; they are not
 linked into the kernel. The image installs all three licence texts under
