@@ -179,6 +179,21 @@ mod tests {
         }
 
         #[test]
+        fn relative_and_absolute_motion_share_the_pointer_position() {
+            let mut state = State {
+                pointer: (20.0, 30.0),
+                ..State::default()
+            };
+            dispatch(&mut state, event(2, 0, -30), Duration::ZERO);
+            dispatch(&mut state, event(2, 1, 17), Duration::ZERO);
+            assert_eq!(state.pointer, (0.0, 47.0));
+            dispatch(&mut state, event(3, 0, 32767), Duration::ZERO);
+            assert_eq!(state.pointer, (1023.0, 47.0));
+            dispatch(&mut state, event(2, 1, 1000), Duration::ZERO);
+            assert_eq!(state.pointer, (1023.0, 767.0));
+        }
+
+        #[test]
         fn ctrl_alt_zoom_shortcuts_adjust_magnifier_and_suppress_release() {
             let mut state = State {
                 pointer: (512.0, 384.0),

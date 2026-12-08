@@ -150,7 +150,7 @@ fn input_minor(input: super::ps2::Input) -> u64 {
 
 fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
     match rdev {
-        0x0401 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
         0x0d40 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Keyboard)),
         0x0d41 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Pointer)),
         0x0d40 | 0x0d41 => Err(-errno::EACCES),
@@ -473,6 +473,7 @@ impl Namespace {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
+                volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
                 for (input, path) in [
                     (super::ps2::Input::Keyboard, "/input/event0"),

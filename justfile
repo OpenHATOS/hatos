@@ -327,6 +327,18 @@ check-kernel:
 smoke-x86-rust-uefi:
     python3 scripts/smoke-x86-rust-uefi.py
 
+# Build the x86-64 Rust UEFI kernel with the stock graphical guest payload.
+build-x86-rust-desktop:
+    bash scripts/build-x86-rust-desktop.sh
+
+# Open the stock x86-64 Rust desktop in QEMU.
+run-x86-rust-desktop: build-x86-rust-desktop
+    python3 scripts/hatos-x86-rust-desktop.py
+
+# Boot the x86-64 Rust desktop and verify Notes through mouse and keyboard input.
+smoke-x86-rust-desktop: build-x86-rust-desktop
+    python3 scripts/hatos-x86-rust-desktop.py --smoke
+
 # Build the ARM64 Rust kernel Image, embedded initramfs, and standalone QEMU DTB.
 build-rust-kernel:
     bash scripts/build-rust-kernel.sh

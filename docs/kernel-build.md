@@ -114,6 +114,18 @@ A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
 Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
 [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 
+### Run the stock Rust desktop
+
+`just run-x86-rust-desktop` builds the stock graphical payload and opens an
+OVMF QEMU window. `just smoke-x86-rust-desktop` boots the same image headlessly,
+clicks Notes with PS/2 input, types into its editor, and checks the resulting
+pixels. The build uses the same x86-64 musl guest payload as the Linux lane and
+reports the artifact directory under `build/x86-rust-desktop/`. It needs the
+Rust x86-64 musl and UEFI targets, OVMF, QEMU, dosfstools, mtools, and readelf.
+
+This Rust desktop smoke uses a RAM root and a single TCG vCPU. It does not
+require networking, SSH, a persistent disk, or physical hardware.
+
 ## Linux fallback inputs and generated outputs
 
 The Linux fallback build entry point is [scripts/build-qemu.sh](../scripts/build-qemu.sh),

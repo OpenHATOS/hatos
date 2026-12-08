@@ -106,6 +106,11 @@ peer addresses, verify directory iteration and descriptor-relative lookup and mo
 result to serial, and exit successfully. Each
 run keeps its own serial log under `build/x86-rust-kernel/`.
 
+`just smoke-x86-rust-desktop` verifies the stock graphical target under the
+x86-64 Rust kernel. It requires a visible launcher frame, opens Notes using the
+QEMU mouse, and verifies typed characters change the editor pixels. It keeps
+the serial log and three QEMU screenshots in its artifact directory.
+
 | Change | Required evidence to consider |
 | --- | --- |
 | Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
