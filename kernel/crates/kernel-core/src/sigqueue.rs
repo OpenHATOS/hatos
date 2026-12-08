@@ -226,6 +226,7 @@ const fn stop_continue_cancel_mask(sig: u32) -> u64 {
 pub struct SharedSignalQueue {
     pending_mask: u64,
     queue: SignalQueue,
+    sigchld_fallback: Option<SigInfo>,
 }
 
 impl Default for SharedSignalQueue {
@@ -241,6 +242,7 @@ impl SharedSignalQueue {
         Self {
             pending_mask: 0,
             queue: SignalQueue::new(),
+            sigchld_fallback: None,
         }
     }
 
@@ -260,16 +262,39 @@ impl SharedSignalQueue {
 
     /// Enqueue a best-effort process-directed signal (e.g., `SIGCHLD`).
     pub fn enqueue_best_effort(&mut self, info: SigInfo) {
+        let sigchld_bit = 1u64 << (signal::SIGCHLD - 1);
+        if info.si_signo == signal::SIGCHLD.cast_signed()
+            && (self.pending_mask & sigchld_bit) == 0
+            && self.queue.len() >= SIGNAL_QUEUE_CAPACITY
+        {
+            self.pending_mask |= sigchld_bit;
+            self.sigchld_fallback = Some(info);
+            return;
+        }
         self.queue.enqueue_best_effort(&mut self.pending_mask, info);
     }
 
     /// Dequeue the highest-priority pending signal matching `deliverable_mask`.
     pub fn dequeue(&mut self, deliverable_mask: u64) -> Option<SigInfo> {
+        let ready = self.pending_mask & deliverable_mask;
+        if ready == 0 {
+            return None;
+        }
+        let sig = ready.trailing_zeros() + 1;
+        if sig == signal::SIGCHLD
+            && let Some(fallback) = self.sigchld_fallback.take()
+        {
+            self.pending_mask &= !(1u64 << (signal::SIGCHLD - 1));
+            return Some(fallback);
+        }
         self.queue.dequeue(&mut self.pending_mask, deliverable_mask)
     }
 
     /// Cancel all pending bits and queued records matching `mask`.
     pub fn cancel_mask(&mut self, mask: u64) {
+        if (mask & (1u64 << (signal::SIGCHLD - 1))) != 0 {
+            self.sigchld_fallback = None;
+        }
         self.queue.cancel_mask(&mut self.pending_mask, mask);
     }
 }
@@ -473,5 +498,28 @@ mod tests {
         assert_eq!(got.si_uid, 1000);
         assert_eq!(got.si_value, 7);
         assert_eq!(shared.pending_mask(), 0);
+    }
+
+    #[test]
+    fn shared_signal_queue_preserves_sigchld_when_rt_queue_is_full() {
+        let mut shared = SharedSignalQueue::new();
+        let rt = signal::SIGRTMIN.cast_signed();
+        for i in 0..SIGNAL_QUEUE_CAPACITY {
+            shared
+                .enqueue(SigInfo::new(rt, signal::SI_QUEUE, 1, 0, i as u64))
+                .unwrap();
+        }
+        shared.enqueue_best_effort(SigInfo::child(signal::CLD_EXITED, 88, 1000, 7));
+        let chld_mask = 1u64 << (signal::SIGCHLD - 1);
+        assert_ne!(shared.pending_mask() & chld_mask, 0);
+
+        let got = shared.dequeue(chld_mask).unwrap();
+        assert_eq!(got.si_signo, signal::SIGCHLD.cast_signed());
+        assert_eq!(got.si_code, signal::CLD_EXITED);
+        assert_eq!(got.si_pid, 88);
+        assert_eq!(got.si_uid, 1000);
+        assert_eq!(got.si_value, 7);
+        assert_eq!(shared.pending_mask() & chld_mask, 0);
+        assert_ne!(shared.pending_mask(), 0);
     }
 }

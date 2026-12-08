@@ -1112,15 +1112,22 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
     }
     let caller = current_pid();
     let mut sched = SCHEDULER.lock();
-    let caller_cred = sched
-        .tasks
-        .get(&caller)
-        .map_or_else(kernel_core::cred::Credentials::root, |t| t.cred);
+    let (caller_cred, caller_tgid) = sched.tasks.get(&caller).map_or_else(
+        || (kernel_core::cred::Credentials::root(), caller),
+        |t| (t.cred, t.tgid),
+    );
     let mut matched = false;
     let mut permitted = false;
-    let mut wake_list = Vec::new();
+    let mut targeted_tgids = Vec::new();
+    let info = SigInfo::new(
+        sig.cast_signed(),
+        signal::SI_USER,
+        caller_tgid.cast_signed(),
+        caller_cred.uid,
+        0,
+    );
     for task in sched.tasks.values_mut() {
-        if matches!(task.state, TaskState::Zombie(_)) {
+        if matches!(task.state, TaskState::Zombie(_) | TaskState::Dead) {
             continue;
         }
         let hit = if target > 0 {
@@ -1136,44 +1143,20 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
                 continue;
             }
             permitted = true;
-            if sig > 0 && task.pid != 1 {
-                let info = SigInfo::new(
-                    sig.cast_signed(),
-                    signal::SI_USER,
-                    caller.cast_signed(),
-                    caller_cred.euid,
-                    0,
-                );
-                task.sig_queue
-                    .enqueue_best_effort(&mut task.pending_signals, info);
-                if sig == signal::SIGCONT {
-                    task.shared_signals
-                        .lock()
-                        .cancel_mask(jobctl::STOP_SIGNAL_MASK);
-                } else if jobctl::is_stop_signal(sig) {
-                    task.shared_signals
-                        .lock()
-                        .cancel_mask(1u64 << (signal::SIGCONT - 1));
-                }
-                let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
-                if matches!(task.state, TaskState::Sleeping(_))
-                    || (wake_for_sig && matches!(task.state, TaskState::Stopped(_)))
-                {
-                    task.state = TaskState::Ready;
-                    wake_list.push(task.pid);
-                }
+            if sig > 0 && task.pid != 1 && !targeted_tgids.contains(&task.tgid) {
+                targeted_tgids.push(task.tgid);
+                task.shared_signals.lock().enqueue_best_effort(info);
             }
         }
     }
-    if sig == signal::SIGCONT {
-        let mut resumed_tgids = Vec::new();
-        for pid in &wake_list {
-            if let Some(t) = sched.tasks.get(pid)
-                && !resumed_tgids.contains(&t.tgid)
-            {
-                resumed_tgids.push(t.tgid);
-            }
+    let mut wake_list = Vec::new();
+    let mut resumed_tgids = Vec::new();
+    for &tgid in &targeted_tgids {
+        if wake_group_for_shared_signal(&mut sched, tgid, sig, &mut wake_list) {
+            resumed_tgids.push(tgid);
         }
+    }
+    if sig == signal::SIGCONT {
         resume_stopped_tgids(&mut sched, &resumed_tgids, &mut wake_list);
     }
     for pid in wake_list {
