@@ -38,7 +38,7 @@ memmap2 = "0.9"
 neo_frizbee = { version = "0.13.3", features = ["match_end_col"] }
 notify = "9.0.0-rc.3"
 notify-debouncer-full = { version = "0.9.4", package = "fff-notify-debouncer-full" }
-parking_lot = "0.12"
+parking_lot = "0.13"
 pathdiff = "0.2.1"
 rayon = "1.8.0"
 regex = "1.11"
