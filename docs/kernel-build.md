@@ -21,7 +21,9 @@ PID 1, anonymous mappings, serial writes, and process exit. It also mounts
 procfs and reads `/proc/cmdline`, exercises read-only sysfs, and creates
 directories on the device and runtime RAM filesystems. It also mounts
 `devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
-and checks slave EOF after master close. PTY reads use nonblocking
+and checks slave EOF after master close. The fixture verifies the x86-64
+`stat` layout for regular files, symbolic links, and open descriptors.
+PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.
 

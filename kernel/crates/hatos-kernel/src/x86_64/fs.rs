@@ -7,7 +7,7 @@
 use alloc::collections::BTreeMap;
 use core::cell::UnsafeCell;
 use kernel_core::{
-    abi::{errno, mount_flags, open_flags},
+    abi::{Stat, errno, file_mode, mount_flags, open_flags},
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
@@ -28,6 +28,7 @@ enum File {
         index: u32,
         master: bool,
         access: u32,
+        stat: Stat,
     },
 }
 
@@ -94,8 +95,49 @@ fn with_root<T>(operation: impl FnOnce(&mut Namespace) -> Result<T, i64>) -> Res
 
 impl Namespace {
     fn lookup(&mut self, path: &str) -> Result<Loc, i64> {
+        self.lookup_path(path, true)
+    }
+
+    fn lookup_path(&mut self, path: &str, follow: bool) -> Result<Loc, i64> {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
         let root = self.tree.root();
-        walk(&self.tree, &root, &root, path, true, &mut self.volumes)
+        walk(&self.tree, &root, &root, path, follow, &mut self.volumes)
+    }
+
+    fn stat_path(&mut self, path: &str, follow: bool) -> Result<Stat, i64> {
+        let location = self.lookup_path(path, follow)?;
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        self.stat_inode(filesystem, inode)
+    }
+
+    fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
+        self.volumes
+            .get(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .stat(inode)
+    }
+
+    fn stat_fd(&self, fd: u64) -> Result<Stat, i64> {
+        if fd < 3 {
+            // The boot descriptors refer to the serial console.
+            return Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: (5 << 8) | 1,
+                ..Stat::default()
+            });
+        }
+        match self.files.get(&fd).ok_or(-errno::EBADF)? {
+            File::Regular {
+                filesystem, inode, ..
+            } => self.stat_inode(*filesystem, *inode),
+            File::Terminal { stat, .. } => Ok(*stat),
+        }
     }
 
     fn mount(&mut self, target: &str, kind: &str, data: &str) -> Result<(), i64> {
@@ -214,11 +256,12 @@ impl Namespace {
             NodeKind::Device
                 if spec.fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" =>
             {
-                self.open_master(access)?
+                self.open_master(access, volume.stat(inode)?)?
             }
             NodeKind::Device if spec.fstype == "devpts" => {
                 let path = volume.node_path(inode)?;
                 let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
+                let stat = volume.stat(inode)?;
                 let pair = self.ptys.get_mut(&index).ok_or(-errno::ENOENT)?;
                 if pair.locked || !pair.master_open {
                     return Err(-errno::EIO);
@@ -229,6 +272,7 @@ impl Namespace {
                     index,
                     master: false,
                     access,
+                    stat,
                 }
             }
             NodeKind::Directory => return Err(-errno::EISDIR),
@@ -238,7 +282,7 @@ impl Namespace {
         Ok(fd)
     }
 
-    fn open_master(&mut self, access: u32) -> Result<File, i64> {
+    fn open_master(&mut self, access: u32, stat: Stat) -> Result<File, i64> {
         let (pts, mode) = self.devpts.ok_or(-errno::ENODEV)?;
         if self.ptys.len() >= PTY_COUNT_MAX {
             return Err(-errno::ENOSPC);
@@ -258,6 +302,7 @@ impl Namespace {
             index,
             master: true,
             access,
+            stat,
         })
     }
 
@@ -291,6 +336,7 @@ impl Namespace {
             index,
             master,
             access,
+            ..
         }) = self.files.get(&fd)
         else {
             return Err(-errno::EBADF);
@@ -342,6 +388,14 @@ pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &s
         super::serial("\r\n");
     }
     result.map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
+    with_root(|ns| ns.stat_path(path, follow))
+}
+
+pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
+    with_root(|ns| ns.stat_fd(fd))
 }
 
 pub(super) fn mkdir(path: &str, mode: u32) -> i64 {

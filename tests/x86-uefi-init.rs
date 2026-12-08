@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn read(fd: i32, data: *mut u8, length: usize) -> isize;
     fn ioctl(fd: i32, request: i32, ...) -> i32;
+    fn syscall(number: i64, ...) -> i64;
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
@@ -97,15 +98,45 @@ extern "C" fn main() -> i32 {
             return 9;
         }
     }
+    if !test_metadata() {
+        return 11;
+    }
     if !test_pty() {
         return 10;
     }
-    let message = b"HATOS x86 musl CRT, PID, mmap, virtual mounts and PTY: PASS\n";
+    let message = b"HATOS x86 musl CRT, PID, mmap, mounts, metadata and PTY: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
     } else {
         4
+    }
+}
+
+fn test_metadata() -> bool {
+    let mut bytes = [0xff_u8; 144];
+    let output = bytes.as_mut_ptr();
+    let mode = |bytes: &[u8; 144]| u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    // SAFETY: The paths are terminated, and each syscall can write exactly
+    // 144 bytes to the allocated buffer.
+    unsafe {
+        if syscall(6, c"/init-link".as_ptr(), output) != 0
+            || mode(&bytes) & 0o170000 != 0o120000
+            || syscall(4, c"/init-link".as_ptr(), output) != 0
+            || mode(&bytes) != 0o100755
+            || bytes[120..] != [0; 24]
+        {
+            return false;
+        }
+        let fd = open(c"/proc/cmdline".as_ptr(), 0);
+        if fd < 0 || syscall(5, fd, output) != 0 || mode(&bytes) != 0o100444 {
+            return false;
+        }
+        let before = bytes;
+        syscall(262, fd, c"".as_ptr(), output, 0x1000_u64) == 0
+            && before == bytes
+            && close(fd) == 0
+            && syscall(5, fd, output) < 0
     }
 }
 

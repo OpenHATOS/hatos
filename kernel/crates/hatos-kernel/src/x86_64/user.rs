@@ -482,6 +482,83 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     }
 }
 
+// The shared Stat layout matches AArch64. Linux x86-64 uses 144 bytes,
+// with a 64-bit link count and block size and explicit padding.
+fn stat_to_user(address: u64, stat: Result<kernel_core::abi::Stat, i64>) -> i64 {
+    let stat = match stat {
+        Ok(stat) => stat,
+        Err(error) => return error,
+    };
+    let Some(output) = user_buffer(address, 144, true) else {
+        return -14;
+    };
+    let fields = [
+        stat.st_dev.to_le_bytes(),
+        stat.st_ino.to_le_bytes(),
+        u64::from(stat.st_nlink).to_le_bytes(),
+        (u64::from(stat.st_mode) | (u64::from(stat.st_uid) << 32)).to_le_bytes(),
+        u64::from(stat.st_gid).to_le_bytes(),
+        stat.st_rdev.to_le_bytes(),
+        stat.st_size.to_le_bytes(),
+        i64::from(stat.st_blksize).to_le_bytes(),
+        stat.st_blocks.to_le_bytes(),
+        stat.st_atime.to_le_bytes(),
+        stat.st_atime_nsec.to_le_bytes(),
+        stat.st_mtime.to_le_bytes(),
+        stat.st_mtime_nsec.to_le_bytes(),
+        stat.st_ctime.to_le_bytes(),
+        stat.st_ctime_nsec.to_le_bytes(),
+        [0; 8],
+        [0; 8],
+        [0; 8],
+    ];
+    // SAFETY: The checked range is writable for all 144 bytes and the
+    // kernel stack holding fields does not overlap with the user buffer.
+    unsafe { copy_nonoverlapping(fields.as_ptr().cast::<u8>(), output, 144) };
+    0
+}
+
+fn stat_path(address: u64, output: u64, follow: bool) -> i64 {
+    stat_to_user(
+        output,
+        read_path(address).and_then(|path| super::fs::stat(&path, follow)),
+    )
+}
+
+fn newfstatat(args: &[u64; 6]) -> i64 {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_NO_AUTOMOUNT: u64 = 0x800;
+    const AT_EMPTY_PATH: u64 = 0x1000;
+    let [fd, address, output, flags, ..] = *args;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 {
+        return -22;
+    }
+    let cwd = fd & u64::from(u32::MAX) == 0xffff_ff9c;
+    let stat = if address == 0 && flags & AT_EMPTY_PATH != 0 {
+        if cwd {
+            super::fs::stat("/", true)
+        } else {
+            super::fs::fstat(fd)
+        }
+    } else {
+        read_path(address).and_then(|path| {
+            if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+                if cwd {
+                    super::fs::stat("/", true)
+                } else {
+                    super::fs::fstat(fd)
+                }
+            } else if cwd || path.starts_with('/') {
+                super::fs::stat(&path, flags & AT_SYMLINK_NOFOLLOW == 0)
+            } else {
+                // No open directory descriptors on this single-task path yet.
+                super::fs::fstat(fd).and(Err(-20))
+            }
+        })
+    };
+    stat_to_user(output, stat)
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
     let args = unsafe { &*args };
@@ -489,6 +566,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
         0 => read_file(args[0], args[1], args[2]),
         2 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::open(&path, args[1])),
         3 => super::fs::close(args[0]),
+        4 => stat_path(args[0], args[1], true),
+        5 => stat_to_user(args[1], super::fs::fstat(args[0])),
+        6 => stat_path(args[0], args[1], false),
+        262 => newfstatat(args),
         83 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
