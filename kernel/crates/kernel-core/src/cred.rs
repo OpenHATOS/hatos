@@ -26,6 +26,8 @@ pub const CAP_SYS_NICE: u64 = 1 << 23;
 pub const CAP_SYS_RESOURCE: u64 = 1 << 24;
 /// Full capability mask granted to root (`UID = 0`).
 pub const ALL_CAPS: u64 = (1u64 << 41) - 1;
+/// Maximum number of supplementary groups per task (`NGROUPS_MAX`).
+pub const NGROUPS_MAX: usize = 64;
 
 /// Per-process POSIX credentials and Linux capability masks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,11 +35,15 @@ pub struct Credentials {
     pub uid: u32,
     pub euid: u32,
     pub suid: u32,
+    pub fsuid: u32,
     pub gid: u32,
     pub egid: u32,
     pub sgid: u32,
+    pub fsgid: u32,
     pub caps_effective: u64,
     pub caps_permitted: u64,
+    groups: [u32; NGROUPS_MAX],
+    ngroups: u8,
 }
 
 impl Default for Credentials {
@@ -54,11 +60,15 @@ impl Credentials {
             uid: 0,
             euid: 0,
             suid: 0,
+            fsuid: 0,
             gid: 0,
             egid: 0,
             sgid: 0,
+            fsgid: 0,
             caps_effective: ALL_CAPS,
             caps_permitted: ALL_CAPS,
+            groups: [0; NGROUPS_MAX],
+            ngroups: 0,
         }
     }
 
@@ -74,6 +84,49 @@ impl Credentials {
         self.euid == owner || self.is_privileged(CAP_FOWNER)
     }
 
+    /// Return the sorted slice of supplementary group IDs for this task.
+    #[must_use]
+    pub fn groups(&self) -> &[u32] {
+        &self.groups[..usize::from(self.ngroups)]
+    }
+
+    /// Replace the supplementary group list (requires `CAP_SETGID` or `euid == 0`).
+    ///
+    /// # Errors
+    /// Returns `-EPERM` if unprivileged or `-EINVAL` if `list.len() > NGROUPS_MAX`.
+    pub fn setgroups(&mut self, list: &[u32]) -> Result<(), i64> {
+        if !self.is_privileged(CAP_SETGID) && self.euid != 0 {
+            return Err(-errno::EPERM);
+        }
+        if list.len() > NGROUPS_MAX {
+            return Err(-errno::EINVAL);
+        }
+        let Ok(count) = u8::try_from(list.len()) else {
+            return Err(-errno::EINVAL);
+        };
+        self.groups[..list.len()].copy_from_slice(list);
+        self.groups[..list.len()].sort_unstable();
+        self.ngroups = count;
+        Ok(())
+    }
+
+    /// Return `true` when `gid` matches `fsgid` or any supplementary group.
+    #[must_use]
+    pub const fn in_group(&self, gid: u32) -> bool {
+        if self.fsgid == gid {
+            return true;
+        }
+        let len = self.ngroups as usize;
+        let mut idx = 0;
+        while idx < len {
+            if self.groups[idx] == gid {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
     /// Apply POSIX `setuid(uid)` rules, dropping capabilities when leaving `UID 0`.
     ///
     /// # Errors
@@ -83,6 +136,7 @@ impl Credentials {
             self.uid = new_uid;
             self.euid = new_uid;
             self.suid = new_uid;
+            self.fsuid = new_uid;
             if new_uid != 0 {
                 self.caps_effective = 0;
                 self.caps_permitted = 0;
@@ -91,6 +145,7 @@ impl Credentials {
         }
         if new_uid == self.uid || new_uid == self.suid {
             self.euid = new_uid;
+            self.fsuid = new_uid;
             Ok(())
         } else {
             Err(-errno::EPERM)
@@ -106,14 +161,151 @@ impl Credentials {
             self.gid = new_gid;
             self.egid = new_gid;
             self.sgid = new_gid;
+            self.fsgid = new_gid;
             return Ok(());
         }
         if new_gid == self.gid || new_gid == self.sgid {
             self.egid = new_gid;
+            self.fsgid = new_gid;
             Ok(())
         } else {
             Err(-errno::EPERM)
         }
+    }
+
+    /// Apply POSIX/Linux `setreuid(ruid, euid)` (`-1` leaves field unchanged).
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` for other negative IDs or `-EPERM` for unauthorized changes.
+    pub fn setreuid(&mut self, ruid: i32, euid: i32) -> Result<(), i64> {
+        let priv_ok = self.is_privileged(CAP_SETUID) || self.euid == 0;
+        let check_r = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(u) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || u == self.uid || u == self.euid {
+                Ok(Some(u))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let check_e = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(u) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || u == self.uid || u == self.euid || u == self.suid {
+                Ok(Some(u))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let nr = check_r(ruid)?;
+        let ne = check_e(euid)?;
+        let prev_real = self.uid;
+        let prev_effective = self.euid;
+        if let Some(u) = nr {
+            self.uid = u;
+        }
+        if let Some(u) = ne {
+            self.euid = u;
+        }
+        if nr.is_some() || ne.is_some_and(|u| u != prev_real) {
+            self.suid = self.euid;
+        }
+        self.fsuid = self.euid;
+        if self.uid != 0 && self.euid != 0 && self.suid != 0 {
+            self.caps_effective = 0;
+            self.caps_permitted = 0;
+        } else if prev_effective == 0 && self.euid != 0 {
+            self.caps_effective = 0;
+        }
+        Ok(())
+    }
+
+    /// Apply POSIX/Linux `setregid(rgid, egid)` (`-1` leaves field unchanged).
+    ///
+    /// # Errors
+    /// Returns `-EINVAL` for other negative IDs or `-EPERM` for unauthorized changes.
+    pub fn setregid(&mut self, rgid: i32, egid: i32) -> Result<(), i64> {
+        let priv_ok = self.is_privileged(CAP_SETGID) || self.euid == 0;
+        let check_r = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(g) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || g == self.gid || g == self.egid {
+                Ok(Some(g))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let check_e = |v: i32| -> Result<Option<u32>, i64> {
+            if v == -1 {
+                return Ok(None);
+            }
+            let Ok(g) = u32::try_from(v) else {
+                return Err(-errno::EINVAL);
+            };
+            if priv_ok || g == self.gid || g == self.egid || g == self.sgid {
+                Ok(Some(g))
+            } else {
+                Err(-errno::EPERM)
+            }
+        };
+        let nr = check_r(rgid)?;
+        let ne = check_e(egid)?;
+        let old_rgid = self.gid;
+        if let Some(g) = nr {
+            self.gid = g;
+        }
+        if let Some(g) = ne {
+            self.egid = g;
+        }
+        if nr.is_some() || ne.is_some_and(|g| g != old_rgid) {
+            self.sgid = self.egid;
+        }
+        self.fsgid = self.egid;
+        Ok(())
+    }
+
+    /// Apply Linux `setfsuid(fsuid)`, always returning the previous filesystem UID.
+    pub fn setfsuid(&mut self, fsuid: i32) -> u32 {
+        let prev = self.fsuid;
+        if let Ok(u) = u32::try_from(fsuid)
+            && (self.is_privileged(CAP_SETUID)
+                || self.euid == 0
+                || u == self.uid
+                || u == self.euid
+                || u == self.suid
+                || u == self.fsuid)
+        {
+            self.fsuid = u;
+        }
+        prev
+    }
+
+    /// Apply Linux `setfsgid(fsgid)`, always returning the previous filesystem GID.
+    pub fn setfsgid(&mut self, fsgid: i32) -> u32 {
+        let prev = self.fsgid;
+        if let Ok(g) = u32::try_from(fsgid)
+            && (self.is_privileged(CAP_SETGID)
+                || self.euid == 0
+                || g == self.gid
+                || g == self.egid
+                || g == self.sgid
+                || g == self.fsgid)
+        {
+            self.fsgid = g;
+        }
+        prev
     }
 
     /// Apply Linux `setresuid(ruid, euid, suid)` (`-1` leaves field unchanged).
@@ -147,6 +339,7 @@ impl Credentials {
         if let Some(u) = ns {
             self.suid = u;
         }
+        self.fsuid = self.euid;
         if self.uid != 0 && self.euid != 0 && self.suid != 0 {
             self.caps_effective = 0;
             self.caps_permitted = 0;
@@ -185,6 +378,7 @@ impl Credentials {
         if let Some(g) = ns {
             self.sgid = g;
         }
+        self.fsgid = self.egid;
         Ok(())
     }
 
@@ -205,9 +399,9 @@ impl Credentials {
             }
             return true;
         }
-        let shift = if self.euid == owner_uid {
+        let shift = if self.fsuid == owner_uid {
             6
-        } else if self.egid == group_gid {
+        } else if self.in_group(group_gid) {
             3
         } else {
             0
@@ -286,5 +480,76 @@ mod chmod_tests {
         assert!(!cred.may_chmod(1001));
         cred.caps_effective = CAP_FOWNER;
         assert!(cred.may_chmod(1001));
+    }
+
+    #[test]
+    fn supplementary_groups_and_dac_checks() {
+        let mut root = Credentials::root();
+        assert_eq!(root.groups(), &[]);
+        root.setgroups(&[42, 10, 42, 200]).expect("setgroups");
+        assert_eq!(root.groups(), &[10, 42, 42, 200]);
+
+        let too_many = [1u32; NGROUPS_MAX + 1];
+        assert_eq!(root.setgroups(&too_many), Err(-errno::EINVAL));
+
+        let mut user = root;
+        user.setgid(1000).expect("setgid");
+        user.setuid(1000).expect("setuid");
+        // Preserves supplementary groups across privilege drop & copy (fork/execve).
+        let mut forked = user;
+        assert_eq!(forked.groups(), &[10, 42, 42, 200]);
+        assert_eq!(forked.setgroups(&[1]), Err(-errno::EPERM));
+
+        // DAC group check honors supplementary groups.
+        assert!(forked.can_access(2000, 42, 0o640, true, false, false));
+        assert!(!forked.can_access(2000, 42, 0o640, false, true, false));
+        assert!(!forked.can_access(2000, 999, 0o640, true, false, false));
+
+        root.setgroups(&[]).expect("clear groups");
+        assert_eq!(root.groups(), &[]);
+    }
+
+    #[test]
+    fn setreuid_setregid_and_fsuid_fsgid_follow_linux_rules() {
+        let mut cred = Credentials::root();
+        assert_eq!(cred.setreuid(-2, -1), Err(-errno::EINVAL));
+        assert_eq!(cred.setregid(-1, -2), Err(-errno::EINVAL));
+
+        // Unprivileged swap of real/effective/saved IDs.
+        cred.setresgid(100, 200, 300).expect("setresgid");
+        cred.setresuid(1000, 2000, 3000).expect("setresuid");
+        assert_eq!(cred.caps_effective, 0);
+        assert_eq!(cred.caps_permitted, 0);
+
+        // Unprivileged setreuid/setregid rejects unauthorized targets.
+        assert_eq!(cred.setreuid(4000, -1), Err(-errno::EPERM));
+        assert_eq!(cred.setreuid(-1, 4000), Err(-errno::EPERM));
+        assert_eq!(cred.setregid(400, -1), Err(-errno::EPERM));
+        assert_eq!(cred.setregid(-1, 400), Err(-errno::EPERM));
+
+        // Setting euid to suid != old ruid updates suid as well.
+        cred.setreuid(-1, 3000).expect("euid=suid");
+        assert_eq!(
+            (cred.uid, cred.euid, cred.suid, cred.fsuid),
+            (1000, 3000, 3000, 3000)
+        );
+        cred.setreuid(3000, 1000).expect("swap ruid/euid");
+        assert_eq!(
+            (cred.uid, cred.euid, cred.suid, cred.fsuid),
+            (3000, 1000, 1000, 1000)
+        );
+
+        // setfsuid/setfsgid always return previous value, even on invalid/unprivileged input.
+        assert_eq!(cred.setfsuid(4000), 1000);
+        assert_eq!(cred.fsuid, 1000);
+        assert_eq!(cred.setfsuid(3000), 1000);
+        assert_eq!(cred.fsuid, 3000);
+        assert!(cred.can_access(3000, 999, 0o600, true, true, false));
+
+        assert_eq!(cred.setfsgid(999), 200);
+        assert_eq!(cred.fsgid, 200);
+        assert_eq!(cred.setfsgid(300), 200);
+        assert_eq!(cred.fsgid, 300);
+        assert!(cred.can_access(9999, 300, 0o640, true, false, false));
     }
 }
