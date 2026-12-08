@@ -78,7 +78,7 @@ that the first byte of an anonymous mapping is zero, write to that byte
 and read it back, mount procfs, read the expected command line, exercise
 read-only sysfs and writable devtmpfs and tmpfs, verify a Unix98 PTY
 round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and
-peer addresses, and print a
+peer addresses, verify directory iteration and descriptor-relative lookup, and print a
 result to serial, and exit successfully. Each
 run keeps its own serial log under `build/x86-rust-kernel/`.
 

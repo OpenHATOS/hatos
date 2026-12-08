@@ -107,7 +107,11 @@ extern "C" fn main() -> i32 {
     if !test_datagram() {
         return 12;
     }
-    let message = b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY and datagram: PASS\n";
+    if !test_directory() {
+        return 13;
+    }
+    let message =
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram and directory: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -261,6 +265,32 @@ fn test_datagram() -> bool {
                 receiver_address.len(),
             ) < 0
             && close(sender as i32) == 0
+    }
+}
+
+fn test_directory() -> bool {
+    let mut entries = [0xff_u8; 72];
+    let mut stat = [0_u8; 144];
+    // SAFETY: NUL-terminated paths and writable output buffers are supplied
+    // with the matching Linux syscall lengths.
+    unsafe {
+        let fd = open(c"/proc".as_ptr(), 0x98000);
+        if fd < 0
+            || open(c"/init-link".as_ptr(), 0x20000) >= 0
+            || open(c"/proc/cmdline".as_ptr(), 0x10000) >= 0
+            || syscall(217, fd, entries.as_mut_ptr(), 8_usize) >= 0
+            || syscall(217, fd, entries.as_mut_ptr(), 48_usize) != 48
+            || &entries[19..21] != b".\0"
+            || &entries[43..46] != b"..\0"
+            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 32
+            || &entries[19..27] != b"cmdline\0"
+            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 0
+            || syscall(262, fd, c"cmdline".as_ptr(), stat.as_mut_ptr(), 0_u64) != 0
+        {
+            return false;
+        }
+        let child = syscall(257, fd, c"cmdline".as_ptr(), 0_u64, 0_u64);
+        child >= 0 && close(child as i32) == 0 && close(fd) == 0
     }
 }
 

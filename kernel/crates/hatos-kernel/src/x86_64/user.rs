@@ -671,15 +671,30 @@ fn newfstatat(args: &[u64; 6]) -> i64 {
                 } else {
                     super::fs::fstat(fd)
                 }
-            } else if cwd || path.starts_with('/') {
-                super::fs::stat(&path, flags & AT_SYMLINK_NOFOLLOW == 0)
             } else {
-                // No open directory descriptors on this single-task path yet.
-                super::fs::fstat(fd).and(Err(-20))
+                super::fs::stat_at(
+                    (!cwd).then_some(fd),
+                    &path,
+                    flags & AT_SYMLINK_NOFOLLOW == 0,
+                )
             }
         })
     };
     stat_to_user(output, stat)
+}
+
+fn getdents64(fd: u64, address: u64, length: u64) -> i64 {
+    let length = usize::try_from(length.min(64 * 1024)).unwrap_or(0);
+    if length == 0 {
+        return super::fs::getdents64(fd, &mut []);
+    }
+    let Some(output) = user_buffer(address, length, true) else {
+        return -14;
+    };
+    // SAFETY: The full output lies in writable user memory.
+    super::fs::getdents64(fd, unsafe {
+        core::slice::from_raw_parts_mut(output, length)
+    })
 }
 
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
@@ -687,7 +702,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     let args = unsafe { &*args };
     match number {
         0 => read_file(args[0], args[1], args[2]),
-        2 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::open(&path, args[1])),
+        2 => read_path(args[0])
+            .map_or_else(|error| error, |path| super::fs::open(None, &path, args[1])),
         3 => super::fs::close(args[0]),
         4 => stat_path(args[0], args[1], true),
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
@@ -718,14 +734,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
                 }
             },
         ),
+        217 => getdents64(args[0], args[1], args[2]),
         257 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {
-                if path.starts_with('/') || args[0] & u64::from(u32::MAX) == 0xffff_ff9c {
-                    super::fs::open(&path, args[2])
-                } else {
-                    -9
-                }
+                let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
+                super::fs::open((!cwd).then_some(args[0]), &path, args[2])
             },
         ),
         1 => write_file(args[0], args[1], args[2]),

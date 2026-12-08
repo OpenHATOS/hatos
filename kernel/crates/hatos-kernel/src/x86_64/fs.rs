@@ -15,11 +15,13 @@ use kernel_core::{
     cred::Credentials,
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
-    vfs::{MemFs, parse_tmpfs_size},
+    vfs::{DirEntry, MemFs, parse_tmpfs_size},
 };
 
 const RAM_ROOT: FsId = FsId(1);
 const FIRST_MOUNT: u32 = 2;
+const O_DIRECTORY: u32 = 0x10000;
+const O_NOFOLLOW: u32 = 0x20000;
 const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const DATAGRAM_MAX_BYTES: usize = 64 * 1024;
@@ -47,6 +49,11 @@ impl DatagramSocket {
 
 enum File {
     Datagram(DatagramSocket),
+    Directory {
+        location: Loc,
+        entries: Vec<DirEntry>,
+        cursor: usize,
+    },
     Regular {
         filesystem: FsId,
         inode: u64,
@@ -126,16 +133,31 @@ impl Namespace {
         self.lookup_path(path, true)
     }
 
-    fn lookup_path(&mut self, path: &str, follow: bool) -> Result<Loc, i64> {
+    fn lookup_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Loc, i64> {
         if path.is_empty() {
             return Err(-errno::ENOENT);
         }
         let root = self.tree.root();
-        walk(&self.tree, &root, &root, path, follow, &mut self.volumes)
+        let start = match fd {
+            Some(fd) if !path.starts_with('/') => match self.files.get(&fd).ok_or(-errno::EBADF)? {
+                File::Directory { location, .. } => location,
+                _ => return Err(-errno::ENOTDIR),
+            },
+            _ => &root,
+        };
+        walk(&self.tree, &root, start, path, follow, &mut self.volumes)
     }
 
-    fn stat_path(&mut self, path: &str, follow: bool) -> Result<Stat, i64> {
-        let location = self.lookup_path(path, follow)?;
+    fn lookup_path(&mut self, path: &str, follow: bool) -> Result<Loc, i64> {
+        self.lookup_at(None, path, follow)
+    }
+
+    fn stat_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
+        let location = self.lookup_at(fd, path, follow)?;
+        self.stat_location(&location)
+    }
+
+    fn stat_location(&self, location: &Loc) -> Result<Stat, i64> {
         let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
@@ -180,6 +202,7 @@ impl Namespace {
                 filesystem, inode, ..
             } => self.stat_inode(*filesystem, *inode),
             File::Terminal { stat, .. } => Ok(*stat),
+            File::Directory { location, .. } => self.stat_location(location),
             File::Datagram(socket) => match &socket.bound {
                 Some((filesystem, inode, _)) => self.stat_inode(*filesystem, *inode),
                 None => Ok(Stat {
@@ -370,8 +393,9 @@ impl Namespace {
         Ok(bytes.len())
     }
 
-    fn open(&mut self, path: &str, access: u32) -> Result<u64, i64> {
-        let location = self.lookup(path)?;
+    fn open(&mut self, dir: Option<u64>, path: &str, flags: u32) -> Result<u64, i64> {
+        let location = self.lookup_at(dir, path, flags & O_NOFOLLOW == 0)?;
+        let access = flags & open_flags::O_ACCMODE;
         let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
         let filesystem = spec.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
@@ -379,7 +403,11 @@ impl Namespace {
         };
         let volume = self.volumes.get(&filesystem).ok_or(-errno::ENOENT)?;
         let fd = self.allocate_fd()?;
-        let file = match volume.node_kind(inode)? {
+        let kind = volume.node_kind(inode)?;
+        if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        let file = match kind {
             NodeKind::Regular if access == open_flags::O_RDONLY => File::Regular {
                 filesystem,
                 inode,
@@ -408,7 +436,13 @@ impl Namespace {
                     stat,
                 }
             }
+            NodeKind::Directory if access == open_flags::O_RDONLY => File::Directory {
+                location,
+                entries: volume.readdir(inode)?,
+                cursor: 0,
+            },
             NodeKind::Directory => return Err(-errno::EISDIR),
+            NodeKind::Symlink => return Err(-errno::ELOOP),
             _ => return Err(-errno::ENODEV),
         };
         self.files.insert(fd, file);
@@ -451,6 +485,7 @@ impl Namespace {
                 *offset += count;
                 Ok(count)
             }
+            File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
@@ -463,6 +498,39 @@ impl Namespace {
                 }
             }
         }
+    }
+
+    fn getdents64(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
+        let File::Directory {
+            entries, cursor, ..
+        } = self.files.get_mut(&fd).ok_or(-errno::EBADF)?
+        else {
+            return Err(-errno::ENOTDIR);
+        };
+        let mut written = 0;
+        for entry in &entries[*cursor..] {
+            let name = entry.name.as_bytes();
+            let record_size = (20 + name.len()).next_multiple_of(8);
+            if record_size > output.len() - written {
+                return if written == 0 {
+                    Err(-errno::EINVAL)
+                } else {
+                    Ok(written)
+                };
+            }
+            let length = u16::try_from(record_size).map_err(|_| -errno::EOVERFLOW)?;
+            let next = i64::try_from(*cursor + 1).map_err(|_| -errno::EOVERFLOW)?;
+            let record = &mut output[written..written + record_size];
+            record.fill(0);
+            record[..8].copy_from_slice(&entry.ino.to_le_bytes());
+            record[8..16].copy_from_slice(&next.to_le_bytes());
+            record[16..18].copy_from_slice(&length.to_le_bytes());
+            record[18] = entry.kind;
+            record[19..19 + name.len()].copy_from_slice(name);
+            *cursor += 1;
+            written += record_size;
+        }
+        Ok(written)
     }
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
@@ -525,7 +593,11 @@ pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &s
 }
 
 pub(super) fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
-    with_root(|ns| ns.stat_path(path, follow))
+    stat_at(None, path, follow)
+}
+
+pub(super) fn stat_at(dir: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
+    with_root(|ns| ns.stat_at(dir, path, follow))
 }
 
 pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
@@ -540,11 +612,13 @@ pub(super) fn mkdir(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.mkdir(path, mode)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn open(path: &str, flags: u64) -> i64 {
+pub(super) fn open(dir: Option<u64>, path: &str, flags: u64) -> i64 {
     const O_NOCTTY: u32 = 0x100;
     const O_LARGEFILE: u32 = 0x8000;
     let allowed = open_flags::O_ACCMODE
         | open_flags::O_CLOEXEC
+        | O_DIRECTORY
+        | O_NOFOLLOW
         | open_flags::O_NONBLOCK
         | O_NOCTTY
         | O_LARGEFILE;
@@ -555,7 +629,7 @@ pub(super) fn open(path: &str, flags: u64) -> i64 {
     if flags & !allowed != 0 || access == open_flags::O_ACCMODE {
         return -errno::EINVAL;
     }
-    with_root(|ns| ns.open(path, access)).map_or_else(
+    with_root(|ns| ns.open(dir, path, flags)).map_or_else(
         |error| error,
         |fd| i64::try_from(fd).unwrap_or(-errno::EINVAL),
     )
@@ -565,6 +639,13 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     with_root(|ns| ns.read(fd, output)).map_or_else(
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
+pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {
+    with_root(|ns| ns.getdents64(fd, output)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EOVERFLOW),
     )
 }
 

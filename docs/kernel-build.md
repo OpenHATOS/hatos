@@ -25,7 +25,8 @@ and checks slave EOF after master close. The fixture verifies the x86-64
 `stat` layout for regular files, symbolic links, and open descriptors.
 The fixture also sets and reads back runtime directory permissions and
 exercises pathname Unix datagrams with bounded queues and nonblocking
-receives. Abstract addresses and blocking socket waits are pending.
+receives. It checks directory iteration and directory-relative file
+opens and metadata. Abstract addresses and blocking socket waits are pending.
 PTY reads use nonblocking
 semantics on the single-task x86 path. The namespace has no discovered
 block or network devices.
