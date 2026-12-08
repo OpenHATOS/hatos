@@ -250,7 +250,8 @@ leaves no release under its final name.
 
 `stage` order: verify the header and signature; for a named file, read the whole
 bundle once and check length and digest before any device is touched; take the
-lock (`/run/hatos-update.lock`, an exclusively created symlink naming the owner PID); choose the slot that is neither the
+lock (`/run/hatos-update.lock`, an exclusively created file holding the
+owner PID, with a separate acquisition lock); choose the slot that is neither the
 running nor the confirmed slot (refused if an unconfirmed trial is running);
 check `slot size >= max(min_slot_size, slot_image_len)`; clear
 `hatos_trial_slot`, `hatos_trial_left` and `hatos_staged_digest` in the boot
@@ -325,8 +326,8 @@ torn write; a tear in the zero tail is indistinguishable from a complete one.
 ## Kernel interfaces for the update tooling
 
 The Rust kernel provides these interfaces for `hatosctl` (track K of #93).
-They are tested in QEMU by `just smoke-rust-update-nodes`; the real watchdog
-countdown and reset are not yet tested on hardware.
+`just smoke-rust-update-nodes` tests them in QEMU. The physical Pi bench
+verified the watchdog handoff, disarm, and reset.
 
 | Node | Access | Contract |
 | --- | --- | --- |
@@ -341,8 +342,25 @@ command line. The confirmation window comes from `hatos.confirm_window=SECS`
 
 ## Acceptance checks
 
-A spare Pi 3 B bench card passed `verify-card --full` on December 7, 2026.
-Physical boot and trial acceptance are tracked in [#190](https://github.com/OpenHATOS/hatos/issues/190).
+On December 7, 2026, a spare card passed full readback and booted slot A on
+the physical Pi 3 B. The Pi verified the generation 5 channel and staged
+the release from public R2. With a fixed two-minute body timeout, the client
+received 42,139,261 of 94,655,035 bytes in one attempt and needed range
+retries. The size-based timeout let the Pi download, verify and stage the
+whole release without retrying. Fetch and staging took about 15 minutes on
+that bench, including verification and SD card readback.
+
+The Pi booted generation 5 in slot B with the watchdog armed. Confirmation
+disarmed it. The Pi rebooted into the confirmed slot, rolled back to A
+on request, retained the pinned SSH identity and shared data marker, and
+refused to fetch generation 5 again because the generation floor persisted.
+An intentionally hanging trial reset into A. A cut during staging left no
+staged digest. A cut after staging preserved that digest. A cut after the
+selector consumed the trial returned to A before loading the slot B kernel.
+On December 8, a healthy slot B trial refused confirmation after the operator
+stopped the required `storage.service`. The watchdog remained armed with about
+94 seconds left. A relay power cut then returned to confirmed slot A with
+the staged digest, pinned SSH identity, and shared data intact. See [#190](https://github.com/OpenHATOS/hatos/issues/190).
 
 - Use host fixtures for interrupted transfers, corrupt or wrong-board bundles,
   torn boot records, confirmation with a failed required service, and rollback

@@ -344,7 +344,7 @@ per app and sends input only to the foreground app. See the
 
 ## ⚠️ Limits
 
-- The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. QEMU covers staging and fallback. Healthy watchdog trials and power-cut behavior require the physical bench ([system updates](docs/system-updates.md)).
+- The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about
   1.18 MB stripped; its size-focused build disables regex acceleration, so
   matching can be slower. See [hatosctl size](docs/services.md#hatosctl-size)
