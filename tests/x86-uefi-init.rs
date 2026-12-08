@@ -222,8 +222,11 @@ extern "C" fn main(
     if !test_keyboard_device() {
         return 36;
     }
+    if !test_pointer_device() {
+        return 37;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O and keyboard: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -1178,5 +1181,33 @@ fn test_keyboard_device() -> bool {
             && read(keyboard, event.as_mut_ptr(), event.len()) == 24
             && event[16..24] == [1, 0, 30, 0, 1, 0, 0, 0]
             && close(keyboard) == 0
+    }
+}
+
+fn test_pointer_device() -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut event = [0_u8; 24];
+    let marker = b"HATOS PS/2 pointer fixture waiting\n";
+    // SAFETY: The device path is NUL-terminated and all syscall buffers remain live.
+    unsafe {
+        let pointer = open(c"/dev/input/event1".as_ptr(), 0x800);
+        if pointer < 0 || write(1, marker.as_ptr(), marker.len()) != marker.len() as isize {
+            return false;
+        }
+        let mut poll = PollFd {
+            fd: pointer,
+            events: 1,
+            revents: 0,
+        };
+        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+            && poll.revents == 1
+            && read(pointer, event.as_mut_ptr(), event.len()) == 24
+            && event[16..24] == [2, 0, 0, 0, 19, 0, 0, 0]
+            && close(pointer) == 0
     }
 }

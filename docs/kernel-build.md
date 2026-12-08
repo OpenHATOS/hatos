@@ -88,7 +88,9 @@ New processes can fail to allocate memory before the task table fills.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.
 The compositor reads monotonic event timestamps and key press, release and
-repeat events. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+repeat events. The PS/2 mouse publishes relative motion and button events at
+`/dev/input/event1`. The compositor accepts both relative motion and absolute
+tablet coordinates. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
 `/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
 command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
 pointer, return address, flags, arguments, and preserved integer registers

@@ -170,7 +170,7 @@ timer waits, and the no-child wait result. A successful child exec releases its 
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. The VM reserves a 64 MiB private window per process. The kernel logs supported
 OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
-A QEMU PS/2 keyboard is available through evdev.
+The QEMU PS/2 keyboard and relative mouse are available through evdev.
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other

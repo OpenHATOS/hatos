@@ -22,7 +22,7 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def send_test_key(path):
+def send_test_input(path, events):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(5)
         connection.connect(str(path))
@@ -30,10 +30,7 @@ def send_test_key(path):
             json.loads(qmp.readline())
             commands = [
                 {"execute": "qmp_capabilities"},
-                {"execute": "input-send-event", "arguments": {"events": [
-                    {"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "a"}}},
-                    {"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "a"}}},
-                ]}},
+                {"execute": "input-send-event", "arguments": {"events": events}},
             ]
             for command in commands:
                 qmp.write(json.dumps(command).encode() + b"\n")
@@ -104,14 +101,23 @@ def main():
             try:
                 deadline = time.monotonic() + 45
                 key_sent = False
+                pointer_sent = False
                 while time.monotonic() < deadline and vm.poll() is None:
                     if serial.is_file():
                         log = serial.read_text(errors="replace")
                         if not key_sent and "HATOS PS/2 fixture waiting" in log:
-                            send_test_key(qmp)
+                            send_test_input(qmp, [
+                                {"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": "a"}}},
+                                {"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": "a"}}},
+                            ])
                             key_sent = True
+                        if not pointer_sent and "HATOS PS/2 pointer fixture waiting" in log:
+                            send_test_input(qmp, [
+                                {"type": "rel", "data": {"axis": "x", "value": 19}},
+                            ])
+                            pointer_sent = True
                         if ("serial tty: PASS" in log
-                                and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O and keyboard: PASS" in log
+                                and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return

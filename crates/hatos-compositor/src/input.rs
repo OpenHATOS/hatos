@@ -1,4 +1,4 @@
-//! QEMU USB tablet/keyboard input and compositor-owned Super shortcut.
+//! QEMU keyboard and pointer input, including compositor-owned Super shortcuts.
 use super::latency::{event_time_ns, sanitize_event_ns};
 use super::{HEIGHT, State, WIDTH};
 use hatos_graphics::Rect;
@@ -15,13 +15,17 @@ pub fn dispatch(state: &mut State, event: [u8; 24], elapsed: Duration) {
     let value = i32::from_ne_bytes(event[20..24].try_into().unwrap_or_default());
     let time = u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX);
     state.serial = state.serial.wrapping_add(1);
-    if kind == 3 && code <= 1 {
-        let coordinate = f64::from(value.clamp(0, 32767)) / 32767.0;
-        if code == 0 {
-            state.pointer.0 = coordinate * (WIDTH - 1) as f64;
+    if matches!(kind, 2 | 3) && code <= 1 {
+        let (position, max) = if code == 0 {
+            (&mut state.pointer.0, (WIDTH - 1) as f64)
         } else {
-            state.pointer.1 = coordinate * (HEIGHT - 1) as f64;
-        }
+            (&mut state.pointer.1, (HEIGHT - 1) as f64)
+        };
+        *position = if kind == 3 {
+            f64::from(value.clamp(0, 32767)) * max / 32767.0
+        } else {
+            (*position + f64::from(value)).clamp(0.0, max)
+        };
         if state.magnifier.pan_for_pointer(state.pointer) {
             state.damage.push(Rect::FULL);
         }

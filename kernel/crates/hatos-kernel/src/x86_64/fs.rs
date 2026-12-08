@@ -74,7 +74,7 @@ struct EpollWatch {
 
 enum File {
     Epoll(VecDeque<EpollWatch>),
-    Keyboard,
+    Input(super::ps2::Input),
     Console {
         access: u32,
         rdev: u64,
@@ -119,11 +119,41 @@ enum File {
     },
 }
 
+fn populate_input_names(volume: &mut MemFs) -> Result<(), i64> {
+    for (input, path, label) in [
+        (
+            super::ps2::Input::Keyboard,
+            "/class/input/event0/device",
+            b"HATOS PS/2 Keyboard\n".as_slice(),
+        ),
+        (
+            super::ps2::Input::Pointer,
+            "/class/input/event1/device",
+            b"HATOS PS/2 Mouse\n".as_slice(),
+        ),
+    ] {
+        if input.enabled() {
+            volume.mkdir_all(path, 0o755)?;
+            let name = volume.create_file(&alloc::format!("{path}/name"), 0o444, false)?;
+            volume.write_at(name, 0, label)?;
+        }
+    }
+    Ok(())
+}
+
+fn input_minor(input: super::ps2::Input) -> u64 {
+    match input {
+        super::ps2::Input::Keyboard => 64,
+        super::ps2::Input::Pointer => 65,
+    }
+}
+
 fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
     match rdev {
         0x0401 | 0x0501 => Ok(File::Console { access, rdev }),
-        0x0d40 if access == open_flags::O_RDONLY => Ok(File::Keyboard),
-        0x0d40 => Err(-errno::EACCES),
+        0x0d40 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Keyboard)),
+        0x0d41 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Pointer)),
+        0x0d40 | 0x0d41 => Err(-errno::EACCES),
         0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
@@ -356,10 +386,10 @@ impl Namespace {
                 st_rdev: (1 << 8) | 3,
                 ..Stat::default()
             }),
-            File::Keyboard => Ok(Stat {
+            File::Input(input) => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o440,
                 st_nlink: 1,
-                st_rdev: (13 << 8) | 64,
+                st_rdev: (13 << 8) | input_minor(*input),
                 ..Stat::default()
             }),
             File::Epoll(_) => Ok(Stat {
@@ -437,21 +467,26 @@ impl Namespace {
                 // directories without claiming any devices.
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
-                if super::ps2::enabled() {
-                    volume.mkdir_all("/class/input/event0/device", 0o755)?;
-                    let name =
-                        volume.create_file("/class/input/event0/device/name", 0o444, false)?;
-                    volume.write_at(name, 0, b"HATOS PS/2 Keyboard\n")?;
-                }
+                populate_input_names(&mut volume)?;
             }
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
-                if super::ps2::enabled() {
-                    volume.mkdir_all("/input", 0o755)?;
-                    volume.create_char_dev("/input/event0", 0o440, 13, 64)?;
+                for (input, path) in [
+                    (super::ps2::Input::Keyboard, "/input/event0"),
+                    (super::ps2::Input::Pointer, "/input/event1"),
+                ] {
+                    if input.enabled() {
+                        volume.mkdir_all("/input", 0o755)?;
+                        volume.create_char_dev(
+                            path,
+                            0o440,
+                            13,
+                            u32::try_from(input_minor(input)).unwrap_or(0),
+                        )?;
+                    }
                 }
                 if self.framebuffer.is_some() {
                     volume.create_char_dev("/fb0", 0o600, 29, 0)?;
@@ -896,7 +931,7 @@ impl Namespace {
                     Ok(count)
                 }
             }
-            File::Keyboard => super::ps2::read(output),
+            File::Input(input) => super::ps2::read(*input, output),
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Listener { .. } => Err(-errno::ENOTCONN),
@@ -1434,7 +1469,7 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
 fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
     use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
     let ready = match file {
-        File::Keyboard => i16::from(super::ps2::ready()) * POLLIN,
+        File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Epoll(watches) => {
             i16::from(watches.iter().any(|watch| epoll_ready(ns, watch) != 0)) * POLLIN
         }
@@ -1697,7 +1732,7 @@ pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebu
 
 pub(super) fn input_clock(fd: u64, clock: i32) -> i64 {
     with_root(|ns| {
-        if !matches!(ns.file(fd)?, File::Keyboard) {
+        if !matches!(ns.file(fd)?, File::Input(_)) {
             return Err(-errno::ENOTTY);
         }
         if clock != 1 {

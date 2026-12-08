@@ -25,17 +25,45 @@ struct Keyboard {
     queue: VecDeque<InputEvent>,
 }
 
-struct Device(UnsafeCell<Keyboard>);
+struct Pointer {
+    enabled: bool,
+    packet: [u8; 3],
+    length: usize,
+    buttons: u8,
+    queue: VecDeque<InputEvent>,
+}
+
+struct Controller {
+    keyboard: Keyboard,
+    pointer: Pointer,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Input {
+    Keyboard,
+    Pointer,
+}
+
+struct Device(UnsafeCell<Controller>);
 
 // SAFETY: Kernel boot and the synchronous syscall dispatcher use one vCPU.
 unsafe impl Sync for Device {}
 
-static KEYBOARD: Device = Device(UnsafeCell::new(Keyboard {
-    enabled: false,
-    extended: false,
-    skip: 0,
-    down: [false; 128],
-    queue: VecDeque::new(),
+static DEVICE: Device = Device(UnsafeCell::new(Controller {
+    keyboard: Keyboard {
+        enabled: false,
+        extended: false,
+        skip: 0,
+        down: [false; 128],
+        queue: VecDeque::new(),
+    },
+    pointer: Pointer {
+        enabled: false,
+        packet: [0; 3],
+        length: 0,
+        buttons: 0,
+        queue: VecDeque::new(),
+    },
 }));
 
 fn read_port(port: u16) -> u8 {
@@ -59,12 +87,12 @@ fn send(port: u16, value: u8) -> bool {
     false
 }
 
-fn response() -> Option<u8> {
+fn response(auxiliary: bool) -> Option<u8> {
     for _ in 0..POLL_LIMIT {
         let status = read_port(STATUS);
         if status & OUTPUT_FULL != 0 {
             let data = read_port(DATA);
-            if status & (AUXILIARY | BAD_DATA) == 0 {
+            if status & BAD_DATA == 0 && (status & AUXILIARY != 0) == auxiliary {
                 return Some(data);
             }
         }
@@ -86,7 +114,9 @@ pub(super) fn init() {
     if !send(STATUS, 0x20) {
         return;
     }
-    let Some(config) = response() else { return };
+    let Some(config) = response(false) else {
+        return;
+    };
     // Mask both interrupt outputs, enable the keyboard clock, and translate
     // the keyboard's set 2 stream to set 1.
     let config = (config & !0x13) | 0x40;
@@ -95,18 +125,66 @@ pub(super) fn init() {
     }
     if ![0xf0, 2, 0xf4]
         .into_iter()
-        .all(|byte| send(DATA, byte) && response() == Some(0xfa))
+        .all(|byte| send(DATA, byte) && response(false) == Some(0xfa))
     {
         return;
     }
     // SAFETY: Boot has exclusive access before entering userspace.
-    unsafe { (*KEYBOARD.0.get()).enabled = true };
+    unsafe { (*DEVICE.0.get()).keyboard.enabled = true };
     super::serial("HATOS x86 PS/2 keyboard ready\r\n");
+    if send(STATUS, 0xa8)
+        && [0xf6, 0xf4].into_iter().all(|command| {
+            send(STATUS, 0xd4) && send(DATA, command) && response(true) == Some(0xfa)
+        })
+    {
+        // SAFETY: Boot has exclusive access before entering userspace.
+        unsafe { (*DEVICE.0.get()).pointer.enabled = true };
+        super::serial("HATOS x86 PS/2 pointer ready\r\n");
+    }
 }
 
-pub(super) fn enabled() -> bool {
-    // SAFETY: Initialisation and access are sequential on the only vCPU.
-    unsafe { (*KEYBOARD.0.get()).enabled }
+impl Input {
+    pub(super) fn enabled(self) -> bool {
+        // SAFETY: Initialisation and access are sequential on one vCPU.
+        let controller = unsafe { &*DEVICE.0.get() };
+        match self {
+            Self::Keyboard => controller.keyboard.enabled,
+            Self::Pointer => controller.pointer.enabled,
+        }
+    }
+
+    fn queue(self, controller: &mut Controller) -> &mut VecDeque<InputEvent> {
+        match self {
+            Self::Keyboard => &mut controller.keyboard.queue,
+            Self::Pointer => &mut controller.pointer.queue,
+        }
+    }
+}
+
+fn timestamp() -> u64 {
+    super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC).map_or(0, |[sec, ns]| {
+        u64::try_from(sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(ns).unwrap_or(0))
+    })
+}
+
+fn enqueue(queue: &mut VecDeque<InputEvent>, events: &[InputEvent], timestamp: u64) {
+    while queue.len() + events.len() + 1 > QUEUE_LIMIT {
+        while let Some(event) = queue.pop_front() {
+            if event.kind == ev_type::EV_SYN {
+                break;
+            }
+        }
+    }
+    queue.extend(events);
+    queue.push_back(InputEvent::new(
+        timestamp,
+        ev_type::EV_SYN,
+        ev_code::SYN_REPORT,
+        0,
+    ));
 }
 
 impl Keyboard {
@@ -162,64 +240,119 @@ impl Keyboard {
         } else {
             i32::from(pressed)
         };
-        let timestamp = super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC).map_or(
-            0,
-            |[sec, ns]| {
-                u64::try_from(sec)
-                    .unwrap_or(0)
-                    .saturating_mul(1_000_000_000)
-                    .saturating_add(u64::try_from(ns).unwrap_or(0))
-            },
-        );
-        if self.queue.len() + 2 > QUEUE_LIMIT {
-            self.queue.pop_front();
-            self.queue.pop_front();
-        }
-        self.queue
-            .push_back(InputEvent::new(timestamp, ev_type::EV_KEY, code, value));
-        self.queue.push_back(InputEvent::new(
+        let timestamp = timestamp();
+        enqueue(
+            &mut self.queue,
+            &[InputEvent::new(timestamp, ev_type::EV_KEY, code, value)],
             timestamp,
-            ev_type::EV_SYN,
-            ev_code::SYN_REPORT,
-            0,
-        ));
+        );
     }
 }
 
-fn poll(keyboard: &mut Keyboard) {
-    if !keyboard.enabled {
-        return;
+impl Pointer {
+    fn consume(&mut self, byte: u8) {
+        if self.length == 0 && byte & 8 == 0 {
+            return;
+        }
+        self.packet[self.length] = byte;
+        self.length += 1;
+        if self.length == self.packet.len() {
+            self.length = 0;
+            self.report();
+        }
     }
+
+    fn report(&mut self) {
+        let [status, x, y] = self.packet;
+        let delta = |byte, negative| i32::from(byte) - if negative { 256 } else { 0 };
+        let timestamp = timestamp();
+        let mut events = [InputEvent::default(); 5];
+        let mut count = 0;
+        for (axis, value) in [
+            (
+                0,
+                if status & 0x40 == 0 {
+                    delta(x, status & 0x10 != 0)
+                } else {
+                    0
+                },
+            ),
+            (
+                1,
+                if status & 0x80 == 0 {
+                    -delta(y, status & 0x20 != 0)
+                } else {
+                    0
+                },
+            ),
+        ] {
+            if value != 0 {
+                events[count] = InputEvent::new(timestamp, ev_type::EV_REL, axis, value);
+                count += 1;
+            }
+        }
+        let buttons = status & 7;
+        for (bit, code) in [ev_code::BTN_LEFT, ev_code::BTN_RIGHT, ev_code::BTN_MIDDLE]
+            .into_iter()
+            .enumerate()
+        {
+            let mask = 1 << bit;
+            if (self.buttons ^ buttons) & mask != 0 {
+                events[count] = InputEvent::new(
+                    timestamp,
+                    ev_type::EV_KEY,
+                    code,
+                    i32::from(buttons & mask != 0),
+                );
+                count += 1;
+            }
+        }
+        self.buttons = buttons;
+        if count != 0 {
+            enqueue(&mut self.queue, &events[..count], timestamp);
+        }
+    }
+}
+
+fn poll(controller: &mut Controller) {
     for _ in 0..32 {
         let status = read_port(STATUS);
         if status & OUTPUT_FULL == 0 {
             break;
         }
         let byte = read_port(DATA);
-        if status & (AUXILIARY | BAD_DATA) == 0 {
-            keyboard.consume(byte);
+        if status & BAD_DATA != 0 {
+            continue;
+        }
+        if status & AUXILIARY != 0 {
+            if controller.pointer.enabled {
+                controller.pointer.consume(byte);
+            }
+        } else if controller.keyboard.enabled {
+            controller.keyboard.consume(byte);
         }
     }
 }
 
-pub(super) fn ready() -> bool {
-    // SAFETY: The synchronous dispatcher owns the input queue.
-    let keyboard = unsafe { &mut *KEYBOARD.0.get() };
-    poll(keyboard);
-    !keyboard.queue.is_empty()
+pub(super) fn ready(input: Input) -> bool {
+    // SAFETY: The synchronous dispatcher owns the input queues.
+    let controller = unsafe { &mut *DEVICE.0.get() };
+    poll(controller);
+    !input.queue(controller).is_empty()
 }
 
-pub(super) fn read(output: &mut [u8]) -> Result<usize, i64> {
+pub(super) fn read(input: Input, output: &mut [u8]) -> Result<usize, i64> {
     use kernel_core::abi::errno;
     if output.len() < 24 {
         return Err(-errno::EINVAL);
     }
     // SAFETY: The synchronous dispatcher owns the input queue.
-    let keyboard = unsafe { &mut *KEYBOARD.0.get() };
-    poll(keyboard);
+    let controller = unsafe { &mut *DEVICE.0.get() };
+    poll(controller);
+    let queue = input.queue(controller);
     let mut count = 0;
     for slot in output.as_chunks_mut::<24>().0 {
-        let Some(event) = keyboard.queue.pop_front() else {
+        let Some(event) = queue.pop_front() else {
             break;
         };
         slot.copy_from_slice(&event.to_bytes());
