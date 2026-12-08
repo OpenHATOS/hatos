@@ -31,7 +31,9 @@ with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
 both clocks, relative and absolute timer waits, and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
 Unix stream socket pairs support bounded byte queues, descriptor flags, and
 peer close. Anonymous pipes use directional descriptors, preserve small
-writes atomically, and report EOF once the writer closes. File unlink supports absolute and directory-relative paths and
+writes atomically, and report EOF once the final writer descriptor closes.
+Descriptor duplication shares the open file and its status flags. Each
+descriptor retains its own close-on-exec flag. File unlink supports absolute and directory-relative paths and
 keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
 RAM files support create, truncate, append and same-filesystem rename.
 Timer waits spin on the calibrated counter in this single-task VM path.

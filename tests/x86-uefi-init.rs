@@ -138,8 +138,11 @@ extern "C" fn main() -> i32 {
     if !test_pipe() {
         return 20;
     }
+    if !test_descriptor_duplication() {
+        return 21;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes and pipes: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes and dup2: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -507,6 +510,33 @@ fn test_pipe() -> bool {
             && *__errno_location() == 9
             && write(writer, b"x".as_ptr(), 1) == 1
             && close(writer) == 0
+            && read(reader, byte.as_mut_ptr(), 1) == 1
+            && byte == [b'x']
+            && read(reader, byte.as_mut_ptr(), 1) == 0
+            && close(reader) == 0
+    }
+}
+
+fn test_descriptor_duplication() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut byte = [0_u8; 1];
+    // SAFETY: The output buffers hold two descriptors and one byte respectively.
+    unsafe {
+        if syscall(293, fds.as_mut_ptr(), 0x80800_u64) != 0 {
+            return false;
+        }
+        let [reader, writer] = fds;
+        let saved_stdout = syscall(72, 1_i32, 1030_u64, 10_u64);
+        saved_stdout >= 10
+            && syscall(72, saved_stdout, 1_u64) == 1
+            && syscall(33, writer, 1_i32) == 1
+            && syscall(72, 1_i32, 1_u64) == 0
+            && close(writer) == 0
+            && read(reader, byte.as_mut_ptr(), 1) == -1
+            && *__errno_location() == 11
+            && write(1, b"x".as_ptr(), 1) == 1
+            && syscall(33, saved_stdout, 1_i32) == 1
+            && syscall(3, saved_stdout) == 0
             && read(reader, byte.as_mut_ptr(), 1) == 1
             && byte == [b'x']
             && read(reader, byte.as_mut_ptr(), 1) == 0

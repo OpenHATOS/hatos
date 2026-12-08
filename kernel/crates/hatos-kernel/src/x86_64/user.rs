@@ -489,12 +489,7 @@ fn write_file(fd: u64, address: u64, length: u64) -> i64 {
         // SAFETY: The checked range is readable and there is only one task.
         unsafe { core::slice::from_raw_parts(data, length) }
     };
-    if matches!(fd, 1 | 2) {
-        super::serial_bytes(input);
-        i64::try_from(length).unwrap_or(-22)
-    } else {
-        super::fs::write(fd, input)
-    }
+    super::fs::write(fd, input)
 }
 
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
@@ -843,6 +838,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> 
         1 => write_file(args[0], args[1], args[2]),
         16 => ioctl(args[0], args[1], args[2]),
         9 => mmap(args),
+        33 => super::fs::dup2(args[0], args[1]),
         39 | 186 => 1,
         61 => {
             use kernel_core::abi::{errno, proc};
