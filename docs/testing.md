@@ -252,6 +252,12 @@ GitHub secret scanning (`secret_scanning: enabled`) and push protection
 repository settings (verified `2026-12-08`, free for public repositories; no
 workflow required).
 
+Automated dependency and GitHub Actions updates are managed by Renovate
+(`renovate.json`: `config:recommended`, 3-day `minimumReleaseAge`, squash
+auto-merge for `minor`, `patch`, `pin`, and `digest` updates) alongside GitHub
+Dependabot security updates (`dependabot_security_updates: enabled`, verified
+`2026-12-08`).
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host
