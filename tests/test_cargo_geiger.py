@@ -60,13 +60,68 @@ class CargoGeigerScriptTests(unittest.TestCase):
             row = cargo_geiger.scan_manifest(
                 Path("kernel/crates/hatos-kernel/Cargo.toml"),
                 target="aarch64-unknown-none-softfloat",
+                features=["x86-uefi"],
             )
         self.assertEqual(row["crate"], "hatos-kernel")
         cmd = run_mock.call_args.args[0]
         self.assertIn("--color", cmd)
         self.assertIn("never", cmd)
+        self.assertIn("--features", cmd)
+        self.assertIn("x86-uefi", cmd)
         env = run_mock.call_args.kwargs["env"]
         self.assertEqual(env["CARGO_BUILD_TARGET"], "aarch64-unknown-none-softfloat")
+
+    def test_collect_reports_scans_both_kernel_targets_explicitly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            for crate in ("hatos-init",):
+                manifest = root / "crates" / crate / "Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(f"[package]\nname = '{crate}'\n", encoding="utf-8")
+            for kcrate in ("hatos-boot", "hatos-kernel"):
+                manifest = root / "kernel" / "crates" / kcrate / "Cargo.toml"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text(f"[package]\nname = '{kcrate}'\n", encoding="utf-8")
+
+            calls: list[tuple[str, str | None, list[str] | None]] = []
+
+            def fake_scan(
+                manifest_path: Path,
+                target: str | None = None,
+                features: list[str] | None = None,
+            ) -> dict[str, str]:
+                calls.append((manifest_path.parent.name, target, features))
+                return {
+                    "crate": manifest_path.parent.name,
+                    "status": "!",
+                    "functions": "0/0",
+                    "expressions": "1/1",
+                    "impls": "0/0",
+                    "traits": "0/0",
+                    "methods": "0/0",
+                }
+
+            with mock.patch.object(cargo_geiger, "scan_manifest", side_effect=fake_scan):
+                reports = cargo_geiger.collect_reports(root)
+
+        self.assertEqual(
+            calls,
+            [
+                ("hatos-init", None, None),
+                ("hatos-boot", "aarch64-unknown-none-softfloat", None),
+                ("hatos-kernel", "aarch64-unknown-none-softfloat", ["x86-uefi"]),
+                ("hatos-kernel", "x86_64-unknown-uefi", ["x86-uefi"]),
+            ],
+        )
+        self.assertEqual(
+            [(scope, row["crate"]) for scope, row in reports],
+            [
+                ("userspace", "hatos-init"),
+                ("kernel", "hatos-boot"),
+                ("kernel (aarch64)", "hatos-kernel"),
+                ("kernel (x86_64-uefi)", "hatos-kernel-x86"),
+            ],
+        )
 
     def test_scan_manifest_raises_on_missing_output(self) -> None:
         fake_proc = subprocess.CompletedProcess(
