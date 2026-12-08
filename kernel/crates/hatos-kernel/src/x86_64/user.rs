@@ -1467,6 +1467,13 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
     match request {
+        0x4004_45a0 => {
+            let Some(input) = user_buffer(address, 4, false) else {
+                return -errno::EFAULT;
+            };
+            // SAFETY: The validated buffer holds the evdev clock ID.
+            super::fs::input_clock(fd, unsafe { input.cast::<i32>().read_unaligned() })
+        }
         0x4600 | 0x4602 => {
             framebuffer_ioctl(fd, request, address).map_or_else(|error| error, |()| 0)
         }

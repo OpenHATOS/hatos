@@ -47,7 +47,7 @@ descriptor retains its own close-on-exec flag. Pathname Unix stream sockets
 support bind, listen, connect and accept with a bounded queue. Unnamed peers
 can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
 connect or listen and the guest’s current root-only UID and GID. Connected Unix streams support vectored `sendmsg` and `recvmsg`.
-`SCM_RIGHTS` passes regular file descriptors and retains them until receipt
+`SCM_RIGHTS` passes regular file and `/dev/null` descriptors and retains them until receipt
 or discard. Socket and other special descriptors are currently excluded.
 An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
 readiness events, level-triggered watches and one-shot rearming. The current
@@ -85,7 +85,10 @@ window for the executable, anonymous memory, heap, and stack. The first
 48 MiB cover the executable and anonymous maps. The kernel reserves a
 512 MiB heap below 1 GiB for process images and other kernel allocations.
 New processes can fail to allocate memory before the task table fills.
-The framebuffer mapping starts after the private window. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+The framebuffer mapping starts after the private window. The polled QEMU
+i8042 keyboard publishes Linux input events at `/dev/input/event0`.
+The compositor reads monotonic event timestamps and key press, release and
+repeat events. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
 `/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
 command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
 pointer, return address, flags, arguments, and preserved integer registers

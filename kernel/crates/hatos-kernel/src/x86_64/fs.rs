@@ -74,6 +74,7 @@ struct EpollWatch {
 
 enum File {
     Epoll(VecDeque<EpollWatch>),
+    Keyboard,
     Console {
         access: u32,
         rdev: u64,
@@ -121,6 +122,8 @@ enum File {
 fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
     match rdev {
         0x0401 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0d40 if access == open_flags::O_RDONLY => Ok(File::Keyboard),
+        0x0d40 => Err(-errno::EACCES),
         0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
@@ -353,6 +356,12 @@ impl Namespace {
                 st_rdev: (1 << 8) | 3,
                 ..Stat::default()
             }),
+            File::Keyboard => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o440,
+                st_nlink: 1,
+                st_rdev: (13 << 8) | 64,
+                ..Stat::default()
+            }),
             File::Epoll(_) => Ok(Stat {
                 st_mode: 0o600,
                 st_nlink: 1,
@@ -428,12 +437,22 @@ impl Namespace {
                 // directories without claiming any devices.
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
+                if super::ps2::enabled() {
+                    volume.mkdir_all("/class/input/event0/device", 0o755)?;
+                    let name =
+                        volume.create_file("/class/input/event0/device/name", 0o444, false)?;
+                    volume.write_at(name, 0, b"HATOS PS/2 Keyboard\n")?;
+                }
             }
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
+                if super::ps2::enabled() {
+                    volume.mkdir_all("/input", 0o755)?;
+                    volume.create_char_dev("/input/event0", 0o440, 13, 64)?;
+                }
                 if self.framebuffer.is_some() {
                     volume.create_char_dev("/fb0", 0o600, 29, 0)?;
                 }
@@ -877,6 +896,7 @@ impl Namespace {
                     Ok(count)
                 }
             }
+            File::Keyboard => super::ps2::read(output),
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Listener { .. } => Err(-errno::ENOTCONN),
@@ -978,7 +998,10 @@ impl Namespace {
         for &fd in descriptors {
             let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
             let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
-            if !matches!(self.files.get(&descriptor.file), Some(File::Regular { .. })) {
+            if !matches!(
+                self.files.get(&descriptor.file),
+                Some(File::Regular { .. } | File::Null { .. })
+            ) {
                 return Err(-errno::EOPNOTSUPP);
             }
             files.push(descriptor.file);
@@ -1411,6 +1434,7 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
 fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
     use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
     let ready = match file {
+        File::Keyboard => i16::from(super::ps2::ready()) * POLLIN,
         File::Epoll(watches) => {
             i16::from(watches.iter().any(|watch| epoll_ready(ns, watch) != 0)) * POLLIN
         }
@@ -1669,6 +1693,19 @@ pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebu
         }
         ns.framebuffer.ok_or(-errno::ENODEV)
     })
+}
+
+pub(super) fn input_clock(fd: u64, clock: i32) -> i64 {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Keyboard) {
+            return Err(-errno::ENOTTY);
+        }
+        if clock != 1 {
+            return Err(-errno::EINVAL);
+        }
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {

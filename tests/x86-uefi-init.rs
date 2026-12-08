@@ -219,8 +219,11 @@ extern "C" fn main(
     if !test_positioned_file_io() {
         return 35;
     }
+    if !test_keyboard_device() {
+        return 36;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS and positioned I/O: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O and keyboard: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -1141,5 +1144,39 @@ fn test_positioned_file_io() -> bool {
             && syscall(18, fd, b"x".as_ptr(), 1_u64, -1_i64) == -1
             && *__errno_location() == 22
             && close(fd) == 0
+    }
+}
+
+fn test_keyboard_device() -> bool {
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut event = [0_u8; 24];
+    let marker = b"HATOS PS/2 fixture waiting\n";
+    // SAFETY: Paths are static C strings and the buffer holds a complete event.
+    unsafe {
+        let keyboard = open(c"/dev/input/event0".as_ptr(), 0x800);
+        let clock = 1_i32;
+        if keyboard < 0
+            || ioctl(keyboard, 0x4004_45a0, &raw const clock) != 0
+            || read(keyboard, event.as_mut_ptr(), event.len()) != -1
+            || *__errno_location() != 11
+            || write(1, marker.as_ptr(), marker.len()) != marker.len() as isize
+        {
+            return false;
+        }
+        let mut poll = PollFd {
+            fd: keyboard,
+            events: 1,
+            revents: 0,
+        };
+        syscall(7, &raw mut poll, 1_u64, 5000_i32) == 1
+            && poll.revents == 1
+            && read(keyboard, event.as_mut_ptr(), event.len()) == 24
+            && event[16..24] == [1, 0, 30, 0, 1, 0, 0, 0]
+            && close(keyboard) == 0
     }
 }

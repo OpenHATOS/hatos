@@ -21,6 +21,7 @@ mod clock;
 mod fs;
 mod gop;
 mod heap;
+mod ps2;
 mod random;
 
 #[cfg(has_initramfs)]
@@ -126,6 +127,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
             unsafe { heap::init(heap_address as *mut u8) };
+            ps2::init();
             enter_kernel(framebuffer);
         }
         if status != INVALID_PARAMETER {
