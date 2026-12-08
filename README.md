@@ -164,7 +164,7 @@ on AArch64 and x86-64.
 single-vCPU OVMF VM and runs a static musl fixture as PID 1. The fixture
 checks console output, anonymous memory mapping, the initial RAM-backed mounts,
 file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
-pathname Unix datagram exchange and directory reads. See the
+pathname Unix datagram exchange, directory reads, and clock queries. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.

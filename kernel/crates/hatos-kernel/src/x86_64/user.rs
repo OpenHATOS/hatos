@@ -697,6 +697,19 @@ fn getdents64(fd: u64, address: u64, length: u64) -> i64 {
     })
 }
 
+fn clock_gettime(clock: u64, address: u64) -> i64 {
+    let time = match super::clock::gettime(clock) {
+        Ok(time) => time,
+        Err(error) => return error,
+    };
+    let Some(output) = user_buffer(address, size_of::<[i64; 2]>(), true) else {
+        return -14;
+    };
+    // SAFETY: The validated user range can receive both timespec fields.
+    unsafe { output.cast::<[i64; 2]>().write_unaligned(time) };
+    0
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
     let args = unsafe { &*args };
@@ -735,6 +748,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             },
         ),
         217 => getdents64(args[0], args[1], args[2]),
+        228 => clock_gettime(args[0], args[1]),
         257 => read_path(args[1]).map_or_else(
             |error| error,
             |path| {

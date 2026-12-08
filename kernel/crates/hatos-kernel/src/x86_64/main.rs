@@ -17,6 +17,7 @@ extern crate alloc;
 use alloc::vec;
 use heap::{HEAP_BYTES, HEAP_PAGES};
 
+mod clock;
 mod fs;
 mod heap;
 
@@ -80,6 +81,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
         .filter(|address| *address <= user::USER_BASE - HEAP_BYTES && address % 4096 == 0)
         .unwrap_or_else(|| fail("invalid kernel heap address"));
 
+    clock::init(system_table);
     for _ in 0..3 {
         let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
         // SAFETY: The caller owns the writable map buffer and all output slots.

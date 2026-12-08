@@ -110,8 +110,11 @@ extern "C" fn main() -> i32 {
     if !test_directory() {
         return 13;
     }
+    if !test_clock() {
+        return 14;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram and directory: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory and clock: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -292,6 +295,35 @@ fn test_directory() -> bool {
         let child = syscall(257, fd, c"cmdline".as_ptr(), 0_u64, 0_u64);
         child >= 0 && close(child as i32) == 0 && close(fd) == 0
     }
+}
+
+fn test_clock() -> bool {
+    let mut start = [0_i64; 2];
+    let mut end = [0_i64; 2];
+    let mut wall = [0_i64; 2];
+    // SAFETY: Each pointer references a complete writable Linux timespec.
+    unsafe {
+        if syscall(228, 1_u64, start.as_mut_ptr()) != 0
+            || syscall(228, 0_u64, wall.as_mut_ptr()) != 0
+            || wall[0] < 946_684_800
+            || !(0..1_000_000_000).contains(&wall[1])
+            || syscall(228, 99_u64, end.as_mut_ptr()) >= 0
+        {
+            return false;
+        }
+        for _ in 0..100 {
+            if syscall(228, 1_u64, end.as_mut_ptr()) != 0
+                || end < start
+                || !(0..1_000_000_000).contains(&end[1])
+            {
+                return false;
+            }
+            if end > start {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[panic_handler]
