@@ -11,7 +11,7 @@ use crate::{
 };
 use alloc::vec;
 use kernel_core::{
-    abi::{KernelSigAction, Timespec, UtsName, clock_id, errno, map_flags, nr, rlimit},
+    abi::{KernelSigAction, SigInfo, Timespec, UtsName, clock_id, errno, map_flags, nr, rlimit},
     jobctl::{self, WaitEventFlags},
 };
 
@@ -122,8 +122,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
         nr::WAITID => sys_waitid(args[0], args[1], args[2], args[3]),
         nr::KILL => sys_kill(args[0], args[1]),
         nr::TKILL | nr::TGKILL => sys_tgkill(args[0], args[1]),
+        nr::RT_SIGSUSPEND => sys_rt_sigsuspend(args[0], args[1]),
         nr::RT_SIGACTION => sys_rt_sigaction(args[0], args[1], args[2]),
         nr::RT_SIGPROCMASK => sys_rt_sigprocmask(args[0], args[1], args[2]),
+        nr::RT_SIGPENDING => sys_rt_sigpending(args[0], args[1]),
+        nr::RT_SIGTIMEDWAIT => sys_rt_sigtimedwait(args[0], args[1], args[2], args[3]),
+        nr::RT_SIGQUEUEINFO => sys_rt_sigqueueinfo(args[0], args[1], args[2]),
+        nr::RT_TGSIGQUEUEINFO => sys_rt_tgsigqueueinfo(args[0], args[1], args[2], args[3]),
         nr::SETPGID => sys_setpgid(args[0], args[1]),
         nr::GETPGID => sys_getpgid(args[0]),
         nr::SETSID => sched::setsid().map_or_else(|e| e, i64::from),
@@ -442,7 +447,7 @@ fn sys_tgkill(tid: u64, sig: u64) -> i64 {
         reason = "Linux tid/sig are 32-bit values"
     )]
     let (target, sig_u32) = (tid as i32, sig as u32);
-    sched::kill(target, sig_u32).map_or_else(|e| e, |()| 0)
+    sched::tkill(target, sig_u32).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_rt_sigaction(sig: u64, act_va: u64, oldact_va: u64) -> i64 {
@@ -490,6 +495,105 @@ fn sys_rt_sigprocmask(how: u64, set_va: u64, oldset_va: u64) -> i64 {
         return e;
     }
     0
+}
+
+fn sys_rt_sigpending(set_va: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return -errno::EINVAL;
+    }
+    let pending = sched::rt_sigpending();
+    uaccess::copy_to_user(set_va, &pending.to_le_bytes()).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_rt_sigsuspend(mask_va: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return -errno::EINVAL;
+    }
+    let new_mask = match uaccess::read_user_bytes::<8>(mask_va) {
+        Ok(raw) => u64::from_le_bytes(raw),
+        Err(e) => return e,
+    };
+    sched::set_temporary_sigmask(new_mask);
+    loop {
+        if sched::has_interrupting_signal() {
+            return -errno::EINTR;
+        }
+        sched::sleep_ns(1_000_000);
+    }
+}
+
+fn sys_rt_sigtimedwait(set_va: u64, info_va: u64, timeout_va: u64, sigsetsize: u64) -> i64 {
+    if sigsetsize != 8 {
+        return -errno::EINVAL;
+    }
+    let wait_mask = match uaccess::read_user_bytes::<8>(set_va) {
+        Ok(raw) => u64::from_le_bytes(raw) & !jobctl::UNMASKABLE_SIGNAL_MASK,
+        Err(e) => return e,
+    };
+    let deadline_ns = if timeout_va != 0 {
+        let raw = match uaccess::read_user_bytes::<16>(timeout_va) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or_default());
+        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or_default());
+        if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+            return -errno::EINVAL;
+        }
+        let dur = sec
+            .cast_unsigned()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec.cast_unsigned());
+        Some(drivers::timer::uptime_ns().saturating_add(dur))
+    } else {
+        None
+    };
+
+    loop {
+        if let Some(si) = sched::dequeue_pending_signal(wait_mask) {
+            if info_va != 0
+                && let Err(e) = uaccess::write_pod(info_va, &si)
+            {
+                return e;
+            }
+            return i64::from(si.si_signo);
+        }
+        if sched::has_interrupting_signal() {
+            return -errno::EINTR;
+        }
+        if let Some(dl) = deadline_ns
+            && drivers::timer::uptime_ns() >= dl
+        {
+            return -errno::EAGAIN;
+        }
+        sched::sleep_ns(1_000_000);
+    }
+}
+
+fn sys_rt_sigqueueinfo(pid: u64, sig: u64, info_va: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux rt_sigqueueinfo pid/sig are 32-bit values"
+    )]
+    let (target, sig_u32) = (pid as i32, sig as u32);
+    let info = match uaccess::read_pod::<SigInfo>(info_va) {
+        Ok(si) => si,
+        Err(e) => return e,
+    };
+    sched::queue_siginfo(target, None, sig_u32, info).map_or_else(|e| e, |()| 0)
+}
+
+fn sys_rt_tgsigqueueinfo(proc_arg: u64, thread_arg: u64, sig: u64, info_va: u64) -> i64 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Linux rt_tgsigqueueinfo tgid/tid/sig are 32-bit values"
+    )]
+    let (proc_id, thread_id, sig_u32) = (proc_arg as i32, thread_arg as i32, sig as u32);
+    let info = match uaccess::read_pod::<SigInfo>(info_va) {
+        Ok(si) => si,
+        Err(e) => return e,
+    };
+    sched::queue_siginfo(proc_id, Some(thread_id), sig_u32, info).map_or_else(|e| e, |()| 0)
 }
 
 fn write_uts_field(dst: &mut [u8; 65], text: &str) {

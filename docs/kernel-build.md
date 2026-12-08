@@ -221,8 +221,11 @@ include:
   helper as `ppoll`, with `FD_SETSIZE` bitsets, `poll_select_finish` remaining
   timeout writeback, and atomic temporary signal masks whose `saved_sigmask` is
   restored via `UserSignalFrame`/`rt_sigreturn` on `EINTR` or directly on
-  non-signal exits), and AArch64 user signal delivery (`rt_sigaction`/
-  `rt_sigprocmask`/`rt_sigreturn` trampoline). A new signal frame replaces an
+  non-signal exits), AArch64 user signal delivery (`rt_sigaction`/
+  `rt_sigprocmask`/`rt_sigreturn` trampoline), and queued POSIX signal syscalls
+  (`rt_sigsuspend`, `rt_sigpending`, `rt_sigtimedwait`, `rt_sigqueueinfo`,
+  `rt_tgsigqueueinfo`, plus FIFO real-time `SIGRTMIN..=SIGRTMAX` queueing with
+  `siginfo_t` payload, [#80](https://github.com/OpenHATOS/hatos/issues/80)). A new signal frame replaces an
   existing authorization at the same address; distinct addresses remain recorded
   regardless of stack order. At the 64-record limit, delivery of a distinct
   frame fails with SIGSEGV. Abandoned frames at distinct addresses can exhaust
