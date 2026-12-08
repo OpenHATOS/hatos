@@ -1,0 +1,459 @@
+//! Single-address-space userspace entry and syscall dispatch for the UEFI bring-up.
+use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
+use core::{
+    arch::{asm, naked_asm},
+    ptr::{addr_of_mut, copy_nonoverlapping},
+};
+
+const USER_BASE: usize = 0x4000_0000;
+const USER_SIZE: usize = 16 * 1024 * 1024;
+const STACK_SIZE: usize = 256 * 1024;
+const PAGE_SIZE: usize = 4096;
+const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
+const NX: u64 = 1 << 63;
+const PRESENT: u64 = 1;
+const WRITE: u64 = 2;
+const USER_ACCESS: u64 = 4;
+const PAGE_COUNT: usize = USER_SIZE / PAGE_SIZE;
+
+#[repr(C, align(4096))]
+struct Backing([u8; USER_SIZE]);
+
+#[repr(C, align(16))]
+struct KernelStack([u8; 32768]);
+
+static mut USER: Backing = Backing([0; USER_SIZE]);
+static mut KERNEL_STACK: KernelStack = KernelStack([0; 32768]);
+static mut GDT: [u64; 7] = [0; 7];
+static mut TSS: [u8; 104] = [0; 104];
+
+#[derive(Clone, Copy)]
+pub(super) struct Entry {
+    instruction: u64,
+    stack: u64,
+}
+
+static mut RIGHTS: [u64; PAGE_COUNT] = [0; PAGE_COUNT];
+static mut USER_PAGES: *mut u64 = core::ptr::null_mut();
+static mut NEXT_MAPPING: usize = 0;
+static mut CLEAR_CHILD_TID: u64 = 0;
+
+pub(super) fn load(elf: &[u8]) -> Entry {
+    let image = kernel_core::elf::parse_for_machine(elf, kernel_core::elf::Machine::X86_64)
+        .unwrap_or_else(|_| fail("expected a static x86-64 ELF"));
+    let end_of_image = USER_BASE + USER_SIZE - STACK_SIZE;
+    let instruction = image.entry;
+    if image.phdr_vaddr == 0 || image.highest_vaddr >= end_of_image as u64 {
+        fail("ELF exceeds bring-up address space");
+    }
+    reject_interpreter(elf, &image);
+    let backing = addr_of_mut!(USER).cast::<u8>();
+    if backing as usize + USER_SIZE > FOUR_GIB {
+        fail("user backing image above 4 GiB");
+    }
+    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+    let mut executable_entry = false;
+    for segment in image.segments() {
+        let offset = usize::try_from(segment.vaddr)
+            .ok()
+            .and_then(|address| address.checked_sub(USER_BASE))
+            .unwrap_or_else(|| fail("ELF segment precedes bring-up address space"));
+        if segment.memsz == 0 {
+            continue;
+        }
+        if segment.exec
+            && (segment.vaddr..segment.vaddr + segment.memsz as u64).contains(&instruction)
+        {
+            executable_entry = true;
+        }
+        // SAFETY: The common parser bounds segment file ranges and sizes, and
+        // this function bounds virtual addresses within the user backing.
+        unsafe {
+            let end = offset + segment.memsz;
+            for index in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+                let page = rights.add(index);
+                let previous = page.read();
+                let mut flags = PRESENT | USER_ACCESS;
+                if segment.write || previous & WRITE != 0 {
+                    flags |= WRITE;
+                }
+                if !segment.exec && (previous == 0 || previous & NX != 0) {
+                    flags |= NX;
+                }
+                page.write(flags);
+            }
+            copy_nonoverlapping(
+                elf.as_ptr().add(segment.offset),
+                backing.add(offset),
+                segment.filesz,
+            );
+        }
+    }
+    if !executable_entry {
+        fail("ELF entry not covered by an executable segment");
+    }
+    // SAFETY: The image ended below the reserved stack. Only this CPU uses
+    // the rights and bump pointer during startup.
+    unsafe {
+        for index in (USER_SIZE - STACK_SIZE) / PAGE_SIZE..PAGE_COUNT {
+            rights.add(index).write(PRESENT | USER_ACCESS | WRITE | NX);
+        }
+        let end = usize::try_from(image.highest_vaddr)
+            .unwrap_or_else(|_| fail("ELF address exceeds native pointer width"));
+        NEXT_MAPPING = (end - USER_BASE).div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    }
+    initial_stack(&image, backing)
+}
+
+fn reject_interpreter(elf: &[u8], image: &kernel_core::elf::ElfImage) {
+    let phoff = elf
+        .get(32..40)
+        .and_then(|p| p.try_into().ok())
+        .map_or_else(|| fail("missing ELF phoff"), usize::from_le_bytes);
+    for idx in 0..usize::from(image.phnum) {
+        let off = phoff + idx * usize::from(image.phentsize);
+        if elf.get(off..off + 4) == Some(&3_u32.to_le_bytes()) {
+            fail("dynamic ELF interpreter unsupported");
+        }
+    }
+}
+
+fn initial_stack(image: &kernel_core::elf::ElfImage, backing: *mut u8) -> Entry {
+    let argv = USER_SIZE - 64;
+    let random = USER_SIZE - 32;
+    // Fixed, non-secret bytes for this diagnostic process. Production AT_RANDOM
+    // requires a real random source.
+    let random_bytes = *b"local ABI probe!";
+    let words = [
+        1,
+        (USER_BASE + argv) as u64,
+        0,
+        0, // argc, argv, envp
+        3,
+        image.phdr_vaddr, // AT_PHDR
+        4,
+        u64::from(image.phentsize),
+        5,
+        u64::from(image.phnum),
+        6,
+        PAGE_SIZE as u64,
+        9,
+        image.entry,
+        23,
+        0, // AT_SECURE
+        25,
+        (USER_BASE + random) as u64,
+        31,
+        (USER_BASE + argv) as u64,
+        0,
+        0,
+    ];
+    let rsp = (argv - size_of_val(&words)) & !15;
+    // SAFETY: The argument string, random data and stack words occupy disjoint
+    // checked regions at the top of the probe's writable user backing.
+    unsafe {
+        copy_nonoverlapping(c"/init".as_ptr().cast(), backing.add(argv), 6);
+        copy_nonoverlapping(
+            random_bytes.as_ptr(),
+            backing.add(random),
+            random_bytes.len(),
+        );
+        copy_nonoverlapping(
+            words.as_ptr().cast::<u8>(),
+            backing.add(rsp),
+            size_of_val(&words),
+        );
+    }
+    Entry {
+        instruction: image.entry,
+        stack: (USER_BASE + rsp) as u64,
+    }
+}
+
+/// Map the probe's fixed ring-3 region, with supervisor-only kernel leaves.
+pub(super) unsafe fn map(root: *mut u64) {
+    let backing = addr_of_mut!(USER).cast::<u8>();
+    // SAFETY: The caller allocated 14 aligned pages. The first six hold the
+    // identity map, and the remaining eight hold the 16 MiB of probe mappings.
+    unsafe {
+        let directory = root.add(3 * 512);
+        let pages = root.add(6 * 512);
+        USER_PAGES = pages;
+        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+        for index in 0..USER_SIZE / HUGE_PAGE_SIZE {
+            directory
+                .add(index)
+                .write(pages.add(index * 512) as u64 | 7);
+        }
+        for page in 0..PAGE_COUNT {
+            let flags = rights.add(page).read();
+            if flags != 0 {
+                pages
+                    .add(page)
+                    .write(backing.add(page * PAGE_SIZE) as u64 | flags);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn enable_nx() {
+    let low: u32;
+    let high: u32;
+    // SAFETY: EFER is an architectural MSR on the x86-64 VM CPU.
+    unsafe {
+        asm!("rdmsr", in("ecx") 0xc000_0080_u32, out("eax") low, out("edx") high, options(nostack));
+        write_msr(
+            0xc000_0080,
+            (u64::from(high) << 32) | u64::from(low) | 0x801,
+        );
+    }
+}
+
+unsafe fn write_msr(register: u32, value: u64) {
+    let halves = value.to_le_bytes();
+    let low = u32::from_le_bytes([halves[0], halves[1], halves[2], halves[3]]);
+    let high = u32::from_le_bytes([halves[4], halves[5], halves[6], halves[7]]);
+    // SAFETY: Called at CPL0 with architectural syscall MSRs.
+    unsafe {
+        asm!("wrmsr", in("ecx") register, in("eax") low, in("edx") high, options(nostack));
+    }
+}
+
+fn gate(handler: unsafe extern "C" fn()) -> [u64; 2] {
+    let pc = handler as *const () as u64;
+    [
+        (pc & 0xffff) | (8 << 16) | (0x8e << 40) | ((pc & 0xffff_0000) << 32),
+        pc >> 32,
+    ]
+}
+
+pub(super) fn enter(program: Entry) -> ! {
+    let gdt = addr_of_mut!(GDT).cast::<u64>();
+    let tss = addr_of_mut!(TSS).cast::<u8>();
+    let idt = addr_of_mut!(IDT).cast::<[u64; 2]>();
+    let gdtr = DescriptorTable {
+        limit: 55,
+        base: gdt as u64,
+    };
+    let idtr = DescriptorTable {
+        limit: 4095,
+        base: idt as u64,
+    };
+    let base = tss as u64;
+    let tss_low = 0x67 | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | ((base & 0xff00_0000) << 32);
+    serial("HATOS x86 kernel: entering ring-3 ELF at ");
+    serial_hex(program.instruction);
+    serial("\r\n");
+
+    // SAFETY: All descriptor objects and the ring-0 stack live in the mapped
+    // EFI image. Interrupts remain disabled. Only the known test ELF is mapped
+    // at user privilege. The single CPU uses a dedicated syscall stack.
+    unsafe {
+        gdt.add(1).write(0x00af_9a00_0000_ffff);
+        gdt.add(2).write(0x00cf_9200_0000_ffff);
+        gdt.add(3).write(0x00cf_f200_0000_ffff);
+        gdt.add(4).write(0x00af_fa00_0000_ffff);
+        gdt.add(5).write(tss_low);
+        gdt.add(6).write(base >> 32);
+        tss.add(4)
+            .cast::<u64>()
+            .write_unaligned((addr_of_mut!(KERNEL_STACK) as u64) + 32768);
+        tss.add(102).cast::<u16>().write_unaligned(104);
+        idt.add(6).write(gate(no_code_fault));
+        idt.add(13).write(gate(protection_fault));
+        idt.add(14).write(gate(page_fault));
+        asm!("lgdt [{}]", "lidt [{}]", in(reg) &raw const gdtr, in(reg) &raw const idtr, options(readonly, nostack));
+        asm!("ltr ax", in("ax") 0x28_u16, options(nostack));
+        write_msr(0xc000_0081, (0x10 << 48) | (8 << 32));
+        write_msr(0xc000_0082, syscall_entry as *const () as u64);
+        write_msr(0xc000_0084, 0x700);
+        asm!(
+            "push 0x1b",
+            "push {user_stack}",
+            "push 2",
+            "push 0x23",
+            "push {entry}",
+            "xor edx, edx",
+            "iretq",
+            user_stack = in(reg) program.stack,
+            entry = in(reg) program.instruction,
+            options(noreturn),
+        );
+    }
+}
+
+#[repr(C, align(16))]
+struct FloatingPointState([u8; 512]);
+
+static mut USER_RSP: u64 = 0;
+static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512]);
+
+#[unsafe(naked)]
+unsafe extern "C" fn syscall_entry() {
+    naked_asm!(
+        "mov [rip + {user_rsp}], rsp",
+        "lea rsp, [rip + {stack} + 32768]",
+        "push r11",
+        "push rcx",
+        "push r9",
+        "push r8",
+        "push r10",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "fxsave64 [rip + {fp}]",
+        "mov rsi, rsp",
+        "mov rdi, rax",
+        "call {handler}",
+        "fxrstor64 [rip + {fp}]",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop r10",
+        "pop r8",
+        "pop r9",
+        "pop rcx",
+        "pop r11",
+        "mov rsp, [rip + {user_rsp}]",
+        "sysretq",
+        user_rsp = sym USER_RSP,
+        fp = sym FLOATING_POINT_STATE,
+        stack = sym KERNEL_STACK,
+        handler = sym dispatch_syscall,
+    );
+}
+
+fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
+    let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
+    let end = start.checked_add(len)?;
+    if end > USER_SIZE || start >= USER_SIZE {
+        return None;
+    }
+    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+    if len != 0 {
+        for page in start / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
+            // SAFETY: The range limits every page index and this is the only CPU.
+            let flags = unsafe { rights.add(page).read() };
+            if flags & PRESENT == 0 || (write && flags & WRITE == 0) {
+                return None;
+            }
+        }
+    }
+    // SAFETY: The validated range is within the static backing allocation.
+    Some(unsafe { addr_of_mut!(USER).cast::<u8>().add(start) })
+}
+
+fn mmap(arguments: &[u64; 6]) -> i64 {
+    let [hint, length, protection, flags, _, offset] = *arguments;
+    if hint != 0 || flags != 0x22 || offset != 0 || protection != 3 || length == 0 {
+        return -22;
+    }
+    let Ok(length) = usize::try_from(length) else {
+        return -12;
+    };
+    let Some(size) = length.checked_next_multiple_of(PAGE_SIZE) else {
+        return -12;
+    };
+    // SAFETY: The mapping pointer is initialized at boot, offsets are limited
+    // to the unused span before the stack and syscalls run on only one CPU.
+    unsafe {
+        let start = NEXT_MAPPING;
+        let Some(end) = start
+            .checked_add(size)
+            .filter(|end| *end <= USER_SIZE - STACK_SIZE)
+        else {
+            return -12;
+        };
+        let backing = addr_of_mut!(USER).cast::<u8>();
+        let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+        for offset in (start..end).step_by(PAGE_SIZE) {
+            let index = offset / PAGE_SIZE;
+            let flags = PRESENT | USER_ACCESS | WRITE | NX;
+            USER_PAGES
+                .add(index)
+                .write(backing.add(offset) as u64 | flags);
+            rights.add(index).write(flags);
+            asm!("invlpg [{}]", in(reg) USER_BASE + offset, options(nostack, preserves_flags));
+        }
+        NEXT_MAPPING = end;
+        i64::try_from(USER_BASE + start)
+            .unwrap_or_else(|_| fail("mapping exceeds signed address limit"))
+    }
+}
+
+extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
+    // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
+    let args = unsafe { &*args };
+    match number {
+        1 if matches!(args[0], 1 | 2) => {
+            let Ok(len) = usize::try_from(args[2]) else {
+                return -22;
+            };
+            let Some(data) = user_buffer(args[1], len, false) else {
+                return -14;
+            };
+            // SAFETY: user_buffer proved the buffer lies in mapped pages.
+            let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+            super::serial_bytes(bytes);
+            i64::try_from(len).unwrap_or_else(|_| fail("write count exceeds signed limit"))
+        }
+        1 => -9,
+        9 => mmap(args),
+        39 | 186 => 1,
+        60 | 231 => {
+            // SAFETY: The only CPU owns the stored pointer. Revalidate the
+            // range before clearing it at exit.
+            if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
+                // SAFETY: user_buffer checked four writable bytes.
+                unsafe { tid.cast::<u32>().write_unaligned(0) };
+            }
+            serial("HATOS x86 kernel: /init exit=");
+            serial_hex(args[0]);
+            serial("\r\n");
+            super::halt()
+        }
+        158 if args[0] == 0x1002 && user_buffer(args[1], 8, false).is_some() => {
+            // SAFETY: Userspace requested a checked, canonical FS base.
+            unsafe { write_msr(0xc000_0100, args[1]) };
+            0
+        }
+        158 => -22,
+        218 => {
+            // SAFETY: The single CPU stores this pointer for revalidation at exit.
+            unsafe { CLEAR_CHILD_TID = args[0] };
+            1
+        }
+        _ => {
+            serial("HATOS x86 kernel: syscall unimplemented=");
+            serial_hex(number);
+            serial("\r\n");
+            -38
+        }
+    }
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn no_code_fault() {
+    naked_asm!("mov edi, 6", "xor esi, esi", "mov rdx, [rsp]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn protection_fault() {
+    naked_asm!("mov edi, 13", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn page_fault() {
+    naked_asm!("mov edi, 14", "mov rsi, [rsp]", "mov rdx, [rsp + 8]", "and rsp, -16", "call {report}", "ud2", report = sym fault);
+}
+
+extern "sysv64" fn fault(vector: u64, code: u64, pc: u64) -> ! {
+    serial("HATOS x86 kernel: exception vector=");
+    serial_hex(vector);
+    serial(" code=");
+    serial_hex(code);
+    serial(" pc=");
+    serial_hex(pc);
+    serial("\r\n");
+    super::halt()
+}

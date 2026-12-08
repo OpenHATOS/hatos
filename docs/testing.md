@@ -68,6 +68,11 @@ file. Both kernels finish with a clean data filesystem check.
 
 ## Choose the right evidence
 
+`just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
+static musl `/init`. A pass requires the guest to verify PID 1 and read
+back data in a zero-initialized anonymous mapping, then write a result to
+serial and exit successfully.
+
 | Change | Required evidence to consider |
 | --- | --- |
 | Rust parser or library logic | Format, Clippy, focused tests, workspace checks |
