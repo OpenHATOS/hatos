@@ -138,6 +138,10 @@ miri:
     MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --locked -p hatos-pe -p hatos-apps -p hatos-xdg --lib
     MIRIFLAGS="-Zmiri-disable-isolation" cargo +nightly miri test --manifest-path kernel/Cargo.toml --locked -p kernel-core --lib -- --skip dtb::tests:: --skip ext2::tests:: --skip fat32::tests:: --skip jbd2::tests::
 
+# Report unsafe Rust usage across userspace and kernel crates with cargo-geiger.
+geiger:
+    python3 scripts/cargo-geiger.py
+
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
     bash scripts/snyk-scan.sh
