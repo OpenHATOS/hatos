@@ -288,11 +288,39 @@ struct FloatingPointState([u8; 512]);
 static mut USER_RSP: u64 = 0;
 static mut FLOATING_POINT_STATE: FloatingPointState = FloatingPointState([0; 512]);
 
+// Stack layout shared with syscall_entry. RAX carries the syscall number on
+// entry and the result on return. RCX and R11 hold the SYSRET PC and flags.
+#[repr(C)]
+struct SyscallFrame {
+    args: [u64; 6],
+    instruction: u64,
+    flags: u64,
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
+    stack: u64,
+    padding: u64,
+}
+
+const _: () = assert!(size_of::<SyscallFrame>() == 128);
+
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() {
     naked_asm!(
         "mov [rip + {user_rsp}], rsp",
         "lea rsp, [rip + {stack} + 32768]",
+        // Keep the kernel stack 16-byte aligned before calling Rust.
+        "push 0",
+        "push qword ptr [rip + {user_rsp}]",
+        "push rbx",
+        "push rbp",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
         "push r11",
         "push rcx",
         "push r9",
@@ -314,7 +342,13 @@ unsafe extern "C" fn syscall_entry() {
         "pop r9",
         "pop rcx",
         "pop r11",
-        "mov rsp, [rip + {user_rsp}]",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbp",
+        "pop rbx",
+        "mov rsp, [rsp]",
         "sysretq",
         user_rsp = sym USER_RSP,
         fp = sym FLOATING_POINT_STATE,
@@ -747,9 +781,9 @@ fn clock_sleep(clock: u64, flags: u64, request: u64) -> i64 {
     super::clock::sleep(clock, flags == 1, request).map_or_else(|error| error, |()| 0)
 }
 
-extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
-    // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
-    let args = unsafe { &*args };
+extern "sysv64" fn dispatch_syscall(number: u64, frame: *const SyscallFrame) -> i64 {
+    // SAFETY: The entry shim saved a complete, aligned frame on the kernel stack.
+    let args = unsafe { &(*frame).args };
     match number {
         0 => read_file(args[0], args[1], args[2]),
         2 => read_path(args[0]).map_or_else(

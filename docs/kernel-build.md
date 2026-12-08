@@ -49,10 +49,17 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
-The VM path has one process and a fixed user address range. It reserves a
-128 MiB heap below the user window. Procfs exposes the fixed console boot
-command line. Stock HATOS PID 1 still needs sysfs, device and runtime
-mounts, process creation, and additional Linux syscalls. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+The VM path runs one process in a fixed user address range. Procfs exposes
+the fixed console boot command line. Syscall entry saves the user stack
+pointer, return address, flags, arguments, and preserved integer registers
+in a frame. Floating-point state is saved separately.
+
+In a diagnostic VM build with temporary syscall shims, stock PID 1 entered
+the service loop and attempted `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+That launch path needs a child context with its own stack and descriptor
+table, parent suspension until exec or exit, and child-exit reporting to
+`wait4`. Service launch and desktop startup are tracked in
+[the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 
 ## Linux fallback inputs and generated outputs
 
