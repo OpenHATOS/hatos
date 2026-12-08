@@ -5,7 +5,7 @@ use core::{
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
 
-const USER_BASE: usize = 0x4000_0000;
+pub(super) const USER_BASE: usize = 0x4000_0000;
 const USER_SIZE: usize = 16 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
@@ -381,10 +381,68 @@ fn mmap(arguments: &[u64; 6]) -> i64 {
     }
 }
 
+fn read_path(address: u64) -> Result<alloc::string::String, i64> {
+    let mut bytes = alloc::vec::Vec::new();
+    for offset in 0..4096 {
+        let Some(byte) = address
+            .checked_add(offset)
+            .and_then(|at| user_buffer(at, 1, false))
+        else {
+            return Err(-14);
+        };
+        // SAFETY: The preceding check covers this byte in the user backing.
+        let byte = unsafe { byte.read() };
+        if byte == 0 {
+            return alloc::string::String::from_utf8(bytes).map_err(|_| -22);
+        }
+        bytes.push(byte);
+    }
+    Err(-36)
+}
+
+fn mount(args: &[u64; 6]) -> i64 {
+    let [source, target, kind, flags, data, _] = *args;
+    let triple = || Ok((read_path(source)?, read_path(target)?, read_path(kind)?));
+    match triple() {
+        Ok((source, target, kind)) => super::fs::mount(&source, &target, &kind, flags, data),
+        Err(error) => error,
+    }
+}
+
+fn read_file(fd: u64, address: u64, length: u64) -> i64 {
+    let Ok(length) = usize::try_from(length) else {
+        return -22;
+    };
+    if length == 0 {
+        return super::fs::read(fd, &mut []);
+    }
+    let Some(output) = user_buffer(address, length, true) else {
+        return -14;
+    };
+    // SAFETY: user_buffer validates the writable range, with one task running.
+    super::fs::read(fd, unsafe {
+        core::slice::from_raw_parts_mut(output, length)
+    })
+}
+
 extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     // SAFETY: The entry shim saved the six Linux arguments on the kernel stack.
     let args = unsafe { &*args };
     match number {
+        0 => read_file(args[0], args[1], args[2]),
+        2 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::open(&path, args[1])),
+        3 => super::fs::close(args[0]),
+        165 => mount(args),
+        257 => read_path(args[1]).map_or_else(
+            |error| error,
+            |path| {
+                if path.starts_with('/') || args[0] & u64::from(u32::MAX) == 0xffff_ff9c {
+                    super::fs::open(&path, args[2])
+                } else {
+                    -9
+                }
+            },
+        ),
         1 if matches!(args[0], 1 | 2) => {
             let Ok(len) = usize::try_from(args[2]) else {
                 return -22;

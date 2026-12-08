@@ -12,20 +12,13 @@ use core::{
     ptr::{addr_of, addr_of_mut},
 };
 
-struct NoHeap;
+extern crate alloc;
 
-// SAFETY: This bring-up kernel uses static backing. Returning null reports
-// allocation failure and dealloc never receives a pointer allocated by NoHeap.
-unsafe impl core::alloc::GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
-        core::ptr::null_mut()
-    }
+use alloc::vec;
+use heap::{HEAP_BYTES, HEAP_PAGES};
 
-    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
-}
-
-#[global_allocator]
-static ALLOCATOR: NoHeap = NoHeap;
+mod fs;
+mod heap;
 
 #[cfg(has_initramfs)]
 static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
@@ -35,6 +28,7 @@ static INITRAMFS: &[u8] = &[];
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
 
+type AllocatePages = unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
 type GetMemoryMap =
     unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> usize;
 type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
@@ -63,14 +57,28 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
 
     // SAFETY: OVMF supplies a valid 64-bit EFI_SYSTEM_TABLE. Its BootServices
     // field is at byte 96. EFI_BOOT_SERVICES has a 24-byte header followed by
-    // pointers in specification order (GetMemoryMap index 4, ExitBootServices index 26).
-    let (get_map, exit_boot_services) = unsafe {
+    // pointers in specification order (AllocatePages index 2, GetMemoryMap
+    // index 4, and ExitBootServices index 26).
+    let (allocate_pages, get_map, exit_boot_services) = unsafe {
         let boot_services = system_table.add(12).read() as *const usize;
         (
+            core::mem::transmute::<usize, AllocatePages>(boot_services.add(5).read()),
             core::mem::transmute::<usize, GetMemoryMap>(boot_services.add(7).read()),
             core::mem::transmute::<usize, ExitBootServices>(boot_services.add(29).read()),
         )
     };
+
+    // The low identity map remains supervisor-only below the userspace window.
+    // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
+    let mut heap_address = (user::USER_BASE - 1) as u64;
+    // SAFETY: The firmware receives a writable maximum-address slot.
+    if unsafe { allocate_pages(1, 2, HEAP_PAGES, &raw mut heap_address) } != 0 {
+        fail("could not reserve kernel heap");
+    }
+    let heap_address = usize::try_from(heap_address)
+        .ok()
+        .filter(|address| *address <= user::USER_BASE - HEAP_BYTES && address % 4096 == 0)
+        .unwrap_or_else(|| fail("invalid kernel heap address"));
 
     for _ in 0..3 {
         let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
@@ -97,6 +105,9 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
+            // SAFETY: Firmware reserved this page range. Interrupts are masked
+            // and the same range stays accessible in the kernel's identity map.
+            unsafe { heap::init(heap_address as *mut u8) };
             enter_kernel();
         }
         if status != INVALID_PARAMETER {
@@ -125,17 +136,7 @@ fn enter_kernel() -> ! {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
 
-    let program = user::load(
-        kernel_core::cpio::iter(INITRAMFS)
-            .find_map(|entry| {
-                let entry = entry.unwrap_or_else(|_| fail("invalid initramfs entry"));
-                (entry.path.trim_start_matches('/') == "init"
-                    && entry.mode & 0o170_000 == 0o100_000
-                    && entry.mode & 0o111 != 0)
-                    .then_some(entry.data)
-            })
-            .unwrap_or_else(|| fail("initramfs has no executable /init")),
-    );
+    let program = load_init();
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The four page directories cover the first 4 GiB with 2 MiB
@@ -165,6 +166,29 @@ fn enter_kernel() -> ! {
     serial_hex(active as u64);
     serial("\r\n");
     user::enter(program)
+}
+
+fn load_init() -> user::Entry {
+    let (root, entries) = kernel_core::cpio::prepare_boot_archive(INITRAMFS, None)
+        .unwrap_or_else(|_| fail("invalid executable initramfs"));
+    let init = root
+        .lookup_nofollow("/init")
+        .unwrap_or_else(|_| fail("initramfs has no /init"));
+    let length = root
+        .stat(init)
+        .ok()
+        .and_then(|stat| usize::try_from(stat.st_size).ok())
+        .unwrap_or_else(|| fail("invalid /init file size"));
+    let mut elf = vec![0; length];
+    if root.read_at(init, 0, &mut elf) != Ok(length) {
+        fail("could not read /init from the RAM filesystem");
+    }
+    serial("HATOS x86 kernel: unpacked initramfs entries=");
+    serial_hex(entries as u64);
+    serial("\r\n");
+    let program = user::load(&elf);
+    fs::init(root);
+    program
 }
 
 unsafe fn outb(port: u16, value: u8) {

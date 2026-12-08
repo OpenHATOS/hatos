@@ -6,6 +6,16 @@ use core::{panic::PanicInfo, ptr};
 
 #[link(name = "c")]
 unsafe extern "C" {
+    fn mount(
+        source: *const core::ffi::c_char,
+        target: *const core::ffi::c_char,
+        kind: *const core::ffi::c_char,
+        flags: usize,
+        data: *const u8,
+    ) -> i32;
+    fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
+    fn read(fd: i32, data: *mut u8, length: usize) -> isize;
+    fn close(fd: i32) -> i32;
     fn getpid() -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
@@ -27,7 +37,35 @@ extern "C" fn main() -> i32 {
     if unsafe { page.read_volatile() } != 91 || unsafe { getpid() } != 1 {
         return 3;
     }
-    let message = b"HATOS x86 musl CRT, PID and mmap: PASS\n";
+    // SAFETY: All names are NUL-terminated static C strings. The fixture
+    // attaches procfs to the empty directory supplied by its initramfs.
+    if unsafe { open(c"/proc/cmdline".as_ptr(), 0) } >= 0
+        || unsafe {
+            mount(
+                c"proc".as_ptr(),
+                c"/proc".as_ptr(),
+                c"proc".as_ptr(),
+                0,
+                ptr::null(),
+            )
+        } != 0
+    {
+        return 4;
+    }
+    let mut cmdline = [0; 64];
+    // SAFETY: fd is checked before the read and cmdline can receive 64 bytes.
+    let fd = unsafe { open(c"/proc/cmdline".as_ptr(), 0) };
+    if fd < 0 {
+        return 5;
+    }
+    let length = unsafe { read(fd, cmdline.as_mut_ptr(), cmdline.len()) };
+    if length != 28
+        || &cmdline[..28] != b"hatos.target=console.target\n"
+        || unsafe { close(fd) } != 0
+    {
+        return 6;
+    }
+    let message = b"HATOS x86 musl CRT, PID, mmap and procfs: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0

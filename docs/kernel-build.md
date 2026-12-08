@@ -15,9 +15,10 @@ any time.
 
 The optional `hatos-kernel-x86` binary boots as an EFI application under
 QEMU/Q35 and OVMF. It takes ownership of the EFI memory map, switches to
-kernel page tables, loads a static x86-64 ELF from the embedded initramfs,
-and enters ring 3. Its smoke fixture tests musl startup, PID 1, anonymous
-read/write mappings, serial writes and process exit.
+kernel page tables, unpacks the embedded initramfs into a RAM filesystem,
+and loads a static x86-64 ELF from it. Its smoke fixture tests musl startup,
+PID 1, anonymous mappings, serial writes, and process exit. It also mounts
+procfs and reads `/proc/cmdline`.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl
@@ -29,10 +30,10 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
-This VM bring-up path has one process, a fixed user address range and no
-kernel heap. It uses deterministic auxiliary-vector bytes for the smoke
-fixture. Stock HATOS PID 1 still needs additional Linux syscalls and a
-filesystem. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+The VM path has one process and a fixed user address range. It reserves a
+128 MiB heap below the user window. Procfs exposes the fixed console boot
+command line. Stock HATOS PID 1 still needs sysfs, device and runtime
+mounts, process creation, and additional Linux syscalls. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
 
 ## Linux fallback inputs and generated outputs
 
