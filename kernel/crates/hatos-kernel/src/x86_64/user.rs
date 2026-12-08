@@ -1370,6 +1370,58 @@ fn unix_path(address: u64, length: u64) -> Result<alloc::string::String, i64> {
         .map_err(|_| -22)
 }
 
+fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
+    let peer = if address == 0 {
+        None
+    } else {
+        let Some(size) = user_buffer(address_len, 4, true) else {
+            return -errno::EFAULT;
+        };
+        // SAFETY: The input and output socklen_t occupies four validated bytes.
+        let bytes =
+            usize::try_from(unsafe { size.cast::<u32>().read_unaligned() }.min(2)).unwrap_or(0);
+        let output = if bytes == 0 {
+            core::ptr::null_mut()
+        } else {
+            let Some(output) = user_buffer(address, bytes, true) else {
+                return -errno::EFAULT;
+            };
+            output
+        };
+        Some((size, output, bytes))
+    };
+    let result = super::fs::accept(fd, flags);
+    if result >= 0
+        && let Some((size, output, bytes)) = peer
+    {
+        // SAFETY: The accepted client has an unnamed AF_UNIX address. The
+        // validated user ranges accept the family and returned length.
+        unsafe {
+            if bytes != 0 {
+                copy_nonoverlapping(1_u16.to_le_bytes().as_ptr(), output, bytes);
+            }
+            size.cast::<u32>().write_unaligned(2);
+        }
+    }
+    result
+}
+
+fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
+    let [fd, address, length, flags, ..] = *args;
+    match number {
+        41 => super::fs::socket(fd, address, length),
+        42 => unix_path(address, length)
+            .map_or_else(|error| error, |path| super::fs::connect(fd, &path)),
+        43 => accept_socket(fd, address, length, 0),
+        49 => {
+            unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
+        }
+        50 => super::fs::listen(fd, pid_arg(address)),
+        288 => accept_socket(fd, address, length, flags),
+        _ => -errno::ENOSYS,
+    }
+}
+
 fn descriptor_pair(address: u64, allocate: impl FnOnce() -> Result<[i32; 2], i64>) -> i64 {
     let Some(output) = user_buffer(address, size_of::<[i32; 2]>(), true) else {
         return -14;
@@ -1631,14 +1683,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
         6 => stat_path(args[0], args[1], false),
         262 => newfstatat(&args),
-        41 => super::fs::socket(args[0], args[1], args[2]),
+        41..=43 | 49 | 50 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
         45 => recvfrom(&args),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),
         293 => descriptor_pair(args[0], || super::fs::pipe(args[1])),
         53 => descriptor_pair(args[3], || super::fs::socketpair(args[0], args[1], args[2])),
-        49 => unix_path(args[1], args[2])
-            .map_or_else(|error| error, |path| super::fs::bind(args[0], &path)),
         72 => super::fs::fcntl(args[0], args[1], args[2]),
         83 => mkdir(None, args[0], args[1]),
         79 => getcwd(args[0], args[1]),

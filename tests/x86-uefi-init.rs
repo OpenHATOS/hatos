@@ -186,8 +186,11 @@ extern "C" fn main(
     if !test_framebuffer() {
         return 27;
     }
+    if !test_unix_listener() {
+        return 28;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals and fbdev: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev and Unix listen: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -840,5 +843,58 @@ fn test_framebuffer() -> bool {
             && ioctl(tty, 0x4b3a, 0_i32) == 0
             && close(tty) == 0
             && close(fb) == 0
+    }
+}
+
+fn test_unix_listener() -> bool {
+    let mut address = [0_u8; 110];
+    address[0] = 1;
+    let path = b"/run/wayland-test";
+    address[2..2 + path.len()].copy_from_slice(path);
+    let len = 3 + path.len();
+    let mut received = [0_u8; 2];
+    let mut peer_len = 1_u32;
+    let mut peer = [0_u8; 2];
+    // SAFETY: The socket address and syscall output buffers are correctly sized.
+    unsafe {
+        let listener = syscall(41, 1_u64, 0x801_u64, 0_u64);
+        let client = syscall(41, 1_u64, 1_u64, 0_u64);
+        let queued = syscall(41, 1_u64, 1_u64, 0_u64);
+        if listener < 0
+            || client < 0
+            || queued < 0
+            || syscall(49, listener, address.as_ptr(), len) != 0
+            || syscall(50, listener, 1_i32) != 0
+            || syscall(43, listener, 0_u64, 0_u64) != -1
+            || *__errno_location() != 11
+            || syscall(42, client, address.as_ptr(), len) != 0
+            || syscall(42, queued, address.as_ptr(), len) != -1
+            || *__errno_location() != 11
+            || syscall(1, client, b"hi".as_ptr(), 2_u64) != 2
+        {
+            return false;
+        }
+        let server = syscall(
+            288,
+            listener,
+            peer.as_mut_ptr(),
+            &raw mut peer_len,
+            0x80800_u64,
+        );
+        server >= 0
+            && peer_len == 2
+            && peer[0] == 1
+            && syscall(72, server, 1_u64) == 1
+            && syscall(72, server, 3_u64) == 2050
+            && syscall(0, server, received.as_mut_ptr(), received.len()) == 2
+            && &received == b"hi"
+            && syscall(42, queued, address.as_ptr(), len) == 0
+            && syscall(3, listener) == 0
+            && syscall(1, queued, b"x".as_ptr(), 1_u64) == -1
+            && *__errno_location() == 32
+            && syscall(3, queued) == 0
+            && syscall(3, client) == 0
+            && syscall(0, server, received.as_mut_ptr(), received.len()) == 0
+            && syscall(3, server) == 0
     }
 }

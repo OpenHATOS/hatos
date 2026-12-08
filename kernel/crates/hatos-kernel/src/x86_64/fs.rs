@@ -75,6 +75,12 @@ enum File {
         flags: u32,
     },
     Datagram(DatagramSocket),
+    Listener {
+        bound: Option<(FsId, u64)>,
+        backlog: Option<usize>,
+        pending: VecDeque<u64>,
+        flags: u32,
+    },
     Directory {
         location: Loc,
         entries: Vec<DirEntry>,
@@ -343,6 +349,15 @@ impl Namespace {
                 st_nlink: 1,
                 ..Stat::default()
             }),
+            File::Listener {
+                bound: Some((fs, inode)),
+                ..
+            } => self.stat_inode(*fs, *inode),
+            File::Listener { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFSOCK | 0o777,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
             File::Datagram(socket) => match &socket.bound {
                 Some((filesystem, inode, _)) => self.stat_inode(*filesystem, *inode),
                 None => Ok(Stat {
@@ -541,9 +556,15 @@ impl Namespace {
         }
     }
 
-    fn bind_datagram(&mut self, fd: u64, path: &str) -> Result<(), i64> {
-        if self.datagram(fd)?.bound.is_some() {
-            return Err(-errno::EINVAL);
+    fn bind(&mut self, fd: u64, path: &str) -> Result<(), i64> {
+        match self.file(fd)? {
+            File::Listener { bound: None, .. }
+            | File::Datagram(DatagramSocket { bound: None, .. }) => {}
+            File::Listener { .. } | File::Datagram(_) => return Err(-errno::EINVAL),
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                return Err(-errno::EINVAL);
+            }
+            _ => return Err(-errno::ENOTSOCK),
         }
         let (filesystem, entry) = self.writable_entry(None, path)?;
         let inode = self
@@ -562,7 +583,66 @@ impl Namespace {
             .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
             .retain(inode);
-        self.datagram(fd)?.bound = Some((filesystem, inode, path.into()));
+        match self.file_mut(fd)? {
+            File::Listener { bound, .. } => *bound = Some((filesystem, inode)),
+            File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
+            _ => return Err(-errno::ENOTSOCK),
+        }
+        Ok(())
+    }
+
+    fn connect(&mut self, fd: u64, path: &str) -> Result<(), i64> {
+        let flags = match self.file(fd)? {
+            File::Listener {
+                bound: None, flags, ..
+            } => *flags,
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                return Err(-errno::EISCONN);
+            }
+            File::Listener { .. } => return Err(-errno::EINVAL),
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        let location = self.lookup(path)?;
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ECONNREFUSED);
+        };
+        let pending_id = self.next_file;
+        let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        let (pending, limit) = self
+            .files
+            .values_mut()
+            .find_map(|file| match file {
+                File::Listener {
+                    bound: Some(bound),
+                    backlog: Some(limit),
+                    pending,
+                    ..
+                } if *bound == (filesystem, inode) => Some((pending, *limit)),
+                _ => None,
+            })
+            .ok_or(-errno::ECONNREFUSED)?;
+        if pending.len() >= limit {
+            return Err(-errno::EAGAIN);
+        }
+        pending.push_back(pending_id);
+        self.next_file += 1;
+        self.files.insert(
+            pending_id,
+            File::Stream {
+                peer: Some(client_id),
+                incoming: VecDeque::new(),
+                flags: open_flags::O_RDWR,
+            },
+        );
+        self.files.insert(
+            client_id,
+            File::Stream {
+                peer: Some(pending_id),
+                incoming: VecDeque::new(),
+                flags: flags | open_flags::O_RDWR,
+            },
+        );
         Ok(())
     }
 
@@ -783,6 +863,7 @@ impl Namespace {
             }
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
+            File::Listener { .. } => Err(-errno::ENOTCONN),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
             File::Terminal { index, master, .. } => {
@@ -929,10 +1010,18 @@ impl Namespace {
         {
             return Ok(());
         }
-        let file = self.files.remove(&descriptor.file).ok_or(-errno::EBADF)?;
+        self.release_file(descriptor.file)
+    }
+
+    fn release_file(&mut self, id: u64) -> Result<(), i64> {
+        let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
         match &file {
             File::Regular {
                 filesystem, inode, ..
+            }
+            | File::Listener {
+                bound: Some((filesystem, inode)),
+                ..
             }
             | File::Datagram(DatagramSocket {
                 bound: Some((filesystem, inode, _)),
@@ -944,6 +1033,11 @@ impl Namespace {
                     .release(*inode);
             }
             _ => {}
+        }
+        if let File::Listener { pending, .. } = &file {
+            for id in pending {
+                self.release_file(*id)?;
+            }
         }
         if let File::Stream {
             peer: Some(peer), ..
@@ -1188,6 +1282,7 @@ pub(super) fn poll(fd: u64, events: i16) -> i16 {
                 (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
             }
             File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
+            File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
             File::Terminal { index, master, .. } => {
                 let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
                 if *master { pair.poll_master(events) } else { pair.poll_slave(events) }
@@ -1269,32 +1364,98 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     if domain != sock::AF_UNIX {
         return -errno::EAFNOSUPPORT;
     }
-    if kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != sock::SOCK_DGRAM || protocol != 0 {
+    if protocol != 0 {
         return -93; // EPROTONOSUPPORT
     }
+    let flags = socket_status(kind);
+    let file = match kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) {
+        sock::SOCK_DGRAM => File::Datagram(DatagramSocket {
+            bound: None,
+            queue: VecDeque::new(),
+            flags,
+        }),
+        sock::SOCK_STREAM => File::Listener {
+            bound: None,
+            backlog: None,
+            pending: VecDeque::new(),
+            flags,
+        },
+        _ => return -93,
+    };
     with_root(|ns| {
         let fd = ns.allocate_fd(0)?;
-        let flags = if kind & sock::SOCK_NONBLOCK != 0 {
-            open_flags::O_NONBLOCK
-        } else {
-            0
-        };
-        ns.install(
-            fd,
-            File::Datagram(DatagramSocket {
-                bound: None,
-                queue: VecDeque::new(),
-                flags,
-            }),
-            kind & sock::SOCK_CLOEXEC != 0,
-        );
+        ns.install(fd, file, kind & sock::SOCK_CLOEXEC != 0);
         i64::try_from(fd).map_err(|_| -errno::EINVAL)
     })
     .unwrap_or_else(|error| error)
 }
 
+fn socket_status(kind: u64) -> u32 {
+    if kind & sock::SOCK_NONBLOCK == 0 {
+        0
+    } else {
+        open_flags::O_NONBLOCK
+    }
+}
+
 pub(super) fn bind(fd: u64, path: &str) -> i64 {
-    with_root(|ns| ns.bind_datagram(fd, path)).map_or_else(|error| error, |()| 0)
+    with_root(|ns| ns.bind(fd, path)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn connect(fd: u64, path: &str) -> i64 {
+    with_root(|ns| ns.connect(fd, path)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn listen(fd: u64, backlog: i32) -> i64 {
+    const MAX_PENDING: usize = 16;
+    with_root(|ns| {
+        let File::Listener {
+            bound: Some(_),
+            backlog: limit,
+            ..
+        } = ns.file_mut(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        *limit = Some(
+            usize::try_from(backlog)
+                .unwrap_or(MAX_PENDING)
+                .clamp(1, MAX_PENDING),
+        );
+        Ok(())
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn accept(fd: u64, flags: u64) -> i64 {
+    if flags & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != 0 {
+        return -errno::EINVAL;
+    }
+    with_root(|ns| {
+        let target = ns.allocate_fd(0)?;
+        let File::Listener {
+            backlog: Some(_),
+            pending,
+            ..
+        } = ns.file_mut(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        let file = pending.pop_front().ok_or(-errno::EAGAIN)?;
+        let Some(File::Stream { flags: status, .. }) = ns.files.get_mut(&file) else {
+            return Err(-errno::EIO);
+        };
+        *status = open_flags::O_RDWR | socket_status(flags);
+        ns.descriptors.insert(
+            target,
+            Descriptor {
+                file,
+                close_on_exec: flags & sock::SOCK_CLOEXEC != 0,
+            },
+        );
+        i64::try_from(target).map_err(|_| -errno::EMFILE)
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
@@ -1407,6 +1568,7 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
         }
         let (status, extra) = match ns.file_mut(fd)? {
             File::Datagram(socket) => (&mut socket.flags, open_flags::O_RDWR),
+            File::Listener { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
             File::Console { access, .. }
             | File::Null { access }
@@ -1449,6 +1611,7 @@ pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
         Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
             ns.write(fd, bytes)
         }
+        Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
         Ok(File::Datagram(_)) => Err(-89), // EDESTADDRREQ
         Ok(_) => Err(-errno::ENOTSOCK),
         Err(error) => Err(error),
