@@ -65,11 +65,39 @@ def scan_manifest(manifest_path: Path, target: str | None = None) -> dict[str, s
     return row
 
 
-def collect_reports(root: Path) -> list[tuple[str, dict[str, str]]]:
-    """Scan all userspace and kernel crates under root."""
+def changed_userspace_manifests(root: Path, base_ref: str) -> list[Path]:
+    """Return userspace crate manifests touched since base_ref, or hatos-init as baseline."""
+    proc = subprocess.run(
+        ["git", "-C", str(root), "diff", "--name-only", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff failed for {base_ref}...HEAD: {proc.stderr.strip()}")
+    crates: set[Path] = set()
+    for rel in proc.stdout.splitlines():
+        parts = Path(rel).parts
+        if len(parts) >= 2 and parts[0] == "crates":
+            manifest = root / "crates" / parts[1] / "Cargo.toml"
+            if manifest.is_file():
+                crates.add(manifest)
+    if not crates:
+        return [root / "crates" / "hatos-init" / "Cargo.toml"]
+    return sorted(crates)
+
+
+def collect_reports(root: Path, pr_base: str | None = None) -> list[tuple[str, dict[str, str]]]:
+    """Scan userspace (all, or PR-changed + baseline) and all kernel crates under root."""
     reports: list[tuple[str, dict[str, str]]] = []
-    for manifest in sorted(glob.glob(str(root / "crates/*/Cargo.toml"))):
-        reports.append(("userspace", scan_manifest(Path(manifest))))
+    if pr_base is not None:
+        userspace_manifests = changed_userspace_manifests(root, pr_base)
+    else:
+        userspace_manifests = [
+            Path(manifest) for manifest in sorted(glob.glob(str(root / "crates/*/Cargo.toml")))
+        ]
+    for manifest in userspace_manifests:
+        reports.append(("userspace", scan_manifest(manifest)))
     for manifest in sorted(glob.glob(str(root / "kernel/crates/*/Cargo.toml"))):
         reports.append(
             ("kernel", scan_manifest(Path(manifest), target="aarch64-unknown-none-softfloat"))
@@ -97,6 +125,11 @@ def format_markdown(reports: list[tuple[str, dict[str, str]]]) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--pr-base",
+        default=None,
+        help="Optional git base ref/SHA; scans changed crates/* (or hatos-init) plus all kernel crates.",
+    )
+    parser.add_argument(
         "--summary-file",
         type=Path,
         default=None,
@@ -105,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = Path(__file__).resolve().parent.parent
-    reports = collect_reports(root)
+    reports = collect_reports(root, pr_base=args.pr_base)
     markdown = format_markdown(reports)
     sys.stdout.write(markdown)
     if args.summary_file is not None:

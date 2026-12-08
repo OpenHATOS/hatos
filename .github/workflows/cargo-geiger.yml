@@ -14,6 +14,7 @@ permissions:
 jobs:
   geiger:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -23,6 +24,7 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -34,6 +36,13 @@ jobs:
       - name: Install cargo-geiger v0.14.0
         shell: bash
         run: cargo binstall --no-confirm cargo-geiger@0.14.0
-      - name: Report unsafe usage across userspace and kernel crates
+      - name: Report unsafe usage on PR-changed crates
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: python3 scripts/cargo-geiger.py --pr-base "${BASE_SHA}" --summary-file "${GITHUB_STEP_SUMMARY}"
+      - name: Report unsafe usage across all userspace and kernel crates
+        if: github.event_name != 'pull_request'
         shell: bash
         run: python3 scripts/cargo-geiger.py --summary-file "${GITHUB_STEP_SUMMARY}"

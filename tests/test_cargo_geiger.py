@@ -113,5 +113,35 @@ class CargoGeigerScriptTests(unittest.TestCase):
             self.assertEqual(summary.read_text(encoding="utf-8"), md)
 
 
+    def test_changed_userspace_manifests_falls_back_to_hatos_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            init_manifest = root / "crates" / "hatos-init" / "Cargo.toml"
+            init_manifest.parent.mkdir(parents=True)
+            init_manifest.write_text("[package]\nname = 'hatos-init'\n", encoding="utf-8")
+            fake_proc = subprocess.CompletedProcess(
+                args=["git"], returncode=0, stdout="docs/testing.md\n", stderr=""
+            )
+            with mock.patch.object(subprocess, "run", return_value=fake_proc):
+                manifests = cargo_geiger.changed_userspace_manifests(root, "origin/main")
+        self.assertEqual(manifests, [init_manifest])
+
+    def test_changed_userspace_manifests_picks_changed_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            apps_manifest = root / "crates" / "hatos-apps" / "Cargo.toml"
+            apps_manifest.parent.mkdir(parents=True)
+            apps_manifest.write_text("[package]\nname = 'hatos-apps'\n", encoding="utf-8")
+            fake_proc = subprocess.CompletedProcess(
+                args=["git"],
+                returncode=0,
+                stdout="crates/hatos-apps/src/lib.rs\ncrates/hatos-apps/Cargo.toml\n",
+                stderr="",
+            )
+            with mock.patch.object(subprocess, "run", return_value=fake_proc):
+                manifests = cargo_geiger.changed_userspace_manifests(root, "origin/main")
+        self.assertEqual(manifests, [apps_manifest])
+
+
 if __name__ == "__main__":
     unittest.main()
