@@ -132,8 +132,11 @@ extern "C" fn main() -> i32 {
     if !test_sleep() {
         return 18;
     }
+    if !test_file_write() {
+        return 19;
+    }
     let message =
-        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink and sleep: PASS\n";
+        b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep and file writes: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
     if unsafe { write(1, message.as_ptr(), message.len()) } == message.len() as isize {
         0
@@ -439,5 +442,40 @@ fn test_sleep() -> bool {
             && nanos(end) >= deadline
             && syscall(230, 0_u64, 0_u64, invalid.as_ptr(), 0_u64) == -1
             && *__errno_location() == 22
+    }
+}
+
+fn test_file_write() -> bool {
+    let stage = c"/run/status.tmp";
+    let final_path = c"/run/status";
+    let mut output = [0_u8; 4];
+    // SAFETY: C strings and data buffers remain live for their syscall lengths.
+    unsafe {
+        let fd = open(stage.as_ptr(), 0x241, 0o644_u32);
+        if fd < 0 || write(fd, b"old".as_ptr(), 3) != 3 || close(fd) != 0 {
+            return false;
+        }
+        if open(stage.as_ptr(), 0xc1, 0o644_u32) != -1 || *__errno_location() != 17 {
+            return false;
+        }
+        let fd = open(stage.as_ptr(), 0x201);
+        if fd < 0 || write(fd, b"ok".as_ptr(), 2) != 2 || close(fd) != 0 {
+            return false;
+        }
+        let fd = open(stage.as_ptr(), 0x401);
+        if fd < 0 || write(fd, b"!".as_ptr(), 1) != 1 || close(fd) != 0 {
+            return false;
+        }
+        if syscall(82, stage.as_ptr(), final_path.as_ptr()) != 0
+            || open(stage.as_ptr(), 0) != -1
+            || *__errno_location() != 2
+        {
+            return false;
+        }
+        let fd = open(final_path.as_ptr(), 0);
+        fd >= 0
+            && read(fd, output.as_mut_ptr(), output.len()) == 3
+            && &output[..3] == b"ok!"
+            && close(fd) == 0
     }
 }

@@ -66,6 +66,7 @@ enum File {
         filesystem: FsId,
         inode: u64,
         offset: usize,
+        flags: u32,
     },
     Terminal {
         index: u32,
@@ -435,33 +436,72 @@ impl Namespace {
         Ok(bytes.len())
     }
 
-    fn open(&mut self, dir: Option<u64>, path: &str, flags: u32) -> Result<u64, i64> {
-        let location = self.lookup_at(dir, path, flags & O_NOFOLLOW == 0)?;
+    fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
         let access = flags & open_flags::O_ACCMODE;
-        let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
-        let filesystem = spec.fs;
-        let VnodeKey::Ino(inode) = location.vnode else {
-            return Err(-errno::EINVAL);
-        };
-        let volume = self.volumes.get(&filesystem).ok_or(-errno::ENOENT)?;
+        let create = flags & open_flags::O_CREAT != 0;
+        let exclusive = create && flags & open_flags::O_EXCL != 0;
         let fd = self.allocate_fd()?;
+        let (filesystem, inode, read_only, fstype, location) =
+            match self.lookup_at(dir, path, !exclusive && flags & O_NOFOLLOW == 0) {
+                Ok(location) => {
+                    if exclusive {
+                        return Err(-errno::EEXIST);
+                    }
+                    let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+                    let VnodeKey::Ino(inode) = location.vnode else {
+                        return Err(-errno::EINVAL);
+                    };
+                    (
+                        spec.fs,
+                        inode,
+                        spec.flags.bits() & mount_flags::MS_RDONLY != 0,
+                        spec.fstype.as_str(),
+                        Some(location),
+                    )
+                }
+                Err(error)
+                    if error == -errno::ENOENT
+                        && create
+                        && !path.is_empty()
+                        && !path.ends_with('/')
+                        && flags & O_DIRECTORY == 0 =>
+                {
+                    let (filesystem, entry) = self.writable_entry(dir, path)?;
+                    let inode = self
+                        .volumes
+                        .get_mut(&filesystem)
+                        .ok_or(-errno::ENOENT)?
+                        .create_file(&entry, mode, false)?;
+                    (filesystem, inode, false, "", None)
+                }
+                Err(error) => return Err(error),
+            };
+        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
         let kind = volume.node_kind(inode)?;
         if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
             return Err(-errno::ENOTDIR);
         }
         let file = match kind {
-            NodeKind::Regular if access == open_flags::O_RDONLY => File::Regular {
-                filesystem,
-                inode,
-                offset: 0,
-            },
-            NodeKind::Regular => return Err(-errno::EACCES),
-            NodeKind::Device
-                if spec.fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" =>
-            {
-                self.open_master(access, volume.stat(inode)?)?
+            NodeKind::Regular => {
+                let truncate = flags & open_flags::O_TRUNC != 0;
+                if read_only && (access != open_flags::O_RDONLY || truncate) {
+                    return Err(-errno::EROFS);
+                }
+                if truncate {
+                    volume.truncate(inode, 0)?;
+                }
+                File::Regular {
+                    filesystem,
+                    inode,
+                    offset: 0,
+                    flags,
+                }
             }
-            NodeKind::Device if spec.fstype == "devpts" => {
+            NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
+                let stat = volume.stat(inode)?;
+                self.open_master(access, stat)?
+            }
+            NodeKind::Device if fstype == "devpts" => {
                 let path = volume.node_path(inode)?;
                 let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
                 let stat = volume.stat(inode)?;
@@ -479,7 +519,7 @@ impl Namespace {
                 }
             }
             NodeKind::Directory if access == open_flags::O_RDONLY => File::Directory {
-                location,
+                location: location.ok_or(-errno::ENOENT)?,
                 entries: volume.readdir(inode)?,
                 cursor: 0,
             },
@@ -527,7 +567,11 @@ impl Namespace {
                 filesystem,
                 inode,
                 offset,
+                flags,
             } => {
+                if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
                 let root = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
                 let count = root.read_at(*inode, *offset, output)?;
                 *offset += count;
@@ -592,6 +636,29 @@ impl Namespace {
     }
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
+        if let Some(File::Regular {
+            filesystem,
+            inode,
+            offset,
+            flags,
+        }) = self.files.get_mut(&fd)
+        {
+            if *flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+                return Err(-errno::EBADF);
+            }
+            if input.is_empty() {
+                return Ok(0);
+            }
+            let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+            let start = if *flags & open_flags::O_APPEND != 0 {
+                usize::try_from(volume.stat(*inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
+            } else {
+                *offset
+            };
+            let count = volume.write_at(*inode, start, input)?;
+            *offset = start + count;
+            return Ok(count);
+        }
         if let Some(File::Stream { peer, .. }) = self.files.get(&fd) {
             if input.is_empty() {
                 return Ok(0);
@@ -708,11 +775,38 @@ pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
     with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn rename(old: &str, new: &str) -> i64 {
+    with_root(|ns| {
+        for path in [old, new] {
+            if path.is_empty() {
+                return Err(-errno::ENOENT);
+            }
+            match ns.lookup_path(path, false) {
+                Ok(location) if ns.tree.root_loc(location.mount).as_ref() == Some(&location) => {
+                    return Err(-errno::EBUSY);
+                }
+                Err(error) if error != -errno::ENOENT => return Err(error),
+                _ => {}
+            }
+        }
+        let (old_fs, old) = ns.writable_entry(None, old)?;
+        let (new_fs, new) = ns.writable_entry(None, new)?;
+        if old_fs != new_fs {
+            return Err(-errno::EXDEV);
+        }
+        ns.volumes
+            .get_mut(&old_fs)
+            .ok_or(-errno::ENOENT)?
+            .rename(&old, &new)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
 pub(super) fn mkdir(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.mkdir(path, mode)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn open(dir: Option<u64>, path: &str, flags: u64) -> i64 {
+pub(super) fn open(dir: Option<u64>, path: &str, flags: u64, mode: u64) -> i64 {
     const O_NOCTTY: u32 = 0x100;
     const O_LARGEFILE: u32 = 0x8000;
     let allowed = open_flags::O_ACCMODE
@@ -721,7 +815,11 @@ pub(super) fn open(dir: Option<u64>, path: &str, flags: u64) -> i64 {
         | O_NOFOLLOW
         | open_flags::O_NONBLOCK
         | O_NOCTTY
-        | O_LARGEFILE;
+        | O_LARGEFILE
+        | open_flags::O_CREAT
+        | open_flags::O_EXCL
+        | open_flags::O_TRUNC
+        | open_flags::O_APPEND;
     let Ok(flags) = u32::try_from(flags) else {
         return -errno::EINVAL;
     };
@@ -729,10 +827,11 @@ pub(super) fn open(dir: Option<u64>, path: &str, flags: u64) -> i64 {
     if flags & !allowed != 0 || access == open_flags::O_ACCMODE {
         return -errno::EINVAL;
     }
-    with_root(|ns| ns.open(dir, path, flags)).map_or_else(
-        |error| error,
-        |fd| i64::try_from(fd).unwrap_or(-errno::EINVAL),
-    )
+    with_root(|ns| ns.open(dir, path, flags, u32::try_from(mode & 0o7777).unwrap_or(0)))
+        .map_or_else(
+            |error| error,
+            |fd| i64::try_from(fd).unwrap_or(-errno::EINVAL),
+        )
 }
 
 pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {

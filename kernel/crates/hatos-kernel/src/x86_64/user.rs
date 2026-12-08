@@ -400,6 +400,12 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     Err(-36)
 }
 
+fn rename(old: u64, new: u64) -> i64 {
+    read_path(old)
+        .and_then(|old| read_path(new).map(|new| super::fs::rename(&old, &new)))
+        .unwrap_or_else(|error| error)
+}
+
 fn unlink(fd: Option<u64>, address: u64) -> i64 {
     read_path(address).map_or_else(|error| error, |path| super::fs::unlink(fd, &path))
 }
@@ -746,8 +752,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
     let args = unsafe { &*args };
     match number {
         0 => read_file(args[0], args[1], args[2]),
-        2 => read_path(args[0])
-            .map_or_else(|error| error, |path| super::fs::open(None, &path, args[1])),
+        2 => read_path(args[0]).map_or_else(
+            |error| error,
+            |path| super::fs::open(None, &path, args[1], args[2]),
+        ),
         3 => super::fs::close(args[0]),
         4 => stat_path(args[0], args[1], true),
         5 => stat_to_user(args[1], super::fs::fstat(args[0])),
@@ -764,6 +772,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             |error| error,
             |path| super::fs::mkdir(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
         ),
+        82 => rename(args[0], args[1]),
         87 => unlink(None, args[0]),
         263 if args[2] & u64::from(u32::MAX) == 0 => {
             let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
@@ -792,7 +801,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, args: *const [u64; 6]) -> i64 {
             |error| error,
             |path| {
                 let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
-                super::fs::open((!cwd).then_some(args[0]), &path, args[2])
+                super::fs::open((!cwd).then_some(args[0]), &path, args[2], args[3])
             },
         ),
         1 => write_file(args[0], args[1], args[2]),
