@@ -346,6 +346,17 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
 
+Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
+`cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across
+five untrusted-input parser targets: `pe_parse` (`hatos-pe` PE32+ & unwind
+metadata), `fsprobe_parse` (`hatos-fsprobe` ext4 superblock, swap header, and
+CRC32C), `syslog_frame` (`hatos-syslog` RFC 5425 octet-counted framing),
+`service_ipc` (`hatos-service` control `Request` JSON and TOML `Unit` parsing),
+and `kernel_elf_cpio` (`kernel-core` ELF64 and CPIO initramfs parsers). The
+non-required `Fuzz` workflow (`.github/workflows/fuzz.yml`) runs `just fuzz 10`
+on pull requests and `main` pushes, and `just fuzz 60` on weekly schedules and
+`workflow_dispatch`.
+
 Telemetry tests use temporary fake proc and thermal files to exercise sampling,
 malformed inputs, counter resets, CPU idle equality, filesystem counter guard boundaries,
 temperature clamping, and bounded CPU and memory properties. The filesystem gauge samples the temporary directory's host

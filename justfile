@@ -150,6 +150,10 @@ semgrep:
 vet:
     cargo vet --locked
 
+# Run short cargo-fuzz smoke across all parser fuzz targets (requires nightly + cargo-fuzz).
+fuzz seconds="10":
+    for target in pe_parse fsprobe_parse syslog_frame service_ipc kernel_elf_cpio; do cargo +nightly fuzz run --target x86_64-unknown-linux-gnu --fuzz-dir fuzz "$target" -- -max_total_time={{seconds}} || exit 1; done
+
 # Scan Cargo dependencies and code with Snyk, then apply the reviewed gate (needs `snyk auth` or SNYK_TOKEN).
 snyk:
     bash scripts/snyk-scan.sh
