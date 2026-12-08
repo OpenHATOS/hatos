@@ -474,7 +474,8 @@ HATOS is licensed by component:
 
 Dependency licences are checked against [`deny.toml`](deny.toml) by
 `just check-licenses`, and pull requests also run `actions/dependency-review-action`
-with the same licence allow-list.
+with the same licence allow-list alongside `cargo-audit` and `OSV-Scanner`
+vulnerability checks.
 
 Userspace programs are separate ELF files in the guest initramfs; they are not
 linked into the kernel. The image installs all three licence texts under
