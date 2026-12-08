@@ -447,7 +447,7 @@ fn sys_tgkill(tid: u64, sig: u64) -> i64 {
         reason = "Linux tid/sig are 32-bit values"
     )]
     let (target, sig_u32) = (tid as i32, sig as u32);
-    sched::kill(target, sig_u32).map_or_else(|e| e, |()| 0)
+    sched::tkill(target, sig_u32).map_or_else(|e| e, |()| 0)
 }
 
 fn sys_rt_sigaction(sig: u64, act_va: u64, oldact_va: u64) -> i64 {

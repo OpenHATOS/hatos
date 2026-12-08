@@ -1104,8 +1104,23 @@ enum WaitHitKind {
 /// Deliver signal `sig` to a process (`target > 0`) or process group (`target < -1`).
 ///
 /// # Errors
-/// Returns `-ESRCH` or `-EINVAL`.
+/// Returns `-ESRCH`, `-EPERM`, or `-EINVAL`.
 pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
+    kill_inner(target, sig, false)
+}
+
+/// Deliver signal `sig` directly to thread `tid` (`tkill` / `tgkill`).
+///
+/// # Errors
+/// Returns `-ESRCH`, `-EPERM`, or `-EINVAL`.
+pub fn tkill(tid: i32, sig: u32) -> Result<(), i64> {
+    if tid <= 0 {
+        return Err(-errno::EINVAL);
+    }
+    kill_inner(tid, sig, true)
+}
+
+fn kill_inner(target: i32, sig: u32, thread_directed: bool) -> Result<(), i64> {
     // `i32::MIN` cannot be negated to a process-group id.
     if sig > 64 || target == i32::MIN {
         return Err(-errno::EINVAL);
@@ -1119,9 +1134,15 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
     let mut matched = false;
     let mut permitted = false;
     let mut targeted_tgids = Vec::new();
+    let mut wake_list = Vec::new();
+    let mut resumed_tgids = Vec::new();
     let info = SigInfo::new(
         sig.cast_signed(),
-        signal::SI_USER,
+        if thread_directed {
+            signal::SI_TKILL
+        } else {
+            signal::SI_USER
+        },
         caller_tgid.cast_signed(),
         caller_cred.uid,
         0,
@@ -1132,7 +1153,7 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
         }
         let hit = if target > 0 {
             i32::try_from(task.pid).ok() == Some(target)
-        } else if target < -1 {
+        } else if !thread_directed && target < -1 {
             i32::try_from(task.pgid).ok() == Some(-target)
         } else {
             false
@@ -1143,14 +1164,37 @@ pub fn kill(target: i32, sig: u32) -> Result<(), i64> {
                 continue;
             }
             permitted = true;
-            if sig > 0 && task.pid != 1 && !targeted_tgids.contains(&task.tgid) {
-                targeted_tgids.push(task.tgid);
-                task.shared_signals.lock().enqueue_best_effort(info);
+            if sig > 0 && task.pid != 1 {
+                if thread_directed {
+                    task.sig_queue
+                        .enqueue_best_effort(&mut task.pending_signals, info);
+                    if sig == signal::SIGCONT {
+                        task.shared_signals
+                            .lock()
+                            .cancel_mask(jobctl::STOP_SIGNAL_MASK);
+                    } else if jobctl::is_stop_signal(sig) {
+                        task.shared_signals
+                            .lock()
+                            .cancel_mask(1u64 << (signal::SIGCONT - 1));
+                    }
+                    let wake_for_sig = sig == signal::SIGCONT || sig == proc::SIGKILL;
+                    let was_stopped = matches!(task.state, TaskState::Stopped(_));
+                    if matches!(task.state, TaskState::Sleeping(_)) || (wake_for_sig && was_stopped)
+                    {
+                        task.state = TaskState::Ready;
+                        wake_list.push(task.pid);
+                    }
+                    if sig == signal::SIGCONT && was_stopped && !resumed_tgids.contains(&task.tgid)
+                    {
+                        resumed_tgids.push(task.tgid);
+                    }
+                } else if !targeted_tgids.contains(&task.tgid) {
+                    targeted_tgids.push(task.tgid);
+                    task.shared_signals.lock().enqueue_best_effort(info);
+                }
             }
         }
     }
-    let mut wake_list = Vec::new();
-    let mut resumed_tgids = Vec::new();
     for &tgid in &targeted_tgids {
         if wake_group_for_shared_signal(&mut sched, tgid, sig, &mut wake_list) {
             resumed_tgids.push(tgid);
