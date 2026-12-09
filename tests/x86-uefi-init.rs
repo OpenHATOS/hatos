@@ -252,6 +252,9 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
+    if !test_credentials() {
+        return 38;
+    }
     let message =
         b"HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS\n";
     // SAFETY: The static buffer is readable for exactly message.len() bytes.
@@ -1874,6 +1877,22 @@ fn test_positioned_file_io() -> bool {
             && syscall(18, fd, b"x".as_ptr(), 1_u64, -1_i64) == -1
             && *__errno_location() == 22
             && close(fd) == 0
+    }
+}
+
+fn test_credentials() -> bool {
+    // SAFETY: The buffers each hold one complete u32 for the credential syscalls.
+    unsafe {
+        let mut real = u32::MAX;
+        let mut effective = u32::MAX;
+        let mut saved = u32::MAX;
+        [102, 104, 107, 108, 115].into_iter().all(|number| syscall(number, 0_u64) == 0)
+            && syscall(118, &raw mut real, &raw mut effective, &raw mut saved) == 0
+            && [real, effective, saved] == [0; 3]
+            && syscall(120, &raw mut real, &raw mut effective, 0_u64) == -1
+            && *__errno_location() == 14
+            && syscall(115, -1_i32, 0_u64) == -1
+            && *__errno_location() == 22
     }
 }
 

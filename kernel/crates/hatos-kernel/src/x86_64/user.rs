@@ -373,6 +373,7 @@ const _: () = assert!(size_of::<SyscallFrame>() == 128);
 
 #[derive(Clone, Copy)]
 struct Identity {
+    credentials: kernel_core::cred::Credentials,
     pid: i32,
     tgid: i32,
     parent: i32,
@@ -413,6 +414,7 @@ struct Task {
 }
 
 static mut ACTIVE: Identity = Identity {
+    credentials: kernel_core::cred::Credentials::root(),
     pid: 1,
     tgid: 1,
     parent: 0,
@@ -835,8 +837,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             pid: NEXT_PID,
             tgid: NEXT_PID,
             parent: previous.tgid,
-            group: previous.group,
-            session: previous.session,
+            ..previous
         };
         NEXT_PID = next;
         POLL_DEADLINE = None;
@@ -1026,7 +1027,7 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
     }
 }
 
-fn matches_child(caller: Identity, pid: i32, id: Identity) -> bool {
+fn matches_child(caller: &Identity, pid: i32, id: &Identity) -> bool {
     if id.pid != id.tgid || id.parent != caller.tgid {
         return false;
     }
@@ -1053,13 +1054,13 @@ fn wait_child(frame: &mut SyscallFrame) -> i64 {
     let (caller, exited) = unsafe { (ACTIVE, &mut *addr_of_mut!(EXITED_CHILDREN)) };
     let Some(slot) = exited
         .iter_mut()
-        .find(|slot| slot.is_some_and(|child| matches_child(caller, pid, child.id)))
+        .find(|slot| slot.is_some_and(|child| matches_child(&caller, pid, &child.id)))
     else {
         // SAFETY: The run queue belongs to this synchronous dispatcher.
         if !unsafe {
             (*addr_of_mut!(RUNNABLE))
                 .iter()
-                .any(|task| matches_child(caller, pid, task.context.id))
+                .any(|task| matches_child(&caller, pid, &task.context.id))
         } {
             return -errno::ECHILD;
         }
@@ -2131,12 +2132,55 @@ fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
     result
 }
 
+fn current_credentials() -> kernel_core::cred::Credentials {
+    // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
+    unsafe { ACTIVE.credentials }
+}
+
 fn socket_credentials() -> kernel_core::abi::UCred {
+    let credentials = current_credentials();
     kernel_core::abi::UCred {
         pid: current_pid(),
-        uid: 0,
-        gid: 0,
+        uid: credentials.euid,
+        gid: credentials.egid,
     }
+}
+
+fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Result<i64, i64> {
+    let credentials = current_credentials();
+    let ids = match number {
+        102 => return Ok(i64::from(credentials.uid)),
+        104 => return Ok(i64::from(credentials.gid)),
+        107 => return Ok(i64::from(credentials.euid)),
+        108 => return Ok(i64::from(credentials.egid)),
+        115 => {
+            let capacity = pid_arg(first);
+            let groups = credentials.groups();
+            let count = i32::try_from(groups.len()).unwrap();
+            if capacity < 0 || (capacity != 0 && capacity < count) {
+                return Err(-errno::EINVAL);
+            }
+            if capacity != 0 && count != 0 {
+                let length = core::mem::size_of_val(groups);
+                let output = user_buffer(second, length, true).ok_or(-errno::EFAULT)?;
+                // SAFETY: The destination is writable for the full group list.
+                unsafe { copy_nonoverlapping(groups.as_ptr().cast::<u8>(), output, length) };
+            }
+            return Ok(i64::from(count));
+        }
+        118 => [credentials.uid, credentials.euid, credentials.suid],
+        120 => [credentials.gid, credentials.egid, credentials.sgid],
+        _ => return Err(-errno::ENOSYS),
+    };
+    let outputs = [first, second, third].map(|address| user_buffer(address, 4, true));
+    let [Some(real), Some(effective), Some(saved)] = outputs else {
+        return Err(-errno::EFAULT);
+    };
+    for (output, id) in [real, effective, saved].into_iter().zip(ids) {
+        // SAFETY: Each address is validated for one writable u32.
+        unsafe { output.cast::<u32>().write_unaligned(id) };
+    }
+    Ok(0)
 }
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -3029,11 +3073,20 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
             unsafe { CLEAR_CHILD_TID = args[0] };
             i64::from(current_tid())
         }
-        _ => {
-            serial("HATOS x86 kernel: syscall unimplemented=");
-            serial_hex(number);
-            serial("\r\n");
-            -38
+        _ => remaining_syscall(number, args),
+    }
+}
+
+fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
+    match credentials_query(number, args) {
+        Ok(value) => value,
+        Err(error) => {
+            if error == -errno::ENOSYS {
+                serial("HATOS x86 kernel: syscall unimplemented=");
+                serial_hex(number);
+                serial("\r\n");
+            }
+            error
         }
     }
 }
