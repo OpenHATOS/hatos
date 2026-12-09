@@ -199,7 +199,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
 }
 
 fn load_init(framebuffer: Option<gop::Framebuffer>) -> user::Entry {
-    let (root, entries) = kernel_core::cpio::prepare_boot_archive(INITRAMFS, None)
+    let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
         .lookup_nofollow("/init")

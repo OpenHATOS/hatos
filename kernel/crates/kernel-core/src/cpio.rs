@@ -81,6 +81,26 @@ pub fn prepare_boot_archive(
     validate(bytes)?;
     let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, max_bytes);
     let count = fs.unpack_cpio_strict(bytes)?;
+    check_init(fs, count)
+}
+
+/// Load an embedded archive without copying unmodified regular-file contents.
+///
+/// # Errors
+/// Returns an error for malformed archives or a missing executable init.
+pub fn prepare_embedded_boot_archive(
+    bytes: &'static [u8],
+) -> Result<(crate::vfs::MemFs, usize), CpioError> {
+    validate(bytes)?;
+    let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, None);
+    let count = fs.unpack_cpio_embedded(bytes)?;
+    check_init(fs, count)
+}
+
+fn check_init(
+    mut fs: crate::vfs::MemFs,
+    count: usize,
+) -> Result<(crate::vfs::MemFs, usize), CpioError> {
     let stat = fs.lookup_nofollow("/init").and_then(|id| fs.stat(id));
     if stat.is_ok_and(|stat| stat.st_mode & 0o170_000 == 0o100_000 && stat.st_mode & 0o111 != 0) {
         fs.clear_byte_limit();
@@ -287,6 +307,30 @@ mod tests {
         push_entry(&mut bytes, "TRAILER!!!", 0, b"");
         assert_eq!(validate(&bytes), Ok(()));
         assert!(validate(&bytes[..bytes.len() - 8]).is_err());
+    }
+
+    #[test]
+    fn embedded_file_keeps_archive_bytes_until_written() {
+        use crate::vfs::InodeKind;
+        use std::{borrow::Cow, boxed::Box};
+
+        let mut archive = Vec::new();
+        push_entry(&mut archive, "init", 0o100_755, b"test");
+        push_entry(&mut archive, TRAILER_NAME, 0, &[]);
+        let archive = Box::leak(archive.into_boxed_slice());
+        let original = iter(archive).next().unwrap().unwrap().data;
+        let (mut fs, _) = prepare_embedded_boot_archive(archive).unwrap();
+        let id = fs.lookup("/init").unwrap();
+        assert!(matches!(&fs.inode(id).unwrap().kind,
+            InodeKind::File(Cow::Borrowed(bytes)) if core::ptr::eq(*bytes, original)));
+        fs.truncate(id, 3).unwrap();
+        assert!(matches!(&fs.inode(id).unwrap().kind,
+            InodeKind::File(Cow::Borrowed(bytes)) if *bytes == b"tes"));
+        assert_eq!(fs.write_at(id, 1, b"X"), Ok(1));
+        let mut result = [0; 3];
+        assert_eq!(fs.read_at(id, 0, &mut result), Ok(3));
+        assert_eq!(&result, b"tXs");
+        assert_eq!(original, b"test");
     }
 
     #[test]

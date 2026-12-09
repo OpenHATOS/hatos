@@ -9,7 +9,7 @@ use crate::{
     frame::PAGE_SIZE,
     mount::NodeKind,
 };
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 
 /// Unique inode identifier within a [`MemFs`] instance.
 pub type InodeId = u64;
@@ -32,11 +32,28 @@ fn try_clone_name(name: &str) -> Result<String, i64> {
     try_clone_str(name)
 }
 
+fn resize_payload(data: &mut Cow<'static, [u8]>, len: usize) -> Result<(), i64> {
+    if let Cow::Borrowed(bytes) = data {
+        let keep = bytes.len().min(len);
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(len).map_err(|_| -errno::ENOSPC)?;
+        owned.extend_from_slice(&bytes[..keep]);
+        owned.resize(len, 0);
+        *data = Cow::Owned(owned);
+    } else if let Cow::Owned(bytes) = data {
+        bytes
+            .try_reserve(len.saturating_sub(bytes.len()))
+            .map_err(|_| -errno::ENOSPC)?;
+        bytes.resize(len, 0);
+    }
+    Ok(())
+}
+
 /// Type-specific payload stored inside an in-memory inode.
 #[derive(Debug, Clone)]
 pub enum InodeKind {
     Dir(BTreeMap<String, InodeId>),
-    File(Vec<u8>),
+    File(Cow<'static, [u8]>),
     Symlink(String),
     CharDev { major: u32, minor: u32 },
     Socket,
@@ -248,6 +265,37 @@ impl MemFs {
     /// # Errors
     /// Returns an error if the CPIO archive is malformed or extraction fails.
     pub fn unpack_cpio_strict(&mut self, bytes: &[u8]) -> Result<usize, cpio::CpioError> {
+        self.unpack_cpio_with(bytes, |fs, inode, data| {
+            fs.write_at(inode, 0, data).map(|_| ())
+        })
+    }
+
+    pub(crate) fn unpack_cpio_embedded(
+        &mut self,
+        bytes: &'static [u8],
+    ) -> Result<usize, cpio::CpioError> {
+        self.unpack_cpio_with(bytes, Self::set_embedded_payload)
+    }
+
+    fn set_embedded_payload(&mut self, id: InodeId, data: &'static [u8]) -> Result<(), i64> {
+        let new_used = self
+            .used_bytes
+            .checked_add(data.len() as u64)
+            .ok_or(-errno::ENOSPC)?;
+        if self.max_bytes.is_some_and(|limit| new_used > limit) {
+            return Err(-errno::ENOSPC);
+        }
+        let inode = self.inodes.get_mut(&id).ok_or(-errno::EBADF)?;
+        inode.kind = InodeKind::File(Cow::Borrowed(data));
+        self.used_bytes = new_used;
+        Ok(())
+    }
+
+    fn unpack_cpio_with<'a>(
+        &mut self,
+        bytes: &'a [u8],
+        regular: impl Fn(&mut Self, InodeId, &'a [u8]) -> Result<(), i64>,
+    ) -> Result<usize, cpio::CpioError> {
         let mut count = 0usize;
         for entry in cpio::iter(bytes) {
             let entry = entry?;
@@ -289,7 +337,7 @@ impl MemFs {
                     let ino = self
                         .create_file(&path, entry.mode & 0o7777, true)
                         .map_err(|_| cpio::CpioError::ExtractionFailed)?;
-                    self.write_at(ino, 0, entry.data)
+                    regular(self, ino, entry.data)
                         .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                 }
             }
@@ -657,7 +705,7 @@ impl MemFs {
             name,
             file_mode::S_IFREG | (perm & 0o7777),
             1,
-            InodeKind::File(Vec::new()),
+            InodeKind::File(Cow::Owned(Vec::new())),
             replace,
         )
     }
@@ -861,13 +909,13 @@ impl MemFs {
         let InodeKind::File(data) = &mut inode.kind else {
             return Err(-errno::EISDIR);
         };
-        if new_end > data.len() {
-            data.try_reserve(new_end - data.len())
-                .map_err(|_| -errno::ENOSPC)?;
-            data.resize(new_end, 0);
+        if !src.is_empty() || new_end > old_len {
+            resize_payload(data, new_end.max(old_len))?;
+            if let Cow::Owned(bytes) = data {
+                bytes[offset..new_end].copy_from_slice(src);
+            }
             self.used_bytes = self.used_bytes.saturating_add(growth);
         }
-        data[offset..new_end].copy_from_slice(src);
         Ok(src.len())
     }
 
@@ -880,25 +928,23 @@ impl MemFs {
             InodeKind::File(data) => data.len(),
             _ => return Err(-errno::EISDIR),
         };
-        if new_len > old_len {
-            let growth = (new_len - old_len) as u64;
-            if let Some(limit) = self.max_bytes
-                && self.used_bytes.saturating_add(growth) > limit
-            {
-                return Err(-errno::ENOSPC);
-            }
-            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
-                data.try_reserve(new_len - old_len)
-                    .map_err(|_| -errno::ENOSPC)?;
-                data.resize(new_len, 0);
-            }
-            self.used_bytes = self.used_bytes.saturating_add(growth);
-        } else {
-            if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
-                data.resize(new_len, 0);
-            }
-            self.used_bytes = self.used_bytes.saturating_sub((old_len - new_len) as u64);
+        let growth = new_len.saturating_sub(old_len) as u64;
+        if self
+            .max_bytes
+            .is_some_and(|limit| self.used_bytes.saturating_add(growth) > limit)
+        {
+            return Err(-errno::ENOSPC);
         }
+        if let Some(InodeKind::File(data)) = self.inodes.get_mut(&id).map(|i| &mut i.kind) {
+            match data {
+                Cow::Borrowed(bytes) if new_len <= old_len => *bytes = &bytes[..new_len],
+                _ => resize_payload(data, new_len)?,
+            }
+        }
+        self.used_bytes = self
+            .used_bytes
+            .saturating_add(growth)
+            .saturating_sub(old_len.saturating_sub(new_len) as u64);
         Ok(())
     }
 
