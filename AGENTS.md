@@ -110,17 +110,18 @@ backlog campaigns and one-issue-at-a-time work.
   before pushing.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
+- Regularly bring remote `main` into the current topic branch. At the start of
+  each work session and at least daily during long-running work, run
+  `git fetch origin main` and check `git log HEAD..origin/main`. Merge or rebase
+  any new commits into the topic branch, resolve conflicts, and rerun the
+  affected checks. Reassess plans or work in progress affected by the new commits.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
-- After committing locally, run `git fetch origin main` and check
-  `git log HEAD..origin/main` for changes on remote `main`. If there are any,
-  merge or rebase them into the topic branch and rerun the relevant checks
-  before pushing. Reassess plans or work in progress affected by the new commits.
+- Repeat the remote `main` check before committing and after committing locally,
+  before pushing. If new commits have landed, integrate them and rerun the
+  relevant checks before committing or pushing.
 
 - The `qemu-smoke` CI job is advisory; run relevant smoke tests for the change.
-- Before committing, run `git fetch origin` and check `git log HEAD..origin/main`
-  for upstream changes. If `main` has moved, merge or rebase it into your branch,
-  resolve conflicts, and rerun the relevant checks before you commit and push.
 - `main` is protected: changes land through pull requests with passing status checks. Commit verified changes on a topic branch, push it, open a pull request, and merge it once checks pass. Do not push to `main` directly.
 
 ## Pull request workflow
