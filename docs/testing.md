@@ -1099,11 +1099,12 @@ just snyk
    an entry that no longer matches a finding, so stale exceptions are removed.
 
 The `snyk sbom test` step ignores `.snyk` policy files, so exceptions are kept
-in the reviewed JSON file instead. Current accepted risks are
-`SNYK-RUST-NAGA-7251687` (no upstream fix; reached only through the unused
-`wgpu` path in the workspace-wide feature graph; tracked in
-[#210](https://github.com/kerryhatcher/hatos/issues/210)) and one `python/XSS` false
-positive in `scripts/smoke-hgit.py`. Both expire on 2027-03-06.
+in the reviewed JSON file instead. The `SNYK-RUST-NAGA-7251687` (`naga`) entry was
+removed because `wgpu` and `naga` are excluded from the compiled build graph and
+Snyk SBOM across all three shipped targets (`scripts/snyk-cargo-sbom.py`
+intersects `cargo metadata` with `cargo tree --edges normal,build`). The
+remaining accepted risk is one `python/XSS` false positive in
+`scripts/smoke-hgit.py` (expires 2027-03-06).
 
 The `snyk` job in `.github/workflows/snyk.yml` runs `just snyk` on pushes to
 `main` and on pull requests from this repository. It needs the repository secret
