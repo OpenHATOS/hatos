@@ -489,7 +489,7 @@ fn exchange_image(image: &mut Image) {
             addr_of_mut!(FRAMEBUFFER_MAPPING),
             &raw mut image.framebuffer,
         );
-        super::gop::map(FRAMEBUFFER_MAPPING);
+        super::gop::map((&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref());
     }
     refresh_user_pages();
 }
@@ -693,7 +693,9 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         image.mapping_floor = MAPPING_FLOOR;
         image.next_mapping = NEXT_MAPPING;
         image.program_break = PROGRAM_BREAK;
-        image.framebuffer = FRAMEBUFFER_MAPPING;
+        image
+            .framebuffer
+            .clone_from(&*addr_of_mut!(FRAMEBUFFER_MAPPING));
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
@@ -1117,23 +1119,30 @@ pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut 
     Some(unsafe { active_backing().add(start) })
 }
 
-fn map_framebuffer(fd: u64, length: u64, writable: bool) -> Result<i64, i64> {
-    let fb = super::fs::framebuffer(fd, writable)?;
+fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<i64, i64> {
     let length = usize::try_from(length).map_err(|_| -errno::EINVAL)?;
-    if length == 0 || length > fb.length as usize {
-        return Err(-errno::EINVAL);
-    }
+    let (base, buffer) = if super::fs::is_drm_card(fd) {
+        let buffer = super::fs::drm_card(fd, |card| card.mapping(offset, length, writable))?;
+        (buffer.as_ptr() as u64, Some(buffer))
+    } else {
+        let fb = super::fs::framebuffer(fd, writable)?;
+        if offset != 0 || length == 0 || length > fb.length as usize {
+            return Err(-errno::EINVAL);
+        }
+        (fb.base, None)
+    };
     // SAFETY: The active mapping is private to this task.
     unsafe {
         if (*addr_of_mut!(FRAMEBUFFER_MAPPING)).is_some() {
             return Err(-errno::ENOMEM);
         }
         FRAMEBUFFER_MAPPING = Some(super::gop::Mapping {
-            base: fb.base,
+            base,
             length,
             writable,
+            buffer,
         });
-        super::gop::map(FRAMEBUFFER_MAPPING);
+        super::gop::map((&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref());
     }
     i64::try_from(super::gop::USER_FB_BASE).map_err(|_| -errno::EOVERFLOW)
 }
@@ -1144,7 +1153,7 @@ fn unmap_framebuffer(address: u64, length: u64) -> i64 {
     }
     // SAFETY: Only this task's active mapping changes during dispatch.
     unsafe {
-        let Some(mapping) = FRAMEBUFFER_MAPPING else {
+        let Some(mapping) = (&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref() else {
             return -errno::EINVAL;
         };
         if length != mapping.length as u64 {
@@ -1319,8 +1328,8 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
     let [hint, length, protection, flags, fd, offset] = *arguments;
-    if hint == 0 && matches!(protection, 1 | 3) && flags == 1 && offset == 0 {
-        return map_framebuffer(fd, length, protection == 3).unwrap_or_else(|error| error);
+    if hint == 0 && matches!(protection, 1 | 3) && flags == 1 {
+        return map_framebuffer(fd, length, protection == 3, offset).unwrap_or_else(|error| error);
     }
     private_mmap(arguments).unwrap_or_else(|error| error)
 }
@@ -1811,7 +1820,8 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
     if super::fs::is_drm_card(fd) {
-        return super::drm::ioctl(request, address).map_or_else(|error| error, |()| 0);
+        return super::fs::drm_card(fd, |card| super::drm::ioctl(card, request, address))
+            .map_or_else(|error| error, |()| 0);
     }
     match request {
         0x4004_45a0 => {

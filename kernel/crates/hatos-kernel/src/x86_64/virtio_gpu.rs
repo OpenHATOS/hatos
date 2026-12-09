@@ -334,6 +334,23 @@ static mut SESSION: Option<Session> = None;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
+    // SAFETY: Only this CPU accesses the session. The guest is suspended
+    // inside the ioctl, and the previous DMA command has completed.
+    unsafe {
+        let session = (&mut *addr_of_mut!(SESSION)).as_mut()?;
+        if session.stalled {
+            return None;
+        }
+        core::ptr::copy_nonoverlapping(
+            buffer.as_ptr(),
+            addr_of_mut!(PIXELS).cast::<u8>(),
+            size_of::<[u32; WIDTH * HEIGHT]>(),
+        );
+        session.present(u32::try_from(WIDTH).ok()?, u32::try_from(HEIGHT).ok()?)
+    }
+}
+
 pub(super) fn connected() -> Option<bool> {
     // SAFETY: The single CPU dispatches ioctl calls serially. No interrupt
     // handler accesses the session or submits VirtIO GPU commands.

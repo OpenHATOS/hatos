@@ -89,11 +89,12 @@ Use position-independent x86 guest executables for this layout.
 Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
 the VirtIO GPU control queue on the QEMU root bus. The kernel queries
 QEMU for the enabled scanout and its dimensions, then presents a two-color
-640×480 frame. The smoke compares the QEMU screenshot against the expected
-pixels and verifies the read-only DRM/KMS topology at `/dev/dri/card0`. The
-experimental card reports one connector, encoder, and CRTC. Connector
-queries check the live scanout through the same queue used for presentation. Userspace
-buffer allocation and modesetting are still pending. This opt-in diagnostic
+640×480 frame. The guest smoke queries the DRM/KMS topology, maps a dumb
+buffer, writes a new test pattern and presents it using legacy modesetting.
+The host checks the new colors in a QEMU screenshot. The experimental
+`/dev/dri/card0` supports one 640×480 XRGB8888 buffer and framebuffer per
+open file, with one active mapping per process. Atomic KMS, page-flip
+events, and Mesa buffer sharing are still pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings

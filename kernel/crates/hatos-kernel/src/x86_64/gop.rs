@@ -131,11 +131,12 @@ struct FbPages([u64; TABLES * PAGES_PER_TABLE]);
 static mut FB_PAGES: FbPages = FbPages([0; TABLES * PAGES_PER_TABLE]);
 static mut ACTIVE_PAGES: usize = 0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Mapping {
     pub base: u64,
     pub length: usize,
     pub writable: bool,
+    pub buffer: Option<alloc::rc::Rc<super::drm::Buffer>>,
 }
 
 pub(super) unsafe fn init_pages(directory: *mut u64) {
@@ -154,7 +155,7 @@ pub(super) unsafe fn init_pages(directory: *mut u64) {
     }
 }
 
-pub(super) fn map(mapping: Option<Mapping>) {
+pub(super) fn map(mapping: Option<&Mapping>) {
     let count = mapping.map_or(0, |map| map.length.div_ceil(PAGE_BYTES));
     assert!(count <= TABLES * PAGES_PER_TABLE);
     let entries = (&raw mut FB_PAGES).cast::<u64>();
@@ -163,8 +164,9 @@ pub(super) fn map(mapping: Option<Mapping>) {
         for page in 0..count.max(ACTIVE_PAGES) {
             let offset = page * PAGE_BYTES;
             let value = if let Some(map) = mapping.filter(|_| page < count) {
-                // Present, user, cache-disabled, NX, and writable when requested.
-                let flags = (1 << 63) | 0x1d | (u64::from(map.writable) * 2);
+                // MMIO needs uncached pages. DRM buffer storage is ordinary RAM.
+                let cache = if map.buffer.is_some() { 0 } else { 0x18 };
+                let flags = (1 << 63) | cache | 5 | (u64::from(map.writable) * 2);
                 (map.base + offset as u64) | flags
             } else {
                 0

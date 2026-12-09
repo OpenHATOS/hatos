@@ -56,7 +56,7 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
     magic, dimensions, depth, pixels = screenshot.read_bytes().split(b"\n", 3)
     if (magic, dimensions, depth) != (b"P6", b"640 480", b"255") or len(pixels) != 640 * 480 * 3:
         raise RuntimeError(f"Unexpected VirtIO scanout bounds. See {screenshot}")
-    for x, color in ((160, bytes((24, 92, 164))), (480, bytes((164, 82, 24)))):
+    for x, color in ((160, bytes((41, 179, 83))), (480, bytes((178, 63, 145)))):
         offset = (240 * 640 + x) * 3
         if pixels[offset:offset + 3] != color:
             raise RuntimeError(f"Wrong VirtIO scanout color at x={x}. See {screenshot}")

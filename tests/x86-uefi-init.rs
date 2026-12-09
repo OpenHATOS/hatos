@@ -917,7 +917,56 @@ fn test_drm(enabled: bool) -> bool {
             && crtc[9] == 25_175
             && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
             && name == *b"hatos"
+            && test_drm_buffer(fd, &identifiers, &mut crtc)
             && close(fd) == 0
+    }
+}
+
+fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
+    const LENGTH: usize = 640 * 480 * 4;
+    let mut create = [(640_u64 << 32) | 480, 32, 0, 0];
+    // SAFETY: The arguments use the x86-64 DRM ABI and the checked mmap
+    // return value denotes the full writable buffer until munmap.
+    unsafe {
+        if syscall(16, fd, 0xc020_64b2_u64, create.as_mut_ptr()) != 0
+            || create[3] != LENGTH as u64
+            || create[2] >> 32 != 2560
+        {
+            return false;
+        }
+        let handle = (create[2] & u64::from(u32::MAX)) as u32;
+        let mut map = [u64::from(handle), 0];
+        if syscall(16, fd, 0xc010_64b3_u64, map.as_mut_ptr()) != 0 || map[1] == 0 {
+            return false;
+        }
+        let ptr = mmap(core::ptr::null_mut(), LENGTH, 3, 1, fd, map[1] as i64);
+        if ptr == usize::MAX as *mut _ {
+            return false;
+        }
+        let pixels = ptr.cast::<u32>();
+        if pixels.read_volatile() != 0 {
+            return false;
+        }
+        for y in 0..480 {
+            for x in 0..640 {
+                let color = if x < 320 { 0x0029_b353 } else { 0x00b2_3f91 };
+                pixels.add(y * 640 + x).write(color);
+            }
+        }
+        let mut fb = [0_u32, 640, 480, 2560, 32, 24, handle];
+        if syscall(16, fd, 0xc01c_64ae_u64, fb.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let connector = (&raw const ids[1]) as u64;
+        crtc[0] = connector as u32;
+        crtc[1] = (connector >> 32) as u32;
+        crtc[2] = 1;
+        crtc[4] = fb[0];
+        syscall(16, fd, 0xc068_64a2_u64, crtc.as_mut_ptr()) == 0
+            && syscall(16, fd, 0xc004_64b4_u64, &raw const handle) == 0
+            && pixels.read_volatile() == 0x0029_b353
+            && syscall(11, ptr, LENGTH) == 0
+            && syscall(16, fd, 0xc004_64af_u64, fb.as_ptr()) == 0
     }
 }
 

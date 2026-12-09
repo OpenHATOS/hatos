@@ -4,6 +4,14 @@
     reason = "copies across validated userspace address ranges"
 )]
 
+use alloc::{
+    alloc::{Layout, alloc_zeroed, dealloc},
+    rc::Rc,
+};
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+};
 use kernel_core::abi::errno;
 
 use super::{user::user_buffer, virtio_gpu};
@@ -12,6 +20,186 @@ pub(super) const CARD_RDEV: u64 = 226 << 8;
 const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
 const CONNECTOR: u32 = 3;
+
+static NEXT_FB: AtomicU32 = AtomicU32::new(4);
+static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
+const BUFFER_OFFSET: u64 = 4096;
+const BUFFER_BYTES: usize = virtio_gpu::WIDTH * virtio_gpu::HEIGHT * 4;
+const PAGE_BYTES: usize = 4096;
+
+pub(super) struct Buffer {
+    memory: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Buffer {
+    fn new() -> Result<Rc<Self>, i64> {
+        let layout =
+            Layout::from_size_align(BUFFER_BYTES, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
+        // SAFETY: The layout is nonempty and page aligned.
+        let memory = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
+        Ok(Rc::new(Self { memory, layout }))
+    }
+
+    pub(super) fn as_ptr(&self) -> *const u8 {
+        self.memory.as_ptr().cast_const()
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        // SAFETY: The last owner releases the original allocation and layout.
+        unsafe { dealloc(self.memory.as_ptr(), self.layout) };
+    }
+}
+
+pub(super) struct Card {
+    access: u32,
+    buffer: Option<(u32, Rc<Buffer>)>,
+    next_handle: u32,
+    framebuffer: Option<(u32, Rc<Buffer>)>,
+}
+
+impl Card {
+    pub(super) fn new(access: u32) -> Self {
+        Self {
+            access,
+            buffer: None,
+            next_handle: 1,
+            framebuffer: None,
+        }
+    }
+
+    fn check_write(&self) -> Result<(), i64> {
+        if self.access == kernel_core::abi::open_flags::O_RDWR {
+            Ok(())
+        } else {
+            Err(-errno::EACCES)
+        }
+    }
+
+    pub(super) fn mapping(
+        &self,
+        offset: u64,
+        length: usize,
+        writable: bool,
+    ) -> Result<Rc<Buffer>, i64> {
+        if writable {
+            self.check_write()?;
+        }
+        let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
+        if offset != u64::from(*handle) * BUFFER_OFFSET || length == 0 || length > BUFFER_BYTES {
+            return Err(-errno::EINVAL);
+        }
+        Ok(Rc::clone(buffer))
+    }
+
+    fn create(&mut self, address: u64) -> Result<(), i64> {
+        self.check_write()?;
+        let mut args = read::<32>(address)?;
+        let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
+        let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
+        if [
+            u32_at(&args, 0),
+            u32_at(&args, 4),
+            u32_at(&args, 8),
+            u32_at(&args, 12),
+        ] != [height, width, 32, 0]
+        {
+            return Err(-errno::EINVAL);
+        }
+        if self.buffer.is_some() {
+            return Err(-errno::ENOSPC);
+        }
+        let handle = self.next_handle;
+        let next = handle.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let buffer = Buffer::new()?;
+        fields(&mut args[16..24], &[handle, width * 4]);
+        args[24..].copy_from_slice(&(BUFFER_BYTES as u64).to_le_bytes());
+        write(address, &args)?;
+        self.buffer = Some((handle, buffer));
+        self.next_handle = next;
+        Ok(())
+    }
+
+    fn map(&self, address: u64) -> Result<(), i64> {
+        let mut args = read::<16>(address)?;
+        let handle = u32_at(&args, 0);
+        if self.buffer.as_ref().is_none_or(|entry| entry.0 != handle) {
+            return Err(-errno::ENOENT);
+        }
+        args[8..].copy_from_slice(&(u64::from(handle) * BUFFER_OFFSET).to_le_bytes());
+        write(address, &args)
+    }
+
+    fn add_framebuffer(&mut self, address: u64) -> Result<(), i64> {
+        self.check_write()?;
+        let mut args = read::<28>(address)?;
+        let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
+        let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
+        let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
+        if [4, 8, 12, 16, 20, 24].map(|offset| u32_at(&args, offset))
+            != [width, height, width * 4, 32, 24, *handle]
+        {
+            return Err(-errno::EINVAL);
+        }
+        if self.framebuffer.is_some() {
+            return Err(-errno::ENOSPC);
+        }
+        let id = NEXT_FB
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| -errno::ENOSPC)?;
+        fields(&mut args, &[id]);
+        write(address, &args)?;
+        self.framebuffer = Some((id, Rc::clone(buffer)));
+        Ok(())
+    }
+
+    fn remove_framebuffer(&mut self, address: u64) -> Result<(), i64> {
+        let id = u32_at(&read::<4>(address)?, 0);
+        if self.framebuffer.as_ref().is_none_or(|entry| entry.0 != id) {
+            return Err(-errno::ENOENT);
+        }
+        self.release_framebuffer();
+        Ok(())
+    }
+
+    fn release_framebuffer(&mut self) {
+        if let Some((id, _)) = self.framebuffer.take() {
+            let _ = ACTIVE_FB.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    fn present(&self, address: u64) -> Result<(), i64> {
+        let args = read::<104>(address)?;
+        let (id, buffer) = self.framebuffer.as_ref().ok_or(-errno::ENOENT)?;
+        if [8, 12, 16, 20, 24, 32].map(|offset| u32_at(&args, offset)) != [1, CRTC, *id, 0, 0, 1]
+            || u32_at(&read::<4>(u64_at(&args, 0))?, 0) != CONNECTOR
+            || args[36..68] != mode()[..32]
+        {
+            return Err(-errno::EINVAL);
+        }
+        virtio_gpu::display_buffer(buffer).ok_or(-errno::EIO)?;
+        ACTIVE_FB.store(*id, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn destroy(&mut self, address: u64) -> Result<(), i64> {
+        self.check_write()?;
+        let handle = u32_at(&read::<4>(address)?, 0);
+        if self.buffer.as_ref().is_none_or(|entry| entry.0 != handle) {
+            return Err(-errno::ENOENT);
+        }
+        self.buffer = None;
+        Ok(())
+    }
+}
+
+impl Drop for Card {
+    fn drop(&mut self) {
+        self.release_framebuffer();
+    }
+}
 
 fn read<const N: usize>(address: u64) -> Result<[u8; N], i64> {
     let source = user_buffer(address, N, false).ok_or(-errno::EFAULT)?;
@@ -119,7 +307,7 @@ fn version(address: u64) -> Result<(), i64> {
     write(address, &args)
 }
 
-pub(super) fn ioctl(request: u32, address: u64) -> Result<(), i64> {
+pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i64> {
     match request {
         0xc040_6400 => version(address),
         0xc040_64a0 => resources(address),
@@ -128,10 +316,16 @@ pub(super) fn ioctl(request: u32, address: u64) -> Result<(), i64> {
             if u32_at(&args, 12) != CRTC {
                 return Err(-errno::ENOENT);
             }
-            fields(&mut args[8..36], &[0, CRTC, 0, 0, 0, 0, 1]);
+            fields(
+                &mut args[8..36],
+                &[0, CRTC, ACTIVE_FB.load(Ordering::Relaxed), 0, 0, 0, 1],
+            );
             args[36..].copy_from_slice(&mode());
             write(address, &args)
         }
+        0xc068_64a2 => card.present(address),
+        0xc01c_64ae => card.add_framebuffer(address),
+        0xc004_64af => card.remove_framebuffer(address),
         0xc014_64a6 => {
             let mut args = read::<20>(address)?;
             if u32_at(&args, 0) != ENCODER {
@@ -141,6 +335,9 @@ pub(super) fn ioctl(request: u32, address: u64) -> Result<(), i64> {
             write(address, &args)
         }
         0xc050_64a7 => connector(address),
+        0xc020_64b2 => card.create(address),
+        0xc010_64b3 => card.map(address),
+        0xc004_64b4 => card.destroy(address),
         _ => Err(-errno::ENOTTY),
     }
 }
