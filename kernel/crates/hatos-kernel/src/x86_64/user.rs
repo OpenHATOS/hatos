@@ -390,6 +390,7 @@ struct Context {
     result: i64,
     signal_mask: u64,
     sigpipe: [u64; 4],
+    saved_sigbus: [u64; 4],
     poll_deadline: Option<i128>,
     futex: Option<FutexWait>,
 }
@@ -403,6 +404,7 @@ struct Image {
     next_mapping: usize,
     program_break: usize,
     shared: SharedMappings,
+    sigbus: [u64; 4],
 }
 
 struct Task {
@@ -424,6 +426,7 @@ static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
+static mut SIGBUS_ACTION: [u64; 4] = [0; 4];
 static mut POLL_DEADLINE: Option<i128> = None;
 
 #[derive(Clone, Copy)]
@@ -478,6 +481,7 @@ fn new_image() -> Result<Image, i64> {
         next_mapping: 0,
         program_break: BRK_BASE,
         shared: BTreeMap::new(),
+        sigbus: [0; 4],
     })
 }
 
@@ -497,6 +501,7 @@ fn exchange_image(image: &mut Image) {
         let shared = &mut *addr_of_mut!(SHARED_MAPPINGS);
         update_shared_pages(shared, false);
         core::mem::swap(shared, &mut image.shared);
+        core::ptr::swap(addr_of_mut!(SIGBUS_ACTION), &raw mut image.sigbus);
         update_shared_pages(shared, true);
     }
     refresh_user_pages();
@@ -508,9 +513,14 @@ fn update_shared_pages(mappings: &SharedMappings, install: bool) {
     }
 }
 
-fn clear_shared_mappings() {
-    // SAFETY: The single dispatcher owns the active shared mappings.
-    let shared = unsafe { &mut *addr_of_mut!(SHARED_MAPPINGS) };
+fn reset_exec_address_space() {
+    // SAFETY: Exec has committed and the single dispatcher owns the active state.
+    let shared = unsafe {
+        if SIGBUS_ACTION[0] > 1 {
+            SIGBUS_ACTION = [0; 4];
+        }
+        &mut *addr_of_mut!(SHARED_MAPPINGS)
+    };
     update_shared_pages(shared, false);
     shared.clear();
 }
@@ -529,6 +539,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             result,
             signal_mask: SIGNAL_MASK,
             sigpipe: SIGPIPE_ACTION,
+            saved_sigbus: SIGBUS_ACTION,
             poll_deadline: POLL_DEADLINE,
             futex: FUTEX_WAIT,
         }
@@ -730,6 +741,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         image.next_mapping = NEXT_MAPPING;
         image.program_break = PROGRAM_BREAK;
         image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
+        image.sigbus = SIGBUS_ACTION;
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
@@ -853,6 +865,13 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
     Err(-errno::E2BIG)
 }
 
+fn new_vfork_image() -> Result<Image, i64> {
+    let mut image = new_image()?;
+    // SAFETY: This CPU owns the inherited disposition for the active child.
+    image.sigbus = unsafe { SIGBUS_ACTION };
+    Ok(image)
+}
+
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // SAFETY: Only this dispatcher changes the runnable queue and identities.
     let threaded = unsafe {
@@ -900,7 +919,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     // Allocate a private image before changing the vfork shared mapping.
     // SAFETY: Only syscall dispatch on this CPU can change the parent context.
     let mut previous_image = if unsafe { (*addr_of_mut!(VFORK_PARENT)).is_some() } {
-        Some(new_image()?)
+        Some(new_vfork_image()?)
     } else {
         None
     };
@@ -909,7 +928,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     // SAFETY: The dispatcher now owns the active task's private image.
     unsafe {
-        clear_shared_mappings();
+        reset_exec_address_space();
         install_image(&elf, &image, interpreter);
         refresh_user_pages();
         let entry = initial_stack(
@@ -949,8 +968,9 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
             .unwrap_or_else(|| fail("missing vfork parent"));
         super::fs::switch_task(child.id.tgid, parent.id.tgid, false);
         exchange_image(&mut image);
-        // SAFETY: Only this dispatcher manages the runnable queue.
+        // SAFETY: Only this dispatcher restores the vfork parent and queues the child.
         unsafe {
+            SIGBUS_ACTION = parent.saved_sigbus;
             (*addr_of_mut!(RUNNABLE)).push_back(Task {
                 context: child,
                 image: Some(image),
@@ -993,6 +1013,7 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
         });
         if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).take() {
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
+            SIGBUS_ACTION = parent.saved_sigbus;
             return Some(restore_context(frame, &parent));
         }
         let runnable = &mut *addr_of_mut!(RUNNABLE);
@@ -1548,9 +1569,14 @@ fn read_path(address: u64) -> Result<alloc::string::String, i64> {
     Err(-36)
 }
 
-fn rename(old: u64, new: u64) -> i64 {
+fn rename_call(number: u64, args: [u64; 6]) -> i64 {
+    let (old_dir, old, new_dir, new) = if number == 82 {
+        (None, args[0], None, args[1])
+    } else {
+        (dirfd(args[0]), args[1], dirfd(args[2]), args[3])
+    };
     read_path(old)
-        .and_then(|old| read_path(new).map(|new| super::fs::rename(&old, &new)))
+        .and_then(|old| read_path(new).map(|new| super::fs::rename(old_dir, &old, new_dir, &new)))
         .unwrap_or_else(|error| error)
 }
 
@@ -1615,9 +1641,11 @@ fn write_file(fd: u64, address: u64, length: u64) -> i64 {
 
 fn sigaction(args: &[u64; 6]) -> i64 {
     let [signal, new, old, mask_size, ..] = *args;
-    if signal != 13 || mask_size != 8 {
-        return -errno::ENOSYS;
-    }
+    let disposition = match (signal, mask_size) {
+        (7, 8) => addr_of_mut!(SIGBUS_ACTION),
+        (13, 8) => addr_of_mut!(SIGPIPE_ACTION),
+        _ => return -errno::ENOSYS,
+    };
     let mut next = None;
     if new != 0 {
         let Some(input) = user_buffer(new, 32, false) else {
@@ -1625,7 +1653,7 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         };
         // SAFETY: The user range holds a complete Linux x86-64 sigaction.
         let action = unsafe { input.cast::<[u64; 4]>().read_unaligned() };
-        if action[0] > 1 {
+        if signal == 13 && action[0] > 1 {
             return -errno::EOPNOTSUPP;
         }
         next = Some(action);
@@ -1635,11 +1663,15 @@ fn sigaction(args: &[u64; 6]) -> i64 {
             return -errno::EFAULT;
         };
         // SAFETY: The checked output is writable and task state is single-CPU.
-        unsafe { output.cast::<[u64; 4]>().write_unaligned(SIGPIPE_ACTION) };
+        unsafe {
+            output
+                .cast::<[u64; 4]>()
+                .write_unaligned(disposition.read());
+        };
     }
     if let Some(action) = next {
         // SAFETY: Only the active task's signal state is installed.
-        unsafe { SIGPIPE_ACTION = action };
+        unsafe { disposition.write(action) };
     }
     0
 }
@@ -2886,7 +2918,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         83 => mkdir(None, args[0], args[1]),
         79 => getcwd(args[0], args[1]),
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
-        82 => rename(args[0], args[1]),
+        82 | 264 => rename_call(number, args),
         87 => unlink(None, args[0]),
         263 if args[2] & u64::from(u32::MAX) == 0 => unlink(dirfd(args[0]), args[1]),
         90 => read_path(args[0]).map_or_else(

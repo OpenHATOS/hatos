@@ -243,7 +243,7 @@ extern "C" fn main(
     if !test_socket_messages() {
         return 34;
     }
-    if !test_positioned_file_io() {
+    if !test_positioned_file_io() || !test_renameat() || !test_sigbus_disposition() {
         return 35;
     }
     if !test_keyboard_device() {
@@ -1773,6 +1773,84 @@ fn test_socket_file(fd: i32) -> bool {
             && close(fd) == 0
             && close(pair[0]) == 0
             && close(pair[1]) == 0
+    }
+}
+
+extern "C" fn bus_handler(_: i32) {}
+
+extern "C" fn change_bus_disposition(_: *mut u8) -> i32 {
+    let ignored = [1_u64, 0, 0, 0];
+    let mut old = [0_u64; 4];
+    // SAFETY: Both arrays match the Linux x86-64 sigaction layout.
+    unsafe {
+        if syscall(13, 7_u64, ignored.as_ptr(), old.as_mut_ptr(), 8_u64) == 0
+            && old[0] == bus_handler as *const () as u64
+        {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+fn test_sigbus_disposition() -> bool {
+    let action = [bus_handler as *const () as u64, 4, 0, 0];
+    let mut old = [0_u64; 4];
+    let mut stack = [0_u8; 8192];
+    // SAFETY: Both arrays match the Linux x86-64 sigaction layout and
+    // the child stack lives until the child exits.
+    unsafe {
+        if syscall(13, 7_u64, action.as_ptr(), old.as_mut_ptr(), 8_u64) != 0 || old != [0; 4] {
+            return false;
+        }
+        let pid = clone(
+            change_bus_disposition,
+            stack.as_mut_ptr().add(stack.len()),
+            0x4111,
+            ptr::null_mut(),
+        );
+        let mut status = -1_i32;
+        pid > 1
+            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 0
+            && syscall(13, 7_u64, [0_u64; 4].as_ptr(), old.as_mut_ptr(), 8_u64) == 0
+            && old == action
+    }
+}
+
+fn test_renameat() -> bool {
+    let mut bytes = [0_u8; 4];
+    // SAFETY: Path pointers are static C strings and the payload buffers are live.
+    unsafe {
+        if mkdir(c"/run/rename-source".as_ptr(), 0o700) != 0
+            || mkdir(c"/run/rename-target".as_ptr(), 0o700) != 0
+        {
+            return false;
+        }
+        let src = open(c"/run/rename-source".as_ptr(), 0x10000);
+        let dst = open(c"/run/rename-target".as_ptr(), 0x10000);
+        let temp = open(c"/run/rename-source/temp".as_ptr(), 0x42, 0o600_u32);
+        let target = open(c"/run/rename-target/target".as_ptr(), 0x42, 0o600_u32);
+        if src < 0
+            || dst < 0
+            || temp < 0
+            || target < 0
+            || syscall(1, temp, b"save".as_ptr(), 4_usize) != 4
+            || syscall(74, temp) != 0
+            || syscall(264, src, c"temp".as_ptr(), dst, c"target".as_ptr()) != 0
+            || open(c"/run/rename-source/temp".as_ptr(), 0) >= 0
+        {
+            return false;
+        }
+        let saved = open(c"/run/rename-target/target".as_ptr(), 0);
+        saved >= 0
+            && read(saved, bytes.as_mut_ptr(), bytes.len()) == 4
+            && bytes == *b"save"
+            && close(saved) == 0
+            && close(target) == 0
+            && close(temp) == 0
+            && close(src) == 0
+            && close(dst) == 0
     }
 }
 

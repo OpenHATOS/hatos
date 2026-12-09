@@ -117,6 +117,12 @@ final screenshot. The timestamp describes command completion. Hardware
 vblank synchronization, atomic KMS, and GPU-to-GPU sharing are pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 File sync calls complete on the RAM filesystem without device writeback.
+Directory-relative rename can atomically replace a file within one RAM
+mount. The smoke writes, syncs, renames, and reads back a temporary file.
+The kernel stores SIGBUS dispositions across thread switches and fork and
+resets caught dispositions on exec. Delivery of hardware faults as SIGBUS
+is still pending. The smoke checks that a vfork child can change its own
+disposition without changing the parent’s registration.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
 read directly into their reserved process backing pages. The x86 VM reuses

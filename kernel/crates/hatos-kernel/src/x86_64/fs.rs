@@ -1645,13 +1645,13 @@ pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
     with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
 }
 
-pub(super) fn rename(old: &str, new: &str) -> i64 {
+pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new: &str) -> i64 {
     with_root(|ns| {
-        for path in [old, new] {
+        for (directory, path) in [(old_dir, old), (new_dir, new)] {
             if path.is_empty() {
                 return Err(-errno::ENOENT);
             }
-            match ns.lookup_path(path, false) {
+            match ns.lookup_at(directory, path, false) {
                 Ok(location) if ns.tree.root_loc(location.mount).as_ref() == Some(&location) => {
                     return Err(-errno::EBUSY);
                 }
@@ -1659,8 +1659,8 @@ pub(super) fn rename(old: &str, new: &str) -> i64 {
                 _ => {}
             }
         }
-        let (old_fs, old) = ns.writable_entry(None, old)?;
-        let (new_fs, new) = ns.writable_entry(None, new)?;
+        let (old_fs, old) = ns.writable_entry(old_dir, old)?;
+        let (new_fs, new) = ns.writable_entry(new_dir, new)?;
         if old_fs != new_fs {
             return Err(-errno::EXDEV);
         }

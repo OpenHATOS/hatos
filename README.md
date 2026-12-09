@@ -206,7 +206,8 @@ can include padded rows and be shared through PRIME DMA-BUF descriptors.
 A process can map multiple graphics buffers at once. Anonymous memfd files
 support shared mappings and seals for Wayland clients. Thread-heavy
 processes can start child processes while scheduler capacity remains. The
-x86 RAM filesystem accepts file sync requests from applications.
+x86 RAM filesystem supports file sync and directory-relative rename for
+application save paths.
 The driver reports page-flip completion after the VirtIO flush. Sysfs lists
 the card under its VirtIO PCI device when the diagnostic is enabled. See the
 [kernel build guide](docs/kernel-build.md) for the QEMU
