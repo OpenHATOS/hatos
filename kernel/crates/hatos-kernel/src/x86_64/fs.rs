@@ -2218,6 +2218,15 @@ pub(super) fn dma_buf(fd: u64, writable: bool) -> Result<alloc::rc::Rc<super::dr
     })
 }
 
+pub(super) fn sync_file(fd: u64) -> i64 {
+    with_root(|ns| match ns.file(fd)? {
+        // The x86 namespace is backed by RAM. There is no deferred device write.
+        File::Regular { .. } | File::Directory { .. } | File::Memfd(_) => Ok(0),
+        _ => Err(-errno::EINVAL),
+    })
+    .unwrap_or_else(|error| error)
+}
+
 pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
     with_root(|ns| match ns.file_mut(fd)? {
         File::DmaBuf { buffer, .. } => match (offset, whence) {

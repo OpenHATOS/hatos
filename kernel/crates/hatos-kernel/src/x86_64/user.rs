@@ -2881,6 +2881,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         }),
         72 => super::fs::fcntl(args[0], args[1], args[2]),
         73 => flock(frame).unwrap_or_else(|error| error),
+        74 | 75 => super::fs::sync_file(args[0]),
         89 | 267 => readlink_call(number, args),
         83 => mkdir(None, args[0], args[1]),
         79 => getcwd(args[0], args[1]),
