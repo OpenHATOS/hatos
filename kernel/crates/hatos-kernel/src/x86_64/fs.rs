@@ -2750,6 +2750,15 @@ pub(super) fn recvmsg(
     })
 }
 
+pub(super) fn blocking_datagram_pair(fd: u64) -> bool {
+    with_root(|ns| {
+        Ok(matches!(ns.file(fd)?, File::Datagram(DatagramSocket {
+            peer: Some(_), flags, ..
+        }) if flags & open_flags::O_NONBLOCK == 0))
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
     with_root(|ns| match ns.file(fd) {
         Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {

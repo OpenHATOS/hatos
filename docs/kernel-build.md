@@ -87,7 +87,8 @@ window for the executable, anonymous memory, heap, and stack. The first
 The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
 The x86 kernel supports connected Unix datagram pairs for session
-workers. Each read consumes one packet and discards any truncated bytes.
+workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
+packet. Each receive consumes one packet and discards any truncated bytes.
 A readlink of `/proc/self/exe` reports the calling process's executable
 path as resolved at its last successful exec.
 

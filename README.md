@@ -200,7 +200,8 @@ Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
 The x86 kernel supports connected Unix datagram pairs for session
-workers. Each read consumes one packet and discards any truncated bytes.
+workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
+packet. Each receive consumes one packet and discards any truncated bytes.
 A readlink of `/proc/self/exe` reports the calling process's executable
 path as resolved at its last successful exec.
 

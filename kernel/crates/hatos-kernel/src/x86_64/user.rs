@@ -2508,6 +2508,27 @@ fn sendto(args: &[u64; 6]) -> i64 {
         .map_or_else(|error| error, |path| super::fs::sendto(fd, &path, bytes))
 }
 
+fn recvfrom_task(frame: &mut SyscallFrame) -> i64 {
+    let [fd, _, _, flags, ..] = frame.args;
+    loop {
+        let result = recvfrom(&frame.args);
+        if result != -errno::EAGAIN
+            || flags & kernel_core::abi::sock::MSG_DONTWAIT != 0
+            || !super::fs::blocking_datagram_pair(fd)
+        {
+            return result;
+        }
+        // SAFETY: Only the current CPU can schedule x86 tasks.
+        if unsafe {
+            (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty()
+        } {
+            frame.instruction -= 2;
+            return schedule(frame, 45);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn recvfrom(args: &[u64; 6]) -> i64 {
     let [fd, buffer, length, flags, address, address_len] = *args;
     if flags & !kernel_core::abi::sock::MSG_DONTWAIT != 0 {
@@ -3040,7 +3061,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         262 => newfstatat(&args),
         41..=43 | 49..=51 | 54 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
-        45 => recvfrom(&args),
+        45 => recvfrom_task(frame),
         46 => send_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         47 => receive_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),

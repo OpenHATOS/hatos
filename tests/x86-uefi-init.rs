@@ -151,7 +151,7 @@ extern "C" fn main(
     if !test_pty() {
         return 10;
     }
-    if !test_datagram() || !test_datagram_pair() || !test_proc_exe() {
+    if !test_datagram() || !test_datagram_pair() || !test_blocking_datagram() || !test_proc_exe() {
         return 12;
     }
     if !test_directory() {
@@ -347,6 +347,32 @@ fn test_proc_exe() -> bool {
     unsafe {
         syscall(89, c"/proc/self/exe".as_ptr(), buffer.as_mut_ptr(), buffer.len()) == 5
             && &buffer[..5] == b"/init"
+    }
+}
+
+fn test_blocking_datagram() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut byte = 0_u8;
+    let mut status = -1_i32;
+    // SAFETY: The socket pair, receive buffer, and wait status have their required sizes.
+    unsafe {
+        if syscall(53, 1_i32, 2_i32, 0_i32, fds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [left, right] = fds;
+        let child = syscall(57);
+        if child == 0 {
+            let sent = write(right, b"x".as_ptr(), 1) == 1;
+            syscall(231, i32::from(!sent));
+            return false;
+        }
+        child > 0
+            && close(right) == 0
+            && syscall(45, left, &raw mut byte, 1_usize, 0_i32, 0_u64, 0_u64) == 1
+            && byte == b'x'
+            && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
+            && status == 0
+            && close(left) == 0
     }
 }
 
