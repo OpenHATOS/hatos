@@ -996,7 +996,7 @@ fn test_drm_plane(fd: i32) -> bool {
 }
 
 fn test_drm_caps(fd: i32) -> bool {
-    [(1_u64, 1), (3, 24), (4, 1), (5, 0), (0x10, 0)]
+    [(1_u64, 1), (3, 24), (4, 1), (5, 3), (0x10, 0)]
         .into_iter()
         .all(|(cap, expected)| {
             let mut query = [cap, u64::MAX];
@@ -1028,6 +1028,39 @@ fn test_drm_sysfs() -> bool {
     }
 }
 
+fn test_prime_buffer(card: i32, handle: u32, length: usize) -> bool {
+    let mut export = [handle, 0x80002, u32::MAX];
+    // SAFETY: The ioctl arguments are live ABI buffers, and the mapping is
+    // checked before writing into its first pixel.
+    unsafe {
+        if syscall(16, card, 0xc00c_642d_u64, export.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let fd = export[2] as i32;
+        let another_card = open(c"/dev/dri/card0".as_ptr(), 2);
+        let mut import = [0_u32, 0, export[2]];
+        if fd < 0
+            || another_card < 0
+            || syscall(72, fd, 1_i32) != 1
+            || syscall(8, fd, 0_u64, 2_i32) != length as i64
+            || syscall(16, another_card, 0xc00c_642e_u64, import.as_mut_ptr()) != 0
+            || import[0] == 0
+            || close(another_card) != 0
+        {
+            return false;
+        }
+        let ptr = mmap(core::ptr::null_mut(), length, 3, 1, fd, 0);
+        if ptr == usize::MAX as *mut _ || syscall(16, fd, 0x4008_6200_u64, &2_u64) != 0 {
+            return false;
+        }
+        ptr.cast::<u32>().write_volatile(0x0012_3456);
+        syscall(16, fd, 0x4008_6200_u64, &6_u64) == 0
+            && close(fd) == 0
+            && ptr.cast::<u32>().read_volatile() == 0x0012_3456
+            && syscall(11, ptr, length) == 0
+    }
+}
+
 fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
     const LENGTH: usize = 640 * 512 * 4;
     let mut create = [(640_u64 << 32) | 512, 32, 0, 0];
@@ -1041,6 +1074,9 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
             return false;
         }
         let handle = (create[2] & u64::from(u32::MAX)) as u32;
+        if !test_prime_buffer(fd, handle, LENGTH) {
+            return false;
+        }
         let mut map = [u64::from(handle), 0];
         if syscall(16, fd, 0xc010_64b3_u64, map.as_mut_ptr()) != 0 || map[1] == 0 {
             return false;
@@ -1050,7 +1086,7 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
             return false;
         }
         let pixels = ptr.cast::<u32>();
-        if pixels.read_volatile() != 0 {
+        if pixels.read_volatile() != 0x0012_3456 {
             return false;
         }
         for y in 0..480 {

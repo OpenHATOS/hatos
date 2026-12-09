@@ -102,6 +102,10 @@ enum File {
         access: u32,
     },
     DrmCard(super::drm::Card),
+    DmaBuf {
+        buffer: alloc::rc::Rc<super::drm::Buffer>,
+        access: u32,
+    },
     Null {
         access: u32,
     },
@@ -477,6 +481,13 @@ impl Namespace {
                 st_mode: file_mode::S_IFCHR | 0o600,
                 st_nlink: 1,
                 st_rdev: *rdev,
+                ..Stat::default()
+            }),
+            File::DmaBuf { buffer, .. } => Ok(Stat {
+                st_mode: file_mode::S_IFREG | 0o600,
+                st_nlink: 1,
+                st_size: i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW)?,
+                st_ino: buffer.inode,
                 ..Stat::default()
             }),
             File::DrmCard(_) => Ok(Stat {
@@ -1097,7 +1108,7 @@ impl Namespace {
                 Err(-errno::EBADF)
             }
             File::Null { .. } => Ok(0),
-            File::Framebuffer { .. } | File::Epoll(_) => Err(-errno::EINVAL),
+            File::Framebuffer { .. } | File::Epoll(_) | File::DmaBuf { .. } => Err(-errno::EINVAL),
             File::Console { .. } if output.is_empty() => Ok(0),
             File::Console { .. } => {
                 let count = super::serial_read(output);
@@ -1226,7 +1237,12 @@ impl Namespace {
             let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
             if !matches!(
                 self.files.get(&descriptor.file),
-                Some(File::Regular { .. } | File::Null { .. } | File::DrmCard(_))
+                Some(
+                    File::Regular { .. }
+                        | File::Null { .. }
+                        | File::DrmCard(_)
+                        | File::DmaBuf { .. }
+                )
             ) {
                 return Err(-errno::EOPNOTSUPP);
             }
@@ -1688,7 +1704,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
-        File::DrmCard(_) | File::UeventMonitor { .. } => 0,
+        File::DrmCard(_) | File::DmaBuf { .. } | File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
             (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
         }
@@ -2139,6 +2155,45 @@ pub(super) fn close(fd: u64) -> i64 {
     with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn dma_buf_create(
+    buffer: alloc::rc::Rc<super::drm::Buffer>,
+    flags: u32,
+) -> Result<u32, i64> {
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        let result = u32::try_from(fd).map_err(|_| -errno::EMFILE)?;
+        let access = flags & open_flags::O_ACCMODE;
+        ns.install(
+            fd,
+            File::DmaBuf { buffer, access },
+            flags & open_flags::O_CLOEXEC != 0,
+        );
+        Ok(result)
+    })
+}
+
+pub(super) fn dma_buf(fd: u64, writable: bool) -> Result<alloc::rc::Rc<super::drm::Buffer>, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::DmaBuf { buffer, access } => {
+            if writable && *access != open_flags::O_RDWR {
+                return Err(-errno::EACCES);
+            }
+            Ok(alloc::rc::Rc::clone(buffer))
+        }
+        _ => Err(-errno::ENODEV),
+    })
+}
+
+pub(super) fn seek_dma_buf(fd: u64, offset: u64, whence: u64) -> i64 {
+    dma_buf(fd, false)
+        .and_then(|buffer| match (offset, whence) {
+            (0, 0) => Ok(0),
+            (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
+            _ => Err(-errno::EINVAL),
+        })
+        .unwrap_or_else(|error| error)
+}
+
 pub(super) fn is_drm_card(fd: u64) -> bool {
     with_root(|ns| Ok(matches!(ns.file(fd)?, File::DrmCard(_)))).unwrap_or(false)
 }
@@ -2540,6 +2595,7 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
             File::Console { access, .. }
+            | File::DmaBuf { access, .. }
             | File::Null { access }
             | File::Terminal { access, .. }
                 if command == fd_cmd::F_GETFL =>

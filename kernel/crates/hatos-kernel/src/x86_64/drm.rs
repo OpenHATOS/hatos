@@ -10,9 +10,9 @@ use alloc::{
 };
 use core::{
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
-use kernel_core::abi::errno;
+use kernel_core::abi::{errno, open_flags};
 
 use super::{user::user_buffer, virtio_gpu};
 
@@ -31,8 +31,10 @@ const BUFFER_OFFSET: u64 = 4096;
 const PITCH: usize = virtio_gpu::WIDTH * 4;
 const MAX_BUFFER_HEIGHT: usize = 1024;
 const PAGE_BYTES: usize = 4096;
+static NEXT_BUFFER_INODE: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Buffer {
+    pub(super) inode: u64,
     memory: NonNull<u8>,
     height: usize,
     layout: Layout,
@@ -42,13 +44,21 @@ impl Buffer {
     fn new(height: usize) -> Result<Rc<Self>, i64> {
         let size = (PITCH * height).next_multiple_of(PAGE_BYTES);
         let layout = Layout::from_size_align(size, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
+        let inode = NEXT_BUFFER_INODE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| -errno::ENOSPC)?;
         // SAFETY: The layout is nonempty and page aligned.
         let memory = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
         Ok(Rc::new(Self {
+            inode,
             memory,
             height,
             layout,
         }))
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.layout.size()
     }
 
     pub(super) fn as_ptr(&self) -> *const u8 {
@@ -148,6 +158,29 @@ impl Card {
             return Err(-errno::EINVAL);
         }
         Ok(Rc::clone(buffer))
+    }
+
+    pub(super) fn export(&self, handle: u32) -> Result<Rc<Buffer>, i64> {
+        self.buffer
+            .as_ref()
+            .filter(|entry| entry.0 == handle)
+            .map(|entry| Rc::clone(&entry.1))
+            .ok_or(-errno::ENOENT)
+    }
+
+    pub(super) fn import(&mut self, buffer: Rc<Buffer>) -> Result<u32, i64> {
+        self.check_write()?;
+        if let Some((handle, current)) = &self.buffer {
+            return if Rc::ptr_eq(current, &buffer) {
+                Ok(*handle)
+            } else {
+                Err(-errno::ENOSPC)
+            };
+        }
+        let handle = self.next_handle;
+        self.next_handle = handle.checked_add(1).ok_or(-errno::ENOSPC)?;
+        self.buffer = Some((handle, buffer));
+        Ok(handle)
     }
 
     fn create(&mut self, address: u64) -> Result<(), i64> {
@@ -376,7 +409,8 @@ fn capability(address: u64) -> Result<(), i64> {
         0x01 | 0x04 => 1_u64,
         0x03 => 24,
         // Recognized Linux DRM capabilities with no driver support yet.
-        0x02 | 0x05..=0x09 | 0x10..=0x15 => 0,
+        0x05 => 3,
+        0x02 | 0x06..=0x09 | 0x10..=0x15 => 0,
         _ => return Err(-errno::EINVAL),
     };
     args[8..].copy_from_slice(&value.to_le_bytes());
@@ -448,6 +482,39 @@ fn property(address: u64) -> Result<(), i64> {
     args[24..28].copy_from_slice(b"type");
     fields(&mut args[56..], &[3, 3]);
     write(address, &args)
+}
+
+pub(super) fn prime_ioctl(card_fd: u64, request: u32, address: u64) -> Result<(), i64> {
+    let mut args = read::<12>(address)?;
+    // Validate the copyout before installing an fd or a handle.
+    user_buffer(address, args.len(), true).ok_or(-errno::EFAULT)?;
+    let flags = u32_at(&args, 4);
+    if request == 0xc00c_642d {
+        if flags & !(open_flags::O_RDWR | open_flags::O_CLOEXEC) != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let buffer = super::fs::drm_card(card_fd, |card| card.export(u32_at(&args, 0)))?;
+        let fd = super::fs::dma_buf_create(buffer, flags)?;
+        fields(&mut args[8..], &[fd]);
+    } else {
+        if flags != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let buffer = super::fs::dma_buf(u64::from(u32_at(&args, 8)), true)?;
+        let handle = super::fs::drm_card(card_fd, |card| card.import(buffer))?;
+        fields(&mut args, &[handle]);
+    }
+    write(address, &args)
+}
+
+pub(super) fn dma_buf_sync(fd: u64, address: u64) -> Result<(), i64> {
+    let flags = u64_at(&read::<8>(address)?, 0);
+    if !matches!(flags, 1..=3 | 5..=7) {
+        return Err(-errno::EINVAL);
+    }
+    super::fs::dma_buf(fd, flags & 2 != 0)?;
+    // The single CPU accesses coherent RAM and scanout copies into private DMA storage.
+    Ok(())
 }
 
 pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i64> {

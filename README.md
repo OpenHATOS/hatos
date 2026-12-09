@@ -202,7 +202,7 @@ Ctrl+A, then X.
 The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
 presents a guest-written framebuffer using legacy modesetting. The card
 reports dumb-buffer support and one XRGB8888 primary plane. Backing buffers
-can include padded rows. Sysfs lists
+can include padded rows and be shared through PRIME DMA-BUF descriptors. Sysfs lists
 the card under its VirtIO PCI device when the diagnostic is enabled. See the
 [kernel build guide](docs/kernel-build.md) for the QEMU
 smoke command and current display limitations.

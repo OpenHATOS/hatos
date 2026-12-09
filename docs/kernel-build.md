@@ -104,8 +104,11 @@ mode is 640×480 and the backing buffer can have up to 1024 rows. Capability
 queries report
 dumb buffers with a preferred depth of 24 and shadow-copy presentation.
 The universal-planes client capability exposes the XRGB8888 primary
-plane and its immutable type property. Atomic KMS, page-flip events,
-and Mesa buffer sharing are still pending. This opt-in diagnostic
+plane and its immutable type property. PRIME exports the same RAM backing
+as a DMA-BUF descriptor. It supports CPU mappings and import of writable
+descriptors into a DRM card. The smoke writes through the exported
+descriptor, closes it, and verifies the pixel through the card mapping.
+Atomic KMS, page-flip events, and GPU-to-GPU sharing are still pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings

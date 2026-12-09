@@ -1122,7 +1122,17 @@ pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut 
 
 fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<i64, i64> {
     let length = usize::try_from(length).map_err(|_| -errno::EINVAL)?;
-    let (base, buffer) = if super::fs::is_drm_card(fd) {
+    let dma = match super::fs::dma_buf(fd, writable) {
+        Ok(buffer) => Some(buffer),
+        Err(error) if error == -errno::ENODEV => None,
+        Err(error) => return Err(error),
+    };
+    let (base, buffer) = if let Some(buffer) = dma {
+        if offset != 0 || length == 0 || length > buffer.size() {
+            return Err(-errno::EINVAL);
+        }
+        (buffer.as_ptr() as u64, Some(buffer))
+    } else if super::fs::is_drm_card(fd) {
         let buffer = super::fs::drm_card(fd, |card| card.mapping(offset, length, writable))?;
         (buffer.as_ptr() as u64, Some(buffer))
     } else {
@@ -1820,6 +1830,12 @@ fn positioned_io(number: u64, args: &[u64; 6]) -> Result<i64, i64> {
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
+    if matches!(request, 0xc00c_642d | 0xc00c_642e) && super::fs::is_drm_card(fd) {
+        return super::drm::prime_ioctl(fd, request, address).map_or_else(|error| error, |()| 0);
+    }
+    if request == 0x4008_6200 {
+        return super::drm::dma_buf_sync(fd, address).map_or_else(|error| error, |()| 0);
+    }
     if super::fs::is_drm_card(fd) {
         return super::fs::drm_card(fd, |card| super::drm::ioctl(card, request, address))
             .map_or_else(|error| error, |()| 0);
@@ -2791,6 +2807,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         319 => memfd_create(args[0], args[1]).unwrap_or_else(|error| error),
         233 => epoll_control(&args).unwrap_or_else(|error| error),
         232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
+        8 => super::fs::seek_dma_buf(args[0], args[1], args[2]),
         9 => mmap(&args),
         10 => mprotect(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         11 => munmap(args[0], args[1]).unwrap_or_else(|error| error),
