@@ -53,7 +53,8 @@ fn aperture_page(pages: *mut u64, region: Region, slot: usize) -> Option<u64> {
 /// Map the three register regions before installing the kernel's page tables.
 pub(super) unsafe fn map(root: *mut u64, transport: &GpuTransport) -> Option<Registers> {
     let tables = addr_of_mut!(TABLES).cast::<u64>();
-    if tables.addr() + size_of::<Tables>() > super::FOUR_GIB {
+    // The desktop profile identity-maps kernel memory above 4 GiB.
+    if tables.addr() + size_of::<Tables>() > super::user::USER_BASE {
         return None;
     }
     // SAFETY: The caller owns the boot tables and leaves this PDPT slot unused.
@@ -192,7 +193,8 @@ fn configure(registers: &Registers) -> Option<u64> {
             return None;
         }
         let queue = addr_of_mut!(QUEUE);
-        if queue.addr() + size_of::<ControlQueue>() > super::FOUR_GIB {
+        // VirtIO uses 64-bit physical addresses for identity-mapped buffers.
+        if queue.addr() + size_of::<ControlQueue>() > super::user::USER_BASE {
             return None;
         }
         let descriptors = addr_of_mut!((*queue).descriptors);
@@ -325,7 +327,7 @@ fn scanout(registers: &Registers) -> Option<Session> {
 
     let pixels = addr_of_mut!(PIXELS);
     let length = size_of::<[u32; WIDTH * HEIGHT]>();
-    if pixels.addr() + length > super::FOUR_GIB {
+    if pixels.addr() + length > super::user::USER_BASE {
         return None;
     }
     // SAFETY: The device has not received this static backing buffer yet.

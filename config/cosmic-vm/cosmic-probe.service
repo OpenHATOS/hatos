@@ -1,0 +1,4 @@
+description = "Start native COSMIC and seatd for diagnosis"
+[service]
+exec = ["/bin/hatos-cosmic-probe"]
+console = true

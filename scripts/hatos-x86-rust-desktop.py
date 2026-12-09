@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run or smoke-test the stock HATOS desktop on the x86-64 Rust kernel."""
+"""Run the HATOS or experimental COSMIC desktop on the x86-64 Rust kernel."""
 import argparse
 import json
 import os
@@ -22,8 +22,14 @@ def qemu_path(path):
     return str(path).replace(",", ",,")
 
 
-def boot(directory, scratch, graphical):
-    kernel = BUILD / "boot.efi"
+def boot(directory, scratch, graphical, *, kernel=None, cosmic=False):
+    if kernel is None:
+        kernel = BUILD / "boot.efi"
+    machine = "q35,accel=kvm,max-ram-below-4g=3328M" if cosmic else "q35,accel=tcg"
+    cpu = "host" if cosmic else "max"
+    memory = "20480" if cosmic else "1536"
+    video = ["-vga", "none", "-device", "virtio-vga"] if cosmic else ["-vga", "std"]
+    name = "HATOS COSMIC VM" if cosmic else "HATOS Desktop"
     esp = scratch / "esp.raw"
     with esp.open("xb") as image:
         image.truncate(((kernel.stat().st_size + MIB - 1) // MIB + 16) * MIB)
@@ -35,8 +41,8 @@ def boot(directory, scratch, graphical):
     # Fixed QEMU executable, no shell, and comma-escaped filenames.
     # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
     return subprocess.Popen([
-        "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
-        "-smp", "1", "-m", "1536", "-display", "gtk" if graphical else "none", "-vga", "std",
+        "qemu-system-x86_64", "-machine", machine, "-cpu", cpu, "-name", name,
+        "-smp", "1", "-m", memory, "-display", "gtk" if graphical else "none", *video,
         "-monitor", "none", "-nic", "none", "-no-reboot",
         "-serial", f"file:{directory / 'serial.log'}",
         "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",
@@ -131,14 +137,20 @@ def verify_desktop(vm, directory, qmp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--cosmic", action="store_true")
     args = parser.parse_args()
-    if not (BUILD / "boot.efi").is_file():
-        parser.error("run just build-x86-rust-desktop first")
-    directory = Path(tempfile.mkdtemp(prefix="guest-", dir=BUILD))
+    if args.cosmic and args.smoke:
+        parser.error("the COSMIC file test runs in an interactive guest")
+    build = ROOT / "build/x86-cosmic" if args.cosmic else BUILD
+    kernel = build / "boot.efi"
+    if not kernel.is_file():
+        recipe = "build-x86-cosmic" if args.cosmic else "build-x86-rust-desktop"
+        parser.error(f"run just {recipe} first")
+    directory = Path(tempfile.mkdtemp(prefix="guest-", dir=build))
     print(f"VM artifacts: {directory}", flush=True)
     with tempfile.TemporaryDirectory(prefix="hatos-x86-desktop-") as temporary:
         scratch = Path(temporary)
-        vm = boot(directory, scratch, graphical=not args.smoke)
+        vm = boot(directory, scratch, graphical=not args.smoke, kernel=kernel, cosmic=args.cosmic)
         try:
             if args.smoke:
                 verify_desktop(vm, directory, scratch / "qmp")

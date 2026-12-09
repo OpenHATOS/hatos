@@ -113,9 +113,8 @@ fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfI
         fail("user backing image outside the identity map");
     }
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
-    // SAFETY: These allocations are the sole user backing and rights table.
+    // SAFETY: The dispatcher exclusively owns the active page rights table.
     unsafe {
-        backing.write_bytes(0, USER_SIZE);
         rights.write_bytes(0, PAGE_COUNT);
     }
     populate_segments(elf, image, backing, rights);
@@ -126,6 +125,9 @@ fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfI
     // SAFETY: Image ranges are below the stack. Only this CPU modifies the
     // active rights table and allocation cursor.
     unsafe {
+        backing
+            .add(USER_SIZE - STACK_SIZE)
+            .write_bytes(0, STACK_SIZE);
         for index in (USER_SIZE - STACK_SIZE) / PAGE_SIZE..PAGE_COUNT {
             rights.add(index).write(PRESENT | USER_ACCESS | WRITE | NX);
         }
@@ -153,6 +155,9 @@ fn populate_segments(elf: &[u8], image: &ElfImage, backing: *mut u8, rights: *mu
             for index in offset / PAGE_SIZE..end.div_ceil(PAGE_SIZE) {
                 let page = rights.add(index);
                 let previous = page.read();
+                if previous == 0 {
+                    backing.add(index * PAGE_SIZE).write_bytes(0, PAGE_SIZE);
+                }
                 let mut flags = PRESENT | USER_ACCESS;
                 if segment.write || previous & WRITE != 0 {
                     flags |= WRITE;
@@ -1478,6 +1483,7 @@ fn framebuffer_ioctl(fd: u64, request: u32, address: u64) -> Result<(), i64> {
     }
 }
 
+const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -1621,8 +1627,16 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
     let [hint, length, protection, flags, fd, offset] = *arguments;
-    if hint == 0 && matches!(protection, 1 | 3) && flags == 1 {
-        return map_framebuffer(fd, length, protection == 3, offset).unwrap_or_else(|error| error);
+    if hint == 0 && matches!(protection, 1 | 3) && flags == MAP_SHARED {
+        match map_framebuffer(fd, length, protection == 3, offset) {
+            Err(error) if error == -errno::ENODEV && protection == 1 => {
+                // Read-only file consumers can use a snapshot of the RAM file.
+                let mut snapshot = *arguments;
+                snapshot[3] = MAP_PRIVATE;
+                return private_mmap(&snapshot).unwrap_or_else(|error| error);
+            }
+            result => return result.unwrap_or_else(|error| error),
+        }
     }
     private_mmap(arguments).unwrap_or_else(|error| error)
 }

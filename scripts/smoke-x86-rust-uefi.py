@@ -132,7 +132,7 @@ def main():
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
             try:
-                deadline = time.monotonic() + 45
+                deadline = time.monotonic() + (150 if desktop_memory else 45)
                 key_sent = False
                 pointer_sent = False
                 while time.monotonic() < deadline and vm.poll() is None:

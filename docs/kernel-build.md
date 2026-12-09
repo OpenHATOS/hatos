@@ -241,13 +241,50 @@ window per process, a 32 GiB supervisor identity map, and twenty-two 832 MiB
 allocator arenas reserved at boot. The ordinary x86 build uses its existing
 64 MiB private window and smaller heap. The desktop profile reserves backing
 for each live process, so the VM needs enough RAM for the configured arenas.
+On exec, the kernel clears the pages used by the new ELF image and stack.
+New mappings and heap growth initialize their pages when first exposed.
 
 ```sh
 HATOS_X86_SMOKE_DESKTOP_MEMORY=1 just smoke-x86-rust-uefi
 ```
 
 This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
-under the larger memory map.
+under the larger memory map. Set `HATOS_X86_SMOKE_VIRTIO_GPU=1` as well
+to verify the VirtIO scanout when the kernel can be loaded above 4 GiB.
+
+### COSMIC login and editor VM
+
+The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
+system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
+COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
+20 GiB of RAM, and networking disabled. The image creates a disposable local
+user and stores its generated password in a mode-0600 build artifact.
+
+```sh
+podman build -t localhost/hatos-cosmic-vm config/cosmic-vm
+container=$(podman create localhost/hatos-cosmic-vm)
+payload=$(mktemp -d)
+podman export "$container" | tar -xf - -C "$payload" --no-same-owner
+podman rm "$container"
+HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
+just run-x86-cosmic
+```
+
+Log into the console window as `cosmic` with the password in
+`build/x86-cosmic/guest-password`. The authenticated session opens an empty
+`/home/cosmic/hatos-cosmic-proof.txt` in COSMIC Text Editor. Enter the text
+`Saved with COSMIC Text Editor on HATOS.`, press Enter, and save with
+Ctrl+S. The verifier reads the file as the logged-in user and reports an
+exact byte match in the VM serial log. The launcher prints the artifact
+directory containing that log. The x86-64 KVM test authenticated as UID 1001,
+opened the newly created file, and saved 40 bytes, including the final
+newline. The guest verifier reported an exact match.
+
+Guest changes are stored in RAM for this test. Read-only shared file
+mappings used by fonts and keyboard layouts return snapshots of RAM files.
+The panel and some desktop services may fail during initialization. Keep the COSMIC VM separate
+from physical hardware and the ordinary HATOS boot targets.
+
 
 ## Linux fallback inputs and generated outputs
 

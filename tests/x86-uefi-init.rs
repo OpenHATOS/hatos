@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
 }
 
+static EXEC_BSS: AtomicI32 = AtomicI32::new(0);
+
 #[unsafe(no_mangle)]
 extern "C" fn main(
     argc: i32,
@@ -54,6 +56,7 @@ extern "C" fn main(
         // SAFETY: The CRT receives NUL-terminated strings from the process stack.
         return unsafe {
             if getpid() > 1
+                && EXEC_BSS.load(Ordering::Relaxed) == 0
                 && core::ffi::CStr::from_ptr(*argv.add(1)) == c"child-mode"
                 && core::ffi::CStr::from_ptr(*env) == c"HATOS_EXEC=1"
                 && syscall(24) == 0
@@ -915,7 +918,26 @@ fn test_exec() -> bool {
             && status == 43 << 8
             && getpid() == 1
             && syscall(72, 42_i32, 1_u64) == 1
+            && test_exec_with_dirty_bss()
             && close(42) == 0
+    }
+}
+
+fn test_exec_with_dirty_bss() -> bool {
+    EXEC_BSS.store(19, Ordering::Relaxed);
+    let mut status = 0;
+    // SAFETY: The fork child inherits the argument data used by exec_probe.
+    // The parent owns the wait status buffer until wait4 returns.
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            syscall(60, exec_probe(ptr::null_mut()));
+            return false;
+        }
+        pid > 1
+            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == pid
+            && status == 43 << 8
+            && EXEC_BSS.load(Ordering::Relaxed) == 19
     }
 }
 
@@ -1752,6 +1774,13 @@ fn test_private_file_mapping() -> bool {
     unsafe {
         let file = open(c"/exec-child".as_ptr(), 0);
         if file < 0 {
+            return false;
+        }
+        let snapshot = mmap(ptr::null_mut(), 4096, 1, 1, file, 0);
+        if snapshot.addr() == usize::MAX
+            || snapshot.cast::<[u8; 4]>().read() != *b"\x7fELF"
+            || syscall(11, snapshot, 4096_usize) != 0
+        {
             return false;
         }
         let page = mmap(ptr::null_mut(), 4096, 1, 2, file, 0);

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+out=$root/build/x86-cosmic
+shared=$root/build/x86-linux
+config=$root/config/cosmic-vm
+alpine=$(realpath -- "${HATOS_COSMIC_ROOT:?Set HATOS_COSMIC_ROOT to the unpacked Alpine COSMIC payload}")
+mkdir -p "$out" "$shared"
+exec 8>"$out/build.lock"
+flock 8
+stage=$(mktemp -d "$out/stage.XXXXXX")
+trap 'rm -r -- "$stage"' EXIT
+for binary in init verify-editor; do
+    rustc --edition 2024 --target x86_64-unknown-linux-musl -C panic=abort -C opt-level=2 \
+        "$config/$binary.rs" -o "$stage/$binary"
+done
+(
+    flock 9
+    bash scripts/stage-x86-guest.sh
+    python3 scripts/stage-x86-cosmic.py "$shared/stage/guest.list" "$alpine" "$config" "$stage"
+    python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
+) 9>"$shared/build.lock"
+export CARGO_TARGET_DIR=$out/kernel-target
+export HATOS_INITRAMFS_CPIO=$stage/root.cpio
+cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64-unknown-uefi \
+    -p hatos-kernel --features x86-desktop-memory --bin hatos-kernel-x86
+cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
+mv -f -- "$stage/boot.efi" "$out/boot.efi"
+mv -f -- "$stage/guest-password" "$out/guest-password"
+printf 'Disposable COSMIC login password is available in %s\n' "$out/guest-password"
