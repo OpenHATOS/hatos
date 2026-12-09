@@ -301,5 +301,5 @@ only disposable loop devices backed by files under `build/fixtures/`. It
 flashes and fully verifies single-slot, `ab1`, and `ab2` images. It checks
 that the A/B cards retain their boot environment and that verification
 rejects the wrong layout, damaged `ab1` environment copies, or a damaged
-`ab2` extended partition record. The `ab2` loop run still needs verification
-with `sudo`. The host tests exercised `ab2` readback against an image file.
+`ab2` extended partition record. All three layouts passed this test in an
+isolated Linux VM and in GitHub Actions.

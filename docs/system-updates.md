@@ -193,9 +193,16 @@ Physical verification of the Pi firmware switch and failed-selector
 recovery remains pending. Use `ab1` for the demo until the `ab2` bench tests
 pass.
 
-For bench qualification, record the UART output and status for a healthy
-trial, confirmation and explicit rollback. Check that the candidate's FAT
-contents and its root match the release. Repeat with a signed bench release
+For release qualification, stage the same signed bundle in QEMU and on
+the Pi and record the bundle SHA-256 in both runs. Check the candidate FAT
+bank and root against the signed digests. The FAT check covers the bank's
+`start.elf`, `fixup.dat`, configuration, device tree and overlays, and
+`kernel8.img` selector. The root check includes the system kernel at
+`/boot/Image`. Replacing the p1 bootstrap, including its ROM-loaded
+`bootcode.bin`, requires qualifying and reflashing a provisioning image.
+
+On the Pi, record the UART output and update status for a healthy trial,
+confirmation and explicit rollback. Repeat with a signed bench release
 whose selector fails to start. After removing and restoring power, check
 that the previous bank and root boot. Cut power during a firmware bank
 write and verify that the confirmed pair still boots.
