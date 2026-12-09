@@ -1121,7 +1121,8 @@ impl Namespace {
             File::Input(input) => super::ps2::read(*input, output),
             File::Timer { timer, .. } => timer.read(output),
             File::Inotify(watches, _) => watches.read(output),
-            File::DrmCard(_) | File::UeventMonitor { .. } => Err(-errno::EAGAIN),
+            File::DrmCard(card) => card.read_events(output),
+            File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
                 value, semaphore, ..
             } => {
@@ -1704,7 +1705,8 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
-        File::DrmCard(_) | File::DmaBuf { .. } | File::UeventMonitor { .. } => 0,
+        File::DrmCard(card) => i16::from(card.events_ready()) * POLLIN,
+        File::DmaBuf { .. } | File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
             (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
         }

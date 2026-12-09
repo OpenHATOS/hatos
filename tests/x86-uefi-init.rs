@@ -1098,9 +1098,7 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
         let mut fb = [0_u32; 26];
         fb[1..=5].copy_from_slice(&[640, 480, u32::from_le_bytes(*b"AR24"), 0, handle]);
         fb[9] = 2560;
-        if syscall(16, fd, 0xc068_64b8_u64, fb.as_mut_ptr()) != 0
-            || !test_second_drm_buffer(fd, fb[0])
-        {
+        if syscall(16, fd, 0xc068_64b8_u64, fb.as_mut_ptr()) != 0 {
             return false;
         }
         let mut disabled = [0_u32; 26];
@@ -1117,6 +1115,7 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
         crtc[2] = 1;
         crtc[4] = fb[0];
         syscall(16, fd, 0xc068_64a2_u64, crtc.as_mut_ptr()) == 0
+            && test_second_drm_buffer(fd, ids[0], fb[0])
             && syscall(16, fd, 0xc004_64b4_u64, &raw const handle) == 0
             && pixels.read_volatile() == 0x0029_b353
             && syscall(11, ptr, LENGTH) == 0
@@ -1124,7 +1123,7 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
     }
 }
 
-fn test_second_drm_buffer(fd: i32, first: u32) -> bool {
+fn test_second_drm_buffer(fd: i32, crtc: u32, first: u32) -> bool {
     let mut create = [(640_u64 << 32) | 480, 32, 0, 0];
     // SAFETY: The ioctl arguments are accessible buffers with Linux ABI sizes.
     unsafe {
@@ -1138,8 +1137,22 @@ fn test_second_drm_buffer(fd: i32, first: u32) -> bool {
         }
         let mut ids = [0_u32; 2];
         let mut resources = [ids.as_mut_ptr() as u64, 0, 0, 0, 2, 0, 0, 0];
+        let flip_away = [(u64::from(fb[0]) << 32) | u64::from(crtc), 0, 0];
+        let flip_back = [(u64::from(first) << 32) | u64::from(crtc), 1, 0x1234_5678];
+        let mut event = [0_u64; 4];
+        let mut poll = [fd, 1];
         syscall(16, fd, 0xc040_64a0_u64, resources.as_mut_ptr()) == 0
             && ids == [first, fb[0]]
+            && syscall(16, fd, 0xc018_64b0_u64, flip_away.as_ptr()) == 0
+            && syscall(16, fd, 0xc018_64b0_u64, flip_back.as_ptr()) == 0
+            && syscall(16, fd, 0xc018_64b0_u64, flip_away.as_ptr()) == -1
+            && syscall(7, poll.as_mut_ptr(), 1_u64, 0_i32) == 1
+            && poll[1] == 0x10001
+            && read(fd, event.as_mut_ptr().cast::<u8>(), 32) == 32
+            && event[0] == (32 << 32) | 2
+            && event[1] == 0x1234_5678
+            && event[3] >> 32 == u64::from(crtc)
+            && syscall(7, poll.as_mut_ptr(), 1_u64, 0_i32) == 0
             && syscall(16, fd, 0xc004_64af_u64, fb.as_ptr()) == 0
             && syscall(16, fd, 0xc004_64b4_u64, &raw const handle) == 0
     }

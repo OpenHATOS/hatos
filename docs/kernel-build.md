@@ -109,7 +109,10 @@ plane and its immutable type property. PRIME exports the same RAM backing
 as a DMA-BUF descriptor. It supports CPU mappings and import of writable
 descriptors into a DRM card. The smoke writes through the exported
 descriptor, closes it, and verifies the pixel through the card mapping.
-Atomic KMS, page-flip events, and GPU-to-GPU sharing are still pending. This opt-in diagnostic
+Legacy page flips report a readable completion event after the VirtIO
+flush. The smoke flips between two buffers and verifies the event and the
+final screenshot. The timestamp describes command completion. Hardware
+vblank synchronization, atomic KMS, and GPU-to-GPU sharing are pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings

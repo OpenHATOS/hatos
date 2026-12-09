@@ -30,6 +30,8 @@ const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
 const CARD_OBJECT_LIMIT: usize = 8;
 static NEXT_FB: AtomicU32 = AtomicU32::new(6);
 static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
+static FLIP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+const FLIP_EVENT_BYTES: usize = 32;
 const BUFFER_OFFSET: u64 = 4096;
 const PITCH: usize = virtio_gpu::WIDTH * 4;
 const MAX_BUFFER_HEIGHT: usize = 1024;
@@ -79,6 +81,7 @@ impl Drop for Buffer {
 pub(super) struct Card {
     access: u32,
     master: bool,
+    flip_event: Option<[u8; FLIP_EVENT_BYTES]>,
     universal_planes: bool,
     buffers: BTreeMap<u32, Rc<Buffer>>,
     next_handle: u32,
@@ -90,6 +93,7 @@ impl Card {
         Self {
             access,
             master: false,
+            flip_event: None,
             universal_planes: false,
             buffers: BTreeMap::new(),
             next_handle: 1,
@@ -305,6 +309,61 @@ impl Card {
         Ok(())
     }
 
+    fn page_flip(&mut self, address: u64) -> Result<(), i64> {
+        let args = read::<24>(address)?;
+        if !self.master {
+            return Err(-errno::EACCES);
+        }
+        let flags = u32_at(&args, 8);
+        if u32_at(&args, 0) != CRTC || flags > 1 || u32_at(&args, 12) != 0 {
+            return Err(-errno::EINVAL);
+        }
+        if self.flip_event.is_some() {
+            return Err(-errno::EBUSY);
+        }
+        if !virtio_gpu::scanout_enabled() {
+            return Err(-errno::EINVAL);
+        }
+        let id = u32_at(&args, 4);
+        let buffer = self.framebuffers.get(&id).ok_or(-errno::ENOENT)?;
+        virtio_gpu::display_buffer(buffer).ok_or(-errno::EIO)?;
+        ACTIVE_FB.store(id, Ordering::Relaxed);
+        let sequence = FLIP_SEQUENCE
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if flags == 1 {
+            let [seconds, nanos] =
+                super::clock::gettime(kernel_core::abi::clock_id::CLOCK_MONOTONIC)
+                    .unwrap_or_default();
+            let mut event = [0; FLIP_EVENT_BYTES];
+            fields(&mut event, &[2, u32::try_from(FLIP_EVENT_BYTES).unwrap()]);
+            event[8..16].copy_from_slice(&args[16..24]);
+            fields(
+                &mut event[16..],
+                &[
+                    u32::try_from(seconds).unwrap_or(u32::MAX),
+                    u32::try_from(nanos / 1000).unwrap_or(0),
+                    sequence,
+                    CRTC,
+                ],
+            );
+            self.flip_event = Some(event);
+        }
+        Ok(())
+    }
+
+    pub(super) fn events_ready(&self) -> bool {
+        self.flip_event.is_some()
+    }
+
+    pub(super) fn read_events(&mut self, output: &mut [u8]) -> Result<usize, i64> {
+        let event = self.flip_event.as_ref().ok_or(-errno::EAGAIN)?;
+        let destination = output.get_mut(..FLIP_EVENT_BYTES).ok_or(-errno::EINVAL)?;
+        destination.copy_from_slice(event);
+        self.flip_event = None;
+        Ok(FLIP_EVENT_BYTES)
+    }
+
     fn destroy(&mut self, address: u64) -> Result<(), i64> {
         self.check_write()?;
         let handle = u32_at(&read::<4>(address)?, 0);
@@ -460,11 +519,11 @@ fn capability(address: u64) -> Result<(), i64> {
     let mut args = read::<16>(address)?;
     let value = match u64_at(&args, 0) {
         // Dumb buffer, preferred XRGB8888 depth, and a shadow copy on present.
-        0x01 | 0x04 => 1_u64,
+        0x01 | 0x04 | 0x06 | 0x12 => 1_u64,
         0x03 => 24,
         // Recognized Linux DRM capabilities with no driver support yet.
         0x05 => 3,
-        0x02 | 0x06..=0x09 | 0x10..=0x15 => 0,
+        0x02 | 0x07..=0x09 | 0x10..=0x11 | 0x13..=0x15 => 0,
         _ => return Err(-errno::EINVAL),
     };
     args[8..].copy_from_slice(&value.to_le_bytes());
@@ -609,6 +668,7 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
         0xc01c_64ae => card.add_framebuffer(address),
         0xc068_64b8 => card.add_framebuffer2(address),
         0xc004_64af => card.remove_framebuffer(address),
+        0xc018_64b0 => card.page_flip(address),
         0xc014_64a6 => {
             let mut args = read::<20>(address)?;
             if u32_at(&args, 0) != ENCODER {
