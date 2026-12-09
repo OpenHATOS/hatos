@@ -389,11 +389,9 @@ per app and sends input only to the foreground app. See the
   and [#9](https://github.com/kerryhatcher/hatos/issues/9).
 - Snyk does not scan Rust source here: Snyk Code's Rust support is Enterprise early access.
   Cargo dependencies are scanned through `snyk sbom test`, which the CLI lists as an
-  Enterprise-plan feature. The advisory for `naga` (SNYK-RUST-NAGA-7251687) has no upstream
-  fix, so it is accepted until 2027-03-06 in `config/snyk/accepted-risks.json`. It enters the
-  build only through the `wgpu` path that the workspace-wide feature graph enables, which
-  HATOS does not use at runtime. Removing that path is tracked in
-  [#210](https://github.com/kerryhatcher/hatos/issues/210). See
+  Enterprise-plan feature. `wgpu` and `naga` (`SNYK-RUST-NAGA-7251687`) are excluded from
+  the compiled build graph and Snyk SBOM across all three shipped targets because HATOS
+  uses `tiny-skia` (`iced_renderer` `wgpu` feature disabled). See
   [Snyk dependency and code scan](docs/testing.md#snyk-dependency-and-code-scan).
 
 HATOS is a focused research OS and hardware bring-up platform, not a full
