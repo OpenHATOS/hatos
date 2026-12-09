@@ -39,7 +39,7 @@ static INITRAMFS: &[u8] = &[];
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
-const IDENTITY_DIRECTORIES: usize = 4;
+const IDENTITY_DIRECTORIES: usize = user::USER_BASE >> 30;
 const USER_DIRECTORY: usize = 2 + IDENTITY_DIRECTORIES;
 const USER_TABLE_START: usize = USER_DIRECTORY + 1;
 
@@ -92,15 +92,33 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
 
     // The low identity map remains supervisor-only below the userspace window.
     // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
-    let mut heap_address = (user::USER_BASE - 1) as u64;
-    // SAFETY: The firmware receives a writable maximum-address slot.
-    if unsafe { allocate_pages(1, 2, HEAP_PAGES, &raw mut heap_address) } != 0 {
-        fail("could not reserve kernel heap");
+    let mut heap_addresses = [0; heap::HEAP_ARENAS];
+    for address in &mut heap_addresses {
+        *address = (user::USER_BASE - 1) as u64;
+        // SAFETY: Firmware receives a writable maximum-address slot.
+        if unsafe { allocate_pages(1, 2, HEAP_PAGES, address) } != 0 {
+            fail("could not reserve kernel heap arena");
+        }
+        if *address > (user::USER_BASE - HEAP_BYTES) as u64 || !address.is_multiple_of(4096) {
+            fail("invalid kernel heap address");
+        }
     }
-    let heap_address = usize::try_from(heap_address)
-        .ok()
-        .filter(|address| *address <= user::USER_BASE - HEAP_BYTES && address % 4096 == 0)
-        .unwrap_or_else(|| fail("invalid kernel heap address"));
+
+    #[cfg(feature = "x86-desktop-memory")]
+    {
+        let mut initial_backing = (user::USER_BASE - 1) as u64;
+        // SAFETY: Firmware receives a writable slot and reserves the requested pages.
+        if unsafe { allocate_pages(1, 2, user::USER_SIZE / 4096, &raw mut initial_backing) } != 0 {
+            fail("could not reserve initial userspace");
+        }
+        if initial_backing > (user::USER_BASE - user::USER_SIZE) as u64
+            || !initial_backing.is_multiple_of(4096)
+        {
+            fail("invalid initial userspace address");
+        }
+        // SAFETY: The entire range was reserved by firmware and lies inside the identity map.
+        unsafe { user::install_initial_backing(initial_backing as *mut u8) };
+    }
 
     clock::init(system_table);
     let framebuffer = gop::discover(system_table);
@@ -144,7 +162,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("\r\n");
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
-            unsafe { heap::init(heap_address as *mut u8) };
+            unsafe { heap::init(heap_addresses) };
 
             ps2::init();
             enter_kernel(framebuffer);
@@ -166,11 +184,11 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
     if cr4 & (1 << 12) != 0
-        || stack >= FOUR_GIB
-        || root as usize + size_of::<PageTables>() > FOUR_GIB
-        || enter_kernel as *const () as usize >= FOUR_GIB
-        || addr_of!(MEMORY_MAP) as usize >= FOUR_GIB
-        || addr_of!(IDT) as usize >= FOUR_GIB
+        || stack >= user::USER_BASE
+        || root as usize + size_of::<PageTables>() > user::USER_BASE
+        || enter_kernel as *const () as usize >= user::USER_BASE
+        || addr_of!(MEMORY_MAP) as usize >= user::USER_BASE
+        || addr_of!(IDT) as usize >= user::USER_BASE
     {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
@@ -179,7 +197,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     let (program, probe_gpu) = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
-    // EFI image. The four page directories cover the first 4 GiB with 2 MiB
+    // EFI image. The identity page directories cover the range below userspace with 2 MiB
     // supervisor pages. The checked code, stack, and tables stay mapped.
     unsafe {
         root.write(root.add(512) as u64 | 7);

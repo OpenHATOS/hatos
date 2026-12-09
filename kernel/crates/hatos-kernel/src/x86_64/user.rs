@@ -15,9 +15,21 @@ use kernel_core::{
     elf::ElfImage,
 };
 
-pub(super) const USER_BASE: usize = FOUR_GIB;
-pub(super) const USER_SIZE: usize = 64 * 1024 * 1024;
-const BRK_BASE: usize = 48 * 1024 * 1024;
+pub(super) const USER_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
+    8 * FOUR_GIB
+} else {
+    FOUR_GIB
+};
+pub(super) const USER_SIZE: usize = if cfg!(feature = "x86-desktop-memory") {
+    768 * 1024 * 1024
+} else {
+    64 * 1024 * 1024
+};
+const BRK_BASE: usize = if cfg!(feature = "x86-desktop-memory") {
+    744 * 1024 * 1024
+} else {
+    48 * 1024 * 1024
+};
 const STACK_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
 const HUGE_PAGE_SIZE: usize = 2 * 1024 * 1024;
@@ -28,13 +40,17 @@ const USER_ACCESS: u64 = 4;
 const PAGE_COUNT: usize = USER_SIZE / PAGE_SIZE;
 pub(super) const USER_LEAF_TABLES: usize = USER_SIZE / HUGE_PAGE_SIZE;
 
+#[cfg(not(feature = "x86-desktop-memory"))]
 #[repr(C, align(4096))]
 struct Backing([u8; USER_SIZE]);
 
 #[repr(C, align(16))]
 struct KernelStack([u8; 32768]);
 
+#[cfg(not(feature = "x86-desktop-memory"))]
 static mut USER: Backing = Backing([0; USER_SIZE]);
+#[cfg(feature = "x86-desktop-memory")]
+static mut INITIAL_BACKING: *mut u8 = core::ptr::null_mut();
 static mut KERNEL_STACK: KernelStack = KernelStack([0; 32768]);
 static mut GDT: [u64; 7] = [0; 7];
 static mut TSS: [u8; 104] = [0; 104];
@@ -51,6 +67,15 @@ static mut MAPPING_FLOOR: usize = 0;
 static mut NEXT_MAPPING: usize = 0;
 static mut PROGRAM_BREAK: usize = BRK_BASE;
 static mut CLEAR_CHILD_TID: u64 = 0;
+
+#[cfg(feature = "x86-desktop-memory")]
+pub(super) unsafe fn install_initial_backing(address: *mut u8) {
+    // SAFETY: Firmware reserved a disjoint writable range of USER_SIZE bytes.
+    unsafe {
+        address.write_bytes(0, USER_SIZE);
+        INITIAL_BACKING = address;
+    }
+}
 
 pub(super) fn load(elf: &[u8]) -> Entry {
     let image = validate_image(elf, USER_BASE, USER_BASE + BRK_BASE)
@@ -84,8 +109,8 @@ fn validate_image(elf: &[u8], base: usize, end: usize) -> Result<ElfImage, i64> 
 
 fn install_image(elf: &[u8], image: &ElfImage, interpreter: Option<(&[u8], &ElfImage)>) {
     let backing = active_backing();
-    if backing as usize + USER_SIZE > FOUR_GIB {
-        fail("user backing image above 4 GiB");
+    if backing as usize + USER_SIZE > USER_BASE {
+        fail("user backing image outside the identity map");
     }
     let rights = addr_of_mut!(RIGHTS).cast::<u64>();
     // SAFETY: These allocations are the sole user backing and rights table.
@@ -384,7 +409,7 @@ struct Identity {
     nofile: [u64; 2],
 }
 
-const CONTROL_SIGNALS: [u8; 4] = [1, 2, 15, 34];
+const CONTROL_SIGNALS: [u8; 5] = [1, 2, 6, 15, 34];
 const SIGKILL: u8 = 9;
 
 fn control_mask(signal: u8) -> u64 {
@@ -513,7 +538,16 @@ fn active_backing() -> *mut u8 {
     // SAFETY: Image ownership changes only at a syscall boundary on this CPU.
     unsafe {
         (*addr_of_mut!(ACTIVE_MEMORY)).as_mut().map_or_else(
-            || addr_of_mut!(USER).cast::<u8>(),
+            || {
+                #[cfg(feature = "x86-desktop-memory")]
+                {
+                    INITIAL_BACKING
+                }
+                #[cfg(not(feature = "x86-desktop-memory"))]
+                {
+                    addr_of_mut!(USER).cast::<u8>()
+                }
+            },
             |memory| {
                 let p = memory.as_mut_ptr();
                 p.add(p.align_offset(PAGE_SIZE))
@@ -1833,7 +1867,7 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         (14, 8) => unsafe { addr_of_mut!(SIGNALS.alarm_action) },
         // SAFETY: Only the syscall dispatcher accesses this task-owned action.
         (17, 8) => unsafe { addr_of_mut!(SIGNALS.child_action) },
-        (1 | 2 | 15 | 34, 8) => {
+        (1 | 2 | 6 | 15 | 34, 8) => {
             let index = control_index(u8::try_from(signal).unwrap()).unwrap();
             // SAFETY: The bounded index identifies an action owned by this dispatcher.
             unsafe {

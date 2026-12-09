@@ -64,6 +64,12 @@ def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
 
 def main():
     virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
+    desktop_memory = os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
+    kernel_feature = "x86-desktop-memory" if desktop_memory else "x86-uefi"
+    memory = "20480" if desktop_memory else "1536"
+    machine = "q35,accel=tcg"
+    if desktop_memory:
+        machine += ",max-ram-below-4g=3328M"
     BUILD.mkdir(parents=True, exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD))
     with (tempfile.TemporaryDirectory(dir=results) as tmp,
@@ -97,7 +103,7 @@ def main():
         run(
             "cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--locked",
             "--release", "--target", "x86_64-unknown-uefi", "-p", "hatos-kernel",
-            "--features", "x86-uefi", "--bin", "hatos-kernel-x86", env=env,
+            "--features", kernel_feature, "--bin", "hatos-kernel-x86", env=env,
         )
         kernel = target / "x86_64-unknown-uefi/release/hatos-kernel-x86.efi"
         disk = work / "esp.raw"
@@ -111,8 +117,8 @@ def main():
         serial = results / "serial.log"
         qmp = Path(qmp_dir) / "qmp.sock"
         args = [
-            "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
-            "-smp", "1", "-m", "1536", "-display", "none", "-monitor", "none",
+            "qemu-system-x86_64", "-machine", machine, "-cpu", "max",
+            "-smp", "1", "-m", memory, "-display", "none", "-monitor", "none",
             "-nic", "none", "-no-reboot", "-serial", f"file:{serial}",
             "-qmp", f"unix:{qmp},server=on,wait=off",
             "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",

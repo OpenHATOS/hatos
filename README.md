@@ -171,7 +171,9 @@ timer waits, and the no-child wait result. A successful child exec releases its 
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. The VM reserves a 64 MiB private window per process. The kernel logs supported
 OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
-The QEMU PS/2 keyboard and relative mouse are available through evdev.
+The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
+[x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
+provides larger private process windows for experimental sessions.
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 
@@ -210,7 +212,7 @@ The x86 guest can arm an alarm, interrupt poll or epoll, and return
 from a SIGALRM handler. The alarm is checked cooperatively in kernel
 calls, and handler return restores the saved register state. A child exit
 can also interrupt poll or epoll with SIGCHLD. The exit status stays
-available through wait4. The x86 guest supports SIGHUP, SIGINT, and
+available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
 SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
 signals support musl synchronizing effective credential changes across pthreads,
 including when a receiving thread is waiting on a futex.

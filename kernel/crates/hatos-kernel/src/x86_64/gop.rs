@@ -87,7 +87,7 @@ pub(super) fn discover(system_table: *const usize) -> Option<Framebuffer> {
         || usize::try_from(length).ok()? > mode.framebuffer_size
         || mode.framebuffer_base == 0
         || !mode.framebuffer_base.is_multiple_of(4096)
-        || mode.framebuffer_base.checked_add(u64::from(length))? > super::FOUR_GIB as u64
+        || mode.framebuffer_base.checked_add(u64::from(length))? > super::user::USER_BASE as u64
     {
         return None;
     }
@@ -163,7 +163,7 @@ impl Mapping {
 
 pub(super) unsafe fn init_pages(directory: *mut u64) {
     let pages = (&raw mut FB_PAGES).cast::<u64>();
-    if pages.addr() + size_of::<FbPages>() > super::FOUR_GIB {
+    if pages.addr() + size_of::<FbPages>() > super::user::USER_BASE {
         super::fail("framebuffer page tables above the identity map");
     }
     let first = (USER_FB_BASE - super::user::USER_BASE) / (PAGE_BYTES * PAGES_PER_TABLE);

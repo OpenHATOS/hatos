@@ -253,7 +253,7 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() || !test_control_handler() {
+    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() || !test_control_handler() || !test_abort_signal() {
         return 38;
     }
     let message =
@@ -2186,6 +2186,22 @@ fn test_child_handler() -> bool {
             && ALARM_DELIVERED.load(core::sync::atomic::Ordering::Relaxed) == 17
             && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
             && status == 23 << 8
+    }
+}
+
+fn test_abort_signal() -> bool {
+    unsafe extern "C" {
+        fn abort() -> !;
+        fn fork() -> i32;
+    }
+    // SAFETY: Only the forked fixture aborts. wait4 receives writable status storage.
+    unsafe {
+        let child = i64::from(fork());
+        if child == 0 {
+            abort();
+        }
+        let mut status = -1_i32;
+        child > 0 && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child && status == 6
     }
 }
 

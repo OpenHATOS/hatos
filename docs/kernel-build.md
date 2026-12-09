@@ -96,7 +96,7 @@ The x86 guest can arm an alarm, interrupt poll or epoll, and return
 from a SIGALRM handler. The alarm is checked cooperatively in kernel
 calls, and handler return restores the saved register state. A child exit
 can also interrupt poll or epoll with SIGCHLD. The exit status stays
-available through wait4. The x86 guest supports SIGHUP, SIGINT, and
+available through wait4. The x86 guest supports SIGHUP, SIGINT, SIGABRT, and
 SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
 signals support musl synchronizing effective credential changes across pthreads,
 including when a receiving thread is waiting on a futex.
@@ -233,6 +233,21 @@ Rust x86-64 musl and UEFI targets, OVMF, QEMU, dosfstools, mtools, and readelf.
 
 This Rust desktop smoke uses a RAM root and a single TCG vCPU. It does not
 require networking, SSH, a persistent disk, or physical hardware.
+
+### x86 desktop memory profile
+
+The optional `x86-desktop-memory` kernel feature provides a 768 MiB private
+window per process, a 32 GiB supervisor identity map, and twenty-two 832 MiB
+allocator arenas reserved at boot. The ordinary x86 build uses its existing
+64 MiB private window and smaller heap. The desktop profile reserves backing
+for each live process, so the VM needs enough RAM for the configured arenas.
+
+```sh
+HATOS_X86_SMOKE_DESKTOP_MEMORY=1 just smoke-x86-rust-uefi
+```
+
+This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
+under the larger memory map.
 
 ## Linux fallback inputs and generated outputs
 
