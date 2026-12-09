@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from hatos_launch import qmp_request
+
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/x86-rust-kernel"
 OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
@@ -43,7 +45,31 @@ def send_test_input(path, events):
                         break
 
 
+def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(qmp))
+        with connection.makefile("rwb", buffering=0) as stream:
+            json.loads(stream.readline())
+            qmp_request(stream, "qmp_capabilities")
+            qmp_request(stream, "screendump", {"filename": str(screenshot)})
+    magic, dimensions, depth, pixels = screenshot.read_bytes().split(b"\n", 3)
+    if (magic, dimensions, depth) != (b"P6", b"640 480", b"255") or len(pixels) != 640 * 480 * 3:
+        raise RuntimeError(f"Unexpected VirtIO scanout bounds. See {screenshot}")
+    for x, color in ((160, bytes((41, 179, 83))), (480, bytes((178, 63, 145)))):
+        offset = (240 * 640 + x) * 3
+        if pixels[offset:offset + 3] != color:
+            raise RuntimeError(f"Wrong VirtIO scanout color at x={x}. See {screenshot}")
+
+
 def main():
+    virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
+    desktop_memory = os.environ.get("HATOS_X86_SMOKE_DESKTOP_MEMORY") == "1"
+    kernel_feature = "x86-desktop-memory" if desktop_memory else "x86-uefi"
+    memory = "20480" if desktop_memory else "1536"
+    machine = "q35,accel=tcg"
+    if desktop_memory:
+        machine += ",max-ram-below-4g=3328M"
     BUILD.mkdir(parents=True, exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD))
     with (tempfile.TemporaryDirectory(dir=results) as tmp,
@@ -63,6 +89,11 @@ def main():
             + f"file /exec-child {init.relative_to(ROOT)} 755 0 0\n"
             + "slink /init-link /init 777 0 0\n"
         )
+        if virtio_gpu:
+            cmdline = work / "cmdline"
+            cmdline.write_text("hatos.target=console.target hatos.virtio-gpu-probe=1\n")
+            with manifest.open("a") as entries:
+                entries.write(f"file /etc/hatos/x86-cmdline {cmdline.relative_to(ROOT)} 644 0 0\n")
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
         target = work / "target"
         env = os.environ | {
@@ -72,7 +103,7 @@ def main():
         run(
             "cargo", "build", "--manifest-path", "kernel/Cargo.toml", "--locked",
             "--release", "--target", "x86_64-unknown-uefi", "-p", "hatos-kernel",
-            "--features", "x86-uefi", "--bin", "hatos-kernel-x86", env=env,
+            "--features", kernel_feature, "--bin", "hatos-kernel-x86", env=env,
         )
         kernel = target / "x86_64-unknown-uefi/release/hatos-kernel-x86.efi"
         disk = work / "esp.raw"
@@ -86,8 +117,8 @@ def main():
         serial = results / "serial.log"
         qmp = Path(qmp_dir) / "qmp.sock"
         args = [
-            "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
-            "-smp", "1", "-m", "1536", "-display", "none", "-monitor", "none",
+            "qemu-system-x86_64", "-machine", machine, "-cpu", "max",
+            "-smp", "1", "-m", memory, "-display", "none", "-monitor", "none",
             "-nic", "none", "-no-reboot", "-serial", f"file:{serial}",
             "-qmp", f"unix:{qmp},server=on,wait=off",
             "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
@@ -95,11 +126,13 @@ def main():
             "-drive", f"if=none,id=efi,format=raw,file={qemu_path(disk)}",
             "-device", "ide-hd,drive=efi,bootindex=0",
         ]
+        if virtio_gpu:
+            args.extend(("-vga", "virtio"))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
             try:
-                deadline = time.monotonic() + 45
+                deadline = time.monotonic() + (150 if desktop_memory else 45)
                 key_sent = False
                 pointer_sent = False
                 while time.monotonic() < deadline and vm.poll() is None:
@@ -116,9 +149,12 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
-                        if ("serial tty: PASS" in log
+                        if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
+                                and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
+                            if virtio_gpu:
+                                verify_virtio_scanout(qmp, results / "virtio-scanout.ppm")
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return
                     time.sleep(0.1)

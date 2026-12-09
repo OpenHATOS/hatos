@@ -1,0 +1,6 @@
+[terminal]
+vt = 1
+
+[default_session]
+command = "/bin/sh /etc/greetd/start-greeter.sh"
+user = "cosmic-greeter"

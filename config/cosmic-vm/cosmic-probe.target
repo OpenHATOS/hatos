@@ -1,0 +1,2 @@
+description = "Native COSMIC service probe"
+requires = ["cosmic-probe.service"]

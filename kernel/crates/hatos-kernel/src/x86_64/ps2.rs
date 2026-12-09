@@ -16,6 +16,27 @@ const AUXILIARY: u8 = 0x20;
 const BAD_DATA: u8 = 0xc0;
 const POLL_LIMIT: usize = 100_000;
 const QUEUE_LIMIT: usize = 256;
+const EXTENDED_KEYS: [(u8, u16); 18] = [
+    (0x1c, 96),
+    (0x1d, 97),
+    (0x35, 98),
+    (0x37, 99),
+    (0x38, 100),
+    (0x47, 102),
+    (0x48, 103),
+    (0x49, 104),
+    (0x4b, 105),
+    (0x4d, 106),
+    (0x4f, 107),
+    (0x50, 108),
+    (0x51, 109),
+    (0x52, 110),
+    (0x53, 111),
+    (0x5b, 125),
+    (0x5c, 126),
+    (0x5d, 127),
+];
+const BUTTON_CODES: [u16; 3] = [ev_code::BTN_LEFT, ev_code::BTN_RIGHT, ev_code::BTN_MIDDLE];
 
 struct Keyboard {
     enabled: bool,
@@ -143,7 +164,110 @@ pub(super) fn init() {
     }
 }
 
+const fn standard_key(scan: u8) -> bool {
+    matches!(scan, 1..=0x53 | 0x56..=0x58)
+}
+
+fn set_bit(output: &mut [u8], bit: u16) {
+    if let Some(byte) = output.get_mut(usize::from(bit / 8)) {
+        *byte |= 1_u8 << (bit % 8);
+    }
+}
+
 impl Input {
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Keyboard => "HATOS PS/2 Keyboard",
+            Self::Pointer => "HATOS PS/2 Mouse",
+        }
+    }
+
+    pub(super) const fn physical_path(self) -> &'static str {
+        match self {
+            Self::Keyboard => "isa0060/serio0/input0",
+            Self::Pointer => "isa0060/serio1/input0",
+        }
+    }
+
+    pub(super) const fn id(self) -> [u16; 4] {
+        match self {
+            Self::Keyboard => [0x11, 1, 1, 1],
+            Self::Pointer => [0x11, 2, 1, 1],
+        }
+    }
+
+    pub(super) const fn minor(self) -> u32 {
+        match self {
+            Self::Keyboard => 64,
+            Self::Pointer => 65,
+        }
+    }
+
+    pub(super) fn capabilities(self, kind: u16, output: &mut [u8]) {
+        output.fill(0);
+        match (self, kind) {
+            (_, 0) => {
+                set_bit(output, ev_type::EV_SYN);
+                set_bit(output, ev_type::EV_KEY);
+                if matches!(self, Self::Pointer) {
+                    set_bit(output, ev_type::EV_REL);
+                }
+            }
+            (Self::Keyboard, ev_type::EV_KEY) => {
+                for scan in (1..=0x58).filter(|&scan| standard_key(scan)) {
+                    set_bit(output, u16::from(scan));
+                }
+                for (_, code) in EXTENDED_KEYS {
+                    set_bit(output, code);
+                }
+            }
+            (Self::Pointer, ev_type::EV_KEY) => {
+                for code in BUTTON_CODES {
+                    set_bit(output, code);
+                }
+            }
+            (Self::Pointer, ev_type::EV_REL) => {
+                set_bit(output, 0);
+                set_bit(output, 1);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn properties(self, output: &mut [u8]) {
+        output.fill(0);
+        if matches!(self, Self::Pointer) {
+            set_bit(output, 0);
+        }
+    }
+
+    pub(super) fn pressed(self, output: &mut [u8]) {
+        output.fill(0);
+        // SAFETY: The only CPU owns the controller and serializes polling.
+        let controller = unsafe { &mut *DEVICE.0.get() };
+        poll(controller);
+        match self {
+            Self::Keyboard => {
+                for (index, _) in controller
+                    .keyboard
+                    .down
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, down)| **down)
+                {
+                    set_bit(output, u16::try_from(index).unwrap());
+                }
+            }
+            Self::Pointer => {
+                for (index, code) in BUTTON_CODES.into_iter().enumerate() {
+                    if controller.pointer.buttons & (1 << index) != 0 {
+                        set_bit(output, code);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn enabled(self) -> bool {
         // SAFETY: Initialisation and access are sequential on one vCPU.
         let controller = unsafe { &*DEVICE.0.get() };
@@ -207,28 +331,11 @@ impl Keyboard {
         }
         let scan = byte & 0x7f;
         let code = if core::mem::take(&mut self.extended) {
-            match scan {
-                0x1c => 96,  // keypad enter
-                0x1d => 97,  // right control
-                0x35 => 98,  // keypad slash
-                0x37 => 99,  // print screen
-                0x38 => 100, // right alt
-                0x47 => 102, // home
-                0x48 => 103, // up
-                0x49 => 104, // page up
-                0x4b => 105, // left
-                0x4d => 106, // right
-                0x4f => 107, // end
-                0x50 => 108, // down
-                0x51 => 109, // page down
-                0x52 => 110, // insert
-                0x53 => 111, // delete
-                0x5b => 125, // left meta
-                0x5c => 126, // right meta
-                0x5d => 127, // menu
-                _ => return,
-            }
-        } else if matches!(scan, 1..=0x53 | 0x56..=0x58) {
+            let Some((_, code)) = EXTENDED_KEYS.iter().find(|&&(key, _)| key == scan) else {
+                return;
+            };
+            *code
+        } else if standard_key(scan) {
             u16::from(scan)
         } else {
             return;
@@ -292,10 +399,7 @@ impl Pointer {
             }
         }
         let buttons = status & 7;
-        for (bit, code) in [ev_code::BTN_LEFT, ev_code::BTN_RIGHT, ev_code::BTN_MIDDLE]
-            .into_iter()
-            .enumerate()
-        {
+        for (bit, code) in BUTTON_CODES.into_iter().enumerate() {
             let mask = 1 << bit;
             if (self.buttons ^ buttons) & mask != 0 {
                 events[count] = InputEvent::new(

@@ -1,0 +1,9 @@
+root:x:0:root
+input:x:23:cosmic,cosmic-greeter
+video:x:27:root,greetd,cosmic,cosmic-greeter
+nobody:x:65534:
+greetd:x:101:greetd
+messagebus:x:103:messagebus
+seat:x:104:cosmic,cosmic-greeter
+cosmic-greeter:x:1000:
+cosmic:x:1001:

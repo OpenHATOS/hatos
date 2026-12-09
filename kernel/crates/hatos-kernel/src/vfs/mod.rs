@@ -329,7 +329,7 @@ fn read_backing_file(path: &PathRequest, executable: bool) -> Result<(Vec<u8>, S
         .inode(backend::inode(&node.vnode)?)
         .ok_or(-errno::ENOENT)?;
     match &inode.kind {
-        InodeKind::File(data) => Ok((data.clone(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
+        InodeKind::File(data) => Ok((data.to_vec(), vfs.mounts.path_of(&node, &mut vfs.query())?)),
         _ => Err(-errno::EISDIR),
     }
 }
