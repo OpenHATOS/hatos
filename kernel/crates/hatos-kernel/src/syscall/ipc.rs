@@ -410,7 +410,7 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
     if let Err(err) = uaccess::copy_from_user(&mut kbuf, buf_va) {
         return err;
     }
-    let dontwait = (flags & 0x40) != 0;
+    let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
 
     match sock {
         AnySocket::Unix(u) => {
@@ -424,7 +424,8 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
             };
             loop {
                 sched::check_pending_signals();
-                match u.lock().send(&kbuf, dest.as_deref()) {
+                let result = u.lock().send(&kbuf, dest.as_deref());
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         sched::sleep_ns(2_000_000);
@@ -448,7 +449,8 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                match inet.lock().try_send(&kbuf, dest) {
+                let result = inet.lock().try_send(&kbuf, dest);
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline
@@ -672,7 +674,8 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
             };
             loop {
                 sched::check_pending_signals();
-                match u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds) {
+                let result = u.lock().send_with_fds(&kbuf, dest.as_deref(), &passed_fds);
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if sched::has_deliverable_signal() {
@@ -699,7 +702,8 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                match inet.lock().try_send(&kbuf, dest) {
+                let result = inet.lock().try_send(&kbuf, dest);
+                match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
                         if let Some(end) = deadline

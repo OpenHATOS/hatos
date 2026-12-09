@@ -517,7 +517,7 @@ pub struct OpenFile {
     pub ofd_id: u64,
     pub object: IrqSpinLock<FileObject>,
     pub status_flags: IrqSpinLock<kernel_core::vfs::OpenFlags>,
-    /// Incremented whenever non-blocking I/O observes `EAGAIN`, resetting `EPOLLET` latches.
+    /// Incremented after `EAGAIN` or short I/O, resetting `EPOLLET` latches.
     pub io_seq: AtomicU64,
     mount: Option<(MountId, Arc<()>)>,
 }
@@ -567,9 +567,24 @@ impl OpenFile {
         self.status_flags.lock().get() & open_flags::O_PATH != 0
     }
 
-    /// Record an `EAGAIN` transition so edge-triggered `epoll` re-arms on the next readiness event.
+    /// Rearm edge-triggered `epoll` after I/O consumes the available readiness.
     pub fn bump_io_seq(&self) {
         self.io_seq.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Preserve the write result and rearm readiness when the writer runs out of space.
+    ///
+    /// # Errors
+    /// Returns the original write error, if any.
+    pub fn record_write_result(
+        &self,
+        requested: usize,
+        result: Result<usize, i64>,
+    ) -> Result<usize, i64> {
+        if result == Err(-errno::EAGAIN) || matches!(result, Ok(n) if n < requested) {
+            self.bump_io_seq();
+        }
+        result
     }
 }
 
@@ -2425,10 +2440,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                 Ok(n)
             }
         };
-        if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
-            file.bump_io_seq();
-        }
-        return res;
+        return file.record_write_result(src.len(), res);
     }
 
     let res = {
@@ -2542,10 +2554,7 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
             FileObject::PtySlave(pty) => pty.lock().slave_write(src),
         }
     };
-    if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < src.len()) {
-        file.bump_io_seq();
-    }
-    res
+    file.record_write_result(src.len(), res)
 }
 
 fn ext4_write_flags(file: &OpenFile) -> Result<u32, i64> {
