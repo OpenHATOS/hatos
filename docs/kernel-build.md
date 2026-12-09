@@ -355,7 +355,11 @@ include:
   state is limited to EL0t and user addresses. MemFs rename validates directory
   types, empty replacement directories, and descendant moves before mutation.
   These checks have host unit coverage; guest-level regression testing is pending.
-  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
+  `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. FAT32 and
+  ext2 `rename` validate directory cycles (`EINVAL`), type mismatches
+  (`EISDIR`/`ENOTDIR`), and replacement preflight before mutating; MemFs
+  enforces `ENAMETOOLONG`, bounded inodes (`MAX_MEMFS_INODES = 65_536`), and
+  fallible metadata string/vector allocation (`ENOMEM`). Tmpfs file
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
   retain at most 256 descriptors in each direction (returning `EAGAIN` on
   transient saturation so blocking/nonblocking `sendmsg` behaves normally,
