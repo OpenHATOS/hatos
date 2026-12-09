@@ -15,10 +15,37 @@ use kernel_core::{
     abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
     cred::Credentials,
     lock::{FileKey, LockOwner, LockTable},
-    mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
+    mount::{
+        FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk_with_search,
+    },
     pty::{PTY_COUNT_MAX, PtyPair},
     vfs::{DirEntry, MemFs, parse_tmpfs_size},
 };
+
+fn check_access(
+    stat: Stat,
+    cred: &Credentials,
+    read: bool,
+    write: bool,
+    search: bool,
+) -> Result<(), i64> {
+    if cred.can_access(stat.st_uid, stat.st_gid, stat.st_mode, read, write, search) {
+        Ok(())
+    } else {
+        Err(-errno::EACCES)
+    }
+}
+
+fn check_open_access(stat: Stat, flags: u32) -> Result<(), i64> {
+    let access = flags & open_flags::O_ACCMODE;
+    check_access(
+        stat,
+        &super::user::current_credentials(),
+        access != open_flags::O_WRONLY,
+        access != open_flags::O_RDONLY || flags & open_flags::O_TRUNC != 0,
+        false,
+    )
+}
 
 const RAM_ROOT: FsId = FsId(1);
 const FIRST_MOUNT: u32 = 2;
@@ -504,7 +531,22 @@ impl Namespace {
         } else {
             self.cwd.clone()
         };
-        walk(&self.tree, &root, &start, path, follow, &mut self.volumes)
+        let cred = super::user::current_credentials();
+        walk_with_search(
+            &self.tree,
+            &root,
+            &start,
+            path,
+            follow,
+            &mut self.volumes,
+            |volumes, fs, node| {
+                let VnodeKey::Ino(inode) = node else {
+                    return Err(-errno::EINVAL);
+                };
+                let node_stat = volumes.get(&fs).ok_or(-errno::ENOENT)?.stat(*inode)?;
+                check_access(node_stat, &cred, false, false, true)
+            },
+        )
     }
 
     fn lookup_path(&mut self, path: &str, follow: bool) -> Result<Loc, i64> {
@@ -536,7 +578,7 @@ impl Namespace {
         self.volumes
             .get_mut(&mounted.fs)
             .ok_or(-errno::ENOENT)?
-            .chmod(inode, mode, &Credentials::root())
+            .chmod(inode, mode, &super::user::current_credentials())
     }
 
     fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
@@ -751,6 +793,11 @@ impl Namespace {
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::EINVAL);
         };
+        let stat = volume.stat(inode)?;
+        if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+            return Err(-errno::ENOTDIR);
+        }
+        check_access(stat, &super::user::current_credentials(), false, true, true)?;
         let parent = volume.node_path(inode)?;
         Ok((
             mounted.fs,
@@ -827,10 +874,10 @@ impl Namespace {
 
     fn mkdir(&mut self, fd: Option<u64>, path: &str, mode: u32) -> Result<(), i64> {
         let (filesystem, path) = self.writable_entry(fd, path)?;
-        self.volumes
-            .get_mut(&filesystem)
-            .ok_or(-errno::ENOENT)?
-            .mkdir(&path, mode & 0o777)?;
+        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let inode = volume.mkdir(&path, mode & 0o777)?;
+        let cred = super::user::current_credentials();
+        volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
         self.emit_entry_watch(filesystem, &path, inotify::CREATE | inotify::ISDIR);
         Ok(())
     }
@@ -1022,11 +1069,10 @@ impl Namespace {
     }
 
     fn create_watched_file(&mut self, filesystem: FsId, path: &str, mode: u32) -> Result<u64, i64> {
-        let inode = self
-            .volumes
-            .get_mut(&filesystem)
-            .ok_or(-errno::ENOENT)?
-            .create_file(path, mode, false)?;
+        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let inode = volume.create_file(path, mode, false)?;
+        let cred = super::user::current_credentials();
+        volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
         self.emit_entry_watch(filesystem, path, inotify::CREATE);
         Ok(inode)
     }
@@ -1068,6 +1114,9 @@ impl Namespace {
             };
         let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
         let kind = volume.node_kind(inode)?;
+        if location.is_some() && kind != NodeKind::Symlink {
+            check_open_access(volume.stat(inode)?, flags)?;
+        }
         if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
             return Err(-errno::ENOTDIR);
         }
@@ -1577,9 +1626,17 @@ impl Namespace {
 pub(super) fn chdir(path: &str) -> i64 {
     with_root(|ns| {
         let location = ns.lookup(path)?;
-        if ns.stat_location(&location)?.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+        let stat = ns.stat_location(&location)?;
+        if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
             return Err(-errno::ENOTDIR);
         }
+        check_access(
+            stat,
+            &super::user::current_credentials(),
+            false,
+            false,
+            true,
+        )?;
         ns.cwd = location;
         Ok(0)
     })
@@ -1597,6 +1654,13 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
         if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG || stat.st_mode & 0o111 == 0 {
             return Err(-errno::EACCES);
         }
+        check_access(
+            stat,
+            &super::user::current_credentials(),
+            false,
+            false,
+            true,
+        )?;
         let size = usize::try_from(stat.st_size).map_err(|_| -errno::ENOEXEC)?;
         if size > limit {
             return Err(-errno::E2BIG);
@@ -1679,6 +1743,9 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
 }
 
 pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {
+    if !super::user::current_credentials().is_privileged(kernel_core::cred::CAP_SYS_ADMIN) {
+        return -errno::EPERM;
+    }
     if source != kind || flags != 0 {
         return -errno::EINVAL;
     }

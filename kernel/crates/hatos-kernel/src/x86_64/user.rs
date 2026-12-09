@@ -2132,7 +2132,7 @@ fn accept_socket(fd: u64, address: u64, address_len: u64, flags: u64) -> i64 {
     result
 }
 
-fn current_credentials() -> kernel_core::cred::Credentials {
+pub(super) fn current_credentials() -> kernel_core::cred::Credentials {
     // SAFETY: The current identity is owned by the synchronous syscall dispatcher.
     unsafe { ACTIVE.credentials }
 }

@@ -305,6 +305,38 @@ fn walker_follows_symlinks_across_mounts_and_respects_component_order() {
 }
 
 #[test]
+fn walker_checks_search_after_symlinks_and_mount_crossings() {
+    let mut ns = Namespace::new();
+    ns.attach("/outer/a", 2);
+    ns.filesystems
+        .fs_mut(1)
+        .create_symlink("/alias", "/outer/a/sub")
+        .unwrap();
+    let denied = ns.at("/outer/a/sub").vnode;
+    let root = ns.tree.root();
+    for path in ["/outer/a/sub/child", "/alias/child", "/alias/.."] {
+        assert_eq!(
+            walk_with_search(
+                &ns.tree,
+                &root,
+                &root,
+                path,
+                true,
+                &mut ns.filesystems.0,
+                |_, fs, node| {
+                    if fs == FsId(2) && *node == denied {
+                        Err(-errno::EACCES)
+                    } else {
+                        Ok(())
+                    }
+                }
+            ),
+            Err(-errno::EACCES)
+        );
+    }
+}
+
+#[test]
 fn dotdot_leaves_a_mount_but_stops_at_the_process_root() {
     let mut ns = Namespace::new();
     ns.attach("/outer/a", 2);

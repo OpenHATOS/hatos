@@ -200,8 +200,9 @@ Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
 The x86 kernel reports the calling task's user and group IDs and uses its
-effective IDs for Unix socket peer credentials. Tasks currently start
-with root credentials and cannot change users.
+effective IDs for Unix socket peer credentials. The RAM filesystem checks
+credentials for directory traversal, opens, file creation, and execution.
+Tasks currently start with root credentials and cannot change users.
 
 The x86 PS/2 keyboard and pointer expose evdev identity and capability
 queries, sysfs input class links, and device-number links. Seat managers
