@@ -252,7 +252,7 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() {
+    if !test_credentials() || !test_account_switch() {
         return 38;
     }
     let message =
@@ -1893,6 +1893,56 @@ fn test_credentials() -> bool {
             && *__errno_location() == 14
             && syscall(115, -1_i32, 0_u64) == -1
             && *__errno_location() == 22
+    }
+}
+
+fn test_account_switch() -> bool {
+    // SAFETY: All paths are NUL-terminated and wait4 and group buffers remain live.
+    unsafe {
+        if mkdir(c"/run/login-test".as_ptr(), 0o777) != 0 {
+            return false;
+        }
+        let private = open(c"/run/login-test/private".as_ptr(), 0x41, 0o600);
+        if private < 0 || close(private) != 0
+            || syscall(90, c"/run/login-test".as_ptr(), 0o1777_u32) != 0
+        {
+            return false;
+        }
+        let pid = syscall(57);
+        if pid == 0 {
+            let group = 1234_u32;
+            let passed = syscall(116, 1_i32, &raw const group) == 0
+                && syscall(119, 1001_u32, 1001_u32, 1001_u32) == 0
+                && syscall(117, 1001_u32, 1001_u32, 1001_u32) == 0
+                && syscall(102) == 1001
+                && syscall(108) == 1001
+                && syscall(115, 0_i32) == 1
+                && syscall(105, 0_u32) == -1
+                && *__errno_location() == 1
+                && open(c"/run/login-test/private".as_ptr(), 0) == -1
+                && *__errno_location() == 13
+                && syscall(87, c"/run/login-test/private".as_ptr()) == -1
+                && *__errno_location() == 1
+                && create_as_user();
+            syscall(231, i32::from(!passed));
+            return false;
+        }
+        let mut status = -1_i32;
+        pid > 0
+            && syscall(61, pid, &raw mut status, 0_i32, 0_u64) == pid
+            && status == 0
+            && syscall(102) == 0
+    }
+}
+
+fn create_as_user() -> bool {
+    // SAFETY: The fixture provides valid NUL-terminated paths.
+    unsafe {
+        let fd = open(c"/run/login-test/user-file".as_ptr(), 0x41, 0o600);
+        fd >= 0
+            && close(fd) == 0
+            && syscall(90, c"/run/login-test/user-file".as_ptr(), 0o640_u32) == 0
+            && syscall(87, c"/run/login-test/user-file".as_ptr()) == 0
     }
 }
 

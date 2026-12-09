@@ -2183,6 +2183,47 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
+fn credentials_update(number: u64, [first, second, third, ..]: [u64; 6]) -> Result<i64, i64> {
+    use kernel_core::cred::NGROUPS_MAX;
+
+    let mut cred = current_credentials();
+    let [id, effective, saved] = [first, second, third].map(|raw| pid_arg(raw).cast_unsigned());
+    match number {
+        105 => cred.setuid(id)?,
+        106 => cred.setgid(id)?,
+        113 => cred.setreuid(id, effective)?,
+        114 => cred.setregid(id, effective)?,
+        116 => {
+            let count = usize::try_from(id).map_err(|_| -errno::EINVAL)?;
+            let mut groups = [0_u32; NGROUPS_MAX];
+            let groups = groups.get_mut(..count).ok_or(-errno::EINVAL)?;
+            if !groups.is_empty() {
+                let length = core::mem::size_of_val(groups);
+                let input = user_buffer(second, length, false).ok_or(-errno::EFAULT)?;
+                // SAFETY: Both nonoverlapping ranges hold the same number of bytes.
+                unsafe { copy_nonoverlapping(input, groups.as_mut_ptr().cast::<u8>(), length) };
+            }
+            cred.setgroups(groups)?;
+        }
+        117 => cred.setresuid(id, effective, saved)?,
+        119 => cred.setresgid(id, effective, saved)?,
+        122 | 123 => {
+            let previous = if number == 122 {
+                cred.setfsuid(id)
+            } else {
+                cred.setfsgid(id)
+            };
+            // SAFETY: The dispatcher owns the current task identity.
+            unsafe { ACTIVE.credentials = cred };
+            return Ok(i64::from(previous));
+        }
+        _ => return Err(-errno::ENOSYS),
+    }
+    // SAFETY: The dispatcher owns the current task identity.
+    unsafe { ACTIVE.credentials = cred };
+    Ok(0)
+}
+
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_RIGHTS: usize = 253;
 type UserBuffers = Vec<(*mut u8, usize)>;
@@ -3078,7 +3119,11 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 }
 
 fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
-    match credentials_query(number, args) {
+    let result = match number {
+        105 | 106 | 113 | 114 | 116 | 117 | 119 | 122 | 123 => credentials_update(number, args),
+        _ => credentials_query(number, args),
+    };
+    match result {
         Ok(value) => value,
         Err(error) => {
             if error == -errno::ENOSYS {

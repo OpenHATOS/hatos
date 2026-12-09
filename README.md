@@ -202,7 +202,11 @@ Ctrl+A, then X.
 The x86 kernel reports the calling task's user and group IDs and uses its
 effective IDs for Unix socket peer credentials. The RAM filesystem checks
 credentials for directory traversal, opens, file creation, and execution.
-Tasks currently start with root credentials and cannot change users.
+A privileged task can set user IDs, group IDs, and supplementary groups
+before launching a session. The RAM filesystem preserves initramfs UID
+and GID values for provisioned home directories. The x86 UEFI fixture tests the change to a
+non-root account and verifies its RAM filesystem permissions. The
+COSMIC greeter and authenticated session are still experimental.
 
 The x86 PS/2 keyboard and pointer expose evdev identity and capability
 queries, sysfs input class links, and device-number links. Seat managers

@@ -223,27 +223,28 @@ impl MemFs {
                 continue;
             }
             let file_type = entry.mode & file_mode::S_IFMT;
-            match file_type {
-                file_mode::S_IFDIR => {
-                    let _ = self.mkdir_all(&path, entry.mode & 0o7777);
-                }
+            let inode = match file_type {
+                file_mode::S_IFDIR => self.mkdir_all(&path, entry.mode & 0o7777).ok(),
                 file_mode::S_IFCHR => {
                     if let Some((parent, _)) = split_parent(&path) {
                         let _ = self.mkdir_all(parent, 0o755);
                     }
-                    let _ = self.create_char_dev(
+                    self.create_char_dev(
                         &path,
                         entry.mode & 0o7777,
                         entry.rdev_major,
                         entry.rdev_minor,
-                    );
+                    )
+                    .ok()
                 }
                 file_mode::S_IFLNK => {
                     if let Ok(target) = core::str::from_utf8(entry.data) {
                         if let Some((parent, _)) = split_parent(&path) {
                             let _ = self.mkdir_all(parent, 0o755);
                         }
-                        let _ = self.create_symlink(&path, target);
+                        self.create_symlink(&path, target).ok()
+                    } else {
+                        None
                     }
                 }
                 _ => {
@@ -252,8 +253,14 @@ impl MemFs {
                     }
                     if let Ok(ino) = self.create_file(&path, entry.mode & 0o7777, true) {
                         let _ = self.write_at(ino, 0, entry.data);
+                        Some(ino)
+                    } else {
+                        None
                     }
                 }
+            };
+            if let Some(inode) = inode {
+                self.set_created_owner(inode, entry.uid, entry.gid);
             }
             count += 1;
         }
@@ -304,11 +311,10 @@ impl MemFs {
                 continue;
             }
             let file_type = entry.mode & file_mode::S_IFMT;
-            match file_type {
-                file_mode::S_IFDIR => {
-                    self.mkdir_all(&path, entry.mode & 0o7777)
-                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
-                }
+            let inode = match file_type {
+                file_mode::S_IFDIR => self
+                    .mkdir_all(&path, entry.mode & 0o7777)
+                    .map_err(|_| cpio::CpioError::ExtractionFailed)?,
                 file_mode::S_IFCHR => {
                     if let Some((parent, _)) = split_parent(&path) {
                         self.ensure_cpio_parent(parent)?;
@@ -319,7 +325,7 @@ impl MemFs {
                         entry.rdev_major,
                         entry.rdev_minor,
                     )
-                    .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                    .map_err(|_| cpio::CpioError::ExtractionFailed)?
                 }
                 file_mode::S_IFLNK => {
                     let target = core::str::from_utf8(entry.data)
@@ -328,7 +334,7 @@ impl MemFs {
                         self.ensure_cpio_parent(parent)?;
                     }
                     self.create_symlink(&path, target)
-                        .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                        .map_err(|_| cpio::CpioError::ExtractionFailed)?
                 }
                 _ => {
                     if let Some((parent, _)) = split_parent(&path) {
@@ -339,8 +345,10 @@ impl MemFs {
                         .map_err(|_| cpio::CpioError::ExtractionFailed)?;
                     regular(self, ino, entry.data)
                         .map_err(|_| cpio::CpioError::ExtractionFailed)?;
+                    ino
                 }
-            }
+            };
+            self.set_created_owner(inode, entry.uid, entry.gid);
             count += 1;
         }
         Ok(count)

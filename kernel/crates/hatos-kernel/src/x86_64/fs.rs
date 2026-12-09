@@ -805,6 +805,22 @@ impl Namespace {
         ))
     }
 
+    fn replaceable_entry(&mut self, fd: Option<u64>, path: &str) -> Result<(FsId, String), i64> {
+        let (fs, entry) = self.writable_entry(fd, path)?;
+        let (parent, _) = entry.rsplit_once('/').ok_or(-errno::EINVAL)?;
+        let volume = self.volumes.get(&fs).ok_or(-errno::ENOENT)?;
+        let stat = volume.stat(volume.lookup(if parent.is_empty() { "/" } else { parent })?)?;
+        let cred = super::user::current_credentials();
+        if stat.st_mode & 0o1000 != 0 && !cred.may_chmod(stat.st_uid) {
+            match volume.lookup_nofollow(&entry) {
+                Ok(inode) if cred.fsuid != volume.stat(inode)?.st_uid => return Err(-errno::EPERM),
+                Err(error) if error != -errno::ENOENT => return Err(error),
+                _ => {}
+            }
+        }
+        Ok((fs, entry))
+    }
+
     fn clear_drained_edges(&mut self, fd: u64) {
         let Some(id) = self.descriptors.get(&fd).map(|descriptor| descriptor.file) else {
             return;
@@ -863,7 +879,7 @@ impl Namespace {
                 },
             );
         }
-        let (filesystem, entry) = self.writable_entry(fd, path)?;
+        let (filesystem, entry) = self.replaceable_entry(fd, path)?;
         self.volumes
             .get_mut(&filesystem)
             .ok_or(-errno::ENOENT)?
@@ -944,22 +960,17 @@ impl Namespace {
             _ => return Err(-errno::ENOTSOCK),
         }
         let (filesystem, entry) = self.writable_entry(None, path)?;
-        let inode = self
-            .volumes
-            .get_mut(&filesystem)
-            .ok_or(-errno::ENOENT)?
-            .create_socket(&entry, 0o755)
-            .map_err(|error| {
-                if error == -errno::EEXIST {
-                    -errno::EADDRINUSE
-                } else {
-                    error
-                }
-            })?;
-        self.volumes
-            .get_mut(&filesystem)
-            .ok_or(-errno::ENOENT)?
-            .retain(inode);
+        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let inode = volume.create_socket(&entry, 0o755).map_err(|error| {
+            if error == -errno::EEXIST {
+                -errno::EADDRINUSE
+            } else {
+                error
+            }
+        })?;
+        let cred = super::user::current_credentials();
+        volume.set_created_owner(inode, cred.fsuid, cred.fsgid);
+        volume.retain(inode);
         match self.file_mut(fd)? {
             File::Listener { bound, .. } => *bound = Some((filesystem, inode)),
             File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
@@ -980,6 +991,13 @@ impl Namespace {
             _ => return Err(-errno::ENOTSOCK),
         };
         let location = self.lookup(path)?;
+        check_access(
+            self.stat_location(&location)?,
+            &super::user::current_credentials(),
+            false,
+            true,
+            false,
+        )?;
         let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::ECONNREFUSED);
@@ -1038,6 +1056,13 @@ impl Namespace {
             .as_ref()
             .map(|(_, _, name)| name.clone());
         let location = self.lookup(path)?;
+        check_access(
+            self.stat_location(&location)?,
+            &super::user::current_credentials(),
+            false,
+            true,
+            false,
+        )?;
         let fs = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::ECONNREFUSED);
@@ -1792,8 +1817,8 @@ pub(super) fn rename(old_dir: Option<u64>, old: &str, new_dir: Option<u64>, new:
                 _ => {}
             }
         }
-        let (old_fs, old) = ns.writable_entry(old_dir, old)?;
-        let (new_fs, new) = ns.writable_entry(new_dir, new)?;
+        let (old_fs, old) = ns.replaceable_entry(old_dir, old)?;
+        let (new_fs, new) = ns.replaceable_entry(new_dir, new)?;
         if old_fs != new_fs {
             return Err(-errno::EXDEV);
         }

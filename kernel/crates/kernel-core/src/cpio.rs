@@ -307,6 +307,23 @@ mod tests {
     }
 
     #[test]
+    fn ram_filesystem_preserves_archive_uid_and_gid() {
+        let mut bytes = Vec::new();
+        push_entry(&mut bytes, "home", 0o040_700, &[]);
+        bytes[22..38].copy_from_slice(b"000003e9000004d2");
+        push_entry(&mut bytes, TRAILER_NAME, 0, &[]);
+        for unpack in [
+            crate::vfs::MemFs::unpack_cpio,
+            crate::vfs::MemFs::unpack_cpio_strict,
+        ] {
+            let mut fs = crate::vfs::MemFs::new(1, 0, None);
+            unpack(&mut fs, &bytes).unwrap();
+            let stat = fs.stat(fs.lookup("/home").unwrap()).unwrap();
+            assert_eq!((stat.st_uid, stat.st_gid), (1001, 1234));
+        }
+    }
+
+    #[test]
     fn rejected_download_falls_back_to_tolerant_local_archive() {
         let mut download = Vec::new();
         push_entry(&mut download, "init", 0o100_755, b"test");
