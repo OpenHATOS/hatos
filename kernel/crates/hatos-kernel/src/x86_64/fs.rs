@@ -59,9 +59,12 @@ const DATAGRAM_MAX_QUEUE: usize = 16;
 struct Datagram {
     bytes: Vec<u8>,
     sender: Option<String>,
+    files: Vec<u64>,
 }
 
 struct DatagramSocket {
+    seqpacket: bool,
+    peer_cred: Option<UCred>,
     shutdown: u8,
     peer: Option<u64>,
     bound: Option<(FsId, u64, String)>,
@@ -70,7 +73,12 @@ struct DatagramSocket {
 }
 
 impl DatagramSocket {
-    fn enqueue(&mut self, bytes: &[u8], sender: Option<String>) -> Result<usize, i64> {
+    fn enqueue(
+        &mut self,
+        bytes: &[u8],
+        sender: Option<String>,
+        files: Vec<u64>,
+    ) -> Result<usize, i64> {
         if bytes.len() > DATAGRAM_MAX_BYTES {
             return Err(-90);
         }
@@ -85,16 +93,18 @@ impl DatagramSocket {
         self.queue.push_back(Datagram {
             bytes: message,
             sender,
+            files,
         });
         Ok(bytes.len())
     }
+}
 
-    fn receive(&mut self, output: &mut [u8]) -> Result<(usize, Option<String>), i64> {
-        let packet = self.queue.pop_front().ok_or(-errno::EAGAIN)?;
-        let count = output.len().min(packet.bytes.len());
-        output[..count].copy_from_slice(&packet.bytes[..count]);
-        Ok((count, packet.sender))
-    }
+#[derive(Default)]
+struct ReceivedPacket {
+    count: usize,
+    sender: Option<String>,
+    descriptors: Vec<i32>,
+    flags: i32,
 }
 
 const STREAM_CAPACITY: usize = 64 * 1024;
@@ -1107,26 +1117,67 @@ impl Namespace {
                 (*bound_fs == fs && *bound_inode == inode).then_some(socket)
             })
             .ok_or(-errno::ECONNREFUSED)?
-            .enqueue(bytes, sender)
+            .enqueue(bytes, sender, Vec::new())
     }
 
-    fn send_paired_datagram(
-        &mut self,
-        peer: Option<u64>,
-        shutdown: u8,
-        bytes: &[u8],
-    ) -> Result<usize, i64> {
-        if shutdown & 2 != 0 {
-            return Err(-errno::EPIPE);
-        }
-        let peer = peer.ok_or(-89)?;
-        let Some(File::Datagram(socket)) = self.files.get_mut(&peer) else {
-            return Err(-errno::ECONNREFUSED);
+    fn send_paired_packet(&mut self, fd: u64, bytes: &[u8], files: Vec<u64>) -> Result<usize, i64> {
+        let File::Datagram(socket) = self.file(fd)? else {
+            return Err(-errno::ENOTSOCK);
         };
-        if socket.shutdown & 1 != 0 {
+        if socket.shutdown & 2 != 0 {
             return Err(-errno::EPIPE);
         }
-        socket.enqueue(bytes, None)
+        let missing_peer = if socket.seqpacket {
+            -errno::EPIPE
+        } else {
+            -errno::ECONNREFUSED
+        };
+        let peer = socket.peer.ok_or(-89)?;
+        let Some(File::Datagram(target)) = self.files.get_mut(&peer) else {
+            return Err(missing_peer);
+        };
+        if target.shutdown & 1 != 0 {
+            return Err(-errno::EPIPE);
+        }
+        target.enqueue(bytes, None, files)
+    }
+
+    fn receive_packet(
+        &mut self,
+        fd: u64,
+        output: &mut [u8],
+        capacity: usize,
+        close_on_exec: bool,
+    ) -> Result<ReceivedPacket, i64> {
+        let File::Datagram(socket) = self.file(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        let eof = socket.seqpacket && self.packet_eof(socket);
+        let Some(packet) = self.datagram(fd)?.queue.pop_front() else {
+            return if eof {
+                Ok(ReceivedPacket::default())
+            } else {
+                Err(-errno::EAGAIN)
+            };
+        };
+        let count = output.len().min(packet.bytes.len());
+        output[..count].copy_from_slice(&packet.bytes[..count]);
+        let (descriptors, control_truncated) =
+            self.install_rights(packet.files, capacity, close_on_exec)?;
+        let flags =
+            (i32::from(control_truncated) * 8) | (i32::from(count < packet.bytes.len()) * 32);
+        Ok(ReceivedPacket {
+            count,
+            sender: packet.sender,
+            descriptors,
+            flags,
+        })
+    }
+
+    fn packet_eof(&self, socket: &DatagramSocket) -> bool {
+        socket.shutdown & 1 != 0 || !socket.peer.is_some_and(|peer| {
+            matches!(self.files.get(&peer), Some(File::Datagram(target)) if target.shutdown & 2 == 0)
+        })
     }
 
     fn create_watched_file(&mut self, filesystem: FsId, path: &str, mode: u32) -> Result<u64, i64> {
@@ -1324,7 +1375,9 @@ impl Namespace {
                 Ok(8)
             }
             File::Directory { .. } => Err(-errno::EISDIR),
-            File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
+            File::Datagram(_) => self
+                .receive_packet(fd, output, 0, false)
+                .map(|packet| packet.count),
             File::Listener { .. } => Err(-errno::ENOTCONN),
             File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
             File::Terminal { .. } if output.is_empty() => Ok(0),
@@ -1385,32 +1438,66 @@ impl Namespace {
         for remaining in rights {
             remaining.position -= count;
         }
+        let (descriptors, truncated) = self.install_rights(
+            delivered.map_or_else(Vec::new, |message| message.files),
+            capacity,
+            close_on_exec,
+        )?;
+        Ok((count, descriptors, truncated))
+    }
+
+    fn install_rights(
+        &mut self,
+        files: Vec<u64>,
+        capacity: usize,
+        close_on_exec: bool,
+    ) -> Result<(Vec<i32>, bool), i64> {
         let mut descriptors = Vec::new();
-        let mut truncated = false;
-        if let Some(message) = delivered {
-            let mut discarded = Vec::new();
-            for id in message.files {
-                if descriptors.len() < capacity
-                    && let Ok(fd) = self.allocate_fd(0)
-                {
-                    self.descriptors.insert(
-                        fd,
-                        Descriptor {
-                            file: id,
-                            close_on_exec,
-                        },
-                    );
-                    descriptors.push(i32::try_from(fd).unwrap_or_default());
-                } else {
-                    truncated = true;
-                    discarded.push(id);
-                }
-            }
-            for id in discarded {
-                self.release_if_unused(id)?;
+        let mut discarded = Vec::new();
+        for id in files {
+            if descriptors.len() < capacity
+                && let Ok(fd) = self.allocate_fd(0)
+            {
+                self.descriptors.insert(
+                    fd,
+                    Descriptor {
+                        file: id,
+                        close_on_exec,
+                    },
+                );
+                descriptors.push(i32::try_from(fd).unwrap_or_default());
+            } else {
+                discarded.push(id);
             }
         }
-        Ok((count, descriptors, truncated))
+        let truncated = !discarded.is_empty();
+        for id in discarded {
+            self.release_if_unused(id)?;
+        }
+        Ok((descriptors, truncated))
+    }
+
+    fn files_for_rights(&self, descriptors: &[i32]) -> Result<Vec<u64>, i64> {
+        let mut files = Vec::new();
+        for &fd in descriptors {
+            let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
+            let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+            if !matches!(
+                self.files.get(&descriptor.file),
+                Some(
+                    File::Regular { .. }
+                        | File::Null { .. }
+                        | File::DrmCard(_)
+                        | File::Input(..)
+                        | File::DmaBuf { .. }
+                        | File::Memfd(_)
+                )
+            ) {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            files.push(descriptor.file);
+        }
+        Ok(files)
     }
 
     fn send_stream(&mut self, fd: u64, bytes: &[u8], descriptors: &[i32]) -> Result<usize, i64> {
@@ -1436,25 +1523,7 @@ impl Namespace {
             return Err(-errno::EPIPE);
         }
         let peer = peer.ok_or(-errno::EPIPE)?;
-        let mut files = Vec::new();
-        for &fd in descriptors {
-            let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
-            let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
-            if !matches!(
-                self.files.get(&descriptor.file),
-                Some(
-                    File::Regular { .. }
-                        | File::Null { .. }
-                        | File::DrmCard(_)
-                        | File::Input(..)
-                        | File::DmaBuf { .. }
-                        | File::Memfd(_)
-                )
-            ) {
-                return Err(-errno::EOPNOTSUPP);
-            }
-            files.push(descriptor.file);
-        }
+        let files = self.files_for_rights(descriptors)?;
         let Some(File::Stream {
             incoming,
             rights,
@@ -1550,8 +1619,8 @@ impl Namespace {
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
-        if let Some(File::Datagram(socket)) = self.files.get(&id) {
-            return self.send_paired_datagram(socket.peer, socket.shutdown, input);
+        if matches!(self.files.get(&id), Some(File::Datagram(_))) {
+            return self.send_paired_packet(fd, input, Vec::new());
         }
         if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
             return write_event_counter(value, input);
@@ -1655,6 +1724,9 @@ impl Namespace {
                 File::Stream { rights, .. } => {
                     rights.iter().any(|message| message.files.contains(&id))
                 }
+                File::Datagram(socket) => {
+                    socket.queue.iter().any(|packet| packet.files.contains(&id))
+                }
                 _ => false,
             })
         {
@@ -1698,15 +1770,18 @@ impl Namespace {
                 self.release_if_unused(*id)?;
             }
         }
+        if let File::Datagram(socket) = &file {
+            for id in socket.queue.iter().flat_map(|packet| packet.files.iter()) {
+                self.release_if_unused(*id)?;
+            }
+        }
         if let File::Listener { pending, .. } = &file {
             for id in pending {
                 self.release_file(*id)?;
             }
         }
         if let File::Stream {
-            shutdown: 0,
-            peer: Some(peer),
-            ..
+            peer: Some(peer), ..
         } = &file
             && let Some(File::Stream { peer, .. }) = self.files.get_mut(peer)
         {
@@ -2031,7 +2106,11 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             };
             (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
         }
-        File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
+        File::Datagram(socket) => {
+            let eof = socket.seqpacket && ns.packet_eof(socket);
+            let readable = !socket.queue.is_empty() || eof;
+            (i16::from(readable) * POLLIN) | (i16::from(eof) * POLLHUP) | POLLOUT
+        }
         File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
         File::Terminal { index, master, .. } => {
             let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
@@ -2651,6 +2730,8 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     let flags = socket_status(kind);
     let file = match kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) {
         sock::SOCK_DGRAM => File::Datagram(DatagramSocket {
+            seqpacket: false,
+            peer_cred: None,
             shutdown: 0,
             peer: None,
             bound: None,
@@ -2761,6 +2842,7 @@ pub(super) fn peer_credentials(fd: u64) -> Result<UCred, i64> {
             peer_cred: Some(credentials),
             ..
         } => Ok(*credentials),
+        File::Datagram(socket) if socket.seqpacket => socket.peer_cred.ok_or(-errno::ENOTCONN),
         File::Listener { .. } | File::Datagram(_) => Err(-errno::ENOTCONN),
         _ => Err(-errno::ENOTSOCK),
     })
@@ -2805,7 +2887,15 @@ pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
 }
 
 pub(super) fn sendmsg(fd: u64, bytes: &[u8], descriptors: &[i32]) -> i64 {
-    with_root(|ns| ns.send_stream(fd, bytes, descriptors)).map_or_else(
+    with_root(|ns| {
+        if matches!(ns.file(fd)?, File::Datagram(socket) if socket.seqpacket) {
+            let files = ns.files_for_rights(descriptors)?;
+            ns.send_paired_packet(fd, bytes, files)
+        } else {
+            ns.send_stream(fd, bytes, descriptors)
+        }
+    })
+    .map_or_else(
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EOVERFLOW),
     )
@@ -2816,13 +2906,18 @@ pub(super) fn recvmsg(
     output: &mut [u8],
     capacity: usize,
     close_on_exec: bool,
-) -> Result<(usize, Vec<i32>, bool), i64> {
+) -> Result<(usize, Vec<i32>, i32), i64> {
     with_root(|ns| {
+        if matches!(ns.file(fd)?, File::Datagram(socket) if socket.seqpacket) {
+            let packet = ns.receive_packet(fd, output, capacity, close_on_exec)?;
+            return Ok((packet.count, packet.descriptors, packet.flags));
+        }
         if !matches!(ns.file(fd)?, File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR)
         {
             return Err(-errno::ENOTSOCK);
         }
         ns.receive_stream(fd, output, capacity, close_on_exec)
+            .map(|(count, files, truncated)| (count, files, i32::from(truncated) * 8))
     })
 }
 
@@ -2862,7 +2957,9 @@ pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<Strin
         Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
             ns.read(fd, bytes).map(|count| (count, None))
         }
-        _ => ns.datagram(fd)?.receive(bytes),
+        _ => ns
+            .receive_packet(fd, bytes, 0, false)
+            .map(|packet| (packet.count, packet.sender)),
     })
 }
 
@@ -2876,11 +2973,18 @@ pub(super) fn socketpair(
         return Err(-errno::EAFNOSUPPORT);
     }
     let base_kind = kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK);
-    if !matches!(base_kind, sock::SOCK_STREAM | sock::SOCK_DGRAM) || protocol != 0 {
+    if !matches!(
+        base_kind,
+        sock::SOCK_STREAM | sock::SOCK_DGRAM | sock::SOCK_SEQPACKET
+    ) || protocol != 0
+    {
         return Err(-errno::EPROTONOSUPPORT);
     }
-    if base_kind == sock::SOCK_DGRAM {
-        return datagram_pair(kind);
+    if base_kind != sock::SOCK_STREAM {
+        return datagram_pair(
+            kind,
+            (base_kind == sock::SOCK_SEQPACKET).then_some(credentials),
+        );
     }
     let flags = if kind & sock::SOCK_NONBLOCK != 0 {
         open_flags::O_NONBLOCK
@@ -2895,7 +2999,7 @@ pub(super) fn socketpair(
     )
 }
 
-fn datagram_pair(kind: u64) -> Result<[i32; 2], i64> {
+fn datagram_pair(kind: u64, peer_cred: Option<UCred>) -> Result<[i32; 2], i64> {
     with_root(|ns| {
         let first = ns.allocate_fd(0)?;
         let second = ns.allocate_fd(first + 1)?;
@@ -2908,6 +3012,8 @@ fn datagram_pair(kind: u64) -> Result<[i32; 2], i64> {
             ns.install(
                 fd,
                 File::Datagram(DatagramSocket {
+                    seqpacket: peer_cred.is_some(),
+                    peer_cred,
                     shutdown: 0,
                     peer: Some(peer),
                     bound: None,
@@ -3061,7 +3167,7 @@ pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
             ns.write(fd, bytes)
         }
         Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
-        Ok(File::Datagram(socket)) => ns.send_paired_datagram(socket.peer, socket.shutdown, bytes),
+        Ok(File::Datagram(_)) => ns.send_paired_packet(fd, bytes, Vec::new()),
         Ok(_) => Err(-errno::ENOTSOCK),
         Err(error) => Err(error),
     })

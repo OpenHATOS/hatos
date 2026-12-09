@@ -2770,7 +2770,7 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
     };
     let capacity = (control_length.saturating_sub(size_of::<CMsgHdr>()) / 4).min(MAX_RIGHTS);
     let mut bytes = alloc::vec![0; length];
-    let (count, received, truncated) = super::fs::recvmsg(
+    let (count, received, message_flags) = super::fs::recvmsg(
         fd,
         &mut bytes,
         capacity,
@@ -2817,7 +2817,7 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
         header
             .add(core::mem::offset_of!(MsgHdr, msg_flags))
             .cast::<i32>()
-            .write_unaligned(if truncated { 8 } else { 0 });
+            .write_unaligned(message_flags);
     }
     i64::try_from(count).map_err(|_| -errno::EOVERFLOW)
 }

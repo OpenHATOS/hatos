@@ -151,7 +151,7 @@ extern "C" fn main(
     if !test_pty() {
         return 10;
     }
-    if !test_datagram() || !test_datagram_pair() || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
+    if !test_datagram() || !test_datagram_pair(2) || !test_datagram_pair(5) || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
         return 12;
     }
     if !test_directory() {
@@ -379,7 +379,7 @@ fn test_blocking_datagram() -> bool {
 fn test_socket_shutdown() -> bool {
     // SAFETY: The descriptor array and byte buffer match the Linux socket ABI.
     unsafe {
-        for kind in [1, 2] {
+        for kind in [1, 2, 5] {
             let mut fds = [-1_i32; 2];
             let mut byte = 0_u8;
             if syscall(53, 1_i32, kind | 0x800, 0_i32, fds.as_mut_ptr()) != 0 {
@@ -395,7 +395,7 @@ fn test_socket_shutdown() -> bool {
                 || write(b, b"y".as_ptr(), 1) != 1
                 || read(a, &raw mut byte, 1) != 1
                 || byte != b'y'
-                || (kind == 1 && read(b, &raw mut byte, 1) != 0)
+                || (kind != 2 && read(b, &raw mut byte, 1) != 0)
                 || close(a) != 0
                 || close(b) != 0
             {
@@ -406,12 +406,12 @@ fn test_socket_shutdown() -> bool {
     true
 }
 
-fn test_datagram_pair() -> bool {
+fn test_datagram_pair(kind: i32) -> bool {
     let mut fds = [-1_i32; 2];
     let mut buffer = [0_u8; 8];
     // SAFETY: The descriptor array and message buffers cover each syscall's requested length.
     unsafe {
-        if syscall(53, 1_i32, 0x80802_i32, 0_i32, fds.as_mut_ptr()) != 0 {
+        if syscall(53, 1_i32, 0x80800_i32 | kind, 0_i32, fds.as_mut_ptr()) != 0 {
             return false;
         }
         let [left, right] = fds;
@@ -429,7 +429,7 @@ fn test_datagram_pair() -> bool {
             && &buffer[..5] == b"reply"
             && close(right) == 0
             && write(left, b"x".as_ptr(), 1) == -1
-            && *__errno_location() == 111
+            && *__errno_location() == if kind == 5 { 32 } else { 111 }
             && close(left) == 0
     }
 }
@@ -1849,7 +1849,7 @@ fn test_socket_messages() -> bool {
     // positioned write reads four bytes from static memory.
     unsafe {
         let regular = open(c"/exec-child".as_ptr(), 0);
-        if !test_socket_file(regular) {
+        if !test_socket_file(regular, 1) || !test_socket_file(open(c"/exec-child".as_ptr(), 0), 5) {
             return false;
         }
         let anonymous = syscall(319, c"wayland-transfer".as_ptr(), 2_u64) as i32;
@@ -1857,11 +1857,11 @@ fn test_socket_messages() -> bool {
             && syscall(1, anonymous, b"\x7fELF".as_ptr(), 4_usize) == 4
             && syscall(8, anonymous, 0_u64, 0_u64) == 0
             && syscall(72, anonymous, 1033_u64, 15_u64) == 0
-            && test_socket_file(anonymous)
+            && test_socket_file(anonymous, 1)
     }
 }
 
-fn test_socket_file(fd: i32) -> bool {
+fn test_socket_file(fd: i32, kind: i32) -> bool {
     let mut pair = [-1_i32; 2];
     let outgoing = [b"a".as_ptr().addr(), 1, b"b".as_ptr().addr(), 1];
     let mut incoming = [0_u8; 2];
@@ -1869,7 +1869,7 @@ fn test_socket_file(fd: i32) -> bool {
     let mut received = [0_i32; 6];
     // SAFETY: These arrays match x86-64 msghdr, iovec and ancillary layouts.
     unsafe {
-        if fd < 0 || syscall(53, 1_u64, 1_u64, 0_u64, pair.as_mut_ptr()) != 0 {
+        if fd < 0 || syscall(53, 1_u64, kind, 0_u64, pair.as_mut_ptr()) != 0 {
             return false;
         }
         let rights = [20_i32, 0, 1, 1, fd, 0];
