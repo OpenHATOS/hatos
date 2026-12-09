@@ -208,6 +208,7 @@ struct VchiqState {
     rx_messages: VecDeque<(u16, Vec<u8>)>,
     rx_bytes: usize,
     open_ports: Vec<u16>,
+    closing_ports: Vec<u16>,
     /// Counters for `/proc/vchiq`.
     tx_msgs: u64,
     rx_msgs: u64,
@@ -235,6 +236,7 @@ impl VchiqState {
             rx_messages: VecDeque::new(),
             rx_bytes: 0,
             open_ports: Vec::new(),
+            closing_ports: Vec::new(),
             tx_msgs: 0,
             rx_msgs: 0,
             bulk_tx_count: 0,
@@ -374,6 +376,19 @@ impl VchiqState {
         Ok(())
     }
 
+    fn mark_closing(&mut self, port: u16) {
+        if !self.closing_ports.contains(&port) {
+            if self.closing_ports.len() >= 64 {
+                self.closing_ports.remove(0);
+            }
+            self.closing_ports.push(port);
+        }
+    }
+
+    fn clear_closing(&mut self, port: u16) {
+        self.closing_ports.retain(|&p| p != port);
+    }
+
     fn close_rx_port(&mut self, dst: u16) {
         self.open.close(dst);
         self.open_ports.retain(|port| *port != dst);
@@ -474,6 +489,7 @@ impl VchiqState {
                     }
                 }
                 MSG_CLOSE => {
+                    self.clear_closing(dst);
                     self.close_rx_port(dst);
                 }
                 MSG_DATA => {
@@ -728,11 +744,15 @@ pub fn open_service(
         let VchiqState {
             open,
             next_local_port,
+            open_ports,
+            closing_ports,
             ..
         } = &mut *st;
         let (port, token) = open
-            .reserve_next(next_local_port)
-            .ok_or("vchiq open already pending")?;
+            .reserve_next_free(next_local_port, |p| {
+                open_ports.contains(&p) || closing_ports.contains(&p)
+            })
+            .ok_or("vchiq open already pending or ports exhausted")?;
         (port, token)
     };
 
@@ -780,18 +800,37 @@ pub fn open_service(
     let mut st = VCHIQ.lock();
     if st.open.release(token) {
         st.close_rx_port(local_port);
+        st.mark_closing(local_port);
     }
+    drop(st);
+    let _ = send_msg_blocking(make_msg(MSG_CLOSE, local_port, 0), &[], 200);
     Err("vchiq OPENACK timeout")
 }
 
 /// Close a service and discard any queued messages for it.
 pub fn close_service(svc: ServiceHandle) -> Result<(), &'static str> {
-    VCHIQ.lock().close_rx_port(svc.local_port);
+    {
+        let mut st = VCHIQ.lock();
+        st.close_rx_port(svc.local_port);
+        st.mark_closing(svc.local_port);
+    }
     send_msg_blocking(
         make_msg(MSG_CLOSE, svc.local_port, svc.remote_port),
         &[],
         2000,
-    )
+    )?;
+    let start = now_ms();
+    while now_ms().saturating_sub(start) < 100 {
+        {
+            let mut st = VCHIQ.lock();
+            let _ = st.poll_rx();
+            if !st.closing_ports.contains(&svc.local_port) {
+                break;
+            }
+        }
+        delay_poll_step();
+    }
+    Ok(())
 }
 
 /// Queue a `VCHIQ_MSG_DATA` message on an open service.
