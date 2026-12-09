@@ -44,6 +44,7 @@ def send_test_input(path, events):
 
 
 def main():
+    virtio_gpu = os.environ.get("HATOS_X86_SMOKE_VIRTIO_GPU") == "1"
     BUILD.mkdir(parents=True, exist_ok=True)
     results = Path(tempfile.mkdtemp(prefix="run-", dir=BUILD))
     with (tempfile.TemporaryDirectory(dir=results) as tmp,
@@ -95,6 +96,8 @@ def main():
             "-drive", f"if=none,id=efi,format=raw,file={qemu_path(disk)}",
             "-device", "ide-hd,drive=efi,bootindex=0",
         ]
+        if virtio_gpu:
+            args.extend(("-vga", "virtio"))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
@@ -116,7 +119,8 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
-                        if ("serial tty: PASS" in log
+                        if ((not virtio_gpu or "PCI: VirtIO GPU transport" in log)
+                                and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")

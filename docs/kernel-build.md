@@ -86,6 +86,9 @@ window for the executable, anonymous memory, heap, and stack. The first
 512 MiB heap in the low 4 GiB for process images and other kernel allocations.
 The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
+Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
+VirtIO GPU PCI discovery and transport capabilities on the QEMU root bus. The VM still uses OVMF GOP
+for its framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
 read directly into their reserved process backing pages. The x86 VM reuses
