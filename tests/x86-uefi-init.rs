@@ -240,7 +240,7 @@ extern "C" fn main(
             return 33;
         }
     }
-    if !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
+    if !test_recvmsg_edge() || !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
         return 34;
     }
     if !test_positioned_file_io() || !test_renameat() || !test_sigbus_disposition() {
@@ -1893,6 +1893,36 @@ fn test_grandchild() -> bool {
             && status == 41 << 8
             && syscall(61, -1_i32, &raw mut status, 1_u64, 0_u64) == -1
             && *__errno_location() == 10
+    }
+}
+
+fn test_recvmsg_edge() -> bool {
+    let mut pair = [-1_i32; 2];
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x8000_0001_u32.to_le_bytes());
+    let mut byte = 0_u8;
+    let vector = [(&raw mut byte).addr(), 1];
+    let mut message = [0_usize, 0, vector.as_ptr().addr(), 1, 0, 0, 0];
+    // SAFETY: The buffers match Linux's msghdr, iovec, and packed epoll_event.
+    unsafe {
+        if syscall(53, 1_i32, 0x801_i32, 0_i32, pair.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [sender, reader] = pair;
+        let epoll = syscall(291, 0_i32);
+        if epoll < 0 || syscall(233, epoll, 1_i32, reader, event.as_ptr()) != 0 {
+            return false;
+        }
+        for value in [b'a', b'b'] {
+            if write(sender, &raw const value, 1) != 1
+                || syscall(232, epoll, event.as_mut_ptr(), 1_i32, 0_i32) != 1
+                || syscall(47, reader, message.as_mut_ptr(), 0_i32) != 1
+                || byte != value
+            {
+                return false;
+            }
+        }
+        close(sender) == 0 && close(reader) == 0 && syscall(3, epoll) == 0
     }
 }
 

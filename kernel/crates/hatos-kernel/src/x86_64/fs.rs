@@ -2931,16 +2931,20 @@ pub(super) fn recvmsg(
     close_on_exec: bool,
 ) -> Result<(usize, Vec<i32>, i32), i64> {
     with_root(|ns| {
-        if matches!(ns.file(fd)?, File::Datagram(socket) if socket.seqpacket) {
-            let packet = ns.receive_packet(fd, output, capacity, close_on_exec)?;
-            return Ok((packet.count, packet.descriptors, packet.flags));
-        }
-        if !matches!(ns.file(fd)?, File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR)
-        {
-            return Err(-errno::ENOTSOCK);
-        }
-        ns.receive_stream(fd, output, capacity, close_on_exec)
-            .map(|(count, files, truncated)| (count, files, i32::from(truncated) * 8))
+        let result = match ns.file(fd)? {
+            File::Datagram(socket) if socket.seqpacket => {
+                let packet = ns.receive_packet(fd, output, capacity, close_on_exec)?;
+                (packet.count, packet.descriptors, packet.flags)
+            }
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                let (count, files, truncated) =
+                    ns.receive_stream(fd, output, capacity, close_on_exec)?;
+                (count, files, i32::from(truncated) * 8)
+            }
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        ns.clear_drained_edges(fd);
+        Ok(result)
     })
 }
 
@@ -2976,13 +2980,19 @@ pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
 }
 
 pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
-    with_root(|ns| match ns.file(fd) {
-        Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
-            ns.read(fd, bytes).map(|count| (count, None))
-        }
-        _ => ns
-            .receive_packet(fd, bytes, 0, false)
-            .map(|packet| (packet.count, packet.sender)),
+    with_root(|ns| {
+        let result = match ns.file(fd) {
+            Ok(File::Stream { flags, .. })
+                if flags & open_flags::O_ACCMODE == open_flags::O_RDWR =>
+            {
+                ns.read(fd, bytes).map(|count| (count, None))
+            }
+            _ => ns
+                .receive_packet(fd, bytes, 0, false)
+                .map(|packet| (packet.count, packet.sender)),
+        }?;
+        ns.clear_drained_edges(fd);
+        Ok(result)
     })
 }
 
