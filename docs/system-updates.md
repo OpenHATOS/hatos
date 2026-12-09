@@ -177,6 +177,11 @@ digests and the original hashes of the two confirmed A partitions. The
 guest then armed B. The bootstrap recorded trial consumption before
 selecting B and selected A on its next run without confirmation.
 
+In a separate QEMU run with the guest watchdog simulated, the staged B
+root booted read-only. Confirmation persisted B and disarmed the watchdog.
+An explicit rollback then restored A and kept generation 1 as the minimum
+accepted release generation. The bootstrap selected firmware bank A.
+
 In the interrupted run, the guest stopped after writing the signed FAT
 bank and before saving the final staging state. Readback found the original
 confirmed bank and root intact and no staged trial. The guest then booted
