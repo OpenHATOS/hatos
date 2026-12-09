@@ -36,16 +36,18 @@ pub struct PtyPair {
 
 impl PtyPair {
     /// Create a locked pair with its master open.
-    #[must_use]
-    pub fn new(index: u32) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns `-ENOMEM` if either ring cannot be allocated.
+    pub fn try_new(index: u32) -> Result<Self, i64> {
+        Ok(Self {
             index,
             locked: true,
             master_open: true,
             slave_opens: 0,
             slave_ever_opened: false,
-            master_to_slave: RingBuf::new(PTY_BUF_CAP),
-            slave_to_master: RingBuf::new(PTY_BUF_CAP),
+            master_to_slave: RingBuf::try_new(PTY_BUF_CAP).map_err(|_| -errno::ENOMEM)?,
+            slave_to_master: RingBuf::try_new(PTY_BUF_CAP).map_err(|_| -errno::ENOMEM)?,
             eof_pending: 0,
             termios: Termios::default(),
             winsize: WinSize {
@@ -56,14 +58,13 @@ impl PtyPair {
             },
             fg_pgrp: 0,
             line_buf: Vec::new(),
-        }
+        })
     }
 
     /// Write bytes from the PTY master (SSH/emulator input) toward the slave process.
     ///
     /// # Errors
-    /// Returns `-EIO` after the last previously opened slave closes or
-    /// `-ENOSPC` if line buffer allocation fails.
+    /// Returns `-EIO` after the last slave closes, or an allocation error.
     pub fn master_write(&mut self, src: &[u8]) -> Result<usize, i64> {
         if self.slave_ever_opened && self.slave_opens == 0 {
             return Err(-errno::EIO);
@@ -81,14 +82,18 @@ impl PtyPair {
                     if self.line_buf.is_empty() {
                         self.eof_pending += 1;
                     } else {
-                        let _ = self.master_to_slave.write(&self.line_buf);
+                        self.master_to_slave
+                            .try_write(&self.line_buf)
+                            .map_err(|_| -errno::ENOMEM)?;
                         self.line_buf.clear();
                     }
                     continue;
                 }
                 if b == erase_ch || b == 0x08 {
                     if self.line_buf.pop().is_some() && echo {
-                        let _ = self.slave_to_master.write(b"\x08 \x08");
+                        self.slave_to_master
+                            .try_write(b"\x08 \x08")
+                            .map_err(|_| -errno::ENOMEM)?;
                     }
                     continue;
                 }
@@ -99,41 +104,49 @@ impl PtyPair {
                 self.line_buf.push(b);
                 if echo {
                     if b == b'\n' {
-                        self.echo_output(b"\n");
+                        self.echo_output(b"\n")?;
                     } else {
-                        self.echo_output(&[b]);
+                        self.echo_output(&[b])?;
                     }
                 }
                 if b == b'\n' {
-                    let _ = self.master_to_slave.write(&self.line_buf);
+                    self.master_to_slave
+                        .try_write(&self.line_buf)
+                        .map_err(|_| -errno::ENOMEM)?;
                     self.line_buf.clear();
                 }
             } else {
-                let _ = self.master_to_slave.write(&[b]);
+                self.master_to_slave
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
                 if echo {
-                    self.echo_output(&[b]);
+                    self.echo_output(&[b])?;
                 }
             }
         }
         Ok(src.len())
     }
 
-    fn echo_output(&mut self, data: &[u8]) {
+    fn echo_output(&mut self, data: &[u8]) -> Result<(), i64> {
         let onlcr = (self.termios.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR);
         for &b in data {
             if onlcr && b == b'\n' {
-                let _ = self.slave_to_master.write(b"\r\n");
+                self.slave_to_master
+                    .try_write(b"\r\n")
+                    .map_err(|_| -errno::ENOMEM)?;
             } else {
-                let _ = self.slave_to_master.write(&[b]);
+                self.slave_to_master
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
             }
         }
+        Ok(())
     }
 
     /// Non-blocking read from the PTY master (output written by the slave).
     ///
     /// # Errors
-    /// Returns `-EAGAIN` when no output is ready or `-EIO` after the last
-    /// previously opened slave closes and buffered output is drained.
+    /// Returns `-EAGAIN` when no output is ready or `-EIO` after the last slave closes.
     pub fn master_read(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
         if !self.slave_to_master.is_empty() {
             return Ok(self.slave_to_master.read(dst));
@@ -148,8 +161,7 @@ impl PtyPair {
     /// Write bytes from the PTY slave process toward the master.
     ///
     /// # Errors
-    /// Returns `-EIO` if the master is closed or `-EAGAIN` if the output
-    /// buffer has no room for the next byte.
+    /// Returns `-EIO` if the master is closed, `-EAGAIN` if the buffer is full, or `-ENOMEM` on allocation failure.
     pub fn slave_write(&mut self, src: &[u8]) -> Result<usize, i64> {
         if !self.master_open {
             return Err(-errno::EIO);
@@ -159,7 +171,10 @@ impl PtyPair {
         }
         let onlcr = (self.termios.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR);
         if !onlcr {
-            let n = self.slave_to_master.write(src);
+            let n = self
+                .slave_to_master
+                .try_write(src)
+                .map_err(|_| -errno::ENOMEM)?;
             return if n == 0 && !src.is_empty() {
                 Err(-errno::EAGAIN)
             } else {
@@ -172,12 +187,16 @@ impl PtyPair {
                 if self.slave_to_master.free_space() < 2 {
                     break;
                 }
-                let _ = self.slave_to_master.write(b"\r\n");
+                self.slave_to_master
+                    .try_write(b"\r\n")
+                    .map_err(|_| -errno::ENOMEM)?;
             } else {
                 if self.slave_to_master.free_space() < 1 {
                     break;
                 }
-                let _ = self.slave_to_master.write(&[b]);
+                self.slave_to_master
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
             }
             written += 1;
         }
@@ -191,7 +210,7 @@ impl PtyPair {
     /// Non-blocking read from the PTY slave (input written by the master).
     ///
     /// # Errors
-    /// Returns `-EAGAIN` when no input or end-of-file indication is ready.
+    /// Returns `-EAGAIN` when the master is open and no input is ready.
     pub fn slave_read(&mut self, dst: &mut [u8]) -> Result<usize, i64> {
         if !self.master_to_slave.is_empty() {
             return Ok(self.master_to_slave.read(dst));

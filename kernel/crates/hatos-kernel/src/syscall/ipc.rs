@@ -824,45 +824,73 @@ pub fn sys_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
         msg.msg_namelen = 16;
     }
 
-    if !rx_fds.is_empty() && msg.msg_control != 0 {
+    if rx_fds.is_empty() {
+        msg.msg_controllen = 0;
+        msg.msg_flags = 0;
+        if let Err(err) = uaccess::write_pod(msg_va, &msg) {
+            return err;
+        }
+    } else {
+        let total_rx_fds = rx_fds.len();
+        let max_fds_in_buf = if msg.msg_control == 0 || msg.msg_controllen < 16 {
+            0
+        } else {
+            usize::try_from((msg.msg_controllen - 16) / 4).unwrap_or(0)
+        };
         let Some(fds) = sched::current_fds() else {
             return -errno::EBADF;
         };
-        let installed: Vec<i32> = {
+        let nofile = sched::current_rlimit(rlimit::RLIMIT_NOFILE).rlim_cur;
+        let mut installed = Vec::new();
+        {
             let mut table = fds.lock();
-            rx_fds
-                .into_iter()
-                .map(|f| table.insert_from(0, f, cmsg_cloexec))
-                .collect()
-        };
-        let payload_len = 16 + installed.len() * 4;
-        let space = payload_len.next_multiple_of(8);
-        let mut ctrl = vec![0u8; space];
-        let hdr = CMsgHdr {
-            cmsg_len: payload_len as u64,
-            cmsg_level: 1, // SOL_SOCKET
-            cmsg_type: sock::SCM_RIGHTS,
-        };
-        ctrl[0..8].copy_from_slice(&hdr.cmsg_len.to_le_bytes());
-        ctrl[8..12].copy_from_slice(&hdr.cmsg_level.to_le_bytes());
-        ctrl[12..16].copy_from_slice(&hdr.cmsg_type.to_le_bytes());
-        for (idx, fd_num) in installed.iter().enumerate() {
-            let pos = 16 + idx * 4;
-            ctrl[pos..pos + 4].copy_from_slice(&fd_num.to_le_bytes());
+            for f in rx_fds.into_iter().take(max_fds_in_buf) {
+                if let Some(fd_num) = table.try_insert_from(0, nofile, f, cmsg_cloexec) {
+                    installed.push(fd_num);
+                } else {
+                    break;
+                }
+            }
         }
-        let write_len = ctrl
-            .len()
-            .min(usize::try_from(msg.msg_controllen).unwrap_or(0));
-        if let Err(err) = uaccess::copy_to_user(msg.msg_control, &ctrl[..write_len]) {
+        let ctrunc = installed.len() < total_rx_fds;
+        if installed.is_empty() {
+            msg.msg_controllen = 0;
+        } else {
+            let payload_len = 16 + installed.len() * 4;
+            let space = payload_len.next_multiple_of(8);
+            let mut ctrl = vec![0u8; space];
+            let hdr = CMsgHdr {
+                cmsg_len: payload_len as u64,
+                cmsg_level: 1, // SOL_SOCKET
+                cmsg_type: sock::SCM_RIGHTS,
+            };
+            ctrl[0..8].copy_from_slice(&hdr.cmsg_len.to_le_bytes());
+            ctrl[8..12].copy_from_slice(&hdr.cmsg_level.to_le_bytes());
+            ctrl[12..16].copy_from_slice(&hdr.cmsg_type.to_le_bytes());
+            for (idx, fd_num) in installed.iter().enumerate() {
+                let pos = 16 + idx * 4;
+                ctrl[pos..pos + 4].copy_from_slice(&fd_num.to_le_bytes());
+            }
+            let write_len = ctrl
+                .len()
+                .min(usize::try_from(msg.msg_controllen).unwrap_or(0));
+            if let Err(err) = uaccess::copy_to_user(msg.msg_control, &ctrl[..write_len]) {
+                let mut table = fds.lock();
+                for fd_num in installed {
+                    let _ = table.close(fd_num);
+                }
+                return err;
+            }
+            msg.msg_controllen = write_len as u64;
+        }
+        msg.msg_flags = if ctrunc { sock::MSG_CTRUNC } else { 0 };
+        if let Err(err) = uaccess::write_pod(msg_va, &msg) {
+            let mut table = fds.lock();
+            for fd_num in installed {
+                let _ = table.close(fd_num);
+            }
             return err;
         }
-        msg.msg_controllen = write_len as u64;
-    } else {
-        msg.msg_controllen = 0;
-    }
-    msg.msg_flags = 0;
-    if let Err(err) = uaccess::write_pod(msg_va, &msg) {
-        return err;
     }
     i64::try_from(n).unwrap_or(i64::MAX)
 }

@@ -358,8 +358,10 @@ include:
   `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
   retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
-  and canonical input lines to 4096 bytes (excess input is discarded). `openat`
-  observes the reported 1024 descriptor soft limit. `pselect6` enforces
+  and canonical input lines to 4096 bytes (excess input is discarded), with fallible
+  ring allocation returning `ENOMEM`. `openat`, `dup`/`dup3`/`F_DUPFD*`, `pipe2`,
+  `socket`/`socketpair`, and `SCM_RIGHTS` receive (`recvmsg`, setting `MSG_CTRUNC`
+  on truncation) all enforce `RLIMIT_NOFILE`. `pselect6` enforces
   `0 <= nfds <= FD_SETSIZE` (1024, matching `RLIMIT_NOFILE`) and returns `EINVAL`
   above 1024. Upstream Linux instead clamps `nfds` to the process's open
   descriptor table (`max_fds`). No current HATOS file object emits `POLLPRI`

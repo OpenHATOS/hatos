@@ -18,15 +18,18 @@ static PTY_TABLE: IrqSpinLock<PtyRegistry> = IrqSpinLock::new(PtyRegistry {
 /// Allocate a new Unix98 PTY pair when opening `/dev/ptmx`.
 ///
 /// # Errors
-/// Returns `-ENOSPC` when the PTY quota is exhausted.
+/// Returns `-ENOSPC` when the PTY quota is exhausted, or `-ENOMEM` on ring allocation failure.
 pub fn alloc_pty() -> Result<Arc<IrqSpinLock<PtyPair>>, i64> {
     let mut table = PTY_TABLE.lock();
     if table.pairs.len() >= PTY_COUNT_MAX {
         return Err(-errno::ENOSPC);
     }
-    let idx = table.next_index;
-    table.next_index = table.next_index.wrapping_add(1);
-    let pair = Arc::new(IrqSpinLock::new(PtyPair::new(idx)));
+    let mut idx = table.next_index;
+    while table.pairs.contains_key(&idx) {
+        idx = idx.wrapping_add(1);
+    }
+    let pair = Arc::new(IrqSpinLock::new(PtyPair::try_new(idx)?));
+    table.next_index = idx.wrapping_add(1);
     table.pairs.insert(idx, pair.clone());
     Ok(pair)
 }

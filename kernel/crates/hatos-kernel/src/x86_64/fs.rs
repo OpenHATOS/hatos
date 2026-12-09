@@ -879,6 +879,7 @@ impl Namespace {
         }
         let index = self.next_pty;
         let next = index.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let pair = PtyPair::try_new(index)?;
         let volume = self.volumes.get_mut(&pts).ok_or(-errno::ENODEV)?;
         volume.create_char_dev(
             &alloc::format!("/{index}"),
@@ -886,7 +887,7 @@ impl Namespace {
             136 + index / 256,
             index % 256,
         )?;
-        self.ptys.insert(index, PtyPair::new(index));
+        self.ptys.insert(index, pair);
         self.next_pty = next;
         Ok(File::Terminal {
             index,
