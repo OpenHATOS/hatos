@@ -102,10 +102,27 @@ impl VchiqOpen {
     }
     /// Reserve the current local port and advance the cursor only on success.
     pub fn reserve_next(&mut self, cursor: &mut u16) -> Option<(u16, u64)> {
-        let port = *cursor;
-        let token = self.reserve(port)?;
-        *cursor = cursor.wrapping_add(1).max(1);
-        Some((port, token))
+        self.reserve_next_free(cursor, |_| false)
+    }
+
+    /// Reserve the next non-busy local port starting at `cursor`, wrapping `u16::MAX -> 1`.
+    pub fn reserve_next_free<F>(&mut self, cursor: &mut u16, mut is_busy: F) -> Option<(u16, u64)>
+    where
+        F: FnMut(u16) -> bool,
+    {
+        if self.pending.is_some() {
+            return None;
+        }
+        let mut port = (*cursor).max(1);
+        for _ in 0..u16::MAX {
+            if !is_busy(port) {
+                let token = self.reserve(port)?;
+                *cursor = port.wrapping_add(1).max(1);
+                return Some((port, token));
+            }
+            port = port.wrapping_add(1).max(1);
+        }
+        None
     }
     pub fn ack(&mut self, port: u16, remote: u16, version: i16) -> bool {
         if let Some((_, p, ack, closed)) = &mut self.pending
@@ -534,5 +551,26 @@ mod rx_budget_tests {
         assert!(!vchiq_rx_admit(true, 128, 0, 0));
         assert!(!vchiq_rx_admit(true, 0, 256 * 1024, 1));
         assert!(!vchiq_rx_admit(true, 0, usize::MAX, 1));
+    }
+
+    #[test]
+    fn open_tracker_skips_busy_ports_and_wraps_without_zero() {
+        let mut tracker = super::VchiqOpen::new();
+        let mut cursor = u16::MAX - 1;
+        let (p1, t1) = tracker
+            .reserve_next_free(&mut cursor, |p| p == u16::MAX - 1)
+            .expect("first free port");
+        assert_eq!(p1, u16::MAX);
+        assert_eq!(cursor, 1);
+        assert!(tracker.release(t1));
+
+        let (p2, t2) = tracker
+            .reserve_next_free(&mut cursor, |p| p == 1)
+            .expect("second free port");
+        assert_eq!(p2, 2);
+        assert_eq!(cursor, 3);
+        assert!(tracker.release(t2));
+
+        assert!(tracker.reserve_next_free(&mut cursor, |_| true).is_none());
     }
 }

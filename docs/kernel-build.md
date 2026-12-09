@@ -903,4 +903,7 @@ or signature verification; CRC32 detects accidental upload corruption only. Do
 not install it on deployed or untrusted devices. Uploads are limited to the
 validated RAM ranges below 0x3c000000 and cannot overwrite the relocated loader.
 
-The camera probe retires its local VCHIQ service registration on close. Peer CLOSE is best-effort; a failed send is logged and firmware may retain the service.
+The camera probe retires its local VCHIQ service registration on close,
+quarantines closing or timed-out local ports until peer `MSG_CLOSE`
+acknowledgement (waiting briefly on close), and skips busy/closing ports when
+allocating local VCHIQ port numbers across wraparound.
