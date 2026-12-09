@@ -33,15 +33,15 @@ pub struct PtyPair {
 }
 
 impl PtyPair {
-    fn new(index: u32) -> Self {
-        Self {
+    fn try_new(index: u32) -> Result<Self, i64> {
+        Ok(Self {
             index,
             locked: true,
             master_open: true,
             slave_opens: 0,
             slave_ever_opened: false,
-            master_to_slave: RingBuf::new(PTY_BUF_CAP),
-            slave_to_master: RingBuf::new(PTY_BUF_CAP),
+            master_to_slave: RingBuf::try_new(PTY_BUF_CAP).map_err(|_| -errno::ENOMEM)?,
+            slave_to_master: RingBuf::try_new(PTY_BUF_CAP).map_err(|_| -errno::ENOMEM)?,
             eof_pending: 0,
             termios: Termios::default(),
             winsize: WinSize {
@@ -52,7 +52,7 @@ impl PtyPair {
             },
             fg_pgrp: 0,
             line_buf: Vec::new(),
-        }
+        })
     }
 
     /// Write bytes from the PTY master (SSH/emulator input) toward the slave process.
@@ -73,14 +73,18 @@ impl PtyPair {
                     if self.line_buf.is_empty() {
                         self.eof_pending += 1;
                     } else {
-                        let _ = self.master_to_slave.write(&self.line_buf);
+                        self.master_to_slave
+                            .try_write(&self.line_buf)
+                            .map_err(|_| -errno::ENOMEM)?;
                         self.line_buf.clear();
                     }
                     continue;
                 }
                 if b == erase_ch || b == 0x08 {
                     if self.line_buf.pop().is_some() && echo {
-                        let _ = self.slave_to_master.write(b"\x08 \x08");
+                        self.slave_to_master
+                            .try_write(b"\x08 \x08")
+                            .map_err(|_| -errno::ENOMEM)?;
                     }
                     continue;
                 }
@@ -93,34 +97,43 @@ impl PtyPair {
                 self.line_buf.push(b);
                 if echo {
                     if b == b'\n' {
-                        self.echo_output(b"\n");
+                        self.echo_output(b"\n")?;
                     } else {
-                        self.echo_output(&[b]);
+                        self.echo_output(&[b])?;
                     }
                 }
                 if b == b'\n' {
-                    let _ = self.master_to_slave.write(&self.line_buf);
+                    self.master_to_slave
+                        .try_write(&self.line_buf)
+                        .map_err(|_| -errno::ENOMEM)?;
                     self.line_buf.clear();
                 }
             } else {
-                let _ = self.master_to_slave.write(&[b]);
+                self.master_to_slave
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
                 if echo {
-                    self.echo_output(&[b]);
+                    self.echo_output(&[b])?;
                 }
             }
         }
         Ok(src.len())
     }
 
-    fn echo_output(&mut self, data: &[u8]) {
+    fn echo_output(&mut self, data: &[u8]) -> Result<(), i64> {
         let onlcr = (self.termios.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR);
         for &b in data {
             if onlcr && b == b'\n' {
-                let _ = self.slave_to_master.write(b"\r\n");
+                self.slave_to_master
+                    .try_write(b"\r\n")
+                    .map_err(|_| -errno::ENOMEM)?;
             } else {
-                let _ = self.slave_to_master.write(&[b]);
+                self.slave_to_master
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
             }
         }
+        Ok(())
     }
 
     /// Non-blocking read from the PTY master (output written by the slave).
@@ -145,7 +158,10 @@ impl PtyPair {
         }
         let onlcr = (self.termios.c_oflag & (OPOST | ONLCR)) == (OPOST | ONLCR);
         if !onlcr {
-            let n = self.slave_to_master.write(src);
+            let n = self
+                .slave_to_master
+                .try_write(src)
+                .map_err(|_| -errno::ENOMEM)?;
             return if n == 0 && !src.is_empty() {
                 Err(-errno::EAGAIN)
             } else {
@@ -158,12 +174,16 @@ impl PtyPair {
                 if self.slave_to_master.free_space() < 2 {
                     break;
                 }
-                let _ = self.slave_to_master.write(b"\r\n");
+                self.slave_to_master
+                    .try_write(b"\r\n")
+                    .map_err(|_| -errno::ENOMEM)?;
             } else {
                 if self.slave_to_master.free_space() < 1 {
                     break;
                 }
-                let _ = self.slave_to_master.write(&[b]);
+                self.slave_to_master
+                    .try_write(&[b])
+                    .map_err(|_| -errno::ENOMEM)?;
             }
             written += 1;
         }
@@ -240,15 +260,18 @@ static PTY_TABLE: IrqSpinLock<PtyRegistry> = IrqSpinLock::new(PtyRegistry {
 /// Allocate a new Unix98 PTY pair when opening `/dev/ptmx`.
 ///
 /// # Errors
-/// Returns `-ENOSPC` when the PTY quota is exhausted.
+/// Returns `-ENOSPC` when the PTY quota is exhausted, or `-ENOMEM` on ring allocation failure.
 pub fn alloc_pty() -> Result<Arc<IrqSpinLock<PtyPair>>, i64> {
     let mut table = PTY_TABLE.lock();
     if table.pairs.len() >= PTY_COUNT_MAX {
         return Err(-errno::ENOSPC);
     }
-    let idx = table.next_index;
-    table.next_index = table.next_index.wrapping_add(1);
-    let pair = Arc::new(IrqSpinLock::new(PtyPair::new(idx)));
+    let mut idx = table.next_index;
+    while table.pairs.contains_key(&idx) {
+        idx = idx.wrapping_add(1);
+    }
+    let pair = Arc::new(IrqSpinLock::new(PtyPair::try_new(idx)?));
+    table.next_index = idx.wrapping_add(1);
     table.pairs.insert(idx, pair.clone());
     Ok(pair)
 }
