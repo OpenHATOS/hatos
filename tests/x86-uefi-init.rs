@@ -214,7 +214,7 @@ extern "C" fn main(
     if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
         return 29;
     }
-    if !test_random() || !test_threads() {
+    if !test_random() || !test_threads() || !test_spawn_with_threads() {
         return 30;
     }
     if !test_private_file_mapping() {
@@ -1462,6 +1462,65 @@ fn test_threads() -> bool {
             && byte == b'x'
             && close(pipe[0]) == 0
             && close(pipe[1]) == 0
+    }
+}
+
+extern "C" fn parked_thread(gate: *mut u8) -> *mut u8 {
+    // SAFETY: The fixture joins every started thread before releasing the gate storage.
+    let gate = unsafe { &*gate.cast::<AtomicI32>() };
+    while gate.load(Ordering::Acquire) == 0 {
+        // SAFETY: gate is a live, aligned futex word.
+        unsafe { syscall(202, gate.as_ptr(), 128_u64, 0_u64, 0_u64, 0_u64, 0_u64) };
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn trivial_child(_: *mut u8) -> i32 {
+    17
+}
+
+fn test_spawn_with_threads() -> bool {
+    let mut gate = AtomicI32::new(0);
+    let mut threads = [0_usize; 16];
+    let mut stack = [0_u8; 8192];
+    let mut started = 0;
+    // SAFETY: Thread storage, child stack and futex live through all joins and waits.
+    unsafe {
+        for thread in &mut threads {
+            if pthread_create(thread, ptr::null(), parked_thread, (&raw mut gate).cast()) != 0 {
+                break;
+            }
+            started += 1;
+        }
+        let pid = if started == threads.len() {
+            clone(
+                trivial_child,
+                stack.as_mut_ptr().add(stack.len()),
+                0x4111,
+                ptr::null_mut(),
+            )
+        } else {
+            -1
+        };
+        let mut status = 0_i32;
+        let passed = pid > 1
+            && syscall(61, pid, &raw mut status, 0_u64, 0_u64) == i64::from(pid)
+            && status == 17 << 8;
+        gate.store(1, Ordering::Release);
+        syscall(
+            202,
+            gate.as_ptr(),
+            129_u64,
+            u64::from(u32::MAX),
+            0_u64,
+            0_u64,
+            0_u64,
+        );
+        let mut joined = true;
+        for thread in &threads[..started] {
+            joined &= pthread_join(*thread, ptr::null_mut()) == 0;
+        }
+        passed && joined
     }
 }
 

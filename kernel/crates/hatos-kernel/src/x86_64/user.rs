@@ -443,7 +443,9 @@ struct ChildExit {
     status: i32,
 }
 
-static mut EXITED_CHILDREN: [Option<ChildExit>; 16] = [None; 16];
+const PROCESS_SLOTS: usize = 16;
+const RUNNABLE_LIMIT: usize = 32;
+static mut EXITED_CHILDREN: [Option<ChildExit>; PROCESS_SLOTS] = [None; PROCESS_SLOTS];
 
 fn active_backing() -> *mut u8 {
     // SAFETY: Image ownership changes only at a syscall boundary on this CPU.
@@ -682,17 +684,32 @@ fn setsid() -> i64 {
     }
 }
 
+fn process_slots_full(runnable: &VecDeque<Task>) -> bool {
+    if runnable.len() >= RUNNABLE_LIMIT {
+        return true;
+    }
+    // SAFETY: The only dispatcher reads the active identity and exit records.
+    let (active, exited) = unsafe { (ACTIVE.tgid, &*addr_of_mut!(EXITED_CHILDREN)) };
+    let limit = PROCESS_SLOTS - exited.iter().flatten().count();
+    let mut groups = [0; PROCESS_SLOTS];
+    let mut count = 0;
+    for group in core::iter::once(active).chain(runnable.iter().map(|task| task.context.id.tgid)) {
+        if group != 1 && !groups[..count].contains(&group) {
+            groups[count] = group;
+            count += 1;
+        }
+        if count >= limit {
+            return true;
+        }
+    }
+    false
+}
+
 fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
     // SAFETY: The dispatcher owns the task records and address space on this CPU.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
-        let children = runnable
-            .iter()
-            .filter(|task| task.context.id.pid != 1)
-            .count()
-            + (*addr_of_mut!(EXITED_CHILDREN)).iter().flatten().count()
-            + usize::from(ACTIVE.pid != 1);
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || children >= 16 {
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() || process_slots_full(runnable) {
             return Err(-errno::EAGAIN);
         }
         let next = NEXT_PID.checked_add(1).ok_or(-errno::EAGAIN)?;
@@ -750,7 +767,7 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
     // here were checked in the parent address space that the thread shares.
     unsafe {
         let runnable = &mut *addr_of_mut!(RUNNABLE);
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || runnable.len() >= 32 {
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() || runnable.len() >= RUNNABLE_LIMIT {
             return Err(-errno::EAGAIN);
         }
         let tid = NEXT_PID;
@@ -791,13 +808,7 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
     }
     // SAFETY: These globals are private to the synchronous dispatcher on one CPU.
     unsafe {
-        let children = (*addr_of_mut!(RUNNABLE))
-            .iter()
-            .filter(|task| task.context.id.pid != 1)
-            .count()
-            + (*addr_of_mut!(EXITED_CHILDREN)).iter().flatten().count()
-            + usize::from(ACTIVE.pid != 1);
-        if (*addr_of_mut!(VFORK_PARENT)).is_some() || children >= 16 {
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() || process_slots_full(&*addr_of_mut!(RUNNABLE)) {
             return -errno::EAGAIN;
         }
         let Some(next) = NEXT_PID.checked_add(1) else {
