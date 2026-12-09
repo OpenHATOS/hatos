@@ -3361,6 +3361,10 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
             });
         }
         loop {
+            if pending_control_signal().is_some() {
+                FUTEX_WAIT = None;
+                return Err(-errno::EINTR);
+            }
             if let Some(wait) = FUTEX_WAIT
                 && let Some(deadline) = wait.deadline
                 && futex_clock(wait.clock)? >= deadline
@@ -3369,6 +3373,7 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
                 return Err(-errno::ETIMEDOUT);
             }
             if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                READINESS_RESTART = true;
                 frame.instruction -= 2;
                 return Ok(schedule(frame, 202));
             }

@@ -1659,8 +1659,8 @@ extern "C" fn thread_group_proof(argument: *mut u8) -> *mut u8 {
     // SAFETY: The caller keeps this atomic alive until the thread joins.
     let group = unsafe { &*argument.cast::<AtomicI32>() };
     while group.load(Ordering::Acquire) == -1 {
-        // SAFETY: sched_yield takes no arguments.
-        unsafe { syscall(24) };
+        // SAFETY: group is a live, aligned futex word.
+        unsafe { syscall(202, group.as_ptr(), 128_u64, u64::from(u32::MAX), 0_u64, 0_u64, 0_u64) };
     }
     // SAFETY: getegid takes no arguments and returns the current effective GID.
     let effective = unsafe { syscall(108) };
@@ -1676,8 +1676,10 @@ fn test_thread_credentials() -> bool {
         if pthread_create(&raw mut thread, ptr::null(), thread_group_proof, (&raw mut group).cast()) != 0 {
             return false;
         }
+        syscall(24);
         let changed = setegid(1001) == 0;
         group.store(0, Ordering::Release);
+        syscall(202, group.as_ptr(), 129_u64, 1_u64, 0_u64, 0_u64, 0_u64);
         let joined = pthread_join(thread, ptr::null_mut()) == 0;
         let restored = setegid(0) == 0;
         changed && joined && restored && group.load(Ordering::Acquire) == 1001

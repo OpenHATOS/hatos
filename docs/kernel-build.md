@@ -98,7 +98,8 @@ calls, and handler return restores the saved register state. A child exit
 can also interrupt poll or epoll with SIGCHLD. The exit status stays
 available through wait4. The x86 guest supports SIGHUP, SIGINT, and
 SIGTERM handlers and delivery to an authorized positive PID. Thread-directed
-signals support musl synchronizing effective credential changes across pthreads.
+signals support musl synchronizing effective credential changes across pthreads,
+including when a receiving thread is waiting on a futex.
 
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
