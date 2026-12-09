@@ -1702,7 +1702,7 @@ extern "C" fn trivial_child(_: *mut u8) -> i32 {
 
 fn test_spawn_with_threads() -> bool {
     let mut gate = AtomicI32::new(0);
-    let mut threads = [0_usize; 16];
+    let mut threads = [0_usize; 40];
     let mut stack = [0_u8; 8192];
     let mut started = 0;
     // SAFETY: Thread storage, child stack and futex live through all joins and waits.

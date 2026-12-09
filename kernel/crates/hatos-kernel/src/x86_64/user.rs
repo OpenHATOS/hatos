@@ -505,8 +505,8 @@ struct ChildExit {
     status: i32,
 }
 
-const PROCESS_SLOTS: usize = 16;
-const RUNNABLE_LIMIT: usize = 32;
+const PROCESS_SLOTS: usize = 32;
+const RUNNABLE_LIMIT: usize = 64;
 static mut EXITED_CHILDREN: [Option<ChildExit>; PROCESS_SLOTS] = [None; PROCESS_SLOTS];
 
 fn active_backing() -> *mut u8 {

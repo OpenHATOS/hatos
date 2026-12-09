@@ -166,7 +166,8 @@ checks serial console and null-device I/O, anonymous memory mapping, heap growth
 file metadata and permissions, a Unix98 pseudo-terminal round trip, and a
 pathname Unix datagram exchange. It also covers Unix stream pairs and pathname listeners with peer credentials and file-descriptor passing, anonymous
 pipes, descriptor duplication and redirection, working directories, directory reads, RAM file writes, resizing, positioned reads and writes, rename and unlink, clock queries and
-timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. See the
+timer waits, and the no-child wait result. A successful child exec releases its vfork parent and schedules the child cooperatively. Child exec can load a musl interpreter and map shared libraries. Services can spawn and reap their own children. The x86 scheduler supports
+32 child-process slots and a 64-task runnable limit, subject to available memory. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel). The x86 initramfs can
 select a boot target through `/etc/hatos/x86-cmdline`. The VM reserves a 64 MiB private window per process. The kernel logs supported
 OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.

@@ -178,8 +178,8 @@ shared mappings, visibility through positioned reads, and file seals. A
 memfd cannot shrink or move its storage to grow while it is mapped. Shared
 mappings of regular filesystem files are still pending.
 The dispatcher counts process groups and unreaped children against the
-16 child-process slots. Threads share their process slot and count toward
-the runnable-task limit. The smoke starts a child with 16 sibling threads
+32 child-process slots. Threads share their process slot and count toward
+the 64-task runnable limit. The smoke starts a child with 40 sibling threads
 present. A new process can fail to allocate memory before those limits.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.
