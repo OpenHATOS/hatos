@@ -27,5 +27,4 @@ cargo build --locked --manifest-path kernel/Cargo.toml --release --target x86_64
     -p hatos-kernel --features x86-desktop-memory --bin hatos-kernel-x86
 cp "$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/hatos-kernel-x86.efi" "$stage/boot.efi"
 mv -f -- "$stage/boot.efi" "$out/boot.efi"
-mv -f -- "$stage/guest-password" "$out/guest-password"
-printf 'Disposable COSMIC login password is available in %s\n' "$out/guest-password"
+printf 'COSMIC VM image is available in %s\n' "$out/boot.efi"

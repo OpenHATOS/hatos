@@ -258,7 +258,9 @@ The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
 20 GiB of RAM, and networking disabled. The image creates a disposable local
-user and stores its generated password in a mode-0600 build artifact.
+user and prompts for a password during the build. The guest image stores
+the salted password hash. For unattended builds, supply a single password
+line on standard input.
 
 ```sh
 podman build -t localhost/hatos-cosmic-vm config/cosmic-vm
@@ -270,8 +272,8 @@ HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
 just run-x86-cosmic
 ```
 
-Log into the console window as `cosmic` with the password in
-`build/x86-cosmic/guest-password`. The authenticated session opens an empty
+Log into the console window as `cosmic` with the password supplied at
+build time. The authenticated session opens an empty
 `/home/cosmic/hatos-cosmic-proof.txt` in COSMIC Text Editor. Enter the text
 `Saved with COSMIC Text Editor on HATOS.`, press Enter, and save with
 Ctrl+S. The verifier reads the file as the logged-in user and reports an

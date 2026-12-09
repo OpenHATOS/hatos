@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Overlay the separately packaged COSMIC VM payload on the HATOS guest."""
 import argparse
+from getpass import getpass
 import os
 from pathlib import Path
-import secrets
 import subprocess
+import sys
 import time
 import uuid
 
@@ -92,10 +93,12 @@ def main():
     file("/bin/hatos-cosmic-probe", args.stage / "init", "755")
     file("/usr/bin/hatos-verify-cosmic-editor", args.stage / "verify-editor", "755")
 
-    password = secrets.token_hex(8)
-    credential = args.stage / "guest-password"
-    with open(credential, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
-        handle.write(password + "\n")
+    if sys.stdin.isatty():
+        password = getpass("Password for the disposable COSMIC guest: ")
+    else:
+        password = sys.stdin.readline().removesuffix("\n")
+    if not password:
+        parser.error("provide a nonempty guest password at the prompt or on standard input")
     shadow_hash = subprocess.run(
         ["openssl", "passwd", "-6", "-stdin"], input=password + "\n", text=True,
         capture_output=True, check=True,
