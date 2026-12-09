@@ -88,7 +88,10 @@ The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
-read directly into their reserved process backing pages.
+read directly into their reserved process backing pages. The x86 VM reuses
+released mmap ranges for later mappings. The x86 smoke also checks creating
+and accessing anonymous RAM-backed files with memfd. File seals and writable
+shared memory mappings are still missing.
 New processes can fail to allocate memory before the task table fills.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.
@@ -109,7 +112,8 @@ status through `wait4`, including process-group selection. PID 1 loads a static 
 The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
 and exit. The x86 kernel also runs cooperative musl pthreads with a shared
 address space and descriptor table, per-thread TLS, and basic futex wait and
-wake. The smoke joins a thread and checks its shared memory and pipe writes.
+wake. The x86 scheduler reports its single CPU through the affinity ABI.
+The smoke joins a thread and checks its shared memory and pipe writes.
 Services can spawn and reap their own children. Exiting tasks leave
 orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe writes.

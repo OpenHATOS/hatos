@@ -210,6 +210,9 @@ extern "C" fn main(
     if !test_private_file_mapping() {
         return 47;
     }
+    if !test_memfd() {
+        return 48;
+    }
     const LARGE_MAP: usize = 20 * 1024 * 1024;
     // SAFETY: The length is page-aligned and no file or address hint is supplied.
     let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x22, -1, 0) };
@@ -1114,11 +1117,15 @@ extern "C" fn thread_proof(argument: *mut u8) -> *mut u8 {
 
 fn test_threads() -> bool {
     let mut pipe = [-1_i32; 2];
+    let mut mask = 0_u64;
     let mut thread = 0_usize;
     let mut byte = 0_u8;
     // SAFETY: The pipe storage and thread arguments remain valid through join.
     unsafe {
-        if syscall(22, pipe.as_mut_ptr()) != 0 {
+        if syscall(22, pipe.as_mut_ptr()) != 0
+            || syscall(204, 0_u64, 8_u64, &raw mut mask) != 8
+            || mask != 1
+        {
             return false;
         }
         let mut proof = ThreadProof {
@@ -1170,9 +1177,31 @@ fn test_private_file_mapping() -> bool {
             return false;
         }
         page.write_volatile(b'X');
-        read(file, original.as_mut_ptr(), original.len()) == 4
-            && original == *b"\x7fELF"
-            && close(file) == 0
+        if read(file, original.as_mut_ptr(), original.len()) != 4
+            || original != *b"\x7fELF"
+            || close(file) != 0
+            || syscall(11, page, 4096_usize) != 0
+        {
+            return false;
+        }
+        let reused = mmap(ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+        reused == page && reused.read_volatile() == 0 && syscall(11, reused, 4096_usize) == 0
+    }
+}
+
+fn test_memfd() -> bool {
+    let mut received = [0_u8; 4];
+    // SAFETY: The syscall's name is NUL-terminated and the data buffers have
+    // the lengths supplied to positioned I/O.
+    unsafe {
+        let fd = syscall(319, c"wayland-pool".as_ptr(), 1_u64);
+        fd >= 0
+            && syscall(72, fd, 1_u64) == 1
+            && syscall(77, fd, 4096_u64) == 0
+            && syscall(18, fd, b"pool".as_ptr(), 4_usize, 128_u64) == 4
+            && syscall(17, fd, received.as_mut_ptr(), 4_usize, 128_u64) == 4
+            && received == *b"pool"
+            && syscall(3, fd) == 0
     }
 }
 

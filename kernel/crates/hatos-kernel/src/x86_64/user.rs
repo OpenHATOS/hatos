@@ -1222,6 +1222,43 @@ unsafe fn set_user_pages(range: core::ops::Range<usize>, flags: u64) {
     }
 }
 
+fn free_mapping_start(size: usize) -> usize {
+    let rights = addr_of_mut!(RIGHTS).cast::<u64>();
+    // SAFETY: These limits describe the active process, and every page in
+    // the scan is within its rights table. Only the dispatcher modifies it.
+    unsafe {
+        let mut start = MAPPING_FLOOR;
+        for offset in (MAPPING_FLOOR..NEXT_MAPPING).step_by(PAGE_SIZE) {
+            if rights.add(offset / PAGE_SIZE).read() != 0 {
+                start = offset + PAGE_SIZE;
+            } else if offset + PAGE_SIZE - start >= size {
+                return start;
+            }
+        }
+        start
+    }
+}
+
+fn munmap(address: u64, length: u64) -> Result<i64, i64> {
+    if address >= super::gop::USER_FB_BASE as u64 {
+        return Ok(unmap_framebuffer(address, length));
+    }
+    let size = usize::try_from(length)
+        .ok()
+        .filter(|len| *len != 0)
+        .and_then(|len| len.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or(-errno::EINVAL)?;
+    let range = aligned_page_range(address, size).ok_or(-errno::EINVAL)?;
+    // SAFETY: The single dispatcher owns the active mapping range and page table.
+    unsafe {
+        if range.start < MAPPING_FLOOR || range.end > BRK_BASE {
+            return Err(-errno::EINVAL);
+        }
+        set_user_pages(range, 0);
+    }
+    Ok(0)
+}
+
 fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
     let [hint, length, protection, flags, fd, offset] = *arguments;
     if length == 0
@@ -1249,7 +1286,7 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
             }
             range
         } else {
-            let start = NEXT_MAPPING;
+            let start = free_mapping_start(size);
             let end = start
                 .checked_add(size)
                 .filter(|end| *end <= BRK_BASE)
@@ -1273,7 +1310,7 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
         };
         output[populated..].fill(0);
         if !fixed {
-            NEXT_MAPPING = range.end;
+            NEXT_MAPPING = NEXT_MAPPING.max(range.end);
         }
         set_user_pages(range, rights);
     }
@@ -2400,6 +2437,27 @@ fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
     )
 }
 
+fn memfd_create(address: u64, flags: u64) -> Result<i64, i64> {
+    if read_path(address)?.len() > 249 {
+        return Err(-errno::EINVAL);
+    }
+    super::fs::memfd_create(flags)
+}
+
+fn sched_getaffinity([pid, size, mask, ..]: [u64; 6]) -> Result<i64, i64> {
+    let pid = pid_arg(pid);
+    if pid != 0 && pid != current_tid() && pid != current_pid() {
+        return Err(-errno::ESRCH);
+    }
+    if size < 8 {
+        return Err(-errno::EINVAL);
+    }
+    let output = user_buffer(mask, 8, true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The current guest has one schedulable CPU, and output is writable.
+    unsafe { output.cast::<[u8; 8]>().write(1_u64.to_ne_bytes()) };
+    Ok(8)
+}
+
 fn wake_futex(address: u64, limit: u32, bitset: u32) -> u32 {
     let mut count = 0;
     // SAFETY: The run queue is owned by the sole dispatcher.
@@ -2708,6 +2766,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         217 => getdents64(args[0], args[1], args[2]),
         228 => clock_gettime(args[0], args[1]),
         24 => schedule(frame, 0),
+        204 => sched_getaffinity(args).unwrap_or_else(|error| error),
         35 => sleep_task(
             frame,
             kernel_core::abi::clock_id::CLOCK_MONOTONIC,
@@ -2720,11 +2779,12 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         7 | 271 => poll_task(frame, number).unwrap_or_else(|error| error),
         291 => super::fs::epoll_create(args[0]),
         318 => getrandom(args[0], args[1], args[2]),
+        319 => memfd_create(args[0], args[1]).unwrap_or_else(|error| error),
         233 => epoll_control(&args).unwrap_or_else(|error| error),
         232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
         9 => mmap(&args),
         10 => mprotect(args[0], args[1], args[2]).unwrap_or_else(|error| error),
-        11 => unmap_framebuffer(args[0], args[1]),
+        11 => munmap(args[0], args[1]).unwrap_or_else(|error| error),
         12 => brk(args[0]),
         13 => sigaction(&args),
         14 => sigprocmask(&args),

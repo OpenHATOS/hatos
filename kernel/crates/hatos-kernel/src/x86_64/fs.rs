@@ -1680,6 +1680,33 @@ fn epoll_poll_mask(ns: &Namespace, watch: &EpollWatch) -> u32 {
     u32::try_from(ready).unwrap_or(0)
 }
 
+pub(super) fn memfd_create(flags: u64) -> Result<i64, i64> {
+    const MFD_CLOEXEC: u64 = 1;
+    const MFD_ALLOW_SEALING: u64 = 2;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        let inode = ns
+            .volumes
+            .get_mut(&RAM_ROOT)
+            .ok_or(-errno::ENOENT)?
+            .create_anonymous_file()?;
+        ns.install(
+            fd,
+            File::Regular {
+                filesystem: RAM_ROOT,
+                inode,
+                offset: 0,
+                flags: open_flags::O_RDWR,
+            },
+            flags & MFD_CLOEXEC != 0,
+        );
+        i64::try_from(fd).map_err(|_| -errno::EMFILE)
+    })
+}
+
 pub(super) fn inotify_init(flags: u64) -> Result<i64, i64> {
     use kernel_core::abi::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK};
     if flags & !(EFD_CLOEXEC | EFD_NONBLOCK) != 0 {

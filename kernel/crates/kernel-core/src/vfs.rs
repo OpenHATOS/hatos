@@ -688,6 +688,32 @@ impl MemFs {
         Ok(current)
     }
 
+    /// Create an unlinked RAM file with one open reference.
+    ///
+    /// # Errors
+    /// Returns `-ENOSPC` if this filesystem cannot allocate another inode.
+    pub fn create_anonymous_file(&mut self) -> Result<InodeId, i64> {
+        if self.inodes.len() >= MAX_MEMFS_INODES {
+            return Err(-errno::ENOSPC);
+        }
+        let id = self.next_ino;
+        self.next_ino = id.checked_add(1).ok_or(-errno::ENOSPC)?;
+        self.inodes.insert(
+            id,
+            Inode {
+                id,
+                parent: 1,
+                mode: file_mode::S_IFREG | 0o600,
+                uid: 0,
+                gid: 0,
+                nlink: 0,
+                open_count: 1,
+                kind: InodeKind::File(Cow::Owned(Vec::new())),
+            },
+        );
+        Ok(id)
+    }
+
     /// Create a regular file at `normalized`.
     ///
     /// # Errors
