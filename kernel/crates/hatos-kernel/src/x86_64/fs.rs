@@ -2836,6 +2836,18 @@ pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
     .map_or_else(|error| error, |()| 0)
 }
 
+pub(super) fn socket_error(fd: u64) -> Result<i32, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Stream {
+            peer_cred: Some(_), ..
+        }
+        | File::Listener { .. }
+        | File::Datagram(_)
+        | File::UeventMonitor { .. } => Ok(0),
+        _ => Err(-errno::ENOTSOCK),
+    })
+}
+
 pub(super) fn peer_credentials(fd: u64) -> Result<UCred, i64> {
     with_root(|ns| match ns.file(fd)? {
         File::Stream {

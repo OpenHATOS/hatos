@@ -218,6 +218,7 @@ packet. Each receive consumes one packet and discards any truncated bytes.
 Connected Unix stream and datagram sockets support directional shutdown.
 Unix sequenced-packet pairs preserve message boundaries, report
 truncation in recvmsg, and can transfer file descriptors with SCM_RIGHTS.
+Socket clients can query SO_ERROR after a synchronous kernel connect.
 A readlink of `/proc/self/exe` reports the calling process's executable
 path as resolved at its last successful exec.
 

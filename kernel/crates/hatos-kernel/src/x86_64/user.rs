@@ -2825,21 +2825,28 @@ fn receive_message(fd: u64, address: u64, flags: u64) -> Result<i64, i64> {
 fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
     use kernel_core::abi::sock;
     let [fd, level, option, output, length, ..] = *args;
-    if level != sock::SOL_SOCKET || option != sock::SO_PEERCRED {
-        return Err(-92); // ENOPROTOOPT
-    }
-    let peer = super::fs::peer_credentials(fd)?;
+    let mut bytes = [0_u8; 12];
+    let payload = match (level, option) {
+        (sock::SOL_SOCKET, sock::SO_ERROR) => {
+            bytes[..4].copy_from_slice(&super::fs::socket_error(fd)?.to_le_bytes());
+            4
+        }
+        (sock::SOL_SOCKET, sock::SO_PEERCRED) => {
+            let peer = super::fs::peer_credentials(fd)?;
+            bytes[..4].copy_from_slice(&peer.pid.to_le_bytes());
+            bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
+            bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
+            12
+        }
+        _ => return Err(-errno::ENOPROTOOPT),
+    };
     let size = user_buffer(length, 4, true).ok_or(-errno::EFAULT)?;
     // SAFETY: The checked socklen_t can be read and updated.
-    let capacity = unsafe { size.cast::<u32>().read_unaligned() }.min(12);
+    let capacity = unsafe { size.cast::<u32>().read_unaligned() }.min(payload);
     let count = usize::try_from(capacity).unwrap_or(0);
-    let mut bytes = [0_u8; 12];
-    bytes[..4].copy_from_slice(&peer.pid.to_le_bytes());
-    bytes[4..8].copy_from_slice(&peer.uid.to_le_bytes());
-    bytes[8..].copy_from_slice(&peer.gid.to_le_bytes());
     if count != 0 {
         let output = user_buffer(output, count, true).ok_or(-errno::EFAULT)?;
-        // SAFETY: Both ranges cover the copied prefix of struct ucred.
+        // SAFETY: Both ranges cover the copied prefix of the requested socket option.
         unsafe { copy_nonoverlapping(bytes.as_ptr(), output, count) };
     }
     // SAFETY: The writable socklen_t was checked before copying the payload.

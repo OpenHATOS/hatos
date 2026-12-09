@@ -376,6 +376,17 @@ fn test_blocking_datagram() -> bool {
     }
 }
 
+fn test_socket_error(fd: i32) -> bool {
+    let mut error = -1_i32;
+    let mut size = 4_u32;
+    // SAFETY: The output pointers have the sizes required for SO_ERROR.
+    unsafe {
+        syscall(55, fd, 1_i32, 4_i32, &raw mut error, &raw mut size) == 0
+            && error == 0
+            && size == 4
+    }
+}
+
 fn test_socket_shutdown() -> bool {
     // SAFETY: The descriptor array and byte buffer match the Linux socket ABI.
     unsafe {
@@ -386,7 +397,8 @@ fn test_socket_shutdown() -> bool {
                 return false;
             }
             let [a, b] = fds;
-            if write(a, b"x".as_ptr(), 1) != 1
+            if !test_socket_error(a)
+                || write(a, b"x".as_ptr(), 1) != 1
                 || syscall(48, a, 1_i32) != 0
                 || read(b, &raw mut byte, 1) != 1
                 || byte != b'x'
