@@ -2159,7 +2159,10 @@ pub fn poll_file(file: &OpenFile, events: i16) -> i16 {
                 revents |= poll::POLLIN;
             }
             if g.writers == 0 {
-                revents |= poll::POLLHUP;
+                // Linux marks an exhausted pipe readable as well as hung up: EOF is
+                // readable, and epoll consumers that only decode IN/HUP bits must
+                // observe it as such.
+                revents |= poll::POLLIN | poll::POLLHUP;
             }
         }
         FileObject::PipeWrite(pipe) => {
@@ -2260,8 +2263,13 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
     if let Some(target) = fast {
         return match target {
             FastRead::Inet(sock) => {
-                let res = sock.lock().try_recv(dst).map(|(n, _)| n);
-                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) {
+                let (res, more) = {
+                    let mut s = sock.lock();
+                    let r = s.try_recv(dst).map(|(n, _)| n);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLIN) & poll::POLLIN) != 0;
+                    (r, more)
+                };
+                if res == Err(-errno::EAGAIN) || matches!(res, Ok(n) if n < dst.len()) || more {
                     file.bump_io_seq();
                 }
                 res
@@ -2360,7 +2368,14 @@ pub fn try_read_file(file: &OpenFile, dst: &mut [u8]) -> Result<usize, i64> {
             FileObject::PipeRead(pipe) => {
                 let mut g = pipe.lock();
                 if !g.buf.is_empty() {
-                    Ok(g.buf.read(dst))
+                    let n = g.buf.read(dst);
+                    // Re-arm edge-triggered readiness while data remains, so a
+                    // consumer that cleared its readiness after a full read still
+                    // observes what arrived in between.
+                    if !g.buf.is_empty() {
+                        file.bump_io_seq();
+                    }
+                    Ok(n)
                 } else if g.writers == 0 {
                     Ok(0)
                 } else {
@@ -2542,6 +2557,12 @@ pub fn try_write_file(file: &OpenFile, src: &[u8]) -> Result<usize, i64> {
                     return Err(-errno::EPIPE);
                 }
                 let n = g.buf.write(src);
+                // Re-arm edge-triggered writability while capacity remains, so a
+                // producer that cleared its readiness after a full send still sees
+                // the space freed by the consumer.
+                if !g.buf.is_full() {
+                    file.bump_io_seq();
+                }
                 if n == 0 && !src.is_empty() {
                     Err(-errno::EAGAIN)
                 } else {

@@ -943,7 +943,13 @@ outbound TCP/UDP round trips.
 To check for the non-PTY send stall from #38, run repeated transfers on one
 boot. Each download uses closed stdin and checks the full digest and exit
 status. `sendto` and `sendmsg` rearm edge-triggered write readiness after a
-short send or `EAGAIN`, just as `write` does.
+short send or `EAGAIN`, just as `write` does. Pipe and socket reads and writes
+likewise rearm readiness while the buffer still holds data or space, and an
+exhausted pipe polls as readable as well as hung up, matching Linux so
+edge-triggered consumers observe EOF. CPU 0 keeps executing while idle instead
+of entering `wfi`: under QEMU TCG the virtual clock advances only while a vCPU
+runs, so with every core halted the armed tick never fires and the poll-only
+USB and network paths have no other wake source.
 
 ```sh
 just build-rust-kernel

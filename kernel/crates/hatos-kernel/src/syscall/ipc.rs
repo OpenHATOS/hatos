@@ -449,7 +449,15 @@ pub fn sys_sendto(fd: u64, buf_va: u64, len: u64, flags: u64, addr_va: u64, addr
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                let result = inet.lock().try_send(&kbuf, dest);
+                let (result, more) = {
+                    let mut s = inet.lock();
+                    let r = s.try_send(&kbuf, dest);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
+                    (r, more)
+                };
+                if more {
+                    file.bump_io_seq();
+                }
                 match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {
@@ -702,7 +710,15 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
                 .map(|ns| drivers::timer::uptime_ns().saturating_add(ns));
             loop {
                 sched::check_pending_signals();
-                let result = inet.lock().try_send(&kbuf, dest);
+                let (result, more) = {
+                    let mut s = inet.lock();
+                    let r = s.try_send(&kbuf, dest);
+                    let more = r.is_ok() && (s.poll_events(poll::POLLOUT) & poll::POLLOUT) != 0;
+                    (r, more)
+                };
+                if more {
+                    file.bump_io_seq();
+                }
                 match file.record_write_result(kbuf.len(), result) {
                     Ok(n) => return i64::try_from(n).unwrap_or(i64::MAX),
                     Err(e) if e == -errno::EAGAIN && !file.is_nonblocking() && !dontwait => {

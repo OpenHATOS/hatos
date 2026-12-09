@@ -1847,7 +1847,7 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
             }
             drop(reaped);
         } else {
-            // SAFETY: No runnable task; release lock before polling net / idling in `wfi`.
+            // SAFETY: No runnable task; release lock before polling net / idling.
             unsafe {
                 SCHEDULER.unlock_raw(saved_daif);
             }
@@ -1857,8 +1857,17 @@ pub fn run_scheduler_loop(cpu_id: usize) -> ! {
                 crate::drivers::audio::poll_periodic();
                 crate::drivers::thermal::poll_periodic();
                 crate::vfs::poll_periodic();
+                // Keep CPU 0 executing while idle. Under QEMU TCG the virtual clock
+                // (CNTPCT) advances only while a vCPU runs, so once every CPU enters
+                // `wfi` the armed one-shot CNTP tick never fires. USB and network RX
+                // are poll-only, so nothing else can wake the system and it stalls
+                // until outside events happen to arrive. Spinning here keeps the tick
+                // chain and every timed sleep alive; on real hardware the counter runs
+                // regardless, so this only costs idle power on one core.
+                core::hint::spin_loop();
+            } else {
+                arch::wfi();
             }
-            arch::wfi();
         }
     }
 }
