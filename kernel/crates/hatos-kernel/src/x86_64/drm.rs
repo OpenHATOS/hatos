@@ -6,6 +6,7 @@
 
 use alloc::{
     alloc::{Layout, alloc_zeroed, dealloc},
+    collections::BTreeMap,
     rc::Rc,
 };
 use core::{
@@ -25,6 +26,8 @@ static MASTER_HELD: AtomicBool = AtomicBool::new(false);
 const PLANE: u32 = 4;
 const PLANE_TYPE: u32 = 5;
 const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+const ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+const CARD_OBJECT_LIMIT: usize = 8;
 static NEXT_FB: AtomicU32 = AtomicU32::new(6);
 static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 const BUFFER_OFFSET: u64 = 4096;
@@ -77,9 +80,9 @@ pub(super) struct Card {
     access: u32,
     master: bool,
     universal_planes: bool,
-    buffer: Option<(u32, Rc<Buffer>)>,
+    buffers: BTreeMap<u32, Rc<Buffer>>,
     next_handle: u32,
-    framebuffer: Option<(u32, Rc<Buffer>)>,
+    framebuffers: BTreeMap<u32, Rc<Buffer>>,
 }
 
 impl Card {
@@ -88,9 +91,9 @@ impl Card {
             access,
             master: false,
             universal_planes: false,
-            buffer: None,
+            buffers: BTreeMap::new(),
             next_handle: 1,
-            framebuffer: None,
+            framebuffers: BTreeMap::new(),
         }
     }
 
@@ -150,37 +153,42 @@ impl Card {
         if writable {
             self.check_write()?;
         }
-        let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
-        if offset != u64::from(*handle) * BUFFER_OFFSET
-            || length == 0
-            || length > buffer.layout.size()
-        {
+        if !offset.is_multiple_of(BUFFER_OFFSET) {
             return Err(-errno::EINVAL);
         }
-        Ok(Rc::clone(buffer))
+        let handle = u32::try_from(offset / BUFFER_OFFSET).map_err(|_| -errno::EINVAL)?;
+        let buffer = self.export(handle)?;
+        if length == 0 || length > buffer.size() {
+            return Err(-errno::EINVAL);
+        }
+        Ok(buffer)
     }
 
     pub(super) fn export(&self, handle: u32) -> Result<Rc<Buffer>, i64> {
-        self.buffer
-            .as_ref()
-            .filter(|entry| entry.0 == handle)
-            .map(|entry| Rc::clone(&entry.1))
-            .ok_or(-errno::ENOENT)
+        self.buffers.get(&handle).cloned().ok_or(-errno::ENOENT)
     }
 
     pub(super) fn import(&mut self, buffer: Rc<Buffer>) -> Result<u32, i64> {
         self.check_write()?;
-        if let Some((handle, current)) = &self.buffer {
-            return if Rc::ptr_eq(current, &buffer) {
-                Ok(*handle)
-            } else {
-                Err(-errno::ENOSPC)
-            };
+        if let Some((&handle, _)) = self
+            .buffers
+            .iter()
+            .find(|(_, current)| Rc::ptr_eq(current, &buffer))
+        {
+            return Ok(handle);
+        }
+        let (handle, next) = self.allocate_handle()?;
+        self.buffers.insert(handle, buffer);
+        self.next_handle = next;
+        Ok(handle)
+    }
+
+    fn allocate_handle(&self) -> Result<(u32, u32), i64> {
+        if self.buffers.len() >= CARD_OBJECT_LIMIT {
+            return Err(-errno::ENOSPC);
         }
         let handle = self.next_handle;
-        self.next_handle = handle.checked_add(1).ok_or(-errno::ENOSPC)?;
-        self.buffer = Some((handle, buffer));
-        Ok(handle)
+        Ok((handle, handle.checked_add(1).ok_or(-errno::ENOSPC)?))
     }
 
     fn create(&mut self, address: u64) -> Result<(), i64> {
@@ -193,16 +201,12 @@ impl Card {
         {
             return Err(-errno::EINVAL);
         }
-        if self.buffer.is_some() {
-            return Err(-errno::ENOSPC);
-        }
-        let handle = self.next_handle;
-        let next = handle.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let (handle, next) = self.allocate_handle()?;
         let buffer = Buffer::new(height)?;
         fields(&mut args[16..24], &[handle, width * 4]);
         args[24..].copy_from_slice(&(buffer.layout.size() as u64).to_le_bytes());
         write(address, &args)?;
-        self.buffer = Some((handle, buffer));
+        self.buffers.insert(handle, buffer);
         self.next_handle = next;
         Ok(())
     }
@@ -210,7 +214,7 @@ impl Card {
     fn map(&self, address: u64) -> Result<(), i64> {
         let mut args = read::<16>(address)?;
         let handle = u32_at(&args, 0);
-        if self.buffer.as_ref().is_none_or(|entry| entry.0 != handle) {
+        if !self.buffers.contains_key(&handle) {
             return Err(-errno::ENOENT);
         }
         args[8..].copy_from_slice(&(u64::from(handle) * BUFFER_OFFSET).to_le_bytes());
@@ -218,42 +222,64 @@ impl Card {
     }
 
     fn add_framebuffer(&mut self, address: u64) -> Result<(), i64> {
-        self.check_write()?;
         let mut args = read::<28>(address)?;
-        let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
-        let height = u32_at(&args, 8) as usize;
-        let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
-        if !(virtio_gpu::HEIGHT..=buffer.height).contains(&height)
-            || [4, 12, 16, 20, 24].map(|offset| u32_at(&args, offset))
-                != [width, width * 4, 32, 24, *handle]
+        if u32_at(&args, 16) != 32 || !matches!(u32_at(&args, 20), 24 | 32) {
+            return Err(-errno::EINVAL);
+        }
+        let [width, height, pitch, handle] = [4, 8, 12, 24].map(|offset| u32_at(&args, offset));
+        self.register_framebuffer(address, &mut args, width, height, pitch, handle)
+    }
+
+    fn add_framebuffer2(&mut self, address: u64) -> Result<(), i64> {
+        let mut args = read::<104>(address)?;
+        if !matches!(u32_at(&args, 12), XRGB8888 | ARGB8888)
+            || !matches!(u32_at(&args, 16), 0 | 2)
+            || args[24..36]
+                .iter()
+                .chain(&args[40..68])
+                .chain(&args[72..])
+                .any(|&byte| byte != 0)
         {
             return Err(-errno::EINVAL);
         }
-        if self.framebuffer.is_some() {
+        let [width, height, pitch, handle] = [4, 8, 36, 20].map(|offset| u32_at(&args, offset));
+        self.register_framebuffer(address, &mut args, width, height, pitch, handle)
+    }
+
+    fn register_framebuffer(
+        &mut self,
+        address: u64,
+        args: &mut [u8],
+        width: u32,
+        height: u32,
+        pitch: u32,
+        handle: u32,
+    ) -> Result<(), i64> {
+        self.check_write()?;
+        let buffer = self.export(handle)?;
+        if width as usize != virtio_gpu::WIDTH
+            || pitch as usize != PITCH
+            || !(virtio_gpu::HEIGHT..=buffer.height).contains(&(height as usize))
+        {
+            return Err(-errno::EINVAL);
+        }
+        if self.framebuffers.len() >= CARD_OBJECT_LIMIT {
             return Err(-errno::ENOSPC);
         }
         let id = NEXT_FB
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| -errno::ENOSPC)?;
-        fields(&mut args, &[id]);
-        write(address, &args)?;
-        self.framebuffer = Some((id, Rc::clone(buffer)));
+        fields(args, &[id]);
+        write(address, args)?;
+        self.framebuffers.insert(id, buffer);
         Ok(())
     }
 
     fn remove_framebuffer(&mut self, address: u64) -> Result<(), i64> {
         let id = u32_at(&read::<4>(address)?, 0);
-        if self.framebuffer.as_ref().is_none_or(|entry| entry.0 != id) {
-            return Err(-errno::ENOENT);
-        }
-        self.release_framebuffer();
+        self.framebuffers.remove(&id).ok_or(-errno::ENOENT)?;
+        clear_active_framebuffer(id);
         Ok(())
-    }
-
-    fn release_framebuffer(&mut self) {
-        if let Some((id, _)) = self.framebuffer.take() {
-            let _ = ACTIVE_FB.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
-        }
     }
 
     fn present(&self, address: u64) -> Result<(), i64> {
@@ -266,25 +292,23 @@ impl Card {
             ACTIVE_FB.store(0, Ordering::Relaxed);
             return Ok(());
         }
-        let (id, buffer) = self.framebuffer.as_ref().ok_or(-errno::ENOENT)?;
-        if [8, 12, 16, 20, 24, 32].map(|offset| u32_at(&args, offset)) != [1, CRTC, *id, 0, 0, 1]
+        let id = u32_at(&args, 16);
+        let buffer = self.framebuffers.get(&id).ok_or(-errno::ENOENT)?;
+        if [8, 12, 16, 20, 24, 32].map(|offset| u32_at(&args, offset)) != [1, CRTC, id, 0, 0, 1]
             || u32_at(&read::<4>(u64_at(&args, 0))?, 0) != CONNECTOR
             || args[36..68] != mode()[..32]
         {
             return Err(-errno::EINVAL);
         }
         virtio_gpu::display_buffer(buffer).ok_or(-errno::EIO)?;
-        ACTIVE_FB.store(*id, Ordering::Relaxed);
+        ACTIVE_FB.store(id, Ordering::Relaxed);
         Ok(())
     }
 
     fn destroy(&mut self, address: u64) -> Result<(), i64> {
         self.check_write()?;
         let handle = u32_at(&read::<4>(address)?, 0);
-        if self.buffer.as_ref().is_none_or(|entry| entry.0 != handle) {
-            return Err(-errno::ENOENT);
-        }
-        self.buffer = None;
+        self.buffers.remove(&handle).ok_or(-errno::ENOENT)?;
         Ok(())
     }
 }
@@ -292,8 +316,14 @@ impl Card {
 impl Drop for Card {
     fn drop(&mut self) {
         let _ = self.drop_master();
-        self.release_framebuffer();
+        for &id in self.framebuffers.keys() {
+            clear_active_framebuffer(id);
+        }
     }
+}
+
+fn clear_active_framebuffer(id: u32) {
+    let _ = ACTIVE_FB.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 fn read<const N: usize>(address: u64) -> Result<[u8; N], i64> {
@@ -336,16 +366,40 @@ fn mode() -> [u8; 68] {
     mode
 }
 
-fn resources(address: u64) -> Result<(), i64> {
+fn resources(card: &Card, address: u64) -> Result<(), i64> {
     let mut args = read::<64>(address)?;
     for (index, id) in [CRTC, CONNECTOR, ENCODER].into_iter().enumerate() {
         if u32_at(&args, 36 + index * 4) != 0 {
             write(u64_at(&args, 8 + index * 8), &id.to_le_bytes())?;
         }
     }
+    if u32_at(&args, 32) as usize >= card.framebuffers.len() && !card.framebuffers.is_empty() {
+        let mut ids = [0; CARD_OBJECT_LIMIT * 4];
+        for (entry, &id) in ids
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(card.framebuffers.keys())
+        {
+            *entry = id.to_le_bytes();
+        }
+        write(u64_at(&args, 0), &ids[..card.framebuffers.len() * 4])?;
+    }
     let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
     let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
-    fields(&mut args[32..], &[0, 1, 1, 1, width, width, height, height]);
+    fields(
+        &mut args[32..],
+        &[
+            u32::try_from(card.framebuffers.len()).unwrap(),
+            1,
+            1,
+            1,
+            width,
+            width,
+            height,
+            height,
+        ],
+    );
     write(address, &args)
 }
 
@@ -422,8 +476,10 @@ fn plane(address: u64) -> Result<(), i64> {
     if u32_at(&args, 0) != PLANE {
         return Err(-errno::ENOENT);
     }
-    if u32_at(&args, 20) != 0 {
-        write(u64_at(&args, 24), &XRGB8888.to_le_bytes())?;
+    if u32_at(&args, 20) >= 2 {
+        let mut formats = [0; 8];
+        fields(&mut formats, &[XRGB8888, ARGB8888]);
+        write(u64_at(&args, 24), &formats)?;
     }
     let framebuffer = ACTIVE_FB.load(Ordering::Relaxed);
     let crtc = if virtio_gpu::scanout_enabled() {
@@ -431,7 +487,7 @@ fn plane(address: u64) -> Result<(), i64> {
     } else {
         0
     };
-    fields(&mut args[4..24], &[crtc, framebuffer, 1, 0, 1]);
+    fields(&mut args[4..24], &[crtc, framebuffer, 1, 0, 2]);
     write(address, &args)
 }
 
@@ -524,7 +580,7 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
         0x4010_640d => card.set_client_cap(address),
         0x641e => card.set_master(),
         0x641f => card.drop_master(),
-        0xc040_64a0 => resources(address),
+        0xc040_64a0 => resources(card, address),
         0xc068_64a1 => {
             let mut args = read::<104>(address)?;
             if u32_at(&args, 12) != CRTC {
@@ -551,6 +607,7 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
         }
         0xc068_64a2 => card.present(address),
         0xc01c_64ae => card.add_framebuffer(address),
+        0xc068_64b8 => card.add_framebuffer2(address),
         0xc004_64af => card.remove_framebuffer(address),
         0xc014_64a6 => {
             let mut args = read::<20>(address)?;

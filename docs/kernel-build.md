@@ -98,12 +98,13 @@ disables the CRTC and enables it again when setting the guest framebuffer.
 It verifies that duplicated descriptors share DRM master ownership
 and that independent open files cannot claim it at the same time. Seat
 managers can pass the open card to a compositor over a Unix stream socket.
-The experimental `/dev/dri/card0` supports one XRGB8888 scanout buffer and
-framebuffer per open file, with one active mapping per process. The visible
+The experimental `/dev/dri/card0` supports up to eight buffers and eight
+framebuffers per open file, with one active mapping per process. It accepts
+linear XRGB8888 and ARGB8888 framebuffers through legacy and AddFB2 ioctls. The visible
 mode is 640×480 and the backing buffer can have up to 1024 rows. Capability
 queries report
 dumb buffers with a preferred depth of 24 and shadow-copy presentation.
-The universal-planes client capability exposes the XRGB8888 primary
+The universal-planes client capability exposes the primary
 plane and its immutable type property. PRIME exports the same RAM backing
 as a DMA-BUF descriptor. It supports CPU mappings and import of writable
 descriptors into a DRM card. The smoke writes through the exported

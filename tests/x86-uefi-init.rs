@@ -956,7 +956,7 @@ fn test_drm_master_released() -> bool {
 fn test_drm_plane(fd: i32) -> bool {
     let mut resources = [0_u64; 2];
     let mut id = 0_u32;
-    let mut format = 0_u32;
+    let mut formats = [0_u32; 2];
     let mut property = 0_u32;
     let mut value = 0_u64;
     // SAFETY: Each ioctl argument and nested pointer has the UAPI buffer size.
@@ -973,7 +973,7 @@ fn test_drm_plane(fd: i32) -> bool {
         if syscall(16, fd, 0xc010_64b5_u64, resources.as_mut_ptr()) != 0 || id == 0 {
             return false;
         }
-        let mut plane = [u64::from(id), 0, 1 << 32, (&raw mut format) as u64];
+        let mut plane = [u64::from(id), 0, 2 << 32, formats.as_mut_ptr() as u64];
         let mut properties = [
             (&raw mut property) as u64,
             (&raw mut value) as u64,
@@ -981,7 +981,7 @@ fn test_drm_plane(fd: i32) -> bool {
             0xeeee_eeee,
         ];
         if syscall(16, fd, 0xc020_64b6_u64, plane.as_mut_ptr()) != 0
-            || format != u32::from_le_bytes(*b"XR24")
+            || formats != [u32::from_le_bytes(*b"XR24"), u32::from_le_bytes(*b"AR24")]
             || syscall(16, fd, 0xc020_64b9_u64, properties.as_mut_ptr()) != 0
             || value != 1
         {
@@ -1095,8 +1095,12 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
                 pixels.add(y * 640 + x).write(color);
             }
         }
-        let mut fb = [0_u32, 640, 480, 2560, 32, 24, handle];
-        if syscall(16, fd, 0xc01c_64ae_u64, fb.as_mut_ptr()) != 0 {
+        let mut fb = [0_u32; 26];
+        fb[1..=5].copy_from_slice(&[640, 480, u32::from_le_bytes(*b"AR24"), 0, handle]);
+        fb[9] = 2560;
+        if syscall(16, fd, 0xc068_64b8_u64, fb.as_mut_ptr()) != 0
+            || !test_second_drm_buffer(fd, fb[0])
+        {
             return false;
         }
         let mut disabled = [0_u32; 26];
@@ -1117,6 +1121,27 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
             && pixels.read_volatile() == 0x0029_b353
             && syscall(11, ptr, LENGTH) == 0
             && syscall(16, fd, 0xc004_64af_u64, fb.as_ptr()) == 0
+    }
+}
+
+fn test_second_drm_buffer(fd: i32, first: u32) -> bool {
+    let mut create = [(640_u64 << 32) | 480, 32, 0, 0];
+    // SAFETY: The ioctl arguments are accessible buffers with Linux ABI sizes.
+    unsafe {
+        if syscall(16, fd, 0xc020_64b2_u64, create.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let handle = create[2] as u32;
+        let mut fb = [0_u32, 640, 480, 2560, 32, 24, handle];
+        if syscall(16, fd, 0xc01c_64ae_u64, fb.as_mut_ptr()) != 0 || fb[0] == first {
+            return false;
+        }
+        let mut ids = [0_u32; 2];
+        let mut resources = [ids.as_mut_ptr() as u64, 0, 0, 0, 2, 0, 0, 0];
+        syscall(16, fd, 0xc040_64a0_u64, resources.as_mut_ptr()) == 0
+            && ids == [first, fb[0]]
+            && syscall(16, fd, 0xc004_64af_u64, fb.as_ptr()) == 0
+            && syscall(16, fd, 0xc004_64b4_u64, &raw const handle) == 0
     }
 }
 
