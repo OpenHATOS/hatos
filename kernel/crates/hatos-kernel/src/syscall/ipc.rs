@@ -637,6 +637,31 @@ pub fn sys_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64 {
     let dontwait = (flags & sock::MSG_DONTWAIT) != 0;
     match sock {
         AnySocket::Unix(u) => {
+            if !passed_fds.is_empty() {
+                let self_conn = match &u.lock().role {
+                    crate::ipc::UnixRole::StreamConn { conn, .. } => Some(conn.clone()),
+                    _ => None,
+                };
+                for f in &passed_fds {
+                    let other_sock = match &*f.object.lock() {
+                        FileObject::UnixSocket(other) => Some(other.clone()),
+                        _ => None,
+                    };
+                    if let Some(other) = other_sock {
+                        if Arc::ptr_eq(&u, &other) {
+                            return -errno::ELOOP;
+                        }
+                        if let Some(ref sc) = self_conn
+                            && let crate::ipc::UnixRole::StreamConn {
+                                conn: other_conn, ..
+                            } = &other.lock().role
+                            && Arc::ptr_eq(sc, other_conn)
+                        {
+                            return -errno::ELOOP;
+                        }
+                    }
+                }
+            }
             let dest = if msg.msg_name != 0 && msg.msg_namelen > 0 {
                 match read_sockaddr_un(msg.msg_name, u64::from(msg.msg_namelen)) {
                     Ok(p) => Some(p),

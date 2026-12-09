@@ -357,7 +357,10 @@ include:
   These checks have host unit coverage; guest-level regression testing is pending.
   `renameat2` supports `RENAME_NOREPLACE` and rejects other flags. Tmpfs file
   growth reports `ENOSPC` on allocation failure. Unix stream ancillary queues
-  retain at most 256 descriptors in each direction; PTYs are limited to 64 pairs
+  retain at most 256 descriptors in each direction (returning `EAGAIN` on
+  transient saturation so blocking/nonblocking `sendmsg` behaves normally,
+  `ENOBUFS` for oversized sends, `ELOOP` on self-referential stream passing, and
+  draining unread queued descriptors when an endpoint closes); PTYs are limited to 64 pairs
   and canonical input lines to 4096 bytes (excess input is discarded), with fallible
   ring allocation returning `ENOMEM`. `openat`, `dup`/`dup3`/`F_DUPFD*`, `pipe2`,
   `socket`/`socketpair`, and `SCM_RIGHTS` receive (`recvmsg`, setting `MSG_CTRUNC`
