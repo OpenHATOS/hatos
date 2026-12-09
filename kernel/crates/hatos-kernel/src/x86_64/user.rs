@@ -3120,6 +3120,10 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 
 fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
     let result = match number {
+        // Resident RAM backing and the absence of swap keep all user pages locked.
+        151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
+        151 => Err(-errno::EINVAL),
+        152 => Ok(0),
         105 | 106 | 113 | 114 | 116 | 117 | 119 | 122 | 123 => credentials_update(number, args),
         _ => credentials_query(number, args),
     };

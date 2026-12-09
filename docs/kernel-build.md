@@ -94,6 +94,8 @@ before launching a session. The RAM filesystem preserves initramfs UID
 and GID values for provisioned home directories. The x86 UEFI fixture tests the change to a
 non-root account and verifies its RAM filesystem permissions. The
 COSMIC greeter and authenticated session are still experimental.
+The x86 RAM-backed kernel accepts `mlockall` and `munlockall`.
+User pages stay resident because the kernel has no swap.
 
 The x86 PS/2 keyboard and pointer expose evdev identity and capability
 queries, sysfs input class links, and device-number links. Seat managers

@@ -1899,7 +1899,12 @@ fn test_credentials() -> bool {
 fn test_account_switch() -> bool {
     // SAFETY: All paths are NUL-terminated and wait4 and group buffers remain live.
     unsafe {
-        if mkdir(c"/run/login-test".as_ptr(), 0o777) != 0 {
+        if syscall(151, 3_u32) != 0
+            || syscall(151, 4_u32) != -1
+            || *__errno_location() != 22
+            || syscall(152) != 0
+            || mkdir(c"/run/login-test".as_ptr(), 0o777) != 0
+        {
             return false;
         }
         let private = open(c"/run/login-test/private".as_ptr(), 0x41, 0o600);
