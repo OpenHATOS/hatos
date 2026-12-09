@@ -193,7 +193,7 @@ extern "C" fn main(
     if !test_exec() {
         return 23;
     }
-    if !test_console_devices() {
+    if !test_console_devices() || !test_virtual_console() {
         return 24;
     }
     if !test_heap_and_writev() {
@@ -833,6 +833,23 @@ fn test_exec() -> bool {
             && getpid() == 1
             && syscall(72, 42_i32, 1_u64) == 1
             && close(42) == 0
+    }
+}
+
+fn test_virtual_console() -> bool {
+    let mut state = [0_u16; 3];
+    let activate = [1_u32, 0, 0];
+    // SAFETY: The console path is NUL-terminated and buffers match the Linux VT ABI.
+    unsafe {
+        let fd = open(c"/dev/tty0".as_ptr(), 2);
+        fd >= 0
+            && ioctl(fd, 0x5603, state.as_mut_ptr()) == 0
+            && state == [1, 0, 3]
+            && ioctl(fd, 0x560f, activate.as_ptr()) == 0
+            && ioctl(fd, 0x5607, 1_u32) == 0
+            && ioctl(fd, 0x5606, 2_u32) == -1
+            && *__errno_location() == 6
+            && close(fd) == 0
     }
 }
 

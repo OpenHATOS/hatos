@@ -351,7 +351,7 @@ fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
     let access = flags & open_flags::O_ACCMODE;
     let flags = access | (flags & open_flags::O_NONBLOCK);
     match rdev {
-        0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0400 | 0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
         0x0d40 if matches!(access, open_flags::O_RDONLY | open_flags::O_RDWR) => {
             Ok(File::Input(super::ps2::Input::Keyboard, flags))
         }
@@ -748,6 +748,7 @@ impl Namespace {
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
                 volume.create_char_dev("/console", 0o600, 5, 1)?;
+                volume.create_char_dev("/tty0", 0o600, 4, 0)?;
                 volume.create_char_dev("/tty1", 0o600, 4, 1)?;
                 volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
                 volume.create_char_dev("/null", 0o666, 1, 3)?;
@@ -2509,6 +2510,16 @@ pub(super) fn input_clock(fd: u64, clock: i32) -> i64 {
         Ok(0)
     })
     .unwrap_or_else(|error| error)
+}
+
+pub(super) fn require_virtual_console(fd: u64) -> Result<(), i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Console {
+            rdev: 0x0400 | 0x0401,
+            ..
+        } => Ok(()),
+        _ => Err(-errno::ENOTTY),
+    })
 }
 
 pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {

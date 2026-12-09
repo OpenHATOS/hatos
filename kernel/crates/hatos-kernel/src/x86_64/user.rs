@@ -2010,6 +2010,40 @@ fn input_ioctl(fd: u64, request: u32, address: u64) -> Result<i64, i64> {
     })
 }
 
+fn virtual_console_ioctl(fd: u64, request: u32, arg: u64) -> Result<i64, i64> {
+    super::fs::require_virtual_console(fd)?;
+    match request {
+        0x5603 => {
+            let output = user_buffer(arg, 6, true).ok_or(-errno::EFAULT)?;
+            // SAFETY: Linux vt_stat contains three consecutive u16 fields.
+            unsafe { output.cast::<[u16; 3]>().write_unaligned([1, 0, 3]) };
+        }
+        0x5606 | 0x5607 if arg == 1 => {}
+        0x5606 | 0x5607 => return Err(-errno::ENXIO),
+        0x5602 | 0x560f => {
+            let combined = request == 0x560f;
+            let input =
+                user_buffer(arg, if combined { 12 } else { 8 }, false).ok_or(-errno::EFAULT)?;
+            // SAFETY: The validated buffer holds vt_mode or vt_setactivate.
+            let (vt, mode) = unsafe {
+                if combined {
+                    (input.cast::<u32>().read_unaligned(), input.add(4).read())
+                } else {
+                    (1, input.read())
+                }
+            };
+            if vt != 1 {
+                return Err(-errno::ENXIO);
+            }
+            if mode != 0 {
+                return Err(-errno::EINVAL);
+            }
+        }
+        _ => return Err(-errno::ENOTTY),
+    }
+    Ok(0)
+}
+
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
@@ -2059,6 +2093,9 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
         }
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
+        0x5602 | 0x5603 | 0x5606 | 0x5607 | 0x560f => {
+            virtual_console_ioctl(fd, request, address).unwrap_or_else(|error| error)
+        }
         0x5421 => {
             let Some(input) = user_buffer(address, 4, false) else {
                 return -14;

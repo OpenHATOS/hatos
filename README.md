@@ -199,6 +199,9 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
+The x86 VM provides one virtual terminal. Login services can query VT 1
+and request automatic activation through `/dev/tty0` or `/dev/tty1`.
+
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
 packet. Each receive consumes one packet and discards any truncated bytes.
