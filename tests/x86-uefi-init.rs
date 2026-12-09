@@ -252,7 +252,7 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() || !test_account_switch() || !test_parent_death() {
+    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() {
         return 38;
     }
     let message =
@@ -2027,6 +2027,27 @@ fn test_credentials() -> bool {
             && *__errno_location() == 14
             && syscall(115, -1_i32, 0_u64) == -1
             && *__errno_location() == 22
+    }
+}
+
+static ALARM_DELIVERED: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn record_alarm(signal: i32) {
+    ALARM_DELIVERED.store(signal, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn test_alarm_handler() -> bool {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    // SAFETY: The signal target is a C ABI handler and poll requests zero descriptors.
+    unsafe {
+        signal(14, record_alarm) != usize::MAX
+            && syscall(37, 1_u32) == 0
+            && syscall(7, 0_u64, 0_u64, 3000_i32) == -1
+            && *__errno_location() == 4
+            && ALARM_DELIVERED.load(core::sync::atomic::Ordering::Relaxed) == 14
+            && syscall(37, 0_u32) == 0
     }
 }
 
