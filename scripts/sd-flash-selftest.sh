@@ -89,48 +89,55 @@ printf '\0' | dd of="$target" bs=1 seek=4096 conv=notrunc status=none
 card_command recover-card "${recovery[@]}" --token "$token"
 card_command verify-card "${recovery[@]}"
 
-# The A/B (ab1) layout goes through the same guards on a second loop device:
-# plan, token, flash, full readback (which covers the raw boot environment
-# copies below p1), a layout-mismatch refusal, and a re-verify of the card.
-sudo losetup -d "$device"
-device=
-ab1_dir="$work/ab1"
-mkdir -p "$ab1_dir/state"
-ab1_image="$ab1_dir/source.img"
-ab1_target="$ab1_dir/card.img"
-printf 'hatos-boot selftest\n' >"$ab1_dir/kernel8.img"
-printf 'selftest slot kernel\n' >"$ab1_dir/slot-Image"
-printf 'selftest update key\n' >"$ab1_dir/trusted.pub"
-ab1_boot=()
+# Exercise both A/B layouts through the same guarded flash and readback.
+mkdir "$work/ab-boot"
+printf 'hatos-boot selftest\n' >"$work/ab-boot/kernel8.img"
+printf 'selftest slot kernel\n' >"$work/ab-boot/slot-Image"
+printf 'selftest update key\n' >"$work/ab-boot/trusted.pub"
+ab_boot=()
 for name in bootcode.bin start.elf fixup.dat bcm2710-rpi-3-b.dtb overlays/disable-bt.dtbo config.txt generation; do
-    ab1_boot+=(--boot "$name=$work/boot/$name")
+    ab_boot+=(--boot "$name=$work/boot/$name")
 done
-"$binary" build --image "$ab1_image" --rootfs-list "$work/root.list" \
-    --data-layout "$work/data-layout" --layout ab1 \
-    --slot-kernel "$ab1_dir/slot-Image" --update-key "$ab1_dir/trusted.pub" \
-    "${ab1_boot[@]}" --boot "kernel8.img=$ab1_dir/kernel8.img"
-truncate -s 34359738368 "$ab1_target"
-printf 'keep this' | dd of="$ab1_target" bs=1 seek=31138512896 conv=notrunc status=none
-device=$(sudo losetup --find --show --partscan "$ab1_target")
-ab1_common=(--device "$device" --image "$ab1_image" --state-dir "$ab1_dir/state" --allow-loop-fixture)
-ab1_plan=$(card_command flash-plan "${ab1_common[@]}" "${initial[@]}")
-printf '%s\n' "$ab1_plan"
-grep -Fq 'Image layout: ab1' <<< "$ab1_plan"
-ab1_token=$(sed -n 's/^token: //p' <<< "$ab1_plan")
-[[ -n "$ab1_token" ]]
-expect_refusal 1 "does not match this disk attachment" flash "${ab1_common[@]}" "${initial[@]}" --token wrong
-card_command flash "${ab1_common[@]}" "${initial[@]}" --token "$ab1_token"
-card_command verify-card "${ab1_common[@]}" --full
-[[ $(dd if="$ab1_target" bs=1 skip=31138512896 count=9 status=none) == 'keep this' ]]
-# Both raw environment copies on the card equal the image's.
-for offset in 131072 524288; do
-    cmp <(dd if="$ab1_image" bs=1 skip="$offset" count=16384 status=none) \
-        <(dd if="$ab1_target" bs=1 skip="$offset" count=16384 status=none)
+for layout in ab1 ab2; do
+    sudo losetup -d "$device"
+    device=
+    ab_dir="$work/$layout"
+    mkdir -p "$ab_dir/state"
+    ab_image="$ab_dir/source.img"
+    ab_target="$ab_dir/card.img"
+    "$binary" build --image "$ab_image" --rootfs-list "$work/root.list" \
+        --data-layout "$work/data-layout" --layout "$layout" \
+        --slot-kernel "$work/ab-boot/slot-Image" --update-key "$work/ab-boot/trusted.pub" \
+        "${ab_boot[@]}" --boot "kernel8.img=$work/ab-boot/kernel8.img"
+    truncate -s 34359738368 "$ab_target"
+    printf 'keep this' | dd of="$ab_target" bs=1 seek=31138512896 conv=notrunc status=none
+    device=$(sudo losetup --find --show --partscan "$ab_target")
+    ab_common=(--device "$device" --image "$ab_image" --state-dir "$ab_dir/state" --allow-loop-fixture)
+    ab_plan=$(card_command flash-plan "${ab_common[@]}" "${initial[@]}")
+    printf '%s\n' "$ab_plan"
+    grep -Fq "Image layout: $layout" <<< "$ab_plan"
+    ab_token=$(sed -n 's/^token: //p' <<< "$ab_plan")
+    [[ -n "$ab_token" ]]
+    expect_refusal 1 "does not match this disk attachment" flash "${ab_common[@]}" "${initial[@]}" --token wrong
+    card_command flash "${ab_common[@]}" "${initial[@]}" --token "$ab_token"
+    card_command verify-card "${ab_common[@]}" --full
+    [[ $(dd if="$ab_target" bs=1 skip=31138512896 count=9 status=none) == 'keep this' ]]
+    for offset in 131072 524288; do
+        cmp <(dd if="$ab_image" bs=1 skip="$offset" count=16384 status=none) \
+            <(dd if="$ab_target" bs=1 skip="$offset" count=16384 status=none)
+    done
+    expect_refusal 1 "flashed with the $layout layout" verify-card \
+        --device "$device" --image "$image" --state-dir "$ab_dir/state" --allow-loop-fixture
+    if [[ $layout == ab1 ]]; then
+        printf '\0\0\0\0\0\0\0\0' | dd of="$ab_target" bs=1 seek=131072 conv=notrunc status=none
+        printf '\0\0\0\0\0\0\0\0' | dd of="$ab_target" bs=1 seek=524288 conv=notrunc status=none
+        expect_refusal 1 "environment" verify-card "${ab_common[@]}"
+    else
+        extended_start=$(python3 -c 'import struct, sys
+with open(sys.argv[1], "rb") as image:
+    image.seek(446 + 3 * 16 + 8)
+    print(struct.unpack("<I", image.read(4))[0])' "$ab_image")
+        printf '\0\0' | dd of="$ab_target" bs=1 seek="$((extended_start * 512 + 510))" conv=notrunc status=none
+        expect_refusal 1 "extended partition record" verify-card "${ab_common[@]}"
+    fi
 done
-# A card flashed with ab1 is not verified against a single-slot image.
-expect_refusal 1 "flashed with the ab1 layout" verify-card \
-    --device "$device" --image "$image" --state-dir "$ab1_dir/state" --allow-loop-fixture
-# A damaged environment pair makes the card unbootable and the verification fail.
-printf '\0\0\0\0\0\0\0\0' | dd of="$ab1_target" bs=1 seek=131072 conv=notrunc status=none
-printf '\0\0\0\0\0\0\0\0' | dd of="$ab1_target" bs=1 seek=524288 conv=notrunc status=none
-expect_refusal 1 "environment" verify-card "${ab1_common[@]}"

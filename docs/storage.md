@@ -298,9 +298,8 @@ fallback was verified in QEMU.
 
 `just sd-flash-selftest` is the advisory CI test. It requires `sudo` and uses
 only disposable loop devices backed by files under `build/fixtures/`. It
-flashes and fully verifies a single-layout image, then an `ab1` image: the
-plan names the layout, the raw environment copies on the card equal the
-image's, verifying an `ab1` card against a single-layout image is refused, and
-a card with both environment copies destroyed fails verification. The `ab1`
-part has not run locally (it needs `sudo`); the host tests cover the same
-checks against image files.
+flashes and fully verifies single-slot, `ab1`, and `ab2` images. It checks
+that the A/B cards retain their boot environment and that verification
+rejects the wrong layout, damaged `ab1` environment copies, or a damaged
+`ab2` extended partition record. The `ab2` loop run still needs verification
+with `sudo`. The host tests exercised `ab2` readback against an image file.
