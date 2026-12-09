@@ -35,24 +35,31 @@ def parse_root_row(stdout: str) -> dict[str, str] | None:
     return None
 
 
-def scan_manifest(manifest_path: Path, target: str | None = None) -> dict[str, str]:
+def scan_manifest(
+    manifest_path: Path,
+    target: str | None = None,
+    features: list[str] | None = None,
+) -> dict[str, str]:
     """Run cargo-geiger for a single crate manifest and return parsed root metrics."""
     env = os.environ.copy()
     if target:
         env["CARGO_BUILD_TARGET"] = target
+    cmd = [
+        "cargo",
+        "geiger",
+        "--locked",
+        "--color",
+        "never",
+        "--output-format",
+        "Ascii",
+        "--manifest-path",
+        str(manifest_path.resolve()),
+        "--quiet",
+    ]
+    if features:
+        cmd.extend(["--features", ",".join(features)])
     proc = subprocess.run(
-        [
-            "cargo",
-            "geiger",
-            "--locked",
-            "--color",
-            "never",
-            "--output-format",
-            "Ascii",
-            "--manifest-path",
-            str(manifest_path.resolve()),
-            "--quiet",
-        ],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -112,10 +119,30 @@ def collect_reports(root: Path, pr_base: str | None = None) -> list[tuple[str, d
         ]
     for manifest in userspace_manifests:
         reports.append(("userspace", scan_manifest(manifest)))
-    for manifest in sorted(glob.glob(str(root / "kernel/crates/*/Cargo.toml"))):
-        reports.append(
-            ("kernel", scan_manifest(Path(manifest), target="aarch64-unknown-none-softfloat"))
-        )
+    for manifest_str in sorted(glob.glob(str(root / "kernel/crates/*/Cargo.toml"))):
+        manifest = Path(manifest_str)
+        if manifest.parent.name == "hatos-kernel":
+            reports.append(
+                (
+                    "kernel (aarch64)",
+                    scan_manifest(
+                        manifest,
+                        target="aarch64-unknown-none-softfloat",
+                        features=["x86-uefi"],
+                    ),
+                )
+            )
+            x86_row = scan_manifest(
+                manifest,
+                target="x86_64-unknown-uefi",
+                features=["x86-uefi"],
+            )
+            x86_row["crate"] = "hatos-kernel-x86"
+            reports.append(("kernel (x86_64-uefi)", x86_row))
+        else:
+            reports.append(
+                ("kernel", scan_manifest(manifest, target="aarch64-unknown-none-softfloat"))
+            )
     return reports
 
 
