@@ -284,7 +284,8 @@ newline. The guest verifier reported an exact match.
 
 Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
-The panel and some desktop services may fail during initialization. Keep the COSMIC VM separate
+XWayland is unavailable. The panel and some desktop services may fail
+during initialization. Keep the COSMIC VM separate
 from physical hardware and the ordinary HATOS boot targets.
 
 

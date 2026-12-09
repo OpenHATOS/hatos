@@ -10,16 +10,28 @@ import time
 import uuid
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("base", type=Path)
     parser.add_argument("alpine", type=Path)
-    parser.add_argument("config", type=Path)
     parser.add_argument("stage", type=Path)
     args = parser.parse_args()
+    alpine = args.alpine.resolve(strict=True)
+    stage = args.stage.resolve(strict=True)
+    if (
+        stage.parent != ROOT / "build/x86-cosmic"
+        or not stage.name.startswith("stage.")
+        or not stage.is_dir()
+        or stage.stat().st_mode & 0o077
+    ):
+        parser.error("stage must be a private build/x86-cosmic/stage.* directory")
+    config = ROOT / "config/cosmic-vm"
 
+    base = ROOT / "build/x86-linux/stage/guest.list"
     entries = {}
-    for line in args.base.read_text().splitlines():
+    for line in base.read_text().splitlines():
         fields = line.split()
         if fields and not line.lstrip().startswith("#"):
             entries[fields[1]] = line
@@ -42,30 +54,35 @@ def main():
         directory(str(Path(path).parent))
         entries[path] = f"slink {path} {destination} 777 0 0"
 
-    for line in (args.config / "alpine-files.list").read_text().splitlines():
+    def payload_file(path):
+        source = path.resolve(strict=True)
+        if not source.is_relative_to(alpine):
+            raise ValueError(f"COSMIC payload path escapes its root: {path}")
+        return source
+
+    for line in (config / "alpine-files.list").read_text().splitlines():
         if line and not line.startswith("#"):
             path, relative, mode = line.split()
-            file(path, args.alpine / relative, mode)
+            file(path, payload_file(alpine / relative), mode)
 
     for tree in (
         "/usr/share/X11/xkb", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
     ):
-        root = args.alpine / tree.lstrip("/")
+        root = alpine / tree.lstrip("/")
         items = [root] if root.is_symlink() else [root, *sorted(root.rglob("*"))]
         for item in items:
-            path = "/" + item.relative_to(args.alpine).as_posix()
+            path = "/" + item.relative_to(alpine).as_posix()
             if item.is_symlink():
                 symlink(path, os.readlink(item))
             elif item.is_dir():
                 directory(path)
             elif item.is_file():
-                file(path, item)
+                file(path, payload_file(item))
 
     for path in ("/home/cosmic", "/home/cosmic/.config", "/home/cosmic/.local",
                  "/home/cosmic/.local/share"):
         directory(path, "700", "1001 1001")
-    directory("/tmp/.X11-unix", "1777")
     for path, target in {
         "/bin/sh": "/bin/busybox",
         "/usr/bin/env": "/bin/busybox",
@@ -83,15 +100,15 @@ def main():
         "/etc/login.defs": "login.defs",
         "/usr/share/wayland-sessions/cosmic.desktop": "cosmic.desktop",
     }.items():
-        file(path, args.config / name)
+        file(path, config / name)
     for path, name in {
         "/etc/greetd/start-greeter.sh": "start-greeter.sh",
         "/usr/bin/hatos-cosmic-session": "session.sh",
         "/usr/bin/hatos-cosmic-session-body": "session-body.sh",
     }.items():
-        file(path, args.config / name, "755")
-    file("/bin/hatos-cosmic-probe", args.stage / "init", "755")
-    file("/usr/bin/hatos-verify-cosmic-editor", args.stage / "verify-editor", "755")
+        file(path, config / name, "755")
+    file("/bin/hatos-cosmic-probe", stage / "init", "755")
+    file("/usr/bin/hatos-verify-cosmic-editor", stage / "verify-editor", "755")
 
     if sys.stdin.isatty():
         password = getpass("Password for the disposable COSMIC guest: ")
@@ -103,27 +120,26 @@ def main():
         ["openssl", "passwd", "-6", "-stdin"], input=password + "\n", text=True,
         capture_output=True, check=True,
     ).stdout.strip()
-    shadow = args.stage / "shadow"
+    shadow = stage / "shadow"
     day = int(time.time()) // 86400
     shadow.write_text(f"root:!:{day}:0:99999:7:::\n"
                       f"cosmic-greeter:!:{day}:0:99999:7:::\n"
                       f"cosmic:{shadow_hash}:{day}:0:99999:7:::\n")
     file("/etc/shadow", shadow, "600")
     for name in ("passwd", "group"):
-        file(f"/etc/{name}", args.config / name)
-    machine_id = args.stage / "machine-id"
+        file(f"/etc/{name}", config / name)
+    machine_id = stage / "machine-id"
     machine_id.write_text(uuid.uuid4().hex + "\n")
     file("/etc/machine-id", machine_id, "444")
-    system_bus = args.stage / "system.conf"
-    upstream = args.alpine / "usr/share/dbus-1/system.conf"
-    config = upstream.read_text()
+    system_bus = stage / "system.conf"
+    upstream = payload_file(alpine / "usr/share/dbus-1/system.conf").read_text()
     # HATOS starts the system bus as messagebus. Retain the upstream bus policy.
-    if config.count("<user>messagebus</user>") != 1:
+    if upstream.count("<user>messagebus</user>") != 1:
         raise ValueError("Unexpected Alpine D-Bus system configuration")
-    system_bus.write_text(config.replace("<user>messagebus</user>", "", 1))
+    system_bus.write_text(upstream.replace("<user>messagebus</user>", "", 1))
     file("/usr/share/dbus-1/system.conf", system_bus)
 
-    (args.stage / "guest.list").write_text("\n".join(entries.values()) + "\n")
+    (stage / "guest.list").write_text("\n".join(entries.values()) + "\n")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ done
 (
     flock 9
     bash scripts/stage-x86-guest.sh
-    python3 scripts/stage-x86-cosmic.py "$shared/stage/guest.list" "$alpine" "$config" "$stage"
+    python3 scripts/stage-x86-cosmic.py "$alpine" "$stage"
     python3 scripts/pack-initramfs.py "$stage/guest.list" "$stage/root.cpio"
 ) 9>"$shared/build.lock"
 export CARGO_TARGET_DIR=$out/kernel-target
