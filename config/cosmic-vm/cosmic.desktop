@@ -1,0 +1,5 @@
+[Desktop Entry]
+Name=COSMIC
+Type=Application
+Exec=/bin/sh /usr/bin/hatos-cosmic-session
+DesktopNames=COSMIC

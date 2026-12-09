@@ -336,6 +336,12 @@ run-x86-rust-desktop: build-x86-rust-desktop
     python3 scripts/hatos-x86-rust-desktop.py
 
 # Boot the x86-64 Rust desktop and verify Notes through mouse and keyboard input.
+build-x86-cosmic:
+    bash scripts/build-x86-cosmic.sh
+
+run-x86-cosmic:
+    python3 scripts/hatos-x86-rust-desktop.py --cosmic
+
 smoke-x86-rust-desktop: build-x86-rust-desktop
     python3 scripts/hatos-x86-rust-desktop.py --smoke
 
