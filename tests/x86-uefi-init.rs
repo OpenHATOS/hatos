@@ -836,6 +836,28 @@ fn test_exec() -> bool {
     }
 }
 
+fn test_console_session(fd: i32) -> bool {
+    // SAFETY: The child uses the inherited console descriptor and wait4 has writable status.
+    unsafe {
+        for _ in 0..2 {
+            let child = syscall(57);
+            if child == 0 {
+                let denied = ioctl(fd, 0x540e, 0_u32) == -1 && *__errno_location() == 1;
+                let passed = denied
+                    && syscall(112) == i64::from(getpid())
+                    && ioctl(fd, 0x540e, 0_u32) == 0;
+                syscall(231, i32::from(!passed));
+                return false;
+            }
+            let mut status = -1_i32;
+            if child < 0 || syscall(61, child, &raw mut status, 0_i32, 0_u64) != child || status != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn test_virtual_console() -> bool {
     let mut state = [0_u16; 3];
     let activate = [1_u32, 0, 0];
@@ -849,6 +871,7 @@ fn test_virtual_console() -> bool {
             && ioctl(fd, 0x5607, 1_u32) == 0
             && ioctl(fd, 0x5606, 2_u32) == -1
             && *__errno_location() == 6
+            && test_console_session(fd)
             && close(fd) == 0
     }
 }

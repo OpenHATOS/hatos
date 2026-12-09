@@ -680,6 +680,30 @@ fn setpgid(pid: i32, group: i32) -> i64 {
     0
 }
 
+// VT 1 is the only graphical console on the x86 guest.
+static mut CONSOLE_SESSION: Option<i32> = None;
+
+fn claim_console(fd: u64, force: u64) -> Result<i64, i64> {
+    super::fs::require_virtual_console(fd)?;
+    // SAFETY: The synchronous dispatcher exclusively owns the console session.
+    unsafe {
+        let caller = ACTIVE;
+        let owner = CONSOLE_SESSION;
+        if owner == Some(caller.session) {
+            return Ok(0);
+        }
+        let may_steal = force == 1
+            && caller
+                .credentials
+                .is_privileged(kernel_core::cred::CAP_SYS_ADMIN);
+        if caller.tgid != caller.session || (owner.is_some() && !may_steal) {
+            return Err(-errno::EPERM);
+        }
+        CONSOLE_SESSION = Some(caller.session);
+    }
+    Ok(0)
+}
+
 fn setsid() -> i64 {
     // SAFETY: Only the synchronous dispatcher reads and updates task identities.
     unsafe {
@@ -990,6 +1014,9 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
     // SAFETY: Only the synchronous dispatcher manages task state.
     unsafe {
         let exiting = ACTIVE.tgid;
+        if CONSOLE_SESSION == Some(exiting) {
+            CONSOLE_SESSION = None;
+        }
         for task in &mut *addr_of_mut!(RUNNABLE) {
             if task.context.id.parent == exiting {
                 task.context.id.parent = 1;
@@ -2092,6 +2119,7 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             let value = unsafe { input.cast::<u32>().read_unaligned() };
             super::fs::pty_ioctl(fd, request, value).map_or_else(|error| error, |_| 0)
         }
+        0x540e => claim_console(fd, address).unwrap_or_else(|error| error),
         0x4b3a | 0x4b45 => super::fs::console_ioctl(fd, request, address),
         0x5602 | 0x5603 | 0x5606 | 0x5607 | 0x560f => {
             virtual_console_ioctl(fd, request, address).unwrap_or_else(|error| error)

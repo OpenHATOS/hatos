@@ -88,6 +88,8 @@ The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
 The x86 VM provides one virtual terminal. Login services can query VT 1
 and request automatic activation through `/dev/tty0` or `/dev/tty1`.
+A session leader can claim the console with `TIOCSCTTY`. The kernel
+releases the claim when that leader exits.
 
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
