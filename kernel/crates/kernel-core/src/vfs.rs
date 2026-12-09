@@ -9,14 +9,28 @@ use crate::{
     frame::PAGE_SIZE,
     mount::NodeKind,
 };
-use alloc::{
-    collections::BTreeMap,
-    string::{String, ToString},
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 
 /// Unique inode identifier within a [`MemFs`] instance.
 pub type InodeId = u64;
+
+/// Maximum number of inodes permitted in a [`MemFs`] instance.
+pub const MAX_MEMFS_INODES: usize = 65_536;
+const MAX_NAME_LEN: usize = 255;
+
+fn try_clone_str(s: &str) -> Result<String, i64> {
+    let mut out = String::new();
+    out.try_reserve(s.len()).map_err(|_| -errno::ENOMEM)?;
+    out.push_str(s);
+    Ok(out)
+}
+
+fn try_clone_name(name: &str) -> Result<String, i64> {
+    if name.len() > MAX_NAME_LEN {
+        return Err(-errno::ENAMETOOLONG);
+    }
+    try_clone_str(name)
+}
 
 /// Type-specific payload stored inside an in-memory inode.
 #[derive(Debug, Clone)]
@@ -509,6 +523,7 @@ impl MemFs {
                 _ => {}
             }
         }
+        let new_name_owned = try_clone_name(new_name)?;
         if let InodeKind::Dir(entries) = &mut self
             .inodes
             .get_mut(&old_parent_id)
@@ -523,7 +538,7 @@ impl MemFs {
             .ok_or(-errno::ENOENT)?
             .kind
         {
-            entries.insert(new_name.to_string(), moved_id);
+            entries.insert(new_name_owned, moved_id);
         }
         self.inodes.get_mut(&moved_id).ok_or(-errno::ENOENT)?.parent = new_parent_id;
         if let Some(old_id) = replaced {
@@ -677,12 +692,13 @@ impl MemFs {
     pub fn create_symlink(&mut self, normalized: &str, target: &str) -> Result<InodeId, i64> {
         let (parent_path, name) = split_parent(normalized).ok_or(-errno::EEXIST)?;
         let parent_id = self.lookup(parent_path)?;
+        let target_owned = try_clone_str(target)?;
         self.insert_child(
             parent_id,
             name,
             file_mode::S_IFLNK | 0o777,
             1,
-            InodeKind::Symlink(target.to_string()),
+            InodeKind::Symlink(target_owned),
             true,
         )
     }
@@ -751,9 +767,10 @@ impl MemFs {
         if entries.contains_key(name) {
             return Err(-errno::EEXIST);
         }
+        let name_owned = try_clone_name(name)?;
         if let Some(InodeKind::Dir(entries)) = self.inodes.get_mut(&parent_id).map(|p| &mut p.kind)
         {
-            entries.insert(name.to_string(), target_id);
+            entries.insert(name_owned, target_id);
         }
         if let Some(target) = self.inodes.get_mut(&target_id) {
             target.nlink = target.nlink.saturating_add(1);
@@ -929,7 +946,9 @@ impl MemFs {
         let InodeKind::Dir(children) = &inode.kind else {
             return Err(-errno::ENOTDIR);
         };
-        let mut out = Vec::with_capacity(children.len() + 2);
+        let mut out = Vec::new();
+        out.try_reserve(children.len() + 2)
+            .map_err(|_| -errno::ENOMEM)?;
         out.push(DirEntry {
             ino: id,
             name: String::from("."),
@@ -944,7 +963,7 @@ impl MemFs {
             if let Some(child) = self.inodes.get(&child_id) {
                 out.push(DirEntry {
                     ino: child_id,
-                    name: name.clone(),
+                    name: try_clone_str(name)?,
                     kind: child.dirent_type(),
                 });
             }
@@ -989,6 +1008,10 @@ impl MemFs {
             };
             children.get(name).copied()
         };
+        if existing.is_none() && self.inodes.len() >= MAX_MEMFS_INODES {
+            return Err(-errno::ENOSPC);
+        }
+        let name_owned = try_clone_name(name)?;
         if let Some(old_id) = existing {
             if !replace {
                 return Err(-errno::EEXIST);
@@ -1014,7 +1037,7 @@ impl MemFs {
         );
         if let Some(InodeKind::Dir(children)) = self.inodes.get_mut(&parent_id).map(|i| &mut i.kind)
         {
-            children.insert(name.to_string(), id);
+            children.insert(name_owned, id);
         }
         Ok(id)
     }
@@ -1302,5 +1325,17 @@ mod status_flag_tests {
             fs.stat(fifo).unwrap().st_mode & file_mode::S_IFMT,
             file_mode::S_IFIFO
         );
+    }
+
+    #[test]
+    fn memfs_rejects_oversized_names_with_enametoolong() {
+        let mut fs = MemFs::new(1, 0x0102_1994, Some(4 * 1024 * 1024));
+        let too_long = alloc::format!("/{}", "a".repeat(256));
+        assert_eq!(
+            fs.create_file(&too_long, 0o644, false),
+            Err(-errno::ENAMETOOLONG)
+        );
+        assert_eq!(fs.mkdir(&too_long, 0o755), Err(-errno::ENAMETOOLONG));
+        assert_eq!(try_clone_str("ok").as_deref(), Ok("ok"));
     }
 }
