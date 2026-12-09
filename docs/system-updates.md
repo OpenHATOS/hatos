@@ -189,9 +189,23 @@ bank and before saving the final staging state. Readback found the original
 confirmed bank and root intact and no staged trial. The guest then booted
 the confirmed root.
 
-Physical verification of the Pi firmware switch and failed-selector
-recovery remains pending. Use `ab1` for the demo until the `ab2` bench tests
-pass.
+On December 9, 2026, the Pi 3 B Rev 1.2 bench card was provisioned in
+place through U-Boot TFTP. The bootloader read back each programmed
+range and sampled the erased ranges before rebooting. The Pi firmware
+selected bank A, and HATOS mounted its paired root. The generation 1
+bench bundle used on the Pi and in QEMU had SHA-256
+`c4466e04f1c1b5ee52f3df896de76561cc56ae074daa997a6844cdfcabf1ea4d`.
+
+On the physical Pi, a power cut after the updater invalidated the inactive
+FAT header left the confirmed A pair bootable. After power returned, the
+inactive header still read as zero and no trial was staged. The Pi then
+staged the healthy bundle, booted bank B and its paired root under the
+120-second watchdog, confirmed it, and stayed on B after reboot. Explicit
+rollback restored A. A generation 2 bundle with no `kernel8.img` in bank B
+staged successfully, but the candidate selector did not start. Removing
+and restoring power selected A and the update status reported a failed B
+trial. These hardware runs used signed bundles stored on the card. The
+public `ab2` demo channel has yet to be activated.
 
 For release qualification, stage the same signed bundle in QEMU and on
 the Pi and record the bundle SHA-256 in both runs. Check the candidate FAT
