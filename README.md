@@ -200,7 +200,8 @@ Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
 The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
-presents a guest-written framebuffer using legacy modesetting. See the
+presents a guest-written framebuffer using legacy modesetting. Sysfs lists
+the card when the diagnostic is enabled. See the
 [kernel build guide](docs/kernel-build.md) for the QEMU
 smoke command and current display limitations.
 

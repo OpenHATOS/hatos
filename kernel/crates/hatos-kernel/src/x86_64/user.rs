@@ -5,6 +5,7 @@ use core::{
     arch::{asm, naked_asm},
     ptr::{addr_of_mut, copy_nonoverlapping},
 };
+use kernel_core::abi::clock_id;
 use kernel_core::{
     abi::{CMsgHdr, IoVec, MsgHdr, errno, sock},
     elf::ElfImage,
@@ -2780,12 +2781,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         228 => clock_gettime(args[0], args[1]),
         24 => schedule(frame, 0),
         204 => sched_getaffinity(args).unwrap_or_else(|error| error),
-        35 => sleep_task(
-            frame,
-            kernel_core::abi::clock_id::CLOCK_MONOTONIC,
-            0,
-            args[0],
-        ),
+        35 => sleep_task(frame, clock_id::CLOCK_MONOTONIC, 0, args[0]),
         230 => sleep_task(frame, args[0], args[1], args[2]),
         257 => openat(args).unwrap_or_else(|error| error),
         16 => ioctl(args[0], args[1], args[2]),
@@ -2803,6 +2799,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         14 => sigprocmask(&args),
         20 => writev(args[0], args[1], args[2]),
         21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
+        32 => super::fs::fcntl(args[0], kernel_core::abi::fcntl::F_DUPFD, 0),
         33 => super::fs::dup2(args[0], args[1]),
         39 => i64::from(current_pid()),
         186 => i64::from(current_tid()),

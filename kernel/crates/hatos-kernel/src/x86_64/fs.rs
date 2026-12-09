@@ -161,6 +161,30 @@ fn populate_input_names(volume: &mut MemFs) -> Result<(), i64> {
     Ok(())
 }
 
+fn populate_drm_sysfs(volume: &mut MemFs) -> Result<(), i64> {
+    const CARD: &str = "/devices/virtual/drm/card0";
+    volume.mkdir_all(CARD, 0o755)?;
+    volume.mkdir_all("/class/drm", 0o755)?;
+    volume.mkdir_all("/dev/char", 0o755)?;
+    volume.create_symlink("/class/drm/card0", "../../devices/virtual/drm/card0")?;
+    volume.create_symlink("/dev/char/226:0", "../../devices/virtual/drm/card0")?;
+    volume.create_symlink(
+        "/devices/virtual/drm/card0/subsystem",
+        "../../../../class/drm",
+    )?;
+    for (path, contents) in [
+        ("/devices/virtual/drm/card0/dev", b"226:0\n".as_slice()),
+        (
+            "/devices/virtual/drm/card0/uevent",
+            b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n".as_slice(),
+        ),
+    ] {
+        let inode = volume.create_file(path, 0o444, false)?;
+        volume.write_at(inode, 0, contents)?;
+    }
+    Ok(())
+}
+
 fn input_minor(input: super::ps2::Input) -> u64 {
     match input {
         super::ps2::Input::Keyboard => 64,
@@ -523,6 +547,9 @@ impl Namespace {
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
                 populate_input_names(&mut volume)?;
+                if super::virtio_gpu::active() {
+                    populate_drm_sysfs(&mut volume)?;
+                }
             }
             "devtmpfs" => {
                 volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
@@ -1160,7 +1187,7 @@ impl Namespace {
             let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
             if !matches!(
                 self.files.get(&descriptor.file),
-                Some(File::Regular { .. } | File::Null { .. })
+                Some(File::Regular { .. } | File::Null { .. } | File::DrmCard(_))
             ) {
                 return Err(-errno::EOPNOTSUPP);
             }

@@ -917,8 +917,54 @@ fn test_drm(enabled: bool) -> bool {
             && crtc[9] == 25_175
             && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
             && name == *b"hatos"
+            && test_drm_sysfs()
+            && syscall(16, fd, 0x641e_u64) == 0
+            && test_drm_master(fd)
             && test_drm_buffer(fd, &identifiers, &mut crtc)
             && close(fd) == 0
+            && test_drm_master_released()
+    }
+}
+
+fn test_drm_master(fd: i32) -> bool {
+    // SAFETY: These DRM ioctls take no pointer argument.
+    unsafe {
+        let other = open(c"/dev/dri/card0".as_ptr(), 2);
+        let duplicate = syscall(32, fd) as i32;
+        other >= 0
+            && duplicate >= 0
+            && syscall(16, duplicate, 0x641e_u64) == 0
+            && close(duplicate) == 0
+            && syscall(16, other, 0x641e_u64) == -1
+            && syscall(16, fd, 0x641f_u64) == 0
+            && syscall(16, other, 0x641e_u64) == 0
+            && close(other) == 0
+            && syscall(16, fd, 0x641e_u64) == 0
+    }
+}
+
+fn test_drm_master_released() -> bool {
+    // SAFETY: The DRM ioctl takes no pointer argument.
+    unsafe {
+        let fd = open(c"/dev/dri/card0".as_ptr(), 2);
+        fd >= 0 && syscall(16, fd, 0x641e_u64) == 0 && close(fd) == 0
+    }
+}
+
+fn test_drm_sysfs() -> bool {
+    let mut bytes = [0_u8; 64];
+    // SAFETY: The C strings are static and the read has a writable buffer.
+    unsafe {
+        let card = open(c"/sys/class/drm/card0/uevent".as_ptr(), 0);
+        let alias = open(c"/sys/dev/char/226:0/dev".as_ptr(), 0);
+        card >= 0
+            && alias >= 0
+            && read(card, bytes.as_mut_ptr(), bytes.len()) == 54
+            && bytes[..54] == *b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"
+            && read(alias, bytes.as_mut_ptr(), bytes.len()) == 6
+            && bytes[..6] == *b"226:0\n"
+            && close(card) == 0
+            && close(alias) == 0
     }
 }
 

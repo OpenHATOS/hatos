@@ -10,7 +10,7 @@ use alloc::{
 };
 use core::{
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use kernel_core::abi::errno;
 
@@ -21,6 +21,7 @@ const CRTC: u32 = 1;
 const ENCODER: u32 = 2;
 const CONNECTOR: u32 = 3;
 
+static MASTER_HELD: AtomicBool = AtomicBool::new(false);
 static NEXT_FB: AtomicU32 = AtomicU32::new(4);
 static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 const BUFFER_OFFSET: u64 = 4096;
@@ -55,6 +56,7 @@ impl Drop for Buffer {
 
 pub(super) struct Card {
     access: u32,
+    master: bool,
     buffer: Option<(u32, Rc<Buffer>)>,
     next_handle: u32,
     framebuffer: Option<(u32, Rc<Buffer>)>,
@@ -64,10 +66,31 @@ impl Card {
     pub(super) fn new(access: u32) -> Self {
         Self {
             access,
+            master: false,
             buffer: None,
             next_handle: 1,
             framebuffer: None,
         }
+    }
+
+    fn set_master(&mut self) -> Result<(), i64> {
+        self.check_write()?;
+        if !self.master {
+            MASTER_HELD
+                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                .map_err(|_| -errno::EBUSY)?;
+            self.master = true;
+        }
+        Ok(())
+    }
+
+    fn drop_master(&mut self) -> Result<(), i64> {
+        if !self.master {
+            return Err(-errno::EINVAL);
+        }
+        self.master = false;
+        MASTER_HELD.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn check_write(&self) -> Result<(), i64> {
@@ -171,6 +194,9 @@ impl Card {
     }
 
     fn present(&self, address: u64) -> Result<(), i64> {
+        if !self.master {
+            return Err(-errno::EACCES);
+        }
         let args = read::<104>(address)?;
         let (id, buffer) = self.framebuffer.as_ref().ok_or(-errno::ENOENT)?;
         if [8, 12, 16, 20, 24, 32].map(|offset| u32_at(&args, offset)) != [1, CRTC, *id, 0, 0, 1]
@@ -197,6 +223,7 @@ impl Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
+        let _ = self.drop_master();
         self.release_framebuffer();
     }
 }
@@ -310,6 +337,8 @@ fn version(address: u64) -> Result<(), i64> {
 pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i64> {
     match request {
         0xc040_6400 => version(address),
+        0x641e => card.set_master(),
+        0x641f => card.drop_master(),
         0xc040_64a0 => resources(address),
         0xc068_64a1 => {
             let mut args = read::<104>(address)?;

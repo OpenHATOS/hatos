@@ -91,7 +91,12 @@ the VirtIO GPU control queue on the QEMU root bus. The kernel queries
 QEMU for the enabled scanout and its dimensions, then presents a two-color
 640×480 frame. The guest smoke queries the DRM/KMS topology, maps a dumb
 buffer, writes a new test pattern and presents it using legacy modesetting.
-The host checks the new colors in a QEMU screenshot. The experimental
+The host checks the new colors in a QEMU screenshot. The smoke also checks
+that the card can be found through the DRM class and device-number links
+in sysfs. It verifies that duplicated descriptors share DRM master ownership
+and that independent open files cannot claim it at the same time. Seat
+managers can pass the open card to a compositor over a Unix stream socket.
+The experimental
 `/dev/dri/card0` supports one 640×480 XRGB8888 buffer and framebuffer per
 open file, with one active mapping per process. Atomic KMS, page-flip
 events, and Mesa buffer sharing are still pending. This opt-in diagnostic
