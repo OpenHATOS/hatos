@@ -374,6 +374,7 @@ pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
 struct SuspendedFiles {
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
+    executable: String,
 }
 
 struct Namespace {
@@ -383,6 +384,7 @@ struct Namespace {
     locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
+    executable: String,
     cmdline: Vec<u8>,
     framebuffer: Option<super::gop::Framebuffer>,
     suspended: BTreeMap<i32, SuspendedFiles>,
@@ -493,6 +495,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
                 ),
             ]),
             cwd,
+            executable: "/init".into(),
             cmdline,
             framebuffer,
             suspended: BTreeMap::new(),
@@ -728,6 +731,7 @@ impl Namespace {
         let mut volume = MemFs::new(u64::from(id.0), magic, limit);
         match kind {
             "proc" => {
+                volume.mkdir_all("/self", 0o555)?;
                 let cmdline = volume.create_file("/cmdline", 0o444, false)?;
                 volume.write_at(cmdline, 0, &self.cmdline)?;
             }
@@ -1728,8 +1732,17 @@ pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
     })
 }
 
-pub(super) fn close_on_exec() {
+pub(super) fn read_program(path: &str, limit: usize) -> Result<(Vec<u8>, String), i64> {
+    let executable_path = with_root(|ns| {
+        let location = ns.lookup(path)?;
+        ns.tree.path_of(&location, &mut ns.volumes)
+    })?;
+    Ok((executable(path, limit)?, executable_path))
+}
+
+pub(super) fn finish_exec(executable: String) {
     let _ = with_root(|ns| {
+        ns.executable = executable;
         while let Some((&fd, _)) = ns
             .descriptors
             .iter()
@@ -1751,6 +1764,7 @@ fn save_child_files(key: i32) -> Result<(), i64> {
             SuspendedFiles {
                 descriptors: ns.descriptors.clone(),
                 cwd: ns.cwd.clone(),
+                executable: ns.executable.clone(),
             },
         );
         Ok(())
@@ -1777,6 +1791,7 @@ pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
         let previous = SuspendedFiles {
             descriptors: core::mem::replace(&mut ns.descriptors, next.descriptors),
             cwd: core::mem::replace(&mut ns.cwd, next.cwd),
+            executable: core::mem::replace(&mut ns.executable, next.executable),
         };
         if !exiting {
             ns.suspended.insert(from, previous);
@@ -2367,6 +2382,22 @@ pub(super) fn flock(fd: u64, operation: u32) -> Result<(), i64> {
 
 pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
     with_root(|ns| {
+        let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+        if name == "exe" {
+            let parent = ns.lookup_at(fd, if parent.is_empty() { "/" } else { parent }, true)?;
+            let spec = ns.tree.spec(parent.mount).ok_or(-errno::ENOENT)?;
+            if spec.fstype == "proc"
+                && let VnodeKey::Ino(inode) = parent.vnode
+                && ns
+                    .volumes
+                    .get(&spec.fs)
+                    .ok_or(-errno::ENOENT)?
+                    .node_path(inode)?
+                    == "/self"
+            {
+                return Ok(ns.executable.clone());
+            }
+        }
         let location = ns.lookup_at(fd, path, false)?;
         let filesystem = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
         let VnodeKey::Ino(inode) = location.vnode else {

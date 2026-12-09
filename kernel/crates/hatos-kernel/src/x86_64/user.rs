@@ -894,7 +894,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
     let env: Vec<&str> = env.iter().map(String::as_str).collect();
-    let elf = super::fs::executable(&path, USER_SIZE)?;
+    let (elf, executable) = super::fs::read_program(&path, USER_SIZE)?;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
     let interpreter = if let Some(path) = image.interpreter(&elf) {
         let base = usize::try_from(image.highest_vaddr)
@@ -961,7 +961,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         POLL_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
-    super::fs::close_on_exec();
+    super::fs::finish_exec(executable);
     if let Some(mut image) = previous_image {
         let child = save_context(frame, 0);
         // SAFETY: This is the vfork parent observed before the address-space swap.

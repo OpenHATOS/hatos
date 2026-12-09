@@ -151,7 +151,7 @@ extern "C" fn main(
     if !test_pty() {
         return 10;
     }
-    if !test_datagram() || !test_datagram_pair() {
+    if !test_datagram() || !test_datagram_pair() || !test_proc_exe() {
         return 12;
     }
     if !test_directory() {
@@ -341,6 +341,15 @@ fn test_pty() -> bool {
     }
 }
 
+fn test_proc_exe() -> bool {
+    let mut buffer = [0_u8; 16];
+    // SAFETY: The path is NUL-terminated and the output buffer is writable.
+    unsafe {
+        syscall(89, c"/proc/self/exe".as_ptr(), buffer.as_mut_ptr(), buffer.len()) == 5
+            && &buffer[..5] == b"/init"
+    }
+}
+
 fn test_datagram_pair() -> bool {
     let mut fds = [-1_i32; 2];
     let mut buffer = [0_u8; 8];
@@ -455,8 +464,9 @@ fn test_directory() -> bool {
             || syscall(217, fd, entries.as_mut_ptr(), 48_usize) != 48
             || &entries[19..21] != b".\0"
             || &entries[43..46] != b"..\0"
-            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 32
+            || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 56
             || &entries[19..27] != b"cmdline\0"
+            || &entries[51..56] != b"self\0"
             || syscall(217, fd, entries.as_mut_ptr(), entries.len()) != 0
             || syscall(262, fd, c"cmdline".as_ptr(), stat.as_mut_ptr(), 0_u64) != 0
         {
