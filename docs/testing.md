@@ -387,6 +387,9 @@ tracked in `supply-chain/config.toml` `exemptions` (baseline: 51 fully audited,
 588 exempted on `2026-12-08`). Under this report-only baseline policy, new or
 upgraded dependencies must be covered by trusted imports, audited in
 `supply-chain/audits.toml`, or explicitly exempted during review.
+The guest OTLP HTTP client adds Hyper’s `want` and `try-lock` dependencies.
+Both are tracked as version-specific exemptions. The `memchr` exemption tracks
+the version already pinned on `main`.
 
 Run `just fuzz` (or `just fuzz <seconds>`, requires `nightly` toolchain and
 `cargo-fuzz`) to fuzz-test the standalone `fuzz/` crate (`hatos-fuzz`) across

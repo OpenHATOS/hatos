@@ -114,7 +114,7 @@ root filesystem. If the receiver requires headers, provision a root-readable
 `otel-collector.service` after changing them. Keep credentials outside kernel
 arguments and shared images.
 
-Apps send OTLP/HTTP requests over the guest Unix socket
+Guest processes running as root send OTLP/HTTP requests over the Unix socket
 `/run/hatos-otlp.sock`. The built-in compositor and UI use this socket in
 collector mode. Other apps can use an OTLP exporter with Unix socket transport,
 or send HTTP directly, for example:

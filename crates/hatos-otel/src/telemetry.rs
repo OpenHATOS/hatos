@@ -247,7 +247,7 @@ impl Telemetry {
                 app,
                 config,
                 session,
-                crate::local::LocalClient,
+                crate::local::LocalClient(crate::LOCAL_RECEIVER.into()),
                 "http://localhost",
             ),
         }

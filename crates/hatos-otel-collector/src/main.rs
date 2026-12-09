@@ -12,7 +12,10 @@ use axum::{
 use hatos_otel::{Config, Endpoint, LOCAL_RECEIVER, MtlsClient};
 use opentelemetry_http::HttpClient;
 use std::{
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixListener as StdUnixListener,
+    },
     path::Path,
     sync::Arc,
     time::Duration,
@@ -84,42 +87,51 @@ async fn forward(
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    let config = match Config::from_cmdline(&cmdline) {
-        Ok(Some((config, _))) => config,
-        Ok(None) => return idle().await,
-        Err(error) => {
-            eprintln!("HATOS OTLP collector disabled: {error}");
-            return idle().await;
-        }
+type Startup = (Config, Forwarder, MtlsClient);
+
+fn configure(cmdline: &str, tls_dir: &Path) -> Result<Option<Startup>, Box<dyn std::error::Error>> {
+    let Some((config, _)) = Config::from_cmdline(cmdline)? else {
+        return Ok(None);
     };
-    let Endpoint::Https(ref uri) = config.endpoint else {
-        return idle().await;
+    let Endpoint::Https(uri) = &config.endpoint else {
+        return Ok(None);
     };
     let base = uri.to_string().trim_end_matches('/').to_owned();
-    let client = match MtlsClient::for_receiver(uri.clone(), Path::new("/etc/hatos/otlp")) {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("HATOS OTLP collector disabled: {error}");
-            return idle().await;
-        }
-    };
+    let client = MtlsClient::for_receiver(uri.clone(), tls_dir)?;
     let forwarder = Forwarder {
         base,
         client: Arc::new(client.clone()),
         permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
     };
+    Ok(Some((config, forwarder, client)))
+}
+
+fn bind_receiver(path: &Path) -> std::io::Result<StdUnixListener> {
     // PID 1 only runs one instance. Remove the stale pathname after a restart.
-    match std::fs::symlink_metadata(LOCAL_RECEIVER) {
-        Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(LOCAL_RECEIVER)?,
-        Ok(_) => return Err(std::io::Error::other("OTLP socket path already exists").into()),
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => return Err(std::io::Error::other("OTLP socket path already exists")),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     }
-    let listener = UnixListener::bind(LOCAL_RECEIVER)?;
-    std::fs::set_permissions(LOCAL_RECEIVER, std::fs::Permissions::from_mode(0o666))?;
+    let listener = StdUnixListener::bind(path)?;
+    // HATOS service and application processes run as root.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let (config, forwarder, client) = match configure(&cmdline, Path::new("/etc/hatos/otlp")) {
+        Ok(Some(startup)) => startup,
+        Ok(None) => return idle(),
+        Err(error) => {
+            eprintln!("HATOS OTLP collector disabled: {error}");
+            return idle();
+        }
+    };
+    let listener = bind_receiver(Path::new(LOCAL_RECEIVER))?;
     hatos_service::ready()?;
     let journal_endpoint = format!("{}/v1/logs", forwarder.base);
     std::thread::Builder::new()
@@ -127,14 +139,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .spawn(move || {
             journal::run(&config, &journal_endpoint, &client);
         })?;
-    axum::serve(listener, forwarder.router()).await?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            axum::serve(UnixListener::from_std(listener)?, forwarder.router()).await
+        })?;
     Ok(())
 }
 
 /// Disabled or unprovisioned telemetry must not hold up other services.
-async fn idle() -> Result<(), Box<dyn std::error::Error>> {
+fn idle() -> Result<(), Box<dyn std::error::Error>> {
     hatos_service::ready()?;
-    std::future::pending().await
+    loop {
+        std::thread::park();
+    }
 }
 
 #[cfg(test)]
@@ -166,6 +185,36 @@ mod tests {
                 .header(header::RETRY_AFTER, "1")
                 .body(request.into_body())?)
         }
+    }
+
+    #[test]
+    fn receiver_socket_is_private_and_replaces_only_stale_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("otlp.sock");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(bind_receiver(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+
+        drop(bind_receiver(&path).unwrap());
+        let _listener = bind_receiver(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn configuration_disables_when_unselected_and_rejects_unprovisioned_receivers() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(configure("", dir.path()).unwrap().is_none());
+        assert!(
+            configure("hatos.otel=10.0.2.2:4318", dir.path())
+                .unwrap()
+                .is_none()
+        );
+        assert!(configure("hatos.otel=https://receiver.example.test", dir.path()).is_err());
+        assert!(configure("hatos.otel=invalid", dir.path()).is_err());
     }
 
     #[tokio::test]

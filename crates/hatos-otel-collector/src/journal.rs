@@ -21,7 +21,7 @@ pub(super) fn run(config: &Config, endpoint: &str, client: &MtlsClient) {
     let mut failure = false;
     let session = hatos_otel::session_to_hex(&hatos_otel::new_session());
     loop {
-        match read_page(cursor).and_then(|page| {
+        match read_page(Path::new(hatos_service::RUNTIME), cursor).and_then(|page| {
             if page.skipped && !failure {
                 eprintln!("HATOS OTLP collector: journal entries expired before export");
             }
@@ -45,8 +45,7 @@ pub(super) fn run(config: &Config, endpoint: &str, client: &MtlsClient) {
     }
 }
 
-fn read_page(cursor: u64) -> Result<JournalPage, Error> {
-    let runtime = Path::new(hatos_service::RUNTIME);
+fn read_page(runtime: &Path, cursor: u64) -> Result<JournalPage, Error> {
     let directory = tempfile::tempdir_in(runtime)?;
     let socket = UnixDatagram::bind(directory.path().join("journal"))?;
     socket.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -129,7 +128,7 @@ fn export(
     config: &Config,
     session: &str,
     endpoint: &str,
-    client: &MtlsClient,
+    client: &impl HttpClient,
     entries: Vec<JournalEntry>,
 ) -> Result<(), Error> {
     let request = to_request(config, session, entries);
@@ -159,6 +158,86 @@ fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_page_over_the_service_manager_socket() {
+        let runtime = tempfile::tempdir().unwrap();
+        let socket = UnixDatagram::bind(runtime.path().join("control.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            let mut bytes = [0; 512];
+            let (size, peer) = socket.recv_from(&mut bytes).unwrap();
+            let request: Request = serde_json::from_slice(&bytes[..size]).unwrap();
+            assert_eq!(request.command, "logs");
+            assert_eq!(request.cursor, 7);
+            socket.send_to(
+                br#"{"ok":true,"message":"","units":[],"journal":{"entries":[],"cursor":9,"latest":9,"skipped":true}}"#,
+                peer.as_pathname().unwrap(),
+            ).unwrap();
+        });
+        let page = read_page(runtime.path(), 7).unwrap();
+        assert_eq!(page.cursor, 9);
+        assert!(page.skipped);
+        worker.join().unwrap();
+    }
+
+    #[derive(Debug)]
+    struct Receiver(u16);
+
+    #[async_trait::async_trait]
+    impl HttpClient for Receiver {
+        async fn send_bytes(
+            &self,
+            request: opentelemetry_http::Request<Bytes>,
+        ) -> Result<opentelemetry_http::Response<Bytes>, opentelemetry_http::HttpError> {
+            use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
+            assert_eq!(request.uri().path(), "/otlp/v1/logs");
+            assert_eq!(request.headers()["content-type"], "application/x-protobuf");
+            let payload = ExportLogsServiceRequest::decode(request.into_body())?;
+            assert_eq!(payload.resource_logs[0].scope_logs[0].log_records.len(), 1);
+            let response = ExportLogsServiceResponse {
+                partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 1,
+                    error_message: String::new(),
+                }),
+            };
+            Ok(opentelemetry_http::Response::builder()
+                .status(self.0)
+                .body(Bytes::from(response.encode_to_vec()))?)
+        }
+    }
+
+    #[test]
+    fn exports_a_page_and_handles_receiver_status() {
+        let (config, _) = Config::from_cmdline("hatos.otel=https://receiver.example.test")
+            .unwrap()
+            .unwrap();
+        let record = JournalEntry {
+            sequence: 7,
+            unix_ms: 42,
+            unit: "network.service".into(),
+            pid: 2,
+            stream: "stderr".into(),
+            message: "ready".into(),
+            truncated: false,
+        };
+        let endpoint = "https://receiver.example.test/otlp/v1/logs";
+        assert!(export(&config, "session", endpoint, &Receiver(200), Vec::new()).is_ok());
+        assert!(
+            export(
+                &config,
+                "session",
+                endpoint,
+                &Receiver(200),
+                vec![record.clone()]
+            )
+            .is_ok()
+        );
+        let error = export(&config, "session", endpoint, &Receiver(503), vec![record]).unwrap_err();
+        assert!(error.to_string().contains("503"));
+    }
 
     #[test]
     fn converts_journal_lines_and_excludes_own_diagnostics() {
