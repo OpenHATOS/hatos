@@ -233,8 +233,35 @@ impl Telemetry {
         session: SessionId,
         tls_dir: &Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let client = MtlsClient::new(tls_dir)?;
-        let endpoint = |signal: &str| format!("https://{}/v1/{signal}", config.endpoint);
+        match &config.endpoint {
+            crate::Endpoint::Gateway(address) => Self::build_with_client(
+                service,
+                app,
+                config,
+                session,
+                MtlsClient::new(tls_dir)?,
+                &format!("https://{address}"),
+            ),
+            crate::Endpoint::Https(_) => Self::build_with_client(
+                service,
+                app,
+                config,
+                session,
+                crate::local::LocalClient,
+                "http://localhost",
+            ),
+        }
+    }
+
+    fn build_with_client(
+        service: &'static str,
+        app: Option<&str>,
+        config: &Config,
+        session: SessionId,
+        client: impl opentelemetry_http::HttpClient + Clone + 'static,
+        base: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let endpoint = |signal: &str| format!("{}/v1/{signal}", base.trim_end_matches('/'));
         let span_exporter = SpanExporter::builder()
             .with_http()
             .with_http_client(client.clone())

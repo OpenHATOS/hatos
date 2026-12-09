@@ -118,7 +118,8 @@ the serial log and three QEMU screenshots in its artifact directory.
 | PID 1 or kernel configuration | Headless boot plus relevant graphical check |
 | Wayland or UI behavior | Wayland and launcher smoke tests, screenshot review |
 | Telemetry | Parser/error tests and live guest readings |
-| OpenTelemetry export | `cargo nextest run -p hatos-otel -p hatos-otel-gateway`, `just smoke-telemetry`, `cargo nextest run -p hatos-mcp` and `just smoke-mcp` (need `just telemetry-install`), and a QEMU run with `just gui` then a query in OpenObserve |
+| Guest OTLP collector | `cargo nextest run -p hatos-otel -p hatos-otel-collector --locked` covers Unix socket forwarding for all three signals, OTLP journal encoding, and authenticated HTTPS transport. For a guest canary, provision a [receiver and trust configuration](telemetry.md#guest-otlp-collector) and query for all three signals by instance. |
+| Legacy OpenTelemetry gateway and MCP | `cargo nextest run -p hatos-otel-gateway -p hatos-mcp`, `just smoke-telemetry` and `just smoke-mcp` (need `just telemetry-install`) |
 | Cargo dependency change (`Cargo.toml` or `Cargo.lock`, including `kernel/`) or Python script change | `just snyk` (needs `snyk auth`), `just check` |
 | Documentation only | Source/command review, working local links, valid examples |
 

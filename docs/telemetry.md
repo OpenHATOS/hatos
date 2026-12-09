@@ -98,6 +98,47 @@ represent physical storage. There is no disk filesystem in the current VM.
 The FFI implementation isolates `statvfs` behind a safe helper. Its uninitialized
 structure is read only after a successful system call.
 
+## Guest OTLP collector
+
+Set `HATOS_OTEL_ENDPOINT=https://receiver.example.test/otlp` when launching
+QEMU or staging with `just install-pi3-sd`. This sets
+`hatos.otel=https://receiver.example.test/otlp` independently of the local
+gateway installation. `HATOS_OTEL=off` suppresses generated export arguments.
+On SD, the generated clock seed reflects staging time. HTTPS and telemetry
+timestamps require a valid wall clock at each boot.
+
+Provision a PEM CA bundle at `/etc/hatos/otlp/ca.pem` on the deployed guest
+root filesystem. If the receiver requires headers, provision a root-readable
+`/etc/hatos/otlp/headers` with one `Name: value` per line and permissions
+`0600`. The collector loads these files at startup. Restart
+`otel-collector.service` after changing them. Keep credentials outside kernel
+arguments and shared images.
+
+Apps send OTLP/HTTP requests over the guest Unix socket
+`/run/hatos-otlp.sock`. The built-in compositor and UI use this socket in
+collector mode. Other apps can use an OTLP exporter with Unix socket transport,
+or send HTTP directly, for example:
+
+```sh
+curl --unix-socket /run/hatos-otlp.sock \
+  -H 'Content-Type: application/x-protobuf' --data-binary @batch.pb \
+  http://localhost/v1/logs
+```
+
+The collector forwards `POST /v1/logs`, `POST /v1/metrics` and
+`POST /v1/traces` under the configured HTTPS base URL. It forwards payloads
+up to 4 MiB and allows four app requests in flight. Overload or upstream
+connection failure returns HTTP 503 so exporters can apply their retry policy.
+Only the collector reads upstream credentials.
+
+The collector also reads the existing service journal by cursor and emits
+OTLP protobuf logs. Records retain their timestamp, unit, PID, stream, sequence
+and truncation status. The journal cursor is in memory. Entries can expire
+during an outage, and a collector restart can replay retained entries.
+Collector diagnostics are available locally through `hatosctl logs` and are
+excluded from journal export. Use a single journal export path per guest to
+avoid duplicate delivery alongside the legacy syslog forwarder.
+
 ## OpenTelemetry export to Kudzu
 
 Separate from the in-guest gauges above, development guests can export

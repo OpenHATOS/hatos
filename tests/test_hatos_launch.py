@@ -59,6 +59,17 @@ class SdLaunchTests(unittest.TestCase):
         self.assertEqual(command[command.index("-serial") + 1], "vc")
         self.assertNotIn("-initrd", command)
 
+    def test_qemu_direct_otel_selects_receiver_without_gateway_credentials(self):
+        receiver = "https://receiver.example.test/otlp"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "XDG_CONFIG_HOME": tmp, "HATOS_OTEL": "on", "HATOS_OTEL_ENDPOINT": receiver,
+        }):
+            command = hatos_launch.qemu_command("rust", Path("/card.img"), "id", 7123, False, None)
+        boot_args = command[command.index("-append") + 1].split()
+        self.assertEqual([arg for arg in boot_args if arg.startswith("hatos.otel=")],
+                         [f"hatos.otel={receiver}"])
+        self.assertTrue(any(arg.startswith("hatos.clock_unix=") for arg in boot_args))
+
     def test_checkpoint_deferral_is_only_added_to_headless_rust_fixtures(self):
         from hatos_launch import BUILD, qemu_command
 
