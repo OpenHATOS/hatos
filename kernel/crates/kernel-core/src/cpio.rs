@@ -359,12 +359,15 @@ mod tests {
     #[test]
     fn embedded_file_keeps_archive_bytes_until_written() {
         use crate::vfs::InodeKind;
-        use std::{borrow::Cow, boxed::Box};
+        use std::{borrow::Cow, sync::OnceLock};
 
-        let mut archive = Vec::new();
-        push_entry(&mut archive, "init", 0o100_755, b"test");
-        push_entry(&mut archive, TRAILER_NAME, 0, &[]);
-        let archive = Box::leak(archive.into_boxed_slice());
+        static ARCHIVE: OnceLock<Vec<u8>> = OnceLock::new();
+        let archive = ARCHIVE.get_or_init(|| {
+            let mut archive = Vec::new();
+            push_entry(&mut archive, "init", 0o100_755, b"test");
+            push_entry(&mut archive, TRAILER_NAME, 0, &[]);
+            archive
+        });
         let original = iter(archive).next().unwrap().unwrap().data;
         let (mut fs, _) = prepare_embedded_boot_archive(archive).unwrap();
         let id = fs.lookup("/init").unwrap();
