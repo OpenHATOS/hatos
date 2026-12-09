@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Run or smoke-test the stock HATOS desktop on the x86-64 Rust kernel."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+from hatos_launch import qmp_request
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build/x86-rust-desktop"
+OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
+MIB = 1024 * 1024
+
+
+def qemu_path(path):
+    return str(path).replace(",", ",,")
+
+
+def boot(directory, scratch, graphical):
+    kernel = BUILD / "boot.efi"
+    esp = scratch / "esp.raw"
+    with esp.open("xb") as image:
+        image.truncate(((kernel.stat().st_size + MIB - 1) // MIB + 16) * MIB)
+    subprocess.run(["mkfs.fat", "-F", "32", esp], check=True)
+    subprocess.run(["mmd", "-i", esp, "::/EFI", "::/EFI/BOOT"], check=True)
+    subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI"], check=True)
+    variables = scratch / "vars.fd"
+    shutil.copyfile(OVMF / "OVMF_VARS.fd", variables)
+    # Fixed QEMU executable, no shell, and comma-escaped filenames.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+    return subprocess.Popen([
+        "qemu-system-x86_64", "-machine", "q35,accel=tcg", "-cpu", "max",
+        "-smp", "1", "-m", "1536", "-display", "gtk" if graphical else "none", "-vga", "std",
+        "-monitor", "none", "-nic", "none", "-no-reboot",
+        "-serial", f"file:{directory / 'serial.log'}",
+        "-qmp", f"unix:{qemu_path(scratch / 'qmp')},server=on,wait=off",
+        "-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(OVMF / 'OVMF_CODE.fd')}",
+        "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}",
+        "-drive", f"if=none,id=efi,format=raw,file={qemu_path(esp)}",
+        "-device", "ide-hd,drive=efi,bootindex=0",
+    ], cwd=ROOT)
+
+
+def wait_serial(vm, serial, marker, timeout=45):
+    deadline = time.monotonic() + timeout
+    while vm.poll() is None and time.monotonic() < deadline:
+        if serial.is_file() and marker in serial.read_text(errors="replace"):
+            return
+        time.sleep(0.15)
+    raise RuntimeError(f"Guest did not report {marker!r}. See {serial}")
+
+
+def notes_region(screenshot):
+    """Read the upper-left area of the Notes editor, clear of the pointer."""
+    magic, shape, levels, rgb = screenshot.read_bytes().split(b"\n", 3)
+    width, height = map(int, shape.split())
+    if magic != b"P6" or levels != b"255" or len(rgb) != width * height * 3:
+        raise RuntimeError(f"Unexpected QEMU screenshot format in {screenshot}")
+    left, right = width * 4 // 100, width * 25 // 100
+    top, bottom = height * 21 // 100, height * 28 // 100
+    return b"".join(rgb[(y * width + left) * 3:(y * width + right) * 3]
+                    for y in range(top, bottom))
+
+
+def verify_desktop(vm, directory, qmp):
+    serial = directory / "serial.log"
+    for marker in (
+        "HATOS x86 kernel: ExitBootServices succeeded",
+        "HATOS system manager PID 1 target=graphical.target",
+        "WAYLAND FRAME PRESENTED",
+        "APP FOCUS: launcher",
+        "INPUT DEVICE READY: HATOS PS/2 Keyboard",
+        "INPUT DEVICE READY: HATOS PS/2 Mouse",
+    ):
+        wait_serial(vm, serial, marker)
+
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(qmp))
+        with connection.makefile("rwb", buffering=0) as stream:
+            if "QMP" not in json.loads(stream.readline()):
+                raise RuntimeError("QEMU monitor did not identify itself")
+
+            def command(name, **arguments):
+                return qmp_request(stream, name, arguments or None)
+
+            def capture(name):
+                screenshot = directory / f"{name}.ppm"
+                command("screendump", filename=str(screenshot))
+                return notes_region(screenshot)
+
+            command("qmp_capabilities")
+            launcher = capture("launcher")
+            # The pointer starts at guest coordinate (512, 384). The Notes
+            # card contains (272, 384), reached with two PS/2-safe steps.
+            for _ in range(2):
+                command("input-send-event", events=[
+                    {"type": "rel", "data": {"axis": "x", "value": -120}},
+                ])
+                time.sleep(0.2)
+            for down in (True, False):
+                command("input-send-event", events=[
+                    {"type": "btn", "data": {"button": "left", "down": down}},
+                ])
+                time.sleep(0.2)
+            wait_serial(vm, serial, "APP FOCUS: notes")
+            for _ in range(25):
+                empty = capture("notes-empty")
+                if sum(a != b for a, b in zip(launcher, empty, strict=True)) > 200:
+                    break
+                time.sleep(0.2)
+            else:
+                raise RuntimeError("Notes did not replace the launcher on screen")
+            for key in "hatos":
+                command("human-monitor-command", **{"command-line": f"sendkey {key} 60"})
+                time.sleep(0.2)
+            for _ in range(25):
+                typed = capture("notes-typed")
+                if sum(a != b for a, b in zip(empty, typed, strict=True)) > 200:
+                    return
+                time.sleep(0.2)
+            raise RuntimeError("Notes did not display keyboard input")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke", action="store_true")
+    args = parser.parse_args()
+    if not (BUILD / "boot.efi").is_file():
+        parser.error("run just build-x86-rust-desktop first")
+    directory = Path(tempfile.mkdtemp(prefix="guest-", dir=BUILD))
+    print(f"VM artifacts: {directory}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="hatos-x86-desktop-") as temporary:
+        scratch = Path(temporary)
+        vm = boot(directory, scratch, graphical=not args.smoke)
+        try:
+            if args.smoke:
+                verify_desktop(vm, directory, scratch / "qmp")
+                print("PASS: x86-64 Rust kernel, stock Wayland desktop, mouse and keyboard")
+            else:
+                raise SystemExit(vm.wait())
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+
+
+if __name__ == "__main__":
+    main()

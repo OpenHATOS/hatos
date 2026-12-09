@@ -1,4 +1,4 @@
-//! Experimental single-process x86-64 UEFI kernel entry implementation.
+//! Experimental x86-64 UEFI kernel entry implementation.
 #![expect(
     unsafe_code,
     reason = "x86-64 privileged instructions and UEFI firmware interfaces"
@@ -10,20 +10,21 @@ use core::{
     ptr::{addr_of, addr_of_mut},
 };
 
-struct NoHeap;
+use alloc::vec;
+use heap::{HEAP_BYTES, HEAP_PAGES};
 
-// SAFETY: This bring-up kernel uses static backing. Returning null reports
-// allocation failure and dealloc never receives a pointer allocated by NoHeap.
-unsafe impl core::alloc::GlobalAlloc for NoHeap {
-    unsafe fn alloc(&self, _: core::alloc::Layout) -> *mut u8 {
-        core::ptr::null_mut()
-    }
-
-    unsafe fn dealloc(&self, _: *mut u8, _: core::alloc::Layout) {}
-}
-
-#[global_allocator]
-static ALLOCATOR: NoHeap = NoHeap;
+#[path = "clock.rs"]
+mod clock;
+#[path = "fs.rs"]
+mod fs;
+#[path = "gop.rs"]
+mod gop;
+#[path = "heap.rs"]
+mod heap;
+#[path = "ps2.rs"]
+mod ps2;
+#[path = "random.rs"]
+mod random;
 
 #[cfg(has_initramfs)]
 static INITRAMFS: &[u8] = include_bytes!(env!("HATOS_INITRAMFS_CPIO"));
@@ -33,6 +34,7 @@ static INITRAMFS: &[u8] = &[];
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
 
+type AllocatePages = unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
 type GetMemoryMap =
     unsafe extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> usize;
 type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
@@ -41,7 +43,7 @@ type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
 struct MemoryMap([u8; 65536]);
 
 #[repr(C, align(4096))]
-struct PageTables([[u64; 512]; 14]);
+struct PageTables([[u64; 512]; 6 + user::USER_LEAF_TABLES]);
 
 #[repr(C, packed)]
 struct DescriptorTable {
@@ -50,7 +52,7 @@ struct DescriptorTable {
 }
 
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
-static mut TABLES: PageTables = PageTables([[0; 512]; 14]);
+static mut TABLES: PageTables = PageTables([[0; 512]; 6 + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 #[path = "user.rs"]
 mod user;
@@ -62,15 +64,44 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
 
     // SAFETY: OVMF supplies a valid 64-bit EFI_SYSTEM_TABLE. Its BootServices
     // field is at byte 96. EFI_BOOT_SERVICES has a 24-byte header followed by
-    // pointers in specification order (GetMemoryMap index 4, ExitBootServices index 26).
-    let (get_map, exit_boot_services) = unsafe {
+    // pointers in specification order (AllocatePages index 2, GetMemoryMap
+    // index 4, and ExitBootServices index 26).
+    let (allocate_pages, get_map, exit_boot_services) = unsafe {
         let boot_services = system_table.add(12).read() as *const usize;
         (
+            core::mem::transmute::<usize, AllocatePages>(boot_services.add(5).read()),
             core::mem::transmute::<usize, GetMemoryMap>(boot_services.add(7).read()),
             core::mem::transmute::<usize, ExitBootServices>(boot_services.add(29).read()),
         )
     };
 
+    // The low identity map remains supervisor-only below the userspace window.
+    // AllocateMaxAddress (1) reserves EfiLoaderData (2) before the final map.
+    let mut heap_address = (user::USER_BASE - 1) as u64;
+    // SAFETY: The firmware receives a writable maximum-address slot.
+    if unsafe { allocate_pages(1, 2, HEAP_PAGES, &raw mut heap_address) } != 0 {
+        fail("could not reserve kernel heap");
+    }
+    let heap_address = usize::try_from(heap_address)
+        .ok()
+        .filter(|address| *address <= user::USER_BASE - HEAP_BYTES && address % 4096 == 0)
+        .unwrap_or_else(|| fail("invalid kernel heap address"));
+
+    clock::init(system_table);
+    let framebuffer = gop::discover(system_table);
+    if let Some(fb) = framebuffer {
+        serial("HATOS x86 GOP: XRGB8888 base=");
+        serial_hex(fb.base);
+        serial(" width=");
+        serial_hex(u64::from(fb.width));
+        serial(" height=");
+        serial_hex(u64::from(fb.height));
+        serial(" pitch=");
+        serial_hex(u64::from(fb.pitch));
+        serial(" length=");
+        serial_hex(u64::from(fb.length));
+        serial("\r\n");
+    }
     for _ in 0..3 {
         let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
         // SAFETY: The caller owns the writable map buffer and all output slots.
@@ -96,7 +127,11 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             serial("HATOS x86 kernel: ExitBootServices succeeded, map entries=");
             serial_hex((size / entry_size) as u64);
             serial("\r\n");
-            enter_kernel();
+            // SAFETY: Firmware reserved this page range. Interrupts are masked
+            // and the same range stays accessible in the kernel's identity map.
+            unsafe { heap::init(heap_address as *mut u8) };
+            ps2::init();
+            enter_kernel(framebuffer);
         }
         if status != INVALID_PARAMETER {
             fail("ExitBootServices failed");
@@ -105,7 +140,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
     fail("memory map key kept changing");
 }
 
-fn enter_kernel() -> ! {
+fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     let root = addr_of_mut!(TABLES).cast::<u64>();
     let stack: usize;
     let cr4: u64;
@@ -124,17 +159,7 @@ fn enter_kernel() -> ! {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
 
-    let program = user::load(
-        kernel_core::cpio::iter(INITRAMFS)
-            .find_map(|entry| {
-                let entry = entry.unwrap_or_else(|_| fail("invalid initramfs entry"));
-                (entry.path.trim_start_matches('/') == "init"
-                    && entry.mode & 0o170_000 == 0o100_000
-                    && entry.mode & 0o111 != 0)
-                    .then_some(entry.data)
-            })
-            .unwrap_or_else(|| fail("initramfs has no executable /init")),
-    );
+    let program = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The four page directories cover the first 4 GiB with 2 MiB
@@ -164,6 +189,29 @@ fn enter_kernel() -> ! {
     serial_hex(active as u64);
     serial("\r\n");
     user::enter(program)
+}
+
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> user::Entry {
+    let (root, entries) = kernel_core::cpio::prepare_boot_archive(INITRAMFS, None)
+        .unwrap_or_else(|_| fail("invalid executable initramfs"));
+    let init = root
+        .lookup_nofollow("/init")
+        .unwrap_or_else(|_| fail("initramfs has no /init"));
+    let length = root
+        .stat(init)
+        .ok()
+        .and_then(|stat| usize::try_from(stat.st_size).ok())
+        .unwrap_or_else(|| fail("invalid /init file size"));
+    let mut elf = vec![0; length];
+    if root.read_at(init, 0, &mut elf) != Ok(length) {
+        fail("could not read /init from the RAM filesystem");
+    }
+    serial("HATOS x86 kernel: unpacked initramfs entries=");
+    serial_hex(entries as u64);
+    serial("\r\n");
+    let program = user::load(&elf);
+    fs::init(root, framebuffer);
+    program
 }
 
 unsafe fn outb(port: u16, value: u8) {
@@ -202,6 +250,32 @@ fn serial_bytes(value: &[u8]) {
             outb(0x3f8, byte);
         }
     }
+}
+
+fn serial_input_ready() -> bool {
+    let status: u8;
+    // SAFETY: COM1 line status is safe to inspect without consuming input.
+    unsafe {
+        asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+    }
+    status & 1 != 0
+}
+
+fn serial_read(output: &mut [u8]) -> usize {
+    let mut count = 0;
+    for slot in output {
+        let status: u8;
+        // SAFETY: These are the QEMU COM1 status and receive registers.
+        unsafe {
+            asm!("in al, dx", in("dx") 0x3fd_u16, out("al") status, options(nomem, nostack, preserves_flags));
+            if status & 1 == 0 {
+                break;
+            }
+            asm!("in al, dx", in("dx") 0x3f8_u16, out("al") *slot, options(nomem, nostack, preserves_flags));
+        }
+        count += 1;
+    }
+    count
 }
 
 fn serial_hex(mut value: u64) {

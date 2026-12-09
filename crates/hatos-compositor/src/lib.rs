@@ -82,8 +82,14 @@ pub fn diagnostic(message: &str) {
     eprintln!("{message}");
     // Tests must never open the real serial device.
     #[cfg(not(test))]
-    if let Ok(mut serial) = OpenOptions::new().write(true).open("/dev/ttyAMA0") {
-        let _ = writeln!(serial, "{message}");
+    {
+        #[cfg(target_arch = "x86_64")]
+        let device = "/dev/ttyS0";
+        #[cfg(not(target_arch = "x86_64"))]
+        let device = "/dev/ttyAMA0";
+        if let Ok(mut serial) = OpenOptions::new().write(true).open(device) {
+            let _ = writeln!(serial, "{message}");
+        }
     }
 }
 

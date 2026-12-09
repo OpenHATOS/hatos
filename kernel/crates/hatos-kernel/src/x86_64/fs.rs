@@ -1,0 +1,2095 @@
+//! A single-task RAM namespace for the x86 UEFI bring-up.
+#![expect(
+    unsafe_code,
+    reason = "The sole CPU owns its boot namespace and file descriptors"
+)]
+
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
+use core::cell::UnsafeCell;
+use kernel_core::{
+    abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
+    cred::Credentials,
+    mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
+    pty::{PTY_COUNT_MAX, PtyPair},
+    vfs::{DirEntry, MemFs, parse_tmpfs_size},
+};
+
+const RAM_ROOT: FsId = FsId(1);
+const FIRST_MOUNT: u32 = 2;
+const O_DIRECTORY: u32 = 0x10000;
+const O_NOFOLLOW: u32 = 0x20000;
+const TMPFS_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+const DATAGRAM_MAX_BYTES: usize = 64 * 1024;
+const DATAGRAM_MAX_QUEUE: usize = 16;
+
+struct Datagram {
+    bytes: Vec<u8>,
+    sender: Option<String>,
+}
+
+struct DatagramSocket {
+    bound: Option<(FsId, u64, String)>,
+    queue: VecDeque<Datagram>,
+    flags: u32,
+}
+
+impl DatagramSocket {
+    fn receive(&mut self, output: &mut [u8]) -> Result<(usize, Option<String>), i64> {
+        let packet = self.queue.pop_front().ok_or(-errno::EAGAIN)?;
+        let count = output.len().min(packet.bytes.len());
+        output[..count].copy_from_slice(&packet.bytes[..count]);
+        Ok((count, packet.sender))
+    }
+}
+
+const STREAM_CAPACITY: usize = 64 * 1024;
+const PIPE_BUF: usize = 4096;
+const MAX_RIGHTS_MESSAGES: usize = 64;
+
+struct RightsMessage {
+    position: usize,
+    files: Vec<u64>,
+}
+
+const FD_LIMIT: u64 = 128;
+
+#[derive(Clone, Copy)]
+struct Descriptor {
+    file: u64,
+    close_on_exec: bool,
+}
+
+struct EpollWatch {
+    fd: u64,
+    file: u64,
+    events: u32,
+    data: u64,
+    armed: bool,
+}
+
+enum File {
+    Epoll(VecDeque<EpollWatch>),
+    Input(super::ps2::Input),
+    Console {
+        access: u32,
+        rdev: u64,
+    },
+    Framebuffer {
+        access: u32,
+    },
+    Null {
+        access: u32,
+    },
+    Stream {
+        peer: Option<u64>,
+        peer_cred: Option<UCred>,
+        rights: VecDeque<RightsMessage>,
+        incoming: VecDeque<u8>,
+        flags: u32,
+    },
+    Datagram(DatagramSocket),
+    Listener {
+        bound: Option<(FsId, u64)>,
+        listener_cred: Option<UCred>,
+        backlog: Option<usize>,
+        pending: VecDeque<u64>,
+        flags: u32,
+    },
+    Directory {
+        location: Loc,
+        entries: Vec<DirEntry>,
+        cursor: usize,
+    },
+    Regular {
+        filesystem: FsId,
+        inode: u64,
+        offset: usize,
+        flags: u32,
+    },
+    Terminal {
+        index: u32,
+        master: bool,
+        access: u32,
+        stat: Stat,
+    },
+}
+
+fn populate_input_names(volume: &mut MemFs) -> Result<(), i64> {
+    for (input, path, label) in [
+        (
+            super::ps2::Input::Keyboard,
+            "/class/input/event0/device",
+            b"HATOS PS/2 Keyboard\n".as_slice(),
+        ),
+        (
+            super::ps2::Input::Pointer,
+            "/class/input/event1/device",
+            b"HATOS PS/2 Mouse\n".as_slice(),
+        ),
+    ] {
+        if input.enabled() {
+            volume.mkdir_all(path, 0o755)?;
+            let name = volume.create_file(&alloc::format!("{path}/name"), 0o444, false)?;
+            volume.write_at(name, 0, label)?;
+        }
+    }
+    Ok(())
+}
+
+fn input_minor(input: super::ps2::Input) -> u64 {
+    match input {
+        super::ps2::Input::Keyboard => 64,
+        super::ps2::Input::Pointer => 65,
+    }
+}
+
+fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
+    match rdev {
+        0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
+        0x0d40 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Keyboard)),
+        0x0d41 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Pointer)),
+        0x0d40 | 0x0d41 => Err(-errno::EACCES),
+        0x1d00 => Ok(File::Framebuffer { access }),
+        0x0103 => Ok(File::Null { access }),
+        _ => Err(-errno::ENODEV),
+    }
+}
+
+pub(super) const TIOCGPTN: u32 = 0x8004_5430;
+pub(super) const TIOCSPTLCK: u32 = 0x4004_5431;
+
+struct SuspendedFiles {
+    descriptors: BTreeMap<u64, Descriptor>,
+    cwd: Loc,
+}
+
+struct Namespace {
+    tree: MountTree,
+    volumes: BTreeMap<FsId, MemFs>,
+    files: BTreeMap<u64, File>,
+    descriptors: BTreeMap<u64, Descriptor>,
+    cwd: Loc,
+    cmdline: Vec<u8>,
+    framebuffer: Option<super::gop::Framebuffer>,
+    suspended: BTreeMap<i32, SuspendedFiles>,
+    next_file: u64,
+    next_fs: u32,
+    devpts: Option<(FsId, u32)>,
+    ptys: BTreeMap<u32, PtyPair>,
+    next_pty: u32,
+}
+
+fn spec(id: FsId, name: &str, flags: MountFlags) -> MountSpec {
+    MountSpec {
+        fs: id,
+        root: VnodeKey::Ino(1),
+        flags,
+        fstype: name.into(),
+        source: name.into(),
+        super_options: if flags.bits() & mount_flags::MS_RDONLY != 0 {
+            "ro"
+        } else {
+            "rw"
+        }
+        .into(),
+    }
+}
+
+struct Root(UnsafeCell<Option<Namespace>>);
+
+// SAFETY: x86 bring-up runs on one CPU, with IRQs masked in the kernel, and
+// only the synchronous syscall dispatcher calls the Namespace methods.
+unsafe impl Sync for Root {}
+
+static ROOT: Root = Root(UnsafeCell::new(None));
+
+fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
+    let inode = match root.lookup_nofollow("/etc/hatos/x86-cmdline") {
+        Ok(inode) => inode,
+        Err(error) if error == -errno::ENOENT => {
+            return Ok(b"hatos.target=console.target\n".to_vec());
+        }
+        Err(error) => return Err(error),
+    };
+    let length = usize::try_from(root.stat(inode)?.st_size).map_err(|_| -errno::EINVAL)?;
+    if length == 0 || length > 4095 {
+        return Err(-errno::EINVAL);
+    }
+    let mut bytes = alloc::vec![0; length];
+    if root.read_at(inode, 0, &mut bytes)? != length
+        || core::str::from_utf8(&bytes).is_err()
+        || bytes.contains(&0)
+    {
+        return Err(-errno::EINVAL);
+    }
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
+pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
+    let cmdline =
+        boot_cmdline(&root).unwrap_or_else(|_| super::fail("invalid /etc/hatos/x86-cmdline"));
+    let tree = MountTree::new(spec(RAM_ROOT, "rootfs", MountFlags::default()));
+    let cwd = tree.root();
+    // SAFETY: Boot has exclusive access and no driver starts another CPU.
+    unsafe {
+        ROOT.0.get().write(Some(Namespace {
+            tree,
+            volumes: BTreeMap::from([(RAM_ROOT, root)]),
+            files: BTreeMap::from([
+                (
+                    0,
+                    File::Console {
+                        access: open_flags::O_RDONLY,
+                        rdev: (5 << 8) | 1,
+                    },
+                ),
+                (
+                    1,
+                    File::Console {
+                        access: open_flags::O_WRONLY,
+                        rdev: (5 << 8) | 1,
+                    },
+                ),
+            ]),
+            descriptors: BTreeMap::from([
+                (
+                    0,
+                    Descriptor {
+                        file: 0,
+                        close_on_exec: false,
+                    },
+                ),
+                (
+                    1,
+                    Descriptor {
+                        file: 1,
+                        close_on_exec: false,
+                    },
+                ),
+                (
+                    2,
+                    Descriptor {
+                        file: 1,
+                        close_on_exec: false,
+                    },
+                ),
+            ]),
+            cwd,
+            cmdline,
+            framebuffer,
+            suspended: BTreeMap::new(),
+            next_file: 2,
+            next_fs: FIRST_MOUNT,
+            devpts: None,
+            ptys: BTreeMap::new(),
+            next_pty: 0,
+        }));
+    }
+}
+
+fn with_root<T>(operation: impl FnOnce(&mut Namespace) -> Result<T, i64>) -> Result<T, i64> {
+    // SAFETY: Access is sequential and operation cannot reenter the namespace.
+    operation(
+        unsafe { &mut *ROOT.0.get() }
+            .as_mut()
+            .ok_or(-errno::ENOENT)?,
+    )
+}
+
+impl Namespace {
+    fn lookup(&mut self, path: &str) -> Result<Loc, i64> {
+        self.lookup_path(path, true)
+    }
+
+    fn lookup_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Loc, i64> {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
+        let root = self.tree.root();
+        let start = if path.starts_with('/') {
+            root.clone()
+        } else if let Some(fd) = fd {
+            match self.file(fd)? {
+                File::Directory { location, .. } => location.clone(),
+                _ => return Err(-errno::ENOTDIR),
+            }
+        } else {
+            self.cwd.clone()
+        };
+        walk(&self.tree, &root, &start, path, follow, &mut self.volumes)
+    }
+
+    fn lookup_path(&mut self, path: &str, follow: bool) -> Result<Loc, i64> {
+        self.lookup_at(None, path, follow)
+    }
+
+    fn stat_at(&mut self, fd: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
+        let location = self.lookup_at(fd, path, follow)?;
+        self.stat_location(&location)
+    }
+
+    fn stat_location(&self, location: &Loc) -> Result<Stat, i64> {
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        self.stat_inode(filesystem, inode)
+    }
+
+    fn chmod(&mut self, path: &str, mode: u32) -> Result<(), i64> {
+        let location = self.lookup(path)?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        self.volumes
+            .get_mut(&mounted.fs)
+            .ok_or(-errno::ENOENT)?
+            .chmod(inode, mode, &Credentials::root())
+    }
+
+    fn stat_inode(&self, filesystem: FsId, inode: u64) -> Result<Stat, i64> {
+        self.volumes
+            .get(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .stat(inode)
+    }
+
+    fn stat_fd(&self, fd: u64) -> Result<Stat, i64> {
+        match self.file(fd)? {
+            File::Console { rdev, .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: *rdev,
+                ..Stat::default()
+            }),
+            File::Framebuffer { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: 29 << 8,
+                ..Stat::default()
+            }),
+            File::Null { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_rdev: (1 << 8) | 3,
+                ..Stat::default()
+            }),
+            File::Input(input) => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o440,
+                st_nlink: 1,
+                st_rdev: (13 << 8) | input_minor(*input),
+                ..Stat::default()
+            }),
+            File::Epoll(_) => Ok(Stat {
+                st_mode: 0o600,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
+            File::Regular {
+                filesystem, inode, ..
+            } => self.stat_inode(*filesystem, *inode),
+            File::Terminal { stat, .. } => Ok(*stat),
+            File::Directory { location, .. } => self.stat_location(location),
+            File::Stream { flags, .. } => Ok(Stat {
+                st_mode: if flags & open_flags::O_ACCMODE == open_flags::O_RDWR {
+                    file_mode::S_IFSOCK | 0o777
+                } else {
+                    file_mode::S_IFIFO | 0o600
+                },
+                st_nlink: 1,
+                ..Stat::default()
+            }),
+            File::Listener {
+                bound: Some((fs, inode)),
+                ..
+            } => self.stat_inode(*fs, *inode),
+            File::Listener { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFSOCK | 0o777,
+                st_nlink: 1,
+                ..Stat::default()
+            }),
+            File::Datagram(socket) => match &socket.bound {
+                Some((filesystem, inode, _)) => self.stat_inode(*filesystem, *inode),
+                None => Ok(Stat {
+                    st_mode: file_mode::S_IFSOCK | 0o777,
+                    st_nlink: 1,
+                    ..Stat::default()
+                }),
+            },
+        }
+    }
+
+    fn mount(&mut self, target: &str, kind: &str, data: &str) -> Result<(), i64> {
+        let location = self.lookup(target)?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if location.vnode == mounted.root {
+            return Err(-errno::EBUSY);
+        }
+        if self.volumes.kind(mounted.fs, &location.vnode)? != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        let id = FsId(self.next_fs);
+        let next_fs = self.next_fs.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let (magic, flags, limit) = match (kind, data) {
+            ("proc", "") => (0x9fa0, mount_flags::MS_RDONLY, None),
+            ("sysfs", "") => (0x6265_6572, mount_flags::MS_RDONLY, None),
+            ("devtmpfs", "") => (0x0102_1994, 0, Some(TMPFS_MAX_BYTES)),
+            ("devpts", _) if self.devpts.is_none() => (0x1cd1, 0, None),
+            ("devpts", _) => return Err(-errno::EBUSY),
+            ("tmpfs", _) => (
+                0x0102_1994,
+                0,
+                Some(parse_tmpfs_size(data, TMPFS_MAX_BYTES).unwrap_or(TMPFS_MAX_BYTES)),
+            ),
+            ("proc" | "sysfs" | "devtmpfs", _) => return Err(-errno::EINVAL),
+            _ => return Err(-errno::ENOSYS),
+        };
+        let mut volume = MemFs::new(u64::from(id.0), magic, limit);
+        match kind {
+            "proc" => {
+                let cmdline = volume.create_file("/cmdline", 0o444, false)?;
+                volume.write_at(cmdline, 0, &self.cmdline)?;
+            }
+            "sysfs" => {
+                // This VM path does not enumerate drivers yet. Expose class
+                // directories without claiming any devices.
+                volume.mkdir_all("/class/block", 0o755)?;
+                volume.mkdir_all("/class/net", 0o755)?;
+                populate_input_names(&mut volume)?;
+            }
+            "devtmpfs" => {
+                volume.create_char_dev("/ptmx", 0o666, 5, 2)?;
+                volume.create_char_dev("/console", 0o600, 5, 1)?;
+                volume.create_char_dev("/tty1", 0o600, 4, 1)?;
+                volume.create_char_dev("/ttyS0", 0o600, 4, 64)?;
+                volume.create_char_dev("/null", 0o666, 1, 3)?;
+                for (input, path) in [
+                    (super::ps2::Input::Keyboard, "/input/event0"),
+                    (super::ps2::Input::Pointer, "/input/event1"),
+                ] {
+                    if input.enabled() {
+                        volume.mkdir_all("/input", 0o755)?;
+                        volume.create_char_dev(
+                            path,
+                            0o440,
+                            13,
+                            u32::try_from(input_minor(input)).unwrap_or(0),
+                        )?;
+                    }
+                }
+                if self.framebuffer.is_some() {
+                    volume.create_char_dev("/fb0", 0o600, 29, 0)?;
+                }
+            }
+            "tmpfs" => {
+                if let Some(mode) = data
+                    .split(',')
+                    .find_map(|option| option.strip_prefix("mode="))
+                {
+                    let mode = u32::from_str_radix(mode, 8).map_err(|_| -errno::EINVAL)?;
+                    volume.chmod(1, mode, &Credentials::root())?;
+                }
+            }
+            _ => {}
+        }
+        let pts_mode = if kind == "devpts" {
+            let mut mode = 0o600;
+            for option in data.split(',').filter(|option| !option.is_empty()) {
+                if let Some(value) = option.strip_prefix("mode=") {
+                    mode = u32::from_str_radix(value, 8).map_err(|_| -errno::EINVAL)? & 0o777;
+                } else if option != "ptmxmode=0666" {
+                    return Err(-errno::EINVAL);
+                }
+            }
+            Some(mode)
+        } else {
+            None
+        };
+        self.tree
+            .attach(location, spec(id, kind, MountFlags::from_bits(flags)))?;
+        self.volumes.insert(id, volume);
+        if let Some(mode) = pts_mode {
+            self.devpts = Some((id, mode));
+        }
+        self.next_fs = next_fs;
+        Ok(())
+    }
+
+    fn writable_entry(&mut self, fd: Option<u64>, path: &str) -> Result<(FsId, String), i64> {
+        let path = path.trim_end_matches('/');
+        let (parent, name) = path.rsplit_once('/').unwrap_or((".", path));
+        if matches!(name, "" | "." | "..") {
+            return Err(-errno::EEXIST);
+        }
+        let location = self.lookup_at(fd, if parent.is_empty() { "/" } else { parent }, true)?;
+        let mounted = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        let volume = self.volumes.get(&mounted.fs).ok_or(-errno::ENOENT)?;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        let parent = volume.node_path(inode)?;
+        Ok((
+            mounted.fs,
+            alloc::format!("{}/{name}", parent.trim_end_matches('/')),
+        ))
+    }
+
+    fn unlink(&mut self, fd: Option<u64>, path: &str) -> Result<(), i64> {
+        if path.is_empty() {
+            return Err(-errno::ENOENT);
+        }
+        let location = self.lookup_at(fd, path, false)?;
+        if self.tree.root_loc(location.mount).as_ref() == Some(&location) {
+            return Err(-errno::EBUSY);
+        }
+        if path.ends_with('/') {
+            return Err(
+                if self.stat_location(&location)?.st_mode & file_mode::S_IFMT == file_mode::S_IFDIR
+                {
+                    -errno::EISDIR
+                } else {
+                    -errno::ENOTDIR
+                },
+            );
+        }
+        let (filesystem, entry) = self.writable_entry(fd, path)?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .unlink(&entry, false)
+    }
+
+    fn mkdir(&mut self, fd: Option<u64>, path: &str, mode: u32) -> Result<(), i64> {
+        let (filesystem, path) = self.writable_entry(fd, path)?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .mkdir(&path, mode & 0o777)?;
+        Ok(())
+    }
+
+    fn allocate_fd(&self, start: u64) -> Result<u64, i64> {
+        (start..FD_LIMIT)
+            .find(|fd| !self.descriptors.contains_key(fd))
+            .ok_or(-errno::EMFILE)
+    }
+
+    fn file(&self, fd: u64) -> Result<&File, i64> {
+        let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+        self.files.get(&descriptor.file).ok_or(-errno::EBADF)
+    }
+
+    fn file_mut(&mut self, fd: u64) -> Result<&mut File, i64> {
+        let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+        self.files.get_mut(&descriptor.file).ok_or(-errno::EBADF)
+    }
+
+    fn install(&mut self, fd: u64, file: File, close_on_exec: bool) {
+        let id = self.next_file;
+        self.next_file += 1;
+        self.files.insert(id, file);
+        self.descriptors.insert(
+            fd,
+            Descriptor {
+                file: id,
+                close_on_exec,
+            },
+        );
+    }
+
+    fn duplicate(&mut self, source: u64, target: u64, close_on_exec: bool) -> Result<(), i64> {
+        let source = *self.descriptors.get(&source).ok_or(-errno::EBADF)?;
+        if self.descriptors.contains_key(&target) {
+            self.close(target)?;
+        }
+        self.descriptors.insert(
+            target,
+            Descriptor {
+                close_on_exec,
+                ..source
+            },
+        );
+        Ok(())
+    }
+
+    fn datagram(&mut self, fd: u64) -> Result<&mut DatagramSocket, i64> {
+        match self.file_mut(fd)? {
+            File::Datagram(socket) => Ok(socket),
+            _ => Err(-errno::ENOTSOCK),
+        }
+    }
+
+    fn bind(&mut self, fd: u64, path: &str) -> Result<(), i64> {
+        match self.file(fd)? {
+            File::Listener { bound: None, .. }
+            | File::Datagram(DatagramSocket { bound: None, .. }) => {}
+            File::Listener { .. } | File::Datagram(_) => return Err(-errno::EINVAL),
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                return Err(-errno::EINVAL);
+            }
+            _ => return Err(-errno::ENOTSOCK),
+        }
+        let (filesystem, entry) = self.writable_entry(None, path)?;
+        let inode = self
+            .volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .create_socket(&entry, 0o755)
+            .map_err(|error| {
+                if error == -errno::EEXIST {
+                    -errno::EADDRINUSE
+                } else {
+                    error
+                }
+            })?;
+        self.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .retain(inode);
+        match self.file_mut(fd)? {
+            File::Listener { bound, .. } => *bound = Some((filesystem, inode)),
+            File::Datagram(socket) => socket.bound = Some((filesystem, inode, path.into())),
+            _ => return Err(-errno::ENOTSOCK),
+        }
+        Ok(())
+    }
+
+    fn connect(&mut self, fd: u64, path: &str, credentials: UCred) -> Result<(), i64> {
+        let flags = match self.file(fd)? {
+            File::Listener {
+                bound: None, flags, ..
+            } => *flags,
+            File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+                return Err(-errno::EISCONN);
+            }
+            File::Listener { .. } => return Err(-errno::EINVAL),
+            _ => return Err(-errno::ENOTSOCK),
+        };
+        let location = self.lookup(path)?;
+        let filesystem = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ECONNREFUSED);
+        };
+        let pending_id = self.next_file;
+        let client_id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        let (pending, limit, server_cred) = self
+            .files
+            .values_mut()
+            .find_map(|file| match file {
+                File::Listener {
+                    bound: Some(bound),
+                    backlog: Some(limit),
+                    listener_cred: Some(credentials),
+                    pending,
+                    ..
+                } if *bound == (filesystem, inode) => Some((pending, *limit, *credentials)),
+                _ => None,
+            })
+            .ok_or(-errno::ECONNREFUSED)?;
+        if pending.len() >= limit {
+            return Err(-errno::EAGAIN);
+        }
+        pending.push_back(pending_id);
+        self.next_file += 1;
+        self.files.insert(
+            pending_id,
+            File::Stream {
+                peer: Some(client_id),
+                peer_cred: Some(credentials),
+                rights: VecDeque::new(),
+                incoming: VecDeque::new(),
+                flags: open_flags::O_RDWR,
+            },
+        );
+        self.files.insert(
+            client_id,
+            File::Stream {
+                peer: Some(pending_id),
+                peer_cred: Some(server_cred),
+                rights: VecDeque::new(),
+                incoming: VecDeque::new(),
+                flags: flags | open_flags::O_RDWR,
+            },
+        );
+        Ok(())
+    }
+
+    fn send_datagram(&mut self, fd: u64, path: &str, bytes: &[u8]) -> Result<usize, i64> {
+        if bytes.len() > DATAGRAM_MAX_BYTES {
+            return Err(-90); // EMSGSIZE
+        }
+        let sender = self
+            .datagram(fd)?
+            .bound
+            .as_ref()
+            .map(|(_, _, name)| name.clone());
+        let location = self.lookup(path)?;
+        let fs = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ECONNREFUSED);
+        };
+        let queue = self
+            .files
+            .values_mut()
+            .find_map(|file| {
+                let File::Datagram(socket) = file else {
+                    return None;
+                };
+                let (bound_fs, bound_inode, _) = socket.bound.as_ref()?;
+                (*bound_fs == fs && *bound_inode == inode).then_some(&mut socket.queue)
+            })
+            .ok_or(-errno::ECONNREFUSED)?;
+        if queue.len() == DATAGRAM_MAX_QUEUE {
+            return Err(-errno::EAGAIN);
+        }
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| -errno::ENOBUFS)?;
+        message.extend_from_slice(bytes);
+        queue.push_back(Datagram {
+            bytes: message,
+            sender,
+        });
+        Ok(bytes.len())
+    }
+
+    fn open(&mut self, dir: Option<u64>, path: &str, flags: u32, mode: u32) -> Result<u64, i64> {
+        let access = flags & open_flags::O_ACCMODE;
+        let exclusive = flags & open_flags::O_CREAT != 0 && flags & open_flags::O_EXCL != 0;
+        let fd = self.allocate_fd(0)?;
+        let (filesystem, inode, read_only, fstype, location) =
+            match self.lookup_at(dir, path, !exclusive && flags & O_NOFOLLOW == 0) {
+                Ok(location) => {
+                    if exclusive {
+                        return Err(-errno::EEXIST);
+                    }
+                    let spec = self.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+                    let VnodeKey::Ino(inode) = location.vnode else {
+                        return Err(-errno::EINVAL);
+                    };
+                    (
+                        spec.fs,
+                        inode,
+                        spec.flags.bits() & mount_flags::MS_RDONLY != 0,
+                        spec.fstype.as_str(),
+                        Some(location),
+                    )
+                }
+                Err(error)
+                    if error == -errno::ENOENT
+                        && flags & open_flags::O_CREAT != 0
+                        && !path.is_empty()
+                        && !path.ends_with('/')
+                        && flags & O_DIRECTORY == 0 =>
+                {
+                    let (filesystem, entry) = self.writable_entry(dir, path)?;
+                    let inode = self
+                        .volumes
+                        .get_mut(&filesystem)
+                        .ok_or(-errno::ENOENT)?
+                        .create_file(&entry, mode, false)?;
+                    (filesystem, inode, false, "", None)
+                }
+                Err(error) => return Err(error),
+            };
+        let volume = self.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let kind = volume.node_kind(inode)?;
+        if flags & O_DIRECTORY != 0 && kind != NodeKind::Directory {
+            return Err(-errno::ENOTDIR);
+        }
+        let file = match kind {
+            NodeKind::Regular => {
+                let truncate = flags & open_flags::O_TRUNC != 0;
+                if read_only && (access != open_flags::O_RDONLY || truncate) {
+                    return Err(-errno::EROFS);
+                }
+                if truncate {
+                    volume.truncate(inode, 0)?;
+                }
+                File::Regular {
+                    filesystem,
+                    inode,
+                    offset: 0,
+                    flags,
+                }
+            }
+            NodeKind::Device if fstype == "devtmpfs" && volume.node_path(inode)? == "/ptmx" => {
+                let stat = volume.stat(inode)?;
+                self.open_master(access, stat)?
+            }
+            NodeKind::Device if fstype == "devtmpfs" => {
+                console_device(volume.stat(inode)?.st_rdev, access)?
+            }
+            NodeKind::Device if fstype == "devpts" => {
+                let path = volume.node_path(inode)?;
+                let index = path[1..].parse::<u32>().map_err(|_| -errno::ENODEV)?;
+                let stat = volume.stat(inode)?;
+                let pair = self.ptys.get_mut(&index).ok_or(-errno::ENOENT)?;
+                if pair.locked || !pair.master_open {
+                    return Err(-errno::EIO);
+                }
+                pair.slave_opens += 1;
+                pair.slave_ever_opened = true;
+                File::Terminal {
+                    index,
+                    master: false,
+                    access,
+                    stat,
+                }
+            }
+            NodeKind::Directory if access == open_flags::O_RDONLY => File::Directory {
+                location: location.ok_or(-errno::ENOENT)?,
+                entries: volume.readdir(inode)?,
+                cursor: 0,
+            },
+            NodeKind::Directory => return Err(-errno::EISDIR),
+            NodeKind::Symlink => return Err(-errno::ELOOP),
+            _ => return Err(-errno::ENODEV),
+        };
+        if matches!(file, File::Regular { .. }) {
+            self.volumes
+                .get_mut(&filesystem)
+                .ok_or(-errno::ENOENT)?
+                .retain(inode);
+        }
+        self.install(fd, file, flags & open_flags::O_CLOEXEC != 0);
+        Ok(fd)
+    }
+
+    fn open_master(&mut self, access: u32, stat: Stat) -> Result<File, i64> {
+        let (pts, mode) = self.devpts.ok_or(-errno::ENODEV)?;
+        if self.ptys.len() >= PTY_COUNT_MAX {
+            return Err(-errno::ENOSPC);
+        }
+        let index = self.next_pty;
+        let next = index.checked_add(1).ok_or(-errno::ENOSPC)?;
+        let pair = PtyPair::try_new(index)?;
+        let volume = self.volumes.get_mut(&pts).ok_or(-errno::ENODEV)?;
+        volume.create_char_dev(
+            &alloc::format!("/{index}"),
+            mode,
+            136 + index / 256,
+            index % 256,
+        )?;
+        self.ptys.insert(index, pair);
+        self.next_pty = next;
+        Ok(File::Terminal {
+            index,
+            master: true,
+            access,
+            stat,
+        })
+    }
+
+    fn read(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
+        let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        match self.files.get_mut(&id).ok_or(-errno::EBADF)? {
+            File::Regular {
+                filesystem,
+                inode,
+                offset,
+                flags,
+            } => {
+                if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+                    return Err(-errno::EBADF);
+                }
+                let root = self.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+                let count = root.read_at(*inode, *offset, output)?;
+                *offset += count;
+                Ok(count)
+            }
+            File::Stream { .. } => self
+                .receive_stream(fd, output, 0, false)
+                .map(|(count, _, _)| count),
+            File::Console { access, .. } | File::Null { access }
+                if *access == open_flags::O_WRONLY =>
+            {
+                Err(-errno::EBADF)
+            }
+            File::Null { .. } => Ok(0),
+            File::Framebuffer { .. } | File::Epoll(_) => Err(-errno::EINVAL),
+            File::Console { .. } if output.is_empty() => Ok(0),
+            File::Console { .. } => {
+                let count = super::serial_read(output);
+                if count == 0 {
+                    Err(-errno::EAGAIN)
+                } else {
+                    Ok(count)
+                }
+            }
+            File::Input(input) => super::ps2::read(*input, output),
+            File::Directory { .. } => Err(-errno::EISDIR),
+            File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
+            File::Listener { .. } => Err(-errno::ENOTCONN),
+            File::Terminal { access, .. } if *access == open_flags::O_WRONLY => Err(-errno::EBADF),
+            File::Terminal { .. } if output.is_empty() => Ok(0),
+            File::Terminal { index, master, .. } => {
+                let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
+                if *master {
+                    pair.master_read(output)
+                } else {
+                    pair.slave_read(output)
+                }
+            }
+        }
+    }
+
+    fn receive_stream(
+        &mut self,
+        fd: u64,
+        output: &mut [u8],
+        capacity: usize,
+        close_on_exec: bool,
+    ) -> Result<(usize, Vec<i32>, bool), i64> {
+        let File::Stream {
+            peer,
+            incoming,
+            flags,
+            rights,
+            ..
+        } = self.file_mut(fd)?
+        else {
+            return Err(-errno::ENOTCONN);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        if !output.is_empty() && incoming.is_empty() && peer.is_some() {
+            return Err(-errno::EAGAIN);
+        }
+        let limit = rights.get(1).map_or(output.len(), |next| next.position);
+        let count = output.len().min(incoming.len()).min(limit);
+        for (slot, byte) in output.iter_mut().zip(incoming.drain(..count)) {
+            *slot = byte;
+        }
+        let delivered = if rights
+            .front()
+            .is_some_and(|message| message.position < count)
+        {
+            rights.pop_front()
+        } else {
+            None
+        };
+        for remaining in rights {
+            remaining.position -= count;
+        }
+        let mut descriptors = Vec::new();
+        let mut truncated = false;
+        if let Some(message) = delivered {
+            let mut discarded = Vec::new();
+            for id in message.files {
+                if descriptors.len() < capacity
+                    && let Ok(fd) = self.allocate_fd(0)
+                {
+                    self.descriptors.insert(
+                        fd,
+                        Descriptor {
+                            file: id,
+                            close_on_exec,
+                        },
+                    );
+                    descriptors.push(i32::try_from(fd).unwrap_or_default());
+                } else {
+                    truncated = true;
+                    discarded.push(id);
+                }
+            }
+            for id in discarded {
+                self.release_if_unused(id)?;
+            }
+        }
+        Ok((count, descriptors, truncated))
+    }
+
+    fn send_stream(&mut self, fd: u64, bytes: &[u8], descriptors: &[i32]) -> Result<usize, i64> {
+        let File::Stream { peer, flags, .. } = self.file(fd)? else {
+            return Err(-errno::ENOTCONN);
+        };
+        if flags & open_flags::O_ACCMODE != open_flags::O_RDWR {
+            return Err(-errno::ENOTSOCK);
+        }
+        if descriptors.is_empty() {
+            return self.write(fd, bytes);
+        }
+        if bytes.is_empty() {
+            return Err(-errno::EINVAL);
+        }
+        let peer = peer.ok_or(-errno::EPIPE)?;
+        let mut files = Vec::new();
+        for &fd in descriptors {
+            let fd = u64::try_from(fd).map_err(|_| -errno::EBADF)?;
+            let descriptor = self.descriptors.get(&fd).ok_or(-errno::EBADF)?;
+            if !matches!(
+                self.files.get(&descriptor.file),
+                Some(File::Regular { .. } | File::Null { .. })
+            ) {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            files.push(descriptor.file);
+        }
+        let Some(File::Stream {
+            incoming, rights, ..
+        }) = self.files.get_mut(&peer)
+        else {
+            return Err(-errno::EPIPE);
+        };
+        let count = bytes.len().min(STREAM_CAPACITY - incoming.len());
+        if count == 0 || rights.len() == MAX_RIGHTS_MESSAGES {
+            return Err(-errno::EAGAIN);
+        }
+        rights.push_back(RightsMessage {
+            position: incoming.len(),
+            files,
+        });
+        incoming.extend(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn getdents64(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
+        let File::Directory {
+            entries, cursor, ..
+        } = self.file_mut(fd)?
+        else {
+            return Err(-errno::ENOTDIR);
+        };
+        let mut written = 0;
+        for entry in &entries[*cursor..] {
+            let name = entry.name.as_bytes();
+            let record_size = (20 + name.len()).next_multiple_of(8);
+            if record_size > output.len() - written {
+                return if written == 0 {
+                    Err(-errno::EINVAL)
+                } else {
+                    Ok(written)
+                };
+            }
+            let length = u16::try_from(record_size).map_err(|_| -errno::EOVERFLOW)?;
+            let next = i64::try_from(*cursor + 1).map_err(|_| -errno::EOVERFLOW)?;
+            let record = &mut output[written..written + record_size];
+            record.fill(0);
+            record[..8].copy_from_slice(&entry.ino.to_le_bytes());
+            record[8..16].copy_from_slice(&next.to_le_bytes());
+            record[16..18].copy_from_slice(&length.to_le_bytes());
+            record[18] = entry.kind;
+            record[19..19 + name.len()].copy_from_slice(name);
+            *cursor += 1;
+            written += record_size;
+        }
+        Ok(written)
+    }
+
+    fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
+        let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        if let Some(File::Null { access }) = self.files.get(&id) {
+            return if *access == open_flags::O_RDONLY {
+                Err(-errno::EBADF)
+            } else {
+                Ok(input.len())
+            };
+        }
+        if let Some(File::Console { access, .. }) = self.files.get(&id) {
+            if *access == open_flags::O_RDONLY {
+                return Err(-errno::EBADF);
+            }
+            super::serial_bytes(input);
+            return Ok(input.len());
+        }
+        if let Some(File::Regular {
+            filesystem,
+            inode,
+            offset,
+            flags,
+        }) = self.files.get_mut(&id)
+        {
+            if *flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+                return Err(-errno::EBADF);
+            }
+            if input.is_empty() {
+                return Ok(0);
+            }
+            let volume = self.volumes.get_mut(filesystem).ok_or(-errno::ENOENT)?;
+            let start = if *flags & open_flags::O_APPEND != 0 {
+                usize::try_from(volume.stat(*inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
+            } else {
+                *offset
+            };
+            let count = volume.write_at(*inode, start, input)?;
+            *offset = start + count;
+            return Ok(count);
+        }
+        if let Some(File::Stream { peer, flags, .. }) = self.files.get(&id) {
+            let access = flags & open_flags::O_ACCMODE;
+            if access == open_flags::O_RDONLY {
+                return Err(-errno::EBADF);
+            }
+            if input.is_empty() {
+                return Ok(0);
+            }
+            let Some(File::Stream { incoming, .. }) =
+                peer.and_then(|peer| self.files.get_mut(&peer))
+            else {
+                return Err(-errno::EPIPE);
+            };
+            let count = input.len().min(STREAM_CAPACITY - incoming.len());
+            if count == 0
+                || (access == open_flags::O_WRONLY
+                    && input.len() <= PIPE_BUF
+                    && count < input.len())
+            {
+                return Err(-errno::EAGAIN);
+            }
+            incoming.extend(&input[..count]);
+            return Ok(count);
+        }
+        let Some(File::Terminal {
+            index,
+            master,
+            access,
+            ..
+        }) = self.files.get(&id)
+        else {
+            return Err(-errno::EBADF);
+        };
+        if *access == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
+        if *master {
+            pair.master_write(input)
+        } else {
+            pair.slave_write(input)
+        }
+    }
+
+    fn close(&mut self, fd: u64) -> Result<(), i64> {
+        let descriptor = self.descriptors.remove(&fd).ok_or(-errno::EBADF)?;
+        self.release_if_unused(descriptor.file)
+    }
+
+    fn release_if_unused(&mut self, id: u64) -> Result<(), i64> {
+        if self
+            .descriptors
+            .values()
+            .chain(
+                self.suspended
+                    .values()
+                    .flat_map(|files| files.descriptors.values()),
+            )
+            .any(|descriptor| descriptor.file == id)
+            || self.files.values().any(|file| match file {
+                File::Stream { rights, .. } => {
+                    rights.iter().any(|message| message.files.contains(&id))
+                }
+                _ => false,
+            })
+        {
+            return Ok(());
+        }
+        if self.files.contains_key(&id) {
+            self.release_file(id)?;
+        }
+        Ok(())
+    }
+
+    fn release_file(&mut self, id: u64) -> Result<(), i64> {
+        let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
+        for open in self.files.values_mut() {
+            if let File::Epoll(watches) = open {
+                watches.retain(|watch| watch.file != id);
+            }
+        }
+        match &file {
+            File::Regular {
+                filesystem, inode, ..
+            }
+            | File::Listener {
+                bound: Some((filesystem, inode)),
+                ..
+            }
+            | File::Datagram(DatagramSocket {
+                bound: Some((filesystem, inode, _)),
+                ..
+            }) => {
+                self.volumes
+                    .get_mut(filesystem)
+                    .ok_or(-errno::ENOENT)?
+                    .release(*inode);
+            }
+            _ => {}
+        }
+        if let File::Stream { rights, .. } = &file {
+            for id in rights.iter().flat_map(|message| message.files.iter()) {
+                self.release_if_unused(*id)?;
+            }
+        }
+        if let File::Listener { pending, .. } = &file {
+            for id in pending {
+                self.release_file(*id)?;
+            }
+        }
+        if let File::Stream {
+            peer: Some(peer), ..
+        } = &file
+            && let Some(File::Stream { peer, .. }) = self.files.get_mut(peer)
+        {
+            *peer = None;
+        }
+        if let File::Terminal { index, master, .. } = file {
+            let pair = self.ptys.get_mut(&index).ok_or(-errno::EIO)?;
+            if master {
+                pair.master_open = false;
+                let (id, _) = self.devpts.ok_or(-errno::EIO)?;
+                self.volumes
+                    .get_mut(&id)
+                    .ok_or(-errno::EIO)?
+                    .unlink(&alloc::format!("/{index}"), false)?;
+            } else {
+                pair.slave_opens -= 1;
+            }
+            if !pair.master_open && pair.slave_opens == 0 {
+                self.ptys.remove(&index);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn chdir(path: &str) -> i64 {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        if ns.stat_location(&location)?.st_mode & file_mode::S_IFMT != file_mode::S_IFDIR {
+            return Err(-errno::ENOTDIR);
+        }
+        ns.cwd = location;
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn cwd() -> Result<String, i64> {
+    with_root(|ns| ns.tree.path_of(&ns.cwd, &mut ns.volumes))
+}
+
+pub(super) fn executable(path: &str, limit: usize) -> Result<Vec<u8>, i64> {
+    with_root(|ns| {
+        let location = ns.lookup(path)?;
+        let stat = ns.stat_location(&location)?;
+        if stat.st_mode & file_mode::S_IFMT != file_mode::S_IFREG || stat.st_mode & 0o111 == 0 {
+            return Err(-errno::EACCES);
+        }
+        let size = usize::try_from(stat.st_size).map_err(|_| -errno::ENOEXEC)?;
+        if size > limit {
+            return Err(-errno::E2BIG);
+        }
+        let spec = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if spec.flags.bits() & mount_flags::MS_NOEXEC != 0 {
+            return Err(-errno::EACCES);
+        }
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::ENOEXEC);
+        };
+        let volume = ns.volumes.get(&spec.fs).ok_or(-errno::ENOENT)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| -errno::ENOMEM)?;
+        bytes.resize(size, 0);
+        let count = volume.read_at(inode, 0, &mut bytes)?;
+        if count != size {
+            return Err(-errno::EIO);
+        }
+        Ok(bytes)
+    })
+}
+
+pub(super) fn close_on_exec() {
+    let _ = with_root(|ns| {
+        while let Some((&fd, _)) = ns
+            .descriptors
+            .iter()
+            .find(|(_, descriptor)| descriptor.close_on_exec)
+        {
+            let _ = ns.close(fd);
+        }
+        Ok(())
+    });
+}
+
+pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
+    with_root(|ns| {
+        if ns.suspended.contains_key(&parent) {
+            return Err(-errno::EAGAIN);
+        }
+        ns.suspended.insert(
+            parent,
+            SuspendedFiles {
+                descriptors: ns.descriptors.clone(),
+                cwd: ns.cwd.clone(),
+            },
+        );
+        Ok(())
+    })
+}
+
+pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
+    with_root(|ns| {
+        if exiting {
+            while let Some((&fd, _)) = ns.descriptors.first_key_value() {
+                // Removal precedes backend cleanup, even on error.
+                let _ = ns.close(fd);
+            }
+        }
+        let next = ns.suspended.remove(&to).ok_or(-errno::ESRCH)?;
+        let previous = SuspendedFiles {
+            descriptors: core::mem::replace(&mut ns.descriptors, next.descriptors),
+            cwd: core::mem::replace(&mut ns.cwd, next.cwd),
+        };
+        if !exiting {
+            ns.suspended.insert(from, previous);
+        }
+        Ok(())
+    })
+    .unwrap_or_else(|_| super::fail("task has no descriptor context"));
+}
+
+pub(super) fn mount(source: &str, target: &str, kind: &str, flags: u64, data: &str) -> i64 {
+    if source != kind || flags != 0 {
+        return -errno::EINVAL;
+    }
+    let result = with_root(|ns| ns.mount(target, kind, data));
+    if result == Err(-errno::ENOSYS) {
+        super::serial("HATOS x86 kernel: mount filesystem unsupported: ");
+        super::serial(kind);
+        super::serial("\r\n");
+    }
+    result.map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn stat(path: &str, follow: bool) -> Result<Stat, i64> {
+    stat_at(None, path, follow)
+}
+
+pub(super) fn stat_at(dir: Option<u64>, path: &str, follow: bool) -> Result<Stat, i64> {
+    with_root(|ns| ns.stat_at(dir, path, follow))
+}
+
+pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
+    with_root(|ns| ns.stat_fd(fd))
+}
+
+pub(super) fn chmod(path: &str, mode: u32) -> i64 {
+    with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn unlink(fd: Option<u64>, path: &str) -> i64 {
+    with_root(|ns| ns.unlink(fd, path)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn rename(old: &str, new: &str) -> i64 {
+    with_root(|ns| {
+        for path in [old, new] {
+            if path.is_empty() {
+                return Err(-errno::ENOENT);
+            }
+            match ns.lookup_path(path, false) {
+                Ok(location) if ns.tree.root_loc(location.mount).as_ref() == Some(&location) => {
+                    return Err(-errno::EBUSY);
+                }
+                Err(error) if error != -errno::ENOENT => return Err(error),
+                _ => {}
+            }
+        }
+        let (old_fs, old) = ns.writable_entry(None, old)?;
+        let (new_fs, new) = ns.writable_entry(None, new)?;
+        if old_fs != new_fs {
+            return Err(-errno::EXDEV);
+        }
+        ns.volumes
+            .get_mut(&old_fs)
+            .ok_or(-errno::ENOENT)?
+            .rename(&old, &new)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn mkdir(fd: Option<u64>, path: &str, mode: u32) -> i64 {
+    with_root(|ns| ns.mkdir(fd, path, mode)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn open(dir: Option<u64>, path: &str, flags: u64, mode: u64) -> i64 {
+    const O_NOCTTY: u32 = 0x100;
+    const O_LARGEFILE: u32 = 0x8000;
+    let allowed = open_flags::O_ACCMODE
+        | open_flags::O_CLOEXEC
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | open_flags::O_NONBLOCK
+        | O_NOCTTY
+        | O_LARGEFILE
+        | open_flags::O_CREAT
+        | open_flags::O_EXCL
+        | open_flags::O_TRUNC
+        | open_flags::O_APPEND;
+    let Ok(flags) = u32::try_from(flags) else {
+        return -errno::EINVAL;
+    };
+    let access = flags & open_flags::O_ACCMODE;
+    if flags & !allowed != 0 || access == open_flags::O_ACCMODE {
+        return -errno::EINVAL;
+    }
+    with_root(|ns| ns.open(dir, path, flags, u32::try_from(mode & 0o7777).unwrap_or(0)))
+        .map_or_else(
+            |error| error,
+            |fd| i64::try_from(fd).unwrap_or(-errno::EINVAL),
+        )
+}
+
+pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
+    with_root(|ns| ns.read(fd, output)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
+fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
+    use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+    let ready = match file {
+        File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
+        File::Epoll(watches) => {
+            i16::from(watches.iter().any(|watch| epoll_ready(ns, watch) != 0)) * POLLIN
+        }
+        File::Console { access, .. } => {
+            let readable = *access != open_flags::O_WRONLY && super::serial_input_ready();
+            let writable = *access != open_flags::O_RDONLY;
+            (i16::from(readable) * POLLIN) | (i16::from(writable) * POLLOUT)
+        }
+        File::Stream {
+            peer,
+            flags,
+            incoming,
+            ..
+        } => {
+            let access = flags & open_flags::O_ACCMODE;
+            let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
+            let write = access != open_flags::O_RDONLY && peer
+                    .and_then(|id| ns.files.get(&id))
+                    .is_some_and(|file| matches!(file, File::Stream { incoming, .. } if incoming.len() < STREAM_CAPACITY));
+            let hangup = if peer.is_none() {
+                if access == open_flags::O_WRONLY {
+                    POLLERR
+                } else {
+                    POLLHUP
+                }
+            } else {
+                0
+            };
+            (i16::from(read) * POLLIN) | (i16::from(write) * POLLOUT) | hangup
+        }
+        File::Datagram(socket) => (i16::from(!socket.queue.is_empty()) * POLLIN) | POLLOUT,
+        File::Listener { pending, .. } => i16::from(!pending.is_empty()) * POLLIN,
+        File::Terminal { index, master, .. } => {
+            let pair = ns.ptys.get(index).ok_or(-errno::EIO)?;
+            if *master {
+                pair.poll_master(events)
+            } else {
+                pair.poll_slave(events)
+            }
+        }
+        File::Directory { .. }
+        | File::Regular { .. }
+        | File::Null { .. }
+        | File::Framebuffer { .. } => POLLIN | POLLOUT,
+    };
+    Ok(ready & (events | POLLERR | POLLHUP))
+}
+
+pub(super) fn poll(fd: u64, events: i16) -> i16 {
+    with_root(|ns| poll_open(ns, ns.file(fd)?, events)).unwrap_or(kernel_core::abi::poll::POLLNVAL)
+}
+
+fn epoll_ready(ns: &Namespace, watch: &EpollWatch) -> u32 {
+    if !watch.armed {
+        return 0;
+    }
+    let Some(file) = ns.files.get(&watch.file) else {
+        return 0;
+    };
+    let events = i16::try_from(watch.events & 0x7fff).unwrap_or(0);
+    let ready = poll_open(ns, file, events).unwrap_or(0);
+    u32::try_from(ready).unwrap_or(0)
+}
+
+pub(super) fn epoll_create(flags: u64) -> i64 {
+    if flags & !epoll::EPOLL_CLOEXEC != 0 {
+        return -errno::EINVAL;
+    }
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        ns.install(fd, File::Epoll(VecDeque::new()), flags != 0);
+        i64::try_from(fd).map_err(|_| -errno::EMFILE)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, events: u32, data: u64) -> i64 {
+    const SUPPORTED: u32 = epoll::EPOLLIN
+        | epoll::EPOLLOUT
+        | epoll::EPOLLERR
+        | epoll::EPOLLHUP
+        | epoll::EPOLLRDHUP
+        | epoll::EPOLLONESHOT;
+    with_root(|ns| {
+        if events & !SUPPORTED != 0 {
+            return Err(-errno::EINVAL);
+        }
+        let file = ns.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        match ns.file(fd)? {
+            File::Epoll(_) => return Err(-errno::EINVAL),
+            File::Directory { .. } | File::Regular { .. } => return Err(-errno::EPERM),
+            _ => {}
+        }
+        let File::Epoll(watches) = ns.file_mut(epfd)? else {
+            return Err(-errno::EINVAL);
+        };
+        let index = watches
+            .iter()
+            .position(|watch| watch.fd == fd && watch.file == file);
+        let watch = EpollWatch {
+            fd,
+            file,
+            events,
+            data,
+            armed: true,
+        };
+        match (op, index) {
+            (epoll::EPOLL_CTL_ADD, None) => watches.push_back(watch),
+            (epoll::EPOLL_CTL_ADD, Some(_)) => return Err(-errno::EEXIST),
+            (epoll::EPOLL_CTL_MOD, Some(index)) => watches[index] = watch,
+            (epoll::EPOLL_CTL_DEL, Some(index)) => {
+                watches.remove(index);
+            }
+            (epoll::EPOLL_CTL_MOD | epoll::EPOLL_CTL_DEL, None) => return Err(-errno::ENOENT),
+            _ => return Err(-errno::EINVAL),
+        }
+        Ok(())
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
+    with_root(|ns| {
+        let File::Epoll(watches) = ns.file_mut(fd)? else {
+            return Err(-errno::EINVAL);
+        };
+        let mut watches = core::mem::take(watches);
+        let mut emitted = 0;
+        for _ in 0..watches.len() {
+            if emitted == output.len() / 12 {
+                break;
+            }
+            let Some(mut watch) = watches.pop_front() else {
+                break;
+            };
+            let events = epoll_ready(ns, &watch);
+            if events != 0 {
+                let offset = emitted * 12;
+                output[offset..offset + 4].copy_from_slice(&events.to_le_bytes());
+                output[offset + 4..offset + 12].copy_from_slice(&watch.data.to_le_bytes());
+                emitted += 1;
+                watch.armed = watch.events & epoll::EPOLLONESHOT == 0;
+            }
+            watches.push_back(watch);
+        }
+        let File::Epoll(slot) = ns.file_mut(fd)? else {
+            return Err(-errno::EINVAL);
+        };
+        *slot = watches;
+        i64::try_from(emitted).map_err(|_| -errno::EOVERFLOW)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::ESPIPE);
+        };
+        if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
+            return Err(-errno::EBADF);
+        }
+        let volume = ns.volumes.get(filesystem).ok_or(-errno::ENOENT)?;
+        volume.read_at(*inode, offset, output)
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::ESPIPE);
+        };
+        if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let volume = ns.volumes.get_mut(&filesystem).ok_or(-errno::ENOENT)?;
+        let start = if flags & open_flags::O_APPEND != 0 {
+            usize::try_from(volume.stat(inode)?.st_size).map_err(|_| -errno::EOVERFLOW)?
+        } else {
+            offset
+        };
+        volume.write_at(inode, start, input)
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
+    with_root(|ns| {
+        let File::Regular {
+            filesystem,
+            inode,
+            flags,
+            ..
+        } = *ns.file(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        if flags & open_flags::O_ACCMODE == open_flags::O_RDONLY {
+            return Err(-errno::EINVAL);
+        }
+        ns.volumes
+            .get_mut(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .truncate(inode, length)
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn getdents64(fd: u64, output: &mut [u8]) -> i64 {
+    with_root(|ns| ns.getdents64(fd, output)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
+    with_root(|ns| ns.write(fd, input)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
+pub(super) fn close(fd: u64) -> i64 {
+    with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebuffer, i64> {
+    with_root(|ns| {
+        let File::Framebuffer { access } = ns.file(fd)? else {
+            return Err(-errno::ENODEV);
+        };
+        if *access == open_flags::O_WRONLY || (writable && *access != open_flags::O_RDWR) {
+            return Err(-errno::EACCES);
+        }
+        ns.framebuffer.ok_or(-errno::ENODEV)
+    })
+}
+
+pub(super) fn input_clock(fd: u64, clock: i32) -> i64 {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Input(_)) {
+            return Err(-errno::ENOTTY);
+        }
+        if clock != 1 {
+            return Err(-errno::EINVAL);
+        }
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn console_ioctl(fd: u64, request: u32, value: u64) -> i64 {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Console { rdev: 0x0401, .. }) {
+            return Err(-errno::ENOTTY);
+        }
+        match (request, value & u64::from(u32::MAX)) {
+            (0x4b3a, 1) | (0x4b45, 4) if ns.framebuffer.is_some() => Ok(0),
+            (0x4b3a, 0) | (0x4b45, 1) => Ok(0), // KD_TEXT and K_XLATE
+            _ => Err(-errno::EINVAL),
+        }
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
+    with_root(|ns| {
+        let file = ns.file(fd)?;
+        let File::Terminal {
+            index,
+            master: true,
+            ..
+        } = file
+        else {
+            return Err(-errno::ENOTTY);
+        };
+        match request {
+            TIOCGPTN => Ok(*index),
+            TIOCSPTLCK => {
+                let index = *index;
+                ns.ptys.get_mut(&index).ok_or(-errno::EIO)?.locked = value != 0;
+                Ok(0)
+            }
+            _ => Err(-errno::ENOTTY),
+        }
+    })
+}
+
+pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
+    if domain != sock::AF_UNIX {
+        return -errno::EAFNOSUPPORT;
+    }
+    if protocol != 0 {
+        return -93; // EPROTONOSUPPORT
+    }
+    let flags = socket_status(kind);
+    let file = match kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) {
+        sock::SOCK_DGRAM => File::Datagram(DatagramSocket {
+            bound: None,
+            queue: VecDeque::new(),
+            flags,
+        }),
+        sock::SOCK_STREAM => File::Listener {
+            bound: None,
+            listener_cred: None,
+            backlog: None,
+            pending: VecDeque::new(),
+            flags,
+        },
+        _ => return -93,
+    };
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        ns.install(fd, file, kind & sock::SOCK_CLOEXEC != 0);
+        i64::try_from(fd).map_err(|_| -errno::EINVAL)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+fn socket_status(kind: u64) -> u32 {
+    if kind & sock::SOCK_NONBLOCK == 0 {
+        0
+    } else {
+        open_flags::O_NONBLOCK
+    }
+}
+
+pub(super) fn bind(fd: u64, path: &str) -> i64 {
+    with_root(|ns| ns.bind(fd, path)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn connect(fd: u64, path: &str, credentials: UCred) -> i64 {
+    with_root(|ns| ns.connect(fd, path, credentials)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn listen(fd: u64, backlog: i32, credentials: UCred) -> i64 {
+    const MAX_PENDING: usize = 16;
+    with_root(|ns| {
+        let File::Listener {
+            bound: Some(_),
+            backlog: limit,
+            listener_cred,
+            ..
+        } = ns.file_mut(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        *listener_cred = Some(credentials);
+        *limit = Some(
+            usize::try_from(backlog)
+                .unwrap_or(MAX_PENDING)
+                .clamp(1, MAX_PENDING),
+        );
+        Ok(())
+    })
+    .map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn peer_credentials(fd: u64) -> Result<UCred, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Stream {
+            peer_cred: Some(credentials),
+            ..
+        } => Ok(*credentials),
+        File::Listener { .. } | File::Datagram(_) => Err(-errno::ENOTCONN),
+        _ => Err(-errno::ENOTSOCK),
+    })
+}
+
+pub(super) fn accept(fd: u64, flags: u64) -> i64 {
+    if flags & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != 0 {
+        return -errno::EINVAL;
+    }
+    with_root(|ns| {
+        let target = ns.allocate_fd(0)?;
+        let File::Listener {
+            backlog: Some(_),
+            pending,
+            ..
+        } = ns.file_mut(fd)?
+        else {
+            return Err(-errno::EINVAL);
+        };
+        let file = pending.pop_front().ok_or(-errno::EAGAIN)?;
+        let Some(File::Stream { flags: status, .. }) = ns.files.get_mut(&file) else {
+            return Err(-errno::EIO);
+        };
+        *status = open_flags::O_RDWR | socket_status(flags);
+        ns.descriptors.insert(
+            target,
+            Descriptor {
+                file,
+                close_on_exec: flags & sock::SOCK_CLOEXEC != 0,
+            },
+        );
+        i64::try_from(target).map_err(|_| -errno::EMFILE)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn sendto(fd: u64, path: &str, bytes: &[u8]) -> i64 {
+    with_root(|ns| ns.send_datagram(fd, path, bytes)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
+    )
+}
+
+pub(super) fn sendmsg(fd: u64, bytes: &[u8], descriptors: &[i32]) -> i64 {
+    with_root(|ns| ns.send_stream(fd, bytes, descriptors)).map_or_else(
+        |error| error,
+        |len| i64::try_from(len).unwrap_or(-errno::EOVERFLOW),
+    )
+}
+
+pub(super) fn recvmsg(
+    fd: u64,
+    output: &mut [u8],
+    capacity: usize,
+    close_on_exec: bool,
+) -> Result<(usize, Vec<i32>, bool), i64> {
+    with_root(|ns| {
+        if !matches!(ns.file(fd)?, File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR)
+        {
+            return Err(-errno::ENOTSOCK);
+        }
+        ns.receive_stream(fd, output, capacity, close_on_exec)
+    })
+}
+
+pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
+    with_root(|ns| match ns.file(fd) {
+        Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+            ns.read(fd, bytes).map(|count| (count, None))
+        }
+        _ => ns.datagram(fd)?.receive(bytes),
+    })
+}
+
+pub(super) fn socketpair(
+    domain: u64,
+    kind: u64,
+    protocol: u64,
+    credentials: UCred,
+) -> Result<[i32; 2], i64> {
+    if domain != sock::AF_UNIX {
+        return Err(-errno::EAFNOSUPPORT);
+    }
+    if kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != sock::SOCK_STREAM || protocol != 0 {
+        return Err(-93); // EPROTONOSUPPORT
+    }
+    let flags = if kind & sock::SOCK_NONBLOCK != 0 {
+        open_flags::O_NONBLOCK
+    } else {
+        0
+    };
+    stream_pair(
+        [open_flags::O_RDWR; 2],
+        flags,
+        kind & sock::SOCK_CLOEXEC != 0,
+        Some(credentials),
+    )
+}
+
+pub(super) fn pipe(flags: u64) -> Result<[i32; 2], i64> {
+    let flags = u32::try_from(flags).map_err(|_| -errno::EINVAL)?;
+    if flags & !(open_flags::O_NONBLOCK | open_flags::O_CLOEXEC) != 0 {
+        return Err(-errno::EINVAL);
+    }
+    stream_pair(
+        [open_flags::O_RDONLY, open_flags::O_WRONLY],
+        flags & open_flags::O_NONBLOCK,
+        flags & open_flags::O_CLOEXEC != 0,
+        None,
+    )
+}
+
+fn stream_pair(
+    access: [u32; 2],
+    flags: u32,
+    close_on_exec: bool,
+    peer_cred: Option<UCred>,
+) -> Result<[i32; 2], i64> {
+    with_root(|ns| {
+        let first = ns.allocate_fd(0)?;
+        let second = ns.allocate_fd(first + 1)?;
+        let descriptors = [
+            i32::try_from(first).map_err(|_| -errno::EMFILE)?,
+            i32::try_from(second).map_err(|_| -errno::EMFILE)?,
+        ];
+        let first_id = ns.next_file;
+        for ((fd, peer), access) in [(first, first_id + 1), (second, first_id)]
+            .into_iter()
+            .zip(access)
+        {
+            ns.install(
+                fd,
+                File::Stream {
+                    peer: Some(peer),
+                    peer_cred,
+                    rights: VecDeque::new(),
+                    incoming: VecDeque::new(),
+                    flags: flags | access,
+                },
+                close_on_exec,
+            );
+        }
+        Ok(descriptors)
+    })
+}
+
+pub(super) fn dup2(source: u64, target: u64) -> i64 {
+    with_root(|ns| {
+        if target >= FD_LIMIT {
+            return Err(-errno::EBADF);
+        }
+        if source == target {
+            ns.file(source)?;
+        } else {
+            ns.duplicate(source, target, false)?;
+        }
+        i64::try_from(target).map_err(|_| -errno::EBADF)
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
+    with_root(|ns| {
+        let descriptor = ns.descriptors.get_mut(&fd).ok_or(-errno::EBADF)?;
+        match command {
+            fd_cmd::F_GETFD => return Ok(i64::from(descriptor.close_on_exec)),
+            fd_cmd::F_SETFD => {
+                descriptor.close_on_exec = flags & u64::from(fd_cmd::FD_CLOEXEC) != 0;
+                return Ok(0);
+            }
+            fd_cmd::F_DUPFD | fd_cmd::F_DUPFD_CLOEXEC => {
+                if flags >= FD_LIMIT {
+                    return Err(-errno::EINVAL);
+                }
+                let target = ns.allocate_fd(flags)?;
+                ns.duplicate(fd, target, command == fd_cmd::F_DUPFD_CLOEXEC)?;
+                return i64::try_from(target).map_err(|_| -errno::EMFILE);
+            }
+            _ => {}
+        }
+        let (status, extra) = match ns.file_mut(fd)? {
+            File::Datagram(socket) => (&mut socket.flags, open_flags::O_RDWR),
+            File::Listener { flags, .. } => (flags, open_flags::O_RDWR),
+            File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
+            File::Console { access, .. }
+            | File::Null { access }
+            | File::Terminal { access, .. }
+                if command == fd_cmd::F_GETFL =>
+            {
+                return Ok(i64::from(*access));
+            }
+            File::Directory { .. } if command == fd_cmd::F_GETFL => return Ok(0),
+            _ => return Err(-errno::EINVAL),
+        };
+        match command {
+            fd_cmd::F_GETFL => Ok(i64::from(*status | extra)),
+            fd_cmd::F_SETFL => {
+                let mutable = open_flags::O_NONBLOCK | open_flags::O_APPEND;
+                let requested = u32::try_from(flags & u64::from(mutable)).unwrap_or(0);
+                *status = (*status & !mutable) | requested;
+                Ok(0)
+            }
+            _ => Err(-errno::EINVAL),
+        }
+    })
+    .unwrap_or_else(|error| error)
+}
+
+pub(super) fn set_nonblocking(fd: u64, enabled: bool) -> i64 {
+    fcntl(
+        fd,
+        4,
+        if enabled {
+            u64::from(open_flags::O_NONBLOCK)
+        } else {
+            0
+        },
+    )
+}
+
+pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
+    with_root(|ns| match ns.file(fd) {
+        Ok(File::Stream { flags, .. }) if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
+            ns.write(fd, bytes)
+        }
+        Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
+        Ok(File::Datagram(_)) => Err(-89), // EDESTADDRREQ
+        Ok(_) => Err(-errno::ENOTSOCK),
+        Err(error) => Err(error),
+    })
+    .map_or_else(
+        |error| error,
+        |count| i64::try_from(count).unwrap_or(-errno::EINVAL),
+    )
+}

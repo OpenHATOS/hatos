@@ -25,9 +25,44 @@ on a separate GPT disk through virtio-blk.
 
 The optional `hatos-kernel-x86` binary boots as an EFI application under
 QEMU/Q35 and OVMF. It takes ownership of the EFI memory map, switches to
-kernel page tables, loads a static x86-64 ELF from the embedded initramfs,
-and enters ring 3. Its smoke fixture tests musl startup, PID 1, anonymous
-read/write mappings, serial writes and process exit.
+kernel page tables, unpacks the embedded initramfs into a RAM filesystem,
+and loads a static x86-64 ELF from it. Its smoke fixture tests musl startup,
+PID 1, anonymous mappings, serial writes, and process exit. It also mounts
+procfs and reads `/proc/cmdline`, exercises read-only sysfs, and creates
+directories on the device and runtime RAM filesystems. It also mounts
+`devpts`, unlocks a pseudo-terminal, exchanges bytes in both directions,
+and checks slave EOF after master close. The fixture verifies the x86-64
+`stat` layout for regular files, symbolic links, and open descriptors.
+The fixture also sets and reads back runtime directory permissions and
+exercises pathname Unix datagrams with bounded queues and nonblocking
+receives. It checks directory iteration and directory-relative file
+opens and metadata. Monotonic time uses the VM timestamp counter calibrated
+with UEFI Stall. Realtime is seeded from the firmware RTC. The smoke checks
+both clocks, relative and absolute timer waits, and the no-child `wait4` result. Abstract addresses and blocking socket waits are pending.
+Unix stream socket pairs support bounded byte queues, descriptor flags, and
+peer close. Anonymous pipes use directional descriptors, preserve small
+writes atomically, and report EOF once the final writer descriptor closes.
+Descriptor duplication shares the open file and its status flags. Each
+descriptor retains its own close-on-exec flag. Pathname Unix stream sockets
+support bind, listen, connect and accept with a bounded queue. Unnamed peers
+can send bytes before accept. `SO_PEERCRED` reports the PID recorded at
+connect or listen and the guest’s current root-only UID and GID. Connected Unix streams support vectored `sendmsg` and `recvmsg`.
+`SCM_RIGHTS` passes regular file and `/dev/null` descriptors and retains them until receipt
+or discard. Socket and other special descriptors are currently excluded.
+An empty accept queue returns `EAGAIN`. The x86 epoll API exposes packed
+readiness events, level-triggered watches and one-shot rearming. The current
+implementation accepts `epoll_pwait2` timeouts and has no edge-triggered watches. File unlink supports absolute and directory-relative paths and
+keeps open files readable after their names are removed. Reads and writes that would block return `EAGAIN`.
+RAM files support create, truncate, append and same-filesystem rename.
+The stock Wayland launcher uses `ftruncate` and `pwrite64` for its unlinked
+pixel buffer. The compositor reads that same file through `pread64`.
+Timer waits spin on the calibrated counter in this single-task VM path.
+The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
+`/dev/null`. The serial tty accepts text mode and translated keyboard mode.
+Reads return `EAGAIN` when COM1 has no byte ready.
+PTY reads use nonblocking
+semantics on the single-task x86 path. The namespace has no discovered
+block or network devices.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl
@@ -39,10 +74,57 @@ dosfstools and mtools. Build artifacts and the serial log are in
 `build/x86-rust-kernel/`. The EFI binary is enabled by the
 `x86-uefi` Cargo feature in the kernel workspace.
 
-This VM bring-up path has one process, a fixed user address range and no
-kernel heap. It uses deterministic auxiliary-vector bytes for the smoke
-fixture. Stock HATOS PID 1 still needs additional Linux syscalls and a
-filesystem. See [the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+Before leaving UEFI, the kernel probes the Graphics Output Protocol and logs
+the physical address, dimensions and pitch for a supported XRGB8888 mode.
+A supported mode appears as `/dev/fb0` with Linux fixed and variable
+screen information and a shared, uncached pixel mapping. The VM framebuffer
+fixture verifies mode ioctls and pixel writeback.
+
+The VM path runs one task at a time. Each process has a 64 MiB private
+window for the executable, anonymous memory, heap, and stack. The first
+48 MiB cover the executable and anonymous maps. The kernel reserves a
+512 MiB heap below 1 GiB for process images and other kernel allocations.
+New processes can fail to allocate memory before the task table fills.
+The framebuffer mapping starts after the private window. The polled QEMU
+i8042 keyboard publishes Linux input events at `/dev/input/event0`.
+The compositor reads monotonic event timestamps and key press, release and
+repeat events. The PS/2 mouse publishes relative motion and button events at
+`/dev/input/event1`. The compositor accepts both relative motion and absolute
+tablet coordinates. Procfs defaults to `hatos.target=console.target`. Add a UTF-8
+`/etc/hatos/x86-cmdline` file to the initramfs to supply a different boot
+command line, for example `hatos.target=graphical.target`. Syscall entry saves the user stack
+pointer, return address, flags, arguments, and preserved integer registers
+in a frame. Floating-point state is saved separately.
+
+In a diagnostic VM build with temporary syscall shims, stock PID 1 entered
+the service loop and attempted `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+The kernel now runs this child context with its supplied stack and a separate
+descriptor table and working directory. It suspends the parent until child exit and reports exit
+status through `wait4`, including process-group selection. Child exec loads a static ELF and passes argv and envp. A successful exec gives the child private backing pages and releases PID 1.
+The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
+and exit. Services can spawn and reap their own children. Exiting tasks leave
+orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
+The smoke checks heap release and reuse, and vectored pipe writes.
+Poll and ppoll check descriptor readiness and reschedule cooperatively while
+waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
+The runtime supports signal masks and the default or ignored SIGPIPE disposition.
+Signal delivery and userspace handlers are pending.
+The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.
+A CPU without RDRAND returns `ENOSYS` for random bytes and omits `AT_RANDOM`.
+Timer waits still occupy the CPU until their deadlines. Service launch and desktop startup are tracked in
+[the x86-64 kernel port](https://github.com/OpenHATOS/hatos/issues/185).
+
+### Run the stock Rust desktop
+
+`just run-x86-rust-desktop` builds the stock graphical payload and opens an
+OVMF QEMU window. `just smoke-x86-rust-desktop` boots the same image headlessly,
+clicks Notes with PS/2 input, types into its editor, and checks the resulting
+pixels. The build uses the same x86-64 musl guest payload as the Linux lane and
+reports the artifact directory under `build/x86-rust-desktop/`. It needs the
+Rust x86-64 musl and UEFI targets, OVMF, QEMU, dosfstools, mtools, and readelf.
+
+This Rust desktop smoke uses a RAM root and a single TCG vCPU. It does not
+require networking, SSH, a persistent disk, or physical hardware.
 
 ## Linux fallback inputs and generated outputs
 

@@ -98,9 +98,18 @@ file. Both kernels finish with a clean data filesystem check.
 
 `just smoke-x86-rust-uefi` uses a disposable EFI disk and an embedded
 static musl `/init`. A pass requires the guest to verify PID 1, check
-that the first byte of an anonymous mapping is zero, write to that byte
-and read it back, print a result to serial, and exit successfully. Each
+that the first byte of an anonymous mapping is zero, verify both ends of a 20 MiB mapping, write to that byte
+and read it back, check heap shrink and regrowth and vectored pipe writes, verify poll timeouts and hangup, check signal masks and SIGPIPE disposition, mount procfs, read the default console command line, exercise
+read-only sysfs and writable devtmpfs and tmpfs, exercise the serial console and null device, check fbdev mode information and mapped pixel writes, verify keyboard device discovery, idle reads, and QMP keyboard and pointer delivery, verify a Unix98 PTY
+round trip and hangup, check path and descriptor metadata and runtime directory permissions, verify pathname Unix datagram delivery and
+peer addresses, verify directory iteration and descriptor-relative lookup and monotonic and realtime clock queries, check PID 1 can reap an empty child list, check Unix stream pair transfer and peer close, exercise pathname listen/connect/accept, cross-process peer credentials, queued file descriptors and close-on-exec, and queue cleanup, verify packed epoll events and one-shot rearming, check random bytes and error returns, verify file unlink preserves open descriptors, check relative and absolute timer waits, verify RAM file creation, truncation, positioned I/O on unlinked files, append and rename, exercise pipe direction and EOF, verify stdout redirection and descriptor lifetime, run a vfork child with its own working directory and reap its exit status by process group, execute a static child ELF with arguments and environment, verify close-on-exec, parent resumption before child exit, cooperative scheduling, and child ownership, and print a
+result to serial, and exit successfully. Each
 run keeps its own serial log under `build/x86-rust-kernel/`.
+
+`just smoke-x86-rust-desktop` verifies the stock graphical target under the
+x86-64 Rust kernel. It requires a visible launcher frame, opens Notes using the
+QEMU mouse, and verifies typed characters change the editor pixels. It keeps
+the serial log and three QEMU screenshots in its artifact directory.
 
 | Change | Required evidence to consider |
 | --- | --- |
