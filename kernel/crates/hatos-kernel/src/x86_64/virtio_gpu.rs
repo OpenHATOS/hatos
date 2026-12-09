@@ -17,6 +17,11 @@ const APERTURE: u64 = 510 << 30;
 const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
+const OK_NODATA: u32 = 0x1100;
+const WIDTH: usize = 640;
+const HEIGHT: usize = 480;
+const RESOURCE: u32 = 1;
+static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 
 #[repr(C, align(4096))]
 struct Tables([u64; 1024]);
@@ -96,7 +101,7 @@ struct ControlQueue {
     descriptors: [Descriptor; 2],
     available: Available,
     used: Used,
-    request: [u32; 6],
+    request: [u32; 14],
     response: [u32; 102],
 }
 
@@ -117,7 +122,7 @@ static mut QUEUE: ControlQueue = ControlQueue {
         index: 0,
         entries: [[0; 2]; 2],
     },
-    request: [GET_DISPLAY_INFO, 0, 0, 0, 0, 0],
+    request: [0; 14],
     response: [0; 102],
 };
 
@@ -137,7 +142,7 @@ fn wait(mut ready: impl FnMut() -> bool) -> bool {
     false
 }
 
-fn query(registers: &Registers) -> Option<[u32; 3]> {
+fn configure(registers: &Registers) -> Option<u64> {
     let base = registers.common;
     let status = (base + 20) as *mut u8;
     let get16 = |offset| {
@@ -193,10 +198,41 @@ fn query(registers: &Registers) -> Option<[u32; 3]> {
         let descriptors = addr_of_mut!((*queue).descriptors);
         let available = addr_of_mut!((*queue).available);
         let used = addr_of_mut!((*queue).used);
+        put16(24, QUEUE_SIZE);
+        dma_address(32, descriptors as u64);
+        dma_address(40, available as u64);
+        dma_address(48, used as u64);
+        put16(28, 1);
+        write_volatile(status, 15);
+        Some(registers.notify + u64::from(offset))
+    }
+}
+
+fn submit(
+    notify: u64,
+    sequence: u16,
+    command: u32,
+    payload: &[u32],
+    expected: u32,
+) -> Option<[u32; 102]> {
+    let mut request = [0; 14];
+    request[0] = command;
+    request
+        .get_mut(6..6 + payload.len())?
+        .copy_from_slice(payload);
+    let request_length = u32::try_from((6 + payload.len()) * size_of::<u32>()).ok()?;
+    let queue = addr_of_mut!(QUEUE);
+    // SAFETY: configure registered this static DMA queue. A single request
+    // is in flight, and the previous response was observed before reuse.
+    unsafe {
+        let descriptors = addr_of_mut!((*queue).descriptors);
+        let available = addr_of_mut!((*queue).available);
+        let used = addr_of_mut!((*queue).used);
+        addr_of_mut!((*queue).request).write(request);
         descriptors.write([
             Descriptor {
                 address: addr_of_mut!((*queue).request) as u64,
-                length: 24,
+                length: request_length,
                 flags: 1,
                 next: 1,
             },
@@ -207,52 +243,98 @@ fn query(registers: &Registers) -> Option<[u32; 3]> {
                 next: 0,
             },
         ]);
-        put16(24, QUEUE_SIZE);
-        dma_address(32, descriptors as u64);
-        dma_address(40, available as u64);
-        dma_address(48, used as u64);
-        put16(28, 1);
-        write_volatile(status, 15);
+        let slot = usize::from((sequence - 1) % QUEUE_SIZE);
+        write_volatile(addr_of_mut!((*available).entries[slot]), 0);
         fence(Ordering::Release);
-        write_volatile(addr_of_mut!((*available).index), 1);
+        write_volatile(addr_of_mut!((*available).index), sequence);
         fence(Ordering::SeqCst);
-        write_volatile((registers.notify + u64::from(offset)) as *mut u16, 0);
-        if !wait(|| read_volatile(addr_of_mut!((*used).index)) == 1) {
+        write_volatile(notify as *mut u16, 0);
+        if !wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence) {
             return None;
         }
         fence(Ordering::Acquire);
-        let [id, length] = read_volatile(addr_of_mut!((*used).entries).cast::<[u32; 2]>());
-        if id != 0 || length != 408 {
-            return None;
-        }
+        let [id, length] = read_volatile(addr_of_mut!((*used).entries[slot]));
         let response = read_volatile(addr_of_mut!((*queue).response));
-        if response[0] != OK_DISPLAY_INFO {
-            return None;
-        }
-        let count = read_volatile((registers.device + 8) as *const u32);
-        response[6..]
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .take(count.min(16) as usize)
-            .find(|scanout| scanout[4] != 0 && scanout[2] != 0 && scanout[3] != 0)
-            .map(|scanout| [count, scanout[2], scanout[3]])
+        let expected_length = if expected == OK_DISPLAY_INFO { 408 } else { 24 };
+        (id == 0 && length == expected_length && response[0] == expected).then_some(response)
     }
 }
 
-pub(super) fn report_display(registers: &Registers) {
-    if let Some([scanouts, width, height]) = query(registers) {
-        super::serial("HATOS x86 VirtIO GPU display info scanouts=");
-        super::serial_hex(u64::from(scanouts));
-        super::serial(" width=");
-        super::serial_hex(u64::from(width));
-        super::serial(" height=");
-        super::serial_hex(u64::from(height));
-        super::serial("\r\n");
-    } else {
-        super::serial("HATOS x86 VirtIO GPU display query failed\r\n");
+fn scanout(registers: &Registers) -> Option<()> {
+    let notify = configure(registers)?;
+    let (width, height) = (u32::try_from(WIDTH).ok()?, u32::try_from(HEIGHT).ok()?);
+    let response = submit(notify, 1, GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO)?;
+    // SAFETY: The register mapping covers the 32-bit num_scanouts field.
+    let count = unsafe { read_volatile((registers.device + 8) as *const u32) };
+    let (index, mode) = response[6..]
+        .as_chunks::<6>()
+        .0
+        .iter()
+        .take(count.min(16) as usize)
+        .enumerate()
+        .find(|(_, mode)| mode[4] != 0 && mode[2] >= width && mode[3] >= height)?;
+    super::serial("HATOS x86 VirtIO GPU display info scanouts=");
+    super::serial_hex(u64::from(count));
+    super::serial(" width=");
+    super::serial_hex(u64::from(mode[2]));
+    super::serial(" height=");
+    super::serial_hex(u64::from(mode[3]));
+    super::serial("\r\n");
+
+    let pixels = addr_of_mut!(PIXELS);
+    let length = size_of::<[u32; WIDTH * HEIGHT]>();
+    if pixels.addr() + length > super::FOUR_GIB {
+        return None;
     }
-    // SAFETY: This is the mapped device status register. The static queue
-    // remains allocated even if the device takes time to finish resetting.
+    // SAFETY: The device has not received this static backing buffer yet.
+    for row in unsafe { &mut *pixels }.as_chunks_mut::<WIDTH>().0 {
+        let (left, right) = row.split_at_mut(WIDTH / 2);
+        left.fill(0x0018_5ca4);
+        right.fill(0x00a4_5218);
+    }
+    let address = pixels as u64;
+    let low = u32::try_from(address & u64::from(u32::MAX)).ok()?;
+    let high = u32::try_from(address >> 32).ok()?;
+    let length = u32::try_from(length).ok()?;
+    submit(notify, 2, 0x0101, &[RESOURCE, 2, width, height], OK_NODATA)?;
+    submit(
+        notify,
+        3,
+        0x0106,
+        &[RESOURCE, 1, low, high, length, 0],
+        OK_NODATA,
+    )?;
+    submit(
+        notify,
+        4,
+        0x0103,
+        &[0, 0, width, height, u32::try_from(index).ok()?, RESOURCE],
+        OK_NODATA,
+    )?;
+    submit(
+        notify,
+        5,
+        0x0105,
+        &[0, 0, width, height, 0, 0, RESOURCE, 0],
+        OK_NODATA,
+    )?;
+    submit(
+        notify,
+        6,
+        0x0104,
+        &[0, 0, width, height, RESOURCE, 0],
+        OK_NODATA,
+    )?;
+    Some(())
+}
+
+pub(super) fn report_display(registers: &Registers) {
+    if scanout(registers).is_some() {
+        super::serial("HATOS x86 VirtIO GPU test scanout presented\r\n");
+        return;
+    }
+    super::serial("HATOS x86 VirtIO GPU display probe failed\r\n");
+    // SAFETY: This is the mapped device status register. The static buffers
+    // remain allocated even if the device takes time to finish resetting.
     unsafe { write_volatile((registers.common + 20) as *mut u8, 0) };
 }

@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from hatos_launch import qmp_request
+
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build/x86-rust-kernel"
 OVMF = Path(os.environ.get("OVMF_DIR", "/usr/share/edk2/ovmf"))
@@ -41,6 +43,23 @@ def send_test_input(path, events):
                         raise RuntimeError(f"QEMU key injection failed: {reply['error']}")
                     if "return" in reply:
                         break
+
+
+def verify_virtio_scanout(qmp: Path, screenshot: Path) -> None:
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(5)
+        connection.connect(str(qmp))
+        with connection.makefile("rwb", buffering=0) as stream:
+            json.loads(stream.readline())
+            qmp_request(stream, "qmp_capabilities")
+            qmp_request(stream, "screendump", {"filename": str(screenshot)})
+    magic, dimensions, depth, pixels = screenshot.read_bytes().split(b"\n", 3)
+    if (magic, dimensions, depth) != (b"P6", b"640 480", b"255") or len(pixels) != 640 * 480 * 3:
+        raise RuntimeError(f"Unexpected VirtIO scanout bounds. See {screenshot}")
+    for x, color in ((160, bytes((24, 92, 164))), (480, bytes((164, 82, 24)))):
+        offset = (240 * 640 + x) * 3
+        if pixels[offset:offset + 3] != color:
+            raise RuntimeError(f"Wrong VirtIO scanout color at x={x}. See {screenshot}")
 
 
 def main():
@@ -124,10 +143,12 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
-                        if ((not virtio_gpu or "VirtIO GPU display info scanouts=" in log)
+                        if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):
+                            if virtio_gpu:
+                                verify_virtio_scanout(qmp, results / "virtio-scanout.ppm")
                             print(f"PASS: x86-64 UEFI kernel returned to musl /init. Log: {serial}")
                             return
                     time.sleep(0.1)

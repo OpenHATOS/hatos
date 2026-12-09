@@ -88,8 +88,9 @@ The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
 Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
 the VirtIO GPU control queue on the QEMU root bus. The kernel queries
-QEMU for the enabled scanout and its dimensions. This opt-in diagnostic
-resets the GPU. Normal boots continue to use the OVMF GOP framebuffer.
+QEMU for the enabled scanout and its dimensions, then presents a two-color
+640×480 frame. The smoke compares the QEMU screenshot against the expected
+pixels. This opt-in diagnostic takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
 read directly into their reserved process backing pages. The x86 VM reuses
