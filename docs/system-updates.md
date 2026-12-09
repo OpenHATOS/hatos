@@ -171,9 +171,14 @@ cannot start, use the original spare card or reimage with a verified image.
 
 Host tests cover paired staging, interruption during a firmware write and
 full readback of a file-backed card. `just smoke-ab2` checks both logical
-roots and the warm reset decision in QEMU. Physical verification of the Pi
-firmware switch and failed-selector recovery remains pending. Use `ab1` for
-the demo until the `ab2` bench tests pass.
+roots and the warm reset decision in QEMU. In a separate QEMU run, the
+guest stopped after writing the signed FAT bank and before saving the final
+staging state. Readback found the original confirmed bank and root intact
+and no staged trial. The guest then booted the confirmed root.
+
+Physical verification of the Pi firmware switch and failed-selector
+recovery remains pending. Use `ab1` for the demo until the `ab2` bench tests
+pass.
 
 For bench qualification, record the UART output and status for a healthy
 trial, confirmation and explicit rollback. Check that the candidate's FAT
