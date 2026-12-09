@@ -2,7 +2,11 @@
 #![no_std]
 #![no_main]
 
-use core::{panic::PanicInfo, ptr};
+use core::{
+    panic::PanicInfo,
+    ptr,
+    sync::atomic::{AtomicI32, Ordering},
+};
 
 #[link(name = "c")]
 unsafe extern "C" {
@@ -25,6 +29,13 @@ unsafe extern "C" {
         argument: *mut u8,
         ...
     ) -> i32;
+    fn pthread_create(
+        thread: *mut usize,
+        attributes: *const u8,
+        entry: extern "C" fn(*mut u8) -> *mut u8,
+        data: *mut u8,
+    ) -> i32;
+    fn pthread_join(thread: usize, value: *mut *mut u8) -> i32;
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
@@ -190,10 +201,10 @@ extern "C" fn main(
     if !test_unix_listener() {
         return 28;
     }
-    if !test_epoll() || !test_notifications() {
+    if !test_epoll() || !test_notifications() || !test_inotify() {
         return 29;
     }
-    if !test_random() {
+    if !test_random() || !test_threads() {
         return 30;
     }
     const LARGE_MAP: usize = 20 * 1024 * 1024;
@@ -1065,6 +1076,108 @@ fn test_notifications() -> bool {
             && syscall(3, timer) == 0
             && syscall(3, epoll) == 0
             && syscall(3, outer) == 0
+    }
+}
+
+struct ThreadProof {
+    process: i32,
+    fd: i32,
+    seen: AtomicI32,
+}
+
+extern "C" fn thread_proof(argument: *mut u8) -> *mut u8 {
+    // SAFETY: test_threads keeps the shared context alive until join succeeds.
+    let proof = unsafe { &*argument.cast::<ThreadProof>() };
+    // SAFETY: These getpid/gettid calls take no arguments. The pipe write uses a valid byte.
+    unsafe {
+        if getpid() == proof.process
+            && syscall(186) != i64::from(proof.process)
+            && write(proof.fd, b"x".as_ptr(), 1) == 1
+        {
+            proof.seen.store(42, Ordering::Release);
+            let _ = syscall(
+                202,
+                proof.seen.as_ptr(),
+                138_u64,
+                1_u64,
+                0_u64,
+                0_u64,
+                1_u64,
+            );
+        }
+    }
+    ptr::null_mut()
+}
+
+fn test_threads() -> bool {
+    let mut pipe = [-1_i32; 2];
+    let mut thread = 0_usize;
+    let mut byte = 0_u8;
+    // SAFETY: The pipe storage and thread arguments remain valid through join.
+    unsafe {
+        if syscall(22, pipe.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let mut proof = ThreadProof {
+            process: getpid(),
+            fd: pipe[1],
+            seen: AtomicI32::new(0),
+        };
+        pthread_create(
+            &raw mut thread,
+            ptr::null(),
+            thread_proof,
+            (&raw mut proof).cast(),
+        ) == 0
+            && syscall(
+                202,
+                proof.seen.as_ptr(),
+                137_u64,
+                0_u64,
+                0_u64,
+                0_u64,
+                1_u64,
+            ) == 0
+            && pthread_join(thread, ptr::null_mut()) == 0
+            && proof.seen.load(Ordering::Acquire) == 42
+            && read(pipe[0], &raw mut byte, 1) == 1
+            && byte == b'x'
+            && close(pipe[0]) == 0
+            && close(pipe[1]) == 0
+    }
+}
+
+fn test_inotify() -> bool {
+    let mut bytes = [0_u8; 32];
+    let mut trigger = [0_u8; 12];
+    let mut ready = [0_u8; 12];
+    trigger[..4].copy_from_slice(&0x8000_0001_u32.to_ne_bytes());
+    // SAFETY: The C strings are terminated, and the read buffer is writable.
+    unsafe {
+        let watch_fd = syscall(294, 0x80800_u64);
+        let epoll = syscall(291, 0_u64);
+        if watch_fd < 0 || epoll < 0 || syscall(233, epoll, 1_u64, watch_fd, trigger.as_ptr()) != 0
+        {
+            return false;
+        }
+        let watch = syscall(254, watch_fd, c"/".as_ptr(), 0x100_u64);
+        let file = syscall(2, c"/watch-proof".as_ptr(), 0x41_u64, 0o600_u64);
+        watch >= 0
+            && file >= 0
+            && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 0
+            && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 28
+            && bytes[..4] == i32::try_from(watch).unwrap_or(-1).to_ne_bytes()
+            && bytes[4..8] == 0x100_u32.to_ne_bytes()
+            && &bytes[16..28] == b"watch-proof\0"
+            && syscall(255, watch_fd, watch) == 0
+            && syscall(232, epoll, ready.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && syscall(0, watch_fd, bytes.as_mut_ptr(), bytes.len()) == 16
+            && bytes[4..8] == 0x8000_u32.to_ne_bytes()
+            && syscall(3, file) == 0
+            && syscall(3, watch_fd) == 0
+            && syscall(3, epoll) == 0
+            && syscall(87, c"/watch-proof".as_ptr()) == 0
     }
 }
 

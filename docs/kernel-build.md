@@ -102,14 +102,20 @@ The kernel now runs this child context with its supplied stack and a separate
 descriptor table and working directory. It suspends the parent until child exit and reports exit
 status through `wait4`, including process-group selection. PID 1 loads a static ELF. Child exec also accepts ELF images with a dynamic interpreter and passes argv and envp. The interpreter uses private file mappings and page protections to load shared libraries. A successful exec gives the vfork child private backing pages and releases its parent. Ordinary fork copies the active private image and queues a child with its own descriptor table.
 The single-vCPU scheduler switches tasks at yield, sleep completion, blocking waits,
-and exit. Services can spawn and reap their own children. Exiting tasks leave
+and exit. The x86 kernel also runs cooperative musl pthreads with a shared
+address space and descriptor table, per-thread TLS, and basic futex wait and
+wake. The smoke joins a thread and checks its shared memory and pipe writes.
+Services can spawn and reap their own children. Exiting tasks leave
 orphaned children for PID 1 to reap. Each task has its own program break in the top portion of the user address range.
 The smoke checks heap release and reuse, and vectored pipe writes.
 Poll and ppoll check descriptor readiness and reschedule cooperatively while
 waiting. The x86 ppoll path accepts a timespec and a null temporary signal mask.
 The x86 UEFI smoke also checks nonblocking event counters and monotonic
 one-shot timers through epoll, including a nested epoll watch. The x86 RAM
-filesystem also supports advisory locks and reading symlink targets.
+filesystem also supports advisory locks and reading symlink targets. The
+inotify smoke covers entry creation, watch removal, and edge-triggered epoll
+readiness after the first event is drained. The x86
+watch backend also emits entry deletion and regular-file write notifications.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
 Signal delivery and userspace handlers are pending.
 The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.

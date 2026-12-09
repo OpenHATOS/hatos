@@ -21,6 +21,8 @@ mod fs;
 mod gop;
 #[path = "heap.rs"]
 mod heap;
+#[path = "inotify.rs"]
+mod inotify;
 #[path = "notify.rs"]
 mod notify;
 #[path = "ps2.rs"]

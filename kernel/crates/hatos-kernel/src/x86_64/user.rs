@@ -368,6 +368,7 @@ const _: () = assert!(size_of::<SyscallFrame>() == 128);
 #[derive(Clone, Copy)]
 struct Identity {
     pid: i32,
+    tgid: i32,
     parent: i32,
     group: i32,
     session: i32,
@@ -384,6 +385,7 @@ struct Context {
     signal_mask: u64,
     sigpipe: [u64; 4],
     poll_deadline: Option<i128>,
+    futex: Option<FutexWait>,
 }
 
 struct Image {
@@ -397,11 +399,12 @@ struct Image {
 
 struct Task {
     context: Context,
-    image: Image,
+    image: Option<Image>,
 }
 
 static mut ACTIVE: Identity = Identity {
     pid: 1,
+    tgid: 1,
     parent: 0,
     group: 1,
     session: 1,
@@ -414,6 +417,17 @@ static mut NEXT_PID: i32 = 2;
 static mut SIGNAL_MASK: u64 = 0;
 static mut SIGPIPE_ACTION: [u64; 4] = [0; 4];
 static mut POLL_DEADLINE: Option<i128> = None;
+
+#[derive(Clone, Copy)]
+struct FutexWait {
+    address: u64,
+    bitset: u32,
+    deadline: Option<i128>,
+    clock: u64,
+    woken: bool,
+}
+
+static mut FUTEX_WAIT: Option<FutexWait> = None;
 
 #[derive(Clone, Copy)]
 struct ChildExit {
@@ -494,6 +508,7 @@ fn save_context(frame: &SyscallFrame, result: i64) -> Context {
             signal_mask: SIGNAL_MASK,
             sigpipe: SIGPIPE_ACTION,
             poll_deadline: POLL_DEADLINE,
+            futex: FUTEX_WAIT,
         }
     }
 }
@@ -508,9 +523,26 @@ fn restore_context(frame: &mut SyscallFrame, context: &Context) -> i64 {
         SIGNAL_MASK = context.signal_mask;
         SIGPIPE_ACTION = context.sigpipe;
         POLL_DEADLINE = context.poll_deadline;
+        FUTEX_WAIT = context.futex;
         write_msr(0xc000_0100, context.fs_base);
     }
     context.result
+}
+
+fn switch_image(next: &mut Task, runnable: &mut VecDeque<Task>) -> Image {
+    let group = next.context.id.tgid;
+    let mut image = next
+        .image
+        .take()
+        .or_else(|| {
+            runnable
+                .iter_mut()
+                .find(|task| task.context.id.tgid == group && task.image.is_some())
+                .and_then(|task| task.image.take())
+        })
+        .unwrap_or_else(|| fail("inactive process has no address space"));
+    exchange_image(&mut image);
+    image
 }
 
 fn schedule(frame: &mut SyscallFrame, result: i64) -> i64 {
@@ -524,11 +556,15 @@ fn schedule(frame: &mut SyscallFrame, result: i64) -> i64 {
             return result;
         };
         let previous = save_context(frame, result);
-        super::fs::switch_task(previous.id.pid, next.context.id.pid, false);
-        exchange_image(&mut next.image);
+        let image = if previous.id.tgid == next.context.id.tgid {
+            None
+        } else {
+            super::fs::switch_task(previous.id.tgid, next.context.id.tgid, false);
+            Some(switch_image(&mut next, runnable))
+        };
         runnable.push_back(Task {
             context: previous,
-            image: next.image,
+            image,
         });
         restore_context(frame, &next.context)
     }
@@ -539,9 +575,14 @@ fn pid_arg(value: u64) -> i32 {
     i32::from_le_bytes([a, b, c, d])
 }
 
+fn current_tid() -> i32 {
+    // SAFETY: Only this CPU updates the active identity at dispatch boundaries.
+    unsafe { ACTIVE.pid }
+}
+
 fn current_pid() -> i32 {
     // SAFETY: The single CPU dispatches syscalls synchronously.
-    unsafe { ACTIVE.pid }
+    unsafe { ACTIVE.tgid }
 }
 
 fn getpgid(pid: i32) -> i64 {
@@ -656,19 +697,68 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
         context.id.pid = pid;
-        context.id.parent = ACTIVE.pid;
+        context.id.tgid = pid;
+        context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
+        context.futex = None;
         context.poll_deadline = None;
         super::fs::queue_child(pid)?;
-        runnable.push_back(Task { context, image });
+        runnable.push_back(Task {
+            context,
+            image: Some(image),
+        });
         NEXT_PID = next;
         Ok(i64::from(pid))
+    }
+}
+
+const PTHREAD_FLAGS: u64 = 0x007d_0f00;
+
+fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
+    let [_, stack, parent_tid, child_tid, tls, ..] = frame.args;
+    if stack
+        .checked_sub(8)
+        .and_then(|bottom| user_buffer(bottom, 8, true))
+        .is_none()
+        || user_buffer(tls, 8, false).is_none()
+        || user_buffer(child_tid, 4, true).is_none()
+    {
+        return Err(-errno::EFAULT);
+    }
+    let parent_tid = user_buffer(parent_tid, 4, true).ok_or(-errno::EFAULT)?;
+    // SAFETY: Thread creation runs on the sole dispatcher. All pointers used
+    // here were checked in the parent address space that the thread shares.
+    unsafe {
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        if (*addr_of_mut!(VFORK_PARENT)).is_some() || runnable.len() >= 32 {
+            return Err(-errno::EAGAIN);
+        }
+        let tid = NEXT_PID;
+        let next = tid.checked_add(1).ok_or(-errno::EAGAIN)?;
+        runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
+        let mut context = save_context(frame, 0);
+        context.id.pid = tid;
+        context.frame.stack = stack;
+        context.fs_base = tls;
+        context.clear_child_tid = child_tid;
+        context.poll_deadline = None;
+        context.futex = None;
+        parent_tid.cast::<i32>().write_unaligned(tid);
+        runnable.push_back(Task {
+            context,
+            image: None,
+        });
+        NEXT_PID = next;
+        Ok(i64::from(tid))
     }
 }
 
 fn clone_child(frame: &mut SyscallFrame) -> i64 {
     use kernel_core::abi::{errno, proc};
     let [flags, stack, ..] = frame.args;
+    if flags == PTHREAD_FLAGS {
+        return clone_thread(frame).unwrap_or_else(|error| error);
+    }
     if flags != proc::CLONE_VM | proc::CLONE_VFORK | u64::from(proc::SIGCHLD) {
         return -errno::ENOSYS;
     }
@@ -694,19 +784,21 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             return -errno::EAGAIN;
         };
         let previous = ACTIVE;
-        if let Err(error) = super::fs::begin_child(previous.pid) {
+        if let Err(error) = super::fs::begin_child(previous.tgid) {
             return error;
         }
         VFORK_PARENT = Some(save_context(frame, i64::from(NEXT_PID)));
         ACTIVE = Identity {
             pid: NEXT_PID,
-            parent: previous.pid,
+            tgid: NEXT_PID,
+            parent: previous.tgid,
             group: previous.group,
             session: previous.session,
         };
         NEXT_PID = next;
         POLL_DEADLINE = None;
         CLEAR_CHILD_TID = 0;
+        FUTEX_WAIT = None;
     }
     frame.stack = stack;
     0
@@ -731,7 +823,13 @@ fn exec_vector(address: u64) -> Result<Vec<String>, i64> {
 }
 
 fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
-    if current_pid() == 1 {
+    // SAFETY: Only this dispatcher changes the runnable queue and identities.
+    let threaded = unsafe {
+        (*addr_of_mut!(RUNNABLE))
+            .iter()
+            .any(|task| task.context.id.tgid == ACTIVE.tgid)
+    };
+    if current_pid() == 1 || threaded {
         return Err(-errno::ENOSYS);
     }
     let [path, argv, env, ..] = frame.args;
@@ -806,6 +904,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         state.0[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
         FLOATING_POINT_STATE = state;
         CLEAR_CHILD_TID = 0;
+        FUTEX_WAIT = None;
         POLL_DEADLINE = None;
         write_msr(0xc000_0100, 0);
     }
@@ -815,13 +914,13 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
         // SAFETY: This is the vfork parent observed before the address-space swap.
         let parent = unsafe { (*addr_of_mut!(VFORK_PARENT)).take() }
             .unwrap_or_else(|| fail("missing vfork parent"));
-        super::fs::switch_task(child.id.pid, parent.id.pid, false);
+        super::fs::switch_task(child.id.tgid, parent.id.tgid, false);
         exchange_image(&mut image);
         // SAFETY: Only this dispatcher manages the runnable queue.
         unsafe {
             (*addr_of_mut!(RUNNABLE)).push_back(Task {
                 context: child,
-                image,
+                image: Some(image),
             });
         };
         Ok(restore_context(frame, &parent))
@@ -836,7 +935,7 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
     }
     // SAFETY: Only the synchronous dispatcher manages task state.
     unsafe {
-        let exiting = ACTIVE.pid;
+        let exiting = ACTIVE.tgid;
         for task in &mut *addr_of_mut!(RUNNABLE) {
             if task.context.id.parent == exiting {
                 task.context.id.parent = 1;
@@ -853,24 +952,28 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
             .find(|slot| slot.is_none())
             .unwrap_or_else(|| fail("child exit slot was not reserved"));
         *slot = Some(ChildExit {
-            id: ACTIVE,
+            id: Identity {
+                pid: ACTIVE.tgid,
+                ..ACTIVE
+            },
             status: i32::from(status.to_le_bytes()[0]) << 8,
         });
         if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).take() {
-            super::fs::switch_task(ACTIVE.pid, parent.id.pid, true);
+            super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
             return Some(restore_context(frame, &parent));
         }
-        let mut next = (*addr_of_mut!(RUNNABLE))
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        let mut next = runnable
             .pop_front()
             .unwrap_or_else(|| fail("no runnable task after child exit"));
-        super::fs::switch_task(ACTIVE.pid, next.context.id.pid, true);
-        exchange_image(&mut next.image);
+        super::fs::switch_task(ACTIVE.tgid, next.context.id.tgid, true);
+        switch_image(&mut next, runnable);
         Some(restore_context(frame, &next.context))
     }
 }
 
 fn matches_child(caller: Identity, pid: i32, id: Identity) -> bool {
-    if id.parent != caller.pid {
+    if id.pid != id.tgid || id.parent != caller.tgid {
         return false;
     }
     match pid {
@@ -2250,11 +2353,150 @@ fn getrandom(address: u64, length: u64, flags: u64) -> i64 {
     )
 }
 
-fn exit_task(frame: &mut SyscallFrame, status: u64) -> i64 {
+fn wake_futex(address: u64, limit: u32, bitset: u32) -> u32 {
+    let mut count = 0;
+    // SAFETY: The run queue is owned by the sole dispatcher.
+    unsafe {
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            if count == limit {
+                break;
+            }
+            if task.context.id.tgid == ACTIVE.tgid
+                && let Some(wait) = &mut task.context.futex
+                && wait.address == address
+                && !wait.woken
+                && wait.bitset & bitset != 0
+            {
+                wait.woken = true;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn futex_clock(clock: u64) -> Result<i128, i64> {
+    let [seconds, nanos] = super::clock::gettime(clock)?;
+    Ok(i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
+}
+
+fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
+    let [address, operation, value, timeout, _, requested_mask] = frame.args;
+    if !address.is_multiple_of(4) {
+        return Err(-errno::EINVAL);
+    }
+    let word = user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
+    let value = u32::try_from(value).map_err(|_| -errno::EINVAL)?;
+    let command = operation & !(128 | 256);
+    let bitset = if matches!(command, 9 | 10) {
+        u32::try_from(requested_mask)
+            .ok()
+            .filter(|mask| *mask != 0)
+            .ok_or(-errno::EINVAL)?
+    } else {
+        u32::MAX
+    };
+    let clock = if operation & 256 == 0 {
+        kernel_core::abi::clock_id::CLOCK_MONOTONIC
+    } else if command == 9 {
+        kernel_core::abi::clock_id::CLOCK_REALTIME
+    } else {
+        return Err(-errno::ENOSYS);
+    };
+    match command {
+        1 | 10 => return Ok(i64::from(wake_futex(address, value, bitset))),
+        0 | 9 => {}
+        _ => return Err(-errno::ENOSYS),
+    }
+    // SAFETY: The dispatcher exclusively owns the active wait record.
+    unsafe {
+        if let Some(wait) = FUTEX_WAIT {
+            if wait.woken {
+                FUTEX_WAIT = None;
+                return Ok(0);
+            }
+        } else {
+            if word.cast::<u32>().read_unaligned() != value {
+                return Err(-errno::EAGAIN);
+            }
+            let deadline = if timeout == 0 {
+                None
+            } else {
+                let ts = user_buffer(timeout, 16, false).ok_or(-errno::EFAULT)?;
+                let [seconds, nanos] = ts.cast::<[i64; 2]>().read_unaligned();
+                if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
+                    return Err(-errno::EINVAL);
+                }
+                let duration = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+                Some(if command == 0 {
+                    monotonic_ns()? + duration
+                } else {
+                    duration
+                })
+            };
+            FUTEX_WAIT = Some(FutexWait {
+                address,
+                bitset,
+                deadline,
+                clock,
+                woken: false,
+            });
+        }
+        loop {
+            if let Some(wait) = FUTEX_WAIT
+                && let Some(deadline) = wait.deadline
+                && futex_clock(wait.clock)? >= deadline
+            {
+                FUTEX_WAIT = None;
+                return Err(-errno::ETIMEDOUT);
+            }
+            if (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty() {
+                frame.instruction -= 2;
+                return Ok(schedule(frame, 202));
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn leave_thread(frame: &mut SyscallFrame, group_exit: bool) -> Option<i64> {
+    // SAFETY: Switching and removing contexts is exclusive to this dispatcher.
+    unsafe {
+        let group = ACTIVE.tgid;
+        let runnable = &mut *addr_of_mut!(RUNNABLE);
+        if group_exit {
+            runnable.retain(|task| task.context.id.tgid != group);
+            return None;
+        }
+        if !runnable.iter().any(|task| task.context.id.tgid == group) {
+            return None;
+        }
+        let mut next = runnable
+            .pop_front()
+            .unwrap_or_else(|| fail("missing runnable sibling"));
+        if next.context.id.tgid != group {
+            super::fs::switch_task(group, next.context.id.tgid, false);
+            let image = switch_image(&mut next, runnable);
+            let sibling = runnable
+                .iter_mut()
+                .find(|task| task.context.id.tgid == group)
+                .unwrap_or_else(|| fail("missing address space owner"));
+            sibling.image = Some(image);
+        }
+        Some(restore_context(frame, &next.context))
+    }
+}
+
+fn exit_task(frame: &mut SyscallFrame, status: u64, group_exit: bool) -> i64 {
     // SAFETY: The active task owns the pointer, which is checked again at exit.
-    if let Some(tid) = user_buffer(unsafe { CLEAR_CHILD_TID }, 4, true) {
+    let clear_address = unsafe { CLEAR_CHILD_TID };
+    if let Some(tid) = user_buffer(clear_address, 4, true) {
         // SAFETY: user_buffer checked four writable bytes.
         unsafe { tid.cast::<u32>().write_unaligned(0) };
+        wake_futex(clear_address, 1, u32::MAX);
+    }
+    if let Some(result) = leave_thread(frame, group_exit) {
+        return result;
     }
     if let Some(result) = exit_child(frame, status) {
         return result;
@@ -2318,6 +2560,19 @@ fn readlink_call(number: u64, [first, second, third, fourth, ..]: [u64; 6]) -> i
     result.unwrap_or_else(|error| error)
 }
 
+fn inotify_call(number: u64, [first, second, third, ..]: [u64; 6]) -> Result<i64, i64> {
+    match number {
+        253 => super::fs::inotify_init(0),
+        254 => super::fs::inotify_add(
+            first,
+            &read_path(second)?,
+            u32::try_from(third).map_err(|_| -errno::EINVAL)?,
+        ),
+        255 => super::fs::inotify_remove(first, pid_arg(second)),
+        _ => super::fs::inotify_init(first),
+    }
+}
+
 fn dirfd(fd: u64) -> Option<u64> {
     (fd & u64::from(u32::MAX) != 0xffff_ff9c).then_some(fd)
 }
@@ -2345,6 +2600,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
             super::fs::notification_create(number, args[0], args[1]).unwrap_or_else(|error| error)
         }
         286 | 287 => timerfd_spec(number, args).unwrap_or_else(|error| error),
+        253..=255 | 294 => inotify_call(number, args).unwrap_or_else(|error| error),
         262 => newfstatat(&args),
         41..=43 | 49 | 50 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
@@ -2399,7 +2655,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         14 => sigprocmask(&args),
         20 => writev(args[0], args[1], args[2]),
         33 => super::fs::dup2(args[0], args[1]),
-        39 | 186 => i64::from(current_pid()),
+        39 => i64::from(current_pid()),
+        186 => i64::from(current_tid()),
         // SAFETY: Parent identity changes only at a syscall boundary.
         110 => i64::from(unsafe { ACTIVE.parent }),
         56 => clone_child(frame),
@@ -2410,7 +2667,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         111 => getpgid(0),
         112 => setsid(),
         121 => getpgid(pid_arg(args[0])),
-        60 | 231 => exit_task(frame, args[0]),
+        60 | 231 => exit_task(frame, args[0], number == 231),
+        202 => futex(frame).unwrap_or_else(|error| error),
         158 if args[0] == 0x1002 && user_buffer(args[1], 8, false).is_some() => {
             // SAFETY: Userspace requested a checked, canonical FS base.
             unsafe { write_msr(0xc000_0100, args[1]) };
@@ -2420,7 +2678,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         218 => {
             // SAFETY: The single CPU stores this pointer for revalidation at exit.
             unsafe { CLEAR_CHILD_TID = args[0] };
-            i64::from(current_pid())
+            i64::from(current_tid())
         }
         _ => {
             serial("HATOS x86 kernel: syscall unimplemented=");
