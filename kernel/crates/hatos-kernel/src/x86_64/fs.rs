@@ -62,12 +62,32 @@ struct Datagram {
 }
 
 struct DatagramSocket {
+    peer: Option<u64>,
     bound: Option<(FsId, u64, String)>,
     queue: VecDeque<Datagram>,
     flags: u32,
 }
 
 impl DatagramSocket {
+    fn enqueue(&mut self, bytes: &[u8], sender: Option<String>) -> Result<usize, i64> {
+        if bytes.len() > DATAGRAM_MAX_BYTES {
+            return Err(-90);
+        }
+        if self.queue.len() == DATAGRAM_MAX_QUEUE {
+            return Err(-errno::EAGAIN);
+        }
+        let mut message = Vec::new();
+        message
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| -errno::ENOBUFS)?;
+        message.extend_from_slice(bytes);
+        self.queue.push_back(Datagram {
+            bytes: message,
+            sender,
+        });
+        Ok(bytes.len())
+    }
+
     fn receive(&mut self, output: &mut [u8]) -> Result<(usize, Option<String>), i64> {
         let packet = self.queue.pop_front().ok_or(-errno::EAGAIN)?;
         let count = output.len().min(packet.bytes.len());
@@ -952,7 +972,11 @@ impl Namespace {
     fn bind(&mut self, fd: u64, path: &str) -> Result<(), i64> {
         match self.file(fd)? {
             File::Listener { bound: None, .. }
-            | File::Datagram(DatagramSocket { bound: None, .. }) => {}
+            | File::Datagram(DatagramSocket {
+                bound: None,
+                peer: None,
+                ..
+            }) => {}
             File::Listener { .. } | File::Datagram(_) => return Err(-errno::EINVAL),
             File::Stream { flags, .. } if flags & open_flags::O_ACCMODE == open_flags::O_RDWR => {
                 return Err(-errno::EINVAL);
@@ -1047,9 +1071,6 @@ impl Namespace {
     }
 
     fn send_datagram(&mut self, fd: u64, path: &str, bytes: &[u8]) -> Result<usize, i64> {
-        if bytes.len() > DATAGRAM_MAX_BYTES {
-            return Err(-90); // EMSGSIZE
-        }
         let sender = self
             .datagram(fd)?
             .bound
@@ -1067,30 +1088,25 @@ impl Namespace {
         let VnodeKey::Ino(inode) = location.vnode else {
             return Err(-errno::ECONNREFUSED);
         };
-        let queue = self
-            .files
+        self.files
             .values_mut()
             .find_map(|file| {
                 let File::Datagram(socket) = file else {
                     return None;
                 };
                 let (bound_fs, bound_inode, _) = socket.bound.as_ref()?;
-                (*bound_fs == fs && *bound_inode == inode).then_some(&mut socket.queue)
+                (*bound_fs == fs && *bound_inode == inode).then_some(socket)
             })
-            .ok_or(-errno::ECONNREFUSED)?;
-        if queue.len() == DATAGRAM_MAX_QUEUE {
-            return Err(-errno::EAGAIN);
-        }
-        let mut message = Vec::new();
-        message
-            .try_reserve_exact(bytes.len())
-            .map_err(|_| -errno::ENOBUFS)?;
-        message.extend_from_slice(bytes);
-        queue.push_back(Datagram {
-            bytes: message,
-            sender,
-        });
-        Ok(bytes.len())
+            .ok_or(-errno::ECONNREFUSED)?
+            .enqueue(bytes, sender)
+    }
+
+    fn send_paired_datagram(&mut self, peer: Option<u64>, bytes: &[u8]) -> Result<usize, i64> {
+        let peer = peer.ok_or(-89)?;
+        let Some(File::Datagram(socket)) = self.files.get_mut(&peer) else {
+            return Err(-errno::ECONNREFUSED);
+        };
+        socket.enqueue(bytes, None)
     }
 
     fn create_watched_file(&mut self, filesystem: FsId, path: &str, mode: u32) -> Result<u64, i64> {
@@ -1456,6 +1472,9 @@ impl Namespace {
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        if let Some(File::Datagram(socket)) = self.files.get(&id) {
+            return self.send_paired_datagram(socket.peer, input);
+        }
         if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
             return write_event_counter(value, input);
         }
@@ -2526,6 +2545,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     let flags = socket_status(kind);
     let file = match kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) {
         sock::SOCK_DGRAM => File::Datagram(DatagramSocket {
+            peer: None,
             bound: None,
             queue: VecDeque::new(),
             flags,
@@ -2717,8 +2737,12 @@ pub(super) fn socketpair(
     if domain != sock::AF_UNIX {
         return Err(-errno::EAFNOSUPPORT);
     }
-    if kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) != sock::SOCK_STREAM || protocol != 0 {
-        return Err(-93); // EPROTONOSUPPORT
+    let base_kind = kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK);
+    if !matches!(base_kind, sock::SOCK_STREAM | sock::SOCK_DGRAM) || protocol != 0 {
+        return Err(-errno::EPROTONOSUPPORT);
+    }
+    if base_kind == sock::SOCK_DGRAM {
+        return datagram_pair(kind);
     }
     let flags = if kind & sock::SOCK_NONBLOCK != 0 {
         open_flags::O_NONBLOCK
@@ -2731,6 +2755,31 @@ pub(super) fn socketpair(
         kind & sock::SOCK_CLOEXEC != 0,
         Some(credentials),
     )
+}
+
+fn datagram_pair(kind: u64) -> Result<[i32; 2], i64> {
+    with_root(|ns| {
+        let first = ns.allocate_fd(0)?;
+        let second = ns.allocate_fd(first + 1)?;
+        let descriptors = [
+            i32::try_from(first).map_err(|_| -errno::EMFILE)?,
+            i32::try_from(second).map_err(|_| -errno::EMFILE)?,
+        ];
+        let first_id = ns.next_file;
+        for (fd, peer) in [(first, first_id + 1), (second, first_id)] {
+            ns.install(
+                fd,
+                File::Datagram(DatagramSocket {
+                    peer: Some(peer),
+                    bound: None,
+                    queue: VecDeque::new(),
+                    flags: socket_status(kind),
+                }),
+                kind & sock::SOCK_CLOEXEC != 0,
+            );
+        }
+        Ok(descriptors)
+    })
 }
 
 pub(super) fn pipe(flags: u64) -> Result<[i32; 2], i64> {
@@ -2872,7 +2921,7 @@ pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
             ns.write(fd, bytes)
         }
         Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
-        Ok(File::Datagram(_)) => Err(-89), // EDESTADDRREQ
+        Ok(File::Datagram(socket)) => ns.send_paired_datagram(socket.peer, bytes),
         Ok(_) => Err(-errno::ENOTSOCK),
         Err(error) => Err(error),
     })

@@ -151,7 +151,7 @@ extern "C" fn main(
     if !test_pty() {
         return 10;
     }
-    if !test_datagram() {
+    if !test_datagram() || !test_datagram_pair() {
         return 12;
     }
     if !test_directory() {
@@ -338,6 +338,34 @@ fn test_pty() -> bool {
             && read(slave, buffer.as_mut_ptr(), buffer.len()) == 0
             && open(c"/dev/pts/0".as_ptr(), 2) < 0
             && close(slave) == 0
+    }
+}
+
+fn test_datagram_pair() -> bool {
+    let mut fds = [-1_i32; 2];
+    let mut buffer = [0_u8; 8];
+    // SAFETY: The descriptor array and message buffers cover each syscall's requested length.
+    unsafe {
+        if syscall(53, 1_i32, 0x80802_i32, 0_i32, fds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [left, right] = fds;
+        syscall(72, left, 1_i32) == 1
+            && write(left, b"first".as_ptr(), 5) == 5
+            && syscall(44, left, b"next".as_ptr(), 4_usize, 0_i32, 0_u64, 0_u64) == 4
+            && read(right, buffer.as_mut_ptr(), 2) == 2
+            && &buffer[..2] == b"fi"
+            && syscall(45, right, buffer.as_mut_ptr(), buffer.len(), 0_i32, 0_u64, 0_u64) == 4
+            && &buffer[..4] == b"next"
+            && read(right, buffer.as_mut_ptr(), buffer.len()) == -1
+            && *__errno_location() == 11
+            && write(right, b"reply".as_ptr(), 5) == 5
+            && read(left, buffer.as_mut_ptr(), buffer.len()) == 5
+            && &buffer[..5] == b"reply"
+            && close(right) == 0
+            && write(left, b"x".as_ptr(), 1) == -1
+            && *__errno_location() == 111
+            && close(left) == 0
     }
 }
 

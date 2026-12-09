@@ -199,6 +199,9 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
+The x86 kernel supports connected Unix datagram pairs for session
+workers. Each read consumes one packet and discards any truncated bytes.
+
 The x86 kernel reports the calling task's user and group IDs and uses its
 effective IDs for Unix socket peer credentials. The RAM filesystem checks
 credentials for directory traversal, opens, file creation, and execution.
