@@ -380,14 +380,14 @@ struct Identity {
     group: i32,
     session: i32,
     parent_death_signal: u8,
-    pending_control: u16,
+    pending_control: u64,
     nofile: [u64; 2],
 }
 
-const CONTROL_SIGNALS: [u8; 3] = [1, 2, 15];
+const CONTROL_SIGNALS: [u8; 4] = [1, 2, 15, 34];
 const SIGKILL: u8 = 9;
 
-fn control_mask(signal: u8) -> u16 {
+fn control_mask(signal: u8) -> u64 {
     if signal == 0 { 0 } else { 1 << (signal - 1) }
 }
 
@@ -410,7 +410,7 @@ struct SignalReturn {
 struct UserSignals {
     alarm_action: [u64; 4],
     child_action: [u64; 4],
-    control_actions: [[u64; 4]; 3],
+    control_actions: [[u64; 4]; CONTROL_SIGNALS.len()],
     child_exit: Option<ChildNotification>,
     deadline: Option<i128>,
     saved: Option<SignalReturn>,
@@ -426,7 +426,7 @@ struct ChildNotification {
 static mut SIGNALS: UserSignals = UserSignals {
     alarm_action: [0; 4],
     child_action: [0; 4],
-    control_actions: [[0; 4]; 3],
+    control_actions: [[0; 4]; CONTROL_SIGNALS.len()],
     child_exit: None,
     deadline: None,
     saved: None,
@@ -1771,7 +1771,7 @@ fn control_index(signal: u8) -> Option<usize> {
         .position(|&supported| supported == signal)
 }
 
-fn kill_task(pid: i32, signal: i32) -> Result<i64, i64> {
+fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
     if pid <= 0 {
         return Err(-errno::EOPNOTSUPP);
     }
@@ -1783,18 +1783,29 @@ fn kill_task(pid: i32, signal: i32) -> Result<i64, i64> {
         return Err(-errno::EOPNOTSUPP);
     }
     let caller = current_credentials();
+    let same_group_thread = thread.is_some() && pid == current_pid();
+    let matches = |id: &Identity| {
+        if let Some(thread) = thread {
+            id.pid == thread && id.tgid == pid
+        } else {
+            id.tgid == pid && id.pid == pid
+        }
+    };
     // SAFETY: Only the synchronous dispatcher can access active and queued tasks.
     unsafe {
-        let target = if ACTIVE.tgid == pid {
-            &mut *addr_of_mut!(ACTIVE)
+        let active = &mut *addr_of_mut!(ACTIVE);
+        let target = if matches(active) {
+            active
         } else {
             (*addr_of_mut!(RUNNABLE))
                 .iter_mut()
-                .find(|task| task.context.id.tgid == pid && task.context.id.pid == pid)
+                .find(|task| matches(&task.context.id))
                 .map(|task| &mut task.context.id)
                 .ok_or(-errno::ESRCH)?
         };
-        if !caller.can_signal(&target.credentials) || (pid == 1 && signal != 0) {
+        if !caller.can_signal(&target.credentials)
+            || (target.pid == 1 && signal != 0 && !(signal == 34 && same_group_thread))
+        {
             return Err(-errno::EPERM);
         }
         target.pending_control |= control_mask(signal);
@@ -1809,9 +1820,7 @@ fn pending_control_signal() -> Option<u8> {
         return Some(SIGKILL);
     }
     CONTROL_SIGNALS.into_iter().find(|&signal| {
-        saved.is_none()
-            && pending & control_mask(signal) != 0
-            && mask & u64::from(control_mask(signal)) == 0
+        saved.is_none() && pending & control_mask(signal) != 0 && mask & control_mask(signal) == 0
     })
 }
 
@@ -1824,7 +1833,7 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         (14, 8) => unsafe { addr_of_mut!(SIGNALS.alarm_action) },
         // SAFETY: Only the syscall dispatcher accesses this task-owned action.
         (17, 8) => unsafe { addr_of_mut!(SIGNALS.child_action) },
-        (1 | 2 | 15, 8) => {
+        (1 | 2 | 15 | 34, 8) => {
             let index = control_index(u8::try_from(signal).unwrap()).unwrap();
             // SAFETY: The bounded index identifies an action owned by this dispatcher.
             unsafe {
@@ -1842,7 +1851,7 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         };
         // SAFETY: The user range holds a complete Linux x86-64 sigaction.
         let action = unsafe { input.cast::<[u64; 4]>().read_unaligned() };
-        if matches!(signal, 1 | 2 | 14 | 15 | 17)
+        if matches!(signal, 1 | 2 | 14 | 15 | 17 | 34)
             && action[0] > 1
             && (action[1] & 0x0400_0000 == 0 || action[2] == 0)
         {
@@ -1868,6 +1877,13 @@ fn sigaction(args: &[u64; 6]) -> i64 {
         // SAFETY: Only the active task's signal state is installed.
         unsafe {
             disposition.write(action);
+            if let Some(index) = u8::try_from(signal).ok().and_then(control_index) {
+                for task in &mut *addr_of_mut!(RUNNABLE) {
+                    if task.context.id.tgid == ACTIVE.tgid {
+                        task.context.signals.control_actions[index] = action;
+                    }
+                }
+            }
             if signal == u64::from(SIGCHLD) && action[0] <= 1 {
                 SIGNALS.child_exit = None;
             }
@@ -3628,7 +3644,7 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
         57 => fork_child(frame).unwrap_or_else(|error| error),
         59 => exec_child(frame).unwrap_or_else(|error| error),
         61 => wait_child(frame),
-        62 => kill_task(pid_arg(args[0]), pid_arg(args[1])).unwrap_or_else(|error| error),
+        62 => kill_task(pid_arg(args[0]), None, pid_arg(args[1])).unwrap_or_else(|error| error),
         109 => setpgid(pid_arg(args[0]), pid_arg(args[1])),
         111 => getpgid(0),
         112 => setsid(),
@@ -3712,6 +3728,8 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
             .map(|()| 0)
         }),
         // Resident RAM backing and the absence of swap keep all user pages locked.
+        200 => kill_task(current_pid(), Some(pid_arg(args[0])), pid_arg(args[1])),
+        234 => kill_task(pid_arg(args[0]), Some(pid_arg(args[1])), pid_arg(args[2])),
         157 => parent_death_prctl(args),
         97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),

@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn close(fd: i32) -> i32;
     fn mkdir(path: *const core::ffi::c_char, mode: u32) -> i32;
     fn getpid() -> i32;
+    fn setegid(gid: u32) -> i32;
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
     fn write(fd: i32, data: *const u8, length: usize) -> isize;
 }
@@ -214,7 +215,7 @@ extern "C" fn main(
     if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
         return 29;
     }
-    if !test_random() || !test_threads() || !test_spawn_with_threads() {
+    if !test_random() || !test_threads() || !test_thread_credentials() || !test_spawn_with_threads() {
         return 30;
     }
     if !test_private_file_mapping() {
@@ -1651,6 +1652,35 @@ fn test_threads() -> bool {
             && byte == b'x'
             && close(pipe[0]) == 0
             && close(pipe[1]) == 0
+    }
+}
+
+extern "C" fn thread_group_proof(argument: *mut u8) -> *mut u8 {
+    // SAFETY: The caller keeps this atomic alive until the thread joins.
+    let group = unsafe { &*argument.cast::<AtomicI32>() };
+    while group.load(Ordering::Acquire) == -1 {
+        // SAFETY: sched_yield takes no arguments.
+        unsafe { syscall(24) };
+    }
+    // SAFETY: getegid takes no arguments and returns the current effective GID.
+    let effective = unsafe { syscall(108) };
+    group.store(i32::try_from(effective).unwrap_or(-2), Ordering::Release);
+    ptr::null_mut()
+}
+
+fn test_thread_credentials() -> bool {
+    let mut group = AtomicI32::new(-1);
+    let mut thread = 0_usize;
+    // SAFETY: The argument and thread storage remain live through pthread_join.
+    unsafe {
+        if pthread_create(&raw mut thread, ptr::null(), thread_group_proof, (&raw mut group).cast()) != 0 {
+            return false;
+        }
+        let changed = setegid(1001) == 0;
+        group.store(0, Ordering::Release);
+        let joined = pthread_join(thread, ptr::null_mut()) == 0;
+        let restored = setegid(0) == 0;
+        changed && joined && restored && group.load(Ordering::Acquire) == 1001
     }
 }
 
