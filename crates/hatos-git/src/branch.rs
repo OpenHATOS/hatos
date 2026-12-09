@@ -220,6 +220,11 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
     };
     // Validate the whole new tree before touching the working tree.
     let new = flatten(&new_tree)?;
+    let tracked = old
+        .keys()
+        .map(std::path::PathBuf::from)
+        .collect::<std::collections::HashSet<_>>();
+    crate::net_safe_tree::check_checkout(repo, commit_id, &root, &tracked)?;
     apply(repo, &root, &old, &new)?;
     rebuild_index(repo, new_tree.id)?;
 
@@ -231,4 +236,94 @@ pub fn checkout(repo: &gix::Repository, target: &str, create: bool) -> Result<()
         ),
     };
     set_head(repo, head, format!("checkout: moving to {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{path::Path, process::Command};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn checkout_rejects_hostile_tree_and_untracked_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("base.txt"), "base\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "base"]);
+
+        git(&dir, &["checkout", "-qb", "hostile"]);
+        symlink("outside", dir.join(".gitignore")).unwrap();
+        git(&dir, &["add", "-f", ".gitignore"]);
+        git(&dir, &["commit", "-qm", "hostile"]);
+
+        git(&dir, &["checkout", "-qb", "nested", "main"]);
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/file"), "payload\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "nested"]);
+
+        git(&dir, &["checkout", "-qb", "safe", "main"]);
+        std::fs::write(dir.join("base.txt"), "updated\n").unwrap();
+        std::fs::write(dir.join("extra.txt"), "extra\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "safe"]);
+
+        git(&dir, &["checkout", "-q", "main"]);
+        let repo = gix::open(&dir).unwrap();
+
+        let err = checkout(&repo, "hostile", false).unwrap_err();
+        assert!(err.to_string().contains("symlinked control file"), "{err}");
+        assert_eq!(repo.head_name().unwrap().unwrap().shorten(), "main");
+
+        symlink(&outside, dir.join("sub")).unwrap();
+        let err = checkout(&repo, "nested", false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("worktree path is occupied or a symlink"),
+            "{err}"
+        );
+        assert!(!outside.join("file").exists());
+        assert_eq!(repo.head_name().unwrap().unwrap().shorten(), "main");
+        std::fs::remove_file(dir.join("sub")).unwrap();
+
+        checkout(&repo, "safe", false).unwrap();
+        assert_eq!(repo.head_name().unwrap().unwrap().shorten(), "safe");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("base.txt")).unwrap(),
+            "updated\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("extra.txt")).unwrap(),
+            "extra\n"
+        );
+    }
 }
