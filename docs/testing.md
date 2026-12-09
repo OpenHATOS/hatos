@@ -340,14 +340,16 @@ Excluded from Miri:
 Run `just geiger` (requires `cargo-geiger` `0.14.0`, installable via
 `cargo binstall --no-confirm cargo-geiger@0.14.0`) to run `scripts/cargo-geiger.py`
 and print per-crate `unsafe` usage counts across all 33 userspace crates and all
-4 kernel crates (`aarch64-unknown-none-softfloat` for bare-metal kernel crates).
+4 kernel crates (`aarch64-unknown-none-softfloat` for bare-metal kernel crates,
+plus `x86_64-unknown-uefi` with `--features x86-uefi` for `hatos-kernel-x86`).
 The non-required `Cargo Geiger` workflow (`.github/workflows/cargo-geiger.yml`)
 publishes this Markdown table to `$GITHUB_STEP_SUMMARY` (scanning PR-changed
-userspace crates or `hatos-init` plus all kernel crates on `pull_request`, and
-all 37 crates on `push` to `main`, weekly schedule, and `workflow_dispatch`).
+userspace crates or `hatos-init` plus all kernel targets on `pull_request`, and
+all 37 crates / both `hatos-kernel` targets on `push` to `main`, weekly schedule, and `workflow_dispatch`).
 Measured baseline (`2026-12-08`, `Functions / Expressions / Impls / Traits / Methods` used/total):
-- Kernel crates (expected `unsafe` for MMIO, inline AArch64 assembly, page tables,
-  and boot): `hatos-kernel` (`0/0 / 702/702 / 6/6 / 0/0 / 3/3`), `hatos-boot`
+- Kernel crates (expected `unsafe` for MMIO, inline AArch64/x86-64 assembly, page tables,
+  and boot): `hatos-kernel` AArch64 (`0/8 / 702/973 / 6/7 / 0/0 / 3/5`),
+  `hatos-kernel-x86` x86-64 UEFI (`8/8 / 271/973 / 1/7 / 0/0 / 2/5`), `hatos-boot`
   (`0/0 / 151/151 / 2/2 / 0/0 / 3/3`), `hatos-uartboot` (`0/0 / 19/19 / 0/0 / 0/0 / 0/0`),
   `kernel-core` (`0/0 / 0/0 / 0/0 / 0/0 / 0/0`).
 - Userspace crates: 18 of 33 crates report `0/0` across all metrics (including
