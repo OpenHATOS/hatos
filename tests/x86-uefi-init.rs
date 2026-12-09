@@ -1029,8 +1029,8 @@ fn test_drm_sysfs() -> bool {
 }
 
 fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
-    const LENGTH: usize = 640 * 480 * 4;
-    let mut create = [(640_u64 << 32) | 480, 32, 0, 0];
+    const LENGTH: usize = 640 * 512 * 4;
+    let mut create = [(640_u64 << 32) | 512, 32, 0, 0];
     // SAFETY: The arguments use the x86-64 DRM ABI and the checked mmap
     // return value denotes the full writable buffer until munmap.
     unsafe {

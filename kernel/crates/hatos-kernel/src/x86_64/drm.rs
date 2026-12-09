@@ -28,21 +28,27 @@ const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 static NEXT_FB: AtomicU32 = AtomicU32::new(6);
 static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 const BUFFER_OFFSET: u64 = 4096;
-const BUFFER_BYTES: usize = virtio_gpu::WIDTH * virtio_gpu::HEIGHT * 4;
+const PITCH: usize = virtio_gpu::WIDTH * 4;
+const MAX_BUFFER_HEIGHT: usize = 1024;
 const PAGE_BYTES: usize = 4096;
 
 pub(super) struct Buffer {
     memory: NonNull<u8>,
+    height: usize,
     layout: Layout,
 }
 
 impl Buffer {
-    fn new() -> Result<Rc<Self>, i64> {
-        let layout =
-            Layout::from_size_align(BUFFER_BYTES, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
+    fn new(height: usize) -> Result<Rc<Self>, i64> {
+        let size = (PITCH * height).next_multiple_of(PAGE_BYTES);
+        let layout = Layout::from_size_align(size, PAGE_BYTES).map_err(|_| -errno::EINVAL)?;
         // SAFETY: The layout is nonempty and page aligned.
         let memory = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(-errno::ENOMEM)?;
-        Ok(Rc::new(Self { memory, layout }))
+        Ok(Rc::new(Self {
+            memory,
+            height,
+            layout,
+        }))
     }
 
     pub(super) fn as_ptr(&self) -> *const u8 {
@@ -135,7 +141,10 @@ impl Card {
             self.check_write()?;
         }
         let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
-        if offset != u64::from(*handle) * BUFFER_OFFSET || length == 0 || length > BUFFER_BYTES {
+        if offset != u64::from(*handle) * BUFFER_OFFSET
+            || length == 0
+            || length > buffer.layout.size()
+        {
             return Err(-errno::EINVAL);
         }
         Ok(Rc::clone(buffer))
@@ -145,13 +154,9 @@ impl Card {
         self.check_write()?;
         let mut args = read::<32>(address)?;
         let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
-        let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
-        if [
-            u32_at(&args, 0),
-            u32_at(&args, 4),
-            u32_at(&args, 8),
-            u32_at(&args, 12),
-        ] != [height, width, 32, 0]
+        let height = u32_at(&args, 0) as usize;
+        if !(virtio_gpu::HEIGHT..=MAX_BUFFER_HEIGHT).contains(&height)
+            || [4, 8, 12].map(|offset| u32_at(&args, offset)) != [width, 32, 0]
         {
             return Err(-errno::EINVAL);
         }
@@ -160,9 +165,9 @@ impl Card {
         }
         let handle = self.next_handle;
         let next = handle.checked_add(1).ok_or(-errno::ENOSPC)?;
-        let buffer = Buffer::new()?;
+        let buffer = Buffer::new(height)?;
         fields(&mut args[16..24], &[handle, width * 4]);
-        args[24..].copy_from_slice(&(BUFFER_BYTES as u64).to_le_bytes());
+        args[24..].copy_from_slice(&(buffer.layout.size() as u64).to_le_bytes());
         write(address, &args)?;
         self.buffer = Some((handle, buffer));
         self.next_handle = next;
@@ -183,10 +188,11 @@ impl Card {
         self.check_write()?;
         let mut args = read::<28>(address)?;
         let width = u32::try_from(virtio_gpu::WIDTH).unwrap();
-        let height = u32::try_from(virtio_gpu::HEIGHT).unwrap();
+        let height = u32_at(&args, 8) as usize;
         let (handle, buffer) = self.buffer.as_ref().ok_or(-errno::ENOENT)?;
-        if [4, 8, 12, 16, 20, 24].map(|offset| u32_at(&args, offset))
-            != [width, height, width * 4, 32, 24, *handle]
+        if !(virtio_gpu::HEIGHT..=buffer.height).contains(&height)
+            || [4, 12, 16, 20, 24].map(|offset| u32_at(&args, offset))
+                != [width, width * 4, 32, 24, *handle]
         {
             return Err(-errno::EINVAL);
         }

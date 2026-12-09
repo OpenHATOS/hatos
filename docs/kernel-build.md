@@ -98,9 +98,10 @@ disables the CRTC and enables it again when setting the guest framebuffer.
 It verifies that duplicated descriptors share DRM master ownership
 and that independent open files cannot claim it at the same time. Seat
 managers can pass the open card to a compositor over a Unix stream socket.
-The experimental
-`/dev/dri/card0` supports one 640×480 XRGB8888 buffer and framebuffer per
-open file, with one active mapping per process. Capability queries report
+The experimental `/dev/dri/card0` supports one XRGB8888 scanout buffer and
+framebuffer per open file, with one active mapping per process. The visible
+mode is 640×480 and the backing buffer can have up to 1024 rows. Capability
+queries report
 dumb buffers with a preferred depth of 24 and shadow-copy presentation.
 The universal-planes client capability exposes the XRGB8888 primary
 plane and its immutable type property. Atomic KMS, page-flip events,
