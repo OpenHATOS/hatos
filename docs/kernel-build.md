@@ -423,7 +423,9 @@ include:
 
 - **Memory Management, 1.2 GHz Boost & Watchdog Reboot (Phase 1 Polish):**
   Atomic per-frame Copy-on-Write (`CoW`) reference counting in `mm/mod.rs` +
-  `VmSpace::clone_cow` & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
+  `VmSpace::clone_cow` (with full parent CoW/PTE permission rollback on
+  failure), `clone` propagating `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID`
+  write failures (`EFAULT`) before publishing the child task, & SMP-safe EL0/EL1 `uaccess` CoW write fault resolution,
   full `exit_group` sibling-thread teardown (threads killed by a group exit end
   as single threads, checked under the scheduler lock, so a group-killed
   sibling cannot replace the published status; races with a still-running

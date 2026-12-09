@@ -142,31 +142,62 @@ impl VmSpace {
         child.mmap_cursor = self.mmap_cursor;
         child.stack = self.stack;
 
+        let mut downgraded: Vec<(u64, bool, bool)> = Vec::new();
+        if downgraded.try_reserve(self.pages.len()).is_err() {
+            return None;
+        }
+
+        let mut ok = true;
         for (&page_va, page) in &mut self.pages {
             match page.backing {
                 Backing::Lazy => (),
                 Backing::Swapped(slot) => {
                     if !mm::swap::retain(slot) {
-                        return None;
+                        ok = false;
+                        break;
                     }
                 }
                 Backing::Resident(pa) => {
                     if page.owned {
+                        let prev_cow = page.cow;
                         let cow_flags = page.flags - MapFlags::WRITE;
-                        if page.flags != cow_flags && !page.cow {
-                            self.page_table.update_flags(page_va, cow_flags)?;
+                        let need_downgrade = page.flags != cow_flags && !page.cow;
+                        if need_downgrade
+                            && self.page_table.update_flags(page_va, cow_flags).is_none()
+                        {
+                            ok = false;
+                            break;
                         }
                         page.cow = true;
+                        downgraded.push((page_va, prev_cow, need_downgrade));
                     }
-                    child
+                    if child
                         .page_table
-                        .map_page(page_va, pa, page.hardware_flags())?;
+                        .map_page(page_va, pa, page.hardware_flags())
+                        .is_none()
+                    {
+                        ok = false;
+                        break;
+                    }
                     if page.owned {
                         mm::inc_frame_ref(pa);
                     }
                 }
             }
             child.pages.insert(page_va, *page);
+        }
+
+        if !ok {
+            drop(child);
+            for (page_va, prev_cow, pte_downgraded) in downgraded {
+                if let Some(page) = self.pages.get_mut(&page_va) {
+                    page.cow = prev_cow;
+                    if pte_downgraded && !prev_cow {
+                        let _ = self.page_table.update_flags(page_va, page.hardware_flags());
+                    }
+                }
+            }
+            return None;
         }
         Some(child)
     }
