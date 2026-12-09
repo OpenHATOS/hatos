@@ -11,7 +11,7 @@ use std::{
 
 use hatos_release::{
     Error, VerifyingKey,
-    channel::{CHANNEL_PATH, Channel, MAX_METADATA},
+    channel::{Channel, MAX_METADATA, channel_path},
     update::{self, Host},
 };
 use sha2::{Digest, Sha256};
@@ -50,7 +50,7 @@ pub(super) fn run(
         )
         .build()
         .into();
-    let channel = channel(&agent, key, now.as_secs())?;
+    let channel = channel(&agent, key, now.as_secs(), host.layout()?)?;
     let (confirmed, floor) = update::generations(host)?;
     writeln!(
         out,
@@ -79,9 +79,10 @@ pub(super) fn run(
     Ok(())
 }
 
-fn channel(agent: &Agent, key: &VerifyingKey, now: u64) -> Result<Channel, Error> {
+fn channel(agent: &Agent, key: &VerifyingKey, now: u64, layout: &str) -> Result<Channel, Error> {
+    let path = channel_path(layout)?;
     let mut reply = agent
-        .get(&format!("{ORIGIN}{CHANNEL_PATH}"))
+        .get(&format!("{ORIGIN}{path}"))
         .header("Cache-Control", "no-cache")
         .header("Accept-Encoding", "identity")
         .call()
@@ -98,7 +99,7 @@ fn channel(agent: &Agent, key: &VerifyingKey, now: u64) -> Result<Channel, Error
         .as_reader()
         .take(MAX_METADATA + 1)
         .read_to_end(&mut signed)?;
-    Channel::verify(&signed, key, now)
+    Channel::verify(&signed, key, now, layout)
 }
 
 fn download(
@@ -306,6 +307,7 @@ mod tests {
             .build()
             .into();
         let channel = Channel {
+            layout: hatos_release::bundle::LAYOUT.into(),
             version: "demo".into(),
             generation: 2,
             bundle_len: 6,

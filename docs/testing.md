@@ -45,6 +45,12 @@ selector, not the HATOS kernel. It checks the initial environment (generation
 1) and autoboot of slot A, then a serial-staged trial of slot B, the consumed
 trial and the rollback to slot A. It does not use `sudo`.
 
+`just smoke-ab2` uses the same test kernel with an `ab2` provisioning image.
+It checks loading the logical roots and verifies that the bootstrap's second
+decision after consuming a trial selects the confirmed bank. QEMU supplies
+the firmware bank role through the device tree. The VideoCore partition
+switch and recovery from a failed replacement selector require the Pi bench.
+
 `just smoke-image-lock` checks that QEMU and the image builder refuse a
 conflicting lock and that the fixture's SHA-256 stays unchanged. It tests
 writable and snapshot drives. The QEMU CI job fetches the pinned Linux

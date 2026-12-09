@@ -17,7 +17,7 @@ use ed25519_dalek::VerifyingKey;
 use sha2::{Digest, Sha256};
 
 use crate::bootenv::BootEnv;
-use crate::bundle::{Manifest, VerifiedBundle, stream_image};
+use crate::bundle::{FIRMWARE_LAYOUT, ImagePart, LAYOUT, Manifest, VerifiedBundle};
 use crate::device::{RawDevice, read_exact_at, write_all_at};
 use crate::error::{BundleError, Error};
 use crate::hex;
@@ -36,6 +36,21 @@ pub trait Host {
     /// # Errors
     /// The kernel command line has no usable `hatos.root=`.
     fn running_slot(&mut self) -> Result<Slot, Error>;
+    /// The update layout of the running installation.
+    /// # Errors
+    /// The layout cannot be determined.
+    fn layout(&mut self) -> Result<&'static str, Error> {
+        Ok(LAYOUT)
+    }
+    /// Open a slot's FAT bank. Legacy media have no updateable firmware banks.
+    /// # Errors
+    /// The bank cannot be opened for the requested access.
+    fn open_firmware(&mut self, _slot: Slot, _write: bool) -> io::Result<Box<dyn RawDevice>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "no firmware banks",
+        ))
+    }
     /// Open a slot's partition, for writing if `write`.
     ///
     /// # Errors
@@ -97,6 +112,74 @@ fn slot_has_ext4(host: &mut dyn Host, slot: Slot) -> bool {
     read_exact_at(&mut *dev, EXT4_MAGIC_OFFSET, &mut magic).is_ok() && magic == [0x53, 0xef]
 }
 
+fn has_fat32_header(head: &[u8]) -> bool {
+    head.get(82..90) == Some(b"FAT32   ") && head.get(510..512) == Some(&[0x55, 0xaa])
+}
+
+fn bank_has_fat32(host: &mut dyn Host, slot: Slot) -> bool {
+    let mut sector = [0; 512];
+    host.open_firmware(slot, false).is_ok_and(|mut bank| {
+        read_exact_at(&mut *bank, 0, &mut sector).is_ok() && has_fat32_header(&sector)
+    })
+}
+
+struct StagingImage {
+    device: Box<dyn RawDevice>,
+    head: Vec<u8>,
+}
+
+impl StagingImage {
+    fn new(device: Box<dyn RawDevice>) -> Self {
+        Self {
+            device,
+            head: vec![0; HEAD_LEN],
+        }
+    }
+
+    fn invalidate(&mut self) -> Result<(), Error> {
+        write_all_at(&mut *self.device, 0, &[0; HEAD_LEN])?;
+        self.device.sync()?;
+        Ok(())
+    }
+
+    fn write(&mut self, offset: u64, mut bytes: &[u8]) -> Result<(), Error> {
+        let mut at = offset;
+        if at < HEAD_LEN as u64 {
+            let start = usize::try_from(at).unwrap_or(0);
+            let count = bytes.len().min(HEAD_LEN - start);
+            self.head[start..start + count].copy_from_slice(&bytes[..count]);
+            at += count as u64;
+            bytes = &bytes[count..];
+        }
+        write_all_at(&mut *self.device, at, bytes)?;
+        Ok(())
+    }
+
+    fn finish(mut self, len: u64, expected: Option<[u8; 32]>) -> Result<(), Error> {
+        self.device.sync()?;
+        write_all_at(&mut *self.device, 0, &self.head)?;
+        self.device.sync()?;
+
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 64 * 1024];
+        let mut at = 0;
+        while at < len {
+            let n = usize::try_from((len - at).min(buf.len() as u64)).unwrap_or(buf.len());
+            read_exact_at(&mut *self.device, at, &mut buf[..n])?;
+            hasher.update(&buf[..n]);
+            at += n as u64;
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        if Some(digest) != expected {
+            self.invalidate()?;
+            return Err(Error::Refused(
+                "read-back of the staged image does not match the signed digest".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Describe the update state.
 ///
 /// # Errors
@@ -138,7 +221,7 @@ pub fn status(host: &mut dyn Host) -> Result<String, Error> {
 pub fn verify_bundle(input: impl Read, trusted: &VerifyingKey) -> Result<Manifest, Error> {
     let bundle = VerifiedBundle::open(input, trusted)?;
     let manifest = bundle.manifest().clone();
-    stream_image(bundle.into_image(), &manifest, |_, _| Ok(()))?;
+    bundle.stream(|_, _, _| Ok(()))?;
     Ok(manifest)
 }
 
@@ -198,13 +281,20 @@ fn stage_inner(
     let manifest = bundle.manifest().clone();
     let _lock = host.lock()?;
     host.recheck_release_key(trusted)?;
+    let layout = host.layout()?;
+    if manifest.layout != layout {
+        return Err(BundleError::WrongLayout(manifest.layout).into());
+    }
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
 
     let mut planned = boot.env.clone();
     state::check_not_downgrade(&planned, manifest.generation)?;
     if let Some(channel) = channel {
-        if manifest.generation != channel.generation || manifest.version != channel.version {
+        if manifest.layout != channel.layout
+            || manifest.generation != channel.generation
+            || manifest.version != channel.version
+        {
             return Err(Error::Refused(
                 "bundle does not match channel metadata".into(),
             ));
@@ -219,64 +309,60 @@ fn stage_inner(
     if target == running {
         return Err(Error::Refused("refusing to write the running slot".into()));
     }
-    let mut slot = host.open_slot(target, true)?;
-    let available = slot.size()?;
+    let mut root = StagingImage::new(host.open_slot(target, true)?);
+    let available = root.device.size()?;
     let needed = manifest.min_slot_size.max(manifest.slot_image_len);
     if needed > available {
         return Err(BundleError::Oversized { needed, available }.into());
     }
+    let bank_meta = manifest.firmware.as_ref().map(|banks| match target {
+        Slot::A => &banks[0],
+        Slot::B => &banks[1],
+    });
+    let mut bank = if let Some(meta) = bank_meta {
+        let mut bank = StagingImage::new(host.open_firmware(target, true)?);
+        if bank.device.size()? != meta.len {
+            return Err(Error::Refused(format!(
+                "firmware image must fill the target FAT bank ({} bytes supplied)",
+                meta.len
+            )));
+        }
+        Some(bank)
+    } else {
+        None
+    };
 
-    // Commit the cleared trial request before the slot is touched.
+    // Durably retire any old trial and rollback target before changing either image.
     boot.env = planned;
     boot.save(&mut *env_dev)?;
+    root.invalidate()?;
+    if let Some(bank) = &mut bank {
+        bank.invalidate()?;
+    }
 
-    write_all_at(&mut *slot, 0, &[0_u8; HEAD_LEN])?;
-    slot.sync()?;
-
-    let mut head = vec![0_u8; HEAD_LEN];
-    stream_image(bundle.into_image(), &manifest, |offset, data| {
-        let head_len = HEAD_LEN as u64;
-        if offset < head_len {
-            // Hold the first block back; it is written after the digest checks out.
-            let n = usize::try_from(head_len - offset).map_or(data.len(), |m| m.min(data.len()));
-            let start = usize::try_from(offset).unwrap_or(0);
-            head[start..start + n].copy_from_slice(&data[..n]);
-            if n < data.len() {
-                write_all_at(&mut *slot, offset + n as u64, &data[n..])?;
-            }
-        } else {
-            write_all_at(&mut *slot, offset, data)?;
+    bundle.stream(|part, offset, bytes| match part {
+        ImagePart::Root => root.write(offset, bytes),
+        ImagePart::Firmware(slot) if target == slot => {
+            let bank = bank
+                .as_mut()
+                .ok_or_else(|| Error::Refused("missing firmware target".into()))?;
+            bank.write(offset, bytes)
         }
-        Ok(())
+        ImagePart::Firmware(_) => Ok(()),
     })?;
-    slot.sync()?;
-    // The stream verified: make the slot look like a filesystem again.
-    write_all_at(&mut *slot, 0, &head)?;
-    slot.sync()?;
-
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024];
-    let mut at = 0_u64;
-    while at < manifest.slot_image_len {
-        let n = usize::try_from((manifest.slot_image_len - at).min(buf.len() as u64))
-            .unwrap_or(buf.len());
-        read_exact_at(&mut *slot, at, &mut buf[..n])?;
-        hasher.update(&buf[..n]);
-        at += n as u64;
+    if let (Some(bank), Some(meta)) = (bank, bank_meta) {
+        if !has_fat32_header(&bank.head) {
+            return Err(Error::Refused(
+                "firmware image has no FAT32 boot sector".into(),
+            ));
+        }
+        bank.finish(meta.len, meta.digest())?;
     }
-    let digest: [u8; 32] = hasher.finalize().into();
-    if Some(digest) != manifest.image_digest() {
-        // Leave the slot invalid: it must not be bootable.
-        write_all_at(&mut *slot, 0, &[0_u8; HEAD_LEN])?;
-        slot.sync()?;
-        return Err(Error::Refused(
-            "read-back of the staged slot does not match the release digest".into(),
-        ));
-    }
+    root.finish(manifest.slot_image_len, manifest.image_digest())?;
 
     boot.env
         .set(state::KEY_STAGED_KEY, &hex::encode(&trusted.to_bytes()))?;
-    state::finish_stage(&mut boot.env, &hex::encode(&digest))?;
+    state::finish_stage(&mut boot.env, &manifest.slot_image_sha256)?;
     state::record_generation(&mut boot.env, target, manifest.generation)?;
     boot.save(&mut *env_dev)?;
     Ok(Staged {
@@ -299,6 +385,11 @@ pub fn trial(host: &mut dyn Host) -> Result<Slot, Error> {
     if !slot_has_ext4(host, target) {
         return Err(Error::Refused(format!(
             "slot {target} holds no valid ext4 filesystem; stage a release again"
+        )));
+    }
+    if host.layout()? == FIRMWARE_LAYOUT && !bank_has_fat32(host, target) {
+        return Err(Error::Refused(format!(
+            "slot {target} holds no usable FAT32 bank; stage a release again"
         )));
     }
     boot.env = planned;
@@ -340,7 +431,10 @@ pub fn rollback(host: &mut dyn Host) -> Result<Slot, Error> {
     let _lock = host.lock()?;
     let running = host.running_slot()?;
     let (mut boot, mut env_dev) = load_env(host)?;
-    let other_valid = slot_has_ext4(host, running.other());
+    let layout = host.layout()?;
+    let other = running.other();
+    let other_valid =
+        slot_has_ext4(host, other) && (layout != FIRMWARE_LAYOUT || bank_has_fat32(host, other));
     let mut planned = boot.env.clone();
     let next = state::rollback(&mut planned, running, other_valid)?;
     boot.env = planned;
@@ -380,6 +474,7 @@ pub(crate) mod fake {
     pub struct FakeHost {
         pub running: Slot,
         pub slots: [Shared; 2],
+        pub banks: Option<[Shared; 2]>,
         pub bootenv: Shared,
         pub failed: Vec<String>,
         pub reboots: usize,
@@ -401,6 +496,7 @@ pub(crate) mod fake {
             Self {
                 running,
                 slots: slots.map(|s| Rc::new(RefCell::new(s))),
+                banks: None,
                 bootenv: Rc::new(RefCell::new(MemDevice {
                     data: initial_image(&env).unwrap(),
                     ..MemDevice::default()
@@ -417,6 +513,17 @@ pub(crate) mod fake {
             Rc::clone(&self.slots[usize::from(slot == Slot::B)])
         }
 
+        pub fn with_banks(mut self, len: usize) -> Self {
+            self.banks = Some(std::array::from_fn(|_| {
+                Rc::new(RefCell::new(MemDevice::zeroed(len)))
+            }));
+            self
+        }
+
+        pub fn bank(&self, slot: Slot) -> Shared {
+            Rc::clone(&self.banks.as_ref().unwrap()[usize::from(slot == Slot::B)])
+        }
+
         pub fn env(&self) -> BootEnv {
             BootEnv::load(&mut Handle(Rc::clone(&self.bootenv))).unwrap()
         }
@@ -425,6 +532,19 @@ pub(crate) mod fake {
     impl Host for FakeHost {
         fn running_slot(&mut self) -> Result<Slot, Error> {
             Ok(self.running)
+        }
+        fn layout(&mut self) -> Result<&'static str, Error> {
+            Ok(if self.banks.is_some() {
+                FIRMWARE_LAYOUT
+            } else {
+                LAYOUT
+            })
+        }
+        fn open_firmware(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
+            if self.banks.is_none() || (write && self.running == slot) {
+                return Err(io::Error::other("firmware bank unavailable for access"));
+            }
+            Ok(Box::new(Handle(self.bank(slot))))
         }
         fn open_slot(&mut self, slot: Slot, write: bool) -> io::Result<Box<dyn RawDevice>> {
             if write {
@@ -465,7 +585,7 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::FakeHost;
     use super::*;
-    use crate::bundle::{BuildParams, build_bundle};
+    use crate::bundle::{BuildParams, build_bundle, build_firmware_bundle};
     use ed25519_dalek::SigningKey;
     use std::io::Cursor;
 
@@ -536,6 +656,83 @@ mod tests {
             assert_eq!(env.get(state::KEY_CONFIRMED), Some("a"));
             assert!(host.slot(Slot::B).borrow().syncs >= 2);
         }
+    }
+
+    fn firmware_image(len: usize, fill: u8) -> Vec<u8> {
+        let mut image = vec![fill; len];
+        image[82..90].copy_from_slice(b"FAT32   ");
+        image[510..512].copy_from_slice(&[0x55, 0xaa]);
+        image
+    }
+
+    fn paired_bundle(root: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
+        let mut bundle = Vec::new();
+        build_firmware_bundle(
+            &mut bundle,
+            &key(),
+            &BuildParams {
+                version: "2.1".into(),
+                generation: 9,
+                min_slot_size: None,
+                kernel_sha256: [1; 32],
+                sparse: true,
+            },
+            &mut Cursor::new(root),
+            &mut [Cursor::new(a), Cursor::new(b)],
+        )
+        .unwrap();
+        bundle
+    }
+
+    #[test]
+    fn paired_update_stages_the_matching_bank_then_confirms_and_rolls_back_the_pair() {
+        let root = image(64 * 1024, 5);
+        let a = firmware_image(16 * 1024, 11);
+        let b = firmware_image(16 * 1024, 22);
+        let bundle = paired_bundle(&root, &a, &b);
+        let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN).with_banks(a.len());
+        let old_a = firmware_image(a.len(), 44);
+        host.bank(Slot::A).borrow_mut().data.clone_from(&old_a);
+        assert_eq!(
+            stage(&mut host, &trusted(), bundle.as_slice())
+                .unwrap()
+                .slot,
+            Slot::B
+        );
+        assert_eq!(&snapshot(&host, Slot::B)[..root.len()], &root);
+        assert_eq!(host.bank(Slot::A).borrow().data, old_a);
+        assert_eq!(host.bank(Slot::B).borrow().data, b);
+        assert_eq!(host.env().env.get(state::KEY_CONFIRMED), Some("a"));
+        assert_eq!(trial(&mut host).unwrap(), Slot::B);
+
+        let mut boot = host.env();
+        boot.env.set(state::KEY_TRIAL_LEFT, "0").unwrap();
+        boot.save(&mut *host.open_bootenv().unwrap()).unwrap();
+        host.running = Slot::B;
+        assert_eq!(confirm(&mut host).unwrap(), Slot::B);
+        assert_eq!(host.env().env.get(state::KEY_CONFIRMED), Some("b"));
+        assert_eq!(rollback(&mut host).unwrap(), Slot::A);
+        assert_eq!(host.env().env.get(state::KEY_CONFIRMED), Some("a"));
+    }
+
+    #[test]
+    fn paired_stage_leaves_confirmed_images_and_trial_state_safe_on_bank_write_failure() {
+        let root = image(64 * 1024, 5);
+        let a = firmware_image(16 * 1024, 11);
+        let b = firmware_image(16 * 1024, 22);
+        let bundle = paired_bundle(&root, &a, &b);
+        let mut host = FakeHost::new(Slot::A, "a", SLOT_LEN).with_banks(a.len());
+        host.bank(Slot::A).borrow_mut().data.clone_from(&a);
+        let confirmed_root = snapshot(&host, Slot::A);
+        // Lose the device halfway into the first firmware data write.
+        host.bank(Slot::B).borrow_mut().fail_after = Some((HEAD_LEN + 512) as u64);
+        assert!(stage(&mut host, &trusted(), bundle.as_slice()).is_err());
+        assert_eq!(host.bank(Slot::A).borrow().data, a);
+        assert_eq!(snapshot(&host, Slot::A), confirmed_root);
+        assert_eq!(host.env().env.get(state::KEY_CONFIRMED), Some("a"));
+        assert!(host.env().env.get(state::KEY_STAGED).is_none());
+        assert!(trial(&mut host).is_err());
+        assert!(!has_fat32_header(&host.bank(Slot::B).borrow().data));
     }
 
     #[test]

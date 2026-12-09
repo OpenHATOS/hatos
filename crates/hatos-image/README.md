@@ -20,6 +20,12 @@ copies are written below p1 at byte offsets `0x20000` and `0x80000`
 (`src/boot_env.rs`, tested byte for byte against
 `kernel/crates/hatos-boot/src/env.rs`). See [docs/storage.md](../../docs/storage.md).
 
+The `ab2` layout adds a recovery FAT at p1 and two 64 MiB firmware banks at
+p2 and p3. The extended partition at p4 contains two 4 GiB system roots at p5
+and p6 and the shared data volume at p7. The builder writes distinct
+firmware roles to the three FAT volumes. Use a fresh image for provisioning
+or pass `--reset` to erase and rebuild one. See [ab2](../../docs/storage.md#the-ab2-layout).
+
 Every partition starts on a 1 MiB boundary from LBA 2048, every LBA and sector
 count fits a `u32`, and the 29 GiB end lets the table fit a retail 32 GB card.
 
@@ -35,7 +41,7 @@ requirement, at every entry point that formats or checks a filesystem (`build`,
 
 ```text
 hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
-      [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
+      [--layout single|ab1|ab2 [--slot-kernel P] [--update-key P | --update-root-key P]]
 hatos-image fsck --image P [--check | --rollback]
 hatos-image extract --image P --part N --out F
 hatos-image probe --image P [--p1-only]
@@ -62,6 +68,10 @@ later tasks; run the binary with `cargo run --locked -p hatos-image -- ...`.
   from the image, print it in `flash-plan`, and store it in the card record;
   `verify-card` refuses an image whose layout differs from the record and, for
   `ab1`, requires one valid environment copy (`--full` compares every byte).
+- `build --layout ab2` takes the same kernel and verification key options.
+  It also needs the Pi firmware assets. The card commands verify the EBRs
+  and inspect all six filesystems. `extract` accepts p1 through p3 and p5
+  through p7, and `probe` and `fsck` inspect the data volume at p7.
 - `build` creates the image, updates it, or with `--reset` rebuilds it. The boot
   inputs must include `generation=PATH` (the selected kernel's generation file,
   stored as p1's `generation`). The root list is `gen_init_cpio` syntax and may

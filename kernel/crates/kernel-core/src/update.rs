@@ -169,6 +169,33 @@ pub fn slot_write_decision(
     Ok(())
 }
 
+/// Check write access to a firmware bank or root partition on verified `ab2` media.
+///
+/// While a trial is running, both pairs are protected so the confirmed fallback
+/// survives until the new release is confirmed.
+/// # Errors
+/// Returns `-EACCES` for non-root or a partition outside the pairs. Returns
+/// `-EBUSY` for a running or claimed partition, or if no confirmed root is running.
+pub fn ab2_slot_write_decision(
+    minor: u8,
+    euid: u32,
+    running_confirmed: Option<Slot>,
+    claimed: bool,
+) -> Result<(), i64> {
+    let slot = match minor {
+        2 | 5 => Slot::A,
+        3 | 6 => Slot::B,
+        _ => return Err(-errno::EACCES),
+    };
+    if euid != 0 {
+        return Err(-errno::EACCES);
+    }
+    if running_confirmed.is_none_or(|running| running == slot) || claimed {
+        return Err(-errno::EBUSY);
+    }
+    Ok(())
+}
+
 /// Check that `len` bytes at `offset` fit in a device of `size` bytes.
 ///
 /// # Errors
@@ -247,6 +274,43 @@ pub fn bootenv_below_partition(first_start_lba: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_ab2_only_the_inactive_pair_is_writable_from_a_confirmed_root() {
+        for minor in [0, 1, 4, 7, 8] {
+            assert_eq!(
+                ab2_slot_write_decision(minor, 0, Some(Slot::A), false),
+                Err(-errno::EACCES)
+            );
+        }
+        for (minor, slot, other) in [
+            (2, Slot::A, Slot::B),
+            (5, Slot::A, Slot::B),
+            (3, Slot::B, Slot::A),
+            (6, Slot::B, Slot::A),
+        ] {
+            assert_eq!(
+                ab2_slot_write_decision(minor, 0, Some(other), false),
+                Ok(())
+            );
+            assert_eq!(
+                ab2_slot_write_decision(minor, 0, Some(slot), false),
+                Err(-errno::EBUSY)
+            );
+            assert_eq!(
+                ab2_slot_write_decision(minor, 0, None, false),
+                Err(-errno::EBUSY)
+            );
+            assert_eq!(
+                ab2_slot_write_decision(minor, 0, Some(other), true),
+                Err(-errno::EBUSY)
+            );
+            assert_eq!(
+                ab2_slot_write_decision(minor, 1000, Some(other), false),
+                Err(-errno::EACCES)
+            );
+        }
+    }
 
     #[test]
     fn window_defaults_clamps_and_rejects_garbage() {

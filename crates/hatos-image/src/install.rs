@@ -14,7 +14,7 @@ use std::{
 use crate::{
     Entry, EntryKind, boot_env, check_root_entries, ext4, fat, invalid,
     lock::{ImageLock, lock_image, lock_open_file},
-    mbr::{LayoutKind, PartKind, Partition, SECTOR, decode_mbr, encode_mbr, layout},
+    mbr::{LayoutKind, PartKind, Partition, SECTOR, ab2_layout, decode_mbr, encode_mbr, layout},
     probe::{DATA_LABEL, check_data_identity_for, probe_data},
     read_layout, read_list,
     repair::{PublishFs, RealFs},
@@ -1059,13 +1059,16 @@ fn check_layout_args(args: &BuildArgs) -> io::Result<()> {
                 || args.update_root_key.is_some()
             {
                 return Err(invalid(
-                    "--slot-kernel, --update-key and --update-root-key need --layout ab1",
+                    "--slot-kernel, --update-key and --update-root-key need --layout ab1 or ab2",
                 ));
             }
         }
-        LayoutKind::Ab1 => {
+        LayoutKind::Ab1 | LayoutKind::Ab2 => {
             let kernel = args.slot_kernel.as_deref().ok_or_else(|| {
-                invalid("--layout ab1 needs --slot-kernel PATH (the /boot/Image of both slots)")
+                invalid(format!(
+                    "--layout {} needs --slot-kernel PATH (the /boot/Image of both slots)",
+                    args.layout.name()
+                ))
             })?;
             check_regular(kernel, "--slot-kernel", 1)?;
             if let Some(root) = &args.update_root_key {
@@ -1084,7 +1087,8 @@ fn check_layout_args(args: &BuildArgs) -> io::Result<()> {
             for needed in ["kernel8.img", "generation"] {
                 if !args.boot_files.iter().any(|(n, _)| n == needed) {
                     return Err(invalid(format!(
-                        "--layout ab1 needs --boot {needed}=PATH (hatos-boot.img is kernel8.img)"
+                        "--layout {} needs --boot {needed}=PATH (hatos-boot.img is kernel8.img)",
+                        args.layout.name()
                     )));
                 }
             }
@@ -1142,6 +1146,9 @@ pub fn run_build(
         &mut RealFs,
         || {},
         |lock, created, ops| {
+            if args.layout == LayoutKind::Ab2 {
+                return build_ab2(args, size, journal_mib, work_dir, lock, created, ops);
+            }
             let plan = plan_locked(parts, lock, size, args.reset, created)?;
             build_and_write(
                 args,
@@ -1156,6 +1163,105 @@ pub fn run_build(
             )
         },
     )
+}
+
+fn build_ab2(
+    args: &BuildArgs,
+    size: u64,
+    journal_mib: u32,
+    work_dir: &Path,
+    lock: &ImageLock,
+    created: bool,
+    ops: &mut impl PublishFs,
+) -> io::Result<Outcome> {
+    if !created && !args.reset {
+        return Err(invalid(
+            "an ab2 provisioning image already exists; choose a fresh image or use --reset to erase its data",
+        ));
+    }
+    let layout = ab2_layout(size)?;
+    let labels = args.layout.labels();
+    let kernel = args
+        .slot_kernel
+        .as_deref()
+        .ok_or_else(|| invalid("ab2 needs the system kernel"))?;
+    let root_entries = read_list(&args.rootfs_list)?;
+    check_root_entries(&root_entries)?;
+    let root_entries = slot_entries(root_entries, kernel)?;
+    let data_layout = read_layout(&args.data_layout)?;
+    let mut data_entries = data_layout.dirs;
+    if let Some(key) = &args.update_key {
+        data_entries = data_entries_with_key(data_entries, key, "trusted.pub");
+    }
+    if let Some(key) = &args.update_root_key {
+        data_entries = data_entries_with_key(data_entries, key, "root.pub");
+    }
+    if args
+        .boot_files
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cmdline.txt"))
+    {
+        return Err(invalid("ab2 writes cmdline.txt for each firmware role"));
+    }
+    for required in [
+        "bootcode.bin",
+        "start.elf",
+        "fixup.dat",
+        "bcm2710-rpi-3-b.dtb",
+        "overlays/disable-bt.dtbo",
+        "config.txt",
+    ] {
+        if !args
+            .boot_files
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(required))
+        {
+            return Err(invalid(format!("ab2 needs boot file {required}")));
+        }
+    }
+    fat::check_boot_inputs(&args.boot_files)?;
+
+    let work = tempfile::Builder::new()
+        .prefix(".hatos-image-")
+        .tempdir_in(work_dir)?;
+    let mut volumes = Vec::new();
+    for (index, role) in ["bootstrap", "a", "b"].into_iter().enumerate() {
+        let cmdline = work.path().join("cmdline.txt");
+        fs::write(&cmdline, format!("hatos.firmware={role}\n"))?;
+        let mut files = args.boot_files.clone();
+        files.push(("cmdline.txt".into(), cmdline));
+        let image = work.path().join(format!("{role}.fat"));
+        let partition = layout.primary[index];
+        fat::write_fat32(&image, partition.len(), labels[index], &files)?;
+        volumes.push((partition, open_slot(role, &image, &partition)?));
+    }
+    for (index, partition) in layout.logical.iter().copied().enumerate() {
+        let (entries, label) = if index == 2 {
+            (&data_entries, args.data_label.as_str())
+        } else {
+            (&root_entries, labels[index + 3])
+        };
+        let image = work.path().join(format!("volume-{index}.ext4"));
+        ext4::make_ext4(entries, &image, partition.len(), label, journal_mib)?;
+        volumes.push((partition, open_slot(label, &image, &partition)?));
+    }
+    if !created {
+        let canonical = resolved_image(&args.image, lock)?;
+        let _ = retire_pre_fsck(&canonical, lock, None, ops)?;
+    }
+    let file = lock.file();
+    file.set_len(0)?;
+    file.set_len(size)?;
+    layout.write_tables(file, u32::from_le_bytes(random::<4>()))?;
+    let slots: Vec<_> = volumes.iter().map(|(part, slot)| (*part, slot)).collect();
+    write_slots(file, &slots, false)?;
+    boot_env::write_initial_ab2(file)?;
+    file.sync_all()?;
+    Ok(if created {
+        Outcome::Created
+    } else {
+        Outcome::Reset
+    })
 }
 
 #[expect(

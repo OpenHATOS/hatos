@@ -12,7 +12,7 @@ use std::{
 
 use hatos_release::{
     SigningKey,
-    bundle::{BuildParams, Manifest, build_bundle, parse_signing_key},
+    bundle::{BuildParams, Manifest, build_bundle, build_firmware_bundle, parse_signing_key},
     channel::Channel,
     hex,
     trust::{Policy, now_unix},
@@ -20,7 +20,7 @@ use hatos_release::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::cli::Args;
+use crate::{cli::Args, fat::check_firmware_role, mbr::BOOT_BANK_BYTES};
 
 const KEYGEN_USAGE: &str = "usage: hatos-image release keygen [--out-dir DIR] [--name NAME]";
 
@@ -105,6 +105,7 @@ fn channel(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let manifest =
         verify_bundle(File::open(&bundle)?, &key.verifying_key()).map_err(io::Error::other)?;
     let channel = Channel {
+        layout: manifest.layout,
         version: manifest.version,
         generation: manifest.generation,
         bundle_len: fs::metadata(&bundle)?.len(),
@@ -180,6 +181,16 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     let generation = number(&mut args, "--generation")?.unwrap_or(1);
     let min_slot_size = number(&mut args, "--min-slot-size")?;
     let raw = args.flag("--raw");
+    let firmware = match (args.value_os("--boot-a")?, args.value_os("--boot-b")?) {
+        (Some(a), Some(b)) => Some([PathBuf::from(a), PathBuf::from(b)]),
+        (None, None) => None,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--boot-a and --boot-b must be supplied together",
+            ));
+        }
+    };
     args.finish()?;
     let params = BuildParams {
         version,
@@ -190,7 +201,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     };
     let signing = parse_signing_key(&fs::read_to_string(&key)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let manifest = write_release(&image, &dest, &signing, &params)?;
+    let manifest = write_release(&image, firmware.as_ref(), &dest, &signing, &params)?;
     writeln!(
         out,
         "wrote {} (version {}, generation {}, {} image bytes, sha256 {})",
@@ -206,6 +217,7 @@ fn build(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
 /// interrupted build never leaves a half-written release under its final name.
 fn write_release(
     image: &Path,
+    firmware: Option<&[PathBuf; 2]>,
     dest: &Path,
     key: &SigningKey,
     params: &BuildParams,
@@ -216,7 +228,23 @@ fn write_release(
     let result = (|| {
         let mut file = File::create(&partial)?;
         let mut writer = io::BufWriter::new(&mut file);
-        let manifest = build_bundle(&mut writer, key, params, &mut File::open(image)?)?;
+        let mut root = File::open(image)?;
+        let manifest = if let Some([a, b]) = firmware {
+            let mut banks = [File::open(a)?, File::open(b)?];
+            for (bank, role) in banks.iter().zip(["a", "b"]) {
+                let size = bank.metadata()?.len();
+                if size != BOOT_BANK_BYTES {
+                    return Err(crate::invalid(format!(
+                        "firmware bank {role} must be {BOOT_BANK_BYTES} bytes"
+                    )));
+                }
+                check_firmware_role(bank, 0, size, role)
+                    .map_err(|error| crate::invalid(format!("firmware bank {role}: {error}")))?;
+            }
+            build_firmware_bundle(&mut writer, key, params, &mut root, &mut banks)?
+        } else {
+            build_bundle(&mut writer, key, params, &mut root)?
+        };
         writer.flush()?;
         drop(writer);
         file.sync_all()?;
@@ -250,7 +278,7 @@ fn file_sha256(path: &Path) -> io::Result<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hatos_release::bundle::{VerifiedBundle, parse_public_key, stream_image};
+    use hatos_release::bundle::{VerifiedBundle, parse_public_key};
     use std::os::unix::fs::PermissionsExt;
 
     fn args(words: &[&str]) -> Args {
@@ -329,16 +357,61 @@ mod tests {
             hex::encode(&Sha256::digest(b"kernel"))
         );
         let mut got = Vec::new();
-        stream_image(bundle.into_image(), &manifest, |_, d| {
-            got.extend_from_slice(d);
-            Ok(())
-        })
-        .unwrap();
+        bundle
+            .stream(|_, _, d| {
+                got.extend_from_slice(d);
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(got, image);
         assert!(String::from_utf8(out).unwrap().contains("generation 4"));
         // --raw replaces the file with the larger, unencoded body.
         run(build_args(d, &["--raw"]), &mut Vec::new()).unwrap();
         assert!(fs::metadata(d.join("rel.hrel")).unwrap().len() > sparse_len);
+    }
+
+    #[test]
+    fn release_build_accepts_both_firmware_bank_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        run(
+            args(&["keygen", "--out-dir", d.to_str().unwrap()]),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        fs::write(d.join("root.ext4"), [0; 4096]).unwrap();
+        fs::write(d.join("Image"), b"kernel").unwrap();
+        let boot_a = d.join("a.fat");
+        let boot_b = d.join("b.fat");
+        let cmdline = d.join("cmdline.txt");
+        for (bank, role) in [(&boot_a, "a"), (&boot_b, "b")] {
+            fs::write(&cmdline, format!("hatos.firmware={role}\n")).unwrap();
+            crate::fat::write_fat32(
+                bank,
+                BOOT_BANK_BYTES,
+                "HATOS-TEST",
+                &[("cmdline.txt".into(), cmdline.clone())],
+            )
+            .unwrap();
+        }
+        let a = boot_a.to_str().unwrap();
+        let b = boot_b.to_str().unwrap();
+        assert!(run(build_args(d, &["--boot-a", a]), &mut Vec::new()).is_err());
+        let crossed = run(
+            build_args(d, &["--boot-a", b, "--boot-b", a]),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(crossed.to_string().contains("expected firmware role a"));
+        run(
+            build_args(d, &["--boot-a", a, "--boot-b", b]),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let key = parse_public_key(&fs::read_to_string(d.join("update.pub")).unwrap()).unwrap();
+        let manifest = verify_bundle(File::open(d.join("rel.hrel")).unwrap(), &key).unwrap();
+        assert_eq!(manifest.layout, hatos_release::bundle::FIRMWARE_LAYOUT);
+        assert!(manifest.firmware.is_some());
     }
 
     #[test]

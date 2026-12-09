@@ -40,7 +40,7 @@ mod bare_metal {
     use hatos_boot::{
         BANNER,
         autoboot::{BootDelay, parse_bootdelay, slot_bootargs, slot_kernel_path},
-        boot::{BootSlot, select_boot_slot},
+        boot::{BootSlot, enter_firmware_bank, select_boot_slot},
         cmd::{
             BuiltinCmd, MAX_ARGS, MAX_LINE_LEN, expand_vars, parse_hex_or_dec, split_statements,
             tokenize,
@@ -60,12 +60,13 @@ mod bare_metal {
         mmc_env::{MmcEnvState, load_from_mmc, save_to_mmc},
         mmu::{MAIR_EL1_VALUE, TCR_EL1_IDENTITY, l1_table_entry, populate_identity_l2},
         wdt::{
-            PM_PASSWORD, PM_RSTC, PM_RSTC_WRCFG_FULL_RESET, PM_WDOG, WdtAction, encode_start_regs,
-            encode_stop_rstc, parse_wdt_args, ticks_for_ms,
+            PM_PASSWORD, PM_RSTC, PM_RSTC_WRCFG_FULL_RESET, PM_RSTS, PM_WDOG, WdtAction,
+            encode_boot_partition, encode_start_regs, encode_stop_rstc, parse_wdt_args,
+            ticks_for_ms,
         },
     };
     use kernel_core::{
-        block::BlockDevice,
+        block::{BlockDevice, is_ab2_layout, read_mbr_partitions},
         dtb::{BoardInfo, DEFAULT_PL011_BASE, DEFAULT_PM_BASE},
     };
     use linked_list_allocator::Heap;
@@ -422,6 +423,16 @@ mod bare_metal {
             let cur_rstc = core::ptr::read_volatile((pm_base + PM_RSTC) as *const u32);
             let rstc = encode_stop_rstc(cur_rstc);
             core::ptr::write_volatile((pm_base + PM_RSTC) as *mut u32, rstc);
+        }
+    }
+
+    fn set_reboot_partition(pm_base: usize, partition: u8) {
+        // SAFETY: BCM2837 PM_RSTS is identity-mapped Device-nGnRnE MMIO.
+        unsafe {
+            let reg = (pm_base + PM_RSTS) as *mut u32;
+            let current = core::ptr::read_volatile(reg);
+            core::ptr::write_volatile(reg, encode_boot_partition(current, partition));
+            asm!("dsb sy", options(nostack, preserves_flags));
         }
     }
 
@@ -910,7 +921,7 @@ mod bare_metal {
 
     fn load_slot_kernel(
         sd: &mut SdHostDevice,
-        slot: BootSlot,
+        partition: u8,
         kernel_addr: u64,
         kernel_path: &str,
     ) -> Result<usize, &'static str> {
@@ -921,8 +932,8 @@ mod bare_metal {
         let dst_ptr = usize::try_from(kernel_addr).unwrap_or(0) as *mut u8;
         // SAFETY: `kernel_addr..BOOTLOADER_RESERVED_START` is identity-mapped RAM outside `hatos-boot`.
         let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr, max_len) };
-        let bytes = read_ext4_file(sd, slot.mbr_partition(), kernel_path, dst)
-            .map_err(|_| "ext4load failed")?;
+        let bytes =
+            read_ext4_file(sd, partition, kernel_path, dst).map_err(|_| "ext4load failed")?;
         if bytes < ARM64_IMAGE_HEADER_SIZE {
             return Err("kernel image too short");
         }
@@ -939,11 +950,9 @@ mod bare_metal {
         kernel_addr: u64,
         kernel_path: &str,
     ) -> Option<usize> {
-        let first = ctx
-            .sd
-            .as_mut()
-            .ok_or("no SD card")
-            .and_then(|sd| load_slot_kernel(sd, *active_slot, kernel_addr, kernel_path));
+        let first = ctx.sd.as_mut().ok_or("no SD card").and_then(|sd| {
+            load_slot_kernel(sd, active_slot.mbr_partition(), kernel_addr, kernel_path)
+        });
         match first {
             Ok(n) => Some(n),
             Err(err) => {
@@ -963,12 +972,9 @@ mod bare_metal {
                 );
                 *active_slot = fb;
                 *watchdog_ms = None;
-                match ctx
-                    .sd
-                    .as_mut()
-                    .ok_or("no SD card")
-                    .and_then(|sd| load_slot_kernel(sd, *active_slot, kernel_addr, kernel_path))
-                {
+                match ctx.sd.as_mut().ok_or("no SD card").and_then(|sd| {
+                    load_slot_kernel(sd, active_slot.mbr_partition(), kernel_addr, kernel_path)
+                }) {
                     Ok(n) => Some(n),
                     Err(fb_err) => {
                         let _ = writeln!(ctx.uart, "boot: fallback slot failed ({fb_err})");
@@ -984,6 +990,21 @@ mod bare_metal {
             let _ = writeln!(ctx.uart, "boot: no valid MMC env; entering serial recovery");
             return;
         }
+        let firmware_layout = ctx.env_state.env.get("hatos_layout") == Some("ab2");
+        if firmware_layout {
+            if !ctx.sd.as_mut().is_some_and(|card| {
+                read_mbr_partitions(card).is_ok_and(|parts| is_ab2_layout(&parts))
+            }) {
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: invalid ab2 partition layout; entering serial recovery"
+                );
+                return;
+            }
+            exec_firmware_ab_boot(ctx);
+            return;
+        }
+
         let Ok(decision) = select_boot_slot(&mut ctx.env_state.env) else {
             let _ = writeln!(ctx.uart, "boot: slot selection failed");
             return;
@@ -1067,6 +1088,122 @@ mod bare_metal {
         let k_str = format!("{kernel_addr:#010x}");
         let fdt_str = format!("{:#010x}", ctx.dtb_pa);
         exec_booti(ctx, &[&k_str, "-", &fdt_str]);
+    }
+
+    fn dispatch_firmware_bank(ctx: &mut BootCtx<'_>) {
+        let Ok(decision) = select_boot_slot(&mut ctx.env_state.env) else {
+            let _ = writeln!(ctx.uart, "boot: firmware bank selection failed");
+            return;
+        };
+        let mut target = decision.target;
+        if decision.is_trial {
+            let saved = ctx
+                .sd
+                .as_mut()
+                .is_some_and(|card| save_to_mmc(card, ctx.env_state).is_ok());
+            if !saved {
+                let Some(confirmed) = decision.fallback else {
+                    return;
+                };
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: failed saving the trial; routing to confirmed bank"
+                );
+                target = confirmed;
+            }
+        }
+        let _ = writeln!(
+            ctx.uart,
+            "boot: bootstrap routing to firmware bank {}",
+            target.as_str()
+        );
+        ctx.uart.flush_tx();
+        set_reboot_partition(ctx.pm_base, target.mbr_partition());
+        reset_board(ctx.pm_base);
+    }
+
+    fn exec_firmware_ab_boot(ctx: &mut BootCtx<'_>) {
+        let role = ctx.board.and_then(|board| {
+            board
+                .bootargs
+                .as_str()
+                .split_whitespace()
+                .find_map(|arg| arg.strip_prefix("hatos.firmware="))
+        });
+
+        if role == Some("bootstrap") {
+            dispatch_firmware_bank(ctx);
+            return;
+        }
+
+        let Some(bank) = role.and_then(BootSlot::parse) else {
+            let _ = writeln!(
+                ctx.uart,
+                "boot: missing ab2 firmware role; entering serial recovery"
+            );
+            return;
+        };
+        // A trial watchdog reset and normal kernel reboots return to the bootstrap.
+        set_reboot_partition(ctx.pm_base, 0);
+        let Some(decision) = enter_firmware_bank(&ctx.env_state.env, bank) else {
+            let _ = writeln!(
+                ctx.uart,
+                "boot: firmware bank is neither confirmed nor an armed trial"
+            );
+            return;
+        };
+
+        let kernel_addr = ctx
+            .env_state
+            .env
+            .get("kernel_addr_r")
+            .and_then(parse_hex_or_dec)
+            .unwrap_or(0x0008_0000);
+        let kernel_path = alloc::string::String::from(slot_kernel_path(&ctx.env_state.env));
+        let bytes = ctx.sd.as_mut().ok_or("no SD card").and_then(|card| {
+            load_slot_kernel(card, 3 + bank.mbr_partition(), kernel_addr, &kernel_path)
+        });
+        if let Ok(bytes) = bytes {
+            let _ = ctx.env_state.env.set("filesize", &format!("{bytes:x}"));
+            let bootargs = slot_bootargs(bank, ctx.env_state.env.get("hatos_bootargs_extra"));
+            let bootargs = if decision.is_trial {
+                format!("{bootargs} hatos.layout=ab2 hatos.firmware_trial=1")
+            } else {
+                format!("{bootargs} hatos.layout=ab2")
+            };
+            if ctx.env_state.env.set("bootargs", &bootargs).is_err() {
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: kernel command line exceeds environment limits"
+                );
+            } else {
+                let _ = writeln!(
+                    ctx.uart,
+                    "boot: firmware bank {} loaded paired root kernel ({bytes} bytes)",
+                    bank.as_str()
+                );
+                if let Some(ms) = decision.watchdog_ms
+                    && let Ok(ticks) = ticks_for_ms(ms)
+                {
+                    ctx.uart.flush_tx();
+                    wdt_start(ctx.pm_base, ticks);
+                }
+                let k_str = format!("{kernel_addr:#010x}");
+                let fdt_str = format!("{:#010x}", ctx.dtb_pa);
+                exec_booti(ctx, &[&k_str, "-", &fdt_str]);
+            }
+        } else if let Err(err) = bytes {
+            let _ = writeln!(ctx.uart, "boot: paired root kernel failed ({err})");
+        }
+
+        if decision.is_trial {
+            let _ = writeln!(
+                ctx.uart,
+                "boot: returning to bootstrap after failed firmware trial"
+            );
+            ctx.uart.flush_tx();
+            reset_board(ctx.pm_base);
+        }
     }
 
     fn exec_loadhbt(ctx: &mut BootCtx<'_>) {

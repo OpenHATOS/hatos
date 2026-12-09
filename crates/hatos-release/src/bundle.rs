@@ -5,14 +5,14 @@
 //! manifest_len                    u32 little endian, at most 64 KiB
 //! manifest                        JSON bytes
 //! signature                       64 bytes, ed25519 over the manifest bytes
-//! body                            the ext4 slot image
+//! body                            root image, then firmware A and B for ab2
 //! ```
 //!
 //! The body is the raw image (`encoding` `raw`, the default) or a chunk
 //! stream (`encoding` `sparse1`) in which zero runs are not stored:
 //! `0x01 u32le len, bytes` is data, `0x02 u64le len` is a run of zeros. The
-//! manifest's `slot_image_len` and `slot_image_sha256` always describe the
-//! decoded image.
+//! manifest's lengths and SHA-256 digests describe the decoded images. Each
+//! section ends at its declared decoded length and starts a fresh chunk stream.
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
@@ -21,14 +21,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{BundleError, Error, bundle_io};
-use crate::hex;
+use crate::{hex, state::Slot};
 
 /// Bundle magic.
 pub const MAGIC: &[u8; 9] = b"HATOSREL1";
 /// The only supported board.
 pub const BOARD: &str = "rpi3b";
-/// The only supported disk layout.
+/// The root-only A/B disk layout.
 pub const LAYOUT: &str = "ab1";
+/// A/B disk layout with paired firmware banks.
+pub const FIRMWARE_LAYOUT: &str = "ab2";
+/// Largest signed firmware bank.
+const MAX_FIRMWARE_BANK: u64 = 256 * 1024 * 1024;
 /// Largest accepted manifest.
 pub const MAX_MANIFEST: u32 = 64 * 1024;
 /// Largest data chunk in a sparse body.
@@ -48,7 +52,7 @@ fn default_encoding() -> String {
 pub struct Manifest {
     /// Target board (`rpi3b`).
     pub board: String,
-    /// Target disk layout (`ab1`).
+    /// Target disk layout (`ab1` or `ab2`).
     pub layout: String,
     /// Human release version.
     pub version: String,
@@ -65,6 +69,35 @@ pub struct Manifest {
     /// `raw` or `sparse1`.
     #[serde(default = "default_encoding")]
     pub encoding: String,
+    /// Full FAT image metadata in physical bank order A, then B.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<[FirmwareImage; 2]>,
+}
+
+/// Signed metadata for a full firmware FAT image.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirmwareImage {
+    /// Decoded image length in bytes.
+    pub len: u64,
+    /// Hex SHA-256 of the decoded image.
+    pub sha256: String,
+}
+
+impl FirmwareImage {
+    /// Decode the signed image digest.
+    #[must_use]
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        hex::decode_array(&self.sha256)
+    }
+}
+
+/// One image in the ordered bundle body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePart {
+    /// The common ext4 root image.
+    Root,
+    /// The FAT image for a specific bank.
+    Firmware(Slot),
 }
 
 impl Manifest {
@@ -78,8 +111,20 @@ impl Manifest {
         if self.board != BOARD {
             return Err(BundleError::WrongBoard(self.board.clone()));
         }
-        if self.layout != LAYOUT {
-            return Err(BundleError::WrongLayout(self.layout.clone()));
+        match (self.layout.as_str(), &self.firmware) {
+            (LAYOUT, None) => {}
+            (FIRMWARE_LAYOUT, Some([a, b]))
+                if (4096..=MAX_FIRMWARE_BANK).contains(&a.len)
+                    && a.len.is_multiple_of(512)
+                    && a.len == b.len
+                    && a.digest().is_some()
+                    && b.digest().is_some() => {}
+            (LAYOUT | FIRMWARE_LAYOUT, _) => {
+                return Err(BundleError::ManifestInvalid(
+                    "invalid firmware bank metadata".into(),
+                ));
+            }
+            _ => return Err(BundleError::WrongLayout(self.layout.clone())),
         }
         if self.encoding != "raw" && self.encoding != "sparse1" {
             return Err(BundleError::UnsupportedEncoding(self.encoding.clone()));
@@ -182,17 +227,36 @@ impl<R: Read> VerifiedBundle<R> {
         &self.manifest
     }
 
-    /// Start decoding the image body.
-    #[must_use]
-    pub fn into_image(self) -> ImageReader<R> {
+    /// Decode and verify each signed image, rejecting trailing bytes after the last.
+    /// The sink must keep the images inactive until the entire stream verifies.
+    /// # Errors
+    /// A sink error, invalid framing, bad length or digest, or I/O error.
+    pub fn stream(
+        mut self,
+        mut sink: impl FnMut(ImagePart, u64, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let sparse = self.manifest.encoding == "sparse1";
-        ImageReader {
-            inner: self.inner,
+        stream_image(
+            &mut self.inner,
             sparse,
-            total: self.manifest.slot_image_len,
-            produced: 0,
-            chunk: Chunk::Idle,
+            self.manifest.slot_image_len,
+            self.manifest.image_digest(),
+            self.manifest.firmware.is_none(),
+            |offset, bytes| sink(ImagePart::Root, offset, bytes),
+        )?;
+        if let Some(banks) = &self.manifest.firmware {
+            for (slot, bank) in [Slot::A, Slot::B].into_iter().zip(banks) {
+                stream_image(
+                    &mut self.inner,
+                    sparse,
+                    bank.len,
+                    bank.digest(),
+                    slot == Slot::B,
+                    |offset, bytes| sink(ImagePart::Firmware(slot), offset, bytes),
+                )?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -202,12 +266,13 @@ enum Chunk {
     Zero(u64),
 }
 
-/// Decodes the body into the raw image, enforcing the declared length.
-pub struct ImageReader<R> {
+/// Decodes one section into the raw image, enforcing the declared length.
+struct ImageReader<R> {
     inner: R,
     sparse: bool,
     total: u64,
     produced: u64,
+    last: bool,
     chunk: Chunk,
 }
 
@@ -273,12 +338,10 @@ impl<R: Read> Read for ImageReader<R> {
             return Ok(0);
         }
         if self.produced == self.total {
-            // The image is complete; anything further is not part of it.
-            let mut probe = [0_u8; 1];
-            return match self.inner.read(&mut probe)? {
-                0 => Ok(0),
-                _ => Err(bundle_io(BundleError::TrailingData)),
-            };
+            if self.last && self.inner.read(&mut [0])? != 0 {
+                return Err(bundle_io(BundleError::TrailingData));
+            }
+            return Ok(0);
         }
         if matches!(self.chunk, Chunk::Idle) {
             self.next_chunk()?;
@@ -313,17 +376,22 @@ impl<R: Read> Read for ImageReader<R> {
     }
 }
 
-/// Stream the decoded image through `sink(offset, bytes)` and verify its
-/// length and SHA-256 against the manifest. `sink` sees data before the
-/// digest is known; callers must not make the data live until this returns.
-///
-/// # Errors
-/// A sink error, a bundle error, or I/O failure.
-pub fn stream_image<R: Read>(
-    mut image: ImageReader<R>,
-    manifest: &Manifest,
+fn stream_image(
+    reader: &mut impl Read,
+    sparse: bool,
+    len: u64,
+    expected: Option<[u8; 32]>,
+    last: bool,
     mut sink: impl FnMut(u64, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let mut image = ImageReader {
+        inner: reader,
+        sparse,
+        total: len,
+        produced: 0,
+        last,
+        chunk: Chunk::Idle,
+    };
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; 64 * 1024];
     let mut offset = 0_u64;
@@ -336,15 +404,15 @@ pub fn stream_image<R: Read>(
         sink(offset, &buf[..n])?;
         offset += n as u64;
     }
-    if offset != manifest.slot_image_len {
+    if offset != len {
         return Err(BundleError::LengthMismatch {
-            expected: manifest.slot_image_len,
+            expected: len,
             actual: offset,
         }
         .into());
     }
     let digest: [u8; 32] = hasher.finalize().into();
-    if Some(digest) != manifest.image_digest() {
+    if Some(digest) != expected {
         return Err(BundleError::DigestMismatch.into());
     }
     Ok(())
@@ -386,9 +454,27 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
     params: &BuildParams,
     image: &mut I,
 ) -> io::Result<Manifest> {
+    build(out, key, params, image, None)
+}
+
+/// Build a paired release containing the common root and both banks' FAT images.
+/// # Errors
+/// Image sizes are invalid or reading, signing or writing fails.
+pub fn build_firmware_bundle<I: Read + Seek, W: Write>(
+    out: &mut W,
+    key: &SigningKey,
+    params: &BuildParams,
+    root: &mut I,
+    firmware: &mut [I; 2],
+) -> io::Result<Manifest> {
+    build(out, key, params, root, Some(firmware))
+}
+
+fn describe_image(image: &mut (impl Read + Seek)) -> io::Result<FirmwareImage> {
+    image.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
-    let mut len = 0_u64;
-    let mut buf = vec![0_u8; 64 * 1024];
+    let mut buf = vec![0; 64 * 1024];
+    let mut len = 0;
     loop {
         let n = read_block(image, &mut buf)?;
         if n == 0 {
@@ -397,17 +483,42 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
         hasher.update(&buf[..n]);
         len += n as u64;
     }
-    let digest: [u8; 32] = hasher.finalize().into();
+    image.seek(SeekFrom::Start(0))?;
+    Ok(FirmwareImage {
+        len,
+        sha256: hex::encode(&hasher.finalize()),
+    })
+}
+
+fn build<I: Read + Seek>(
+    out: &mut impl Write,
+    key: &SigningKey,
+    params: &BuildParams,
+    image: &mut I,
+    mut firmware: Option<&mut [I; 2]>,
+) -> io::Result<Manifest> {
+    let root = describe_image(image)?;
+    let firmware_info = if let Some([a, b]) = firmware.as_deref_mut() {
+        Some([describe_image(a)?, describe_image(b)?])
+    } else {
+        None
+    };
     let manifest = Manifest {
         board: BOARD.to_owned(),
-        layout: LAYOUT.to_owned(),
+        layout: if firmware_info.is_some() {
+            FIRMWARE_LAYOUT
+        } else {
+            LAYOUT
+        }
+        .to_owned(),
         version: params.version.clone(),
         generation: params.generation,
-        slot_image_len: len,
-        slot_image_sha256: hex::encode(&digest),
-        min_slot_size: params.min_slot_size.unwrap_or(len),
+        slot_image_len: root.len,
+        slot_image_sha256: root.sha256,
+        min_slot_size: params.min_slot_size.unwrap_or(root.len),
         kernel_sha256: hex::encode(&params.kernel_sha256),
         encoding: if params.sparse { "sparse1" } else { "raw" }.to_owned(),
+        firmware: firmware_info,
     };
     manifest
         .validate()
@@ -421,11 +532,13 @@ pub fn build_bundle<I: Read + Seek, W: Write>(
     )?;
     out.write_all(&bytes)?;
     out.write_all(&key.sign(&bytes).to_bytes())?;
-    image.seek(SeekFrom::Start(0))?;
-    if params.sparse {
-        write_sparse(out, image)?;
-    } else {
-        io::copy(image, out)?;
+    let images = core::iter::once(image).chain(firmware.into_iter().flatten());
+    for part in images {
+        if params.sparse {
+            write_sparse(out, part)?;
+        } else {
+            io::copy(part, out)?;
+        }
     }
     Ok(manifest)
 }
@@ -509,9 +622,8 @@ mod tests {
 
     fn decode(bytes: &[u8]) -> Result<Vec<u8>, Error> {
         let b = VerifiedBundle::open(Cursor::new(bytes), &key().verifying_key())?;
-        let manifest = b.manifest().clone();
         let mut out = Vec::new();
-        stream_image(b.into_image(), &manifest, |_, d| {
+        b.stream(|_, _, d| {
             out.extend_from_slice(d);
             Ok(())
         })?;
@@ -533,6 +645,65 @@ mod tests {
             assert_eq!(decode(&b).unwrap(), image, "sparse={sparse}");
         }
         assert!(bundle(&image, true).len() < bundle(&image, false).len());
+    }
+
+    #[test]
+    fn paired_bundle_authenticates_each_bank_and_rejects_crossed_or_truncated_sections() {
+        let root = sample_image(16 * 1024);
+        let bank_a = vec![0; 8192];
+        let bank_b = vec![42; 8192];
+        for sparse in [true, false] {
+            let mut out = Vec::new();
+            let manifest = build_firmware_bundle(
+                &mut out,
+                &key(),
+                &BuildParams {
+                    version: "2.0".into(),
+                    generation: 7,
+                    min_slot_size: None,
+                    kernel_sha256: [1; 32],
+                    sparse,
+                },
+                &mut Cursor::new(root.as_slice()),
+                &mut [
+                    Cursor::new(bank_a.as_slice()),
+                    Cursor::new(bank_b.as_slice()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(manifest.layout, FIRMWARE_LAYOUT);
+            let mut decoded = [Vec::new(), Vec::new(), Vec::new()];
+            VerifiedBundle::open(out.as_slice(), &key().verifying_key())
+                .unwrap()
+                .stream(|part, offset, bytes| {
+                    let dest = &mut decoded[match part {
+                        ImagePart::Root => 0,
+                        ImagePart::Firmware(Slot::A) => 1,
+                        ImagePart::Firmware(Slot::B) => 2,
+                    }];
+                    assert_eq!(offset, dest.len() as u64);
+                    dest.extend_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(decoded, [root.clone(), bank_a.clone(), bank_b.clone()]);
+            assert_eq!(
+                bundle_error(decode(&out[..out.len() - 1])),
+                BundleError::Truncated
+            );
+            out.push(0);
+            assert_eq!(bundle_error(decode(&out)), BundleError::TrailingData);
+            out.pop();
+            *out.last_mut().unwrap() ^= 1;
+            assert_eq!(bundle_error(decode(&out)), BundleError::DigestMismatch);
+
+            if !sparse {
+                let bank_len = bank_a.len();
+                let offset = out.len() - 2 * bank_len;
+                out[offset..].rotate_left(bank_len);
+                assert_eq!(bundle_error(decode(&out)), BundleError::DigestMismatch);
+            }
+        }
     }
 
     #[test]

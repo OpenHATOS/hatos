@@ -21,7 +21,8 @@ pub enum BootPlan<'a> {
 
 pub fn boot_plan(cmdline: &str, full_system: bool) -> BootPlan<'_> {
     if let Some(spec) = super::boot_option(cmdline, "hatos.root=") {
-        BootPlan::Switch(spec)
+        let has_firmware_banks = super::boot_option(cmdline, "hatos.layout=") == Some("ab2");
+        BootPlan::Switch(physical_root_spec(spec, has_firmware_banks))
     } else if full_system {
         BootPlan::Start(super::boot_target(cmdline))
     } else {
@@ -31,20 +32,18 @@ pub fn boot_plan(cmdline: &str, full_system: bool) -> BootPlan<'_> {
 
 // The selector names the physical slot. An OTA image can carry either slot's
 // original ext4 label, so an A/B boot must resolve by partition number.
-fn physical_root_spec(spec: &str) -> &str {
-    match spec {
-        "LABEL=hatos-root-a" => "/dev/mmcblk0p2",
-        "LABEL=hatos-root-b" => "/dev/mmcblk0p3",
+fn physical_root_spec(spec: &str, has_firmware_banks: bool) -> &str {
+    match (spec, has_firmware_banks) {
+        ("LABEL=hatos-root-a", true) => "/dev/mmcblk0p5",
+        ("LABEL=hatos-root-b", true) => "/dev/mmcblk0p6",
+        ("LABEL=hatos-root-a", false) => "/dev/mmcblk0p2",
+        ("LABEL=hatos-root-b", false) => "/dev/mmcblk0p3",
         _ => spec,
     }
 }
 
 fn find_block(spec: &str) -> io::Result<PathBuf> {
-    let device = hatos_mount::resolve_spec(
-        physical_root_spec(spec),
-        Path::new("/sys/class/block"),
-        Path::new("/dev"),
-    )?;
+    let device = hatos_mount::resolve_spec(spec, Path::new("/sys/class/block"), Path::new("/dev"))?;
     if !fs::metadata(&device)?.file_type().is_block_device() {
         return Err(io::Error::other(format!(
             "{} is not a block device",
@@ -154,10 +153,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selector_slot_names_resolve_to_fixed_partitions() {
-        assert_eq!(physical_root_spec("LABEL=hatos-root-a"), "/dev/mmcblk0p2");
-        assert_eq!(physical_root_spec("LABEL=hatos-root-b"), "/dev/mmcblk0p3");
-        assert_eq!(physical_root_spec("LABEL=hatos-root"), "LABEL=hatos-root");
+    fn selector_slot_names_resolve_to_the_layouts_fixed_partitions() {
+        for (cmdline, device) in [
+            ("hatos.root=LABEL=hatos-root-a", "/dev/mmcblk0p2"),
+            ("hatos.root=LABEL=hatos-root-b", "/dev/mmcblk0p3"),
+            (
+                "hatos.root=LABEL=hatos-root-a hatos.layout=ab2",
+                "/dev/mmcblk0p5",
+            ),
+            (
+                "hatos.root=LABEL=hatos-root-b hatos.layout=ab2",
+                "/dev/mmcblk0p6",
+            ),
+        ] {
+            assert_eq!(boot_plan(cmdline, false), BootPlan::Switch(device));
+        }
     }
 
     #[test]

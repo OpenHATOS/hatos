@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{self, Write},
-    os::unix::{ffi::OsStrExt, fs::FileExt},
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
     time::Duration,
 };
@@ -13,16 +13,16 @@ use crate::{
     ext4::JOURNAL_MIB,
     install::{BuildArgs, Outcome, run_build},
     lock::lock_image,
-    mbr::{IMAGE_BYTES, LayoutKind, decode_mbr, layout_of},
+    mbr::{IMAGE_BYTES, LayoutKind, layout_of},
     probe::{probe_data, read_generation_of},
-    repair::{RepairMode, RepairOutcome, extract_partition, fsck_real},
+    repair::{RepairMode, RepairOutcome, data_partition, extract_partition, fsck_real},
     testing::{CorruptOp, corrupt_for_test},
 };
 
 /// The usage text.
 pub const USAGE: &str = "usage:
   hatos-image build --image P --rootfs-list P --data-layout P --boot NAME=PATH... [--reset] [--data-label L]
-      [--layout single|ab1 [--slot-kernel P] [--update-key P | --update-root-key P]]
+      [--layout single|ab1|ab2 [--slot-kernel P] [--update-key P | --update-root-key P]]
   hatos-image build-volume --out P (--rootfs-list P | --data-layout P)
   hatos-image fsck --image P [--check | --rollback]
   hatos-image extract --image P --part N --out F
@@ -34,12 +34,12 @@ pub const USAGE: &str = "usage:
   hatos-image release trust-policy --key P --epoch N --expires-unix N (--release-key P|--revoke) --out P
   hatos-image release channel --bundle P --key P --out P --expires-unix N
   hatos-image release keygen [--out-dir DIR] [--name NAME]
-  hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--raw]
+  hatos-image release build --root-image P --kernel P --key P --out P --version V [--generation N] [--min-slot-size BYTES] [--boot-a FAT --boot-b FAT] [--raw]
   hatos-image lock --image P --hold-seconds N
   hatos-image corrupt-for-test --image P --part 4 {--error-state|--tear-superblock|--grow-blocks|--debugfs-script F}";
 
 /// The options that take a value; every other `--` word is a switch.
-const VALUE_OPTIONS: [&str; 29] = [
+const VALUE_OPTIONS: &[&str] = &[
     "--image",
     "--rootfs-list",
     "--data-layout",
@@ -66,6 +66,8 @@ const VALUE_OPTIONS: [&str; 29] = [
     "--version",
     "--generation",
     "--min-slot-size",
+    "--boot-a",
+    "--boot-b",
     "--bundle",
     "--expires-unix",
     "--epoch",
@@ -351,11 +353,7 @@ fn cmd_probe(mut args: Args, out: &mut dyn Write) -> io::Result<()> {
     if p1_only {
         return writeln!(out, "generation={}", read_generation_of(&file)?);
     }
-    let mut sector = [0_u8; 512];
-    file.read_exact_at(&mut sector, 0)?;
-    let parts = decode_mbr(&sector)
-        .ok_or_else(|| io::Error::other("image has no HATOS partition table"))?;
-    let id = probe_data(&file, &parts[3])?;
+    let id = probe_data(&file, &data_partition(&file)?)?;
     writeln!(out, "label={}", id.label)?;
     writeln!(out, "blocks={}", id.blocks)?;
     writeln!(out, "block_size={}", id.block_size)?;

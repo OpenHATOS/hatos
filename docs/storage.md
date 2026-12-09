@@ -183,6 +183,33 @@ Any key stops autoboot and opens `hatos-boot>`. From there:
 (see [testing](testing.md)). A spare `ab1` card has passed full readback for
 the Pi 3 B bench. See the [hardware acceptance checks](system-updates.md#acceptance-checks).
 
+### The ab2 layout
+
+`HATOS_PI_LAYOUT=ab2 just sd-image-pi` builds a provisioning image for
+firmware and OS updates. Use a new image path. `--reset` erases and rebuilds
+an existing image. Use the guarded flash commands below on a spare card and
+verify it before the first boot.
+
+| Partition | Purpose | Size |
+| --- | --- | --- |
+| p1 | Recovery bootstrap, FAT32 | 64 MiB |
+| p2 and p3 | Firmware banks A and B, FAT32 | 64 MiB each |
+| p4 | Extended partition containing p5 through p7 | Ends at 29 GiB |
+| p5 and p6 | Paired ext4 system roots A and B | 4 GiB each |
+| p7 | Shared ext4 data | Ends at 29 GiB |
+
+There is no swap partition. Use `hatos-image extract --part 2` and
+`--part 3` for the two release firmware banks. The full card readback
+checks both roots, both banks, the recovery bootstrap, shared data and the
+redundant environment. `hatos-image probe` and `fsck` use p7 on this layout.
+If OTA has changed a volume's identity since the flash, follow the
+first-flash procedure with a current, owner-approved fingerprint for the
+next reimage. The extended container has no filesystem identity.
+
+To migrate from `single` or `ab1`, keep the old card and restore shared data
+by file after provisioning. For the update and recovery commands see
+[firmware bank updates](system-updates.md#firmware-bank-updates-on-ab2).
+
 ### Plan, flash and verify
 
 Use the whole-disk link under `/dev/disk/by-id/`. On the first flash of a new or

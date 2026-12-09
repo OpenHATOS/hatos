@@ -6,12 +6,15 @@ use alloc::{format, string::String};
 use core::fmt::Write;
 
 pub const MMC_MAJOR: u32 = 179;
-pub const MMC_NAMES: [&str; 5] = [
+pub const MMC_NAMES: [&str; 8] = [
     "mmcblk0",
     "mmcblk0p1",
     "mmcblk0p2",
     "mmcblk0p3",
     "mmcblk0p4",
+    "mmcblk0p5",
+    "mmcblk0p6",
+    "mmcblk0p7",
 ];
 
 /// Encode the major and minor in the Linux userspace `dev_t` layout.
@@ -31,7 +34,7 @@ pub fn mmc_minor(name: &str) -> Option<u8> {
 }
 
 #[must_use]
-pub fn partitions_text(sectors: [Option<u64>; 5]) -> String {
+pub fn partitions_text(sectors: [Option<u64>; MMC_NAMES.len()]) -> String {
     let mut out = String::from("major minor  #blocks  name\n\n");
     for (minor, (name, size)) in MMC_NAMES.iter().zip(sectors).enumerate() {
         if let Some(sectors) = size {
@@ -70,8 +73,17 @@ mod tests {
     #[test]
     fn proc_lists_only_existing_partitions_and_uses_kib() {
         assert_eq!(
-            partitions_text([Some(1024), None, Some(255), None, None]),
-            "major minor  #blocks  name\n\n 179       0        512 mmcblk0\n 179       2        127 mmcblk0p2\n"
+            partitions_text([
+                Some(1024),
+                None,
+                Some(255),
+                None,
+                None,
+                None,
+                None,
+                Some(42)
+            ]),
+            "major minor  #blocks  name\n\n 179       0        512 mmcblk0\n 179       2        127 mmcblk0p2\n 179       7         21 mmcblk0p7\n"
         );
     }
 }

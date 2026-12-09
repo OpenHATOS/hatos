@@ -113,6 +113,77 @@ signed JSON payload as a string. Its signature covers a fixed context for the
 demo channel, `rpi3b` and `ab1`, followed by the payload. The payload binds the
 version, generation, encoded length and SHA-256, and expiration.
 
+## Firmware bank updates on ab2
+
+The experimental `ab2` layout uses p1 for a recovery bootstrap, p2 and p3 for
+the two FAT32 firmware banks, and p5 and p6 for the paired system roots. The
+shared data partition is p7. The FAT banks contain the Pi firmware, its
+configuration, the device tree and overlays, and the `hatos-boot` selector
+as `kernel8.img`. Updating the recovery bootstrap itself requires reimaging
+the card. This includes the first `bootcode.bin` loaded by the Pi 3 boot ROM.
+
+Provision `ab2` on a spare card. Set `HATOS_PI_BOOT_DIR` and the demo
+or managed verification key as for `ab1`.
+
+```sh
+export HATOS_SD_IMAGE=build/hatos-sd-ab2.img
+HATOS_PI_LAYOUT=ab2 just sd-image-pi
+just sd-flash-plan DEVICE
+just sd-flash DEVICE TOKEN
+just sd-verify DEVICE "$HATOS_SD_IMAGE"
+```
+
+Use a fresh image path for each provisioning build. Keep the old card and
+transfer shared data over SSH. See [the ab2 card layout](storage.md#the-ab2-layout).
+
+A signed `ab2` bundle contains one ext4 root image and two full FAT images.
+The updater verifies all three digests, writes the root and the matching FAT
+image to the inactive pair, and reads both back before recording that a trial
+is available. The bootstrap records trial consumption before resetting into
+the trial's firmware bank. The bank selector clears the firmware routing
+field so a watchdog or software reset returns to the bootstrap. If the
+firmware hangs before that step, recovery requires a full power cycle.
+
+Build release roots with the matching `/boot/Image` and the public release
+profile. Extract the two 64 MiB FAT banks from the provisioning image used
+for that release. Keep the bootstrap off the release bundle. Write the
+signed channel with the same signing key as the bundle.
+
+```sh
+hatos-image extract --image RELEASE.img --part 2 --out bank-a.fat
+hatos-image extract --image RELEASE.img --part 3 --out bank-b.fat
+hatos-image release build --root-image ROOT.ext4 --kernel Image \
+  --boot-a bank-a.fat --boot-b bank-b.fat --key SIGNER.key \
+  --out release.hrel --version VERSION --generation GENERATION
+hatos-image release channel --bundle release.hrel --key SIGNER.key \
+  --out ab2.json --expires-unix UNIX_SECONDS
+bash scripts/publish-pi3-update.sh release.hrel ab2.json
+```
+
+The publisher writes the release under `releases/rpi3b/ab2/` and verifies it
+before moving `channels/demo/rpi3b/ab2.json`. The guest selects its channel
+from the running layout. Stage, trial and confirm use the commands above.
+
+If the trial fails before SSH starts and the Pi does not return to the
+confirmed pair, remove and restore its power. The bootstrap reads the
+consumed trial from the card and selects the last confirmed pair. If it
+cannot start, use the original spare card or reimage with a verified image.
+
+Host tests cover paired staging, interruption during a firmware write and
+full readback of a file-backed card. `just smoke-ab2` checks both logical
+roots and the warm reset decision in QEMU. Physical verification of the Pi
+firmware switch and failed-selector recovery remains pending. Use `ab1` for
+the demo until the `ab2` bench tests pass.
+
+For bench qualification, record the UART output and status for a healthy
+trial, confirmation and explicit rollback. Check that the candidate's FAT
+contents and its root match the release. Repeat with a signed bench release
+whose selector fails to start. After removing and restoring power, check
+that the previous bank and root boot. Cut power during a firmware bank
+write and verify that the confirmed pair still boots.
+See [#192](https://github.com/OpenHATOS/hatos/issues/192) and
+[#318](https://github.com/OpenHATOS/hatos/issues/318).
+
 ## Manage release signing keys
 
 Keep the offline root key and delegated release signing key on a controlled

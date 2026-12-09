@@ -4,7 +4,7 @@ use std::io;
 
 use hatos_fsprobe::{Ext4Super, ProbeError, ReadAt, SwapHeader, fat_identity};
 
-use crate::mbr::SECTOR;
+use crate::mbr::{IMAGE_BYTES, LayoutKind, SECTOR, detect_layout, read_ab2_volumes};
 
 /// Data from the card itself, independent of the reader's USB serial number.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -15,11 +15,11 @@ pub struct CardFingerprint {
     pub logical_block: u32,
     /// MBR disk signature if one is present.
     pub disk_id: Option<u32>,
-    /// Non-empty MBR primary partitions in table order.
+    /// MBR volumes in table order, including the logical volumes on ab2.
     pub parts: Vec<PartFingerprint>,
 }
 
-/// Physical layout and filesystem identity of a primary partition.
+/// Physical layout and filesystem identity of a partition.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PartFingerprint {
     /// Partition number, starting at 1.
@@ -137,6 +137,24 @@ impl CardFingerprint {
                 filesystem: read_filesystem(device, part_type, offset, length)?,
             });
         }
+        if let Some((LayoutKind::Ab2, primary)) = detect_layout(&sector, IMAGE_BYTES) {
+            let logical = read_ab2_volumes(device, &primary)?;
+            parts.pop();
+            for (index, part) in (5..=7).zip(logical) {
+                parts.push(PartFingerprint {
+                    index,
+                    part_type: part.kind.type_byte(),
+                    start_lba: part.start_lba,
+                    sectors: part.sectors,
+                    filesystem: read_filesystem(
+                        device,
+                        part.kind.type_byte(),
+                        part.offset(),
+                        part.len(),
+                    )?,
+                });
+            }
+        }
         Ok(Self {
             size_bytes,
             logical_block,
@@ -152,7 +170,7 @@ pub struct InitialFingerprint {
     size_bytes: u64,
     logical_block: u32,
     part_count: usize,
-    filesystems: [Option<FsFingerprint>; 4],
+    filesystems: [Option<FsFingerprint>; 7],
 }
 
 impl std::str::FromStr for InitialFingerprint {
@@ -162,7 +180,7 @@ impl std::str::FromStr for InitialFingerprint {
         let mut size = None;
         let mut sector = None;
         let mut parts = None;
-        let mut filesystems = [None, None, None, None];
+        let mut filesystems = std::array::from_fn(|_| None);
         for field in spec.split(',') {
             let (key, value) = field
                 .split_once('=')
@@ -171,7 +189,7 @@ impl std::str::FromStr for InitialFingerprint {
                 "size" if size.is_none() => size = Some(parse_number(value)?),
                 "sector" if sector.is_none() => sector = Some(parse_number(value)?),
                 "parts" if parts.is_none() => parts = Some(parse_number(value)?),
-                "p1" | "p2" | "p3" | "p4" => {
+                "p1" | "p2" | "p3" | "p4" | "p5" | "p6" | "p7" => {
                     let index = usize::from(key.as_bytes()[1] - b'1');
                     if filesystems[index].is_some() {
                         return Err(invalid("duplicate partition fingerprint"));
@@ -182,8 +200,8 @@ impl std::str::FromStr for InitialFingerprint {
             }
         }
         let part_count = parts
-            .filter(|count| *count <= 4)
-            .ok_or_else(|| invalid("expected zero to four partitions in fingerprint"))?;
+            .filter(|count| *count <= 6)
+            .ok_or_else(|| invalid("expected zero to six volumes in fingerprint"))?;
         if filesystems.iter().flatten().count() > part_count {
             return Err(invalid("fingerprint names more volumes than partitions"));
         }

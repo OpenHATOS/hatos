@@ -117,6 +117,9 @@ pub fn corrupt_for_test(image: &Path, op: &CorruptOp) -> io::Result<()> {
     file.read_exact_at(&mut sector, 0)?;
     let p4 =
         decode_mbr(&sector).ok_or_else(|| invalid("the image has no HATOS partition table"))?[3];
+    if p4.kind == crate::mbr::PartKind::ExtendedLba {
+        return Err(invalid("partition 4 is an extended container on ab2"));
+    }
     // Every edit below lands inside p4 (the superblock edits reach byte 2047 of
     // it), and p4 inside the file.
     if p4.len() < SUPERBLOCK_END {

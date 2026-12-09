@@ -1,7 +1,7 @@
 //! Two-slot A/B boot state machine with durable trial consumption and watchdog policy.
 //!
 //! Implements the HATOS update-and-rollback contract (`docs/system-updates.md`):
-//! - Two system slots (`A` = MBR partition 2, `B` = MBR partition 3).
+//! - Two system slots. The boot media layout determines their partition numbers.
 //! - One confirmed default slot and an optional pending trial slot.
 //! - Before handing off to a trial slot, the bootloader records trial consumption
 //!   durably in the redundant MMC environment and arms the BCM2837 watchdog.
@@ -19,12 +19,12 @@ pub const ENV_TRIAL_LEFT: &str = "hatos_trial_left";
 /// Default BCM2837 watchdog timeout in milliseconds for trial boots.
 pub const DEFAULT_TRIAL_WDT_MS: u32 = 9_000;
 
-/// System root slot on the HATOS two-slot MBR layout.
+/// System slot on HATOS A/B media.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootSlot {
-    /// Slot A (MBR partition 2, `hatos-root-a`).
+    /// Slot A, `hatos-root-a`.
     A,
-    /// Slot B (MBR partition 3, `hatos-root-b`).
+    /// Slot B, `hatos-root-b`.
     B,
 }
 
@@ -48,7 +48,7 @@ impl BootSlot {
         }
     }
 
-    /// 1-based MBR partition number for this slot.
+    /// Root partition on an `ab1` card or firmware bank on an `ab2` card.
     #[must_use]
     pub const fn mbr_partition(self) -> u8 {
         match self {
@@ -56,6 +56,38 @@ impl BootSlot {
             Self::B => 3,
         }
     }
+}
+
+/// Read the persistent confirmed slot, defaulting to the provisioning slot A.
+#[must_use]
+pub fn confirmed_slot(env: &EnvStore) -> BootSlot {
+    env.get(ENV_CONFIRMED_SLOT)
+        .and_then(BootSlot::parse)
+        .unwrap_or(BootSlot::A)
+}
+
+/// Admit an `ab2` bank after the bootstrap has routed firmware to it.
+///
+/// The bootstrap saves a consumed trial before the firmware reset. A cold
+/// boot always returns to the bootstrap, which selects the confirmed bank
+/// when the trial is consumed. The caller must identify the running bank
+/// before allowing the root kernel to run.
+#[must_use]
+pub fn enter_firmware_bank(env: &EnvStore, bank: BootSlot) -> Option<BootDecision> {
+    let confirmed = confirmed_slot(env);
+    let is_trial = bank != confirmed;
+    if is_trial
+        && (env.get(ENV_TRIAL_SLOT).and_then(BootSlot::parse) != Some(bank)
+            || env.get(ENV_TRIAL_LEFT) != Some("0"))
+    {
+        return None;
+    }
+    Some(BootDecision {
+        target: bank,
+        fallback: is_trial.then_some(confirmed),
+        is_trial,
+        watchdog_ms: is_trial.then_some(DEFAULT_TRIAL_WDT_MS),
+    })
 }
 
 /// Decision produced by the A/B boot selector for the current boot.
@@ -81,10 +113,7 @@ pub struct BootDecision {
 ///
 /// Returns [`EnvError`] if updating `env` fails.
 pub fn select_boot_slot(env: &mut EnvStore) -> Result<BootDecision, EnvError> {
-    let confirmed = env
-        .get(ENV_CONFIRMED_SLOT)
-        .and_then(BootSlot::parse)
-        .unwrap_or(BootSlot::A);
+    let confirmed = confirmed_slot(env);
 
     let trial_slot = env.get(ENV_TRIAL_SLOT).and_then(BootSlot::parse);
     let trial_left = env
@@ -126,6 +155,26 @@ mod tests {
         assert!(!d.is_trial);
         assert_eq!(d.watchdog_ms, None);
         assert_eq!(d.target.mbr_partition(), 2);
+    }
+
+    #[test]
+    fn firmware_trial_is_admitted_only_after_bootstrap_consumes_it() {
+        let mut env = EnvStore::new();
+        assert!(enter_firmware_bank(&env, BootSlot::B).is_none());
+        env.set(ENV_TRIAL_SLOT, "b").unwrap();
+        env.set(ENV_TRIAL_LEFT, "1").unwrap();
+        assert!(enter_firmware_bank(&env, BootSlot::B).is_none());
+
+        let route = select_boot_slot(&mut env).unwrap();
+        let handoff = enter_firmware_bank(&env, BootSlot::B).unwrap();
+        assert_eq!(handoff, route);
+        assert_eq!(select_boot_slot(&mut env).unwrap().target, BootSlot::A);
+
+        env.set(ENV_CONFIRMED_SLOT, "b").unwrap();
+        let confirmed = enter_firmware_bank(&env, BootSlot::B).unwrap();
+        assert_eq!(confirmed.fallback, None);
+        assert_eq!(confirmed.watchdog_ms, None);
+        assert!(enter_firmware_bank(&env, BootSlot::A).is_none());
     }
 
     #[test]

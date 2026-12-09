@@ -129,7 +129,9 @@ class PiLayoutTests(unittest.TestCase):
             os.environ["HATOS_PI_LAYOUT"] = "ab1"
             self.assertEqual(hatos_launch.pi_layout(), "ab1")
             os.environ["HATOS_PI_LAYOUT"] = "ab2"
-            with self.assertRaisesRegex(ValueError, "single or ab1"):
+            self.assertEqual(hatos_launch.pi_layout(), "ab2")
+            os.environ["HATOS_PI_LAYOUT"] = "ab3"
+            with self.assertRaisesRegex(ValueError, "single, ab1 or ab2"):
                 hatos_launch.pi_layout()
 
     def test_update_key_comes_from_the_override_or_the_default_path(self):
@@ -185,6 +187,15 @@ class PiLayoutTests(unittest.TestCase):
         self.assertIn("generation", boot)
         self.assertNotIn("cmdline.txt", boot)
         self.assertNotIn("Image", boot)
+
+    def test_ab2_image_leaves_the_per_bank_cmdline_to_hatos_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            commands = self.build_ab1(tmp, {"HATOS_PI_LAYOUT": "ab2"})
+        self.assertIn(("just", "build-boot"), commands)
+        build = next(c for c in commands if "build" in c and "--image" in c)
+        self.assertEqual(build[build.index("--layout") + 1], "ab2")
+        self.assertIn("--slot-kernel", build)
+        self.assertNotIn("cmdline.txt", " ".join(build))
 
     def test_ab1_refuses_the_uartboot_chainloader(self):
         with tempfile.TemporaryDirectory() as tmp:
