@@ -110,6 +110,12 @@ backlog campaigns and one-issue-at-a-time work.
   before pushing.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
+- Keep topic branches current during development. Run `git fetch origin main`
+  when starting or resuming work and at least once an hour during active work.
+  Check `git log HEAD..origin/main`. If new commits are present, merge or rebase
+  them at the next safe checkpoint, resolve conflicts, and rerun affected
+  checks. Preserve uncommitted work and reassess any plans the new commits
+  affect.
 - Commit completed changes once the relevant checks establish that the project
   is ready to build and run. Include affected documentation in that commit.
 - After committing locally, run `git fetch origin main` and check
