@@ -134,31 +134,7 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
         arch::smp::cpu(3).timer_ticks.load(Ordering::Relaxed)
     );
 
-    // Netboot downloads an unauthenticated initramfs that becomes PID 1's filesystem, so it is
-    // compiled in only when the build explicitly sets `HATOS_ALLOW_INSECURE_NETBOOT=1`.
-    let net_initrd = if netboot_allowed(option_env!("HATOS_ALLOW_INSECURE_NETBOOT")) {
-        net::fetch_http_initramfs(&full_cmdline)
-    } else {
-        if full_cmdline
-            .split_whitespace()
-            .any(|tok| tok.starts_with("hatos.net_initrd="))
-        {
-            kprintln!(
-                "netboot: ignored hatos.net_initrd (build lacks HATOS_ALLOW_INSECURE_NETBOOT=1)"
-            );
-        }
-        None
-    };
-    let prepared = net_initrd.as_deref().and_then(|bytes| {
-        if let Ok(root) = kernel_core::cpio::prepare_boot_archive(bytes, Some(64 * 1024 * 1024)) {
-            Some(root)
-        } else {
-            kprintln!("netboot: invalid or oversized initramfs, falling back to local image");
-            None
-        }
-    });
-    // Release the download before unpacking the local fallback.
-    drop(net_initrd);
+    let prepared = stage_verified_netboot_initramfs(&full_cmdline);
     let initramfs_bytes = if prepared.is_some() {
         &[]
     } else if let Some(ext) = read_initrd_slice(board.initrd) {
@@ -191,6 +167,34 @@ pub extern "C" fn kmain(dtb_pa: usize) -> ! {
 /// True only when the build opted in to insecure (unauthenticated) HTTP netboot.
 fn netboot_allowed(flag: Option<&str>) -> bool {
     matches!(flag, Some("1" | "true"))
+}
+
+fn stage_verified_netboot_initramfs(cmdline: &str) -> Option<(kernel_core::vfs::MemFs, usize)> {
+    // Netboot downloads an unauthenticated initramfs that becomes PID 1's filesystem, so it is
+    // compiled in only when the build explicitly sets `HATOS_ALLOW_INSECURE_NETBOOT=1`.
+    let net_initrd = if netboot_allowed(option_env!("HATOS_ALLOW_INSECURE_NETBOOT")) {
+        net::fetch_http_initramfs(cmdline)
+    } else {
+        if cmdline
+            .split_whitespace()
+            .any(|tok| tok.starts_with("hatos.net_initrd="))
+        {
+            kprintln!(
+                "netboot: ignored hatos.net_initrd (build lacks HATOS_ALLOW_INSECURE_NETBOOT=1)"
+            );
+        }
+        None
+    };
+    let bytes = net_initrd?;
+    let prepared = kernel_core::cpio::prepare_verified_boot_archive(
+        &bytes,
+        Some(64 * 1024 * 1024),
+        kernel_core::elf::Machine::Aarch64,
+    );
+    if prepared.is_err() {
+        kprintln!("netboot: invalid or oversized initramfs, falling back to local image");
+    }
+    prepared.ok()
 }
 
 fn merge_bootargs(base: &str, extra: &str) -> alloc::string::String {

@@ -24,6 +24,7 @@ pub enum CpioError {
     BadHex,
     InvalidUtf8,
     MissingExecutableInit,
+    InvalidInitElf,
     ExtractionFailed,
 }
 
@@ -108,6 +109,35 @@ fn check_init(
     } else {
         Err(CpioError::MissingExecutableInit)
     }
+}
+
+/// Extract, validate, and verify that `/init` is a usable static ELF64 binary for `machine`.
+///
+/// # Errors
+/// Returns an error if parsing, extraction, init permissions, or ELF validation fails.
+pub fn prepare_verified_boot_archive(
+    bytes: &[u8],
+    max_bytes: Option<u64>,
+    machine: crate::elf::Machine,
+) -> Result<(crate::vfs::MemFs, usize), CpioError> {
+    validate(bytes)?;
+    let mut fs = crate::vfs::MemFs::new(1, 0x8584_58f6, max_bytes);
+    let count = fs.unpack_cpio_strict(bytes)?;
+    let init_id = fs
+        .lookup_nofollow("/init")
+        .map_err(|_| CpioError::MissingExecutableInit)?;
+    let stat = fs
+        .stat(init_id)
+        .map_err(|_| CpioError::MissingExecutableInit)?;
+    if stat.st_mode & 0o170_000 != 0o100_000 || stat.st_mode & 0o111 == 0 {
+        return Err(CpioError::MissingExecutableInit);
+    }
+    let Some(crate::vfs::InodeKind::File(init_bytes)) = fs.inode(init_id).map(|i| &i.kind) else {
+        return Err(CpioError::MissingExecutableInit);
+    };
+    crate::elf::parse_for_machine(init_bytes, machine).map_err(|_| CpioError::InvalidInitElf)?;
+    fs.clear_byte_limit();
+    Ok((fs, count))
 }
 
 const fn align4(value: usize) -> usize {
@@ -413,5 +443,55 @@ mod tests {
     fn rejects_invalid_magic() {
         let bad = [0u8; HEADER_LEN];
         assert_eq!(iter(&bad).next(), Some(Err(CpioError::BadMagic)));
+    }
+
+    fn minimal_elf(machine: crate::elf::Machine) -> Vec<u8> {
+        let mut buf = vec![0u8; 256];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&(machine as u16).to_le_bytes());
+        buf[24..32].copy_from_slice(&0x40_1000u64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[68..72].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        buf[80..88].copy_from_slice(&0x40_0000u64.to_le_bytes());
+        buf[96..104].copy_from_slice(&200u64.to_le_bytes());
+        buf[104..112].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn verified_boot_archive_checks_elf_architecture_and_capacity() {
+        let mut valid = Vec::new();
+        push_entry(
+            &mut valid,
+            "init",
+            0o100_755,
+            &minimal_elf(crate::elf::Machine::Aarch64),
+        );
+        push_entry(&mut valid, TRAILER_NAME, 0, &[]);
+        assert!(
+            prepare_verified_boot_archive(&valid, Some(1024), crate::elf::Machine::Aarch64).is_ok()
+        );
+        assert!(matches!(
+            prepare_verified_boot_archive(&valid, Some(64), crate::elf::Machine::Aarch64),
+            Err(CpioError::ExtractionFailed)
+        ));
+        assert!(matches!(
+            prepare_verified_boot_archive(&valid, Some(1024), crate::elf::Machine::X86_64),
+            Err(CpioError::InvalidInitElf)
+        ));
+
+        let mut script = Vec::new();
+        push_entry(&mut script, "init", 0o100_755, b"#!/bin/sh\n");
+        push_entry(&mut script, TRAILER_NAME, 0, &[]);
+        assert!(matches!(
+            prepare_verified_boot_archive(&script, Some(1024), crate::elf::Machine::Aarch64),
+            Err(CpioError::InvalidInitElf)
+        ));
     }
 }
