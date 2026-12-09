@@ -1795,6 +1795,23 @@ pub(super) fn fstat(fd: u64) -> Result<Stat, i64> {
     with_root(|ns| ns.stat_fd(fd))
 }
 
+pub(super) fn chown(path: &str, uid: u32, gid: u32, follow: bool) -> Result<(), i64> {
+    with_root(|ns| {
+        let location = ns.lookup_path(path, follow)?;
+        let mounted = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?;
+        if mounted.flags.bits() & mount_flags::MS_RDONLY != 0 {
+            return Err(-errno::EROFS);
+        }
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        ns.volumes
+            .get_mut(&mounted.fs)
+            .ok_or(-errno::ENOENT)?
+            .chown(inode, uid, gid, &super::user::current_credentials())
+    })
+}
+
 pub(super) fn chmod(path: &str, mode: u32) -> i64 {
     with_root(|ns| ns.chmod(path, mode)).map_or_else(|error| error, |()| 0)
 }

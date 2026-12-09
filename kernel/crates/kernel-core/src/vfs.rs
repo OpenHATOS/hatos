@@ -990,6 +990,39 @@ impl MemFs {
         }
     }
 
+    /// Change an inode's owner and group, respecting the caller's credentials.
+    ///
+    /// # Errors
+    /// Returns `-ENOENT` for a missing inode or `-EPERM` for an unauthorized change.
+    pub fn chown(
+        &mut self,
+        id: InodeId,
+        uid: u32,
+        gid: u32,
+        cred: &crate::cred::Credentials,
+    ) -> Result<(), i64> {
+        use crate::cred::{CAP_CHOWN, ID_UNCHANGED};
+
+        let inode = self.inodes.get_mut(&id).ok_or(-errno::ENOENT)?;
+        if !cred.is_privileged(CAP_CHOWN)
+            && (cred.fsuid != inode.uid
+                || (uid != ID_UNCHANGED && uid != inode.uid)
+                || (gid != ID_UNCHANGED && gid != inode.gid && !cred.in_group(gid)))
+        {
+            return Err(-errno::EPERM);
+        }
+        if uid != ID_UNCHANGED {
+            inode.uid = uid;
+        }
+        if gid != ID_UNCHANGED {
+            inode.gid = gid;
+        }
+        if matches!(inode.kind, InodeKind::File(_)) {
+            inode.mode &= !0o6000;
+        }
+        Ok(())
+    }
+
     /// Update permission bits on an inode (`fchmod`/`fchmodat`).
     ///
     /// # Errors

@@ -91,7 +91,8 @@ effective IDs for Unix socket peer credentials. The RAM filesystem checks
 credentials for directory traversal, opens, file creation, and execution.
 A privileged task can set user IDs, group IDs, and supplementary groups
 before launching a session. The RAM filesystem preserves initramfs UID
-and GID values for provisioned home directories. The x86 UEFI fixture tests the change to a
+and GID values for provisioned home directories. Privileged services
+can assign owners and groups to runtime paths with `chown` and `lchown`. The x86 UEFI fixture tests the change to a
 non-root account and verifies its RAM filesystem permissions. The
 COSMIC greeter and authenticated session are still experimental.
 The x86 RAM-backed kernel accepts `mlockall` and `munlockall`.

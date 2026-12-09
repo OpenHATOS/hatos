@@ -3120,6 +3120,15 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 
 fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
     let result = match number {
+        92 | 94 => read_path(args[0]).and_then(|path| {
+            super::fs::chown(
+                &path,
+                pid_arg(args[1]).cast_unsigned(),
+                pid_arg(args[2]).cast_unsigned(),
+                number == 92,
+            )
+            .map(|()| 0)
+        }),
         // Resident RAM backing and the absence of swap keep all user pages locked.
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),

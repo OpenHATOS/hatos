@@ -1913,6 +1913,12 @@ fn test_account_switch() -> bool {
         {
             return false;
         }
+        let granted = open(c"/run/login-test/granted".as_ptr(), 0x41, 0o600);
+        if granted < 0 || close(granted) != 0
+            || syscall(92, c"/run/login-test/granted".as_ptr(), 1001_u32, 1001_u32) != 0
+        {
+            return false;
+        }
         let pid = syscall(57);
         if pid == 0 {
             let group = 1234_u32;
@@ -1928,6 +1934,9 @@ fn test_account_switch() -> bool {
                 && *__errno_location() == 13
                 && syscall(87, c"/run/login-test/private".as_ptr()) == -1
                 && *__errno_location() == 1
+                && syscall(92, c"/run/login-test/granted".as_ptr(), 0_u32, 0_u32) == -1
+                && *__errno_location() == 1
+                && syscall(87, c"/run/login-test/granted".as_ptr()) == 0
                 && create_as_user();
             syscall(231, i32::from(!passed));
             return false;
