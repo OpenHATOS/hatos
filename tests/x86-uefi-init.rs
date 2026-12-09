@@ -918,6 +918,7 @@ fn test_drm(enabled: bool) -> bool {
             && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
             && name == *b"hatos"
             && test_drm_caps(fd)
+            && test_drm_plane(fd)
             && test_drm_sysfs()
             && syscall(16, fd, 0x641e_u64) == 0
             && test_drm_master(fd)
@@ -949,6 +950,48 @@ fn test_drm_master_released() -> bool {
     unsafe {
         let fd = open(c"/dev/dri/card0".as_ptr(), 2);
         fd >= 0 && syscall(16, fd, 0x641e_u64) == 0 && close(fd) == 0
+    }
+}
+
+fn test_drm_plane(fd: i32) -> bool {
+    let mut resources = [0_u64; 2];
+    let mut id = 0_u32;
+    let mut format = 0_u32;
+    let mut property = 0_u32;
+    let mut value = 0_u64;
+    // SAFETY: Each ioctl argument and nested pointer has the UAPI buffer size.
+    unsafe {
+        if syscall(16, fd, 0xc010_64b5_u64, resources.as_mut_ptr()) != 0
+            || resources[1] != 0
+            || syscall(16, fd, 0x4010_640d_u64, [2_u64, 1].as_ptr()) != 0
+            || syscall(16, fd, 0xc010_64b5_u64, resources.as_mut_ptr()) != 0
+            || resources[1] != 1
+        {
+            return false;
+        }
+        resources[0] = (&raw mut id) as u64;
+        if syscall(16, fd, 0xc010_64b5_u64, resources.as_mut_ptr()) != 0 || id == 0 {
+            return false;
+        }
+        let mut plane = [u64::from(id), 0, 1 << 32, (&raw mut format) as u64];
+        let mut properties = [
+            (&raw mut property) as u64,
+            (&raw mut value) as u64,
+            (u64::from(id) << 32) | 1,
+            0xeeee_eeee,
+        ];
+        if syscall(16, fd, 0xc020_64b6_u64, plane.as_mut_ptr()) != 0
+            || format != u32::from_le_bytes(*b"XR24")
+            || syscall(16, fd, 0xc020_64b9_u64, properties.as_mut_ptr()) != 0
+            || value != 1
+        {
+            return false;
+        }
+        let mut metadata = [0_u64; 8];
+        metadata[2] = u64::from(property);
+        syscall(16, fd, 0xc040_64aa_u64, metadata.as_mut_ptr()) == 0
+            && metadata[3].to_le_bytes()[..4] == *b"type"
+            && metadata[7] == (3 << 32) | 3
     }
 }
 

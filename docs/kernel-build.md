@@ -102,8 +102,9 @@ The experimental
 `/dev/dri/card0` supports one 640×480 XRGB8888 buffer and framebuffer per
 open file, with one active mapping per process. Capability queries report
 dumb buffers with a preferred depth of 24 and shadow-copy presentation.
-Atomic KMS, page-flip
-events, and Mesa buffer sharing are still pending. This opt-in diagnostic
+The universal-planes client capability exposes the XRGB8888 primary
+plane and its immutable type property. Atomic KMS, page-flip events,
+and Mesa buffer sharing are still pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings

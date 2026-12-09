@@ -22,7 +22,10 @@ const ENCODER: u32 = 2;
 const CONNECTOR: u32 = 3;
 
 static MASTER_HELD: AtomicBool = AtomicBool::new(false);
-static NEXT_FB: AtomicU32 = AtomicU32::new(4);
+const PLANE: u32 = 4;
+const PLANE_TYPE: u32 = 5;
+const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+static NEXT_FB: AtomicU32 = AtomicU32::new(6);
 static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 const BUFFER_OFFSET: u64 = 4096;
 const BUFFER_BYTES: usize = virtio_gpu::WIDTH * virtio_gpu::HEIGHT * 4;
@@ -57,6 +60,7 @@ impl Drop for Buffer {
 pub(super) struct Card {
     access: u32,
     master: bool,
+    universal_planes: bool,
     buffer: Option<(u32, Rc<Buffer>)>,
     next_handle: u32,
     framebuffer: Option<(u32, Rc<Buffer>)>,
@@ -67,10 +71,30 @@ impl Card {
         Self {
             access,
             master: false,
+            universal_planes: false,
             buffer: None,
             next_handle: 1,
             framebuffer: None,
         }
+    }
+
+    fn set_client_cap(&mut self, address: u64) -> Result<(), i64> {
+        let args = read::<16>(address)?;
+        let value = u64_at(&args, 8);
+        if u64_at(&args, 0) != 2 || value > 1 {
+            return Err(-errno::EINVAL);
+        }
+        self.universal_planes = value == 1;
+        Ok(())
+    }
+
+    fn plane_resources(&self, address: u64) -> Result<(), i64> {
+        let mut args = read::<16>(address)?;
+        if self.universal_planes && u32_at(&args, 8) != 0 {
+            write(u64_at(&args, 0), &PLANE.to_le_bytes())?;
+        }
+        fields(&mut args[8..], &[u32::from(self.universal_planes), 0]);
+        write(address, &args)
     }
 
     fn set_master(&mut self) -> Result<(), i64> {
@@ -353,10 +377,78 @@ fn capability(address: u64) -> Result<(), i64> {
     write(address, &args)
 }
 
+fn plane(address: u64) -> Result<(), i64> {
+    let mut args = read::<32>(address)?;
+    if u32_at(&args, 0) != PLANE {
+        return Err(-errno::ENOENT);
+    }
+    if u32_at(&args, 20) != 0 {
+        write(u64_at(&args, 24), &XRGB8888.to_le_bytes())?;
+    }
+    let framebuffer = ACTIVE_FB.load(Ordering::Relaxed);
+    let crtc = if virtio_gpu::scanout_enabled() {
+        CRTC
+    } else {
+        0
+    };
+    fields(&mut args[4..24], &[crtc, framebuffer, 1, 0, 1]);
+    write(address, &args)
+}
+
+fn object_properties(address: u64) -> Result<(), i64> {
+    let mut args = read::<32>(address)?;
+    let id = u32_at(&args, 20);
+    let count = match (id, u32_at(&args, 24)) {
+        (PLANE, 0xeeee_eeee) => {
+            if u32_at(&args, 16) != 0 {
+                write(u64_at(&args, 0), &PLANE_TYPE.to_le_bytes())?;
+                write(u64_at(&args, 8), &1_u64.to_le_bytes())?;
+            }
+            1
+        }
+        (CRTC, 0xcccc_cccc) | (CONNECTOR, 0xc0c0_c0c0) => 0,
+        _ => return Err(-errno::ENOENT),
+    };
+    fields(&mut args[16..20], &[count]);
+    write(address, &args)
+}
+
+fn property(address: u64) -> Result<(), i64> {
+    let mut args = read::<64>(address)?;
+    if u32_at(&args, 16) != PLANE_TYPE {
+        return Err(-errno::ENOENT);
+    }
+    if u32_at(&args, 56) >= 3 {
+        let mut values = [0; 24];
+        values[8..16].copy_from_slice(&1_u64.to_le_bytes());
+        values[16..24].copy_from_slice(&2_u64.to_le_bytes());
+        write(u64_at(&args, 0), &values)?;
+    }
+    if u32_at(&args, 60) >= 3 {
+        let mut enums = [0; 120];
+        for (index, name) in [b"Overlay".as_slice(), b"Primary", b"Cursor"]
+            .into_iter()
+            .enumerate()
+        {
+            let offset = index * 40;
+            enums[offset..offset + 8].copy_from_slice(&(index as u64).to_le_bytes());
+            enums[offset + 8..][..name.len()].copy_from_slice(name);
+        }
+        write(u64_at(&args, 8), &enums)?;
+    }
+    // DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE.
+    fields(&mut args[20..24], &[0xc]);
+    args[24..56].fill(0);
+    args[24..28].copy_from_slice(b"type");
+    fields(&mut args[56..], &[3, 3]);
+    write(address, &args)
+}
+
 pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i64> {
     match request {
         0xc040_6400 => version(address),
         0xc010_640c => capability(address),
+        0x4010_640d => card.set_client_cap(address),
         0x641e => card.set_master(),
         0x641f => card.drop_master(),
         0xc040_64a0 => resources(address),
@@ -399,6 +491,10 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
         0xc020_64b2 => card.create(address),
         0xc010_64b3 => card.map(address),
         0xc004_64b4 => card.destroy(address),
+        0xc010_64b5 => card.plane_resources(address),
+        0xc020_64b6 => plane(address),
+        0xc020_64b9 => object_properties(address),
+        0xc040_64aa => property(address),
         _ => Err(-errno::ENOTTY),
     }
 }
