@@ -162,26 +162,65 @@ fn populate_input_names(volume: &mut MemFs) -> Result<(), i64> {
 }
 
 fn populate_drm_sysfs(volume: &mut MemFs) -> Result<(), i64> {
-    const CARD: &str = "/devices/virtual/drm/card0";
-    volume.mkdir_all(CARD, 0o755)?;
-    volume.mkdir_all("/class/drm", 0o755)?;
-    volume.mkdir_all("/dev/char", 0o755)?;
-    volume.create_symlink("/class/drm/card0", "../../devices/virtual/drm/card0")?;
-    volume.create_symlink("/dev/char/226:0", "../../devices/virtual/drm/card0")?;
-    volume.create_symlink(
-        "/devices/virtual/drm/card0/subsystem",
-        "../../../../class/drm",
-    )?;
-    for (path, contents) in [
-        ("/devices/virtual/drm/card0/dev", b"226:0\n".as_slice()),
+    let identity = super::virtio_gpu::pci_identity().ok_or(-errno::ENODEV)?;
+    let slot = alloc::format!("0000:00:{:02x}.{}", identity.device, identity.function);
+    let pci = alloc::format!("/devices/pci0000:00/{slot}");
+    let virtio = alloc::format!("{pci}/virtio0");
+    let card = alloc::format!("{virtio}/drm/card0");
+    volume.mkdir_all(&card, 0o755)?;
+    for path in ["/class/drm", "/bus/pci", "/bus/virtio", "/dev/char"] {
+        volume.mkdir_all(path, 0o755)?;
+    }
+    let target = alloc::format!("../..{card}");
+    volume.create_symlink("/class/drm/card0", &target)?;
+    volume.create_symlink("/dev/char/226:0", &target)?;
+    for (path, target) in [
         (
-            "/devices/virtual/drm/card0/uevent",
+            alloc::format!("{card}/subsystem"),
+            "../../../../../../class/drm",
+        ),
+        (alloc::format!("{card}/device"), "../.."),
+        (
+            alloc::format!("{virtio}/subsystem"),
+            "../../../../bus/virtio",
+        ),
+        (alloc::format!("{pci}/subsystem"), "../../../bus/pci"),
+    ] {
+        volume.create_symlink(&path, target)?;
+    }
+    for (path, contents) in [
+        (alloc::format!("{card}/dev"), b"226:0\n".as_slice()),
+        (
+            alloc::format!("{card}/uevent"),
             b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n".as_slice(),
         ),
     ] {
-        let inode = volume.create_file(path, 0o444, false)?;
+        let inode = volume.create_file(&path, 0o444, false)?;
         volume.write_at(inode, 0, contents)?;
     }
+    for (name, value) in [
+        "vendor",
+        "device",
+        "subsystem_vendor",
+        "subsystem_device",
+        "revision",
+    ]
+    .into_iter()
+    .zip(
+        identity
+            .ids
+            .into_iter()
+            .chain([u16::from(identity.revision)]),
+    ) {
+        let inode = volume.create_file(&alloc::format!("{pci}/{name}"), 0o444, false)?;
+        volume.write_at(inode, 0, alloc::format!("{value:#06x}\n").as_bytes())?;
+    }
+    let uevent = volume.create_file(&alloc::format!("{pci}/uevent"), 0o444, false)?;
+    volume.write_at(
+        uevent,
+        0,
+        alloc::format!("PCI_SLOT_NAME={slot}\n").as_bytes(),
+    )?;
     Ok(())
 }
 

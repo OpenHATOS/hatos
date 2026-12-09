@@ -93,7 +93,9 @@ QEMU for the enabled scanout and its dimensions, then presents a two-color
 buffer, writes a new test pattern and presents it using legacy modesetting.
 The host checks the new colors in a QEMU screenshot. The smoke also checks
 that the card can be found through the DRM class and device-number links
-in sysfs. It verifies that duplicated descriptors share DRM master ownership
+in sysfs and can read the PCI identity through the VirtIO device. It
+disables the CRTC and enables it again when setting the guest framebuffer.
+It verifies that duplicated descriptors share DRM master ownership
 and that independent open files cannot claim it at the same time. Seat
 managers can pass the open card to a compositor over a Unix stream socket.
 The experimental

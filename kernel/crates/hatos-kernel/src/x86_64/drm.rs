@@ -198,6 +198,11 @@ impl Card {
             return Err(-errno::EACCES);
         }
         let args = read::<104>(address)?;
+        if [8, 12, 16, 32].map(|offset| u32_at(&args, offset)) == [0, CRTC, 0, 0] {
+            virtio_gpu::disable_scanout().ok_or(-errno::EIO)?;
+            ACTIVE_FB.store(0, Ordering::Relaxed);
+            return Ok(());
+        }
         let (id, buffer) = self.framebuffer.as_ref().ok_or(-errno::ENOENT)?;
         if [8, 12, 16, 20, 24, 32].map(|offset| u32_at(&args, offset)) != [1, CRTC, *id, 0, 0, 1]
             || u32_at(&read::<4>(u64_at(&args, 0))?, 0) != CONNECTOR
@@ -347,9 +352,21 @@ pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i
             }
             fields(
                 &mut args[8..36],
-                &[0, CRTC, ACTIVE_FB.load(Ordering::Relaxed), 0, 0, 0, 1],
+                &[
+                    0,
+                    CRTC,
+                    ACTIVE_FB.load(Ordering::Relaxed),
+                    0,
+                    0,
+                    0,
+                    u32::from(virtio_gpu::scanout_enabled()),
+                ],
             );
-            args[36..].copy_from_slice(&mode());
+            args[36..].copy_from_slice(&if virtio_gpu::scanout_enabled() {
+                mode()
+            } else {
+                [0; 68]
+            });
             write(address, &args)
         }
         0xc068_64a2 => card.present(address),

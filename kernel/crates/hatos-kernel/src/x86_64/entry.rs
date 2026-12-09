@@ -202,7 +202,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
             device.0.enable_memory_dma();
-            virtio_gpu::report_display(&registers);
+            virtio_gpu::report_display(&registers, device.0.identity());
         }
     }
     let active: usize;

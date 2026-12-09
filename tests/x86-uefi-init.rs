@@ -957,13 +957,18 @@ fn test_drm_sysfs() -> bool {
     unsafe {
         let card = open(c"/sys/class/drm/card0/uevent".as_ptr(), 0);
         let alias = open(c"/sys/dev/char/226:0/dev".as_ptr(), 0);
+        let pci = open(c"/sys/dev/char/226:0/device/../vendor".as_ptr(), 0);
         card >= 0
             && alias >= 0
+            && pci >= 0
             && read(card, bytes.as_mut_ptr(), bytes.len()) == 54
             && bytes[..54] == *b"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"
             && read(alias, bytes.as_mut_ptr(), bytes.len()) == 6
             && bytes[..6] == *b"226:0\n"
             && close(card) == 0
+            && read(pci, bytes.as_mut_ptr(), bytes.len()) == 7
+            && bytes[..7] == *b"0x1af4\n"
+            && close(pci) == 0
             && close(alias) == 0
     }
 }
@@ -1001,6 +1006,14 @@ fn test_drm_buffer(fd: i32, ids: &[u32; 3], crtc: &mut [u32; 26]) -> bool {
         }
         let mut fb = [0_u32, 640, 480, 2560, 32, 24, handle];
         if syscall(16, fd, 0xc01c_64ae_u64, fb.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let mut disabled = [0_u32; 26];
+        disabled[3] = ids[0];
+        if syscall(16, fd, 0xc068_64a2_u64, disabled.as_ptr()) != 0
+            || syscall(16, fd, 0xc068_64a1_u64, disabled.as_mut_ptr()) != 0
+            || disabled[8] != 0
+        {
             return false;
         }
         let connector = (&raw const ids[1]) as u64;

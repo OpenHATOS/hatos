@@ -215,6 +215,7 @@ struct Session {
     scanout: usize,
     sequence: u16,
     stalled: bool,
+    enabled: bool,
 }
 
 impl Session {
@@ -270,6 +271,24 @@ impl Session {
         }
     }
 
+    fn set_enabled(&mut self, enabled: bool) -> Option<()> {
+        let width = if enabled {
+            u32::try_from(WIDTH).ok()?
+        } else {
+            0
+        };
+        let height = if enabled {
+            u32::try_from(HEIGHT).ok()?
+        } else {
+            0
+        };
+        let resource = if enabled { RESOURCE } else { 0 };
+        let index = u32::try_from(self.scanout).ok()?;
+        self.submit(0x0103, &[0, 0, width, height, index, resource], OK_NODATA)?;
+        self.enabled = enabled;
+        Some(())
+    }
+
     fn present(&mut self, width: u32, height: u32) -> Option<()> {
         self.submit(0x0105, &[0, 0, width, height, 0, 0, RESOURCE, 0], OK_NODATA)?;
         self.submit(0x0104, &[0, 0, width, height, RESOURCE, 0], OK_NODATA)?;
@@ -283,6 +302,7 @@ fn scanout(registers: &Registers) -> Option<Session> {
         scanout: 0,
         sequence: 0,
         stalled: false,
+        enabled: false,
     };
     let (width, height) = (u32::try_from(WIDTH).ok()?, u32::try_from(HEIGHT).ok()?);
     let response = session.submit(GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO)?;
@@ -320,17 +340,33 @@ fn scanout(registers: &Registers) -> Option<Session> {
     let length = u32::try_from(length).ok()?;
     session.submit(0x0101, &[RESOURCE, 2, width, height], OK_NODATA)?;
     session.submit(0x0106, &[RESOURCE, 1, low, high, length, 0], OK_NODATA)?;
-    session.submit(
-        0x0103,
-        &[0, 0, width, height, u32::try_from(index).ok()?, RESOURCE],
-        OK_NODATA,
-    )?;
     session.scanout = index;
+    session.set_enabled(true)?;
     session.present(width, height)?;
     Some(session)
 }
 
 static mut SESSION: Option<Session> = None;
+static mut PCI_IDENTITY: Option<super::pci::Identity> = None;
+
+pub(super) fn pci_identity() -> Option<&'static super::pci::Identity> {
+    // SAFETY: Boot installs immutable metadata before entering userspace.
+    unsafe { (&*core::ptr::addr_of!(PCI_IDENTITY)).as_ref() }
+}
+
+pub(super) fn disable_scanout() -> Option<()> {
+    // SAFETY: The single CPU dispatches DRM ioctls serially.
+    unsafe { (&mut *addr_of_mut!(SESSION)).as_mut()?.set_enabled(false) }
+}
+
+pub(super) fn scanout_enabled() -> bool {
+    // SAFETY: No other CPU or interrupt handler uses this session.
+    unsafe {
+        (&*core::ptr::addr_of!(SESSION))
+            .as_ref()
+            .is_some_and(|session| session.enabled)
+    }
+}
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -347,6 +383,9 @@ pub(super) fn display_buffer(buffer: &super::drm::Buffer) -> Option<()> {
             addr_of_mut!(PIXELS).cast::<u8>(),
             size_of::<[u32; WIDTH * HEIGHT]>(),
         );
+        if !session.enabled {
+            session.set_enabled(true)?;
+        }
         session.present(u32::try_from(WIDTH).ok()?, u32::try_from(HEIGHT).ok()?)
     }
 }
@@ -363,10 +402,13 @@ pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-pub(super) fn report_display(registers: &Registers) {
+pub(super) fn report_display(registers: &Registers, identity: super::pci::Identity) {
     if let Some(session) = scanout(registers) {
         // SAFETY: Boot installs the session once, before running userspace.
-        unsafe { addr_of_mut!(SESSION).write(Some(session)) };
+        unsafe {
+            addr_of_mut!(SESSION).write(Some(session));
+            addr_of_mut!(PCI_IDENTITY).write(Some(identity));
+        }
         ACTIVE.store(true, Ordering::Relaxed);
         super::serial("HATOS x86 VirtIO GPU test scanout presented\r\n");
         return;

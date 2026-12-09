@@ -25,7 +25,25 @@ pub(super) struct Function {
     function: u8,
 }
 
+pub(super) struct Identity {
+    pub(super) device: u8,
+    pub(super) function: u8,
+    pub(super) ids: [u16; 4],
+    pub(super) revision: u8,
+}
+
 impl Function {
+    pub(super) fn identity(&self) -> Identity {
+        let [v0, v1, d0, d1] = self.read(0).to_le_bytes();
+        let [s0, s1, t0, t1] = self.read(0x2c).to_le_bytes();
+        Identity {
+            device: self.device,
+            function: self.function,
+            ids: [[v0, v1], [d0, d1], [s0, s1], [t0, t1]].map(u16::from_le_bytes),
+            revision: self.read(8).to_le_bytes()[0],
+        }
+    }
+
     fn read(&self, offset: u8) -> u32 {
         let address = 0x8000_0000
             | (u32::from(self.device) << 11)
