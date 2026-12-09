@@ -610,11 +610,12 @@ impl FdTable {
 
     /// Reserve an open descriptor before performing filesystem side effects, respecting `RLIMIT_NOFILE`.
     pub fn reserve_open(&mut self) -> Option<i32> {
+        let max_hard = i32::try_from(kernel_core::resource::DEFAULT_NOFILE_HARD).unwrap_or(4096);
         let limit = i32::try_from(
             crate::sched::current_rlimit(kernel_core::abi::rlimit::RLIMIT_NOFILE).rlim_cur,
         )
-        .unwrap_or(1024)
-        .min(1024);
+        .unwrap_or(max_hard)
+        .min(max_hard);
         let fd =
             (0..limit).find(|fd| !self.entries.contains_key(fd) && !self.reserved.contains(fd))?;
         self.reserved.insert(fd);
@@ -651,16 +652,6 @@ impl FdTable {
             fd = fd.checked_add(1)?;
         }
         None
-    }
-
-    /// Allocate the lowest unused descriptor >= `min_fd`.
-    pub fn insert_from(&mut self, min_fd: i32, file: Arc<OpenFile>, cloexec: bool) -> i32 {
-        let mut fd = min_fd.max(0);
-        while self.entries.contains_key(&fd) || self.reserved.contains(&fd) {
-            fd += 1;
-        }
-        self.entries.insert(fd, FdEntry { file, cloexec });
-        fd
     }
 
     /// Install `file` at exact descriptor `fd`, returning any previous descriptor there.
