@@ -102,9 +102,16 @@ extern "C" fn main(
         return 5;
     }
     let length = unsafe { read(fd, cmdline.as_mut_ptr(), cmdline.len()) };
-    if length != 28
-        || &cmdline[..28] != b"hatos.target=console.target\n"
-        || unsafe { close(fd) } != 0
+    let command = usize::try_from(length)
+        .ok()
+        .and_then(|len| cmdline.get(..len));
+    if !matches!(
+        command,
+        Some(
+            b"hatos.target=console.target\n"
+                | b"hatos.target=console.target hatos.virtio-gpu-probe=1\n"
+        )
+    ) || unsafe { close(fd) } != 0
     {
         return 6;
     }

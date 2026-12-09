@@ -64,6 +64,11 @@ def main():
             + f"file /exec-child {init.relative_to(ROOT)} 755 0 0\n"
             + "slink /init-link /init 777 0 0\n"
         )
+        if virtio_gpu:
+            cmdline = work / "cmdline"
+            cmdline.write_text("hatos.target=console.target hatos.virtio-gpu-probe=1\n")
+            with manifest.open("a") as entries:
+                entries.write(f"file /etc/hatos/x86-cmdline {cmdline.relative_to(ROOT)} 644 0 0\n")
         run("python3", "scripts/pack-initramfs.py", manifest, archive)
         target = work / "target"
         env = os.environ | {
@@ -119,7 +124,7 @@ def main():
                                 {"type": "rel", "data": {"axis": "x", "value": 19}},
                             ])
                             pointer_sent = True
-                        if ((not virtio_gpu or "PCI: VirtIO GPU transport" in log)
+                        if ((not virtio_gpu or "VirtIO GPU display info scanouts=" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

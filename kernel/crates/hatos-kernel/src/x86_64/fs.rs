@@ -228,7 +228,7 @@ unsafe impl Sync for Root {}
 
 static ROOT: Root = Root(UnsafeCell::new(None));
 
-fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
+pub(super) fn boot_cmdline(root: &MemFs) -> Result<Vec<u8>, i64> {
     let inode = match root.lookup_nofollow("/etc/hatos/x86-cmdline") {
         Ok(inode) => inode,
         Err(error) if error == -errno::ENOENT => {

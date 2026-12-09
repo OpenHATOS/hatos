@@ -1,4 +1,4 @@
-//! Read-only PCI configuration discovery on the x86 QEMU machine.
+//! PCI configuration discovery on the x86 QEMU machine.
 #![expect(unsafe_code, reason = "x86 PCI configuration address and data ports")]
 
 use core::arch::asm;
@@ -8,19 +8,19 @@ const CONFIG_DATA: u16 = 0xcfc;
 const VIRTIO_GPU: u32 = 0x1050_1af4;
 
 #[derive(Clone, Copy)]
-struct Region {
-    base: u64,
-    length: u32,
+pub(super) struct Region {
+    pub(super) base: u64,
+    pub(super) length: u32,
 }
 
-struct GpuTransport {
-    common: Region,
-    notify: Region,
-    device: Region,
-    notify_multiplier: u32,
+pub(super) struct GpuTransport {
+    pub(super) common: Region,
+    pub(super) notify: Region,
+    pub(super) device: Region,
+    pub(super) notify_multiplier: u32,
 }
 
-struct Function {
+pub(super) struct Function {
     device: u8,
     function: u8,
 }
@@ -39,6 +39,19 @@ impl Function {
             asm!("in eax, dx", in("dx") CONFIG_DATA, out("eax") value, options(nomem, nostack, preserves_flags));
         }
         value
+    }
+
+    pub(super) fn enable_memory_dma(&self) {
+        let selector =
+            0x8000_0004 | (u32::from(self.device) << 11) | (u32::from(self.function) << 8);
+        let [a, b, ..] = self.read(4).to_le_bytes();
+        let command = u16::from_le_bytes([a, b]) | 6;
+        // SAFETY: This is the selected VirtIO GPU. A word write preserves
+        // the adjacent PCI status register and its write-one-to-clear bits.
+        unsafe {
+            asm!("out dx, eax", in("dx") CONFIG_ADDRESS, in("eax") selector, options(nomem, nostack, preserves_flags));
+            asm!("out dx, ax", in("dx") CONFIG_DATA, in("ax") command, options(nomem, nostack, preserves_flags));
+        }
     }
 
     fn memory_bar(&self, bar: u8) -> Option<u64> {
@@ -104,7 +117,7 @@ impl Function {
     }
 }
 
-pub(super) fn report_virtio_gpu() {
+pub(super) fn find_virtio_gpu() -> Option<(Function, GpuTransport)> {
     for device in 0..32 {
         let first = Function {
             device,
@@ -139,6 +152,8 @@ pub(super) fn report_virtio_gpu() {
             super::serial(" device config=");
             super::serial_hex(transport.device.base);
             super::serial("\r\n");
+            return Some((slot, transport));
         }
     }
+    None
 }

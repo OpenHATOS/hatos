@@ -65,6 +65,8 @@ static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::U
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 #[path = "user.rs"]
 mod user;
+#[path = "virtio_gpu.rs"]
+mod virtio_gpu;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -139,7 +141,7 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             // SAFETY: Firmware reserved this page range. Interrupts are masked
             // and the same range stays accessible in the kernel's identity map.
             unsafe { heap::init(heap_address as *mut u8) };
-            pci::report_virtio_gpu();
+
             ps2::init();
             enter_kernel(framebuffer);
         }
@@ -169,7 +171,8 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         fail("requires OVMF four-level paging and a low-memory image and stack");
     }
 
-    let program = load_init(framebuffer);
+    let transport = pci::find_virtio_gpu();
+    let (program, probe_gpu) = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
     // EFI image. The four page directories cover the first 4 GiB with 2 MiB
@@ -187,7 +190,18 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         }
         user::enable_nx();
         user::map(root);
+        let probe = if probe_gpu {
+            transport
+                .as_ref()
+                .and_then(|(_, transport)| virtio_gpu::map(root, transport))
+        } else {
+            None
+        };
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        if let Some((device, registers)) = transport.as_ref().zip(probe) {
+            device.0.enable_memory_dma();
+            virtio_gpu::report_display(&registers);
+        }
     }
     let active: usize;
     // SAFETY: Reading CR3 at CPL0 leaves the page tables unchanged.
@@ -201,7 +215,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     user::enter(program)
 }
 
-fn load_init(framebuffer: Option<gop::Framebuffer>) -> user::Entry {
+fn load_init(framebuffer: Option<gop::Framebuffer>) -> (user::Entry, bool) {
     let (root, entries) = kernel_core::cpio::prepare_embedded_boot_archive(INITRAMFS)
         .unwrap_or_else(|_| fail("invalid executable initramfs"));
     let init = root
@@ -220,8 +234,12 @@ fn load_init(framebuffer: Option<gop::Framebuffer>) -> user::Entry {
     serial_hex(entries as u64);
     serial("\r\n");
     let program = user::load(&elf);
+    let probe = fs::boot_cmdline(&root).is_ok_and(|line| {
+        line.split(u8::is_ascii_whitespace)
+            .any(|arg| arg == b"hatos.virtio-gpu-probe=1")
+    });
     fs::init(root, framebuffer);
-    program
+    (program, probe)
 }
 
 unsafe fn outb(port: u16, value: u8) {
