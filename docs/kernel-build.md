@@ -89,7 +89,9 @@ Use position-independent x86 guest executables for this layout.
 The x86 VM provides one virtual terminal. Login services can query VT 1
 and request automatic activation through `/dev/tty0` or `/dev/tty1`.
 A session leader can claim the console with `TIOCSCTTY`. The kernel
-releases the claim when that leader exits.
+releases the claim when that leader exits. A worker can request
+a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
+a syscall boundary and reports signal termination through wait4.
 
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a

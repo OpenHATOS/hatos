@@ -252,7 +252,7 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() || !test_account_switch() {
+    if !test_credentials() || !test_account_switch() || !test_parent_death() {
         return 38;
     }
     let message =
@@ -2027,6 +2027,35 @@ fn test_credentials() -> bool {
             && *__errno_location() == 14
             && syscall(115, -1_i32, 0_u64) == -1
             && *__errno_location() == 22
+    }
+}
+
+fn test_parent_death() -> bool {
+    // SAFETY: The wait and prctl output pointers each point to a writable i32.
+    unsafe {
+        let parent = syscall(57);
+        if parent == 0 {
+            let child = syscall(57);
+            if child == 0 {
+                let mut signal = 0_i32;
+                if syscall(157, 1_i32, 15_i32) != 0
+                    || syscall(157, 2_i32, &raw mut signal) != 0
+                    || signal != 15
+                {
+                    syscall(231, 1_i32);
+                }
+                syscall(24);
+                syscall(231, 2_i32);
+            }
+            syscall(24);
+            syscall(231, i32::from(child < 0));
+        }
+        let mut status = -1_i32;
+        parent > 0
+            && syscall(61, parent, &raw mut status, 0_i32, 0_u64) == parent
+            && status == 0
+            && syscall(61, -1_i32, &raw mut status, 0_i32, 0_u64) > 0
+            && status == 15
     }
 }
 

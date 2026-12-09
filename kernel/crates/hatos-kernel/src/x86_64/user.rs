@@ -379,6 +379,8 @@ struct Identity {
     parent: i32,
     group: i32,
     session: i32,
+    parent_death_signal: u8,
+    pending_parent_signal: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -420,6 +422,8 @@ static mut ACTIVE: Identity = Identity {
     parent: 0,
     group: 1,
     session: 1,
+    parent_death_signal: 0,
+    pending_parent_signal: 0,
 };
 static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
@@ -772,6 +776,8 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
         context.id.pid = pid;
+        context.id.parent_death_signal = 0;
+        context.id.pending_parent_signal = 0;
         context.id.tgid = pid;
         context.id.parent = ACTIVE.tgid;
         context.clear_child_tid = 0;
@@ -813,6 +819,8 @@ fn clone_thread(frame: &SyscallFrame) -> Result<i64, i64> {
         runnable.try_reserve(1).map_err(|_| -errno::ENOMEM)?;
         let mut context = save_context(frame, 0);
         context.id.pid = tid;
+        context.id.parent_death_signal = 0;
+        context.id.pending_parent_signal = 0;
         context.frame.stack = stack;
         context.fs_base = tls;
         context.clear_child_tid = child_tid;
@@ -861,6 +869,8 @@ fn clone_child(frame: &mut SyscallFrame) -> i64 {
             pid: NEXT_PID,
             tgid: NEXT_PID,
             parent: previous.tgid,
+            parent_death_signal: 0,
+            pending_parent_signal: 0,
             ..previous
         };
         NEXT_PID = next;
@@ -1007,7 +1017,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
 }
 
-fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
+fn exit_child(frame: &mut SyscallFrame, status: i32) -> Option<i64> {
     if current_pid() == 1 {
         return None;
     }
@@ -1020,6 +1030,7 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
         for task in &mut *addr_of_mut!(RUNNABLE) {
             if task.context.id.parent == exiting {
                 task.context.id.parent = 1;
+                task.context.id.pending_parent_signal = task.context.id.parent_death_signal;
             }
         }
         let exited = &mut *addr_of_mut!(EXITED_CHILDREN);
@@ -1037,7 +1048,7 @@ fn exit_child(frame: &mut SyscallFrame, status: u64) -> Option<i64> {
                 pid: ACTIVE.tgid,
                 ..ACTIVE
             },
-            status: i32::from(status.to_le_bytes()[0]) << 8,
+            status,
         });
         if let Some(parent) = (*addr_of_mut!(VFORK_PARENT)).take() {
             super::fs::switch_task(ACTIVE.tgid, parent.id.tgid, true);
@@ -2248,6 +2259,46 @@ fn credentials_query(number: u64, [first, second, third, ..]: [u64; 6]) -> Resul
     Ok(0)
 }
 
+fn parent_death_prctl([option, value, ..]: [u64; 6]) -> Result<i64, i64> {
+    match option {
+        1 => {
+            let signal = pid_arg(value);
+            if !(0..=64).contains(&signal) {
+                return Err(-errno::EINVAL);
+            }
+            if !matches!(signal, 0 | 9 | 15) {
+                return Err(-errno::EOPNOTSUPP);
+            }
+            // SAFETY: The dispatcher exclusively owns active task state.
+            unsafe { ACTIVE.parent_death_signal = u8::try_from(signal).unwrap() };
+        }
+        2 => {
+            let output = user_buffer(value, 4, true).ok_or(-errno::EFAULT)?;
+            // SAFETY: The active identity is owned by this dispatcher, and the buffer was checked.
+            unsafe {
+                output
+                    .cast::<i32>()
+                    .write_unaligned(i32::from(ACTIVE.parent_death_signal));
+            };
+        }
+        _ => return Err(-errno::ENOSYS),
+    }
+    Ok(0)
+}
+
+fn install_credentials(cred: &kernel_core::cred::Credentials) {
+    // SAFETY: Only the synchronous dispatcher changes task credentials.
+    unsafe {
+        let old = ACTIVE.credentials;
+        if (old.euid, old.egid, old.fsuid, old.fsgid)
+            != (cred.euid, cred.egid, cred.fsuid, cred.fsgid)
+        {
+            ACTIVE.parent_death_signal = 0;
+        }
+        ACTIVE.credentials = *cred;
+    }
+}
+
 fn credentials_update(number: u64, [first, second, third, ..]: [u64; 6]) -> Result<i64, i64> {
     use kernel_core::cred::NGROUPS_MAX;
 
@@ -2278,14 +2329,12 @@ fn credentials_update(number: u64, [first, second, third, ..]: [u64; 6]) -> Resu
             } else {
                 cred.setfsgid(id)
             };
-            // SAFETY: The dispatcher owns the current task identity.
-            unsafe { ACTIVE.credentials = cred };
+            install_credentials(&cred);
             return Ok(i64::from(previous));
         }
         _ => return Err(-errno::ENOSYS),
     }
-    // SAFETY: The dispatcher owns the current task identity.
-    unsafe { ACTIVE.credentials = cred };
+    install_credentials(&cred);
     Ok(0)
 }
 
@@ -2982,6 +3031,11 @@ fn leave_thread(frame: &mut SyscallFrame, group_exit: bool) -> Option<i64> {
 }
 
 fn exit_task(frame: &mut SyscallFrame, status: u64, group_exit: bool) -> i64 {
+    let wait_status = i32::from(status.to_le_bytes()[0]) << 8;
+    finish_task(frame, wait_status, group_exit, status)
+}
+
+fn finish_task(frame: &mut SyscallFrame, wait_status: i32, group_exit: bool, status: u64) -> i64 {
     // SAFETY: The active task owns the pointer, which is checked again at exit.
     let clear_address = unsafe { CLEAR_CHILD_TID };
     if let Some(tid) = user_buffer(clear_address, 4, true) {
@@ -2992,7 +3046,7 @@ fn exit_task(frame: &mut SyscallFrame, status: u64, group_exit: bool) -> i64 {
     if let Some(result) = leave_thread(frame, group_exit) {
         return result;
     }
-    if let Some(result) = exit_child(frame, status) {
+    if let Some(result) = exit_child(frame, wait_status) {
         return result;
     }
     serial("HATOS x86 kernel: /init exit=");
@@ -3107,6 +3161,20 @@ fn openat([directory, address, flags, mode, ..]: [u64; 6]) -> Result<i64, i64> {
 extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i64 {
     // SAFETY: The entry shim saved a complete, aligned frame on the kernel stack.
     let frame = unsafe { &mut *frame };
+    let mut result = dispatch(frame, number);
+    loop {
+        // SAFETY: The syscall dispatcher exclusively owns this signal state.
+        let (pending, mask) = unsafe { (ACTIVE.pending_parent_signal, SIGNAL_MASK) };
+        if pending == 0 || (pending != 9 && mask & (1_u64 << (pending - 1)) != 0) {
+            return result;
+        }
+        // SAFETY: The active task cannot resume after delivery of a fatal signal.
+        unsafe { ACTIVE.pending_parent_signal = 0 };
+        result = finish_task(frame, i32::from(pending), true, u64::from(pending));
+    }
+}
+
+fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
     match number {
         0 | 1 | 17 | 18 | 77 => file_io(number, &args),
@@ -3217,6 +3285,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
             .map(|()| 0)
         }),
         // Resident RAM backing and the absence of swap keep all user pages locked.
+        157 => parent_death_prctl(args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),
         152 => Ok(0),
