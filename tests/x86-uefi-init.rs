@@ -1888,9 +1888,20 @@ fn test_keyboard_device() -> bool {
     let marker = b"HATOS PS/2 fixture waiting\n";
     // SAFETY: Paths are static C strings and the buffer holds a complete event.
     unsafe {
-        let keyboard = open(c"/dev/input/event0".as_ptr(), 0x800);
+        let keyboard = open(c"/dev/input/event0".as_ptr(), 0x802);
+        let sysfs = open(c"/sys/dev/char/13:64/dev".as_ptr(), 0);
+        let mut identity = [0_u16; 4];
+        let mut key_bits = [0_u8; 16];
         let clock = 1_i32;
         if keyboard < 0
+            || sysfs < 0
+            || read(sysfs, event.as_mut_ptr(), 6) != 6
+            || &event[..6] != b"13:64\n"
+            || close(sysfs) != 0
+            || syscall(16, keyboard, 0x8008_4502_u64, identity.as_mut_ptr()) != 0
+            || identity != [0x11, 1, 1, 1]
+            || syscall(16, keyboard, 0x8010_4521_u64, key_bits.as_mut_ptr()) != 16
+            || key_bits[3] & (1 << 6) == 0
             || ioctl(keyboard, 0x4004_45a0, &raw const clock) != 0
             || read(keyboard, event.as_mut_ptr(), event.len()) != -1
             || *__errno_location() != 11

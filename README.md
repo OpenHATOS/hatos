@@ -199,6 +199,11 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
+The x86 PS/2 keyboard and pointer expose evdev identity and capability
+queries, sysfs input class links, and device-number links. Seat managers
+can open the input devices read/write and pass their descriptors over Unix
+stream sockets.
+
 The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
 presents a guest-written framebuffer using legacy modesetting. The card
 reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers

@@ -1960,6 +1960,55 @@ fn positioned_io(number: u64, args: &[u64; 6]) -> Result<i64, i64> {
     })
 }
 
+fn input_ioctl(fd: u64, request: u32, address: u64) -> Result<i64, i64> {
+    let input = super::fs::input_device(fd)?;
+    let code = request & 0xff;
+    let len = ((request >> 16) & 0x3fff) as usize;
+    if request >> 30 != 2 || !matches!(code, 1 | 2 | 6..=9 | 0x18..=0x1b | 0x20..=0x3f) {
+        return Err(-errno::ENOTTY);
+    }
+    if (code == 1 && len != 4) || (code == 2 && len != 8) {
+        return Err(-errno::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    let ptr = user_buffer(address, len, true).ok_or(-errno::EFAULT)?;
+    // SAFETY: The kernel validated the writable userspace range above.
+    let output = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+    match code {
+        1 => output.copy_from_slice(&0x0001_0001_u32.to_le_bytes()),
+        2 => {
+            for (slot, value) in output.as_chunks_mut::<2>().0.iter_mut().zip(input.id()) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        6 | 7 => {
+            let value = if code == 6 {
+                input.name()
+            } else {
+                input.physical_path()
+            };
+            let copied = len.min(value.len());
+            output[..copied].copy_from_slice(&value.as_bytes()[..copied]);
+            if copied < len {
+                output[copied] = 0;
+            }
+            return Ok(i64::try_from(len.min(value.len() + 1)).unwrap());
+        }
+        8 => return Err(-errno::ENOENT),
+        9 => input.properties(output),
+        0x18 => input.pressed(output),
+        0x19..=0x1b => output.fill(0),
+        _ => input.capabilities(u16::try_from(code - 0x20).unwrap(), output),
+    }
+    Ok(if code > 2 {
+        i64::try_from(len).unwrap()
+    } else {
+        0
+    })
+}
+
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
@@ -1980,6 +2029,9 @@ fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
             };
             // SAFETY: The validated buffer holds the evdev clock ID.
             super::fs::input_clock(fd, unsafe { input.cast::<i32>().read_unaligned() })
+        }
+        _ if (request >> 8) & 0xff == 0x45 => {
+            input_ioctl(fd, request, address).unwrap_or_else(|error| error)
         }
         0x4600 | 0x4602 => {
             framebuffer_ioctl(fd, request, address).map_or_else(|error| error, |()| 0)

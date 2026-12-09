@@ -93,7 +93,7 @@ enum File {
         timer: super::notify::Timer,
         flags: u32,
     },
-    Input(super::ps2::Input),
+    Input(super::ps2::Input, u32),
     Console {
         access: u32,
         rdev: u64,
@@ -144,23 +144,94 @@ enum File {
     },
 }
 
-fn populate_input_names(volume: &mut MemFs) -> Result<(), i64> {
-    for (input, path, label) in [
-        (
-            super::ps2::Input::Keyboard,
-            "/class/input/event0/device",
-            b"HATOS PS/2 Keyboard\n".as_slice(),
-        ),
-        (
-            super::ps2::Input::Pointer,
-            "/class/input/event1/device",
-            b"HATOS PS/2 Mouse\n".as_slice(),
-        ),
-    ] {
-        if input.enabled() {
-            volume.mkdir_all(path, 0o755)?;
-            let name = volume.create_file(&alloc::format!("{path}/name"), 0o444, false)?;
-            volume.write_at(name, 0, label)?;
+fn populate_input_sysfs(volume: &mut MemFs) -> Result<(), i64> {
+    use alloc::format;
+    use core::fmt::Write;
+
+    volume.mkdir_all("/class/input", 0o755)?;
+    volume.mkdir_all("/dev/char", 0o755)?;
+    for input in [super::ps2::Input::Keyboard, super::ps2::Input::Pointer] {
+        if !input.enabled() {
+            continue;
+        }
+        let minor = input.minor();
+        let index = minor - 64;
+        let parent = format!("/devices/platform/i8042/serio{index}/input/input{index}");
+        let event = format!("{parent}/event{index}");
+        volume.mkdir_all(&event, 0o755)?;
+        volume.mkdir_all(&format!("{parent}/capabilities"), 0o755)?;
+        volume.create_symlink(
+            &format!("/class/input/input{index}"),
+            &format!("../..{parent}"),
+        )?;
+        for path in [
+            format!("/class/input/event{index}"),
+            format!("/dev/char/13:{minor}"),
+        ] {
+            volume.create_symlink(&path, &format!("../..{event}"))?;
+        }
+        volume.create_symlink(&format!("{event}/device"), "..")?;
+        volume.create_symlink(
+            &format!("{parent}/subsystem"),
+            "../../../../../../class/input",
+        )?;
+        volume.create_symlink(
+            &format!("{event}/subsystem"),
+            "../../../../../../../class/input",
+        )?;
+        let [bus, vendor, product, version] = input.id();
+        for (path, data) in [
+            (format!("{parent}/name"), format!("{}\n", input.name())),
+            (
+                format!("{parent}/phys"),
+                format!("{}\n", input.physical_path()),
+            ),
+            (
+                format!("{parent}/uevent"),
+                format!(
+                    "PRODUCT={bus:x}/{vendor:x}/{product:x}/{version:x}\nNAME=\"{}\"\n",
+                    input.name()
+                ),
+            ),
+            (format!("{event}/dev"), format!("13:{minor}\n")),
+            (
+                format!("{event}/uevent"),
+                format!("MAJOR=13\nMINOR={minor}\nDEVNAME=input/event{index}\n"),
+            ),
+        ] {
+            let inode = volume.create_file(&path, 0o444, false)?;
+            volume.write_at(inode, 0, data.as_bytes())?;
+        }
+        for (name, kind) in [
+            ("capabilities/ev", Some(0)),
+            ("capabilities/key", Some(1)),
+            ("capabilities/rel", Some(2)),
+            ("capabilities/abs", Some(3)),
+            ("properties", None),
+        ] {
+            let mut words = [0_u8; 40];
+            if let Some(kind) = kind {
+                input.capabilities(kind, &mut words);
+            } else {
+                input.properties(&mut words);
+            }
+            let mut data = alloc::string::String::new();
+            for word in words
+                .rchunks_exact(8)
+                .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+                .skip_while(|&word| word == 0)
+            {
+                if !data.is_empty() {
+                    data.push(' ');
+                }
+                write!(data, "{word:x}").unwrap();
+            }
+            if data.is_empty() {
+                data.push('0');
+            }
+            data.push('\n');
+            let inode = volume.create_file(&format!("{parent}/{name}"), 0o444, false)?;
+            volume.write_at(inode, 0, data.as_bytes())?;
         }
     }
     Ok(())
@@ -229,18 +300,17 @@ fn populate_drm_sysfs(volume: &mut MemFs) -> Result<(), i64> {
     Ok(())
 }
 
-fn input_minor(input: super::ps2::Input) -> u64 {
-    match input {
-        super::ps2::Input::Keyboard => 64,
-        super::ps2::Input::Pointer => 65,
-    }
-}
-
-fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
+fn console_device(rdev: u64, flags: u32) -> Result<File, i64> {
+    let access = flags & open_flags::O_ACCMODE;
+    let flags = access | (flags & open_flags::O_NONBLOCK);
     match rdev {
         0x0401 | 0x0440 | 0x0501 => Ok(File::Console { access, rdev }),
-        0x0d40 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Keyboard)),
-        0x0d41 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Pointer)),
+        0x0d40 if matches!(access, open_flags::O_RDONLY | open_flags::O_RDWR) => {
+            Ok(File::Input(super::ps2::Input::Keyboard, flags))
+        }
+        0x0d41 if matches!(access, open_flags::O_RDONLY | open_flags::O_RDWR) => {
+            Ok(File::Input(super::ps2::Input::Pointer, flags))
+        }
         0x0d40 | 0x0d41 => Err(-errno::EACCES),
         super::drm::CARD_RDEV if super::virtio_gpu::active() => {
             Ok(File::DrmCard(super::drm::Card::new(access)))
@@ -509,10 +579,10 @@ impl Namespace {
                 st_rdev: (1 << 8) | 3,
                 ..Stat::default()
             }),
-            File::Input(input) => Ok(Stat {
-                st_mode: file_mode::S_IFCHR | 0o440,
+            File::Input(input, _) => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o660,
                 st_nlink: 1,
-                st_rdev: (13 << 8) | input_minor(*input),
+                st_rdev: (13 << 8) | u64::from(input.minor()),
                 ..Stat::default()
             }),
             File::UeventMonitor { .. } => Ok(Stat {
@@ -604,7 +674,7 @@ impl Namespace {
                 // directories without claiming any devices.
                 volume.mkdir_all("/class/block", 0o755)?;
                 volume.mkdir_all("/class/net", 0o755)?;
-                populate_input_names(&mut volume)?;
+                populate_input_sysfs(&mut volume)?;
                 if super::virtio_gpu::active() {
                     populate_drm_sysfs(&mut volume)?;
                 }
@@ -621,12 +691,7 @@ impl Namespace {
                 ] {
                     if input.enabled() {
                         volume.mkdir_all("/input", 0o755)?;
-                        volume.create_char_dev(
-                            path,
-                            0o440,
-                            13,
-                            u32::try_from(input_minor(input)).unwrap_or(0),
-                        )?;
+                        volume.create_char_dev(path, 0o660, 13, input.minor())?;
                     }
                 }
                 if super::virtio_gpu::active() {
@@ -1027,7 +1092,7 @@ impl Namespace {
                 self.open_master(access, stat)?
             }
             NodeKind::Device if fstype == "devtmpfs" => {
-                console_device(volume.stat(inode)?.st_rdev, access)?
+                console_device(volume.stat(inode)?.st_rdev, flags)?
             }
             NodeKind::Device if fstype == "devpts" => {
                 let path = volume.node_path(inode)?;
@@ -1131,7 +1196,7 @@ impl Namespace {
                     Ok(count)
                 }
             }
-            File::Input(input) => super::ps2::read(*input, output),
+            File::Input(input, _) => super::ps2::read(*input, output),
             File::Timer { timer, .. } => timer.read(output),
             File::Inotify(watches, _) => watches.read(output),
             File::DrmCard(card) => card.read_events(output),
@@ -1255,6 +1320,7 @@ impl Namespace {
                     File::Regular { .. }
                         | File::Null { .. }
                         | File::DrmCard(_)
+                        | File::Input(..)
                         | File::DmaBuf { .. }
                         | File::Memfd(_)
                 )
@@ -1719,7 +1785,7 @@ pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
 fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
     use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
     let ready = match file {
-        File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
+        File::Input(input, _) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
         File::DrmCard(card) => i16::from(card.events_ready()) * POLLIN,
@@ -2266,9 +2332,16 @@ pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebu
     })
 }
 
+pub(super) fn input_device(fd: u64) -> Result<super::ps2::Input, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Input(input, _) => Ok(*input),
+        _ => Err(-errno::ENOTTY),
+    })
+}
+
 pub(super) fn input_clock(fd: u64, clock: i32) -> i64 {
     with_root(|ns| {
-        if !matches!(ns.file(fd)?, File::Input(_)) {
+        if !matches!(ns.file(fd)?, File::Input(..)) {
             return Err(-errno::ENOTTY);
         }
         if clock != 1 {
@@ -2639,7 +2712,9 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             }
             File::Timer { flags, .. } | File::Inotify(_, flags) => (flags, open_flags::O_RDONLY),
             File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
-            File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
+            File::Stream { flags, .. } | File::Regular { flags, .. } | File::Input(_, flags) => {
+                (flags, 0)
+            }
             File::Memfd(file) => match command {
                 1033 => return file.add_seals(flags).map(|()| 0),
                 1034 => return Ok(i64::from(file.seals())),

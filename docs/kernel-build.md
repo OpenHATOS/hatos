@@ -86,6 +86,11 @@ window for the executable, anonymous memory, heap, and stack. The first
 512 MiB heap in the low 4 GiB for process images and other kernel allocations.
 The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
+The x86 PS/2 keyboard and pointer expose evdev identity and capability
+queries, sysfs input class links, and device-number links. Seat managers
+can open the input devices read/write and pass their descriptors over Unix
+stream sockets.
+
 Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
 the VirtIO GPU control queue on the QEMU root bus. The kernel queries
 QEMU for the enabled scanout and its dimensions, then presents a two-color
