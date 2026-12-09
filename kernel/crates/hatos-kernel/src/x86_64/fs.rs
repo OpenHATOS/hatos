@@ -13,6 +13,7 @@ use core::cell::UnsafeCell;
 use kernel_core::{
     abi::{Stat, UCred, epoll, errno, fcntl as fd_cmd, file_mode, mount_flags, open_flags, sock},
     cred::Credentials,
+    lock::{FileKey, LockOwner, LockTable},
     mount::{FsId, FsQuery, Loc, MountFlags, MountSpec, MountTree, NodeKind, VnodeKey, walk},
     pty::{PTY_COUNT_MAX, PtyPair},
     vfs::{DirEntry, MemFs, parse_tmpfs_size},
@@ -74,6 +75,15 @@ struct EpollWatch {
 
 enum File {
     Epoll(VecDeque<EpollWatch>),
+    EventCounter {
+        value: u64,
+        semaphore: bool,
+        flags: u32,
+    },
+    Timer {
+        timer: super::notify::Timer,
+        flags: u32,
+    },
     Input(super::ps2::Input),
     Console {
         access: u32,
@@ -172,6 +182,7 @@ struct Namespace {
     tree: MountTree,
     volumes: BTreeMap<FsId, MemFs>,
     files: BTreeMap<u64, File>,
+    locks: LockTable,
     descriptors: BTreeMap<u64, Descriptor>,
     cwd: Loc,
     cmdline: Vec<u8>,
@@ -243,6 +254,7 @@ pub(super) fn init(root: MemFs, framebuffer: Option<super::gop::Framebuffer>) {
         ROOT.0.get().write(Some(Namespace {
             tree,
             volumes: BTreeMap::from([(RAM_ROOT, root)]),
+            locks: LockTable::new(),
             files: BTreeMap::from([
                 (
                     0,
@@ -392,7 +404,7 @@ impl Namespace {
                 st_rdev: (13 << 8) | input_minor(*input),
                 ..Stat::default()
             }),
-            File::Epoll(_) => Ok(Stat {
+            File::Epoll(_) | File::EventCounter { .. } | File::Timer { .. } => Ok(Stat {
                 st_mode: 0o600,
                 st_nlink: 1,
                 ..Stat::default()
@@ -934,6 +946,19 @@ impl Namespace {
                 }
             }
             File::Input(input) => super::ps2::read(*input, output),
+            File::Timer { timer, .. } => timer.read(output),
+            File::EventCounter {
+                value, semaphore, ..
+            } => {
+                let bytes = output.get_mut(..8).ok_or(-errno::EINVAL)?;
+                if *value == 0 {
+                    return Err(-errno::EAGAIN);
+                }
+                let count = if *semaphore { 1 } else { *value };
+                *value -= count;
+                bytes.copy_from_slice(&count.to_ne_bytes());
+                Ok(8)
+            }
             File::Directory { .. } => Err(-errno::EISDIR),
             File::Datagram(socket) => socket.receive(output).map(|(len, _)| len),
             File::Listener { .. } => Err(-errno::ENOTCONN),
@@ -1096,6 +1121,22 @@ impl Namespace {
 
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
+            let bytes: [u8; 8] = input
+                .get(..8)
+                .ok_or(-errno::EINVAL)?
+                .try_into()
+                .map_err(|_| -errno::EINVAL)?;
+            let count = u64::from_ne_bytes(bytes);
+            if count == u64::MAX {
+                return Err(-errno::EINVAL);
+            }
+            *value = value
+                .checked_add(count)
+                .filter(|next| *next < u64::MAX)
+                .ok_or(-errno::EAGAIN)?;
+            return Ok(8);
+        }
         if let Some(File::Null { access }) = self.files.get(&id) {
             return if *access == open_flags::O_RDONLY {
                 Err(-errno::EBADF)
@@ -1212,6 +1253,7 @@ impl Namespace {
 
     fn release_file(&mut self, id: u64) -> Result<(), i64> {
         let file = self.files.remove(&id).ok_or(-errno::EBADF)?;
+        self.locks.release_owner(LockOwner::Ofd(id));
         for open in self.files.values_mut() {
             if let File::Epoll(watches) = open {
                 watches.retain(|watch| watch.file != id);
@@ -1332,13 +1374,13 @@ pub(super) fn close_on_exec() {
     });
 }
 
-pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
+fn save_child_files(key: i32) -> Result<(), i64> {
     with_root(|ns| {
-        if ns.suspended.contains_key(&parent) {
+        if ns.suspended.contains_key(&key) {
             return Err(-errno::EAGAIN);
         }
         ns.suspended.insert(
-            parent,
+            key,
             SuspendedFiles {
                 descriptors: ns.descriptors.clone(),
                 cwd: ns.cwd.clone(),
@@ -1346,6 +1388,14 @@ pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
         );
         Ok(())
     })
+}
+
+pub(super) fn begin_child(parent: i32) -> Result<(), i64> {
+    save_child_files(parent)
+}
+
+pub(super) fn queue_child(child: i32) -> Result<(), i64> {
+    save_child_files(child)
 }
 
 pub(super) fn switch_task(from: i32, to: i32, exiting: bool) {
@@ -1472,6 +1522,10 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
     use kernel_core::abi::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
     let ready = match file {
         File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
+        File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
+        File::EventCounter { value, .. } => {
+            (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
+        }
         File::Epoll(watches) => {
             i16::from(watches.iter().any(|watch| epoll_ready(ns, watch) != 0)) * POLLIN
         }
@@ -1536,6 +1590,49 @@ fn epoll_ready(ns: &Namespace, watch: &EpollWatch) -> u32 {
     u32::try_from(ready).unwrap_or(0)
 }
 
+pub(super) fn notification_create(number: u64, value: u64, flags: u64) -> Result<i64, i64> {
+    use kernel_core::abi::eventfd::{EFD_CLOEXEC, EFD_NONBLOCK, EFD_SEMAPHORE};
+    let allowed = EFD_CLOEXEC | EFD_NONBLOCK | if number == 290 { EFD_SEMAPHORE } else { 0 };
+    if flags & !allowed != 0 {
+        return Err(-errno::EINVAL);
+    }
+    let status = if flags & EFD_NONBLOCK == 0 {
+        0
+    } else {
+        open_flags::O_NONBLOCK
+    };
+    let file = if number == 290 {
+        File::EventCounter {
+            value: u64::from(u32::try_from(value).map_err(|_| -errno::EINVAL)?),
+            semaphore: flags & EFD_SEMAPHORE != 0,
+            flags: status,
+        }
+    } else {
+        File::Timer {
+            timer: super::notify::Timer::new(value)?,
+            flags: status,
+        }
+    };
+    with_root(|ns| {
+        let fd = ns.allocate_fd(0)?;
+        ns.install(fd, file, flags & EFD_CLOEXEC != 0);
+        i64::try_from(fd).map_err(|_| -errno::EMFILE)
+    })
+}
+
+pub(super) fn timer_spec(fd: u64, request: Option<(u64, [i64; 4])>) -> Result<[i64; 4], i64> {
+    with_root(|ns| {
+        let File::Timer { timer, .. } = ns.file_mut(fd)? else {
+            return Err(-errno::EINVAL);
+        };
+        if let Some((flags, spec)) = request {
+            timer.set(flags, spec)
+        } else {
+            timer.get()
+        }
+    })
+}
+
 pub(super) fn epoll_create(flags: u64) -> i64 {
     if flags & !epoll::EPOLL_CLOEXEC != 0 {
         return -errno::EINVAL;
@@ -1548,8 +1645,43 @@ pub(super) fn epoll_create(flags: u64) -> i64 {
     .unwrap_or_else(|error| error)
 }
 
+const EPOLL_NESTING_LIMIT: usize = 5;
+
+fn epoll_chain_fits(ns: &Namespace, current: u64, added: (u64, u64), depth: usize) -> bool {
+    let Some(File::Epoll(watches)) = ns.files.get(&current) else {
+        return true;
+    };
+    if depth == EPOLL_NESTING_LIMIT {
+        return false;
+    }
+    let next = (current == added.0).then_some(added.1);
+    watches
+        .iter()
+        .map(|watch| watch.file)
+        .chain(next)
+        .all(|child| epoll_chain_fits(ns, child, added, depth + 1))
+}
+
+fn check_epoll_add(ns: &Namespace, epfd: u64, file: u64) -> Result<(), i64> {
+    let parent = ns.descriptors.get(&epfd).ok_or(-errno::EBADF)?.file;
+    if parent == file {
+        return Err(-errno::EINVAL);
+    }
+    if matches!(ns.files.get(&file), Some(File::Epoll(_)))
+        && !ns
+            .files
+            .iter()
+            .filter(|(_, open)| matches!(open, File::Epoll(_)))
+            .all(|(&id, _)| epoll_chain_fits(ns, id, (parent, file), 0))
+    {
+        return Err(-errno::ELOOP);
+    }
+    Ok(())
+}
+
 pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, events: u32, data: u64) -> i64 {
     const SUPPORTED: u32 = epoll::EPOLLIN
+        | epoll::EPOLLPRI
         | epoll::EPOLLOUT
         | epoll::EPOLLERR
         | epoll::EPOLLHUP
@@ -1561,9 +1693,11 @@ pub(super) fn epoll_ctl(epfd: u64, op: u64, fd: u64, events: u32, data: u64) -> 
         }
         let file = ns.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
         match ns.file(fd)? {
-            File::Epoll(_) => return Err(-errno::EINVAL),
             File::Directory { .. } | File::Regular { .. } => return Err(-errno::EPERM),
             _ => {}
+        }
+        if op == epoll::EPOLL_CTL_ADD {
+            check_epoll_add(ns, epfd, file)?;
         }
         let File::Epoll(watches) = ns.file_mut(epfd)? else {
             return Err(-errno::EINVAL);
@@ -1714,6 +1848,37 @@ pub(super) fn write(fd: u64, input: &[u8]) -> i64 {
         |error| error,
         |len| i64::try_from(len).unwrap_or(-errno::EINVAL),
     )
+}
+
+pub(super) fn flock(fd: u64, operation: u32) -> Result<(), i64> {
+    with_root(|ns| {
+        let id = ns.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
+        let File::Regular {
+            filesystem, inode, ..
+        } = ns.file(fd)?
+        else {
+            return Err(-errno::EBADF);
+        };
+        let key = FileKey {
+            dev: u64::from(filesystem.0),
+            ino: *inode,
+        };
+        ns.locks.flock(key, id, operation)
+    })
+}
+
+pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
+    with_root(|ns| {
+        let location = ns.lookup_at(fd, path, false)?;
+        let filesystem = ns.tree.spec(location.mount).ok_or(-errno::ENOENT)?.fs;
+        let VnodeKey::Ino(inode) = location.vnode else {
+            return Err(-errno::EINVAL);
+        };
+        ns.volumes
+            .get(&filesystem)
+            .ok_or(-errno::ENOENT)?
+            .readlink_node(inode)
+    })
 }
 
 pub(super) fn close(fd: u64) -> i64 {
@@ -2040,7 +2205,10 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
         }
         let (status, extra) = match ns.file_mut(fd)? {
             File::Datagram(socket) => (&mut socket.flags, open_flags::O_RDWR),
-            File::Listener { flags, .. } => (flags, open_flags::O_RDWR),
+            File::Listener { flags, .. } | File::EventCounter { flags, .. } => {
+                (flags, open_flags::O_RDWR)
+            }
+            File::Timer { flags, .. } => (flags, open_flags::O_RDONLY),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
             File::Console { access, .. }
             | File::Null { access }

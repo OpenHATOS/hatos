@@ -494,6 +494,7 @@ pub mod epoll {
     pub const EPOLL_CTL_MOD: u64 = 3;
     pub const EPOLL_CLOEXEC: u64 = 0o200_0000;
     pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLPRI: u32 = 0x0000_0002;
     pub const EPOLLOUT: u32 = 0x0000_0004;
     pub const EPOLLERR: u32 = 0x0000_0008;
     pub const EPOLLHUP: u32 = 0x0000_0010;

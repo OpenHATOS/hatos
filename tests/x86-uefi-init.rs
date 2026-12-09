@@ -190,7 +190,7 @@ extern "C" fn main(
     if !test_unix_listener() {
         return 28;
     }
-    if !test_epoll() {
+    if !test_epoll() || !test_notifications() {
         return 29;
     }
     if !test_random() {
@@ -1025,6 +1025,46 @@ fn test_epoll() -> bool {
             && syscall(232, epoll_fd, output.as_mut_ptr(), 1_i32, 0_i32) == 0
             && close(pipe[1]) == 0
             && syscall(3, epoll_fd) == 0
+    }
+}
+
+fn test_notifications() -> bool {
+    let mut event = [0_u8; 12];
+    event[..4].copy_from_slice(&0x4000_001b_u32.to_le_bytes());
+    let mut output = [0_u8; 12];
+    let mut value = [0_u8; 8];
+    let timer_spec = [0_i64, 0, 0, 1_000_000];
+    // SAFETY: The buffers match the x86-64 epoll, counter and timer ABIs.
+    unsafe {
+        let epoll = syscall(291, 0_u64);
+        let outer = syscall(291, 0_u64);
+        let counter = syscall(290, 0_u64, 0x800_u64);
+        let timer = syscall(283, 1_u64, 0x800_u64);
+        if epoll < 0 || outer < 0 || counter < 0 || timer < 0 {
+            return false;
+        }
+        syscall(233, outer, 1_u64, epoll, event.as_ptr()) == 0
+            && syscall(233, epoll, 1_u64, outer, event.as_ptr()) == -1
+            && *__errno_location() == 40
+            && syscall(233, epoll, 1_u64, counter, event.as_ptr()) == 0
+            && syscall(232, epoll, output.as_mut_ptr(), 1_i32, 0_i32) == 0
+            && syscall(1, counter, 7_u64.to_ne_bytes().as_ptr(), 8_usize) == 8
+            && syscall(232, outer, output.as_mut_ptr(), 1_i32, 100_i32) == 1
+            && syscall(232, epoll, output.as_mut_ptr(), 1_i32, 0_i32) == 1
+            && syscall(232, outer, output.as_mut_ptr(), 1_i32, 0_i32) == 0
+            && syscall(0, counter, value.as_mut_ptr(), value.len()) == 8
+            && u64::from_ne_bytes(value) == 7
+            && syscall(0, counter, value.as_mut_ptr(), value.len()) == -1
+            && *__errno_location() == 11
+            && syscall(233, epoll, 1_u64, timer, event.as_ptr()) == 0
+            && syscall(286, timer, 0_u64, timer_spec.as_ptr(), 0_u64) == 0
+            && syscall(232, epoll, output.as_mut_ptr(), 1_i32, 100_i32) == 1
+            && syscall(0, timer, value.as_mut_ptr(), value.len()) == 8
+            && u64::from_ne_bytes(value) == 1
+            && syscall(3, counter) == 0
+            && syscall(3, timer) == 0
+            && syscall(3, epoll) == 0
+            && syscall(3, outer) == 0
     }
 }
 
