@@ -169,9 +169,11 @@ confirmed pair, remove and restore its power. The bootstrap reads the
 consumed trial from the card and selects the last confirmed pair. If it
 cannot start, use the original spare card or reimage with a verified image.
 
-Host tests cover paired staging, interruption during a firmware write and
-full readback of a file-backed card. `just smoke-ab2` checks both logical
-roots and the warm reset decision in QEMU. A full HATOS QEMU guest also
+Host tests cover paired staging and interruption during a firmware write.
+The guarded flash self-test passed in an isolated Linux VM using loop-backed
+cards. It verified full `ab2` readback and rejected a card with a damaged
+extended partition record. `just smoke-ab2` checks both logical roots and
+the warm reset decision in QEMU. A full HATOS QEMU guest also
 staged a signed release to B. Independent card readback matched both signed
 digests and the original hashes of the two confirmed A partitions. The
 guest then armed B. The bootstrap recorded trial consumption before
