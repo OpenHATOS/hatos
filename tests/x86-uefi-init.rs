@@ -1509,7 +1509,44 @@ fn test_memfd() -> bool {
             && syscall(18, fd, b"pool".as_ptr(), 4_usize, 128_u64) == 4
             && syscall(17, fd, received.as_mut_ptr(), 4_usize, 128_u64) == 4
             && received == *b"pool"
+            && syscall(72, fd, 1034_u64) == 1
             && syscall(3, fd) == 0
+            && test_memfd_seals()
+    }
+}
+
+fn test_memfd_seals() -> bool {
+    let mut keymap = [0_u8; 4];
+    // SAFETY: The syscall name is static and pointers denote checked
+    // mappings or stack buffers of the specified sizes.
+    unsafe {
+        let fd = syscall(319, c"keymap".as_ptr(), 3_u64);
+        if fd < 0 || syscall(77, fd, 4096_u64) != 0 {
+            return false;
+        }
+        let writable = mmap(core::ptr::null_mut(), 4096, 3, 1, fd as i32, 0);
+        if writable == usize::MAX as *mut _ {
+            return false;
+        }
+        writable.cast::<[u8; 4]>().write(*b"keys");
+        if syscall(17, fd, keymap.as_mut_ptr(), 4_usize, 0_u64) != 4
+            || keymap != *b"keys"
+            || syscall(72, fd, 1033_u64, 8_u64) != -1
+            || syscall(11, writable, 4096_usize) != 0
+        {
+            return false;
+        }
+        let readonly = mmap(core::ptr::null_mut(), 4096, 1, 1, fd as i32, 0);
+        readonly != usize::MAX as *mut _
+            && syscall(72, fd, 1033_u64, 15_u64) == 0
+            && syscall(72, fd, 1034_u64) == 15
+            && syscall(77, fd, 2048_u64) == -1
+            && syscall(77, fd, 8192_u64) == -1
+            && syscall(18, fd, b"no".as_ptr(), 2_usize, 0_u64) == -1
+            && mmap(core::ptr::null_mut(), 4096, 3, 1, fd as i32, 0) == usize::MAX as *mut _
+            && syscall(3, fd) == 0
+            && readonly.cast::<[u8; 4]>().read_volatile() == *b"keys"
+            && syscall(11, readonly, 4096_usize) == 0
     }
 }
 
@@ -1612,6 +1649,23 @@ fn test_grandchild() -> bool {
 }
 
 fn test_socket_messages() -> bool {
+    // SAFETY: The paths and descriptor name are NUL-terminated, and the
+    // positioned write reads four bytes from static memory.
+    unsafe {
+        let regular = open(c"/exec-child".as_ptr(), 0);
+        if !test_socket_file(regular) {
+            return false;
+        }
+        let anonymous = syscall(319, c"wayland-transfer".as_ptr(), 2_u64) as i32;
+        anonymous >= 0
+            && syscall(1, anonymous, b"\x7fELF".as_ptr(), 4_usize) == 4
+            && syscall(8, anonymous, 0_u64, 0_u64) == 0
+            && syscall(72, anonymous, 1033_u64, 15_u64) == 0
+            && test_socket_file(anonymous)
+    }
+}
+
+fn test_socket_file(fd: i32) -> bool {
     let mut pair = [-1_i32; 2];
     let outgoing = [b"a".as_ptr().addr(), 1, b"b".as_ptr().addr(), 1];
     let mut incoming = [0_u8; 2];
@@ -1619,7 +1673,6 @@ fn test_socket_messages() -> bool {
     let mut received = [0_i32; 6];
     // SAFETY: These arrays match x86-64 msghdr, iovec and ancillary layouts.
     unsafe {
-        let fd = open(c"/exec-child".as_ptr(), 0);
         if fd < 0 || syscall(53, 1_u64, 1_u64, 0_u64, pair.as_mut_ptr()) != 0 {
             return false;
         }

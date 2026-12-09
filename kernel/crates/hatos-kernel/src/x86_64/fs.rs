@@ -102,6 +102,7 @@ enum File {
         access: u32,
     },
     DrmCard(super::drm::Card),
+    Memfd(super::memfd::MemFile),
     DmaBuf {
         buffer: alloc::rc::Rc<super::drm::Buffer>,
         access: u32,
@@ -526,6 +527,13 @@ impl Namespace {
                     ..Stat::default()
                 })
             }
+            File::Memfd(file) => Ok(Stat {
+                st_mode: file_mode::S_IFREG | 0o777,
+                st_nlink: 0,
+                st_ino: file.inode,
+                st_size: i64::try_from(file.length).map_err(|_| -errno::EOVERFLOW)?,
+                ..Stat::default()
+            }),
             File::Regular {
                 filesystem, inode, ..
             } => self.stat_inode(*filesystem, *inode),
@@ -1085,6 +1093,11 @@ impl Namespace {
     fn read(&mut self, fd: u64, output: &mut [u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
         match self.files.get_mut(&id).ok_or(-errno::EBADF)? {
+            File::Memfd(file) => {
+                let count = file.read_at(file.offset, output);
+                file.offset += count;
+                Ok(count)
+            }
             File::Regular {
                 filesystem,
                 inode,
@@ -1243,6 +1256,7 @@ impl Namespace {
                         | File::Null { .. }
                         | File::DrmCard(_)
                         | File::DmaBuf { .. }
+                        | File::Memfd(_)
                 )
             ) {
                 return Err(-errno::EOPNOTSUPP);
@@ -1318,6 +1332,9 @@ impl Namespace {
             }
             super::serial_bytes(input);
             return Ok(input.len());
+        }
+        if let Some(File::Memfd(file)) = self.files.get_mut(&id) {
+            return file.write(input);
         }
         if let Some(File::Regular {
             filesystem,
@@ -1752,6 +1769,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         }
         File::Directory { .. }
         | File::Regular { .. }
+        | File::Memfd(_)
         | File::Null { .. }
         | File::Framebuffer { .. } => POLLIN | POLLOUT,
     };
@@ -1786,22 +1804,27 @@ pub(super) fn memfd_create(flags: u64) -> Result<i64, i64> {
     }
     with_root(|ns| {
         let fd = ns.allocate_fd(0)?;
-        let inode = ns
-            .volumes
-            .get_mut(&RAM_ROOT)
-            .ok_or(-errno::ENOENT)?
-            .create_anonymous_file()?;
         ns.install(
             fd,
-            File::Regular {
-                filesystem: RAM_ROOT,
-                inode,
-                offset: 0,
-                flags: open_flags::O_RDWR,
-            },
+            File::Memfd(super::memfd::MemFile::new(
+                ns.next_file,
+                flags & MFD_ALLOW_SEALING != 0,
+            )),
             flags & MFD_CLOEXEC != 0,
         );
         i64::try_from(fd).map_err(|_| -errno::EMFILE)
+    })
+}
+
+pub(super) fn map_memfd(
+    fd: u64,
+    offset: usize,
+    length: usize,
+    writable: bool,
+) -> Result<Option<alloc::rc::Rc<super::memfd::Lease>>, i64> {
+    with_root(|ns| match ns.file(fd)? {
+        File::Memfd(file) => file.mapping(offset, length, writable).map(Some),
+        _ => Ok(None),
     })
 }
 
@@ -2034,6 +2057,9 @@ pub(super) fn epoll_wait(fd: u64, output: &mut [u8]) -> i64 {
 
 pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
     with_root(|ns| {
+        if let File::Memfd(file) = ns.file(fd)? {
+            return Ok(file.read_at(offset, output));
+        }
         let File::Regular {
             filesystem,
             inode,
@@ -2057,6 +2083,9 @@ pub(super) fn pread(fd: u64, output: &mut [u8], offset: usize) -> i64 {
 
 pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
     with_root(|ns| {
+        if let File::Memfd(file) = ns.file_mut(fd)? {
+            return file.write_at(offset, input);
+        }
         let File::Regular {
             filesystem,
             inode,
@@ -2088,6 +2117,9 @@ pub(super) fn pwrite(fd: u64, input: &[u8], offset: usize) -> i64 {
 
 pub(super) fn ftruncate(fd: u64, length: usize) -> i64 {
     with_root(|ns| {
+        if let File::Memfd(file) = ns.file_mut(fd)? {
+            return file.resize(length);
+        }
         let File::Regular {
             filesystem,
             inode,
@@ -2186,14 +2218,17 @@ pub(super) fn dma_buf(fd: u64, writable: bool) -> Result<alloc::rc::Rc<super::dr
     })
 }
 
-pub(super) fn seek_dma_buf(fd: u64, offset: u64, whence: u64) -> i64 {
-    dma_buf(fd, false)
-        .and_then(|buffer| match (offset, whence) {
+pub(super) fn seek(fd: u64, offset: u64, whence: u64) -> i64 {
+    with_root(|ns| match ns.file_mut(fd)? {
+        File::DmaBuf { buffer, .. } => match (offset, whence) {
             (0, 0) => Ok(0),
             (0, 2) => i64::try_from(buffer.size()).map_err(|_| -errno::EOVERFLOW),
             _ => Err(-errno::EINVAL),
-        })
-        .unwrap_or_else(|error| error)
+        },
+        File::Memfd(file) => file.seek(i64::from_ne_bytes(offset.to_ne_bytes()), whence),
+        _ => Err(-errno::ENODEV),
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(super) fn is_drm_card(fd: u64) -> bool {
@@ -2596,6 +2631,11 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
             File::Timer { flags, .. } | File::Inotify(_, flags) => (flags, open_flags::O_RDONLY),
             File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
+            File::Memfd(file) => match command {
+                1033 => return file.add_seals(flags).map(|()| 0),
+                1034 => return Ok(i64::from(file.seals())),
+                _ => (&mut file.flags, 0),
+            },
             File::Console { access, .. }
             | File::DmaBuf { access, .. }
             | File::Null { access }

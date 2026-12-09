@@ -120,8 +120,10 @@ The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
 read directly into their reserved process backing pages. The x86 VM reuses
 released mmap ranges for later mappings. The x86 smoke also checks creating
-and accessing anonymous RAM-backed files with memfd. File seals and writable
-shared memory mappings are still missing.
+and accessing anonymous RAM-backed files with memfd. It verifies writable
+shared mappings, visibility through positioned reads, and file seals. A
+memfd cannot shrink or move its storage to grow while it is mapped. Shared
+mappings of regular filesystem files are still pending.
 New processes can fail to allocate memory before the task table fills.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.

@@ -203,7 +203,8 @@ The experimental x86 VirtIO GPU diagnostic exposes DRM/KMS topology and
 presents a guest-written framebuffer using legacy modesetting. The card
 reports dumb-buffer support and one primary plane with XRGB8888 and ARGB8888 support. Backing buffers
 can include padded rows and be shared through PRIME DMA-BUF descriptors.
-A process can map multiple graphics buffers at once.
+A process can map multiple graphics buffers at once. Anonymous memfd files
+support shared mappings and seals for Wayland clients.
 The driver reports page-flip completion after the VirtIO flush. Sysfs lists
 the card under its VirtIO PCI device when the diagnostic is enabled. See the
 [kernel build guide](docs/kernel-build.md) for the QEMU

@@ -65,6 +65,8 @@ static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::U
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 #[path = "drm.rs"]
 mod drm;
+#[path = "memfd.rs"]
+mod memfd;
 #[path = "user.rs"]
 mod user;
 #[path = "virtio_gpu.rs"]

@@ -132,11 +132,33 @@ static mut FB_PAGES: FbPages = FbPages([0; TABLES * PAGES_PER_TABLE]);
 pub(super) const APERTURE_BYTES: usize = TABLES * PAGES_PER_TABLE * PAGE_BYTES;
 
 #[derive(Clone)]
+pub(super) enum Backing {
+    Mmio(u64),
+    Drm(alloc::rc::Rc<super::drm::Buffer>),
+    Memfd(alloc::rc::Rc<super::memfd::Lease>),
+}
+
+#[derive(Clone)]
 pub(super) struct Mapping {
-    pub base: u64,
+    pub offset: usize,
     pub length: usize,
     pub writable: bool,
-    pub buffer: Option<alloc::rc::Rc<super::drm::Buffer>>,
+    pub backing: Backing,
+}
+
+impl Mapping {
+    pub(super) fn base(&self) -> u64 {
+        let base = match &self.backing {
+            Backing::Mmio(base) => *base,
+            Backing::Drm(buffer) => buffer.as_ptr() as u64,
+            Backing::Memfd(lease) => lease.base(),
+        };
+        base + self.offset as u64
+    }
+
+    pub(super) fn is_mmio(&self) -> bool {
+        matches!(self.backing, Backing::Mmio(_))
+    }
 }
 
 pub(super) unsafe fn init_pages(directory: *mut u64) {
@@ -164,9 +186,9 @@ pub(super) fn set_mapping(offset: usize, length: usize, mapping: Option<&Mapping
         for relative in (0..length).step_by(PAGE_BYTES) {
             let value = if let Some(map) = mapping {
                 // MMIO needs uncached pages. DRM buffer storage is ordinary RAM.
-                let cache = if map.buffer.is_some() { 0 } else { 0x18 };
+                let cache = if map.is_mmio() { 0x18 } else { 0 };
                 let flags = (1 << 63) | cache | 5 | (u64::from(map.writable) * 2);
-                (map.base + relative as u64) | flags
+                (map.base() + relative as u64) | flags
             } else {
                 0
             };

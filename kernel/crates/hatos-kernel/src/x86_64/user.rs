@@ -1122,13 +1122,13 @@ pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut 
         let shared = unsafe { &*addr_of_mut!(SHARED_MAPPINGS) };
         let (&start, mapping) = shared.range(..=offset).next_back()?;
         let relative = offset - start;
-        if mapping.buffer.is_none()
+        if mapping.is_mmio()
             || write && !mapping.writable
             || relative.checked_add(len)? > mapping.length
         {
             return None;
         }
-        return Some((mapping.base + relative as u64) as *mut u8);
+        return Some((mapping.base() + relative as u64) as *mut u8);
     }
     let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
     let end = start.checked_add(len)?;
@@ -1156,7 +1156,7 @@ fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<
         Err(error) if error == -errno::ENODEV => None,
         Err(error) => return Err(error),
     };
-    let (base, buffer) = if let Some(buffer) = dma {
+    let (offset, backing) = if let Some(buffer) = dma {
         let start = usize::try_from(offset).map_err(|_| -errno::EINVAL)?;
         if !start.is_multiple_of(PAGE_SIZE)
             || length == 0
@@ -1166,17 +1166,35 @@ fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<
         {
             return Err(-errno::EINVAL);
         }
-        (buffer.as_ptr() as u64 + offset, Some(buffer))
+        (start, super::gop::Backing::Drm(buffer))
     } else if super::fs::is_drm_card(fd) {
         let buffer = super::fs::drm_card(fd, |card| card.mapping(offset, length, writable))?;
-        (buffer.as_ptr() as u64, Some(buffer))
+        (0, super::gop::Backing::Drm(buffer))
     } else {
+        let start = usize::try_from(offset).map_err(|_| -errno::EINVAL)?;
+        if let Some(lease) = super::fs::map_memfd(fd, start, length, writable)? {
+            return install_shared_mapping(
+                start,
+                length,
+                writable,
+                super::gop::Backing::Memfd(lease),
+            );
+        }
         let fb = super::fs::framebuffer(fd, writable)?;
         if offset != 0 || length == 0 || length > fb.length as usize {
             return Err(-errno::EINVAL);
         }
-        (fb.base, None)
+        (0, super::gop::Backing::Mmio(fb.base))
     };
+    install_shared_mapping(offset, length, writable, backing)
+}
+
+fn install_shared_mapping(
+    backing_offset: usize,
+    length: usize,
+    writable: bool,
+    backing: super::gop::Backing,
+) -> Result<i64, i64> {
     let length = length
         .checked_next_multiple_of(PAGE_SIZE)
         .ok_or(-errno::ENOMEM)?;
@@ -1196,10 +1214,10 @@ fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<
         return Err(-errno::ENOMEM);
     }
     let mapping = super::gop::Mapping {
-        base,
+        offset: backing_offset,
         length,
         writable,
-        buffer,
+        backing,
     };
     super::gop::set_mapping(offset, length, Some(&mapping));
     shared.insert(offset, mapping);
@@ -1236,7 +1254,7 @@ fn unmap_framebuffer(address: u64, length: u64) -> Result<i64, i64> {
         }
         if stop > end {
             let mut suffix = mapping.clone();
-            suffix.base += (end - start) as u64;
+            suffix.offset += end - start;
             suffix.length = stop - end;
             retained.push((end, suffix));
         }
@@ -2879,7 +2897,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         319 => memfd_create(args[0], args[1]).unwrap_or_else(|error| error),
         233 => epoll_control(&args).unwrap_or_else(|error| error),
         232 | 281 | 441 => epoll_wait_task(number, frame).unwrap_or_else(|error| error),
-        8 => super::fs::seek_dma_buf(args[0], args[1], args[2]),
+        8 => super::fs::seek(args[0], args[1], args[2]),
         9 => mmap(&args),
         10 => mprotect(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         11 => munmap(args[0], args[1]).unwrap_or_else(|error| error),
