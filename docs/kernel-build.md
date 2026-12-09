@@ -100,7 +100,9 @@ and that independent open files cannot claim it at the same time. Seat
 managers can pass the open card to a compositor over a Unix stream socket.
 The experimental
 `/dev/dri/card0` supports one 640×480 XRGB8888 buffer and framebuffer per
-open file, with one active mapping per process. Atomic KMS, page-flip
+open file, with one active mapping per process. Capability queries report
+dumb buffers with a preferred depth of 24 and shadow-copy presentation.
+Atomic KMS, page-flip
 events, and Mesa buffer sharing are still pending. This opt-in diagnostic
 takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive

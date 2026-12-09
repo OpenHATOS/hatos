@@ -917,6 +917,7 @@ fn test_drm(enabled: bool) -> bool {
             && crtc[9] == 25_175
             && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
             && name == *b"hatos"
+            && test_drm_caps(fd)
             && test_drm_sysfs()
             && syscall(16, fd, 0x641e_u64) == 0
             && test_drm_master(fd)
@@ -949,6 +950,17 @@ fn test_drm_master_released() -> bool {
         let fd = open(c"/dev/dri/card0".as_ptr(), 2);
         fd >= 0 && syscall(16, fd, 0x641e_u64) == 0 && close(fd) == 0
     }
+}
+
+fn test_drm_caps(fd: i32) -> bool {
+    [(1_u64, 1), (3, 24), (4, 1), (5, 0), (0x10, 0)]
+        .into_iter()
+        .all(|(cap, expected)| {
+            let mut query = [cap, u64::MAX];
+            // SAFETY: The ioctl buffer has the two u64 fields of drm_get_cap.
+            let result = unsafe { syscall(16, fd, 0xc010_640c_u64, query.as_mut_ptr()) };
+            result == 0 && query[1] == expected
+        })
 }
 
 fn test_drm_sysfs() -> bool {

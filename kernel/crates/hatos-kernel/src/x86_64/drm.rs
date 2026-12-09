@@ -339,9 +339,24 @@ fn version(address: u64) -> Result<(), i64> {
     write(address, &args)
 }
 
+fn capability(address: u64) -> Result<(), i64> {
+    let mut args = read::<16>(address)?;
+    let value = match u64_at(&args, 0) {
+        // Dumb buffer, preferred XRGB8888 depth, and a shadow copy on present.
+        0x01 | 0x04 => 1_u64,
+        0x03 => 24,
+        // Recognized Linux DRM capabilities with no driver support yet.
+        0x02 | 0x05..=0x09 | 0x10..=0x15 => 0,
+        _ => return Err(-errno::EINVAL),
+    };
+    args[8..].copy_from_slice(&value.to_le_bytes());
+    write(address, &args)
+}
+
 pub(super) fn ioctl(card: &mut Card, request: u32, address: u64) -> Result<(), i64> {
     match request {
         0xc040_6400 => version(address),
+        0xc010_640c => capability(address),
         0x641e => card.set_master(),
         0x641f => card.drop_master(),
         0xc040_64a0 => resources(address),
