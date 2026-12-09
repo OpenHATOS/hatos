@@ -1053,11 +1053,21 @@ fn test_prime_buffer(card: i32, handle: u32, length: usize) -> bool {
         if ptr == usize::MAX as *mut _ || syscall(16, fd, 0x4008_6200_u64, &2_u64) != 0 {
             return false;
         }
+        let alias = mmap(core::ptr::null_mut(), 4096, 3, 1, fd, 4096);
+        if alias == usize::MAX as *mut _ || alias == ptr {
+            return false;
+        }
         ptr.cast::<u32>().write_volatile(0x0012_3456);
+        alias.cast::<u32>().write_volatile(0x0065_4321);
         syscall(16, fd, 0x4008_6200_u64, &6_u64) == 0
             && close(fd) == 0
+            && ptr.add(4096).cast::<u32>().read_volatile() == 0x0065_4321
+            && syscall(11, ptr.add(4096), 4096_usize) == 0
+            && alias.cast::<u32>().read_volatile() == 0x0065_4321
             && ptr.cast::<u32>().read_volatile() == 0x0012_3456
             && syscall(11, ptr, length) == 0
+            && alias.cast::<u32>().read_volatile() == 0x0065_4321
+            && syscall(11, alias, 4096_usize) == 0
     }
 }
 

@@ -1,6 +1,10 @@
 //! Single-address-space userspace entry and syscall dispatch for the UEFI bring-up.
 use super::{DescriptorTable, FOUR_GIB, IDT, fail, serial, serial_hex};
-use alloc::{collections::VecDeque, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    vec::Vec,
+};
 use core::{
     arch::{asm, naked_asm},
     ptr::{addr_of_mut, copy_nonoverlapping},
@@ -390,13 +394,15 @@ struct Context {
     futex: Option<FutexWait>,
 }
 
+type SharedMappings = BTreeMap<usize, super::gop::Mapping>;
+
 struct Image {
     memory: Option<Vec<u8>>,
     rights: Vec<u64>,
     mapping_floor: usize,
     next_mapping: usize,
     program_break: usize,
-    framebuffer: Option<super::gop::Mapping>,
+    shared: SharedMappings,
 }
 
 struct Task {
@@ -412,7 +418,7 @@ static mut ACTIVE: Identity = Identity {
     session: 1,
 };
 static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
-static mut FRAMEBUFFER_MAPPING: Option<super::gop::Mapping> = None;
+static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
 static mut VFORK_PARENT: Option<Context> = None;
 static mut RUNNABLE: VecDeque<Task> = VecDeque::new();
 static mut NEXT_PID: i32 = 2;
@@ -469,7 +475,7 @@ fn new_image() -> Result<Image, i64> {
         mapping_floor: 0,
         next_mapping: 0,
         program_break: BRK_BASE,
-        framebuffer: None,
+        shared: BTreeMap::new(),
     })
 }
 
@@ -486,13 +492,25 @@ fn exchange_image(image: &mut Image) {
         core::ptr::swap(addr_of_mut!(MAPPING_FLOOR), &raw mut image.mapping_floor);
         core::ptr::swap(addr_of_mut!(NEXT_MAPPING), &raw mut image.next_mapping);
         core::ptr::swap(addr_of_mut!(PROGRAM_BREAK), &raw mut image.program_break);
-        core::ptr::swap(
-            addr_of_mut!(FRAMEBUFFER_MAPPING),
-            &raw mut image.framebuffer,
-        );
-        super::gop::map((&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref());
+        let shared = &mut *addr_of_mut!(SHARED_MAPPINGS);
+        update_shared_pages(shared, false);
+        core::mem::swap(shared, &mut image.shared);
+        update_shared_pages(shared, true);
     }
     refresh_user_pages();
+}
+
+fn update_shared_pages(mappings: &SharedMappings, install: bool) {
+    for (&offset, mapping) in mappings {
+        super::gop::set_mapping(offset, mapping.length, install.then_some(mapping));
+    }
+}
+
+fn clear_shared_mappings() {
+    // SAFETY: The single dispatcher owns the active shared mappings.
+    let shared = unsafe { &mut *addr_of_mut!(SHARED_MAPPINGS) };
+    update_shared_pages(shared, false);
+    shared.clear();
 }
 
 fn save_context(frame: &SyscallFrame, result: i64) -> Context {
@@ -694,9 +712,7 @@ fn fork_child(frame: &SyscallFrame) -> Result<i64, i64> {
         image.mapping_floor = MAPPING_FLOOR;
         image.next_mapping = NEXT_MAPPING;
         image.program_break = PROGRAM_BREAK;
-        image
-            .framebuffer
-            .clone_from(&*addr_of_mut!(FRAMEBUFFER_MAPPING));
+        image.shared.clone_from(&*addr_of_mut!(SHARED_MAPPINGS));
 
         let pid = NEXT_PID;
         let mut context = save_context(frame, 0);
@@ -882,8 +898,7 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     }
     // SAFETY: The dispatcher now owns the active task's private image.
     unsafe {
-        FRAMEBUFFER_MAPPING = None;
-        super::gop::map(None);
+        clear_shared_mappings();
         install_image(&elf, &image, interpreter);
         refresh_user_pages();
         let entry = initial_stack(
@@ -1101,6 +1116,20 @@ unsafe extern "C" fn syscall_entry() {
 }
 
 pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
+    if address >= super::gop::USER_FB_BASE as u64 {
+        let offset = usize::try_from(address - super::gop::USER_FB_BASE as u64).ok()?;
+        // SAFETY: This dispatcher is the sole owner of the active mappings.
+        let shared = unsafe { &*addr_of_mut!(SHARED_MAPPINGS) };
+        let (&start, mapping) = shared.range(..=offset).next_back()?;
+        let relative = offset - start;
+        if mapping.buffer.is_none()
+            || write && !mapping.writable
+            || relative.checked_add(len)? > mapping.length
+        {
+            return None;
+        }
+        return Some((mapping.base + relative as u64) as *mut u8);
+    }
     let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
     let end = start.checked_add(len)?;
     if end > USER_SIZE || start >= USER_SIZE {
@@ -1128,10 +1157,16 @@ fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<
         Err(error) => return Err(error),
     };
     let (base, buffer) = if let Some(buffer) = dma {
-        if offset != 0 || length == 0 || length > buffer.size() {
+        let start = usize::try_from(offset).map_err(|_| -errno::EINVAL)?;
+        if !start.is_multiple_of(PAGE_SIZE)
+            || length == 0
+            || start
+                .checked_add(length)
+                .is_none_or(|end| end > buffer.size())
+        {
             return Err(-errno::EINVAL);
         }
-        (buffer.as_ptr() as u64, Some(buffer))
+        (buffer.as_ptr() as u64 + offset, Some(buffer))
     } else if super::fs::is_drm_card(fd) {
         let buffer = super::fs::drm_card(fd, |card| card.mapping(offset, length, writable))?;
         (buffer.as_ptr() as u64, Some(buffer))
@@ -1142,38 +1177,75 @@ fn map_framebuffer(fd: u64, length: u64, writable: bool, offset: u64) -> Result<
         }
         (fb.base, None)
     };
-    // SAFETY: The active mapping is private to this task.
-    unsafe {
-        if (*addr_of_mut!(FRAMEBUFFER_MAPPING)).is_some() {
-            return Err(-errno::ENOMEM);
+    let length = length
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(-errno::ENOMEM)?;
+    // SAFETY: The only CPU serializes changes to the active mapping table.
+    let shared = unsafe { &mut *addr_of_mut!(SHARED_MAPPINGS) };
+    let mut offset = 0;
+    for (&start, mapping) in shared.iter() {
+        if start - offset >= length {
+            break;
         }
-        FRAMEBUFFER_MAPPING = Some(super::gop::Mapping {
-            base,
-            length,
-            writable,
-            buffer,
-        });
-        super::gop::map((&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref());
+        offset = start + mapping.length;
     }
-    i64::try_from(super::gop::USER_FB_BASE).map_err(|_| -errno::EOVERFLOW)
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > super::gop::APERTURE_BYTES)
+    {
+        return Err(-errno::ENOMEM);
+    }
+    let mapping = super::gop::Mapping {
+        base,
+        length,
+        writable,
+        buffer,
+    };
+    super::gop::set_mapping(offset, length, Some(&mapping));
+    shared.insert(offset, mapping);
+    i64::try_from(super::gop::USER_FB_BASE + offset).map_err(|_| -errno::EOVERFLOW)
 }
 
-fn unmap_framebuffer(address: u64, length: u64) -> i64 {
-    if address != super::gop::USER_FB_BASE as u64 {
-        return -errno::ENOSYS;
+fn unmap_framebuffer(address: u64, length: u64) -> Result<i64, i64> {
+    let offset =
+        usize::try_from(address - super::gop::USER_FB_BASE as u64).map_err(|_| -errno::EINVAL)?;
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| *length != 0)
+        .and_then(|length| length.checked_next_multiple_of(PAGE_SIZE))
+        .ok_or(-errno::EINVAL)?;
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end <= super::gop::APERTURE_BYTES)
+        .ok_or(-errno::EINVAL)?;
+    if !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(-errno::EINVAL);
     }
-    // SAFETY: Only this task's active mapping changes during dispatch.
-    unsafe {
-        let Some(mapping) = (&*addr_of_mut!(FRAMEBUFFER_MAPPING)).as_ref() else {
-            return -errno::EINVAL;
-        };
-        if length != mapping.length as u64 {
-            return -errno::EINVAL;
+    // SAFETY: This dispatcher is the sole owner of the active mappings.
+    let shared = unsafe { &mut *addr_of_mut!(SHARED_MAPPINGS) };
+    let mut retained = Vec::new();
+    shared.retain(|&start, mapping| {
+        let stop = start + mapping.length;
+        if start >= end || stop <= offset {
+            return true;
         }
-        FRAMEBUFFER_MAPPING = None;
-        super::gop::map(None);
-    }
-    0
+        if start < offset {
+            let mut prefix = mapping.clone();
+            prefix.length = offset - start;
+            retained.push((start, prefix));
+        }
+        if stop > end {
+            let mut suffix = mapping.clone();
+            suffix.base += (end - start) as u64;
+            suffix.length = stop - end;
+            retained.push((end, suffix));
+        }
+        let cleared = start.max(offset);
+        super::gop::set_mapping(cleared, stop.min(end) - cleared, None);
+        false
+    });
+    shared.extend(retained);
+    Ok(0)
 }
 
 fn framebuffer_ioctl(fd: u64, request: u32, address: u64) -> Result<(), i64> {
@@ -1261,7 +1333,7 @@ fn free_mapping_start(size: usize) -> usize {
 
 fn munmap(address: u64, length: u64) -> Result<i64, i64> {
     if address >= super::gop::USER_FB_BASE as u64 {
-        return Ok(unmap_framebuffer(address, length));
+        return unmap_framebuffer(address, length);
     }
     let size = usize::try_from(length)
         .ok()

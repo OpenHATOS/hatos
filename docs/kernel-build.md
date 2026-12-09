@@ -99,7 +99,9 @@ It verifies that duplicated descriptors share DRM master ownership
 and that independent open files cannot claim it at the same time. Seat
 managers can pass the open card to a compositor over a Unix stream socket.
 The experimental `/dev/dri/card0` supports up to eight buffers and eight
-framebuffers per open file, with one active mapping per process. It accepts
+framebuffers per open file. Each process can map multiple buffers within a
+64 MiB graphics aperture, and can unmap individual ranges. The smoke
+checks simultaneous aliases and partial unmapping. The driver accepts
 linear XRGB8888 and ARGB8888 framebuffers through legacy and AddFB2 ioctls. The visible
 mode is 640×480 and the backing buffer can have up to 1024 rows. Capability
 queries report
