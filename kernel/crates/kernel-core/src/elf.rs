@@ -1,4 +1,4 @@
-//! Zero-allocation ELF64 parser for static Linux executables.
+//! Zero-allocation ELF64 program header parser for Linux executables.
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -8,6 +8,7 @@ const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -48,15 +49,24 @@ pub enum Machine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElfImage {
     pub entry: u64,
+    pub load_bias: u64,
     pub phdr_vaddr: u64,
     pub phentsize: u16,
     pub phnum: u16,
     pub highest_vaddr: u64,
+    interpreter: Option<(usize, usize)>,
     segments: [LoadSegment; MAX_LOAD_SEGMENTS],
     segment_count: usize,
 }
 
 impl ElfImage {
+    /// Return the raw interpreter path, including its terminating NUL.
+    #[must_use]
+    pub fn interpreter<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        self.interpreter
+            .and_then(|(start, end)| bytes.get(start..end))
+    }
+
     /// Slice of all `PT_LOAD` segments in program-header order.
     #[must_use]
     pub fn segments(&self) -> &[LoadSegment] {
@@ -135,6 +145,24 @@ pub fn parse(bytes: &[u8]) -> Result<ElfImage, ElfError> {
 /// # Errors
 /// Returns [`ElfError`] for an unsupported header or invalid load segment.
 pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, ElfError> {
+    parse_with_bias(bytes, machine, PIE_LOAD_BASE)
+}
+
+fn interpreter_path(bytes: &[u8], header: usize) -> Result<(usize, usize), ElfError> {
+    let offset =
+        usize::try_from(read_u64(bytes, at(header, 8)?)?).map_err(|_| ElfError::InvalidSegment)?;
+    let size =
+        usize::try_from(read_u64(bytes, at(header, 32)?)?).map_err(|_| ElfError::InvalidSegment)?;
+    let end = offset.checked_add(size).ok_or(ElfError::InvalidSegment)?;
+    let path = bytes.get(offset..end).ok_or(ElfError::Truncated)?;
+    let name = path.strip_suffix(&[0]).ok_or(ElfError::InvalidSegment)?;
+    if !name.starts_with(b"/") || name.contains(&0) {
+        return Err(ElfError::InvalidSegment);
+    }
+    Ok((offset, end))
+}
+
+fn image_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<u64, ElfError> {
     if bytes.len() < 64 {
         return Err(ElfError::Truncated);
     }
@@ -149,7 +177,15 @@ pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, Elf
     if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != machine as u16 {
         return Err(ElfError::UnsupportedFormat);
     }
-    let load_bias = if e_type == ET_DYN { PIE_LOAD_BASE } else { 0 };
+    Ok(if e_type == ET_DYN { bias } else { 0 })
+}
+
+/// Parse ELF64 with a caller-selected load bias for position-independent images.
+///
+/// # Errors
+/// Returns [`ElfError`] if the ELF headers or segment ranges are invalid.
+pub fn parse_with_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<ElfImage, ElfError> {
+    let load_bias = image_bias(bytes, machine, bias)?;
     let e_entry = read_u64(bytes, 24)?
         .checked_add(load_bias)
         .ok_or(ElfError::InvalidSegment)?;
@@ -160,6 +196,7 @@ pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, Elf
         return Err(ElfError::UnsupportedFormat);
     }
 
+    let mut interpreter = None;
     let mut segments = [LoadSegment::default(); MAX_LOAD_SEGMENTS];
     let mut segment_count = 0usize;
     let mut phdr_vaddr = 0u64;
@@ -174,6 +211,15 @@ pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, Elf
             )
             .ok_or(ElfError::Truncated)?;
         let p_type = read_u32(bytes, ph_off)?;
+        if p_type == PT_INTERP {
+            if interpreter
+                .replace(interpreter_path(bytes, ph_off)?)
+                .is_some()
+            {
+                return Err(ElfError::InvalidSegment);
+            }
+            continue;
+        }
         if p_type != PT_LOAD {
             continue;
         }
@@ -229,10 +275,12 @@ pub fn parse_for_machine(bytes: &[u8], machine: Machine) -> Result<ElfImage, Elf
 
     Ok(ElfImage {
         entry: e_entry,
+        load_bias,
         phdr_vaddr,
         phentsize: e_phentsize,
         phnum: e_phnum,
         highest_vaddr,
+        interpreter,
         segments,
         segment_count,
     })

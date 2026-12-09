@@ -111,8 +111,8 @@ backlog campaigns and one-issue-at-a-time work.
 - Keep the `linux/` submodule checkout clean; use config fragments and generated
   device trees for the Linux fallback path.
 - Regularly bring remote `main` into the current topic branch. At the start of
-  each work session and at least daily during long-running work, run
-  `git fetch origin main` and check `git log HEAD..origin/main`. Merge or rebase
+  each work session, between milestones, and at least daily during long-running
+  work, run `git fetch origin main` and check `git log HEAD..origin/main`. Merge or rebase
   any new commits into the topic branch, resolve conflicts, and rerun the
   affected checks. Reassess plans or work in progress affected by the new commits.
 - Commit completed changes once the relevant checks establish that the project
