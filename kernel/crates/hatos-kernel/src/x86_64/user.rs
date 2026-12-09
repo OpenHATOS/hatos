@@ -1097,7 +1097,7 @@ unsafe extern "C" fn syscall_entry() {
     );
 }
 
-fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
+pub(super) fn user_buffer(address: u64, len: usize, write: bool) -> Option<*mut u8> {
     let start = usize::try_from(address).ok()?.checked_sub(USER_BASE)?;
     let end = start.checked_add(len)?;
     if end > USER_SIZE || start >= USER_SIZE {
@@ -1810,6 +1810,9 @@ fn positioned_io(number: u64, args: &[u64; 6]) -> Result<i64, i64> {
 fn ioctl(fd: u64, request: u64, address: u64) -> i64 {
     let [a, b, c, d, ..] = request.to_le_bytes();
     let request = u32::from_le_bytes([a, b, c, d]);
+    if super::fs::is_drm_card(fd) {
+        return super::drm::ioctl(request, address).map_or_else(|error| error, |()| 0);
+    }
     match request {
         0x4004_45a0 => {
             let Some(input) = user_buffer(address, 4, false) else {

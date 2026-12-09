@@ -63,6 +63,8 @@ struct DescriptorTable {
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
 static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
+#[path = "drm.rs"]
+mod drm;
 #[path = "user.rs"]
 mod user;
 #[path = "virtio_gpu.rs"]

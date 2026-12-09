@@ -199,6 +199,10 @@ decision logic, wrapper errors, and in-memory Console and Files behavior.
 Close the QEMU window to stop the GUI VM. For headless mode, press
 Ctrl+A, then X.
 
+The experimental x86 VirtIO GPU diagnostic exposes read-only DRM/KMS
+topology. See the [kernel build guide](docs/kernel-build.md) for the QEMU
+smoke command and current display limitations.
+
 ### x86-64 Linux VM
 
 Use QEMU x86-64 and OVMF to run HATOS's Wayland desktop with the pinned Linux

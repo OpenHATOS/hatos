@@ -205,6 +205,9 @@ extern "C" fn main(
     if !test_framebuffer() {
         return 27;
     }
+    if !test_drm(command.is_some_and(|line| line.ends_with(b"probe=1\n"))) {
+        return 43;
+    }
     if !test_unix_listener() {
         return 28;
     }
@@ -864,6 +867,57 @@ fn test_poll_and_signals() -> bool {
             && close(pipe[0]) == 0
             && syscall(7, &raw mut fd, 1_u64, 0_i32) == 1
             && fd.revents == 0x20
+    }
+}
+
+fn test_drm(enabled: bool) -> bool {
+    let mut resources = [0_u64; 8];
+    let mut identifiers = [0_u32; 3];
+    let mut connector = [0_u64; 10];
+    let mut mode = [0_u8; 68];
+    // SAFETY: Every ioctl argument and nested pointer refers to a live
+    // buffer with the corresponding Linux x86-64 DRM ABI size.
+    unsafe {
+        let fd = open(c"/dev/dri/card0".as_ptr(), 2);
+        if !enabled {
+            return fd < 0;
+        }
+        if fd < 0 || syscall(16, fd, 0xc040_64a0_u64, resources.as_mut_ptr()) != 0 {
+            return false;
+        }
+        if resources[4..] != [1 << 32, (1 << 32) | 1, (640 << 32) | 640, (480 << 32) | 480] {
+            return false;
+        }
+        for (address, id) in resources[1..4].iter_mut().zip(&mut identifiers) {
+            *address = u64::from_ne_bytes((&raw mut *id as usize).to_ne_bytes());
+        }
+        if syscall(16, fd, 0xc040_64a0_u64, resources.as_mut_ptr()) != 0 || identifiers != [1, 3, 2]
+        {
+            return false;
+        }
+        connector[6] = u64::from(identifiers[1]);
+        if syscall(16, fd, 0xc050_64a7_u64, connector.as_mut_ptr()) != 0 || connector[4] != 1 {
+            return false;
+        }
+        connector[5] = 0;
+        connector[1] = u64::from_ne_bytes((mode.as_mut_ptr() as usize).to_ne_bytes());
+        let mut encoder = [identifiers[2], 0, 0, 0, 0];
+        let mut crtc = [0_u32; 26];
+        crtc[3] = identifiers[0];
+        let mut version = [0_u64; 8];
+        let mut name = [0_u8; 5];
+        version[2] = name.len() as u64;
+        version[3] = name.as_mut_ptr() as u64;
+        syscall(16, fd, 0xc050_64a7_u64, connector.as_mut_ptr()) == 0
+            && mode[36..43] == *b"640x480"
+            && syscall(16, fd, 0xc014_64a6_u64, encoder.as_mut_ptr()) == 0
+            && encoder == [identifiers[2], 5, identifiers[0], 1, 0]
+            && syscall(16, fd, 0xc068_64a1_u64, crtc.as_mut_ptr()) == 0
+            && crtc[8] == 1
+            && crtc[9] == 25_175
+            && syscall(16, fd, 0xc040_6400_u64, version.as_mut_ptr()) == 0
+            && name == *b"hatos"
+            && close(fd) == 0
     }
 }
 

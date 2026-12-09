@@ -101,6 +101,7 @@ enum File {
     Framebuffer {
         access: u32,
     },
+    DrmCard,
     Null {
         access: u32,
     },
@@ -173,6 +174,7 @@ fn console_device(rdev: u64, access: u32) -> Result<File, i64> {
         0x0d40 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Keyboard)),
         0x0d41 if access == open_flags::O_RDONLY => Ok(File::Input(super::ps2::Input::Pointer)),
         0x0d40 | 0x0d41 => Err(-errno::EACCES),
+        super::drm::CARD_RDEV if super::virtio_gpu::active() => Ok(File::DrmCard),
         0x1d00 => Ok(File::Framebuffer { access }),
         0x0103 => Ok(File::Null { access }),
         _ => Err(-errno::ENODEV),
@@ -412,6 +414,12 @@ impl Namespace {
                 st_rdev: *rdev,
                 ..Stat::default()
             }),
+            File::DrmCard => Ok(Stat {
+                st_mode: file_mode::S_IFCHR | 0o600,
+                st_nlink: 1,
+                st_rdev: super::drm::CARD_RDEV,
+                ..Stat::default()
+            }),
             File::Framebuffer { .. } => Ok(Stat {
                 st_mode: file_mode::S_IFCHR | 0o600,
                 st_nlink: 1,
@@ -533,6 +541,10 @@ impl Namespace {
                             u32::try_from(input_minor(input)).unwrap_or(0),
                         )?;
                     }
+                }
+                if super::virtio_gpu::active() {
+                    volume.mkdir_all("/dri", 0o755)?;
+                    volume.create_char_dev("/dri/card0", 0o600, 226, 0)?;
                 }
                 if self.framebuffer.is_some() {
                     volume.create_char_dev("/fb0", 0o600, 29, 0)?;
@@ -1030,7 +1042,7 @@ impl Namespace {
             File::Input(input) => super::ps2::read(*input, output),
             File::Timer { timer, .. } => timer.read(output),
             File::Inotify(watches, _) => watches.read(output),
-            File::UeventMonitor { .. } => Err(-errno::EAGAIN),
+            File::DrmCard | File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
                 value, semaphore, ..
             } => {
@@ -1608,7 +1620,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
-        File::UeventMonitor { .. } => 0,
+        File::DrmCard | File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
             (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
         }
@@ -2057,6 +2069,10 @@ pub(super) fn readlink(fd: Option<u64>, path: &str) -> Result<String, i64> {
 
 pub(super) fn close(fd: u64) -> i64 {
     with_root(|ns| ns.close(fd)).map_or_else(|error| error, |()| 0)
+}
+
+pub(super) fn is_drm_card(fd: u64) -> bool {
+    with_root(|ns| Ok(matches!(ns.file(fd)?, File::DrmCard))).unwrap_or(false)
 }
 
 pub(super) fn framebuffer(fd: u64, writable: bool) -> Result<super::gop::Framebuffer, i64> {

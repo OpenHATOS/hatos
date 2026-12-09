@@ -90,7 +90,10 @@ Run `HATOS_X86_SMOKE_VIRTIO_GPU=1 just smoke-x86-rust-uefi` to check
 the VirtIO GPU control queue on the QEMU root bus. The kernel queries
 QEMU for the enabled scanout and its dimensions, then presents a two-color
 640×480 frame. The smoke compares the QEMU screenshot against the expected
-pixels. This opt-in diagnostic takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
+pixels and verifies the read-only DRM/KMS topology at `/dev/dri/card0`. The
+experimental card reports one connector, encoder, and CRTC. Userspace
+buffer allocation and modesetting are still pending. This opt-in diagnostic
+takes over the GPU output. Normal boots continue to use the OVMF GOP framebuffer.
 The RAM root reads unchanged file bytes directly from the embedded archive
 and allocates separate storage on the first write. Private file mappings
 read directly into their reserved process backing pages. The x86 VM reuses

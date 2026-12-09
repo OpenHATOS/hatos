@@ -7,7 +7,7 @@
 use core::{
     mem::size_of,
     ptr::{addr_of_mut, read_volatile, write_volatile},
-    sync::atomic::{Ordering, fence},
+    sync::atomic::{AtomicBool, Ordering, fence},
 };
 
 use super::pci::{GpuTransport, Region};
@@ -18,8 +18,8 @@ const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
 const OK_NODATA: u32 = 0x1100;
-const WIDTH: usize = 640;
-const HEIGHT: usize = 480;
+pub(super) const WIDTH: usize = 640;
+pub(super) const HEIGHT: usize = 480;
 const RESOURCE: u32 = 1;
 static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 
@@ -328,8 +328,15 @@ fn scanout(registers: &Registers) -> Option<()> {
     Some(())
 }
 
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 pub(super) fn report_display(registers: &Registers) {
     if scanout(registers).is_some() {
+        ACTIVE.store(true, Ordering::Relaxed);
         super::serial("HATOS x86 VirtIO GPU test scanout presented\r\n");
         return;
     }
