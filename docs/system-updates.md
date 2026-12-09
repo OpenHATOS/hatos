@@ -171,10 +171,16 @@ cannot start, use the original spare card or reimage with a verified image.
 
 Host tests cover paired staging, interruption during a firmware write and
 full readback of a file-backed card. `just smoke-ab2` checks both logical
-roots and the warm reset decision in QEMU. In a separate QEMU run, the
-guest stopped after writing the signed FAT bank and before saving the final
-staging state. Readback found the original confirmed bank and root intact
-and no staged trial. The guest then booted the confirmed root.
+roots and the warm reset decision in QEMU. A full HATOS QEMU guest also
+staged a signed release to B. Independent card readback matched both signed
+digests and the original hashes of the two confirmed A partitions. The
+guest then armed B. The bootstrap recorded trial consumption before
+selecting B and selected A on its next run without confirmation.
+
+In the interrupted run, the guest stopped after writing the signed FAT
+bank and before saving the final staging state. Readback found the original
+confirmed bank and root intact and no staged trial. The guest then booted
+the confirmed root.
 
 Physical verification of the Pi firmware switch and failed-selector
 recovery remains pending. Use `ab1` for the demo until the `ab2` bench tests
