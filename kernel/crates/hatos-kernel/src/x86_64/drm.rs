@@ -71,16 +71,30 @@ fn connector(address: u64) -> Result<(), i64> {
     if u32_at(&args, 48) != CONNECTOR {
         return Err(-errno::ENOENT);
     }
-    if u32_at(&args, 32) != 0 {
+    let connected = virtio_gpu::connected().ok_or(-errno::EIO)?;
+    if connected && u32_at(&args, 32) != 0 {
         write(u64_at(&args, 8), &mode())?;
     }
     if u32_at(&args, 40) != 0 {
         write(u64_at(&args, 0), &ENCODER.to_le_bytes())?;
     }
-    // Virtual connector, connected, with unknown physical size and subpixel order.
+    // Virtual connector with unknown physical size and subpixel order.
     fields(
         &mut args[32..],
-        &[1, 0, 1, ENCODER, CONNECTOR, 15, 1, 1, 0, 0, 1, 0],
+        &[
+            u32::from(connected),
+            0,
+            1,
+            ENCODER,
+            CONNECTOR,
+            15,
+            1,
+            if connected { 1 } else { 2 },
+            0,
+            0,
+            1,
+            0,
+        ],
     );
     write(address, &args)
 }

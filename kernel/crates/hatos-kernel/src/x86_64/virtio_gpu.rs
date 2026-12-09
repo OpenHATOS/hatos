@@ -208,62 +208,84 @@ fn configure(registers: &Registers) -> Option<u64> {
     }
 }
 
-fn submit(
+// A session owns the next available-ring index. Stop using the DMA buffers
+// after a timeout because the device may still own the outstanding request.
+struct Session {
     notify: u64,
+    scanout: usize,
     sequence: u16,
-    command: u32,
-    payload: &[u32],
-    expected: u32,
-) -> Option<[u32; 102]> {
-    let mut request = [0; 14];
-    request[0] = command;
-    request
-        .get_mut(6..6 + payload.len())?
-        .copy_from_slice(payload);
-    let request_length = u32::try_from((6 + payload.len()) * size_of::<u32>()).ok()?;
-    let queue = addr_of_mut!(QUEUE);
-    // SAFETY: configure registered this static DMA queue. A single request
-    // is in flight, and the previous response was observed before reuse.
-    unsafe {
-        let descriptors = addr_of_mut!((*queue).descriptors);
-        let available = addr_of_mut!((*queue).available);
-        let used = addr_of_mut!((*queue).used);
-        addr_of_mut!((*queue).request).write(request);
-        descriptors.write([
-            Descriptor {
-                address: addr_of_mut!((*queue).request) as u64,
-                length: request_length,
-                flags: 1,
-                next: 1,
-            },
-            Descriptor {
-                address: addr_of_mut!((*queue).response) as u64,
-                length: 408,
-                flags: 2,
-                next: 0,
-            },
-        ]);
-        let slot = usize::from((sequence - 1) % QUEUE_SIZE);
-        write_volatile(addr_of_mut!((*available).entries[slot]), 0);
-        fence(Ordering::Release);
-        write_volatile(addr_of_mut!((*available).index), sequence);
-        fence(Ordering::SeqCst);
-        write_volatile(notify as *mut u16, 0);
-        if !wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence) {
+    stalled: bool,
+}
+
+impl Session {
+    fn submit(&mut self, command: u32, payload: &[u32], expected: u32) -> Option<[u32; 102]> {
+        if self.stalled {
             return None;
         }
-        fence(Ordering::Acquire);
-        let [id, length] = read_volatile(addr_of_mut!((*used).entries[slot]));
-        let response = read_volatile(addr_of_mut!((*queue).response));
-        let expected_length = if expected == OK_DISPLAY_INFO { 408 } else { 24 };
-        (id == 0 && length == expected_length && response[0] == expected).then_some(response)
+        self.sequence = self.sequence.wrapping_add(1);
+        let sequence = self.sequence;
+        let mut request = [0; 14];
+        request[0] = command;
+        request
+            .get_mut(6..6 + payload.len())?
+            .copy_from_slice(payload);
+        let request_length = u32::try_from((6 + payload.len()) * size_of::<u32>()).ok()?;
+        let queue = addr_of_mut!(QUEUE);
+        // SAFETY: configure registered this static DMA queue. A single request
+        // is in flight, and the previous response was observed before reuse.
+        unsafe {
+            let descriptors = addr_of_mut!((*queue).descriptors);
+            let available = addr_of_mut!((*queue).available);
+            let used = addr_of_mut!((*queue).used);
+            addr_of_mut!((*queue).request).write(request);
+            descriptors.write([
+                Descriptor {
+                    address: addr_of_mut!((*queue).request) as u64,
+                    length: request_length,
+                    flags: 1,
+                    next: 1,
+                },
+                Descriptor {
+                    address: addr_of_mut!((*queue).response) as u64,
+                    length: 408,
+                    flags: 2,
+                    next: 0,
+                },
+            ]);
+            let slot = usize::from(sequence.wrapping_sub(1) % QUEUE_SIZE);
+            write_volatile(addr_of_mut!((*available).entries[slot]), 0);
+            fence(Ordering::Release);
+            write_volatile(addr_of_mut!((*available).index), sequence);
+            fence(Ordering::SeqCst);
+            write_volatile(self.notify as *mut u16, 0);
+            if !wait(|| read_volatile(addr_of_mut!((*used).index)) == sequence) {
+                self.stalled = true;
+                return None;
+            }
+            fence(Ordering::Acquire);
+            let [id, length] = read_volatile(addr_of_mut!((*used).entries[slot]));
+            let response = read_volatile(addr_of_mut!((*queue).response));
+            let expected_length = if expected == OK_DISPLAY_INFO { 408 } else { 24 };
+            (id == 0 && length == expected_length && response[0] == expected).then_some(response)
+        }
+    }
+
+    fn present(&mut self, width: u32, height: u32) -> Option<()> {
+        self.submit(0x0105, &[0, 0, width, height, 0, 0, RESOURCE, 0], OK_NODATA)?;
+        self.submit(0x0104, &[0, 0, width, height, RESOURCE, 0], OK_NODATA)?;
+        Some(())
     }
 }
 
-fn scanout(registers: &Registers) -> Option<()> {
-    let notify = configure(registers)?;
+fn scanout(registers: &Registers) -> Option<Session> {
+    let mut session = Session {
+        notify: configure(registers)?,
+        scanout: 0,
+        sequence: 0,
+        stalled: false,
+    };
     let (width, height) = (u32::try_from(WIDTH).ok()?, u32::try_from(HEIGHT).ok()?);
-    let response = submit(notify, 1, GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO)?;
+    let response = session.submit(GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO)?;
     // SAFETY: The register mapping covers the 32-bit num_scanouts field.
     let count = unsafe { read_volatile((registers.device + 8) as *const u32) };
     let (index, mode) = response[6..]
@@ -296,46 +318,38 @@ fn scanout(registers: &Registers) -> Option<()> {
     let low = u32::try_from(address & u64::from(u32::MAX)).ok()?;
     let high = u32::try_from(address >> 32).ok()?;
     let length = u32::try_from(length).ok()?;
-    submit(notify, 2, 0x0101, &[RESOURCE, 2, width, height], OK_NODATA)?;
-    submit(
-        notify,
-        3,
-        0x0106,
-        &[RESOURCE, 1, low, high, length, 0],
-        OK_NODATA,
-    )?;
-    submit(
-        notify,
-        4,
+    session.submit(0x0101, &[RESOURCE, 2, width, height], OK_NODATA)?;
+    session.submit(0x0106, &[RESOURCE, 1, low, high, length, 0], OK_NODATA)?;
+    session.submit(
         0x0103,
         &[0, 0, width, height, u32::try_from(index).ok()?, RESOURCE],
         OK_NODATA,
     )?;
-    submit(
-        notify,
-        5,
-        0x0105,
-        &[0, 0, width, height, 0, 0, RESOURCE, 0],
-        OK_NODATA,
-    )?;
-    submit(
-        notify,
-        6,
-        0x0104,
-        &[0, 0, width, height, RESOURCE, 0],
-        OK_NODATA,
-    )?;
-    Some(())
+    session.scanout = index;
+    session.present(width, height)?;
+    Some(session)
 }
 
+static mut SESSION: Option<Session> = None;
+
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn connected() -> Option<bool> {
+    // SAFETY: The single CPU dispatches ioctl calls serially. No interrupt
+    // handler accesses the session or submits VirtIO GPU commands.
+    let session = unsafe { (&mut *addr_of_mut!(SESSION)).as_mut()? };
+    let response = session.submit(GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO)?;
+    Some(response[6..].as_chunks::<6>().0[session.scanout][4] != 0)
+}
 
 pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
 pub(super) fn report_display(registers: &Registers) {
-    if scanout(registers).is_some() {
+    if let Some(session) = scanout(registers) {
+        // SAFETY: Boot installs the session once, before running userspace.
+        unsafe { addr_of_mut!(SESSION).write(Some(session)) };
         ACTIVE.store(true, Ordering::Relaxed);
         super::serial("HATOS x86 VirtIO GPU test scanout presented\r\n");
         return;
