@@ -151,7 +151,7 @@ extern "C" fn main(
     if !test_pty() {
         return 10;
     }
-    if !test_datagram() || !test_datagram_pair() || !test_blocking_datagram() || !test_proc_exe() {
+    if !test_datagram() || !test_datagram_pair() || !test_blocking_datagram() || !test_socket_shutdown() || !test_proc_exe() {
         return 12;
     }
     if !test_directory() {
@@ -374,6 +374,36 @@ fn test_blocking_datagram() -> bool {
             && status == 0
             && close(left) == 0
     }
+}
+
+fn test_socket_shutdown() -> bool {
+    // SAFETY: The descriptor array and byte buffer match the Linux socket ABI.
+    unsafe {
+        for kind in [1, 2] {
+            let mut fds = [-1_i32; 2];
+            let mut byte = 0_u8;
+            if syscall(53, 1_i32, kind | 0x800, 0_i32, fds.as_mut_ptr()) != 0 {
+                return false;
+            }
+            let [a, b] = fds;
+            if write(a, b"x".as_ptr(), 1) != 1
+                || syscall(48, a, 1_i32) != 0
+                || read(b, &raw mut byte, 1) != 1
+                || byte != b'x'
+                || write(a, b"x".as_ptr(), 1) != -1
+                || *__errno_location() != 32
+                || write(b, b"y".as_ptr(), 1) != 1
+                || read(a, &raw mut byte, 1) != 1
+                || byte != b'y'
+                || (kind == 1 && read(b, &raw mut byte, 1) != 0)
+                || close(a) != 0
+                || close(b) != 0
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn test_datagram_pair() -> bool {

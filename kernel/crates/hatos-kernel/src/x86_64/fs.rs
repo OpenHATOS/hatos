@@ -62,6 +62,7 @@ struct Datagram {
 }
 
 struct DatagramSocket {
+    shutdown: u8,
     peer: Option<u64>,
     bound: Option<(FsId, u64, String)>,
     queue: VecDeque<Datagram>,
@@ -158,6 +159,7 @@ enum File {
         access: u32,
     },
     Stream {
+        shutdown: u8,
         peer: Option<u64>,
         peer_cred: Option<UCred>,
         rights: VecDeque<RightsMessage>,
@@ -1055,6 +1057,7 @@ impl Namespace {
         self.files.insert(
             pending_id,
             File::Stream {
+                shutdown: 0,
                 peer: Some(client_id),
                 peer_cred: Some(credentials),
                 rights: VecDeque::new(),
@@ -1065,6 +1068,7 @@ impl Namespace {
         self.files.insert(
             client_id,
             File::Stream {
+                shutdown: 0,
                 peer: Some(pending_id),
                 peer_cred: Some(server_cred),
                 rights: VecDeque::new(),
@@ -1106,11 +1110,22 @@ impl Namespace {
             .enqueue(bytes, sender)
     }
 
-    fn send_paired_datagram(&mut self, peer: Option<u64>, bytes: &[u8]) -> Result<usize, i64> {
+    fn send_paired_datagram(
+        &mut self,
+        peer: Option<u64>,
+        shutdown: u8,
+        bytes: &[u8],
+    ) -> Result<usize, i64> {
+        if shutdown & 2 != 0 {
+            return Err(-errno::EPIPE);
+        }
         let peer = peer.ok_or(-89)?;
         let Some(File::Datagram(socket)) = self.files.get_mut(&peer) else {
             return Err(-errno::ECONNREFUSED);
         };
+        if socket.shutdown & 1 != 0 {
+            return Err(-errno::EPIPE);
+        }
         socket.enqueue(bytes, None)
     }
 
@@ -1331,8 +1346,15 @@ impl Namespace {
         capacity: usize,
         close_on_exec: bool,
     ) -> Result<(usize, Vec<i32>, bool), i64> {
+        let eof = match self.file(fd)? {
+            File::Stream { peer, shutdown, .. } => {
+                shutdown & 1 != 0 || !peer.is_some_and(|peer| {
+                    matches!(self.files.get(&peer), Some(File::Stream { shutdown, .. }) if shutdown & 2 == 0)
+                })
+            }
+            _ => return Err(-errno::ENOTCONN),
+        };
         let File::Stream {
-            peer,
             incoming,
             flags,
             rights,
@@ -1344,7 +1366,7 @@ impl Namespace {
         if *flags & open_flags::O_ACCMODE == open_flags::O_WRONLY {
             return Err(-errno::EBADF);
         }
-        if !output.is_empty() && incoming.is_empty() && peer.is_some() {
+        if !output.is_empty() && incoming.is_empty() && !eof {
             return Err(-errno::EAGAIN);
         }
         let limit = rights.get(1).map_or(output.len(), |next| next.position);
@@ -1392,7 +1414,13 @@ impl Namespace {
     }
 
     fn send_stream(&mut self, fd: u64, bytes: &[u8], descriptors: &[i32]) -> Result<usize, i64> {
-        let File::Stream { peer, flags, .. } = self.file(fd)? else {
+        let File::Stream {
+            peer,
+            flags,
+            shutdown,
+            ..
+        } = self.file(fd)?
+        else {
             return Err(-errno::ENOTCONN);
         };
         if flags & open_flags::O_ACCMODE != open_flags::O_RDWR {
@@ -1403,6 +1431,9 @@ impl Namespace {
         }
         if bytes.is_empty() {
             return Err(-errno::EINVAL);
+        }
+        if shutdown & 2 != 0 {
+            return Err(-errno::EPIPE);
         }
         let peer = peer.ok_or(-errno::EPIPE)?;
         let mut files = Vec::new();
@@ -1425,11 +1456,17 @@ impl Namespace {
             files.push(descriptor.file);
         }
         let Some(File::Stream {
-            incoming, rights, ..
+            incoming,
+            rights,
+            shutdown,
+            ..
         }) = self.files.get_mut(&peer)
         else {
             return Err(-errno::EPIPE);
         };
+        if *shutdown & 1 != 0 {
+            return Err(-errno::EPIPE);
+        }
         let count = bytes.len().min(STREAM_CAPACITY - incoming.len());
         if count == 0 || rights.len() == MAX_RIGHTS_MESSAGES {
             return Err(-errno::EAGAIN);
@@ -1475,10 +1512,46 @@ impl Namespace {
         Ok(written)
     }
 
+    fn write_stream(
+        &mut self,
+        peer: Option<u64>,
+        flags: u32,
+        shutdown: u8,
+        input: &[u8],
+    ) -> Result<usize, i64> {
+        let access = flags & open_flags::O_ACCMODE;
+        if access == open_flags::O_RDONLY {
+            return Err(-errno::EBADF);
+        }
+        if shutdown & 2 != 0 {
+            return Err(-errno::EPIPE);
+        }
+        if input.is_empty() {
+            return Ok(0);
+        }
+        let Some(File::Stream {
+            incoming, shutdown, ..
+        }) = peer.and_then(|peer| self.files.get_mut(&peer))
+        else {
+            return Err(-errno::EPIPE);
+        };
+        if *shutdown & 1 != 0 {
+            return Err(-errno::EPIPE);
+        }
+        let count = input.len().min(STREAM_CAPACITY - incoming.len());
+        if count == 0
+            || (access == open_flags::O_WRONLY && input.len() <= PIPE_BUF && count < input.len())
+        {
+            return Err(-errno::EAGAIN);
+        }
+        incoming.extend(&input[..count]);
+        Ok(count)
+    }
+
     fn write(&mut self, fd: u64, input: &[u8]) -> Result<usize, i64> {
         let id = self.descriptors.get(&fd).ok_or(-errno::EBADF)?.file;
         if let Some(File::Datagram(socket)) = self.files.get(&id) {
-            return self.send_paired_datagram(socket.peer, input);
+            return self.send_paired_datagram(socket.peer, socket.shutdown, input);
         }
         if let Some(File::EventCounter { value, .. }) = self.files.get_mut(&id) {
             return write_event_counter(value, input);
@@ -1531,29 +1604,14 @@ impl Namespace {
             }
             return Ok(count);
         }
-        if let Some(File::Stream { peer, flags, .. }) = self.files.get(&id) {
-            let access = flags & open_flags::O_ACCMODE;
-            if access == open_flags::O_RDONLY {
-                return Err(-errno::EBADF);
-            }
-            if input.is_empty() {
-                return Ok(0);
-            }
-            let Some(File::Stream { incoming, .. }) =
-                peer.and_then(|peer| self.files.get_mut(&peer))
-            else {
-                return Err(-errno::EPIPE);
-            };
-            let count = input.len().min(STREAM_CAPACITY - incoming.len());
-            if count == 0
-                || (access == open_flags::O_WRONLY
-                    && input.len() <= PIPE_BUF
-                    && count < input.len())
-            {
-                return Err(-errno::EAGAIN);
-            }
-            incoming.extend(&input[..count]);
-            return Ok(count);
+        if let Some(File::Stream {
+            peer,
+            flags,
+            shutdown,
+            ..
+        }) = self.files.get(&id)
+        {
+            return self.write_stream(*peer, *flags, *shutdown, input);
         }
         let Some(File::Terminal {
             index,
@@ -1646,7 +1704,9 @@ impl Namespace {
             }
         }
         if let File::Stream {
-            peer: Some(peer), ..
+            shutdown: 0,
+            peer: Some(peer),
+            ..
         } = &file
             && let Some(File::Stream { peer, .. }) = self.files.get_mut(peer)
         {
@@ -1949,13 +2009,17 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
             peer,
             flags,
             incoming,
+            shutdown,
             ..
         } => {
             let access = flags & open_flags::O_ACCMODE;
-            let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || peer.is_none());
-            let write = access != open_flags::O_RDONLY && peer
-                    .and_then(|id| ns.files.get(&id))
-                    .is_some_and(|file| matches!(file, File::Stream { incoming, .. } if incoming.len() < STREAM_CAPACITY));
+            let remote = peer.and_then(|id| ns.files.get(&id));
+            let eof = shutdown & 1 != 0
+                || !matches!(remote, Some(File::Stream { shutdown, .. }) if shutdown & 2 == 0);
+            let read = access != open_flags::O_WRONLY && (!incoming.is_empty() || eof);
+            let write = access != open_flags::O_RDONLY
+                && (shutdown & 2 != 0
+                    || matches!(remote, Some(File::Stream { incoming, shutdown, .. }) if incoming.len() < STREAM_CAPACITY || shutdown & 1 != 0));
             let hangup = if peer.is_none() {
                 if access == open_flags::O_WRONLY {
                     POLLERR
@@ -2587,6 +2651,7 @@ pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
     let flags = socket_status(kind);
     let file = match kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK) {
         sock::SOCK_DGRAM => File::Datagram(DatagramSocket {
+            shutdown: 0,
             peer: None,
             bound: None,
             queue: VecDeque::new(),
@@ -2764,10 +2829,32 @@ pub(super) fn recvmsg(
 pub(super) fn blocking_datagram_pair(fd: u64) -> bool {
     with_root(|ns| {
         Ok(matches!(ns.file(fd)?, File::Datagram(DatagramSocket {
+            shutdown: 0,
             peer: Some(_), flags, ..
         }) if flags & open_flags::O_NONBLOCK == 0))
     })
     .unwrap_or(false)
+}
+
+pub(super) fn shutdown(fd: u64, how: i32) -> i64 {
+    let mask = match how {
+        0 => 1,
+        1 => 2,
+        2 => 3,
+        _ => return -errno::EINVAL,
+    };
+    with_root(|ns| {
+        match ns.file_mut(fd)? {
+            File::Stream {
+                flags, shutdown, ..
+            } if *flags & open_flags::O_ACCMODE == open_flags::O_RDWR => *shutdown |= mask,
+            File::Datagram(socket) if socket.peer.is_some() => socket.shutdown |= mask,
+            File::Listener { .. } | File::Datagram(_) => return Err(-errno::ENOTCONN),
+            _ => return Err(-errno::ENOTSOCK),
+        }
+        Ok(0)
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(super) fn recvfrom(fd: u64, bytes: &mut [u8]) -> Result<(usize, Option<String>), i64> {
@@ -2821,6 +2908,7 @@ fn datagram_pair(kind: u64) -> Result<[i32; 2], i64> {
             ns.install(
                 fd,
                 File::Datagram(DatagramSocket {
+                    shutdown: 0,
                     peer: Some(peer),
                     bound: None,
                     queue: VecDeque::new(),
@@ -2867,6 +2955,7 @@ fn stream_pair(
             ns.install(
                 fd,
                 File::Stream {
+                    shutdown: 0,
                     peer: Some(peer),
                     peer_cred,
                     rights: VecDeque::new(),
@@ -2972,7 +3061,7 @@ pub(super) fn send_connected(fd: u64, bytes: &[u8]) -> i64 {
             ns.write(fd, bytes)
         }
         Ok(File::Listener { .. }) => Err(-errno::ENOTCONN),
-        Ok(File::Datagram(socket)) => ns.send_paired_datagram(socket.peer, bytes),
+        Ok(File::Datagram(socket)) => ns.send_paired_datagram(socket.peer, socket.shutdown, bytes),
         Ok(_) => Err(-errno::ENOTSOCK),
         Err(error) => Err(error),
     })

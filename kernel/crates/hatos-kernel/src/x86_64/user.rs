@@ -3127,6 +3127,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         41..=43 | 49..=51 | 54 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
         45 => recvfrom_task(frame),
+        48 => super::fs::shutdown(args[0], pid_arg(args[1])),
         46 => send_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         47 => receive_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
         22 => descriptor_pair(args[0], || super::fs::pipe(0)),

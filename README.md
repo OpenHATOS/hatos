@@ -207,6 +207,7 @@ releases the claim when that leader exits.
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
 packet. Each receive consumes one packet and discards any truncated bytes.
+Connected Unix stream and datagram sockets support directional shutdown.
 A readlink of `/proc/self/exe` reports the calling process's executable
 path as resolved at its last successful exec.
 
