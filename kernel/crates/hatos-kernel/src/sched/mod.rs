@@ -627,15 +627,17 @@ pub fn clone_current(
     };
     let ttbr0 = child_vm.lock().root_pa();
 
-    if (flags & proc::CLONE_CHILD_SETTID) != 0 && child_tid_va != 0 {
-        let _ = child_vm
-            .lock()
-            .write_user_bytes(child_tid_va, &child_pid.to_le_bytes());
-    }
     if (flags & proc::CLONE_PARENT_SETTID) != 0 && parent_tid_va != 0 {
-        let _ = parent_vm
+        parent_vm
             .lock()
-            .write_user_bytes(parent_tid_va, &child_pid.to_le_bytes());
+            .write_user_bytes(parent_tid_va, &child_pid.to_le_bytes())
+            .ok_or(-errno::EFAULT)?;
+    }
+    if (flags & proc::CLONE_CHILD_SETTID) != 0 && child_tid_va != 0 {
+        child_vm
+            .lock()
+            .write_user_bytes(child_tid_va, &child_pid.to_le_bytes())
+            .ok_or(-errno::EFAULT)?;
     }
 
     let task = Box::new(Task {
