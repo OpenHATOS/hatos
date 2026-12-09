@@ -381,6 +381,7 @@ struct Identity {
     session: i32,
     parent_death_signal: u8,
     pending_control: u16,
+    nofile: [u64; 2],
 }
 
 const CONTROL_SIGNALS: [u8; 3] = [1, 2, 15];
@@ -474,6 +475,7 @@ static mut ACTIVE: Identity = Identity {
     session: 1,
     parent_death_signal: 0,
     pending_control: 0,
+    nofile: [super::fs::FD_LIMIT; 2],
 };
 static mut ACTIVE_MEMORY: Option<Vec<u8>> = None;
 static mut SHARED_MAPPINGS: SharedMappings = BTreeMap::new();
@@ -2293,6 +2295,26 @@ fn file_offset(offset: u64) -> Result<usize, i64> {
     usize::try_from(signed).map_err(|_| -errno::EINVAL)
 }
 
+fn read_task(frame: &mut SyscallFrame) -> i64 {
+    loop {
+        let result = file_io(0, &frame.args);
+        if result != -errno::EAGAIN || !super::fs::blocking_pipe_reader(frame.args[0]) {
+            return result;
+        }
+        if alarm_due() || child_signal_due() || pending_control_signal().is_some() {
+            return -errno::EINTR;
+        }
+        // SAFETY: Only this CPU can schedule x86 tasks.
+        if unsafe {
+            (*addr_of_mut!(VFORK_PARENT)).is_none() && !(*addr_of_mut!(RUNNABLE)).is_empty()
+        } {
+            frame.instruction -= 2;
+            return schedule(frame, 0);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn file_io(number: u64, args: &[u64; 6]) -> i64 {
     let [fd, address, length, ..] = *args;
     match number {
@@ -3528,7 +3550,8 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
 fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     let args = frame.args;
     match number {
-        0 | 1 | 17 | 18 | 77 => file_io(number, &args),
+        0 => read_task(frame),
+        1 | 17 | 18 | 77 => file_io(number, &args),
         2 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::open(None, &path, args[1], args[2]),
@@ -3627,6 +3650,56 @@ fn dispatch(frame: &mut SyscallFrame, number: u64) -> i64 {
     }
 }
 
+pub(super) fn descriptor_limit() -> u64 {
+    // SAFETY: Only the dispatcher owns the active task limits.
+    unsafe { ACTIVE.nofile[0] }
+}
+
+fn fd_resource_limit(
+    number: u64,
+    [first, second, third, fourth, ..]: [u64; 6],
+) -> Result<i64, i64> {
+    let (resource, new, old) = match number {
+        97 if second != 0 => (first, 0, second),
+        160 if second != 0 => (first, second, 0),
+        97 | 160 => return Err(-errno::EFAULT),
+        _ if first == 0 || pid_arg(first) == current_pid() => (second, third, fourth),
+        _ => return Err(-errno::ESRCH),
+    };
+    if resource != 7 {
+        return Err(-errno::EINVAL);
+    }
+    // SAFETY: Only the dispatcher accesses the active task limits.
+    let previous = unsafe { ACTIVE.nofile };
+    let next = if new == 0 {
+        None
+    } else {
+        let input = user_buffer(new, 16, false).ok_or(-errno::EFAULT)?;
+        // SAFETY: Both consecutive u64 values are readable.
+        let limits = unsafe { input.cast::<[u64; 2]>().read_unaligned() };
+        if limits[0] > limits[1] {
+            return Err(-errno::EINVAL);
+        }
+        if limits[1] > super::fs::FD_LIMIT
+            || (limits[1] > previous[1]
+                && !current_credentials().is_privileged(kernel_core::cred::CAP_SYS_RESOURCE))
+        {
+            return Err(-errno::EPERM);
+        }
+        Some(limits)
+    };
+    if old != 0 {
+        let output = user_buffer(old, 16, true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The checked output holds both limits.
+        unsafe { output.cast::<[u64; 2]>().write_unaligned(previous) };
+    }
+    if let Some(next) = next {
+        // SAFETY: Only the dispatcher changes the active task limits.
+        unsafe { ACTIVE.nofile = next };
+    }
+    Ok(0)
+}
+
 fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
     let result = match number {
         92 | 94 => read_path(args[0]).and_then(|path| {
@@ -3640,6 +3713,7 @@ fn remaining_syscall(number: u64, args: [u64; 6]) -> i64 {
         }),
         // Resident RAM backing and the absence of swap keep all user pages locked.
         157 => parent_death_prctl(args),
+        97 | 160 | 302 => fd_resource_limit(number, args),
         151 if args[0] & 3 != 0 && args[0] & !7 == 0 => Ok(0),
         151 => Err(-errno::EINVAL),
         152 => Ok(0),

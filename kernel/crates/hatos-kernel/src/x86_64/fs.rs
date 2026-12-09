@@ -116,7 +116,7 @@ struct RightsMessage {
     files: Vec<u64>,
 }
 
-const FD_LIMIT: u64 = 128;
+pub(super) const FD_LIMIT: u64 = 128;
 
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -936,7 +936,7 @@ impl Namespace {
     }
 
     fn allocate_fd(&self, start: u64) -> Result<u64, i64> {
-        (start..FD_LIMIT)
+        (start..super::user::descriptor_limit())
             .find(|fd| !self.descriptors.contains_key(fd))
             .ok_or(-errno::EMFILE)
     }
@@ -2049,6 +2049,17 @@ pub(super) fn open(dir: Option<u64>, path: &str, flags: u64, mode: u64) -> i64 {
         )
 }
 
+pub(super) fn blocking_pipe_reader(fd: u64) -> bool {
+    with_root(|ns| {
+        Ok(matches!(
+            ns.file(fd)?,
+            File::Stream { peer_cred: None, flags, .. }
+                if flags & (open_flags::O_ACCMODE | open_flags::O_NONBLOCK) == open_flags::O_RDONLY
+        ))
+    })
+    .unwrap_or(false)
+}
+
 pub(super) fn read(fd: u64, output: &mut [u8]) -> i64 {
     with_root(|ns| {
         let count = ns.read(fd, output)?;
@@ -3089,7 +3100,7 @@ fn stream_pair(
 
 pub(super) fn dup2(source: u64, target: u64) -> i64 {
     with_root(|ns| {
-        if target >= FD_LIMIT {
+        if target >= super::user::descriptor_limit() {
             return Err(-errno::EBADF);
         }
         if source == target {
@@ -3112,7 +3123,7 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
                 return Ok(0);
             }
             fd_cmd::F_DUPFD | fd_cmd::F_DUPFD_CLOEXEC => {
-                if flags >= FD_LIMIT {
+                if flags >= super::user::descriptor_limit() {
                     return Err(-errno::EINVAL);
                 }
                 let target = ns.allocate_fd(flags)?;

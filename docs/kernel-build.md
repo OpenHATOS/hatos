@@ -106,6 +106,8 @@ Connected Unix stream and datagram sockets support directional shutdown.
 Unix sequenced-packet pairs preserve message boundaries, report
 truncation in recvmsg, and can transfer file descriptors with SCM_RIGHTS.
 Socket clients can query SO_ERROR after a synchronous kernel connect.
+Service launchers can set their descriptor limit within the x86 ceiling
+of 128 and block on pipe reads while their child starts.
 A readlink of `/proc/self/exe` reports the calling process's executable
 path as resolved at its last successful exec.
 

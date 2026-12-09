@@ -240,7 +240,7 @@ extern "C" fn main(
             return 33;
         }
     }
-    if !test_socket_messages() {
+    if !test_socket_messages() || !test_fd_limits() || !test_blocking_pipe() {
         return 34;
     }
     if !test_positioned_file_io() || !test_renameat() || !test_sigbus_disposition() {
@@ -373,6 +373,46 @@ fn test_blocking_datagram() -> bool {
             && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
             && status == 0
             && close(left) == 0
+    }
+}
+
+fn test_fd_limits() -> bool {
+    let mut previous = [0_u64; 2];
+    let reduced = [32_u64, 128];
+    // SAFETY: The limit buffers match the Linux rlimit ABI.
+    unsafe {
+        syscall(97, 7_u32, previous.as_mut_ptr()) == 0
+            && previous == [128; 2]
+            && syscall(302, 0_u32, 7_u32, reduced.as_ptr(), 0_u64) == 0
+            && syscall(33, 1_i32, 32_i32) == -1
+            && *__errno_location() == 9
+            && syscall(160, 7_u32, previous.as_ptr()) == 0
+    }
+}
+
+fn test_blocking_pipe() -> bool {
+    let mut descriptors = [-1_i32; 2];
+    let mut status = -1_i32;
+    let mut byte = 0_u8;
+    // SAFETY: Pipe descriptors, read byte, and wait status are writable.
+    unsafe {
+        if syscall(22, descriptors.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let [reader, writer] = descriptors;
+        let child = syscall(57);
+        if child == 0 {
+            let sent = write(writer, b"b".as_ptr(), 1) == 1;
+            syscall(231, i32::from(!sent));
+            return false;
+        }
+        child > 0
+            && close(writer) == 0
+            && read(reader, &raw mut byte, 1) == 1
+            && byte == b'b'
+            && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
+            && status == 0
+            && close(reader) == 0
     }
 }
 
