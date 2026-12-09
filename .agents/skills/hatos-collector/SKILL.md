@@ -1,9 +1,20 @@
 ---
 name: hatos-collector
-description: Operate or troubleshoot the HATOS syslog collector on Kudzu. Use for systemd user service control, ingestion checks, SQLite full-text searches, archive searches, and tracing forwarded VM boots or shutdowns.
+description: Operate and troubleshoot the guest OTLP collector and the host TLS syslog collector. Use for telemetry ingestion checks, service control, and searching retained journal records.
 ---
 
-# HATOS collector
+# HATOS collectors
+
+## Guest OTLP collector
+
+For guests configured with an HTTPS receiver, run `/bin/hatosctl status otel-collector.service`
+and `/bin/hatosctl logs otel-collector.service` inside the guest. Confirm that
+`/run/hatos-otlp.sock` exists. Check guest time, receiver reachability, and runtime
+TLS configuration from the [collector setup guide](../../../docs/telemetry.md#guest-otlp-collector).
+Query the configured receiver by guest instance to verify logs, metrics, and traces.
+The guest journal remains available through `hatosctl logs` during receiver outages.
+
+## Host TLS syslog collector
 
 Kudzu runs the collector as the current user's `hatos-logd.service`, listening on
 `127.0.0.1:6514`. Forwarding-enabled guests use `10.0.2.2:6514`. Run host commands
@@ -24,9 +35,9 @@ for forwarding setup and retention.
   If ingestion is missing, check the listener with `ss -ltn 'sport = :6514'`,
   then inspect collector diagnostics and confirm that the guest opted into forwarding.
 
-## OpenObserve telemetry
+## Host development gateway
 
-Latency telemetry goes to OpenObserve through `hatos-otel-gateway`. Check
+In the development gateway setup, latency telemetry goes to OpenObserve through `hatos-otel-gateway`. Check
 `systemctl --user is-active hatos-openobserve.service hatos-otel-gateway.service`
 and `ss -ltn 'sport = :5080 or sport = :4318'` (5080 must be loopback only).
 `just telemetry-install` installs or updates both; `just smoke-telemetry` proves

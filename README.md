@@ -367,6 +367,8 @@ Unit definitions in `config/units/` select graphical, console, or multi-user
 targets. PID 1 has no GUI dependencies. Use `/bin/hatosctl status` and
 `/bin/hatosctl logs [UNIT] [OPTIONS]` inside HATOS. See
 [system services](docs/services.md#read-the-service-journal) for administration.
+To export to a configured OTLP/HTTPS receiver, see the
+[guest collector setup](docs/telemetry.md#guest-otlp-collector).
 Use `just telemetry-install` on Kudzu for [OpenObserve](https://openobserve.ai)
 (AGPL-3.0; a host-only development tool that is never shipped or linked into
 HATOS) and the telemetry gateway; see
