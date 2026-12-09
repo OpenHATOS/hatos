@@ -535,8 +535,17 @@ struct ChildExit {
     status: i32,
 }
 
-const PROCESS_SLOTS: usize = 32;
-const RUNNABLE_LIMIT: usize = 64;
+// COSMIC starts several services and thread pools alongside the compositor.
+const PROCESS_SLOTS: usize = if cfg!(feature = "x86-desktop-memory") {
+    64
+} else {
+    32
+};
+const RUNNABLE_LIMIT: usize = if cfg!(feature = "x86-desktop-memory") {
+    256
+} else {
+    64
+};
 static mut EXITED_CHILDREN: [Option<ChildExit>; PROCESS_SLOTS] = [None; PROCESS_SLOTS];
 
 fn active_backing() -> *mut u8 {

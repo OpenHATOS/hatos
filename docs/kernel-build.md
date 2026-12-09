@@ -282,6 +282,8 @@ directory containing that log. The x86-64 KVM test authenticated as UID 1001,
 opened the newly created file, and saved 40 bytes, including the final
 newline. The guest verifier reported an exact match.
 
+The desktop kernel profile reserves 64 process slots and allows up to 256
+queued tasks for the compositor, desktop services, and their worker threads.
 Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
 XWayland is unavailable. The panel and some desktop services may fail
