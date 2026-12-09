@@ -87,7 +87,8 @@ window for the executable, anonymous memory, heap, and stack. The first
 The x86 private process window starts at 4 GiB, above the kernel identity map.
 Use position-independent x86 guest executables for this layout.
 The RAM root reads unchanged file bytes directly from the embedded archive
-and allocates separate storage on the first write.
+and allocates separate storage on the first write. Private file mappings
+read directly into their reserved process backing pages.
 New processes can fail to allocate memory before the task table fills.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.

@@ -1257,25 +1257,21 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
             start..end
         }
     };
-    let mut file_bytes = Vec::new();
-    if flags & MAP_ANONYMOUS == 0 {
-        file_bytes
-            .try_reserve_exact(length)
-            .map_err(|_| -errno::ENOMEM)?;
-        file_bytes.resize(length, 0);
-        let count = super::fs::pread(fd, &mut file_bytes, file_offset);
-        if count < 0 {
-            return Err(count);
-        }
-        file_bytes.truncate(usize::try_from(count).map_err(|_| -errno::EIO)?);
-    }
     let address = USER_BASE + range.start;
-    // SAFETY: The reserved mapping lies within the current task's backing,
-    // and all I/O has completed before replacing any pages.
+    // SAFETY: The task owns the full destination range. pread returns before
+    // touching it if the regular file or descriptor cannot be read.
     unsafe {
-        let output = active_backing().add(range.start);
-        output.write_bytes(0, size);
-        copy_nonoverlapping(file_bytes.as_ptr(), output, file_bytes.len());
+        let output = core::slice::from_raw_parts_mut(active_backing().add(range.start), size);
+        let populated = if flags & MAP_ANONYMOUS == 0 {
+            let count = super::fs::pread(fd, output, file_offset);
+            if count < 0 {
+                return Err(count);
+            }
+            usize::try_from(count).map_err(|_| -errno::EIO)?
+        } else {
+            0
+        };
+        output[populated..].fill(0);
         if !fixed {
             NEXT_MAPPING = range.end;
         }
@@ -2437,13 +2433,16 @@ fn futex(frame: &mut SyscallFrame) -> Result<i64, i64> {
         return Err(-errno::EINVAL);
     }
     let word = user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
-    let value = u32::try_from(value).map_err(|_| -errno::EINVAL)?;
+    let low_word = |word| u32::try_from(word & u64::from(u32::MAX)).unwrap_or(0);
+    let value = low_word(value);
+    let operation = u64::from(low_word(operation));
     let command = operation & !(128 | 256);
     let bitset = if matches!(command, 9 | 10) {
-        u32::try_from(requested_mask)
-            .ok()
-            .filter(|mask| *mask != 0)
-            .ok_or(-errno::EINVAL)?
+        let mask = low_word(requested_mask);
+        if mask == 0 {
+            return Err(-errno::EINVAL);
+        }
+        mask
     } else {
         u32::MAX
     };

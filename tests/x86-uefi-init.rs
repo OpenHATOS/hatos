@@ -207,6 +207,9 @@ extern "C" fn main(
     if !test_random() || !test_threads() {
         return 30;
     }
+    if !test_private_file_mapping() {
+        return 47;
+    }
     const LARGE_MAP: usize = 20 * 1024 * 1024;
     // SAFETY: The length is page-aligned and no file or address hint is supplied.
     let large = unsafe { mmap(ptr::null_mut(), LARGE_MAP, 3, 0x22, -1, 0) };
@@ -1144,6 +1147,32 @@ fn test_threads() -> bool {
             && byte == b'x'
             && close(pipe[0]) == 0
             && close(pipe[1]) == 0
+    }
+}
+
+fn test_private_file_mapping() -> bool {
+    let mut original = [0_u8; 4];
+    // SAFETY: The C path is terminated. The test accesses only four bytes
+    // after mmap succeeds and writes only after mprotect grants write access.
+    unsafe {
+        let file = open(c"/exec-child".as_ptr(), 0);
+        if file < 0 {
+            return false;
+        }
+        let page = mmap(ptr::null_mut(), 4096, 1, 2, file, 0);
+        if page.addr() == usize::MAX {
+            return false;
+        }
+        if page.cast::<[u8; 4]>().read() != *b"\x7fELF" {
+            return false;
+        }
+        if syscall(10, page, 4096_usize, 3_u64) != 0 {
+            return false;
+        }
+        page.write_volatile(b'X');
+        read(file, original.as_mut_ptr(), original.len()) == 4
+            && original == *b"\x7fELF"
+            && close(file) == 0
     }
 }
 
