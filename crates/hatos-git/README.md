@@ -42,8 +42,8 @@ identity resolves. A failed fetch names a fixed cause category; redirects, crede
 CA files are not supported. The compiled-in Mozilla roots are the sole trust
 store. Proxies come from the environment and `protocol.version` is honored.
 Fetch accepts a configured remote name. After fetch, use
-`hgit checkout -b X origin/X` to create a local branch. Later checkout does not
-yet run clone's unsafe-tree preflight. Clone ignores repository path overrides
+`hgit checkout -b X origin/X` to create a local branch. Checkout runs
+clone's unsafe-tree preflight before modifying the working tree. Clone ignores repository path overrides
 from Git environment variables and verifies its worktree, Git directory and
 index before fetching and checkout. TLS uses
 ureq and rustls (MIT OR Apache-2.0; rustls also ISC), the pre-release and
