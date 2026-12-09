@@ -252,7 +252,7 @@ extern "C" fn main(
     if !test_pointer_device() {
         return 37;
     }
-    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() {
+    if !test_credentials() || !test_account_switch() || !test_parent_death() || !test_alarm_handler() || !test_child_handler() {
         return 38;
     }
     let message =
@@ -2048,6 +2048,30 @@ fn test_alarm_handler() -> bool {
             && *__errno_location() == 4
             && ALARM_DELIVERED.load(core::sync::atomic::Ordering::Relaxed) == 14
             && syscall(37, 0_u32) == 0
+    }
+}
+
+fn test_child_handler() -> bool {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    // SAFETY: The signal target has the C ABI and wait4 gets a writable status.
+    unsafe {
+        if signal(17, record_alarm) == usize::MAX {
+            return false;
+        }
+        let child = syscall(57);
+        if child == 0 {
+            syscall(231, 23_i32);
+            return false;
+        }
+        let mut status = -1_i32;
+        child > 0
+            && syscall(7, 0_u64, 0_u64, 1000_i32) == -1
+            && *__errno_location() == 4
+            && ALARM_DELIVERED.load(core::sync::atomic::Ordering::Relaxed) == 17
+            && syscall(61, child, &raw mut status, 0_i32, 0_u64) == child
+            && status == 23 << 8
     }
 }
 

@@ -94,7 +94,9 @@ a parent-death SIGTERM or SIGKILL. The kernel delivers the signal at
 a syscall boundary and reports signal termination through wait4.
 The x86 guest can arm an alarm, interrupt poll or epoll, and return
 from a SIGALRM handler. The alarm is checked cooperatively in kernel
-calls, and handler return restores the saved register state.
+calls, and handler return restores the saved register state. A child exit
+can also interrupt poll or epoll with SIGCHLD. The exit status stays
+available through wait4.
 
 The x86 kernel supports connected Unix datagram pairs for session
 workers. Blocking `recvfrom` yields to runnable tasks while waiting for a
