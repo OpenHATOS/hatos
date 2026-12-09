@@ -201,7 +201,7 @@ extern "C" fn main(
     if !test_unix_listener() {
         return 28;
     }
-    if !test_epoll() || !test_notifications() || !test_inotify() {
+    if !test_epoll() || !test_notifications() || !test_inotify() || !test_uevent_monitor() {
         return 29;
     }
     if !test_random() || !test_threads() {
@@ -1144,6 +1144,24 @@ fn test_threads() -> bool {
             && byte == b'x'
             && close(pipe[0]) == 0
             && close(pipe[1]) == 0
+    }
+}
+
+fn test_uevent_monitor() -> bool {
+    let address = [16_u32, 0, 2];
+    let mut bound = [0_u32; 3];
+    let mut length = size_of_val(&bound) as u32;
+    let pass_credentials = 1_u32;
+    // SAFETY: The socket calls use a complete sockaddr_nl and option word.
+    unsafe {
+        let fd = syscall(41, 16_u64, 0x80802_u64, 15_u64);
+        fd >= 0
+            && syscall(54, fd, 1_u64, 16_u64, &raw const pass_credentials, 4_u64) == 0
+            && syscall(49, fd, address.as_ptr(), size_of_val(&address)) == 0
+            && syscall(51, fd, bound.as_mut_ptr(), &raw mut length) == 0
+            && length == 12
+            && bound == [16, u32::try_from(getpid()).unwrap_or(0), 2]
+            && syscall(3, fd) == 0
     }
 }
 

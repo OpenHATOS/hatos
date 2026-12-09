@@ -49,6 +49,7 @@ pub enum Machine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElfImage {
     pub entry: u64,
+    pub load_bias: u64,
     pub phdr_vaddr: u64,
     pub phentsize: u16,
     pub phnum: u16,
@@ -274,6 +275,7 @@ pub fn parse_with_bias(bytes: &[u8], machine: Machine, bias: u64) -> Result<ElfI
 
     Ok(ElfImage {
         entry: e_entry,
+        load_bias,
         phdr_vaddr,
         phentsize: e_phentsize,
         phnum: e_phnum,

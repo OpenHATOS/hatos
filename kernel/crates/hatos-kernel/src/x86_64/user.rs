@@ -10,9 +10,8 @@ use kernel_core::{
     elf::ElfImage,
 };
 
-pub(super) const USER_BASE: usize = 0x4000_0000;
+pub(super) const USER_BASE: usize = FOUR_GIB;
 pub(super) const USER_SIZE: usize = 64 * 1024 * 1024;
-const INTERPRETER_BASE: usize = USER_BASE + 32 * 1024 * 1024;
 const BRK_BASE: usize = 48 * 1024 * 1024;
 const STACK_SIZE: usize = 256 * 1024;
 const PAGE_SIZE: usize = 4096;
@@ -178,7 +177,7 @@ fn initial_stack(
         6,
         PAGE_SIZE as u64,
         7,
-        interpreter.map_or(0, |_| INTERPRETER_BASE as u64),
+        interpreter.map_or(0, |loader| loader.load_bias),
         9,
         image.entry,
         23,
@@ -228,11 +227,13 @@ fn refresh_user_pages() {
 /// Map the probe's fixed ring-3 region, with supervisor-only kernel leaves.
 pub(super) unsafe fn map(root: *mut u64) {
     let backing = active_backing();
-    // SAFETY: The caller allocated six aligned identity-map pages followed by
+    // SAFETY: The caller allocated the identity map, one user directory and
     // USER_LEAF_TABLES pages for the private user window.
     unsafe {
-        let directory = root.add(3 * 512);
-        let pages = root.add(6 * 512);
+        let directory = root.add(super::USER_DIRECTORY * 512);
+        root.add(512 + super::IDENTITY_DIRECTORIES)
+            .write(directory as u64 | 7);
+        let pages = root.add(super::USER_TABLE_START * 512);
         USER_PAGES = pages;
         super::gop::init_pages(directory);
         let rights = addr_of_mut!(RIGHTS).cast::<u64>();
@@ -846,12 +847,15 @@ fn exec_child(frame: &mut SyscallFrame) -> Result<i64, i64> {
     let elf = super::fs::executable(&path, USER_SIZE)?;
     let image = validate_image(&elf, USER_BASE, USER_BASE + BRK_BASE)?;
     let interpreter = if let Some(path) = image.interpreter(&elf) {
-        if image.highest_vaddr > INTERPRETER_BASE as u64 {
-            return Err(-errno::ENOEXEC);
-        }
+        let base = usize::try_from(image.highest_vaddr)
+            .map_err(|_| -errno::ENOEXEC)?
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(-errno::ENOEXEC)?;
+        let end = USER_BASE + BRK_BASE;
+        let room = end.checked_sub(base).ok_or(-errno::ENOEXEC)?;
         let path = core::str::from_utf8(&path[..path.len() - 1]).map_err(|_| -errno::ENOEXEC)?;
-        let bytes = super::fs::executable(path, BRK_BASE - (INTERPRETER_BASE - USER_BASE))?;
-        let loader = validate_image(&bytes, INTERPRETER_BASE, USER_BASE + BRK_BASE)?;
+        let bytes = super::fs::executable(path, room)?;
+        let loader = validate_image(&bytes, base, end)?;
         if loader.interpreter(&bytes).is_some() {
             return Err(-errno::ENOEXEC);
         }
@@ -2066,6 +2070,48 @@ fn getsockopt(args: &[u64; 6]) -> Result<i64, i64> {
     Ok(0)
 }
 
+fn uevent_bind(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    if length < 12 {
+        return Err(-errno::EINVAL);
+    }
+    let input = user_buffer(address, 12, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The checked range contains the three words of sockaddr_nl.
+    let [family, pid, groups] = unsafe { input.cast::<[u32; 3]>().read_unaligned() };
+    if family & 0xffff != 16 {
+        return Err(-errno::EINVAL);
+    }
+    super::fs::uevent_bind(fd, [pid, groups], u32::try_from(current_pid()).unwrap_or(0))
+}
+
+fn uevent_name(fd: u64, address: u64, length: u64) -> Result<i64, i64> {
+    let [pid, groups] = super::fs::uevent_address(fd).ok_or(-errno::ENOTSOCK)?;
+    let amount = user_buffer(length, 4, true)
+        .ok_or(-errno::EFAULT)?
+        .cast::<[u8; 4]>();
+    let words = [16_u32, pid, groups];
+    // SAFETY: The checked socklen_t may be unaligned.
+    let count = u32::from_ne_bytes(unsafe { amount.read() }).min(12) as usize;
+    if count != 0 {
+        let output = user_buffer(address, count, true).ok_or(-errno::EFAULT)?;
+        // SAFETY: The initialized sockaddr and checked guest destination cover count bytes.
+        unsafe { copy_nonoverlapping(words.as_ptr().cast::<u8>(), output, count) };
+    }
+    // SAFETY: The socklen_t was validated before copying.
+    unsafe { amount.write(12_u32.to_ne_bytes()) };
+    Ok(0)
+}
+
+fn uevent_option(&[fd, level, option, address, length, _]: &[u64; 6]) -> Result<i64, i64> {
+    if length != 4 {
+        return Err(-errno::EINVAL);
+    }
+    let value = user_buffer(address, 4, false).ok_or(-errno::EFAULT)?;
+    // SAFETY: The option value is four readable bytes.
+    super::fs::uevent_option(fd, level, option, unsafe {
+        value.cast::<u32>().read_unaligned()
+    })
+}
+
 fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
     let [fd, address, length, flags, ..] = *args;
     match number {
@@ -2075,6 +2121,11 @@ fn unix_socket_call(number: u64, args: &[u64; 6]) -> i64 {
             |path| super::fs::connect(fd, &path, socket_credentials()),
         ),
         43 => accept_socket(fd, address, length, 0),
+        49 if super::fs::uevent_address(fd).is_some() => {
+            uevent_bind(fd, address, length).unwrap_or_else(|error| error)
+        }
+        51 => uevent_name(fd, address, length).unwrap_or_else(|error| error),
+        54 => uevent_option(args).unwrap_or_else(|error| error),
         49 => {
             unix_path(address, length).map_or_else(|error| error, |path| super::fs::bind(fd, &path))
         }
@@ -2560,6 +2611,34 @@ fn readlink_call(number: u64, [first, second, third, fourth, ..]: [u64; 6]) -> i
     result.unwrap_or_else(|error| error)
 }
 
+fn access(number: u64, [first, second, third, fourth, ..]: [u64; 6]) -> Result<i64, i64> {
+    let (directory, address, mode, flags) = if number == 21 {
+        (None, first, second, 0)
+    } else {
+        (
+            dirfd(first),
+            second,
+            third,
+            if number == 439 { fourth } else { 0 },
+        )
+    };
+    if mode & !7 != 0 || flags & !0x300 != 0 {
+        return Err(-errno::EINVAL);
+    }
+    let path = read_path(address)?;
+    let file = super::fs::stat_at(directory, &path, flags & 0x100 == 0)?;
+    // The x86 namespace still has a single effective root identity. Root
+    // must still have at least one executable mode bit on regular files.
+    if mode & 1 != 0
+        && file.st_mode & 0o111 == 0
+        && file.st_mode & kernel_core::abi::file_mode::S_IFMT
+            == kernel_core::abi::file_mode::S_IFREG
+    {
+        return Err(-errno::EACCES);
+    }
+    Ok(0)
+}
+
 fn inotify_call(number: u64, [first, second, third, ..]: [u64; 6]) -> Result<i64, i64> {
     match number {
         253 => super::fs::inotify_init(0),
@@ -2602,7 +2681,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         286 | 287 => timerfd_spec(number, args).unwrap_or_else(|error| error),
         253..=255 | 294 => inotify_call(number, args).unwrap_or_else(|error| error),
         262 => newfstatat(&args),
-        41..=43 | 49 | 50 | 55 | 288 => unix_socket_call(number, &args),
+        41..=43 | 49..=51 | 54 | 55 | 288 => unix_socket_call(number, &args),
         44 => sendto(&args),
         45 => recvfrom(&args),
         46 => send_message(args[0], args[1], args[2]).unwrap_or_else(|error| error),
@@ -2620,10 +2699,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         80 => read_path(args[0]).map_or_else(|error| error, |path| super::fs::chdir(&path)),
         82 => rename(args[0], args[1]),
         87 => unlink(None, args[0]),
-        263 if args[2] & u64::from(u32::MAX) == 0 => {
-            let cwd = args[0] & u64::from(u32::MAX) == 0xffff_ff9c;
-            unlink((!cwd).then_some(args[0]), args[1])
-        }
+        263 if args[2] & u64::from(u32::MAX) == 0 => unlink(dirfd(args[0]), args[1]),
         90 => read_path(args[0]).map_or_else(
             |error| error,
             |path| super::fs::chmod(&path, u32::try_from(args[1] & 0o7777).unwrap_or(0)),
@@ -2654,6 +2730,7 @@ extern "sysv64" fn dispatch_syscall(number: u64, frame: *mut SyscallFrame) -> i6
         13 => sigaction(&args),
         14 => sigprocmask(&args),
         20 => writev(args[0], args[1], args[2]),
+        21 | 269 | 439 => access(number, args).unwrap_or_else(|error| error),
         33 => super::fs::dup2(args[0], args[1]),
         39 => i64::from(current_pid()),
         186 => i64::from(current_tid()),

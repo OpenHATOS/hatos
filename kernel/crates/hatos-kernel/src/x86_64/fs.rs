@@ -77,6 +77,12 @@ struct EpollWatch {
 
 enum File {
     Epoll(VecDeque<EpollWatch>),
+    UeventMonitor {
+        address: Option<[u32; 2]>,
+        flags: u32,
+        pass_credentials: bool,
+        buffer_size: u32,
+    },
     Inotify(inotify::Inotify, u32),
     EventCounter {
         value: u64,
@@ -422,6 +428,11 @@ impl Namespace {
                 st_mode: file_mode::S_IFCHR | 0o440,
                 st_nlink: 1,
                 st_rdev: (13 << 8) | input_minor(*input),
+                ..Stat::default()
+            }),
+            File::UeventMonitor { .. } => Ok(Stat {
+                st_mode: file_mode::S_IFSOCK | 0o600,
+                st_nlink: 1,
                 ..Stat::default()
             }),
             File::Epoll(_) | File::Inotify(..) | File::EventCounter { .. } | File::Timer { .. } => {
@@ -1019,6 +1030,7 @@ impl Namespace {
             File::Input(input) => super::ps2::read(*input, output),
             File::Timer { timer, .. } => timer.read(output),
             File::Inotify(watches, _) => watches.read(output),
+            File::UeventMonitor { .. } => Err(-errno::EAGAIN),
             File::EventCounter {
                 value, semaphore, ..
             } => {
@@ -1596,6 +1608,7 @@ fn poll_open(ns: &Namespace, file: &File, events: i16) -> Result<i16, i64> {
         File::Input(input) => i16::from(super::ps2::ready(*input)) * POLLIN,
         File::Timer { timer, .. } => i16::from(timer.ready()) * POLLIN,
         File::Inotify(watches, _) => i16::from(watches.ready()) * POLLIN,
+        File::UeventMonitor { .. } => 0,
         File::EventCounter { value, .. } => {
             (i16::from(*value != 0) * POLLIN) | (i16::from(*value < u64::MAX - 1) * POLLOUT)
         }
@@ -2082,6 +2095,24 @@ pub(super) fn pty_ioctl(fd: u64, request: u32, value: u32) -> Result<u32, i64> {
 }
 
 pub(super) fn socket(domain: u64, kind: u64, protocol: u64) -> i64 {
+    if domain == 16 && protocol == 15 {
+        let base = kind & !(sock::SOCK_CLOEXEC | sock::SOCK_NONBLOCK);
+        if !matches!(base, 2 | 3) {
+            return -errno::EPROTONOSUPPORT;
+        }
+        return with_root(|ns| {
+            let fd = ns.allocate_fd(0)?;
+            let file = File::UeventMonitor {
+                address: None,
+                flags: socket_status(kind),
+                pass_credentials: false,
+                buffer_size: 212_992,
+            };
+            ns.install(fd, file, kind & sock::SOCK_CLOEXEC != 0);
+            i64::try_from(fd).map_err(|_| -errno::EMFILE)
+        })
+        .unwrap_or_else(|error| error);
+    }
     if domain != sock::AF_UNIX {
         return -errno::EAFNOSUPPORT;
     }
@@ -2118,6 +2149,48 @@ fn socket_status(kind: u64) -> u32 {
     } else {
         open_flags::O_NONBLOCK
     }
+}
+
+pub(super) fn uevent_address(fd: u64) -> Option<[u32; 2]> {
+    with_root(|ns| {
+        let File::UeventMonitor { address, .. } = ns.file(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        Ok(address.unwrap_or([0, 0]))
+    })
+    .ok()
+}
+
+pub(super) fn uevent_bind(fd: u64, [pid, groups]: [u32; 2], process: u32) -> Result<i64, i64> {
+    with_root(|ns| {
+        let File::UeventMonitor { address, .. } = ns.file_mut(fd)? else {
+            return Err(-errno::ENOTSOCK);
+        };
+        if address.is_some() {
+            return Err(-errno::EINVAL);
+        }
+        *address = Some([if pid == 0 { process } else { pid }, groups]);
+        Ok(0)
+    })
+}
+
+pub(super) fn uevent_option(fd: u64, level: u64, option: u64, value: u32) -> Result<i64, i64> {
+    with_root(|ns| {
+        let File::UeventMonitor {
+            pass_credentials,
+            buffer_size,
+            ..
+        } = ns.file_mut(fd)?
+        else {
+            return Err(-errno::ENOTSOCK);
+        };
+        match (level, option) {
+            (1, 16) => *pass_credentials = value != 0,
+            (1, 8 | 33) => *buffer_size = value.saturating_mul(2).max(256),
+            _ => return Err(-errno::ENOPROTOOPT),
+        }
+        Ok(0)
+    })
 }
 
 pub(super) fn bind(fd: u64, path: &str) -> i64 {
@@ -2343,6 +2416,7 @@ pub(super) fn fcntl(fd: u64, command: u64, flags: u64) -> i64 {
                 (flags, open_flags::O_RDWR)
             }
             File::Timer { flags, .. } | File::Inotify(_, flags) => (flags, open_flags::O_RDONLY),
+            File::UeventMonitor { flags, .. } => (flags, open_flags::O_RDWR),
             File::Stream { flags, .. } | File::Regular { flags, .. } => (flags, 0),
             File::Console { access, .. }
             | File::Null { access }

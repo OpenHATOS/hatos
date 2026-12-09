@@ -37,6 +37,9 @@ static INITRAMFS: &[u8] = &[];
 
 const INVALID_PARAMETER: usize = (1 << 63) | 2;
 const FOUR_GIB: usize = 1 << 32;
+const IDENTITY_DIRECTORIES: usize = 4;
+const USER_DIRECTORY: usize = 2 + IDENTITY_DIRECTORIES;
+const USER_TABLE_START: usize = USER_DIRECTORY + 1;
 
 type AllocatePages = unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> usize;
 type GetMemoryMap =
@@ -47,7 +50,7 @@ type ExitBootServices = unsafe extern "efiapi" fn(usize, usize) -> usize;
 struct MemoryMap([u8; 65536]);
 
 #[repr(C, align(4096))]
-struct PageTables([[u64; 512]; 6 + user::USER_LEAF_TABLES]);
+struct PageTables([[u64; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
 
 #[repr(C, packed)]
 struct DescriptorTable {
@@ -56,7 +59,7 @@ struct DescriptorTable {
 }
 
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
-static mut TABLES: PageTables = PageTables([[0; 512]; 6 + user::USER_LEAF_TABLES]);
+static mut TABLES: PageTables = PageTables([[0; 512]; USER_TABLE_START + user::USER_LEAF_TABLES]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 #[path = "user.rs"]
 mod user;
@@ -170,7 +173,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     // supervisor pages. The checked code, stack, and tables stay mapped.
     unsafe {
         root.write(root.add(512) as u64 | 7);
-        for directory in 0..4 {
+        for directory in 0..IDENTITY_DIRECTORIES {
             let table = root.add((directory + 2) * 512);
             root.add(512 + directory).write(table as u64 | 7);
             for entry in 0..512 {

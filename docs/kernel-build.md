@@ -83,7 +83,9 @@ fixture verifies mode ioctls and pixel writeback.
 The VM path runs one task at a time. Each process has a 64 MiB private
 window for the executable, anonymous memory, heap, and stack. The first
 48 MiB cover the executable and anonymous maps. The kernel reserves a
-512 MiB heap below 1 GiB for process images and other kernel allocations.
+512 MiB heap in the low 4 GiB for process images and other kernel allocations.
+The x86 private process window starts at 4 GiB, above the kernel identity map.
+Use position-independent x86 guest executables for this layout.
 New processes can fail to allocate memory before the task table fills.
 The framebuffer mapping starts after the private window. The polled QEMU
 i8042 keyboard publishes Linux input events at `/dev/input/event0`.
@@ -116,6 +118,8 @@ filesystem also supports advisory locks and reading symlink targets. The
 inotify smoke covers entry creation, watch removal, and edge-triggered epoll
 readiness after the first event is drained. The x86
 watch backend also emits entry deletion and regular-file write notifications.
+The x86 smoke also checks binding a kobject uevent monitor for the fixed
+VM device set. The monitor has no hotplug event producer.
 The runtime supports signal masks and the default or ignored SIGPIPE disposition.
 Signal delivery and userspace handlers are pending.
 The x86 VM uses CPU RDRAND for `getrandom` and the ELF `AT_RANDOM` entry.

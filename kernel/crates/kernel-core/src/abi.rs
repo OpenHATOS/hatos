@@ -42,6 +42,8 @@ pub mod errno {
     pub const EOVERFLOW: i64 = 75;
     pub const ENOTSOCK: i64 = 88;
     pub const EOPNOTSUPP: i64 = 95;
+    pub const ENOPROTOOPT: i64 = 92;
+    pub const EPROTONOSUPPORT: i64 = 93;
     pub const EAFNOSUPPORT: i64 = 97;
     pub const EADDRINUSE: i64 = 98;
     pub const ENETUNREACH: i64 = 101;
