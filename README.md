@@ -166,6 +166,7 @@ checks console output and anonymous memory mapping. See the
 [x86-64 kernel smoke instructions](docs/kernel-build.md#experimental-x86-64-rust-kernel).
 
 `just check` requires `cargo-nextest` and `cargo-deny`; CI runs nextest with the `ci` profile.
+The justfile sets `RUSTC_WRAPPER` to `sccache` when it is on `PATH` (install it with `cargo binstall sccache`); an existing `RUSTC_WRAPPER` takes precedence, and `RUSTC_WRAPPER= just ...` turns it off. The wrapper applies to `just` recipes and the scripts they call, not to bare `cargo` commands. CI caches both Cargo workspaces (`.` and `kernel/`) with `Swatinem/rust-cache`. The dev profile uses `debug = "line-tables-only"` (backtraces keep file and line, but debuggers lose variable info), and the userspace workspace also uses `split-debuginfo = "unpacked"`. Release profiles are unchanged. Not done: a faster cross linker for `aarch64-unknown-linux-musl` (needs `lld` or `mold` installed) and a reduced-optimization local release profile.
 The dependency licence gate allows GPLv2, MIT, Apache, BSD and the other
 licences listed in [deny.toml](deny.toml). It excludes the GPLv3 family by
 owner policy. HATOS-owned crates are exempt when marked

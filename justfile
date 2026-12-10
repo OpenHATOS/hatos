@@ -2,6 +2,9 @@ ssh_port := env("HATOS_SSH_PORT", "2222")
 # Select the active kernel backend: "rust" (default) or "linux" (upstream submodule fallback).
 kernel := env("HATOS_KERNEL", "rust")
 
+# Cache rustc output with sccache when it is installed. An existing RUSTC_WRAPPER wins.
+export RUSTC_WRAPPER := env("RUSTC_WRAPPER", `command -v sccache || true`)
+
 # Build the active kernel and install it on the persistent SD image.
 build:
     python3 scripts/hatos_launch.py image "{{kernel}}"
