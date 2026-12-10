@@ -175,8 +175,9 @@ OVMF framebuffer modes during boot and exposes a supported mode as `/dev/fb0`.
 The QEMU PS/2 keyboard and relative mouse are available through evdev. An opt-in
 [x86 desktop memory profile](docs/kernel-build.md#x86-desktop-memory-profile)
 provides larger private process windows for experimental sessions and supports
-VirtIO GPU buffers above 4 GiB. The x86 kernel initializes private pages as it
-maps them into each process.
+VirtIO GPU buffers above 4 GiB. The x86 kernel sizes its memory from the UEFI
+memory map and maps a page of RAM when it is first touched, so a process uses
+only the memory it writes. Files in the boot archive are shared copy-on-write.
 `just run-x86-rust-desktop` opens the stock desktop.
 `just smoke-x86-rust-desktop` verifies rendering, mouse launch, and typing in Notes.
 The [experimental COSMIC VM](docs/kernel-build.md#cosmic-login-and-editor-vm)
@@ -224,7 +225,7 @@ shells can seek in x86 RAM files such as their command history. PTY seeks return
 `ESPIPE`. The x86 PTY sends Ctrl+C to the foreground process group when
 terminal signal processing is enabled, including when the foreground command
 is sleeping. The image uses a solid background when the upstream wallpaper is missing.
-The COSMIC VM reserves 48 GiB of guest RAM and allows 512 descriptors per
+The COSMIC VM uses 8 GiB of guest RAM and allows 512 descriptors per
 process to accommodate the panel applets.
 Build with
 `HATOS_COSMIC_EDITOR_PROOF=1` to verify graphical login

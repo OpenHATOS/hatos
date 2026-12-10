@@ -72,10 +72,51 @@ Alpine's BusyBox, so use `/proc`, `/sys` and `ip -4 a`.
 | `build/x86-linux/boot.efi` (Linux with the QEMU config) | Booted; `simpledrm` and the framebuffer console printed the kernel log. It stalled waiting for a root disk because that config has no NVMe or NIC drivers (Verified). |
 | `build/x86-netboot/hatos-netboot.efi` | Built with `scripts/build-x86-netboot.sh` (Linux 7.3.7 fallback kernel plus the full HATOS root as an initramfs, with NVMe, `r8169`, `e1000e` and `igc` drivers). Fetched over HTTP at 05:04:16 and **booted to the HATOS launcher** ("Applications": Console, System Monitor, Notes, Uptime Clock, Files, About) on the Flint capture (Verified). This is HATOS's own compositor and launcher, not COSMIC. |
 
-COSMIC runs today only in QEMU on the x86 Rust-kernel VM branch
-(`x86/issue-351-cosmic-shell`, built with `just build-x86-cosmic` from a separately
-unpacked Alpine COSMIC payload); it has not run on this machine. The HATOS Rust
-kernel has not run userspace on this machine either: only the Linux fallback kernel has.
+COSMIC also runs on this machine on the HATOS Rust kernel. See
+[COSMIC on the HATOS Rust kernel](#cosmic-on-the-hatos-rust-kernel-verified-2026-12-10).
+
+## COSMIC on the HATOS Rust kernel (verified 2026-12-10)
+
+The x86-64 Rust kernel booted the Alpine COSMIC payload on this machine over
+iPXE, with HATOS PID 1. The Flint capture showed the COSMIC greeter, and the
+HID injector logged in as `cosmic`. The panel and dock appeared. A click on
+each dock icon opened COSMIC Terminal, COSMIC Text Editor and COSMIC Files, and
+text typed through the injector appeared in the terminal.
+
+Build and serve the image:
+
+```sh
+HATOS_X86_HARDWARE=1 HATOS_COSMIC_ROOT="$payload" just build-x86-cosmic
+cp build/x86-cosmic/boot-hardware.efi ~/netboot/http/hatos-cosmic-hw.efi
+```
+
+`HATOS_X86_HARDWARE=1` adds the `x86-hardware` kernel feature (xHCI keyboard
+and mouse, on-screen kernel log, igc probe) and writes `boot-hardware.efi`
+(about 780 MiB, because the root filesystem is inside the image). The iPXE
+script chains that file. The download takes about one minute.
+
+What the hardware build does differently from the VM build:
+
+- **Display.** With `hatos.firmware-display=1` on the kernel command line and no
+  VirtIO GPU, the DRM card presents on the firmware's GOP framebuffer. The
+  kernel reports the VirtIO GPU PCI identity so that Mesa uses the same
+  software renderer and dumb buffers as in the VM. The kernel does not set a
+  mode: this firmware leaves the framebuffer at 800x600, and the monitor
+  scales it. Each page flip copies the whole frame. There is no GPU driver.
+- **Input.** Keyboard and mouse reports come from USB HID boot devices on the
+  xHCI controllers. The driver polls the root ports, so a device that connects
+  or resets after boot is found. External hubs are not supported.
+- **Kernel log.** The log is drawn on the screen until the compositor presents
+  its first frame. It wraps to the top of the screen instead of scrolling.
+- **Memory.** The frame pool comes from the firmware memory map (16 GiB here).
+
+Known gaps on this machine: no network stack, no storage (the NVMe drive is
+not touched, and the session is not persistent), no sound, one CPU, 800x600
+only, and `uname` fails in the terminal.
+
+Test the hardware build in QEMU first. A VM with `-vga none -device
+VGA,xres=800,yres=600 -device qemu-xhci -device usb-kbd -device usb-mouse` and
+no VirtIO devices takes the same display and input paths.
 
 ## Limits and cautions
 
@@ -110,6 +151,13 @@ Things that broke on real hardware and how they were fixed:
   merged into the VM image sources.
 - **HID injector.** Opening the serial port resets the ESP32, so use one
   long-lived process that holds the port.
+  The ESP32 keeps power from its UART cable when the mini PC is off, and its
+  firmware can stay stuck after the mini PC power cycles: `STATUS` still says
+  `usb=configured`, but every key or mouse command answers `usb write timeout`.
+  Pulse the CH340 RTS line (the ESP32 EN pin) to hard-reset it once the HATOS
+  kernel is running. The kernel then enumerates it again.
+  COSMIC accelerates the pointer: send small `MOUSE` steps (about 20 counts)
+  and expect the pointer to move about 1.9 times the counts sent.
 - The first boot after a power cycle often restarts about 30 s after the kernel
   download; the second boot is stable. The cause is unknown.
 - The owner allowed wiping the NVMe (it holds a Fedora install) only if needed.
@@ -203,8 +251,8 @@ access; the upstream `pci.rs` is VirtIO-only), `xhci.rs`, `igc.rs` and
 
 | Requirement | State on the mini PC |
 | --- | --- |
-| HID reports | The xHCI driver enumerates the injector (verified). Set Configuration, boot protocol, Configure Endpoint and interrupt polling are written and compile, but have **not been run on the hardware**. |
+| HID reports | Verified: the xHCI driver enumerates the injector, including after an injector reset, and its keyboard and mouse reports drive the COSMIC session. |
 | Network stack | The igc driver sends a DHCPDISCOVER and receives the offer (verified). No request/ACK, ARP, UDP or TCP. `smoltcp` is already a kernel dependency and is the planned stack. |
-| Display path | Text console on the GOP framebuffer (verified). The native kernel's GOP scanout path has not been tried on this machine. |
-| Multi-process ABI | Merged from the native work. Not yet booted on the mini PC: the merged kernel has only been built for it and run under QEMU. |
+| Display path | Verified: text console and DRM scanout on the GOP framebuffer at 800x600. No mode setting and no GPU driver. |
+| Multi-process ABI | Verified by the COSMIC session above. |
 

@@ -84,7 +84,7 @@ directories at `/home` and `/var`. This places the default Rack store and
 application data on disk. The root filesystem still comes from the initramfs.
 For apps that exceed the stock kernel's private memory window, such as
 RustyWX, use `just run-x86-rust-persistent-large build/x86-data.ext4`.
-It uses the desktop memory profile and assigns the VM 20 GiB of RAM.
+It uses the desktop memory profile and assigns the VM 4 GiB of RAM.
 The raw block probe and the ext4 mount use separate boots. The stock desktop
 smoke opened Notes with an ext4 disk attached.
 The fixture also sets and reads back runtime directory permissions and
@@ -305,20 +305,38 @@ require networking, SSH, a persistent disk, or physical hardware.
 ### x86 desktop memory profile
 
 The optional `x86-desktop-memory` kernel feature provides a 768 MiB private
-window per process, a 32 GiB supervisor identity map, and twenty-two 832 MiB
-allocator arenas reserved at boot. The ordinary x86 build uses its existing
-64 MiB private window and smaller heap. The desktop profile reserves backing
-for each live process, so the VM needs enough RAM for the configured arenas.
-The kernel reserves the private backing at fork or exec and initializes pages
-as they become accessible. Fork copies existing mapped pages. Exec clears
-the pages used by the new ELF image and stack. Mapping and heap operations
-initialize their new pages before exposing them.
+window per process. The ordinary x86 build uses its existing 64 MiB private
+window.
+
+The x86 kernel sizes its memory from the UEFI memory map at boot. It does not
+reserve RAM per process. After `ExitBootServices` it builds a pool of free
+4 KiB frames from the conventional, boot-services and loader ranges above
+1 MiB, and it maps a frame only when a page is first touched:
+
+- The kernel heap is a 128 GiB virtual region at 512 GiB. A page fault on an
+  unmapped heap page maps a zeroed frame. Freeing a block of 64 KiB or more
+  returns its whole pages to the pool.
+- A process image is virtual space in that heap. Pages that were never
+  written use no RAM. Fork copies the pages that exist.
+- File mappings and ELF segments from the boot archive share the archive's
+  own pages, read-only, and the kernel copies a page on the first write.
+  `scripts/pack-initramfs.py` pads the archive so that the data of each file
+  of 4096 bytes or more starts on a page boundary. The cpio reader skips the
+  zero words used as padding.
+- Device drivers take physically contiguous memory below 4 GiB from a
+  separate pool (128 MiB in the desktop profiles, 16 MiB otherwise).
+
+The desktop profiles identity map the first 256 GiB of physical memory; the
+ordinary build maps 4 GiB. RAM above the map is not used. The kernel prints
+`RAM frames=` with the pool size at boot. When the pool is empty the kernel
+stops with `out of physical memory`; it has no swap and does not terminate
+a process to recover.
 
 ```sh
 HATOS_X86_SMOKE_DESKTOP_MEMORY=1 just smoke-x86-rust-uefi
 ```
 
-This smoke uses 20 GiB of guest RAM and verifies the x86 Linux ABI fixture
+This smoke uses 4 GiB of guest RAM and verifies the x86 Linux ABI fixture
 under the larger memory map. Set `HATOS_X86_SMOKE_VIRTIO_GPU=1` as well
 to verify the VirtIO scanout when the kernel can be loaded above 4 GiB.
 
@@ -345,9 +363,9 @@ helper. The desktop account retains its ordinary group membership.
 The experimental COSMIC target uses HATOS PID 1 to start the guest seat,
 system bus, session service, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
-48 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
-uses a 64 GiB supervisor identity map and 56 allocator arenas to accommodate
-the panel’s applet processes. It allows 512 open descriptors per process so the
+8 GiB of guest RAM, and networking disabled. A logged-in session with the
+panel and dock used about 3 GiB of host memory. The `x86-cosmic-memory` build
+allows 512 open descriptors per process so the
 panel can receive shared-memory buffers from its applets. The desktop session
 uses Mesa software rendering.
 QEMU backs guest pages as they are touched, so the guest RAM setting is larger
