@@ -122,7 +122,10 @@ runs its bring-up `/init`: it switches CR3, enters a ring-3 static musl ELF, and
 prints `musl CRT, PID and mmap: PASS` and `/init exit=0`. This is the existing
 bring-up payload only. It is not HATOS userspace or COSMIC. The kernel now has a
 heap (the largest free region below 3 GiB, capped at 256 MiB; a 1 MiB probe read
-back correctly on this machine) but no PCI, USB, NIC or GPU support yet.
+back correctly on this machine) and it enumerates PCI through ports 0xCF8/0xCFC (`x86_64/pci.rs`), printing every
+function at boot. The result matched Linux: I225-V 8086:15f3 at 04:00.0, NVMe
+1d97:2263 at 01:00.0, GPU 1002:1638 at 05:00.0, xHCI 1022:1639 at 05:00.3 and
+05:00.4. There is still no USB, NIC or GPU driver.
 
 - **Visibility.** The kernel mirrors its serial log to the UEFI GOP framebuffer
   (`x86_64/fb.rs`, 8x13 font from `font.rs`), because this machine has no COM1.
@@ -131,5 +134,5 @@ back correctly on this machine) but no PCI, USB, NIC or GPU support yet.
   images at their preferred base, which the kernel's 4 GiB identity map does not
   cover. `kernel/.cargo/config.toml` links the UEFI kernel at 0x10000000. Cargo
   reads that file from the working directory, so build from `kernel/`.
-- **Next.** PCI enumeration, xHCI keyboard and mouse, the igc NIC and a
+- **Next.** xHCI keyboard and mouse, the igc NIC and a
   display path are needed before HATOS userspace or COSMIC can run on it.

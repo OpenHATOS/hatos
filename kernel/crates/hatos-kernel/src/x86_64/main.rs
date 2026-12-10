@@ -112,6 +112,7 @@ static mut TABLES: PageTables = PageTables([[0; 512]; 14]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
 mod fb;
 mod font;
+mod pci;
 mod user;
 
 #[unsafe(no_mangle)]
@@ -169,6 +170,19 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
                 serial_hex(probe.iter().map(|byte| u64::from(*byte)).sum());
                 serial("\r\n");
             }
+            pci::scan(|found| {
+                serial("pci ");
+                serial_hex(
+                    u64::from(found.bus) << 16
+                        | u64::from(found.device) << 8
+                        | u64::from(found.function),
+                );
+                serial(" ");
+                serial_hex(u64::from(found.vendor) << 16 | u64::from(found.id));
+                serial(" class=");
+                serial_hex(u64::from(found.class));
+                serial("\r\n");
+            });
             enter_kernel();
         }
         if status != INVALID_PARAMETER {
