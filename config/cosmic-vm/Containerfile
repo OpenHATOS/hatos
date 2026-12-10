@@ -1,2 +1,2 @@
 FROM docker.io/library/alpine:3.24.4
-RUN apk add --no-cache cosmic-session cosmic-edit cosmic-term mesa-dri-gallium mesa-egl font-dejavu eudev seatd dbus greetd && apk info -v | sort > /cosmic-package-versions
+RUN apk add --no-cache cosmic-session cosmic-edit cosmic-files cosmic-term mesa-dri-gallium mesa-egl font-dejavu eudev seatd dbus greetd && apk info -v | sort > /cosmic-package-versions

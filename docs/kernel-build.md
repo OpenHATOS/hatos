@@ -293,7 +293,8 @@ Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
 packaged theme defaults, icons, desktop entries, and Pop Launcher plugins.
 The greeter and session use the en_US.UTF-8 locale and include XKB Compose tables.
-The image stages the Files applet that COSMIC Session starts at login.
+The image stages the Files applet that COSMIC Session starts at login. It also
+bundles COSMIC Files, Terminal, and Text Editor with their desktop entries.
 The image uses a solid background when the Alpine payload omits the default
 wallpaper.
 The panel loads the packaged Wayland server library at runtime. The VM

@@ -45,6 +45,10 @@ class CosmicManifestTests(unittest.TestCase):
                 "usr/share/icons/example/index.theme": "[Icon Theme]\n",
                 "usr/share/applications/com.system76.CosmicSettings.desktop":
                     "[Desktop Entry]\nExec=cosmic-settings display\n",
+                "usr/share/applications/com.system76.CosmicFiles.desktop":
+                    "[Desktop Entry]\nExec=cosmic-files %U\n",
+                "usr/share/applications/com.system76.CosmicTerm.desktop":
+                    "[Desktop Entry]\nExec=cosmic-term\n",
                 "usr/share/applications/com.system76.CosmicMissing.desktop":
                     "[Desktop Entry]\nExec=cosmic-missing\n",
                 "usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron": "example",
@@ -88,6 +92,12 @@ class CosmicManifestTests(unittest.TestCase):
                     self.assertIn("/usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron", entries)
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)
                     self.assertIn("/usr/bin/cosmic-files-applet", entries)
+                    self.assertIn("/usr/bin/cosmic-files", entries)
+                    self.assertIn("/usr/bin/cosmic-term", entries)
+                    for application in ("CosmicFiles", "CosmicTerm"):
+                        self.assertIn(
+                            f"/usr/share/applications/com.system76.{application}.desktop", entries,
+                        )
                     self.assertIn("/usr/bin/cosmic-applet-status-area", entries)
                     self.assertIn(
                         "/usr/share/dbus-1/services/com.system76.CosmicStatusNotifierWatcher.service",

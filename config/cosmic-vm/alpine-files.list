@@ -6,6 +6,7 @@
 /usr/bin/cosmic-bg usr/bin/cosmic-bg 755
 /usr/bin/cosmic-comp usr/bin/cosmic-comp 755
 /usr/bin/cosmic-edit usr/bin/cosmic-edit 755
+/usr/bin/cosmic-files usr/bin/cosmic-files 755
 /usr/bin/cosmic-files-applet usr/bin/cosmic-files-applet 755
 /usr/bin/cosmic-greeter usr/bin/cosmic-greeter 755
 /usr/bin/cosmic-greeter-daemon usr/bin/cosmic-greeter-daemon 755
@@ -18,6 +19,7 @@
 /usr/bin/cosmic-session usr/bin/cosmic-session 755
 /usr/bin/cosmic-settings usr/bin/cosmic-settings 755
 /usr/bin/cosmic-settings-daemon usr/bin/cosmic-settings-daemon 755
+/usr/bin/cosmic-term usr/bin/cosmic-term 755
 /usr/bin/cosmic-workspaces usr/bin/cosmic-workspaces 755
 /usr/bin/dbus-daemon usr/bin/dbus-daemon 755
 /usr/bin/dbus-run-session usr/bin/dbus-run-session 755
