@@ -117,7 +117,11 @@ struct RightsMessage {
     files: Vec<u64>,
 }
 
-pub(super) const FD_LIMIT: u64 = 128;
+pub(super) const FD_LIMIT: u64 = if cfg!(feature = "x86-cosmic-memory") {
+    512
+} else {
+    128
+};
 
 #[derive(Clone, Copy)]
 struct Descriptor {

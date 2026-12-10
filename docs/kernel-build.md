@@ -267,7 +267,9 @@ system bus, account daemon, and greetd. It uses Alpine x86-64 packages for
 COSMIC, Mesa, PAM, seatd, and D-Bus. QEMU runs with KVM, OVMF, a VirtIO GPU,
 44 GiB of guest RAM, and networking disabled. The `x86-cosmic-memory` build
 uses a 64 GiB supervisor identity map and 50 allocator arenas to accommodate
-the panel’s applet processes. The desktop session uses Mesa software rendering.
+the panel’s applet processes. It allows 512 open descriptors per process so the
+panel can receive shared-memory buffers from its applets. The desktop session
+uses Mesa software rendering.
 QEMU backs guest pages as they are touched, so the guest RAM setting is larger
 than the measured host resident footprint. The image creates a disposable local
 user and prompts for a password during the build. The guest image stores

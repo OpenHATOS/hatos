@@ -382,11 +382,14 @@ fn test_blocking_datagram() -> bool {
 
 fn test_fd_limits() -> bool {
     let mut previous = [0_u64; 2];
-    let reduced = [32_u64, 128];
+    let limit = if cfg!(hatos_cosmic_memory) { 512 } else { 128 };
+    let reduced = [32_u64, limit];
     // SAFETY: The limit buffers match the Linux rlimit ABI.
     unsafe {
         syscall(97, 7_u32, previous.as_mut_ptr()) == 0
-            && previous == [128; 2]
+            && previous == [limit; 2]
+            && (!cfg!(hatos_cosmic_memory)
+                || (syscall(72, 1_i32, 1030_u64, 256_u64) == 256 && close(256) == 0))
             && syscall(302, 0_u32, 7_u32, reduced.as_ptr(), 0_u64) == 0
             && syscall(33, 1_i32, 32_i32) == -1
             && *__errno_location() == 9
