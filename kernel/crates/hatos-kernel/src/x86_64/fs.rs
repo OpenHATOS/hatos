@@ -1823,7 +1823,11 @@ impl Namespace {
         }
         let pair = self.ptys.get_mut(index).ok_or(-errno::EIO)?;
         if *master {
-            pair.master_write(input)
+            let session = pair.session;
+            let group = pair.fg_pgrp;
+            pair.master_write_with_interrupt(input, || {
+                session.is_some_and(|sid| super::user::interrupt_pty_group(sid, group))
+            })
         } else {
             pair.slave_write(input)
         }

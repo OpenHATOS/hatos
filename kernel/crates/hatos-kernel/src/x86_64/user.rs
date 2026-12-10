@@ -422,6 +422,7 @@ struct Identity {
 }
 
 const CONTROL_SIGNALS: [u8; 5] = [1, 2, 6, 15, 34];
+const SIGINT: u8 = 2;
 const SIGKILL: u8 = 9;
 
 fn control_mask(signal: u8) -> u64 {
@@ -1930,6 +1931,29 @@ fn kill_task(pid: i32, thread: Option<i32>, signal: i32) -> Result<i64, i64> {
         target.pending_control |= control_mask(signal);
     }
     Ok(0)
+}
+
+pub(super) fn interrupt_pty_group(session: i32, group: u32) -> bool {
+    if group == 0 {
+        return false;
+    }
+    let eligible = |id: &Identity| {
+        id.session == session && id.group.cast_unsigned() == group && id.pid == id.tgid
+    };
+    // SAFETY: This runs synchronously during PTY input without dispatching or switching tasks.
+    unsafe {
+        let active = &mut *addr_of_mut!(ACTIVE);
+        if eligible(active) {
+            active.pending_control |= control_mask(SIGINT);
+        }
+        for task in &mut *addr_of_mut!(RUNNABLE) {
+            let id = &mut task.context.id;
+            if eligible(id) {
+                id.pending_control |= control_mask(SIGINT);
+            }
+        }
+    }
+    true
 }
 
 fn pending_control_signal() -> Option<u8> {

@@ -421,6 +421,7 @@ fn check_user_pty() -> bool {
             && ioctl(slave, 0x5401_i32, termios.as_mut_ptr()) == 0
             && ioctl(master, 0x5402_i32, termios.as_ptr()) == 0
             && check_pty_blocking_read(master, slave)
+            && check_pty_interrupt(master, slave)
             && close(slave) == 0
             && close(master) == 0
     }
@@ -438,6 +439,34 @@ fn check_controlling_pty(master: i32) -> bool {
             && ioctl(master, 0x540f_i32, &raw mut group) == 0
             && i64::from(group) == syscall(39)
             && close(tty) == 0
+    }
+}
+
+fn check_pty_interrupt(master: i32, slave: i32) -> bool {
+    // SAFETY: Both descriptors refer to the controlling PTY. The ioctl and
+    // wait4 pointers refer to initialized, correctly sized integers.
+    unsafe {
+        let child = syscall(57);
+        if child == 0 {
+            if syscall(109, 0_i32, 0_i32) != 0 {
+                syscall(231, 2_i32);
+                return false;
+            }
+            let mut input = [0_u8; 1];
+            let _ = read(slave, input.as_mut_ptr(), input.len());
+            syscall(231, 1_i32);
+            return false;
+        }
+        if child < 0 {
+            return false;
+        }
+        let group = i32::try_from(child).unwrap_or_default();
+        let mut status = -1_i32;
+        syscall(24);
+        ioctl(slave, 0x5410_i32, &raw const group) == 0
+            && write(master, b"\x03".as_ptr(), 1) == 1
+            && syscall(61, child, &raw mut status, 0_u64, 0_u64) == child
+            && status == 2
     }
 }
 

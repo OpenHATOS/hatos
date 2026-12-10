@@ -72,7 +72,9 @@ The x86 devtmpfs exposes `/dev/tty1` and `/dev/console` over COM1, plus
 Reads return `EAGAIN` when COM1 has no byte ready.
 PTY reads use nonblocking
 semantics on the single-task x86 path. Both PTY endpoints return `ESPIPE`
-from `lseek`. The namespace has no discovered block or network devices.
+from `lseek`. On an attached PTY with `ISIG` enabled, the configured
+interrupt character sends SIGINT to the controlling session’s foreground
+process group. The namespace has no discovered block or network devices.
 
 ```sh
 rustup target add x86_64-unknown-uefi x86_64-unknown-linux-musl
