@@ -33,9 +33,10 @@ static ACTIVE_FB: AtomicU32 = AtomicU32::new(0);
 static FLIP_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 const FLIP_EVENT_BYTES: usize = 32;
 const BUFFER_OFFSET: u64 = 4096;
-/// Tallest dumb buffer: the display height, or 1024 rows on a smaller display.
+/// Tallest dumb buffer. Allocators pad the height (1080 rows become 1088), so
+/// this allows some rows above the display height, and at least 1024.
 fn max_buffer_height() -> usize {
-    display::height().max(1024)
+    (display::height() + 256).max(1024)
 }
 
 fn row_bytes() -> usize {
