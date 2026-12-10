@@ -23,6 +23,7 @@
 /usr/bin/dbus-send usr/bin/dbus-send 755
 /usr/bin/dbus-update-activation-environment usr/bin/dbus-update-activation-environment 755
 /usr/bin/dbus-uuidgen usr/bin/dbus-uuidgen 755
+/usr/bin/pop-launcher usr/bin/pop-launcher 755
 /usr/bin/seatd usr/bin/seatd 755
 /usr/lib/gbm/dri_gbm.so usr/lib/gbm/dri_gbm.so 755
 /usr/lib/libEGL.so.1 usr/lib/libEGL.so.1 755

@@ -69,7 +69,7 @@ def main():
     for tree in (
         "/usr/share/X11/xkb", "/usr/share/xkeyboard-config-2",
         "/usr/share/fonts", "/etc/fonts", "/usr/share/libinput",
-        "/usr/share/cosmic", "/usr/share/icons",
+        "/usr/share/cosmic", "/usr/share/icons", "/usr/lib/pop-launcher",
     ):
         root = alpine / tree.lstrip("/")
         items = [root] if root.is_symlink() else [root, *sorted(root.rglob("*"))]

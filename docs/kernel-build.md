@@ -274,7 +274,7 @@ just run-x86-cosmic
 
 Log into the console window as `cosmic` with the password supplied at
 build time. The normal image starts the COSMIC session and uses the
-packaged theme defaults, icons, and desktop entries. To reproduce the editor
+packaged theme defaults, icons, desktop entries, and Pop Launcher plugins. To reproduce the editor
 test, rebuild with `HATOS_COSMIC_EDITOR_PROOF=1` alongside
 `HATOS_COSMIC_ROOT`, then launch the rebuilt image. In that test image,
 the authenticated session opens an empty
@@ -292,7 +292,8 @@ Guest changes are stored in RAM for this test. Read-only shared file
 mappings used by fonts and keyboard layouts return snapshots of RAM files.
 Unix sockets report their local address to D-Bus for descriptor-passing
 negotiation. Priority-inheritance futex locking reports an unsupported
-operation so musl callers can fall back to ordinary mutexes. XWayland is
+operation so musl callers can fall back to ordinary mutexes. The kernel
+accepts the `MAP_NORESERVE` hint within the existing mapping limits. XWayland is
 unavailable. The panel and some desktop services may fail during
 initialization. Keep the COSMIC VM separate from physical hardware and the
 ordinary HATOS boot targets.

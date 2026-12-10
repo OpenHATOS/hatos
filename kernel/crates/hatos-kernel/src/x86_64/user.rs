@@ -1496,6 +1496,7 @@ const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_NORESERVE: u64 = 0x4000;
 
 fn page_flags(protection: u64) -> Result<u64, i64> {
     if protection & !7 != 0 {
@@ -1635,19 +1636,22 @@ fn private_mmap(arguments: &[u64; 6]) -> Result<i64, i64> {
 }
 
 fn mmap(arguments: &[u64; 6]) -> i64 {
-    let [hint, length, protection, flags, fd, offset] = *arguments;
+    // The backing is already accounted for in the fixed per-process window.
+    let mut arguments = *arguments;
+    arguments[3] &= !MAP_NORESERVE;
+    let [hint, length, protection, flags, fd, offset] = arguments;
     if hint == 0 && matches!(protection, 1 | 3) && flags == MAP_SHARED {
         match map_framebuffer(fd, length, protection == 3, offset) {
             Err(error) if error == -errno::ENODEV && protection == 1 => {
                 // Read-only file consumers can use a snapshot of the RAM file.
-                let mut snapshot = *arguments;
+                let mut snapshot = arguments;
                 snapshot[3] = MAP_PRIVATE;
                 return private_mmap(&snapshot).unwrap_or_else(|error| error);
             }
             result => return result.unwrap_or_else(|error| error),
         }
     }
-    private_mmap(arguments).unwrap_or_else(|error| error)
+    private_mmap(&arguments).unwrap_or_else(|error| error)
 }
 
 fn mprotect(address: u64, length: u64, protection: u64) -> Result<i64, i64> {

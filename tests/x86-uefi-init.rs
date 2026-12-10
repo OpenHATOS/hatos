@@ -1832,7 +1832,7 @@ fn test_private_file_mapping() -> bool {
         {
             return false;
         }
-        let reused = mmap(ptr::null_mut(), 4096, 3, 0x22, -1, 0);
+        let reused = mmap(ptr::null_mut(), 4096, 3, 0x4022, -1, 0);
         reused == page && reused.read_volatile() == 0 && syscall(11, reused, 4096_usize) == 0
     }
 }
@@ -1864,7 +1864,7 @@ fn test_memfd_seals() -> bool {
         if fd < 0 || syscall(77, fd, 4096_u64) != 0 {
             return false;
         }
-        let writable = mmap(core::ptr::null_mut(), 4096, 3, 1, fd as i32, 0);
+        let writable = mmap(core::ptr::null_mut(), 4096, 3, 0x4001, fd as i32, 0);
         if writable == usize::MAX as *mut _ {
             return false;
         }

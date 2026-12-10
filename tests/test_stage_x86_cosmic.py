@@ -44,6 +44,7 @@ class CosmicManifestTests(unittest.TestCase):
                     "[Desktop Entry]\nExec=cosmic-settings display\n",
                 "usr/share/applications/com.system76.CosmicMissing.desktop":
                     "[Desktop Entry]\nExec=cosmic-missing\n",
+                "usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron": "example",
                 "usr/share/dbus-1/system.conf": "<user>messagebus</user>",
             }
             for relative, contents in files.items():
@@ -67,6 +68,8 @@ class CosmicManifestTests(unittest.TestCase):
                     }
                     self.assertIn("/usr/share/cosmic/theme/v1/name", entries)
                     self.assertIn("/usr/share/icons/example/index.theme", entries)
+                    self.assertIn("/usr/bin/pop-launcher", entries)
+                    self.assertIn("/usr/lib/pop-launcher/plugins/desktop_entries/plugin.ron", entries)
                     self.assertIn("/usr/bin/cosmic-panel-button", entries)
                     self.assertIn("/usr/share/applications/com.system76.CosmicSettings.desktop", entries)
                     self.assertNotIn("/usr/share/applications/com.system76.CosmicMissing.desktop", entries)
