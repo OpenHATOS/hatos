@@ -5,6 +5,10 @@ mod package;
 mod store;
 mod ustar;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 pub use catalog::{BaseApi, Catalog, Release, import};
 
 pub use package::{CliEntry, EntryPoints, WaylandEntry, extract};

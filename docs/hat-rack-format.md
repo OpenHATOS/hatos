@@ -411,3 +411,8 @@ captured frame showed the radar controls. The manual Ubuntu packaging
 workflow still needs a run with a published HATOS builder revision.
 
 Native Rust-kernel verification and generation pruning remain in development.
+
+Run `cargo test --locked -p hatos-rack` for the signed fixture tests and
+the CLI integration test. The integration test runs the shipped `rack`
+binary through catalog browsing, verified install, stale-plan rejection,
+launch, removal, rollback, and cleanup in a temporary store.
