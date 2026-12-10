@@ -54,6 +54,8 @@ struct DescriptorTable {
 static mut MEMORY_MAP: MemoryMap = MemoryMap([0; 65536]);
 static mut TABLES: PageTables = PageTables([[0; 512]; 14]);
 static mut IDT: [[u64; 2]; 256] = [[0; 2]; 256];
+mod fb;
+mod font;
 mod user;
 
 #[unsafe(no_mangle)]
@@ -71,6 +73,10 @@ extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
             core::mem::transmute::<usize, ExitBootServices>(boot_services.add(29).read()),
         )
     };
+
+    // SAFETY: boot services are still live until ExitBootServices succeeds.
+    unsafe { fb::init(system_table.add(12).read() as *const usize) };
+    serial("HATOS x86 kernel: framebuffer console enabled if GOP was found\r\n");
 
     for _ in 0..3 {
         let (mut size, mut key, mut entry_size, mut version) = (65536, 0, 0, 0);
@@ -114,6 +120,19 @@ fn enter_kernel() -> ! {
     unsafe {
         asm!("mov {}, rsp", out(reg) stack, options(nomem, nostack, preserves_flags));
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    for (name, value) in [
+        ("cr4", cr4),
+        ("stack", stack as u64),
+        ("tables", root as u64),
+        ("code", enter_kernel as *const () as u64),
+        ("memmap", addr_of!(MEMORY_MAP) as u64),
+        ("idt", addr_of!(IDT) as u64),
+    ] {
+        serial(name);
+        serial("=");
+        serial_hex(value);
+        serial("\r\n");
     }
     if cr4 & (1 << 12) != 0
         || stack >= FOUR_GIB
@@ -202,6 +221,7 @@ fn serial_bytes(value: &[u8]) {
             }
             outb(0x3f8, byte);
         }
+        fb::put(byte);
     }
 }
 

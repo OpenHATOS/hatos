@@ -21,6 +21,19 @@ feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.
 
+## x86-64 hardware netboot image
+
+`just build-x86-netboot` builds `build/x86-netboot/hatos-netboot.efi`: the pinned
+Linux kernel (with [`config/x86-64-netboot.config`](../config/x86-64-netboot.config)
+adding NVMe, Realtek and Intel Ethernet drivers) with the full HATOS root
+embedded as an initramfs. Because the image has no `hatos.root=` option and
+contains `/etc/hatos/full-system`, `hatos-init` runs the whole system from RAM
+and writes nothing to disk. It uses its own `build/x86-netboot/` directory and
+lock. Boot it from iPXE (`chain http://HOST:8080/hatos-netboot.efi`) as a UEFI
+application. It booted to the HATOS launcher on the
+[x86-64 mini PC](x86-mini-pc.md); guest networking and COSMIC on that machine are
+not verified.
+
 ## Experimental x86-64 Rust kernel
 
 The optional `hatos-kernel-x86` binary boots as an EFI application under

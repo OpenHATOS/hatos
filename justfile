@@ -216,6 +216,10 @@ build-linux:
 build-x86-linux:
     bash scripts/build-x86-linux.sh
 
+# Build one EFI file with Linux plus the full HATOS root in RAM, for netbooting real x86-64 hardware.
+build-x86-netboot:
+    bash scripts/build-x86-netboot.sh
+
 # Launch the x86-64 Linux guest in a GTK window.
 [positional-arguments]
 run-x86-linux *args: build-x86-linux

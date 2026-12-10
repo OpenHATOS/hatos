@@ -33,6 +33,7 @@ current limits.
 | Create bootable media (`hatos-imager` design & CLI) | [HATOS Imager design](imager-design.md) |
 | Measure or investigate responsiveness | [Performance](performance.md) |
 | Verify a change | [Testing](testing.md), [test classes and conventions](testing.md#test-classes-and-conventions) |
+| Use or reproduce the physical x86-64 test machine | [x86-64 mini PC test machine](x86-mini-pc.md) |
 | Diagnose a failure | [Troubleshooting](troubleshooting.md) |
 
 ## Reading paths
