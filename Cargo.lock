@@ -2696,6 +2696,7 @@ dependencies = [
  "hatos-apps",
  "hatos-graphics",
  "hatos-otel",
+ "hatos-rack",
  "hatos-service",
  "hatos-xdg",
  "memmap2",
@@ -2934,6 +2935,22 @@ name = "hatos-pe"
 version = "0.1.0"
 
 [[package]]
+name = "hatos-rack"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "flate2",
+ "hatos-apps",
+ "hex",
+ "rustix 1.1.6",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "hatos-release"
 version = "0.1.0"
 dependencies = [
@@ -3095,6 +3112,7 @@ dependencies = [
  "hatos-ff",
  "hatos-graphics",
  "hatos-otel",
+ "hatos-rack",
  "hatos-telemetry",
  "hatos-xdg",
  "iced_core",

@@ -16,7 +16,9 @@ any time.
 `just build-x86-linux` builds the pinned Linux submodule with
 [`config/qemu-x86-64.config`](../config/qemu-x86-64.config) and static
 `x86_64-unknown-linux-musl` HATOS userspace. The shared Linux guest manifest
-feeds the boot initramfs and the ext4 root volume. The script writes `boot.efi`,
+feeds the boot initramfs and the ext4 root volume, including the
+[Hat Rack app manager](hat-rack-format.md#application-generation-commands).
+The script writes `boot.efi`,
 `root.ext4`, and `data.ext4` to `build/x86-linux/`. The VM runner packages
 the EFI stub at `EFI/BOOT/BOOTX64.EFI` and attaches the root and data volumes
 on a separate GPT disk through virtio-blk.

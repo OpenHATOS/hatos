@@ -56,8 +56,8 @@ Check that the payload headers carry the corresponding mode. Ignore ownership
 from the archive and apply local ownership policy. Validate the actual file
 length and SHA-256 before publishing the payload. A launch entry must reference
 a declared `0755` static x86-64 musl executable. Use an absolute installed
-executable path when dispatching it and use the payload root as its working
-directory. V1 entry points carry no interpreter, shell command or extra
+executable path when dispatching it. CLI commands keep the caller’s working
+directory. The Wayland launcher uses the payload root. V1 entry points carry no interpreter, shell command or extra
 arguments.
 
 ### Manifest example
@@ -222,5 +222,81 @@ just rack-catalog --repository hatos --revision 1 --expires-unix 1893456000 \
   build/notes-1.2.0.tar.gz
 ```
 
-The publisher writes an uncompressed tar bundle. Guest import and activation
-are separate implementation steps.
+The publisher writes an uncompressed tar bundle.
+
+## Offline import library
+
+The `hatos-rack` crate verifies the signed catalog and streams its package
+archives into temporary files under a manager-owned store. The caller supplies
+the repository ID, independently provisioned raw public key and credible UTC.
+The library validates the signature before accepting claims, checks package
+lengths, hashes and manifest identity, and makes the catalog visible only after
+the referenced files have been synchronized. It persists the repository
+revision and immutable release identities in a record separate from app
+generations. The record is bounded at 16 MiB. An import that would exceed
+that bound fails before changing the accepted catalog.
+
+The x86-64 guest staging workflow builds `/bin/rack`. The importer reads
+`/etc/local/rack/trust.json` by default and stores accepted catalogs and
+archives under `/var/lib/hatos/rack`. Provision trust independently of the
+bundle, using this JSON shape with your actual key and trusted UTC floor.
+
+```json
+{
+  "repository": "hatos",
+  "ed25519_public_key": "<64 lowercase hex characters for the raw 32-byte public key>",
+  "not_before_unix": 1767225600
+}
+```
+
+Set the system clock from a trusted source before importing. The provisioned
+floor rejects obviously unset or older clocks. It does not establish that
+a running wall clock is accurate. To verify an import against a temporary
+store, pass explicit trust and storage paths.
+
+```sh
+rack --store /path/to/test-store --trust /path/to/trust.json import /path/to/hatos-apps.tar
+```
+
+The host can run the x86-64 musl binary from a locked Cargo build. The importer
+has been exercised on x86-64 Linux with a signed bundle containing Tuido and
+RustyWX, including a repeated import and refusal below the clock floor. The guest image build and boot checks remain separate. Run the package
+and catalog unit tests with `cargo test --locked -p hatos-rack`.
+
+
+## Application generation commands
+
+The initial command supports `import`, `list`, `install`, `upgrade`, `remove`,
+`rollback`, and explicit CLI dispatch through `run`. For a temporary host
+store, also pass `--base-api-file config/app-api`. The x86-64 guest reads the
+base app API level from the immutable `/etc/hatos/app-api` file.
+
+```sh
+rack --plan install tuido
+rack install tuido
+rack run tuido --help
+rack remove tuido
+rack rollback
+```
+
+Install and upgrade use the accepted, unexpired catalog. An exact version
+request such as `tuido@0.1.0` keeps that version pinned during later upgrades.
+The transaction checks entry-point ownership before staging. It verifies and
+syncs the package files, writes a complete generation, then replaces the
+active record and syncs its containing directory. Removal changes the active
+app set and leaves user data and earlier payloads available. The default
+rollback selects the previous generation and checks its base API. CLI launch
+uses the effective generation and leaves the caller’s working directory and
+environment intact.
+
+The static x86-64 build passed a host test that installed Tuido from a signed
+bundle, added a todo, removed the app, rolled back, and read back that todo.
+The launcher reads the same effective generation and presents its Wayland
+entries. The compositor resolves a requested package ID to the validated
+executable and tracks running instances by app ID and payload digest. New
+requests follow the active generation while an earlier instance can keep
+running. The compositor checks the digest again before spawning to catch an
+activation between lookup and launch.
+
+The guest lifecycle, packaged GUI rendering, app-data schema checks, history,
+installed verification, and garbage collection remain in development.

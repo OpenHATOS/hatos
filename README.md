@@ -455,8 +455,9 @@ per app and sends input only to the foreground app. See the
 ## ⚠️ Limits
 
 - Hat Rack has an x86-64 musl host package builder and offline catalog publisher.
-  The guest installer,
-  signed catalog importer and app generation manager are in development.
+  The x86-64 staging workflow includes `rack`. Signed import, installation,
+  CLI launch, removal and generation rollback passed a host Tuido test.
+  Guest verification and Wayland integration remain in development.
   See the [package format and builder](docs/hat-rack-format.md).
 - The opt-in Pi 3 B A/B updater supports signed releases, offline-root key delegation and operator-triggered HTTPS fetch, trial, confirmation and rollback. The client budgets download time from the signed release size. Physical Pi testing covered HTTPS fetch, confirmation and watchdog fallback ([system updates](docs/system-updates.md)).
 - Unicode-capable journal regex matching keeps the guest `hatosctl` at about

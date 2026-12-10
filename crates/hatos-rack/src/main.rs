@@ -1,0 +1,187 @@
+//! Hat Rack command line for independently delivered apps.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use hatos_rack::{Change, Source};
+use serde::Deserialize;
+
+const USAGE: &str = "usage: rack [--store PATH] [--trust FILE] [--base-api-file FILE] [--plan]
+    import <bundle> | list | install <id>[@<version>] | upgrade [<id>]
+    remove <id> | rollback [<generation>] | run <command> [<args>...]";
+const STORE: &str = "/var/lib/hatos/rack";
+const TRUST: &str = "/etc/local/rack/trust.json";
+const BASE_API: &str = "/etc/hatos/app-api";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Trust {
+    repository: String,
+    ed25519_public_key: String,
+    not_before_unix: u64,
+}
+
+impl Trust {
+    fn read(path: &Path) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trust file exceeds 4096 bytes",
+            ));
+        }
+        serde_json::from_slice(&bytes).map_err(io::Error::other)
+    }
+
+    fn key(&self) -> io::Result<[u8; 32]> {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(&self.ed25519_public_key, &mut bytes)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Ed25519 key"))?;
+        Ok(bytes)
+    }
+
+    fn trusted_time(&self) -> Option<u64> {
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        (self.not_before_unix > 0 && seconds >= self.not_before_unix).then_some(seconds)
+    }
+}
+
+fn usage() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, USAGE)
+}
+
+fn require_end(args: &mut impl Iterator) -> io::Result<()> {
+    if args.next().is_some() {
+        Err(usage())
+    } else {
+        Ok(())
+    }
+}
+
+fn import(
+    store: &Path,
+    trust: &Path,
+    bundle: &Path,
+    output: &mut impl io::Write,
+) -> io::Result<()> {
+    let trust = Trust::read(trust)?;
+    let catalog = hatos_rack::import(
+        store,
+        &trust.repository,
+        &trust.key()?,
+        trust.trusted_time(),
+        File::open(bundle)?,
+    )?;
+    writeln!(
+        output,
+        "Imported {} catalog revision {} ({} releases)",
+        catalog.repository,
+        catalog.revision,
+        catalog.releases.len()
+    )
+}
+
+fn run(args: impl IntoIterator<Item = OsString>, mut output: impl io::Write) -> io::Result<()> {
+    let mut args = args.into_iter();
+    let mut store = PathBuf::from(STORE);
+    let mut trust_file = PathBuf::from(TRUST);
+    let mut base_api = PathBuf::from(BASE_API);
+    let mut plan_only = false;
+    let command = loop {
+        let argument = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or_else(usage)?;
+        match argument.as_str() {
+            "--store" => store = args.next().ok_or_else(usage)?.into(),
+            "--trust" => trust_file = args.next().ok_or_else(usage)?.into(),
+            "--base-api-file" => base_api = args.next().ok_or_else(usage)?.into(),
+            "--plan" => plan_only = true,
+            "--help" | "-h" => return writeln!(output, "{USAGE}"),
+            _ => break argument,
+        }
+    };
+    match command.as_str() {
+        "import" if !plan_only => {
+            let bundle = args.next().ok_or_else(usage)?;
+            require_end(&mut args)?;
+            return import(&store, &trust_file, Path::new(&bundle), &mut output);
+        }
+        "list" | "run" | "install" | "upgrade" | "remove" | "rollback" => {}
+        _ => return Err(usage()),
+    }
+    let base = fs::read_to_string(base_api)?
+        .trim()
+        .parse::<u32>()
+        .map_err(io::Error::other)?;
+    if command == "list" && !plan_only {
+        require_end(&mut args)?;
+        for app in hatos_rack::installed(&store, base)? {
+            writeln!(
+                output,
+                "{} {}-r{}",
+                app.release.id, app.release.version, app.release.revision
+            )?;
+        }
+        return Ok(());
+    }
+    let operand = args
+        .next()
+        .map(|arg| arg.into_string().map_err(|_| usage()))
+        .transpose()?;
+    if command == "run" && !plan_only {
+        let store = store.canonicalize()?;
+        let (program, _) =
+            hatos_rack::resolve_command(&store, base, operand.as_deref().ok_or_else(usage)?)?;
+        return Err(Command::new(program).args(args).exec());
+    }
+    require_end(&mut args)?;
+    let change = match command.as_str() {
+        "install" => Change::Install(operand.as_deref().ok_or_else(usage)?),
+        "upgrade" => Change::Upgrade(operand.as_deref()),
+        "remove" => Change::Remove(operand.as_deref().ok_or_else(usage)?),
+        "rollback" => Change::Rollback(operand.as_deref()),
+        _ => return Err(usage()),
+    };
+    let trust = if matches!(change, Change::Install(_) | Change::Upgrade(_)) {
+        Some(Trust::read(&trust_file)?)
+    } else {
+        None
+    };
+    let key = trust.as_ref().map(Trust::key).transpose()?;
+    let source = trust.as_ref().zip(key.as_ref()).map(|(trust, key)| Source {
+        repository: &trust.repository,
+        key,
+        now: trust.trusted_time(),
+    });
+    let result = if plan_only {
+        hatos_rack::plan(&store, source.as_ref(), base, change)?
+    } else {
+        hatos_rack::apply(&store, source.as_ref(), base, change)?
+    };
+    serde_json::to_writer_pretty(&mut output, &result).map_err(io::Error::other)?;
+    writeln!(output)
+}
+
+fn main() -> ExitCode {
+    match run(env::args_os().skip(1), io::stdout().lock()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rack: {error}");
+            if error.kind() == io::ErrorKind::InvalidInput {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
