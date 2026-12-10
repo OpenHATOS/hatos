@@ -431,9 +431,10 @@ its bundled libxkbcommon. The native QEMU test used an offline guest. See the
 [native x86 build guide](kernel-build.md#experimental-x86-64-rust-kernel)
 for the opt-in disk recipe. A signed Tuido package using exclusive WAL
 and a socket in `XDG_RUNTIME_DIR` created and listed a todo on native ext4
-with the daemon started in the foreground. After an abrupt VM stop, a
-new daemon could read the same todo. Automatic daemon startup on the
-native kernel still needs work.
+after Rack launched the CLI and Tuido started its daemon automatically.
+After an abrupt VM stop, the CLI started a new daemon and read back the
+same todo. The package uses a single-threaded async runtime for both
+processes under Rack.
 
 Run `just smoke-rack-x86-native` for the native CLI persistence smoke. It
 builds a minimal x86-64 guest, signs two catalog revisions with a temporary

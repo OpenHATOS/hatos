@@ -460,7 +460,8 @@ per app and sends input only to the foreground app. See the
   in the x86-64 Linux QEMU guest. A packaged Iced fixture also rendered
   after a normal launcher selection. The Fedora-built RustyWX package also
   rendered through the launcher using its private runtime. The native x86-64
-  Rust kernel passed the Tuido CLI lifecycle in a temporary RAM store.
+  Rust kernel also verified packaged Tuido service startup and todo
+  persistence on native ext4 across a VM stop and reboot.
   The native VirtIO block smoke verified reads, writes, and flushes on a
   disposable image. Native x86 QEMU can also opt into journaled ext4 for
   its Rack store and user data. Run `just smoke-rack-x86-native` to verify
