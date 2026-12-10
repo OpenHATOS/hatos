@@ -71,6 +71,8 @@ mod memfd;
 mod user;
 #[path = "virtio_gpu.rs"]
 mod virtio_gpu;
+#[path = "virtio_mmio.rs"]
+mod virtio_mmio;
 
 #[unsafe(no_mangle)]
 extern "efiapi" fn efi_main(image: usize, system_table: *const usize) -> usize {
@@ -194,7 +196,7 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
     }
 
     let transport = pci::find_virtio_gpu();
-    pci::report_virtio_sound();
+    let sound = pci::find_virtio_sound();
     let (program, probe_gpu) = load_init(framebuffer);
     serial("HATOS x86 kernel: before CR3 switch\r\n");
     // SAFETY: TABLES occupies aligned writable pages in the identity-mapped
@@ -220,7 +222,22 @@ fn enter_kernel(framebuffer: Option<gop::Framebuffer>) -> ! {
         } else {
             None
         };
+        let sound_config = sound
+            .as_ref()
+            .and_then(|(_, transport)| virtio_mmio::map_region(root, transport.device, 3));
         asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+        if let Some(((function, _), config)) = sound.as_ref().zip(sound_config) {
+            function.enable_memory();
+            let base = config as *const u32;
+            serial("HATOS x86 VirtIO sound config: jacks=");
+            serial_hex(u64::from(core::ptr::read_volatile(base)));
+            serial(" streams=");
+            serial_hex(u64::from(core::ptr::read_volatile(base.add(1))));
+            serial(" channel maps=");
+            serial_hex(u64::from(core::ptr::read_volatile(base.add(2))));
+            serial("\r\n");
+        }
+
         if let Some((device, registers)) = transport.as_ref().zip(probe) {
             device.0.enable_memory_dma();
             virtio_gpu::report_display(&registers, device.0.identity());

@@ -311,7 +311,8 @@ pitch-preserving speed changes. The VM desktop entry starts Player with
 Iced’s OpenGL renderer and scans GStreamer plugins in-process. A native VM
 probe displayed VP8 frames using Mesa llvmpipe. Guest audio output and
 Player controls are tracked in [#355](https://github.com/OpenHATOS/hatos/issues/355). The x86 kernel detects the QEMU
-VirtIO sound PCI transport during boot. Playback support is tracked in
+VirtIO sound PCI transport and reads its stream count during boot. Playback
+support is tracked in
 [#376](https://github.com/OpenHATOS/hatos/issues/376). Verify PCI discovery
 with `HATOS_X86_SMOKE_VIRTIO_SOUND=1 just smoke-x86-rust-uefi`.
 The image uses a solid background when the Alpine payload omits the default

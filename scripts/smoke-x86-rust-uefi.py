@@ -138,7 +138,7 @@ def main():
             args.extend(("-vga", "virtio"))
         if virtio_sound:
             args.extend(("-audiodev", "none,id=smoke-audio",
-                         "-device", "virtio-sound-pci,audiodev=smoke-audio"))
+                         "-device", "virtio-sound-pci,audiodev=smoke-audio,streams=1"))
         # Fixed QEMU executable, no shell, and comma-escaped drive filenames.
         # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         with subprocess.Popen(args, cwd=ROOT) as vm:
@@ -161,7 +161,7 @@ def main():
                             ])
                             pointer_sent = True
                         if ((not virtio_gpu or "VirtIO GPU test scanout presented" in log)
-                                and (not virtio_sound or "VirtIO sound transport bus=00" in log)
+                                and (not virtio_sound or "VirtIO sound config: jacks=0000000000000000 streams=0000000000000001" in log)
                                 and "serial tty: PASS" in log
                                 and "HATOS x86 musl CRT, PID, mmap, mounts, metadata, PTY, datagram, directory, clock, wait4, stream pairs, unlink, sleep, file writes, pipes, dup2, vfork, exec, brk, writev, poll, signals, fbdev, Unix listen, epoll, random, child ownership, large maps, peer credentials, SCM_RIGHTS, positioned I/O, keyboard and pointer: PASS" in log
                                 and "HATOS x86 kernel: /init exit=0000000000000000" in log):

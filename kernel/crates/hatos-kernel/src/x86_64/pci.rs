@@ -60,11 +60,19 @@ impl Function {
         value
     }
 
+    pub(super) fn enable_memory(&self) {
+        self.enable_command_bits(2);
+    }
+
     pub(super) fn enable_memory_dma(&self) {
+        self.enable_command_bits(6);
+    }
+
+    fn enable_command_bits(&self, bits: u16) {
         let selector =
             0x8000_0004 | (u32::from(self.device) << 11) | (u32::from(self.function) << 8);
         let [a, b, ..] = self.read(4).to_le_bytes();
-        let command = u16::from_le_bytes([a, b]) | 6;
+        let command = u16::from_le_bytes([a, b]) | bits;
         // SAFETY: This is the selected VirtIO PCI function. A word write preserves
         // the adjacent PCI status register and its write-one-to-clear bits.
         unsafe {
@@ -142,8 +150,8 @@ pub(super) fn find_virtio_gpu() -> Option<(Function, VirtioTransport)> {
 
 // QEMU's sound config includes jacks, streams, and channel maps. Controls
 // are optional and are not needed for a PCM playback probe.
-pub(super) fn report_virtio_sound() {
-    let _ = find_virtio(VIRTIO_SOUND, 12, "sound");
+pub(super) fn find_virtio_sound() -> Option<(Function, VirtioTransport)> {
+    find_virtio(VIRTIO_SOUND, 12, "sound")
 }
 
 fn find_virtio(

@@ -10,10 +10,8 @@ use core::{
     sync::atomic::{AtomicBool, Ordering, fence},
 };
 
-use super::pci::{Region, VirtioTransport};
+use super::pci::VirtioTransport;
 
-const PAGE_SIZE: u64 = 4096;
-const APERTURE: u64 = 510 << 30;
 const QUEUE_SIZE: u16 = 2;
 const GET_DISPLAY_INFO: u32 = 0x0100;
 const OK_DISPLAY_INFO: u32 = 0x1101;
@@ -23,11 +21,6 @@ pub(super) const HEIGHT: usize = 480;
 const RESOURCE: u32 = 1;
 static mut PIXELS: [u32; WIDTH * HEIGHT] = [0; WIDTH * HEIGHT];
 
-#[repr(C, align(4096))]
-struct Tables([u64; 1024]);
-
-static mut TABLES: Tables = Tables([0; 1024]);
-
 pub(super) struct Registers {
     common: u64,
     notify: u64,
@@ -36,42 +29,18 @@ pub(super) struct Registers {
     device: u64,
 }
 
-fn aperture_page(pages: *mut u64, region: Region, slot: usize) -> Option<u64> {
-    let offset = region.base % PAGE_SIZE;
-    if offset + u64::from(region.length) > PAGE_SIZE || !offset.is_multiple_of(4) {
-        return None;
-    }
-    let physical = region.base - offset;
-    if physical >= 1 << 52 {
-        return None;
-    }
-    // SAFETY: Each slot is a distinct entry in this supervisor-only MMIO table.
-    unsafe { pages.add(slot).write(physical | (1 << 63) | 0x1b) };
-    Some(APERTURE + slot as u64 * PAGE_SIZE + offset)
-}
-
-/// Map the three register regions before installing the kernel's page tables.
+/// Map the three GPU register regions before installing the kernel's page tables.
 pub(super) unsafe fn map(root: *mut u64, transport: &VirtioTransport) -> Option<Registers> {
-    let tables = addr_of_mut!(TABLES).cast::<u64>();
-    // The desktop profile identity-maps kernel memory above 4 GiB.
-    if tables.addr() + size_of::<Tables>() > super::user::USER_BASE {
-        return None;
-    }
-    // SAFETY: The caller owns the boot tables and leaves this PDPT slot unused.
-    let pages = unsafe { tables.add(512) };
-    let mapped = Registers {
-        common: aperture_page(pages, transport.common, 0)?,
-        notify: aperture_page(pages, transport.notify, 1)?,
-        notify_length: transport.notify.length,
-        notify_multiplier: transport.notify_multiplier,
-        device: aperture_page(pages, transport.device, 2)?,
-    };
-    // SAFETY: These entries link the valid, aligned supervisor page tables.
+    // SAFETY: Slots 0 through 2 belong to the GPU and the caller owns the boot tables.
     unsafe {
-        tables.write(pages as u64 | 3);
-        root.add(512 + 510).write(tables as u64 | 3);
+        Some(Registers {
+            common: super::virtio_mmio::map_region(root, transport.common, 0)?,
+            notify: super::virtio_mmio::map_region(root, transport.notify, 1)?,
+            notify_length: transport.notify.length,
+            notify_multiplier: transport.notify_multiplier,
+            device: super::virtio_mmio::map_region(root, transport.device, 2)?,
+        })
     }
-    Some(mapped)
 }
 
 #[repr(C)]
